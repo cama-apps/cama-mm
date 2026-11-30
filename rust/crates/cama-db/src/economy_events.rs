@@ -345,8 +345,17 @@ impl EconomyEventRepository {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(guild_id) DO UPDATE SET
                  mode=excluded.mode,
-                 target_annual_rate=excluded.target_annual_rate,
-                 inflation_ceiling=excluded.inflation_ceiling,
+                 target_annual_rate=COALESCE(
+                     economy_policy_state.target_annual_rate_override,
+                     excluded.target_annual_rate
+                 ),
+                 inflation_ceiling=MAX(
+                     excluded.inflation_ceiling,
+                     COALESCE(
+                         economy_policy_state.target_annual_rate_override,
+                         excluded.inflation_ceiling
+                     )
+                 ),
                  recovery_started_at=CASE
                      WHEN excluded.mode='recovery'
                       AND economy_policy_state.mode!='recovery'
@@ -369,6 +378,33 @@ impl EconomyEventRepository {
                 value: guild_id.to_string(),
             }
         })
+    }
+
+    /// Pin the guild's annual target to an admin-chosen rate, or clear the
+    /// pin with `None` so the configured default applies again. The pinned
+    /// rate survives every later [`Self::ensure_policy_state`] call and lifts
+    /// the guild's inflation ceiling when it exceeds the configured one.
+    pub fn set_target_annual_rate_override(
+        &self,
+        guild_id: Option<i64>,
+        rate: Option<f64>,
+        now: i64,
+    ) -> Result<(), EconomyEventRepositoryError> {
+        let connection = self.connection()?;
+        connection.execute(
+            "INSERT INTO economy_policy_state (
+                 guild_id, target_annual_rate, target_annual_rate_override, updated_at
+             ) VALUES (?1, COALESCE(?2, 0.02), ?2, ?3)
+             ON CONFLICT(guild_id) DO UPDATE SET
+                 target_annual_rate=COALESCE(
+                     excluded.target_annual_rate_override,
+                     economy_policy_state.target_annual_rate
+                 ),
+                 target_annual_rate_override=excluded.target_annual_rate_override,
+                 updated_at=excluded.updated_at",
+            params![Self::normalize_guild_id(guild_id), rate, now],
+        )?;
+        Ok(())
     }
 
     pub fn get_policy_state(
@@ -1512,6 +1548,42 @@ mod tests {
     }
 
     #[test]
+    fn target_rate_override_survives_policy_refresh_until_cleared() {
+        let file = fixture();
+        let repository = EconomyEventRepository::new(file.path());
+        // Works before the guild has any policy row.
+        repository
+            .set_target_annual_rate_override(Some(GUILD), Some(0.05), 50)
+            .unwrap();
+        let pinned = repository
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.10, 100)
+            .unwrap();
+        assert_eq!(pinned.target_annual_rate, 0.05);
+        assert_eq!(pinned.inflation_ceiling, 0.10);
+
+        // A pinned rate above the configured ceiling lifts the ceiling with
+        // it, and other guilds are untouched.
+        let lifted = repository
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.03, 150)
+            .unwrap();
+        assert_eq!(lifted.target_annual_rate, 0.05);
+        assert_eq!(lifted.inflation_ceiling, 0.05);
+        let other = repository
+            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Normal, 0.02, 0.10, 150)
+            .unwrap();
+        assert_eq!(other.target_annual_rate, 0.02);
+
+        repository
+            .set_target_annual_rate_override(Some(GUILD), None, 200)
+            .unwrap();
+        let restored = repository
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.10, 250)
+            .unwrap();
+        assert_eq!(restored.target_annual_rate, 0.02);
+        assert_eq!(restored.inflation_ceiling, 0.10);
+    }
+
+    #[test]
     fn test_policy_targets_two_percent_without_a_recovery_override() {
         let file = fixture();
         let repository = EconomyEventRepository::new(file.path());
@@ -2397,7 +2469,8 @@ mod tests {
             inflation_ceiling REAL NOT NULL DEFAULT 0.02,
             recovery_started_at INTEGER,
             stable_since INTEGER,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            target_annual_rate_override REAL
         );
         CREATE TABLE economy_daily_snapshots (
             guild_id INTEGER NOT NULL,
