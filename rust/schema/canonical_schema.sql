@@ -489,7 +489,8 @@ CREATE TABLE economy_policy_state (
                 inflation_ceiling REAL NOT NULL DEFAULT 0.02,
                 recovery_started_at INTEGER,
                 stable_since INTEGER,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                target_annual_rate_override REAL
             );
 
 -- table: first_game_pool_claims

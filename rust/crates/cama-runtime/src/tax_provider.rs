@@ -195,6 +195,13 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
         CommandOptionSpec::new("page", "Ledger page to show", CommandOptionKind::Integer);
     ledger_page.min_integer = Some(1);
     ledger_page.max_integer = Some(10_000);
+    let mut inflation_percent = CommandOptionSpec::new(
+        "percent",
+        "Annual target in percent; omit to restore the default",
+        CommandOptionKind::Number,
+    );
+    inflation_percent.min_number = Some(-99.0);
+    inflation_percent.max_number = Some(100.0);
     vec![
         subcommand("audit", "View guild-wide monetary exposure", Vec::new()),
         subcommand("policy", "View daily Jopacoin monetary policy", Vec::new()),
@@ -284,6 +291,11 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                 ledger_limit,
                 ledger_page,
             ],
+        ),
+        subcommand(
+            "inflation",
+            "Set the annual inflation target (admin only)",
+            vec![inflation_percent],
         ),
     ]
 }
@@ -453,6 +465,7 @@ impl TaxHandler {
             "resetcooldown" => self.resetcooldown(command, responder).await,
             "bankruptcy" => self.bankruptcy(command, responder).await,
             "ledger" => self.ledger(command, responder).await,
+            "inflation" => self.inflation(command, responder).await,
             other => Err(format!("unknown /tax subcommand {other:?}").into()),
         }
     }
@@ -557,6 +570,53 @@ impl TaxHandler {
         .await
         .map_err(|error| format!("tax policy task failed: {error}"))?;
         followup(&responder, command_response(response)).await
+    }
+
+    async fn inflation(
+        &self,
+        command: TaxCommandContext,
+        responder: Arc<dyn InteractionResponder>,
+    ) -> Result<(), InteractionHandlerError> {
+        if !has_admin_permission(&self.permission_context(&command), &self.admin_user_ids) {
+            return respond_ephemeral(&responder, "Only admins can change the inflation target.")
+                .await;
+        }
+        let percent = match crate::option_ext::option_value(&command.options, "percent") {
+            Some(InteractionValue::Number(value)) => Some(*value),
+            Some(InteractionValue::Integer(value)) => Some(*value as f64),
+            _ => None,
+        };
+        let default_rate = self.economy.config.normal_annual_rate;
+        let rate = percent.map(|percent| percent / 100.0);
+        if rate.is_some_and(|rate| !(-0.99..=1.0).contains(&rate)) {
+            return respond_ephemeral(&responder, "The target must be between -99% and 100%.")
+                .await;
+        }
+        defer(&responder, true).await?;
+        let economy = Arc::clone(&self.economy);
+        let guild_id = command.guild_id;
+        let saved = tokio::task::spawn_blocking(move || {
+            let guild_id = signed_id(guild_id, "guild").map_err(|error| error.to_string())?;
+            economy
+                .repository
+                .set_target_annual_rate_override(Some(guild_id), rate, Utc::now().timestamp())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("tax inflation task failed: {error}"))?;
+        let message = match (saved, rate) {
+            (Err(_), _) => "Couldn't update the inflation target right now.".to_owned(),
+            (Ok(()), Some(rate)) => format!(
+                "Annual inflation target set to **{:+.2}%** (default {:+.2}%). Daily events steer toward it from the next event on.",
+                rate * 100.0,
+                default_rate * 100.0
+            ),
+            (Ok(()), None) => format!(
+                "Annual inflation target restored to the default **{:+.2}%**.",
+                default_rate * 100.0
+            ),
+        };
+        followup_ephemeral(&responder, &message).await
     }
 
     async fn event(

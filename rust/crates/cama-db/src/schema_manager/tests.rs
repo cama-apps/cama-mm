@@ -3315,3 +3315,40 @@ fn full_wrapped_item_counts_backfill_recounts_existing_facts_only() {
     initialize_or_migrate(database.path()).unwrap();
     assert_eq!(facts(&connection), expected, "a rerun recounts identically");
 }
+
+#[test]
+fn inflation_target_override_column_supports_fresh_upgrade_and_idempotent_retry() {
+    fn override_rows(path: &Path) -> Vec<(i64, f64, Option<f64>)> {
+        Connection::open(path)
+            .expect("open policy database")
+            .prepare(
+                "SELECT guild_id,target_annual_rate,target_annual_rate_override
+                 FROM economy_policy_state ORDER BY guild_id",
+            )
+            .expect("prepare policy rows")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("read policy rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect policy rows")
+    }
+
+    let file = empty_database();
+    initialize_or_migrate(file.path()).expect("initialize fresh policy schema");
+    assert!(override_rows(file.path()).is_empty());
+
+    // Simulate a database written before the override column existed.
+    Connection::open(file.path())
+        .expect("open policy fixture")
+        .execute_batch(
+            "ALTER TABLE economy_policy_state DROP COLUMN target_annual_rate_override;
+             INSERT INTO economy_policy_state(guild_id,mode,target_annual_rate,
+                 inflation_ceiling,updated_at)
+             VALUES (7,'normal',0.03,0.04,100);",
+        )
+        .expect("simulate a database predating the override column");
+
+    initialize_or_migrate(file.path()).expect("upgrade policy schema");
+    assert_eq!(override_rows(file.path()), vec![(7, 0.03, None)]);
+    initialize_or_migrate(file.path()).expect("retry policy schema upgrade");
+    assert_eq!(override_rows(file.path()), vec![(7, 0.03, None)]);
+}
