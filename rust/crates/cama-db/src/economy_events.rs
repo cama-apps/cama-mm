@@ -55,7 +55,6 @@ pub struct PolicyState {
     pub guild_id: i64,
     pub mode: PolicyMode,
     pub target_annual_rate: f64,
-    pub inflation_ceiling: f64,
     pub recovery_started_at: Option<i64>,
     pub stable_since: Option<i64>,
     pub updated_at: i64,
@@ -336,20 +335,17 @@ impl EconomyEventRepository {
         guild_id: Option<i64>,
         mode: PolicyMode,
         target_annual_rate: f64,
-        inflation_ceiling: f64,
         now: i64,
     ) -> Result<PolicyState, EconomyEventRepositoryError> {
         let guild_id = Self::normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO economy_policy_state (
-                 guild_id, mode, target_annual_rate, inflation_ceiling,
-                 recovery_started_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 guild_id, mode, target_annual_rate, recovery_started_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(guild_id) DO UPDATE SET
                  mode=excluded.mode,
                  target_annual_rate=excluded.target_annual_rate,
-                 inflation_ceiling=excluded.inflation_ceiling,
                  recovery_started_at=CASE
                      WHEN excluded.mode='recovery'
                       AND economy_policy_state.mode!='recovery'
@@ -361,7 +357,6 @@ impl EconomyEventRepository {
                 guild_id,
                 mode.as_str(),
                 target_annual_rate,
-                inflation_ceiling,
                 (mode == PolicyMode::Recovery).then_some(now),
                 now,
             ],
@@ -381,7 +376,7 @@ impl EconomyEventRepository {
         let connection = self.connection()?;
         connection
             .query_row(
-                "SELECT guild_id, mode, target_annual_rate, inflation_ceiling,
+                "SELECT guild_id, mode, target_annual_rate,
                         recovery_started_at, stable_since, updated_at
                  FROM economy_policy_state WHERE guild_id=?1",
                 [Self::normalize_guild_id(guild_id)],
@@ -394,7 +389,6 @@ impl EconomyEventRepository {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
-                        row.get(6)?,
                     ))
                 },
             )
@@ -404,10 +398,9 @@ impl EconomyEventRepository {
                     guild_id: row.0,
                     mode: PolicyMode::from_database(&row.1)?,
                     target_annual_rate: row.2,
-                    inflation_ceiling: row.3,
-                    recovery_started_at: row.4,
-                    stable_since: row.5,
-                    updated_at: row.6,
+                    recovery_started_at: row.3,
+                    stable_since: row.4,
+                    updated_at: row.5,
                 }))
             })
     }
@@ -1479,13 +1472,13 @@ mod tests {
         let file = fixture();
         let repository = EconomyEventRepository::new(file.path());
         let first = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.02, 0.04, 100)
+            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.02, 100)
             .unwrap();
         let retry = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.03, 0.05, 200)
+            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.03, 200)
             .unwrap();
         repository
-            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Disabled, 0.0, 0.0, 300)
+            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Disabled, 0.0, 300)
             .unwrap();
 
         assert_eq!(first.recovery_started_at, Some(100));
@@ -1502,16 +1495,65 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_targets_two_percent_without_a_recovery_override() {
-        let file = fixture();
+    fn legacy_policy_adopts_five_percent_and_preserves_recovery_state() {
+        let file = NamedTempFile::new().unwrap();
+        let connection = Connection::open(file.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE economy_policy_state (
+                     guild_id INTEGER PRIMARY KEY,
+                     mode TEXT NOT NULL DEFAULT 'normal'
+                         CHECK(mode IN ('recovery','normal','disabled')),
+                     target_annual_rate REAL NOT NULL DEFAULT 0.02,
+                     inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+                     recovery_started_at INTEGER,
+                     stable_since INTEGER,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO economy_policy_state VALUES
+                     (7,'recovery',0.02,0.02,11,12,13),
+                     (8,'normal',0.07,0.02,NULL,NULL,14);",
+            )
+            .unwrap();
+        let migrate = || crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        assert!(
+            migrate()
+                .rebuilt_tables
+                .iter()
+                .any(|table| table == "economy_policy_state")
+        );
+
         let repository = EconomyEventRepository::new(file.path());
         let policy = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.02, 1_000)
+            .ensure_policy_state(Some(7), PolicyMode::Recovery, 0.05, 100)
             .unwrap();
+        assert_eq!(policy.target_annual_rate, 0.05);
+        assert_eq!(
+            (policy.recovery_started_at, policy.stable_since),
+            (Some(11), Some(12))
+        );
+        assert_eq!(
+            repository
+                .get_policy_state(Some(8))
+                .unwrap()
+                .unwrap()
+                .target_annual_rate,
+            0.07
+        );
 
-        assert_eq!(policy.mode, PolicyMode::Normal);
-        assert!((policy.target_annual_rate - 0.02).abs() < f64::EPSILON);
-        assert_eq!(policy.recovery_started_at, None);
+        connection
+            .execute(
+                "INSERT INTO economy_policy_state (guild_id, updated_at) VALUES (9,100)",
+                [],
+            )
+            .unwrap();
+        let fresh = repository.get_policy_state(Some(9)).unwrap().unwrap();
+        assert_eq!(fresh.target_annual_rate, 0.05);
+        assert_eq!(fresh.mode, PolicyMode::Normal);
+        let retry = migrate();
+        assert!(retry.newly_applied.is_empty());
+        assert!(retry.rebuilt_tables.is_empty());
+        assert!(retry.created_tables.is_empty());
     }
 
     #[test]
@@ -2388,8 +2430,7 @@ mod tests {
             guild_id INTEGER PRIMARY KEY,
             mode TEXT NOT NULL DEFAULT 'normal'
                 CHECK(mode IN ('recovery','normal','disabled')),
-            target_annual_rate REAL NOT NULL DEFAULT 0.02,
-            inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+            target_annual_rate REAL NOT NULL DEFAULT 0.05,
             recovery_started_at INTEGER,
             stable_since INTEGER,
             updated_at INTEGER NOT NULL

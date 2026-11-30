@@ -224,7 +224,6 @@ fn event_service_keeps_live_runtime_config() {
         EconomyEventConfig {
             enabled: true,
             normal_annual_rate: 0.12,
-            inflation_ceiling: 0.4,
             lookback_days: 9,
             max_wallet_burn_pct: 0.1,
             trigger_hour_local: 4,

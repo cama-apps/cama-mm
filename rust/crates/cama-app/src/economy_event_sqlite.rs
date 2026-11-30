@@ -16,7 +16,7 @@ use crate::economy_event_service::{
     BalanceSheet, Clock, DeterministicEventRng, Direction, EVENT_CATALOG, EconomyEventConfig,
     EconomyEventEffects, EconomyEventError, EconomyEventService, EventRng, FixedClock, GuildId,
     MemoryEconomy, MemoryEventStore, SECOND_ANNOUNCEMENT_DELAY_SECONDS, SurfaceVolumes,
-    SystemClock, apply_reward_multiplier,
+    SystemClock, apply_reward_multiplier, daily_target_correction,
 };
 
 type PlanningService =
@@ -102,7 +102,6 @@ where
             Some(guild_id),
             policy_mode,
             self.config.normal_annual_rate,
-            self.config.inflation_ceiling,
             now,
         )?;
         if !self.config.enabled || policy.mode == db::PolicyMode::Disabled {
@@ -138,10 +137,12 @@ where
                 let weekly_deviation = weekly.period_rate - target_period_rate;
                 let (direction, severity) =
                     PlanningService::band_for_weekly_deviation(weekly_deviation);
-                let target_change =
-                    (weekly.anchor_stock as f64 * target_period_rate).round_ties_even() as i64;
-                let required_effect = ((target_change - weekly.change_jc) as f64 / elapsed_days)
-                    .round_ties_even() as i64;
+                let required_effect = daily_target_correction(
+                    weekly.anchor_stock,
+                    target_period_rate,
+                    weekly.change_jc,
+                    elapsed_days,
+                );
                 let observed_daily_flow =
                     (weekly.change_jc as f64 / elapsed_days).round_ties_even() as i64;
                 (direction, severity, required_effect, observed_daily_flow)

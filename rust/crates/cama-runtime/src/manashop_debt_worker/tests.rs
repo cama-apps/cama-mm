@@ -162,8 +162,21 @@ async fn settlement_skips_due_debt_from_foreign_guilds() {
 async fn migrated_database_settlement_is_due_only_and_idempotent() {
     let fixture = Fixture::migrated();
     fixture.register(USER, 1_100);
+    fixture.register(USER + 1, 100);
+    fixture.register(USER + 2, 100);
     let due = fixture.debt(USER, NOW);
     let future = fixture.debt(USER, NOW + 1);
+    let defaulted = fixture.debt(USER + 1, NOW);
+    let older_contract = fixture.debt(USER + 2, NOW);
+    let db = fixture.connection();
+    db.execute(
+        "UPDATE manashop_buffs SET data=?1 WHERE id=?2",
+        params![
+            r#"{"amount_due":123,"default_penalty":200}"#,
+            older_contract
+        ],
+    )
+    .unwrap();
     let worker = test_worker(
         &fixture.path,
         Arc::new(AtomicUsize::new(0)),
@@ -173,11 +186,69 @@ async fn migrated_database_settlement_is_due_only_and_idempotent() {
     let first = worker.settle_once().await.expect("first settlement wake");
     let second = worker.settle_once().await.expect("idempotent retry wake");
 
-    assert_eq!(first.len(), 1);
+    assert_eq!(first.len(), 3);
     assert!(second.is_empty());
     assert_eq!(fixture.player_balance(USER), 400);
+    assert_eq!(fixture.player_balance(USER + 1), -1_500);
+    assert_eq!(fixture.player_balance(USER + 2), -100);
     assert!(fixture.triggered(due));
     assert!(!fixture.triggered(future));
+    assert!(fixture.triggered(defaulted));
+    assert!(fixture.triggered(older_contract));
+    let reserve: i64 = db
+        .query_row(
+            "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
+            [GUILD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reserve, 977);
+    let mut statement = db
+        .prepare(
+            "SELECT related_id,delta FROM economy_ledger_entries
+         WHERE guild_id=?1 AND account_type='nonprofit' AND source='manashop_buff'
+           AND related_type='dark_bargain' ORDER BY ledger_id",
+        )
+        .unwrap();
+    let receipts: Vec<(String, i64)> = statement
+        .query_map([GUILD], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        receipts,
+        [
+            (defaulted.to_string(), 900),
+            (older_contract.to_string(), 77)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn default_leaves_debt_unsettled_when_the_reserve_credit_overflows() {
+    let fixture = Fixture::migrated();
+    fixture.register(USER, 100);
+    let debt = fixture.debt(USER, NOW);
+    let db = fixture.connection();
+    db.execute(
+        "INSERT INTO nonprofit_fund (guild_id, total_collected) VALUES (?1, ?2)",
+        params![GUILD, i64::MAX],
+    )
+    .unwrap();
+    let worker = test_worker(
+        &fixture.path,
+        Arc::new(AtomicUsize::new(0)),
+        Duration::from_secs(3_600),
+    );
+
+    assert!(worker.settle_once().await.is_err());
+    assert_eq!(fixture.player_balance(USER), 100);
+    assert!(!fixture.triggered(debt));
+    let recorded: i64 = db.query_row(
+        "SELECT COUNT(*) FROM economy_ledger_entries WHERE source='manashop_buff' AND related_id=?1",
+        [debt.to_string()], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(recorded, 0);
 }
 
 #[tokio::test]

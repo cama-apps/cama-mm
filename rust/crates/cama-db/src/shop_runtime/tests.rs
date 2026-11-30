@@ -1415,6 +1415,66 @@ fn hostile_retry_rejects_a_changed_self_protection_semantic() {
 }
 
 #[test]
+fn wheel_loss_rolls_back_when_the_reserve_cannot_accept_the_credit() {
+    let fixture = Fixture::new();
+    fixture.player(VICTIM, 100);
+    let db = fixture.connection();
+    db.execute(
+        "INSERT INTO nonprofit_fund(guild_id,total_collected) VALUES(?1,?2)",
+        params![GUILD, i64::MAX],
+    )
+    .unwrap();
+    let request = HostileLossRequest {
+        victim_id: VICTIM,
+        guild_id: GUILD,
+        requested: 20,
+        kind: "emergency".to_owned(),
+        actor_id: Some(BUYER),
+        event_key: "emergency:overflow".to_owned(),
+        destination: HostileDestination::Reserve,
+        recipient_id: None,
+        clamp_to_balance: true,
+        min_balance: None,
+        protect_self: false,
+        metadata: json!({}),
+        occurred_at: NOW,
+        mana_date: "2033-05-18".to_owned(),
+    };
+    let settle = || {
+        fixture
+            .repository
+            .apply_hostile_losses_once(std::slice::from_ref(&request))
+            .unwrap()
+            .remove(0)
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            settle(),
+            Err(ShopRuntimeRepositoryError::HostileBalanceOverflow.to_string())
+        );
+    }
+    let state: (i64, i64, i64, i64) = db.query_row(
+        "SELECT jopacoin_balance, (SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1),
+                (SELECT COUNT(*) FROM hostile_loss_events WHERE guild_id=?1),
+                (SELECT COUNT(*) FROM economy_ledger_entries WHERE guild_id=?1)
+         FROM players WHERE guild_id=?1 AND discord_id=?2",
+        params![GUILD, VICTIM],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(state, (100, i64::MAX, 0, 0));
+
+    db.execute(
+        "UPDATE nonprofit_fund SET total_collected=?1 WHERE guild_id=?2",
+        params![i64::MAX - 20, GUILD],
+    )
+    .unwrap();
+    let receipt = settle().unwrap();
+    assert_eq!(receipt.victim_balance_after, 80);
+    assert_eq!(receipt.destination_balance_after, Some(i64::MAX));
+    assert!(settle().unwrap().duplicate);
+}
+
+#[test]
 fn hostile_batch_once_returns_recorded_losses_and_settles_only_new_victims() {
     const SECOND: i64 = VICTIM + 1;
     let fixture = Fixture::new();

@@ -89,7 +89,6 @@ impl TaxRegistrationProvider {
         let economy_config = EconomyEventConfig {
             enabled: values.economy_events_enabled,
             normal_annual_rate: values.economy_normal_annual_rate,
-            inflation_ceiling: values.economy_inflation_ceiling,
             lookback_days: values.economy_event_lookback_days,
             max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
             trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
@@ -1352,7 +1351,6 @@ impl EconomyStatusPort for SqliteEconomyStatusPort {
                     PolicyMode::Disabled
                 },
                 self.config.normal_annual_rate,
-                self.config.inflation_ceiling,
                 now,
             )
             .map_err(|error| error.to_string())?;
@@ -1429,7 +1427,6 @@ impl EconomyStatusPort for SqliteEconomyStatusPort {
             policy: EconomyPolicy {
                 mode: policy.mode.as_str().to_owned(),
                 target_annual_rate: policy.target_annual_rate,
-                inflation_ceiling: policy.inflation_ceiling,
             },
             balance_sheet: BalanceSheet {
                 monetary_stock: sheet.monetary_stock,

@@ -22,6 +22,8 @@ pub const PENDING_PURCHASE_STALE_SECONDS: i64 = 60;
 pub enum ManashopRepositoryError {
     #[error("Manashop cost cannot be negative")]
     NegativeCost,
+    #[error("Dark Bargain settlement exceeds the wallet balance range")]
+    DarkBargainBalanceOverflow,
     #[error("manashop state changed during atomic operation: {0}")]
     StateChanged(&'static str),
     #[error("manashop SQLite operation failed: {0}")]
@@ -214,6 +216,25 @@ impl ManashopPurchaseEffects<'_> {
         ManashopRepositoryError,
     > {
         crate::shop_runtime::apply_hostile_losses_in(self.connection, requests).map_err(Into::into)
+    }
+
+    pub fn credit_spell_proceeds(
+        &self,
+        guild_id: i64,
+        buyer_id: i64,
+        spell_id: &str,
+        amount: i64,
+    ) -> Result<(), ManashopRepositoryError> {
+        if amount > 0 {
+            self.connection.execute(
+                "INSERT OR REPLACE INTO economy_ledger_context (id,source,actor_id,related_type,related_id,reason)
+                 VALUES(1,'manashop',?1,'mana_spell',?2,'spell proceeds after caster reward')",
+                params![buyer_id, spell_id],
+            )?;
+            cama_db_core::credit_nonprofit(self.connection, guild_id, amount)?;
+            clear_ledger_context(self.connection)?;
+        }
+        Ok(())
     }
 
     pub fn reconcile_purchased_pool(
@@ -1299,8 +1320,8 @@ impl ManashopRepository {
                 continue;
             }
             let data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
-            let amount_due = data.amount_due.unwrap_or(0);
-            let default_penalty = data.default_penalty.unwrap_or(1_600);
+            let amount_due = data.amount_due.unwrap_or(0).max(0);
+            let default_penalty = data.default_penalty.unwrap_or(1_600).max(0);
             let penalty_games = data.default_penalty_games.unwrap_or(5);
             let balance = transaction
                 .query_row(
@@ -1324,16 +1345,21 @@ impl ManashopRepository {
             } else {
                 (DarkBargainStatus::Defaulted, default_penalty)
             };
+            let balance_after = balance
+                .checked_sub(amount)
+                .ok_or(ManashopRepositoryError::DarkBargainBalanceOverflow)?;
             set_ledger_context(&transaction, buff_id, status)?;
-            let update = transaction.execute(
+            transaction.execute(
                 "UPDATE players
-                 SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
+                 SET jopacoin_balance = ?1,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE discord_id = ?2 AND guild_id = ?3",
-                params![amount, discord_id, guild_id],
-            );
+                params![balance_after, discord_id, guild_id],
+            )?;
+            if status == DarkBargainStatus::Defaulted && amount > amount_due {
+                cama_db_core::credit_nonprofit(&transaction, guild_id, amount - amount_due)?;
+            }
             clear_ledger_context(&transaction)?;
-            update?;
             transaction.execute(
                 "UPDATE players SET lowest_balance_ever = jopacoin_balance
                  WHERE discord_id = ?1 AND guild_id = ?2

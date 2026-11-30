@@ -32,6 +32,8 @@ pub enum ShopRuntimeRepositoryError {
     MissingRecipient,
     #[error("shop runtime recipient cannot be the victim")]
     RecipientIsVictim,
+    #[error("hostile loss exceeds the account balance range")]
+    HostileBalanceOverflow,
     #[error("shop runtime event key already has a different payload")]
     EventPayloadConflict,
     #[error("shop runtime protection pool is not eligible for reconciliation")]
@@ -1355,8 +1357,16 @@ pub(crate) fn apply_hostile_loss_in(
 
     let applied = remaining;
     let absorbed = attempted - applied;
-    let victim_after = victim_before - applied;
-    let destination_after = destination_before.map(|balance| balance.saturating_add(applied));
+    let victim_after = victim_before
+        .checked_sub(applied)
+        .ok_or(ShopRuntimeRepositoryError::HostileBalanceOverflow)?;
+    let destination_after = destination_before
+        .map(|balance| {
+            balance
+                .checked_add(applied)
+                .ok_or(ShopRuntimeRepositoryError::HostileBalanceOverflow)
+        })
+        .transpose()?;
     let details_json = details_to_json(&details).to_string();
     let metadata = (!request.metadata.is_null()).then(|| request.metadata.to_string());
     connection.execute(

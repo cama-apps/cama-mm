@@ -49,7 +49,6 @@ impl EconomyEventsWorkerConfig {
             event: EconomyEventConfig {
                 enabled: values.economy_events_enabled,
                 normal_annual_rate: values.economy_normal_annual_rate,
-                inflation_ceiling: values.economy_inflation_ceiling,
                 lookback_days: values.economy_event_lookback_days,
                 max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
                 trigger_hour_local: u8::try_from(
@@ -81,6 +80,7 @@ pub trait EconomyEventAnnouncementPort: Send + Sync {
 
 struct DiscordEconomyEventAnnouncement {
     discord: Arc<dyn DiscordTransport>,
+    target_annual_rate: f64,
 }
 
 #[async_trait]
@@ -119,7 +119,11 @@ impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
                     || (event.direction.as_str() == "deflationary" && event.severity >= 3),
             },
         };
-        let public = build_public_economy_event_embed(&display, icon_url.as_deref());
+        let public = build_public_economy_event_embed(
+            &display,
+            self.target_annual_rate,
+            icon_url.as_deref(),
+        );
         let mut embed = InteractionEmbed::titled(public.title)
             .description(public.description)
             .color(public.color)
@@ -333,7 +337,10 @@ pub fn economy_events_worker_spec(
 ) -> Option<BackgroundWorkerSpec> {
     let config = EconomyEventsWorkerConfig::from_application_config(application_config);
     let announcements: Arc<dyn EconomyEventAnnouncementPort> =
-        Arc::new(DiscordEconomyEventAnnouncement { discord });
+        Arc::new(DiscordEconomyEventAnnouncement {
+            discord,
+            target_annual_rate: config.event.normal_annual_rate,
+        });
     economy_events_worker_spec_with_announcement(
         database_path,
         config,

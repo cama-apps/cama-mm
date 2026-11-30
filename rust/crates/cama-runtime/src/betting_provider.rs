@@ -791,7 +791,6 @@ pub struct BettingRuntimeConfig {
     /// here makes `/gamba` use the active event without a second event model.
     pub economy_events_enabled: bool,
     pub economy_normal_annual_rate: f64,
-    pub economy_inflation_ceiling: f64,
     pub economy_event_lookback_days: i64,
     pub economy_event_max_wallet_burn_pct: f64,
     pub economy_event_trigger_hour_local: u8,
@@ -847,7 +846,6 @@ impl BettingRuntimeConfig {
             lottery_activity_days: values.lottery_activity_days,
             economy_events_enabled: values.economy_events_enabled,
             economy_normal_annual_rate: values.economy_normal_annual_rate,
-            economy_inflation_ceiling: values.economy_inflation_ceiling,
             economy_event_lookback_days: values.economy_event_lookback_days,
             economy_event_max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
             economy_event_trigger_hour_local: u8::try_from(
@@ -869,7 +867,6 @@ fn economy_event_config(config: &BettingRuntimeConfig) -> EconomyEventConfig {
     EconomyEventConfig {
         enabled: config.economy_events_enabled,
         normal_annual_rate: config.economy_normal_annual_rate,
-        inflation_ceiling: config.economy_inflation_ceiling,
         lookback_days: config.economy_event_lookback_days,
         max_wallet_burn_pct: config.economy_event_max_wallet_burn_pct,
         trigger_hour_local: config.economy_event_trigger_hour_local,

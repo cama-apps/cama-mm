@@ -487,7 +487,6 @@ impl DigRegistrationProvider {
                 EconomyEventConfig {
                     enabled: config.values.economy_events_enabled,
                     normal_annual_rate: config.values.economy_normal_annual_rate,
-                    inflation_ceiling: config.values.economy_inflation_ceiling,
                     lookback_days: config.values.economy_event_lookback_days,
                     max_wallet_burn_pct: config.values.economy_event_max_wallet_burn_pct,
                     trigger_hour_local: u8::try_from(

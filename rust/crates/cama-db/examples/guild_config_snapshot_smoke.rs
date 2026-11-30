@@ -92,14 +92,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let economy_policy = economy_event_repository.ensure_policy_state(
         Some(SMOKE_GUILD_ID),
         PolicyMode::Recovery,
-        0.02,
-        0.08,
+        0.05,
         1_700_000_000,
     )?;
     if economy_policy.guild_id != SMOKE_GUILD_ID
         || economy_policy.mode != PolicyMode::Recovery
-        || (economy_policy.target_annual_rate - 0.02).abs() > f64::EPSILON
-        || (economy_policy.inflation_ceiling - 0.08).abs() > f64::EPSILON
+        || (economy_policy.target_annual_rate - 0.05).abs() > f64::EPSILON
         || economy_policy.recovery_started_at != Some(1_700_000_000)
     {
         return Err(format!("economy-policy round-trip mismatch: {economy_policy:?}").into());

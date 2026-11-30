@@ -472,12 +472,10 @@ async fn audit_and_policy_use_live_migrated_economy_state() {
         policy_response.embeds[0].title.as_deref(),
         Some("Jopacoin Monetary Policy")
     );
-    assert!(
-        policy_response.embeds[0]
-            .description
-            .as_deref()
-            .is_some_and(|description| description.contains("**Mode:** Disabled"))
-    );
+    let description = policy_response.embeds[0].description.as_deref().unwrap();
+    assert!(description.contains("**Mode:** Disabled"));
+    assert!(description.contains("**Annual target:** +5.00%"));
+    assert!(!description.contains("ceiling"));
 }
 
 #[tokio::test]

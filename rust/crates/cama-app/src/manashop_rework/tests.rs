@@ -51,6 +51,11 @@ impl Fixture {
                      triggered INTEGER NOT NULL DEFAULT 0,
                      data TEXT
                  );
+                 CREATE TABLE nonprofit_fund (
+                     guild_id INTEGER PRIMARY KEY,
+                     total_collected INTEGER DEFAULT 0,
+                     updated_at TIMESTAMP
+                 );
                  CREATE TABLE bankruptcy_state (
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL,

@@ -20,7 +20,6 @@ fn global_silence_status() -> PolicyStatus {
         policy: EconomyPolicy {
             mode: "recovery".to_owned(),
             target_annual_rate: -0.035,
-            inflation_ceiling: 0.02,
         },
         balance_sheet: BalanceSheet {
             monetary_stock: 124_464,
@@ -276,7 +275,7 @@ fn test_public_event_embed_supports_level_five_and_explains_policy_window() {
         embed.model.title.as_deref(),
         Some("🌑 Global Silence — Level V")
     );
-    assert!(embed.text().contains("2% annual target"));
+    assert!(embed.text().contains("-3.50% annual target"));
     assert!(embed.text().contains("rolling 7-day change"));
 }
 

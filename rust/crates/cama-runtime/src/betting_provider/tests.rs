@@ -3146,7 +3146,6 @@ fn wheel_interaction_timeout_policy_matches_python_views() {
             lottery_activity_days: 14,
             economy_events_enabled: false,
             economy_normal_annual_rate: 0.0,
-            economy_inflation_ceiling: 0.0,
             economy_event_lookback_days: 0,
             economy_event_max_wallet_burn_pct: 0.0,
             economy_event_trigger_hour_local: 0,

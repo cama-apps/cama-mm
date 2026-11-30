@@ -456,15 +456,61 @@ fn test_disabled_service_returns_neutral_effects() {
 }
 
 #[test]
-fn test_policy_targets_two_percent_without_a_recovery_override() {
+fn test_policy_targets_five_percent_without_a_recovery_override() {
     let now = 1_000;
     let (service, _, _, _) = service_at(now, EconomyEventConfig::default());
     let policy = service
         .ensure_policy(Some(TEST_GUILD_ID))
         .expect("policy state");
     assert_eq!(policy.mode, PolicyMode::Normal);
-    assert_close(policy.target_annual_rate, 0.02);
+    assert_close(policy.target_annual_rate, 0.05);
     assert!(policy.recovery_started_at.is_none());
+}
+
+#[test]
+fn policy_accepts_a_configured_annual_target_above_the_old_ceiling() {
+    let (service, _, _, _) = service_at(
+        1_000,
+        EconomyEventConfig {
+            normal_annual_rate: 0.15,
+            ..EconomyEventConfig::default()
+        },
+    );
+    let policy = service
+        .ensure_policy(Some(TEST_GUILD_ID))
+        .expect("policy state");
+    assert_close(policy.target_annual_rate, 0.15);
+}
+
+#[test]
+fn only_nonfinite_annual_targets_fall_back_to_the_default() {
+    let default = EconomyEventConfig::default().normal_annual_rate;
+    for (rate, expected) in [
+        (f64::NAN, default),
+        (f64::INFINITY, default),
+        (f64::NEG_INFINITY, default),
+        (-1.0, -0.99),
+        (f64::MAX, f64::MAX),
+    ] {
+        let config = EconomyEventConfig {
+            normal_annual_rate: rate,
+            ..EconomyEventConfig::default()
+        };
+        assert_eq!(config.normalized().normal_annual_rate, expected);
+    }
+}
+
+#[test]
+fn daily_correction_handles_weekly_changes_beyond_i64() {
+    // A large but representable daily correction follows a stock decline.
+    assert_eq!(
+        daily_target_correction(1 << 62, 2.0, -(1 << 61), 4.0),
+        5 << 59
+    );
+    assert_eq!(
+        daily_target_correction(i64::MAX, f64::MAX, -1, 7.0),
+        i64::MAX
+    );
 }
 
 macro_rules! weekly_band_case {

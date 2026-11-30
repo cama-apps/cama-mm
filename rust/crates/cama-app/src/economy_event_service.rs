@@ -458,7 +458,6 @@ pub struct PolicyState {
     pub guild_id: GuildId,
     pub mode: PolicyMode,
     pub target_annual_rate: f64,
-    pub inflation_ceiling: f64,
     pub recovery_started_at: Option<i64>,
     pub updated_at: i64,
 }
@@ -645,7 +644,6 @@ pub trait EventStore: Clone + Send + Sync + 'static {
         guild_id: GuildId,
         mode: PolicyMode,
         target_annual_rate: f64,
-        inflation_ceiling: f64,
         now: i64,
     ) -> Result<PolicyState, EconomyEventError>;
     fn event_for_date(
@@ -750,7 +748,6 @@ impl EventStore for MemoryEventStore {
         guild_id: GuildId,
         mode: PolicyMode,
         target_annual_rate: f64,
-        inflation_ceiling: f64,
         now: i64,
     ) -> Result<PolicyState, EconomyEventError> {
         let mut state = self.lock()?;
@@ -767,7 +764,6 @@ impl EventStore for MemoryEventStore {
             guild_id,
             mode,
             target_annual_rate,
-            inflation_ceiling,
             recovery_started_at,
             updated_at: now,
         };
@@ -1387,7 +1383,6 @@ impl EconomyPort for MemoryEconomy {
 pub struct EconomyEventConfig {
     pub enabled: bool,
     pub normal_annual_rate: f64,
-    pub inflation_ceiling: f64,
     pub lookback_days: i64,
     pub max_wallet_burn_pct: f64,
     pub trigger_hour_local: u8,
@@ -1397,8 +1392,7 @@ impl Default for EconomyEventConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            normal_annual_rate: 0.02,
-            inflation_ceiling: 0.10,
+            normal_annual_rate: 0.05,
             lookback_days: 7,
             max_wallet_burn_pct: 0.0025,
             trigger_hour_local: 10,
@@ -1409,15 +1403,27 @@ impl Default for EconomyEventConfig {
 impl EconomyEventConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
-        self.normal_annual_rate = self
-            .normal_annual_rate
-            .max(-0.99)
-            .min(self.inflation_ceiling);
+        self.normal_annual_rate = if self.normal_annual_rate.is_finite() {
+            self.normal_annual_rate.max(-0.99)
+        } else {
+            Self::default().normal_annual_rate
+        };
         self.lookback_days = self.lookback_days.max(1);
         self.max_wallet_burn_pct = self.max_wallet_burn_pct.clamp(0.0, 0.05);
         self.trigger_hour_local = self.trigger_hour_local.min(23);
         self
     }
+}
+
+pub(crate) fn daily_target_correction(
+    anchor_stock: i64,
+    target_period_rate: f64,
+    observed_change: i64,
+    elapsed_days: f64,
+) -> i64 {
+    let target_change = (anchor_stock as f64 * target_period_rate).round_ties_even() as i128;
+    let difference = target_change.saturating_sub(i128::from(observed_change));
+    (difference as f64 / elapsed_days).round_ties_even() as i64
 }
 
 pub struct EconomyEventService<S, E, C, R> {
@@ -1460,13 +1466,8 @@ where
         } else {
             PolicyMode::Disabled
         };
-        self.store.ensure_policy(
-            guild_id,
-            mode,
-            self.config.normal_annual_rate,
-            self.config.inflation_ceiling,
-            now,
-        )
+        self.store
+            .ensure_policy(guild_id, mode, self.config.normal_annual_rate, now)
     }
 
     pub fn event_date_for_timestamp(&self, timestamp: i64) -> Result<String, EconomyEventError> {
@@ -1612,10 +1613,12 @@ where
                     (1.0 + policy.target_annual_rate).powf(elapsed_days / 365.0) - 1.0;
                 let weekly_deviation = weekly.period_rate - target_period_rate;
                 let (direction, severity) = Self::band_for_weekly_deviation(weekly_deviation);
-                let target_change =
-                    (weekly.anchor_stock as f64 * target_period_rate).round_ties_even() as i64;
-                let required_effect = ((target_change - weekly.change_jc) as f64 / elapsed_days)
-                    .round_ties_even() as i64;
+                let required_effect = daily_target_correction(
+                    weekly.anchor_stock,
+                    target_period_rate,
+                    weekly.change_jc,
+                    elapsed_days,
+                );
                 let observed = (weekly.change_jc as f64 / elapsed_days).round_ties_even() as i64;
                 (direction, severity, required_effect, observed)
             });
