@@ -264,8 +264,11 @@ impl PetStore for PetRepository {
         PetRepository::is_refund_window_paid(self, guild_id, week_key)
     }
 
-    fn get_nonprofit_balance(&mut self, guild_id: Option<i64>) -> Result<i64, PetRepositoryError> {
-        PetRepository::get_nonprofit_balance(self, guild_id)
+    fn get_refund_pool_balance(
+        &mut self,
+        guild_id: Option<i64>,
+    ) -> Result<i64, PetRepositoryError> {
+        PetRepository::get_refund_pool_balance(self, guild_id)
     }
 
     fn pay_refunds_atomic(
