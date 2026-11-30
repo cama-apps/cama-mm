@@ -308,7 +308,10 @@ pub trait PetStore {
         week_key: &str,
     ) -> Result<bool, PetRepositoryError>;
 
-    fn get_nonprofit_balance(&mut self, guild_id: Option<i64>) -> Result<i64, PetRepositoryError>;
+    /// The larger of an active disburse vote's locked reserve and the
+    /// available reserve budget.
+    fn get_refund_pool_balance(&mut self, guild_id: Option<i64>)
+    -> Result<i64, PetRepositoryError>;
 
     fn pay_refunds_atomic(
         &mut self,
@@ -1399,7 +1402,7 @@ where
             });
         }
         let total = payouts.iter().map(|payout| payout.amount).sum::<i64>();
-        let fund = self.store.get_nonprofit_balance(Some(guild_id))?;
+        let fund = self.store.get_refund_pool_balance(Some(guild_id))?;
         let scaled_down = total > fund;
         if scaled_down && total > 0 {
             for payout in &mut payouts {
@@ -1815,6 +1818,7 @@ mod tests {
         supplies: BTreeMap<(i64, i64, String), i64>,
         accessories: BTreeMap<(i64, i64), Vec<String>>,
         nonprofit_fund: BTreeMap<i64, i64>,
+        disburse_vote_fund: BTreeMap<i64, i64>,
         paid_windows: BTreeSet<(i64, String)>,
         refund_announcements: Vec<(RefundNotice, Option<i64>, i64)>,
         fail_active_lookup: bool,
@@ -2697,15 +2701,14 @@ mod tests {
                 .contains(&(normalized_guild(guild_id), week_key.to_owned())))
         }
 
-        fn get_nonprofit_balance(
+        fn get_refund_pool_balance(
             &mut self,
             guild_id: Option<i64>,
         ) -> Result<i64, PetRepositoryError> {
-            Ok(self
-                .nonprofit_fund
-                .get(&normalized_guild(guild_id))
-                .copied()
-                .unwrap_or(0))
+            let guild_id = normalized_guild(guild_id);
+            let available = self.nonprofit_fund.get(&guild_id).copied().unwrap_or(0);
+            let locked = self.disburse_vote_fund.get(&guild_id).copied().unwrap_or(0);
+            Ok(available.max(locked))
         }
 
         fn pay_refunds_atomic(
@@ -2722,7 +2725,14 @@ mod tests {
                 return Ok(false);
             }
             let total = payouts.iter().map(|(_, amount)| *amount).sum::<i64>();
-            let fund = self.nonprofit_fund.get(&guild_id).copied().unwrap_or(0);
+            let available = self.nonprofit_fund.get(&guild_id).copied().unwrap_or(0);
+            let locked = self.disburse_vote_fund.get(&guild_id).copied();
+            let from_vote = locked.is_some_and(|locked| locked >= available);
+            let fund = if from_vote {
+                locked.unwrap_or(0)
+            } else {
+                available
+            };
             if total > fund {
                 return Err(rejected(PetRepositoryFailure::FundShort));
             }
@@ -2730,7 +2740,11 @@ mod tests {
                 let balance = self.balance(*discord_id, guild_id);
                 self.set_balance(*discord_id, guild_id, balance + amount);
             }
-            self.nonprofit_fund.insert(guild_id, fund - total);
+            if from_vote {
+                self.disburse_vote_fund.insert(guild_id, fund - total);
+            } else {
+                self.nonprofit_fund.insert(guild_id, fund - total);
+            }
             self.paid_windows.insert(key);
             if let Some(notice) = announcement {
                 self.refund_announcements.push((notice.clone(), None, now));
@@ -4124,10 +4138,40 @@ mod tests {
             assert_eq!(
                 service
                     .store_mut()
-                    .get_nonprofit_balance(Some(GUILD))
+                    .get_refund_pool_balance(Some(GUILD))
                     .unwrap(),
                 0
             );
+        }
+
+        #[test]
+        fn refund_is_not_starved_by_an_active_disburse_vote() {
+            let (mut service, clock) = fixture();
+            let pet = adopt_common(&mut service, "Blep");
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).success());
+            clock.set(pet.hatched_at + 2 * DAY);
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+            // An open vote has locked the reserve, leaving a tiny budget.
+            service.store_mut().nonprofit_fund.insert(GUILD, 1);
+            service.store_mut().disburse_vote_fund.insert(GUILD, 500);
+            let care_week = week_key_for_timestamp(clock.now()).unwrap();
+            keep_alive_until_previous_week(&mut service, &clock, &care_week, "cheese");
+            service.random_mut().push_integer(200);
+
+            let result = service.sweep(100).unwrap();
+
+            let notice = result
+                .refunds
+                .iter()
+                .find(|notice| notice.week_key == care_week)
+                .unwrap();
+            assert!(!notice.scaled_down);
+            assert!(notice.total_paid > 1);
+            assert_eq!(
+                service.store_mut().disburse_vote_fund[&GUILD],
+                500 - notice.total_paid
+            );
+            assert_eq!(service.store_mut().nonprofit_fund[&GUILD], 1);
         }
     }
 }
