@@ -2270,13 +2270,12 @@ fn debit_player(
          WHERE discord_id = ?2 AND guild_id = ?3
            AND COALESCE(jopacoin_balance, 0) >= ?1",
         params![amount, discord_id, guild_id],
-    );
-    let cleared = clear_ledger_context(transaction);
-    let changed = result?;
-    cleared?;
-    if changed == 0 {
+    )?;
+    if result == 0 {
         return Err(PetRepositoryFailure::InsufficientFunds.into());
     }
+    cama_db_core::credit_nonprofit(transaction, guild_id, amount)?;
+    clear_ledger_context(transaction)?;
     Ok(())
 }
 
@@ -2825,11 +2824,12 @@ mod tests {
                 .expect("set balance");
         }
 
-        fn ledger_count(&self, source: &str) -> i64 {
+        fn ledger_count(&self, source: &str, account_type: &str) -> i64 {
             self.connection()
                 .query_row(
-                    "SELECT COUNT(*) FROM economy_ledger_entries WHERE source = ?1",
-                    [source],
+                    "SELECT COUNT(*) FROM economy_ledger_entries
+                      WHERE guild_id=?1 AND source=?2 AND account_type=?3",
+                    params![TEST_GUILD_ID, source, account_type],
                     |row| row.get(0),
                 )
                 .expect("count ledger rows")
@@ -2979,7 +2979,7 @@ mod tests {
                 );
             }
             assert_eq!(fixture.balance(100, TEST_GUILD_ID), 980);
-            assert_eq!(fixture.ledger_count("pet"), 1);
+            assert_eq!(fixture.ledger_count("pet", "player"), 1);
             let count: i64 = fixture
                 .connection()
                 .query_row("SELECT COUNT(*) FROM pets", [], |row| row.get(0))
@@ -3047,7 +3047,14 @@ mod tests {
             assert_eq!(pet.evolution_started_at, Some(pet.hatched_at));
             assert_eq!(pet.evolution_due_at, Some(pet.hatched_at + 7 * DAY));
             assert_eq!(fixture.balance(100, TEST_GUILD_ID), 980);
-            assert_eq!(fixture.ledger_count("pet"), 1);
+            assert_eq!(
+                fixture
+                    .repository
+                    .get_nonprofit_balance(Some(TEST_GUILD_ID))
+                    .unwrap(),
+                20
+            );
+            assert_eq!(fixture.ledger_count("pet", "player"), 1);
         }
 
         #[test]
@@ -3095,7 +3102,7 @@ mod tests {
             assert!(!stabled.is_active);
             assert_eq!(stabled.stabled_at, Some(NOW));
             assert_eq!(fixture.balance(100, TEST_GUILD_ID), 960);
-            assert_eq!(fixture.ledger_count("pet"), 2);
+            assert_eq!(fixture.ledger_count("pet", "player"), 2);
         }
 
         #[test]
@@ -3379,7 +3386,7 @@ mod tests {
             assert_eq!(upgraded.egg_tier, "gilded");
             assert_eq!(upgraded.adopt_fee, 250);
             assert_eq!(fixture.balance(100, TEST_GUILD_ID), 750);
-            assert_eq!(fixture.ledger_count("pet"), 2);
+            assert_eq!(fixture.ledger_count("pet", "player"), 2);
         }
 
         #[test]
@@ -4704,7 +4711,8 @@ mod tests {
                     .is_refund_window_paid(Some(TEST_GUILD_ID), WEEK)
                     .unwrap()
             );
-            assert_eq!(fixture.ledger_count("pet_refund"), 2);
+            assert_eq!(fixture.ledger_count("pet_refund", "nonprofit"), 1);
+            assert_eq!(fixture.ledger_count("pet_refund", "player"), 1);
         }
 
         #[test]
@@ -4764,7 +4772,7 @@ mod tests {
                 .repository
                 .pay_refunds_atomic(Some(TEST_GUILD_ID), WEEK, &[(100, 40)], NOW, None)
                 .unwrap();
-            assert!(fixture.ledger_count("pet_refund") > 0);
+            assert_eq!(fixture.ledger_count("pet_refund", "nonprofit"), 1);
         }
 
         #[test]
@@ -4939,6 +4947,6 @@ mod tests {
             1
         );
         assert_eq!(fixture.balance(100, TEST_GUILD_ID), 960);
-        assert_eq!(fixture.ledger_count("pet"), 2);
+        assert_eq!(fixture.ledger_count("pet", "player"), 2);
     }
 }

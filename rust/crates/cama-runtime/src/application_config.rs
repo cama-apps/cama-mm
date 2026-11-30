@@ -104,7 +104,6 @@ pub struct Values {
     pub double_or_nothing_cooldown_seconds: i64,
     pub economy_events_enabled: bool,
     pub economy_event_lookback_days: i64,
-    pub economy_event_max_reserve_burn_pct: f64,
     pub economy_event_max_wallet_burn_pct: f64,
     pub economy_event_trigger_hour_local: i64,
     pub economy_event_wake_seconds: i64,
@@ -444,8 +443,6 @@ impl ApplicationConfig {
                     .i64("DOUBLE_OR_NOTHING_COOLDOWN_SECONDS", 2592000),
                 economy_events_enabled: p.bool("ECONOMY_EVENTS_ENABLED", true),
                 economy_event_lookback_days: p.i64("ECONOMY_EVENT_LOOKBACK_DAYS", 7),
-                economy_event_max_reserve_burn_pct: p
-                    .f64("ECONOMY_EVENT_MAX_RESERVE_BURN_PCT", 0.03),
                 economy_event_max_wallet_burn_pct: p
                     .f64("ECONOMY_EVENT_MAX_WALLET_BURN_PCT", 0.0025),
                 economy_event_trigger_hour_local: p.i64("ECONOMY_EVENT_TRIGGER_HOUR_LOCAL", 10),
@@ -1070,13 +1067,19 @@ mod tests {
     #[test]
     fn configuration_catalog_entries_are_unique() {
         let catalog = config_py_env_keys().collect::<BTreeSet<_>>();
-        assert_eq!(catalog.len(), 158, "catalog entries must remain unique");
+        assert_eq!(catalog.len(), 157);
+        assert_eq!(
+            catalog.len(),
+            config_py_env_keys().count(),
+            "catalog entries must remain unique"
+        );
     }
 
     #[test]
     fn retired_unread_settings_are_not_captured_and_do_not_break_old_env_files() {
         const RETIRED_ENV_KEYS: &[&str] = &[
             "BET_UNDERDOG_PING_RATIO",
+            "ECONOMY_EVENT_MAX_RESERVE_BURN_PCT",
             "ENRICHMENT_MIN_PLAYER_MATCH",
             "EXCLUSION_PENALTY_WEIGHT",
             "LIGHTNING_BOLT_PCT_MAX",

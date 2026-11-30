@@ -292,6 +292,7 @@ dependencies = [
  "cama-app-match",
  "cama-app-platform",
  "cama-db",
+ "cama-db-core",
  "cama-domain",
  "chrono",
  "chrono-tz",

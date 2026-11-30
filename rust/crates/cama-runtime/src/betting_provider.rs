@@ -37,6 +37,7 @@ use cama_db::betting_service_repository::{
 use cama_db::core_repositories::{MatchRepository, PlayerRepository};
 use cama_db::disbursement::{
     DISBURSE_METHODS, DisbursementProposal, DisbursementRepository, DisbursementVote,
+    MINIMUM_PROPOSAL_BALANCE,
 };
 use cama_db::dota_bet_seed_repository::{BettingMode, BettingTeam, SeedSplit};
 use cama_db::gambling_stats_repository::{GamblingStatsRepository, GamblingStatsService};
@@ -792,7 +793,6 @@ pub struct BettingRuntimeConfig {
     pub economy_normal_annual_rate: f64,
     pub economy_inflation_ceiling: f64,
     pub economy_event_lookback_days: i64,
-    pub economy_event_max_reserve_burn_pct: f64,
     pub economy_event_max_wallet_burn_pct: f64,
     pub economy_event_trigger_hour_local: u8,
     pub neon_degen_enabled: bool,
@@ -849,7 +849,6 @@ impl BettingRuntimeConfig {
             economy_normal_annual_rate: values.economy_normal_annual_rate,
             economy_inflation_ceiling: values.economy_inflation_ceiling,
             economy_event_lookback_days: values.economy_event_lookback_days,
-            economy_event_max_reserve_burn_pct: values.economy_event_max_reserve_burn_pct,
             economy_event_max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
             economy_event_trigger_hour_local: u8::try_from(
                 values.economy_event_trigger_hour_local.clamp(0, 23),
@@ -872,7 +871,6 @@ fn economy_event_config(config: &BettingRuntimeConfig) -> EconomyEventConfig {
         normal_annual_rate: config.economy_normal_annual_rate,
         inflation_ceiling: config.economy_inflation_ceiling,
         lookback_days: config.economy_event_lookback_days,
-        max_reserve_burn_pct: config.economy_event_max_reserve_burn_pct,
         max_wallet_burn_pct: config.economy_event_max_wallet_burn_pct,
         trigger_hour_local: config.economy_event_trigger_hour_local,
     }
@@ -2189,6 +2187,13 @@ impl BettingInteractionHandler {
                 .ok_or_else(|| GUILD_ONLY_MESSAGE.to_owned())?;
             let user_id = signed_id(user_id, "user")?;
             let method = method.trim().to_owned();
+            if method == "burn" {
+                return respond_ephemeral(
+                    &responder,
+                    "Burn is no longer available. Choose Cancel to return the funds to the reserve.",
+                )
+                .await;
+            }
             if !DISBURSE_METHODS.contains(&method.as_str()) {
                 return respond_ephemeral(&responder, "That Reserve vote is not available.").await;
             }
@@ -3940,7 +3945,7 @@ impl BettingInteractionHandler {
                 let _ = charge_wrong_channel(&self.database_path, user_id, guild_id).await;
                 return respond_ephemeral(
                     responder,
-                    "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.",
+                    "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.",
                 )
                 .await;
             };
@@ -3950,7 +3955,7 @@ impl BettingInteractionHandler {
                 let _ = charge_wrong_channel(&self.database_path, user_id, guild_id).await;
                 return respond_ephemeral(
                     responder,
-                    "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.",
+                    "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.",
                 )
                 .await;
             }
@@ -4943,24 +4948,17 @@ impl BettingInteractionHandler {
         let (total, active, last) = snapshot;
         let reserved = active.as_ref().map_or(0, |proposal| proposal.fund_amount);
         let effective_total = total.saturating_add(reserved);
-        let status = if effective_total >= self.config.disburse_min_fund {
-            if reserved > 0 {
-                format!("Proposal active ({reserved} reserved)")
-            } else {
-                format!(
-                    "Ready for allocation! (min: {})",
-                    self.config.disburse_min_fund
-                )
-            }
+        let minimum = self.config.disburse_min_fund.max(MINIMUM_PROPOSAL_BALANCE);
+        let status = if active.is_some() {
+            format!("Proposal active ({reserved} reserved)")
+        } else if total >= minimum {
+            format!("Ready for allocation! (min: {minimum})")
         } else {
-            format!(
-                "Collecting... ({effective_total}/{}) needed",
-                self.config.disburse_min_fund
-            )
+            format!("Collecting... ({total}/{minimum}) needed")
         };
         let mut embed = InteractionEmbed::titled("🏛️ Jopacoin Reserve")
             .description(
-                "The reserve is the server operations budget. Fees, fines, and economy sinks collect here before Tax Men allocate the budget.\n\n*A public balance sheet for server business.*",
+                "The reserve is the server operations budget. It collects fees, fines, and economy sinks. New disbursement votes lock 90% of the available budget, rounded down. The rest stays available for reserve-funded payouts.",
             )
             .color(0xE9_1E_63)
             .field("Available Budget", format!("**{total}** {JOPACOIN_EMOTE}"), reserved == 0)
@@ -5642,7 +5640,7 @@ impl BettingInteractionHandler {
                         ),
                     })
                 }
-                "burn" | "next_match_pot" => {
+                "next_match_pot" => {
                     let amount = repository
                         .complete_reserve_allocation_atomic(
                             Some(guild_id),
@@ -5651,17 +5649,14 @@ impl BettingInteractionHandler {
                             require_quorum,
                         )
                         .map_err(|error| error.to_string())?;
-                    let message = if method == "burn" {
-                        format!("{amount} Jopacoin removed from circulation.")
-                    } else {
-                        format!("{amount} Jopacoin queued for the next match betting pot.")
-                    };
                     Ok(DisbursementExecution {
                         method: method.to_owned(),
                         total_disbursed: amount,
                         distributions: Vec::new(),
                         cancelled: false,
-                        message: Some(message),
+                        message: Some(format!(
+                            "{amount} Jopacoin queued for the next match betting pot."
+                        )),
                     })
                 }
                 _ => {
@@ -5918,7 +5913,11 @@ fn disbursement_votes_response(state: &PendingDisburseVotes) -> InteractionRespo
                 format!(
                     "• {} → {}",
                     state.voter_names.resolve(vote.discord_id),
-                    disburse_method_label(&vote.vote_method)
+                    if vote.vote_method == "burn" {
+                        "Burn (counts as Cancel)"
+                    } else {
+                        disburse_method_label(&vote.vote_method)
+                    }
                 )
             })
             .collect::<Vec<_>>()
@@ -6013,12 +6012,12 @@ fn disburse_method_details(method: &str) -> (&str, &str, &str) {
         "stimulus" => (
             "💸",
             "Stimulus",
-            "Splits the reserve among non-debtors outside the three richest.",
+            "Splits the locked funds among non-debtors outside the three richest.",
         ),
         "lottery" => (
             "🎲",
             "Lottery",
-            "One randomly selected registered player wins the entire reserve.",
+            "One randomly selected registered player wins the locked funds.",
         ),
         "social_security" => (
             "👴",
@@ -6028,18 +6027,18 @@ fn disburse_method_details(method: &str) -> (&str, &str, &str) {
         "richest" => (
             "💎",
             "Richest",
-            "Gives the entire reserve to the player with the highest balance.",
+            "Gives the locked funds to the player with the highest balance.",
         ),
-        "burn" => ("🔥", "Burn", "Removes the entire reserve from circulation."),
+        "burn" => ("🔥", "Burn", "Removed the locked funds from circulation."),
         "next_match_pot" => (
             "🎰",
             "Next Match Pot",
-            "Moves the entire reserve into the next match's betting pot.",
+            "Moves the locked funds into the next match's betting pot.",
         ),
         "cancel" => (
             "↩️",
             "Cancel",
-            "Ends the vote and returns all locked funds to the reserve.",
+            "Ends the vote and returns all locked funds to the reserve. Earlier Burn votes count as Cancel.",
         ),
         _ => ("🗳️", method, "Custom reserve allocation option."),
     }
@@ -6102,7 +6101,7 @@ fn disbursement_proposal_response_with_disabled_buttons_impl(
         "✅ Quorum reached — allocation begins with this ballot.".to_owned()
     } else {
         format!(
-            "{} more {} needed to decide the reserve's destination.",
+            "{} more {} needed to decide where the locked funds go.",
             remaining,
             if remaining == 1 { "vote" } else { "votes" }
         )
@@ -6114,7 +6113,7 @@ fn disbursement_proposal_response_with_disabled_buttons_impl(
                 methods
                     .iter()
                     .map(|method| {
-                        let style = if *method == "cancel" || *method == "burn" {
+                        let style = if *method == "cancel" {
                             InteractionButtonStyle::Danger
                         } else if *method == "next_match_pot" {
                             InteractionButtonStyle::Success

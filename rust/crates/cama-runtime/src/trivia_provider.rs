@@ -22,6 +22,7 @@ use cama_app::trivia_image_cache::{
     production_trivia_cache_path,
 };
 use cama_app::trivia_questions::{TriviaCatalog, TriviaQuestion, TriviaRandom, generate_question};
+use cama_db::core_repositories::PlayerRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
@@ -49,7 +50,7 @@ use crate::{ApplicationConfig, ReminderHooks};
 
 const COMPONENT_PREFIX: &str = "trivia_";
 const CACHE_OBSERVER_NAME: &str = "trivia-image-cache";
-const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.";
+const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
 const JOPACOIN_EMOTE: &str = "<:jopacoin:954159801049440297>";
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
 const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
@@ -184,6 +185,7 @@ impl TriviaRegistrationProvider {
         let state = Arc::new(TriviaRuntimeState {
             player_names: Arc::new(DiscordIdPlayerNameResolver),
             trivia: TriviaCommandsRepository::new(&database_path),
+            players: PlayerRepository::new(&database_path),
             mana: ManaRepository::new(&database_path),
             pets: PetEvolutionRepository::new(&database_path),
             economy_events: SqliteEconomyEventService::new(&database_path, economy_config),
@@ -296,6 +298,7 @@ impl TriviaRuntimeConfig {
 struct TriviaRuntimeState {
     player_names: Arc<dyn GuildPlayerNameResolver>,
     trivia: TriviaCommandsRepository,
+    players: PlayerRepository,
     mana: ManaRepository,
     pets: PetEvolutionRepository,
     economy_events: SqliteEconomyEventService,
@@ -1152,10 +1155,11 @@ impl TriviaRuntimeState {
         if allowed {
             return Ok(true);
         }
-        let trivia = self.trivia.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || trivia.adjust_balance(user_id, Some(guild_id), -1))
-                .await;
+        let players = self.players.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            players.collect_channel_penalty(user_id, guild_id, "trivia")
+        })
+        .await;
         followup_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
         Ok(false)
     }

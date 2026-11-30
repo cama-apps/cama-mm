@@ -4587,6 +4587,17 @@ fn forfeiting_an_escrowed_pause_moves_no_more_money() {
     clear_prep_and_set_balance(&database, 100);
     paused_regular_duel(&database, 40);
     assert_eq!(player_balance(&database), 60);
+    let reserve = || {
+        Connection::open(database.path())
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(reserve(), 0);
     // A replacement Fight abandons the paused duel.
     let replacement = pinnacle_runtime(&database)
         .start_regular(
@@ -4597,7 +4608,8 @@ fn forfeiting_an_escrowed_pause_moves_no_more_money() {
         )
         .expect("replacement fight");
     assert_eq!(replacement.abandoned_wager_forfeit, 40);
-    assert_eq!(player_balance(&database), 60, "the forfeit moves nothing");
+    assert_eq!(player_balance(&database), 60);
+    assert_eq!(reserve(), 40);
 }
 
 #[test]

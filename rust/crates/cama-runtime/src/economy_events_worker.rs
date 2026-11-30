@@ -51,7 +51,6 @@ impl EconomyEventsWorkerConfig {
                 normal_annual_rate: values.economy_normal_annual_rate,
                 inflation_ceiling: values.economy_inflation_ceiling,
                 lookback_days: values.economy_event_lookback_days,
-                max_reserve_burn_pct: values.economy_event_max_reserve_burn_pct,
                 max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
                 trigger_hour_local: u8::try_from(
                     values.economy_event_trigger_hour_local.clamp(0, 23),
@@ -115,6 +114,7 @@ impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
                 reserve_release_jc: event.effects.reserve_release_jc,
                 wallet_burn_rate: event.effects.wallet_burn_rate,
                 wallet_burn_jc: event.effects.wallet_burn_jc,
+                wallet_collection_jc: event.effects.wallet_collection_jc,
                 reserve_voting_disabled: event.effects.reserve_voting_disabled
                     || (event.direction.as_str() == "deflationary" && event.severity >= 3),
             },

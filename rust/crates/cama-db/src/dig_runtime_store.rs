@@ -8,7 +8,7 @@
 //! serves both the in-transaction (`*_in`-style) and standalone paths.
 
 use cama_domain::pet::PetDigWorkClaim;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// A single migrated inventory row needed by the Dig application aggregate.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -223,32 +223,43 @@ pub fn player_exists(
 
 /// Unconditional wallet debit used by the channel-admission penalty.
 pub fn debit_player_balance(
-    connection: &Connection,
+    transaction: &Transaction<'_>,
     amount: i64,
     discord_id: i64,
     guild_id: i64,
 ) -> Result<usize, rusqlite::Error> {
-    connection.execute(
+    let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
                 updated_at=CURRENT_TIMESTAMP
          WHERE discord_id=?2 AND guild_id=?3",
         params![amount, discord_id, guild_id],
-    )
+    )?;
+    if changed == 1 && amount > 0 {
+        cama_db_core::credit_nonprofit(transaction, guild_id, amount)?;
+    }
+    Ok(changed)
 }
 
-/// Wallet CAS keyed on the coalesced stored balance.
+/// Apply a Dig reward, cost or withholding, and send any collected JC to the reserve.
 pub fn update_player_balance_coalesce_cas(
-    connection: &Connection,
+    transaction: &Transaction<'_>,
     new_balance: i64,
     discord_id: i64,
     guild_id: i64,
     expected_balance: i64,
 ) -> Result<usize, rusqlite::Error> {
-    connection.execute(
+    let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
          WHERE discord_id=?2 AND guild_id=?3 AND COALESCE(jopacoin_balance,0)=?4",
         params![new_balance, discord_id, guild_id, expected_balance],
-    )
+    )?;
+    if changed == 1 && new_balance < expected_balance {
+        let collected = expected_balance.checked_sub(new_balance).ok_or(
+            rusqlite::Error::IntegralValueOutOfRange(0, expected_balance),
+        )?;
+        cama_db_core::credit_nonprofit(transaction, guild_id, collected)?;
+    }
+    Ok(changed)
 }
 
 // ---------------------------------------------------------------------------

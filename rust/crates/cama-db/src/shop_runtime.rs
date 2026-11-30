@@ -408,9 +408,13 @@ impl ShopRuntimeRepository {
                AND COALESCE(jopacoin_balance,0)>=?1
                AND ({column} IS NULL OR {column}<=?5)"
         );
-        let changed = transaction.execute(&sql, params![cost, now, discord_id, guild_id, cutoff]);
+        let changed =
+            transaction.execute(&sql, params![cost, now, discord_id, guild_id, cutoff])?;
+        if changed == 1 {
+            cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        }
         clear_ledger_context(&transaction)?;
-        if changed? == 1 {
+        if changed == 1 {
             update_lowest_balance(&transaction, discord_id, guild_id)?;
             let balance = player_balance(&transaction, discord_id, guild_id)?;
             transaction.commit()?;
@@ -525,6 +529,8 @@ impl ShopRuntimeRepository {
             params![after, request.now, request.discord_id, request.guild_id],
         )?;
         update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
+        let collected = if request.won { request.cost } else { balance };
+        cama_db_core::credit_nonprofit(&transaction, request.guild_id, collected)?;
         transaction.execute(
             "INSERT INTO double_or_nothing_spins
                  (guild_id,discord_id,cost,balance_before,balance_after,won,spin_time)

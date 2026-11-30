@@ -53,7 +53,6 @@ pub struct EventTemplate {
     pub bet_step: f64,
     pub prediction_payout_step: f64,
     pub spread_step: i32,
-    pub reserve_burn_step: f64,
     pub reserve_release_step: f64,
     pub wallet_burn_step: f64,
 }
@@ -81,7 +80,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.015,
         prediction_payout_step: -0.005,
         spread_step: 1,
-        reserve_burn_step: 0.004,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -97,7 +95,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.02,
         prediction_payout_step: -0.008,
         spread_step: 2,
-        reserve_burn_step: 0.003,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -113,7 +110,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.025,
         prediction_payout_step: -0.01,
         spread_step: 1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -129,7 +125,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.015,
         prediction_payout_step: -0.005,
         spread_step: 1,
-        reserve_burn_step: 0.002,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -145,7 +140,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.035,
         prediction_payout_step: -0.012,
         spread_step: 1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -161,7 +155,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.01,
         prediction_payout_step: 0.0,
         spread_step: 2,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -177,7 +170,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: -0.01,
         prediction_payout_step: -0.005,
         spread_step: 1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0005,
     },
@@ -193,7 +185,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.0,
         prediction_payout_step: 0.0,
         spread_step: 2,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -209,7 +200,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.0,
         prediction_payout_step: 0.0,
         spread_step: 1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -225,7 +215,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.0,
         prediction_payout_step: 0.0,
         spread_step: 0,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.002,
         wallet_burn_step: 0.0,
     },
@@ -241,7 +230,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.015,
         prediction_payout_step: 0.005,
         spread_step: -1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.004,
         wallet_burn_step: 0.0,
     },
@@ -257,7 +245,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.01,
         prediction_payout_step: 0.004,
         spread_step: -1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -273,7 +260,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.015,
         prediction_payout_step: 0.006,
         spread_step: -1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -289,7 +275,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.02,
         prediction_payout_step: 0.005,
         spread_step: -1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.0,
         wallet_burn_step: 0.0,
     },
@@ -305,7 +290,6 @@ pub const EVENT_CATALOG: [EventTemplate; 15] = [
         bet_step: 0.02,
         prediction_payout_step: 0.008,
         spread_step: -1,
-        reserve_burn_step: 0.0,
         reserve_release_step: 0.006,
         wallet_burn_step: 0.0,
     },
@@ -324,6 +308,7 @@ pub struct EconomyEventEffects {
     pub reserve_release_jc: i64,
     pub wallet_burn_rate: f64,
     pub wallet_burn_jc: i64,
+    pub wallet_collection_jc: i64,
     pub reserve_voting_disabled: bool,
 }
 
@@ -349,6 +334,7 @@ impl Default for EconomyEventEffects {
             reserve_release_jc: 0,
             wallet_burn_rate: 0.0,
             wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
             reserve_voting_disabled: false,
         }
     }
@@ -367,6 +353,7 @@ pub struct PersistedEconomyEventEffects {
     pub reserve_release_jc: Option<i64>,
     pub wallet_burn_rate: Option<f64>,
     pub wallet_burn_jc: Option<i64>,
+    pub wallet_collection_jc: Option<i64>,
     pub reserve_voting_disabled: Option<bool>,
 }
 
@@ -387,6 +374,7 @@ impl EconomyEventEffects {
             reserve_release_jc: raw.reserve_release_jc.unwrap_or(0),
             wallet_burn_rate: raw.wallet_burn_rate.unwrap_or(0.0),
             wallet_burn_jc: raw.wallet_burn_jc.unwrap_or(0),
+            wallet_collection_jc: raw.wallet_collection_jc.unwrap_or(0),
             reserve_voting_disabled: raw.reserve_voting_disabled.unwrap_or(false),
         }
     }
@@ -1166,11 +1154,11 @@ impl EconomyPort for MemoryEconomy {
         let cutoff = now - days * SECONDS_PER_DAY;
         let state = self.lock()?;
         let mut result = SurfaceVolumes::default();
-        for entry in state
-            .ledger
-            .iter()
-            .filter(|entry| entry.guild_id == guild_id && entry.created_at >= cutoff)
-        {
+        for entry in state.ledger.iter().filter(|entry| {
+            entry.guild_id == guild_id
+                && entry.created_at >= cutoff
+                && matches!(entry.account, LedgerAccount::Player(_))
+        }) {
             let credits = entry.delta.max(0) as f64 / days as f64;
             let debits = (-entry.delta).max(0) as f64 / days as f64;
             match entry.source.as_str() {
@@ -1315,19 +1303,7 @@ impl EconomyPort for MemoryEconomy {
         let mut effects = event.effects.clone();
         let mut new_entries = Vec::new();
         let guild = state.guilds.entry(guild_id).or_default();
-        let reserve_burn = effects.reserve_burn_jc.max(0).min(guild.reserve_available);
-        if reserve_burn > 0 {
-            guild.reserve_available -= reserve_burn;
-            new_entries.push(LedgerEntry {
-                guild_id,
-                account: LedgerAccount::Nonprofit,
-                delta: -reserve_burn,
-                source: "economy_event".into(),
-                created_at: event.created_at,
-            });
-        }
-
-        let mut wallet_burn = 0;
+        let mut collected = 0;
         let wallet_burn_rate = effects.wallet_burn_rate.max(0.0);
         if wallet_burn_rate > 0.0 {
             for (player_id, balance) in &mut guild.players {
@@ -1337,7 +1313,7 @@ impl EconomyPort for MemoryEconomy {
                 let debit = (*balance as f64 * wallet_burn_rate) as i64;
                 if debit > 0 {
                     *balance -= debit;
-                    wallet_burn += debit;
+                    collected += debit;
                     new_entries.push(LedgerEntry {
                         guild_id,
                         account: LedgerAccount::Player(*player_id),
@@ -1349,6 +1325,16 @@ impl EconomyPort for MemoryEconomy {
             }
         }
 
+        if collected > 0 {
+            guild.reserve_available += collected;
+            new_entries.push(LedgerEntry {
+                guild_id,
+                account: LedgerAccount::Nonprofit,
+                delta: collected,
+                source: "economy_event".into(),
+                created_at: event.created_at,
+            });
+        }
         let requested_release = effects.reserve_release_jc.max(0);
         let reserve_release = requested_release.min(guild.reserve_available);
         let mut released = 0;
@@ -1381,12 +1367,13 @@ impl EconomyPort for MemoryEconomy {
             }
         }
 
-        effects.reserve_burn_jc = reserve_burn;
-        effects.wallet_burn_jc = wallet_burn;
+        effects.reserve_burn_jc = 0;
+        effects.wallet_burn_jc = 0;
+        effects.wallet_collection_jc = collected;
         effects.reserve_release_jc = released;
         let applied = AppliedEvent {
             effects,
-            direct_effect_jc: -reserve_burn - wallet_burn,
+            direct_effect_jc: 0,
         };
         state.ledger.extend(new_entries);
         state
@@ -1402,7 +1389,6 @@ pub struct EconomyEventConfig {
     pub normal_annual_rate: f64,
     pub inflation_ceiling: f64,
     pub lookback_days: i64,
-    pub max_reserve_burn_pct: f64,
     pub max_wallet_burn_pct: f64,
     pub trigger_hour_local: u8,
 }
@@ -1414,7 +1400,6 @@ impl Default for EconomyEventConfig {
             normal_annual_rate: 0.02,
             inflation_ceiling: 0.10,
             lookback_days: 7,
-            max_reserve_burn_pct: 0.03,
             max_wallet_burn_pct: 0.0025,
             trigger_hour_local: 10,
         }
@@ -1429,7 +1414,6 @@ impl EconomyEventConfig {
             .max(-0.99)
             .min(self.inflation_ceiling);
         self.lookback_days = self.lookback_days.max(1);
-        self.max_reserve_burn_pct = self.max_reserve_burn_pct.clamp(0.0, 1.0);
         self.max_wallet_burn_pct = self.max_wallet_burn_pct.clamp(0.0, 0.05);
         self.trigger_hour_local = self.trigger_hour_local.min(23);
         self
@@ -1645,7 +1629,7 @@ where
             .filter(|template| template.direction == direction)
             .map(|template| {
                 let effects = self.effects_for(template, severity, &before);
-                let expected = Self::estimate_effect(&effects, &volumes, &before);
+                let expected = Self::estimate_effect(&effects, &volumes);
                 Candidate {
                     distance: required_effect.abs_diff(expected),
                     template,
@@ -1769,9 +1753,6 @@ where
         let multiplier =
             |step: f64, low: f64, high: f64| round_to((1.0 + step * intensity).clamp(low, high), 4);
         let available = balance_sheet.reserve_available.max(0);
-        let burn_pct = (template.reserve_burn_step * intensity)
-            .max(0.0)
-            .min(self.config.max_reserve_burn_pct);
         let wallet_burn_rate = (template.wallet_burn_step * intensity)
             .max(0.0)
             .min(self.config.max_wallet_burn_pct);
@@ -1785,29 +1766,22 @@ where
             prediction_depth_multiplier: 1.0,
             prediction_spread_ticks_delta: (f64::from(template.spread_step) * intensity)
                 .round_ties_even() as i32,
-            reserve_burn_jc: (available as f64 * burn_pct) as i64,
+            reserve_burn_jc: 0,
             reserve_release_jc: (available as f64 * release_pct) as i64,
             wallet_burn_rate: round_to(wallet_burn_rate, 6),
             wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
             reserve_voting_disabled: template.direction == Direction::Deflationary && severity >= 3,
         }
     }
 
     #[must_use]
-    pub fn estimate_effect(
-        effects: &EconomyEventEffects,
-        volumes: &SurfaceVolumes,
-        balance_sheet: &BalanceSheet,
-    ) -> i64 {
+    pub fn estimate_effect(effects: &EconomyEventEffects, volumes: &SurfaceVolumes) -> i64 {
         let mut expected = 0.0;
         expected += volumes.reward_credits * (effects.reward_multiplier - 1.0);
         expected += volumes.gamba_credits * (effects.gamba_win_multiplier - 1.0);
-        expected -= 0.25 * volumes.gamba_debits * (effects.gamba_loss_multiplier - 1.0);
         expected += volumes.bet_payouts * (effects.bet_payout_multiplier - 1.0);
         expected += volumes.prediction_payouts * (effects.prediction_payout_multiplier - 1.0);
-        expected -= effects.reserve_burn_jc as f64;
-        expected -=
-            (balance_sheet.positive_wallets as f64 * effects.wallet_burn_rate) as i64 as f64;
         expected.round_ties_even() as i64
     }
 
@@ -1820,12 +1794,6 @@ where
         observed_daily_flow: i64,
     ) -> String {
         let mut lines = vec![template.flavor.to_owned()];
-        if effects.reserve_burn_jc != 0 {
-            lines.push(format!(
-                "The uncommitted Jopa Reserve loses **{} JC**.",
-                format_grouped(effects.reserve_burn_jc)
-            ));
-        }
         if effects.reserve_release_jc != 0 {
             lines.push(format!(
                 "The Jopa Reserve releases **{} JC**.",
@@ -1834,7 +1802,7 @@ where
         }
         if effects.wallet_burn_rate != 0.0 {
             lines.push(format!(
-                "Positive wallets lose **{:.2}%**.",
+                "Positive wallets contribute **{:.2}%** to the Jopa Reserve.",
                 effects.wallet_burn_rate * 100.0
             ));
         }

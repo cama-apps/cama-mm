@@ -91,7 +91,6 @@ impl TaxRegistrationProvider {
             normal_annual_rate: values.economy_normal_annual_rate,
             inflation_ceiling: values.economy_inflation_ceiling,
             lookback_days: values.economy_event_lookback_days,
-            max_reserve_burn_pct: values.economy_event_max_reserve_burn_pct,
             max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
             trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
                 .unwrap_or(10),
@@ -1500,6 +1499,7 @@ fn economy_event(event: cama_db::economy_event_repository::EconomyEvent) -> Econ
             reserve_voting_disabled,
             reserve_burn_jc: event.effects.reserve_burn_jc,
             wallet_burn_jc: event.effects.wallet_burn_jc,
+            wallet_collection_jc: event.effects.wallet_collection_jc,
             reserve_release_jc: event.effects.reserve_release_jc,
         },
         forecast_flow_jc: event.forecast_flow_jc,

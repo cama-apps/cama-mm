@@ -198,7 +198,6 @@ fn production_config_consumes_every_application_economy_value_and_gates_spec() {
             ("ECONOMY_EVENT_WAKE_SECONDS", "123"),
             ("ECONOMY_EVENT_TRIGGER_HOUR_LOCAL", "17"),
             ("ECONOMY_EVENT_LOOKBACK_DAYS", "11"),
-            ("ECONOMY_EVENT_MAX_RESERVE_BURN_PCT", "0.07"),
             ("ECONOMY_EVENT_MAX_WALLET_BURN_PCT", "0.009"),
             ("ECONOMY_NORMAL_ANNUAL_RATE", "0.03"),
             ("ECONOMY_INFLATION_CEILING", "0.08"),
@@ -212,7 +211,6 @@ fn production_config_consumes_every_application_economy_value_and_gates_spec() {
     assert_eq!(runtime.wake_interval, Duration::from_secs(123));
     assert_eq!(runtime.event.trigger_hour_local, 17);
     assert_eq!(runtime.event.lookback_days, 11);
-    assert_eq!(runtime.event.max_reserve_burn_pct, 0.07);
     assert_eq!(runtime.event.max_wallet_burn_pct, 0.009);
     assert_eq!(runtime.event.normal_annual_rate, 0.03);
     assert_eq!(runtime.event.inflation_ceiling, 0.08);

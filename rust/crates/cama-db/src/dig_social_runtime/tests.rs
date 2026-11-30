@@ -255,6 +255,16 @@ fn sabotage_trap_branch_can_charge_double_and_clears_everything_atomically() {
     assert_eq!(
         connection
             .query_row(
+                "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        connection
+            .query_row(
                 "SELECT trap_active FROM tunnels WHERE discord_id=?1 AND guild_id=?2",
                 params![TARGET, GUILD],
                 |row| row.get::<_, i64>(0),

@@ -361,7 +361,7 @@ fn test_settle_trivia_reward_withholds_and_tithes_in_one_transaction() {
             |row| row.get(0),
         )
         .expect("reserve credited");
-    assert_eq!(reserve, 3);
+    assert_eq!(reserve, settlement.withheld + settlement.tithe);
 }
 
 #[test]

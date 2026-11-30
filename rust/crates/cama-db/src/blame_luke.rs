@@ -344,6 +344,17 @@ impl BlameLukeRepository {
             "UPDATE app_kv SET value=?1 WHERE guild_id=?2 AND key=?3 AND value=?4",
             params![serde_json::to_string(&operation)?, guild_id, key, raw],
         )?;
+        if updated == 1 {
+            set_ledger_context(
+                &transaction,
+                "blame_luke",
+                operation.user_id,
+                Some(&operation.selected_reason_index.to_string()),
+                "Blame Luke delivery",
+            )?;
+            cama_db_core::credit_nonprofit(&transaction, guild_id, BLAME_LUKE_COST)?;
+            clear_ledger_context(&transaction)?;
+        }
         transaction.commit()?;
         Ok(updated == 1)
     }
@@ -914,6 +925,7 @@ mod tests {
                 .refund_interaction(777)
                 .expect("delivered operation is not refundable")
         );
+        assert_eq!(fixture.connection().query_row("SELECT COALESCE(SUM(total_collected), 0) FROM nonprofit_fund WHERE guild_id=?1", [GUILD], |row| row.get::<_, i64>(0)).unwrap(), BLAME_LUKE_COST);
         assert_eq!(fixture.balance(), 15);
     }
 

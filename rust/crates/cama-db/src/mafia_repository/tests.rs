@@ -22,6 +22,32 @@ fn fixture_template() -> &'static NamedTempFile {
     })
 }
 
+#[test]
+fn wrong_channel_penalty_funds_the_guild_only_for_registered_players() {
+    let fixture = Fixture::new();
+    fixture.seed_player(1, GUILD, 0);
+    assert!(
+        fixture
+            .repository
+            .charge_channel_penalty(Some(GUILD), 1)
+            .unwrap()
+    );
+    assert!(
+        !fixture
+            .repository
+            .charge_channel_penalty(Some(OTHER_GUILD), 1)
+            .unwrap()
+    );
+    assert_eq!(fixture.repository.nonprofit_fund(Some(GUILD)).unwrap(), 1);
+    assert_eq!(
+        fixture
+            .repository
+            .nonprofit_fund(Some(OTHER_GUILD))
+            .unwrap(),
+        0
+    );
+}
+
 struct Fixture {
     database: FastTestDatabase,
     repository: MafiaRepository,

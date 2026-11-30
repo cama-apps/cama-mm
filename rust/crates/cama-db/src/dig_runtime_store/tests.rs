@@ -105,7 +105,8 @@ fn update_tunnel_cas_requires_the_expected_version() {
 #[test]
 fn player_balance_helpers_apply_the_exact_cas_semantics() {
     let database = fixture();
-    let connection = open(&database);
+    let mut db = open(&database);
+    let connection = db.transaction().unwrap();
     assert_eq!(
         player_balance(&connection, USER, GUILD).expect("balance"),
         Some(100)
@@ -127,6 +128,14 @@ fn player_balance_helpers_apply_the_exact_cas_semantics() {
         player_balance(&connection, USER, GUILD).expect("balance"),
         Some(50)
     );
+    let collected = connection
+        .query_row(
+            "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
+            [GUILD],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(collected, 50);
 }
 
 #[test]

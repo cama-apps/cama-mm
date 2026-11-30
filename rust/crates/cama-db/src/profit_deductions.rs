@@ -326,8 +326,14 @@ pub fn debit_profit_deductions(
              WHERE discord_id=?2 AND guild_id=?3",
             params![amount, discord_id, guild_id],
         );
+        let collected = changed.and_then(|count| {
+            if count == 1 {
+                crate::credit_nonprofit(connection, guild_id, amount)?;
+            }
+            Ok(count)
+        });
         let cleared = connection.execute("DELETE FROM economy_ledger_context", []);
-        let changed = changed?;
+        let changed = collected?;
         cleared?;
         if changed != 1 {
             return Ok(false);
@@ -464,7 +470,8 @@ mod tests {
         let connection = Connection::open_in_memory().expect("in-memory database");
         connection
             .execute_batch(
-                "CREATE TABLE players (
+                "CREATE TABLE nonprofit_fund (guild_id INTEGER PRIMARY KEY,total_collected INTEGER,updated_at TIMESTAMP);
+                 CREATE TABLE players (
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL,
                      jopacoin_balance INTEGER,
@@ -732,6 +739,16 @@ mod tests {
             .query_row("SELECT jopacoin_balance FROM players", [], |row| row.get(0))
             .expect("balance");
         assert_eq!(balance, 1000 - 60);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
+                    [GUILD],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            60
+        );
         let mut statement = connection
             .prepare("SELECT source,reason,delta FROM ledger_log ORDER BY rowid")
             .expect("prepare");

@@ -250,29 +250,19 @@ impl SoftAvoidRepository {
         }
 
         set_ledger_context(&transaction, avoider_id, avoided_id, cost, games)?;
-        let debit_result = transaction.execute(
+        let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3
                AND COALESCE(jopacoin_balance, 0) >= ?1",
             params![cost, avoider_id, guild_id],
-        );
-        // Python clears the one-row trigger context in a `finally` block.
-        let clear_result = clear_ledger_context(&transaction);
-        let changed = match debit_result {
-            Ok(changed) => {
-                clear_result?;
-                changed
-            }
-            Err(error) => {
-                let _ = clear_result;
-                return Err(error.into());
-            }
-        };
+        )?;
         if changed == 0 {
             return Err(SoftAvoidRepositoryError::DebitFailed);
         }
+        cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        clear_ledger_context(&transaction)?;
 
         transaction.execute(
             "UPDATE players
@@ -638,7 +628,12 @@ mod tests {
             connection
                 .execute_batch(
                     "PRAGMA journal_mode=WAL;
-                     CREATE TABLE players (
+                     CREATE TABLE nonprofit_fund (
+                    guild_id INTEGER PRIMARY KEY,
+                    total_collected INTEGER DEFAULT 0,
+                    updated_at TIMESTAMP
+                );
+                CREATE TABLE players (
                          discord_id          INTEGER NOT NULL,
                          guild_id            INTEGER NOT NULL DEFAULT 0,
                          discord_username    TEXT NOT NULL,

@@ -719,21 +719,34 @@ impl PlayerRepository {
         if let Some(context) = context {
             install_balance_ledger_context(&transaction, context, None)?;
         }
-        let update = transaction.execute(
-            "UPDATE players
-             SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
-                 lowest_balance_ever = MIN(
-                     COALESCE(lowest_balance_ever,
-                              COALESCE(jopacoin_balance, 0) + ?1),
-                     COALESCE(jopacoin_balance, 0) + ?1),
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![amount, discord_id, guild_id],
-        );
+        let update = add_player_balance(&transaction, discord_id, guild_id, amount);
         if context.is_some() {
             clear_balance_ledger_context(&transaction)?;
         }
         update?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn collect_channel_penalty(
+        &self,
+        discord_id: i64,
+        guild_id: i64,
+        source: &str,
+    ) -> Result<(), CoreRepositoryError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let context = BalanceLedgerContext {
+            source: Some(source.to_owned()),
+            actor_id: Some(discord_id),
+            related_type: Some("wrong_channel_penalty".to_owned()),
+            ..Default::default()
+        };
+        install_balance_ledger_context(&transaction, &context, Some("wrong channel penalty"))?;
+        if add_player_balance(&transaction, discord_id, guild_id, -1)? == 1 {
+            cama_db_core::credit_nonprofit(&transaction, guild_id, 1)?;
+        }
+        clear_balance_ledger_context(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1401,6 +1414,24 @@ fn format_reason(context: &BalanceLedgerContext, suffix: &str) -> String {
         .reason
         .as_deref()
         .map_or_else(|| suffix.to_owned(), |reason| format!("{reason} {suffix}"))
+}
+
+fn add_player_balance(
+    transaction: &Transaction<'_>,
+    discord_id: i64,
+    guild_id: i64,
+    amount: i64,
+) -> rusqlite::Result<usize> {
+    transaction.execute(
+        "UPDATE players
+         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
+             lowest_balance_ever = MIN(
+                 COALESCE(lowest_balance_ever, COALESCE(jopacoin_balance, 0) + ?1),
+                 COALESCE(jopacoin_balance, 0) + ?1),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE discord_id = ?2 AND guild_id = ?3",
+        params![amount, discord_id, guild_id],
+    )
 }
 
 fn install_balance_ledger_context(

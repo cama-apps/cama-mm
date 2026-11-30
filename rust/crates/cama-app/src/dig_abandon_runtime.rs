@@ -32,6 +32,7 @@ struct PendingBossStake {
     paused_duel: Option<DigBossPausedDuelRow>,
     expected_boss_progress: Option<String>,
     balance_delta: i64,
+    escrow_forfeit: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +138,7 @@ impl DigAbandonRuntimeService {
                 }),
                 expected_boss_progress: stake.expected_boss_progress.as_deref(),
                 balance_delta: stake.balance_delta,
+                escrow_forfeit: stake.escrow_forfeit,
             },
         })?;
         match outcome {
@@ -182,6 +184,11 @@ impl DigAbandonRuntimeService {
                 -duel.wager.max(0)
             };
             return Ok(PendingBossStake {
+                escrow_forfeit: if duel.wager_escrowed() {
+                    duel.wager.max(0)
+                } else {
+                    0
+                },
                 paused_duel: Some(duel),
                 expected_boss_progress: None,
                 balance_delta,
@@ -200,6 +207,7 @@ impl DigAbandonRuntimeService {
             return Ok(PendingBossStake {
                 paused_duel: None,
                 balance_delta: carried.wager - carried.wager / 2,
+                escrow_forfeit: carried.wager / 2,
                 expected_boss_progress: Some(snapshot.boss_progress),
             });
         }

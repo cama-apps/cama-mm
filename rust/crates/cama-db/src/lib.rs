@@ -29,6 +29,31 @@ pub use runtime_connection::{RuntimeConnection, RuntimeConnectionReuse, open_run
 #[allow(dead_code)]
 mod test_support;
 
+/// Credit collected JC in the caller's transaction and ledger context.
+pub fn credit_nonprofit(
+    connection: &Connection,
+    guild_id: i64,
+    amount: i64,
+) -> rusqlite::Result<()> {
+    if amount > 0 {
+        let changed = connection.execute(
+            "INSERT INTO nonprofit_fund (guild_id,total_collected,updated_at)
+             VALUES (?1,?2,CURRENT_TIMESTAMP)
+             ON CONFLICT(guild_id) DO UPDATE SET
+               total_collected=COALESCE(nonprofit_fund.total_collected,0)+excluded.total_collected,
+               updated_at=CURRENT_TIMESTAMP
+             WHERE COALESCE(nonprofit_fund.total_collected,0)<=?3",
+            rusqlite::params![guild_id, amount, i64::MAX - amount],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::ToSqlConversionFailure(
+                "nonprofit balance overflow".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The ordered migration contract embedded in the Rust runtime.
 ///
 /// The initial manifest was exported from the retired Python runtime. Rust now
@@ -295,6 +320,24 @@ fn query_string_set(
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn nonprofit_deposits_cannot_overflow_the_integer_balance() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE nonprofit_fund(guild_id INTEGER PRIMARY KEY,total_collected INTEGER,updated_at TEXT)").unwrap();
+        credit_nonprofit(&connection, 7, i64::MAX).unwrap();
+        assert!(credit_nonprofit(&connection, 7, 1).is_err());
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT total_collected FROM nonprofit_fund WHERE guild_id=7",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            i64::MAX
+        );
+    }
 
     fn assert_runtime_connection_reuses_schema_sqlite_configuration() {
         let file = NamedTempFile::new().expect("create runtime connection database");

@@ -732,10 +732,7 @@ impl ManashopRepository {
                 None,
             )?;
         }
-        if transaction.execute(
-            "UPDATE manashop_purchases SET status='completed',updated_at=?1 WHERE purchase_id=?2 AND status='pending'",
-            params![now, purchase_id],
-        )? != 1 {
+        if !complete_purchase_in(&transaction, purchase_id, "pending", now, rebate)? {
             return Err(ManashopRepositoryError::StateChanged("purchase completion"));
         }
         transaction.commit()?;
@@ -747,7 +744,15 @@ impl ManashopRepository {
         purchase_id: &str,
         now: i64,
     ) -> Result<bool, ManashopRepositoryError> {
-        self.update_purchase_status(purchase_id, "pending", "applying", now)
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE manashop_purchases SET status='applying',updated_at=?1
+             WHERE purchase_id=?2 AND status='pending'",
+            params![now, purchase_id],
+        )?;
+        transaction.commit()?;
+        Ok(changed == 1)
     }
 
     pub fn complete_item_purchase_atomic(
@@ -755,25 +760,11 @@ impl ManashopRepository {
         purchase_id: &str,
         now: i64,
     ) -> Result<bool, ManashopRepositoryError> {
-        self.update_purchase_status(purchase_id, "applying", "completed", now)
-    }
-
-    fn update_purchase_status(
-        &self,
-        purchase_id: &str,
-        from: &str,
-        to: &str,
-        now: i64,
-    ) -> Result<bool, ManashopRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE manashop_purchases SET status = ?1, updated_at = ?2
-             WHERE purchase_id = ?3 AND status = ?4",
-            params![to, now, purchase_id, from],
-        )?;
+        let changed = complete_purchase_in(&transaction, purchase_id, "applying", now, 0)?;
         transaction.commit()?;
-        Ok(changed == 1)
+        Ok(changed)
     }
 
     pub fn refund_item_purchase_atomic(
@@ -1633,6 +1624,41 @@ fn grant_dark_bargain_in(
         return Err(ManashopRepositoryError::StateChanged("dark bargain player"));
     }
     Ok(buff_id)
+}
+
+/// A delivered purchase pays the reserve once. Until completion its price remains refundable.
+fn complete_purchase_in(
+    transaction: &Transaction<'_>,
+    purchase_id: &str,
+    previous_status: &str,
+    now: i64,
+    rebate: i64,
+) -> rusqlite::Result<bool> {
+    let completed = transaction
+        .query_row(
+            "UPDATE manashop_purchases SET status='completed',updated_at=?1
+         WHERE purchase_id=?2 AND status=?3 RETURNING guild_id,discord_id,cost",
+            params![now, purchase_id, previous_status],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((guild_id, buyer_id, cost)) = completed else {
+        return Ok(false);
+    };
+    transaction.execute(
+        "INSERT OR REPLACE INTO economy_ledger_context (id,source,actor_id,related_type,related_id,reason)
+         VALUES(1,'manashop',?1,'purchase',?2,'completed mana purchase')",
+        params![buyer_id, purchase_id],
+    )?;
+    cama_db_core::credit_nonprofit(transaction, guild_id, cost - rebate)?;
+    clear_ledger_context(transaction)?;
+    Ok(true)
 }
 
 fn map_purchase(row: &rusqlite::Row<'_>) -> Result<PurchaseRecord, rusqlite::Error> {

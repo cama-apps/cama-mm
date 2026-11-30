@@ -9,7 +9,12 @@ fn test_dig_trivia_persists_its_economy_ledger_context() {
     let connection = Connection::open(database.path()).expect("fixture connection");
     connection
         .execute_batch(
-            "CREATE TABLE players (
+            "CREATE TABLE nonprofit_fund (
+                    guild_id INTEGER PRIMARY KEY,
+                    total_collected INTEGER DEFAULT 0,
+                    updated_at TIMESTAMP
+                );
+                CREATE TABLE players (
                  discord_id INTEGER NOT NULL,
                  guild_id INTEGER NOT NULL DEFAULT 0,
                  discord_username TEXT,

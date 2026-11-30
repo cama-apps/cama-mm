@@ -1273,6 +1273,15 @@ async fn trivia_defers_before_the_gamba_lookup_and_penalty() {
     assert!(followups[0].ephemeral);
     assert_eq!(followups[0].content, WRONG_CHANNEL_MESSAGE);
     assert_eq!(fixture.balance(), 2);
+    let reserve = fixture
+        .connection()
+        .query_row(
+            "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
+            [FLOW_GUILD],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(reserve, 1);
 }
 
 #[tokio::test]

@@ -178,6 +178,7 @@ impl Fixture {
                 "#,
             )
             .expect("create Python-compatible disposable schema");
+        crate::test_support::install_nonprofit_schema(&connection);
         drop(connection);
         let repository = PetEatingRepository::new(file.path());
         Self { file, repository }

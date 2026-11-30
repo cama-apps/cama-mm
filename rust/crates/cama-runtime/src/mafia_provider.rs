@@ -602,7 +602,7 @@ impl MafiaInteractionHandler {
                 })
                 .map_or_else(
                 || {
-                    "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.".to_owned()
+                    "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.".to_owned()
                 },
                 |channel_id| format!(
                     "The case is being worked elsewhere — take it to <#{}>. A single jopacoin slips into an informant's pocket as penance.",

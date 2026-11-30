@@ -54,6 +54,7 @@ fn global_silence_status() -> PolicyStatus {
                 reserve_voting_disabled: Some(true),
                 reserve_burn_jc: 0,
                 wallet_burn_jc: 0,
+                wallet_collection_jc: 0,
                 reserve_release_jc: 0,
             },
             forecast_flow_jc: 2_237,
@@ -302,6 +303,7 @@ fn test_public_event_embed_names_immediate_reserve_and_wallet_actions() {
     *effects = EconomyEffects {
         reserve_burn_jc: 300,
         wallet_burn_jc: 75,
+        wallet_collection_jc: 0,
         ..EconomyEffects::neutral()
     };
     let text = build_public_event_embed(&status, None).text();

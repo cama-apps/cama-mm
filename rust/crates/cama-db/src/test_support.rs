@@ -21,6 +21,28 @@ pub(crate) fn copy_migrated_database(path: &Path) -> std::io::Result<()> {
     std::fs::copy(migrated_database_template().path(), path).map(|_| ())
 }
 
+/// Install the canonical fund and its ledger triggers in a partial-schema fixture.
+pub(crate) fn install_nonprofit_schema(connection: &Connection) {
+    let template =
+        Connection::open(migrated_database_template().path()).expect("open canonical template");
+    for name in [
+        "nonprofit_fund",
+        "trg_economy_ledger_nonprofit_insert",
+        "trg_economy_ledger_nonprofit_update",
+    ] {
+        let ddl: String = template
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .expect("canonical reserve schema");
+        connection
+            .execute_batch(&ddl)
+            .expect("install reserve schema");
+    }
+}
+
 /// An isolated shared-memory database restored from a file-backed template.
 ///
 /// The keeper allows repositories to open their usual independent connections

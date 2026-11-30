@@ -371,7 +371,10 @@ async fn test_button_charges_clicker_and_posts_public_result_on_migrated_sqlite(
     assert_eq!(fixture.balance(USER), 100 - BLAME_LUKE_COST);
     assert_eq!(
         fixture.ledger(),
-        [(-10, "blame_luke".to_owned(), Some("3".to_owned()))]
+        [
+            (-10, "blame_luke".to_owned(), Some("3".to_owned())),
+            (10, "blame_luke".to_owned(), Some("3".to_owned())),
+        ]
     );
     assert_eq!(*responder.thinking_defers.lock().expect("defers"), [false]);
     let followups = responder.followups.lock().expect("followups");
@@ -672,7 +675,10 @@ async fn pending_duplicate_replays_persisted_reason_without_selecting_again() {
     assert_eq!(fixture.balance(USER), 100 - BLAME_LUKE_COST);
     assert_eq!(
         fixture.ledger(),
-        [(-10, "blame_luke".to_owned(), Some("1".to_owned()))]
+        [
+            (-10, "blame_luke".to_owned(), Some("1".to_owned())),
+            (10, "blame_luke".to_owned(), Some("1".to_owned())),
+        ]
     );
     assert_eq!(responder.followups.lock().expect("followups").len(), 1);
 }

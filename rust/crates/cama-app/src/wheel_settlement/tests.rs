@@ -295,6 +295,39 @@ fn wheel_database(players: &[(i64, i64)]) -> NamedTempFile {
 const NOW: i64 = 1_700_000_000;
 
 #[test]
+fn wheel_burns_credit_only_applied_losses_once() {
+    let database = wheel_database(&[(1, 100), (2, 90)]);
+    let config = default_config();
+    let settle = || {
+        resolve_hostile_mechanic(
+            database.path(),
+            42,
+            1,
+            100,
+            WheelMechanic::Emergency,
+            "reserve-emergency",
+            &config,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            1.0,
+            None,
+            0,
+            NOW,
+        )
+        .unwrap()
+    };
+    let loss = settle().total;
+    assert!(loss > 0);
+    assert_eq!(settle().total, loss);
+    assert_eq!(
+        LoanRepository::new(database.path())
+            .get_nonprofit_fund(Some(42))
+            .unwrap(),
+        loss
+    );
+}
+
+#[test]
 fn direct_spin_schedules_one_wheel_reminder_at_its_cooldown_expiry() {
     let database = wheel_database(&[(7, 100)]);
     let config = default_config();

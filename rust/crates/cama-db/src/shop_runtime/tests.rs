@@ -496,6 +496,16 @@ fn paid_ping_and_double_or_nothing_are_atomic_and_audited() {
     assert_eq!(
         connection
             .query_row(
+                "SELECT COALESCE(SUM(total_collected), 0) FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        100
+    );
+    assert_eq!(
+        connection
+            .query_row(
                 "SELECT COUNT(*) FROM double_or_nothing_spins WHERE discord_id=?1",
                 [BUYER],
                 |row| row.get::<_, i64>(0),
@@ -684,6 +694,16 @@ fn concurrent_conditional_spends_never_overdraw_or_leak_ledger_context() {
         .collect::<Vec<_>>();
     assert_eq!(results.iter().filter(|result| **result).count(), 1);
     let connection = fixture.connection();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT COALESCE(SUM(total_collected), 0) FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        10
+    );
     assert_eq!(
         connection
             .query_row(

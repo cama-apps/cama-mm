@@ -110,6 +110,12 @@ fn immediate_effect_text(effects: &EconomyEventEffects) -> String {
             format_grouped(effects.reserve_burn_jc)
         ));
     }
+    if effects.wallet_collection_jc != 0 {
+        actions.push(format!(
+            "**{} JC** collected from positive wallets for the Jopa Reserve",
+            format_grouped(effects.wallet_collection_jc)
+        ));
+    }
     if effects.wallet_burn_jc != 0 {
         actions.push(format!(
             "**{} JC** burned from positive wallets",
@@ -198,6 +204,25 @@ mod tests {
                 ..EconomyEventEffects::default()
             },
         }
+    }
+
+    #[test]
+    fn collections_and_historical_burns_show_the_actual_destination() {
+        let effects = EconomyEventEffects {
+            wallet_collection_jc: 14,
+            ..Default::default()
+        };
+        assert!(
+            immediate_effect_text(&effects)
+                .contains("14 JC** collected from positive wallets for the Jopa Reserve")
+        );
+        let historical = EconomyEventEffects {
+            wallet_burn_jc: 14,
+            ..Default::default()
+        };
+        assert!(
+            immediate_effect_text(&historical).contains("14 JC** burned from positive wallets")
+        );
     }
 
     #[test]

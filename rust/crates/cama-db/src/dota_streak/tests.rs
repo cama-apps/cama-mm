@@ -18,10 +18,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let database = NamedTempFile::new().expect("temporary Dota streak database");
-        Connection::open(database.path())
-            .expect("open fixture")
+        let connection = Connection::open(database.path()).expect("open fixture");
+        connection
             .execute_batch(FIXTURE_SCHEMA)
             .expect("create disposable schema");
+        crate::test_support::install_nonprofit_schema(&connection);
         let repository = DotaStreakRepository::new(database.path());
         Self {
             database,

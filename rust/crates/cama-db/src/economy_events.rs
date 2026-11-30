@@ -185,6 +185,7 @@ pub struct EventEffects {
     pub reserve_release_jc: i64,
     pub wallet_burn_rate: f64,
     pub wallet_burn_jc: i64,
+    pub wallet_collection_jc: i64,
     pub reserve_voting_disabled: bool,
 }
 
@@ -202,6 +203,7 @@ impl Default for EventEffects {
             reserve_release_jc: 0,
             wallet_burn_rate: 0.0,
             wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
             reserve_voting_disabled: false,
         }
     }
@@ -225,7 +227,7 @@ impl EventEffects {
                 "\"reserve_voting_disabled\": {}, ",
                 "\"reward_multiplier\": {}, ",
                 "\"wallet_burn_jc\": {}, ",
-                "\"wallet_burn_rate\": {}}}"
+                "\"wallet_burn_rate\": {}, \"wallet_collection_jc\": {}}}"
             ),
             float_json(self.bet_payout_multiplier),
             float_json(self.gamba_loss_multiplier),
@@ -239,6 +241,7 @@ impl EventEffects {
             float_json(self.reward_multiplier),
             self.wallet_burn_jc,
             float_json(self.wallet_burn_rate),
+            self.wallet_collection_jc,
         )
     }
 }
@@ -827,7 +830,7 @@ impl EconomyEventRepository {
                     COALESCE(SUM(CASE WHEN delta>0 THEN delta ELSE 0 END),0),
                     COALESCE(-SUM(CASE WHEN delta<0 THEN delta ELSE 0 END),0)
              FROM economy_ledger_entries
-             WHERE guild_id=?1 AND created_at>=?2
+             WHERE guild_id=?1 AND created_at>=?2 AND account_type='player'
                AND source IN ('dig','trivia','player_trivia','mana_reward',
                    'manashop_buff','gamba','bet_settlement','prediction_resolution')
              GROUP BY source",
@@ -919,8 +922,7 @@ impl EconomyEventRepository {
             ],
         )?;
         let event_id = transaction.last_insert_rowid();
-        let mut direct_effect_jc = 0_i64;
-        let mut available = transaction
+        let available = transaction
             .query_row(
                 "SELECT COALESCE(total_collected,0) FROM nonprofit_fund WHERE guild_id=?1",
                 [guild_id],
@@ -929,29 +931,11 @@ impl EconomyEventRepository {
             .optional()?
             .unwrap_or(0);
 
-        let reserve_burn = available.min(effects.reserve_burn_jc.max(0));
-        if reserve_burn > 0 {
-            let reason = format!("{} reserve burn", draft.name);
-            let metadata = event_date_metadata(&draft.event_date);
-            with_ledger_context(&transaction, event_id, &reason, &metadata, || {
-                transaction.execute(
-                    "UPDATE nonprofit_fund
-                         SET total_collected=total_collected-?1,
-                             updated_at=CURRENT_TIMESTAMP
-                         WHERE guild_id=?2",
-                    params![reserve_burn, guild_id],
-                )?;
-                Ok(())
-            })?;
-            available -= reserve_burn;
-            direct_effect_jc -= reserve_burn;
-        }
-
         let wallet_burn_rate = effects.wallet_burn_rate.max(0.0);
-        let mut wallet_burn_jc = 0_i64;
+        let mut collected = 0_i64;
         if wallet_burn_rate > 0.0 {
             let players = player_balances(&transaction, guild_id)?;
-            let reason = format!("{} wallet burn", draft.name);
+            let reason = format!("{} wallet collection for the Jopa Reserve", draft.name);
             let metadata = format!(
                 "{{\"event_date\": {}, \"rate\": {}}}",
                 json_string(&draft.event_date),
@@ -970,15 +954,16 @@ impl EconomyEventRepository {
                              WHERE guild_id=?2 AND discord_id=?3",
                         params![debit, guild_id, player_id],
                     )?;
-                    wallet_burn_jc += debit;
+                    collected = collected
+                        .checked_add(debit)
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
                 }
-                Ok(())
+                cama_db_core::credit_nonprofit(&transaction, guild_id, collected)
             })?;
-            direct_effect_jc -= wallet_burn_jc;
         }
 
         let requested_release = effects.reserve_release_jc.max(0);
-        let reserve_release = available.min(requested_release);
+        let reserve_release = available.saturating_add(collected).min(requested_release);
         let mut released_jc = 0_i64;
         if reserve_release > 0 {
             let player_ids = player_ids(&transaction, guild_id)?;
@@ -1016,13 +1001,14 @@ impl EconomyEventRepository {
             }
         }
 
-        effects.reserve_burn_jc = reserve_burn;
-        effects.wallet_burn_jc = wallet_burn_jc;
+        effects.reserve_burn_jc = 0;
+        effects.wallet_burn_jc = 0;
+        effects.wallet_collection_jc = collected;
         effects.reserve_release_jc = released_jc;
         transaction.execute(
             "UPDATE economy_daily_events
-             SET effects=?1,direct_effect_jc=?2 WHERE event_id=?3",
-            params![effects.to_json(), direct_effect_jc, event_id],
+             SET effects=?1 WHERE event_id=?2",
+            params![effects.to_json(), event_id],
         )?;
         let event = select_event_by_id(&transaction, event_id)?.ok_or_else(|| {
             EconomyEventRepositoryError::InvalidDatabaseValue {
@@ -1175,7 +1161,9 @@ const EVENT_SELECT: &str = "SELECT event_id,guild_id,event_date,name,hero,direct
                 THEN json_extract(effects,'$.reserve_voting_disabled') END,0)
             ,CASE WHEN json_valid(effects)
                        AND json_type(effects,'$.reserve_voting_disabled') IS NOT NULL
-                  THEN 1 ELSE 0 END
+                  THEN 1 ELSE 0 END,
+            COALESCE(CASE WHEN json_valid(effects)
+                THEN json_extract(effects,'$.wallet_collection_jc') END,0)
      FROM economy_daily_events";
 
 fn select_event_for_date(
@@ -1290,6 +1278,7 @@ fn raw_event_row(row: &Row<'_>) -> rusqlite::Result<RawEconomyEvent> {
             reserve_release_jc: row.get(27)?,
             wallet_burn_rate: row.get(28)?,
             wallet_burn_jc: row.get(29)?,
+            wallet_collection_jc: row.get(32)?,
             reserve_voting_disabled: row.get::<_, i64>(30)? != 0,
         },
         reserve_voting_disabled_explicit: row.get::<_, i64>(31)? != 0,
@@ -1460,6 +1449,7 @@ mod tests {
                 reserve_release_jc: 0,
                 wallet_burn_rate: 0.01,
                 wallet_burn_jc: 0,
+                wallet_collection_jc: 0,
                 reserve_voting_disabled: false,
             },
             announcement: "A tidal shock hits the economy.".to_owned(),
@@ -1772,6 +1762,10 @@ mod tests {
                 .unwrap();
         }
 
+        connection.execute(
+            "INSERT INTO economy_ledger_entries (guild_id,account_type,account_id,delta,balance_before,balance_after,source,created_at)
+             VALUES (?1,'nonprofit',?1,50,0,50,'dig',?2)", params![GUILD, now],
+        ).unwrap();
         let volumes = repository
             .get_surface_daily_volumes(Some(GUILD), 1, now)
             .unwrap();
@@ -1905,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn test_atomic_event_burns_once_and_records_ledger() {
+    fn wallet_collections_fund_the_reserve_once_and_preserve_supply() {
         let file = fixture();
         seed_economy(file.path());
         let repository = EconomyEventRepository::new(file.path());
@@ -1919,9 +1913,10 @@ mod tests {
         assert!(first.created);
         assert!(!second.created);
         assert_eq!(second.event.event_id, first.event.event_id);
-        assert_eq!(first.event.effects.reserve_burn_jc, 100);
-        assert_eq!(first.event.effects.wallet_burn_jc, 15);
-        assert_eq!(first.event.direct_effect_jc, -115);
+        assert_eq!(first.event.effects.reserve_burn_jc, 0);
+        assert_eq!(first.event.effects.wallet_burn_jc, 0);
+        assert_eq!(first.event.effects.wallet_collection_jc, 15);
+        assert_eq!(first.event.direct_effect_jc, 0);
         let connection = Connection::open(file.path()).unwrap();
         let balances = connection
             .prepare("SELECT jopacoin_balance FROM players WHERE guild_id=?1 ORDER BY discord_id")
@@ -1939,7 +1934,7 @@ mod tests {
                     |row| row.get::<_, i64>(0),
                 )
                 .unwrap(),
-            900
+            1_015
         );
         let ledger = connection
             .prepare(
@@ -1965,7 +1960,7 @@ mod tests {
             vec![
                 (
                     "nonprofit".to_owned(),
-                    -100,
+                    15,
                     "daily_economy_event".to_owned(),
                     first.event.event_id.to_string(),
                 ),
@@ -2138,7 +2133,7 @@ mod tests {
                     |row| row.get::<_, i64>(0),
                 )
                 .unwrap(),
-            200
+            302
         );
     }
 

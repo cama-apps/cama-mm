@@ -479,6 +479,7 @@ fn abandonment_settles_the_paused_duel_in_the_same_transaction() {
         paused_duel: Some(PAUSED_DUEL),
         expected_boss_progress: None,
         balance_delta: -400,
+        escrow_forfeit: 0,
     };
     let outcome = DigAbandonRuntimeRepository::new(database.path())
         .atomic_settle(settlement)
@@ -487,6 +488,15 @@ fn abandonment_settles_the_paused_duel_in_the_same_transaction() {
         panic!("expected applied settlement: {outcome:?}");
     };
     assert_eq!((receipt.balance_before, receipt.balance_after), (100, 13));
+    let reserve = Connection::open(database.path())
+        .unwrap()
+        .query_row(
+            "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
+            [GUILD],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(reserve, 100);
     assert_eq!(paused_duel_count(&database), 0);
 }
 

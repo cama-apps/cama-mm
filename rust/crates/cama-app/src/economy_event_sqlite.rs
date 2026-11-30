@@ -159,7 +159,7 @@ where
             .filter(|template| template.direction == direction)
             .map(|template| {
                 let effects = planner.effects_for(template, severity, &balance_sheet);
-                let expected = PlanningService::estimate_effect(&effects, &volumes, &balance_sheet);
+                let expected = PlanningService::estimate_effect(&effects, &volumes);
                 (
                     required_effect.abs_diff(expected),
                     template,
@@ -388,6 +388,7 @@ fn app_event_effects(effects: &db::EventEffects) -> EconomyEventEffects {
         reserve_release_jc: effects.reserve_release_jc,
         wallet_burn_rate: effects.wallet_burn_rate,
         wallet_burn_jc: effects.wallet_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
         reserve_voting_disabled: effects.reserve_voting_disabled,
     }
 }
@@ -413,6 +414,7 @@ fn db_effects(effects: &crate::economy_event_service::EconomyEventEffects) -> db
         reserve_release_jc: effects.reserve_release_jc,
         wallet_burn_rate: effects.wallet_burn_rate,
         wallet_burn_jc: effects.wallet_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
         reserve_voting_disabled: effects.reserve_voting_disabled,
     }
 }
