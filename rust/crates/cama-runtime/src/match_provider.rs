@@ -5345,8 +5345,13 @@ impl MatchHandler {
         player_ids.sort_unstable();
         player_ids.dedup();
         let player_ids_for_query = player_ids.clone();
+        let lobby_kind = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
         let (players, low_priority_ids) = tokio::task::spawn_blocking(move || {
-            let players = players_repository.get_by_ids(&player_ids_for_query, Some(guild_id))?;
+            let mut players =
+                players_repository.get_by_ids(&player_ids_for_query, Some(guild_id))?;
+            for player in &mut players {
+                lobby_kind.apply_preferred_roles(player);
+            }
             let badges = low_priority
                 .get_active_ids(&participant_ids, Some(guild_id))
                 .unwrap_or_else(|error| {
@@ -5460,7 +5465,6 @@ impl MatchHandler {
         } else {
             "🔴"
         };
-        let lobby_kind = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
         let title_mode = "Balanced Team Shuffle";
         let title = if pending.state.is_bomb_pot {
             format!(

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+pub use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::draft_analysis::draft_winner;
 use cama_domain::embed_safety::{EmbedModel, FIELD_VALUE_LIMIT, add_lines_field, truncate_field};
 use cama_domain::formatting::{
@@ -10,35 +11,6 @@ use cama_domain::formatting::{
 };
 use cama_domain::hero_catalog::hero_name;
 use cama_domain::rating::CamaRatingSystem;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum LobbyKind {
-    Open,
-    LowSkill,
-}
-
-impl LobbyKind {
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Open => "All You Can Feed",
-            Self::LowSkill => "Whine & Cheese",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Open => "🍽️ All You Can Feed",
-            Self::LowSkill => "🧀 Whine & Cheese",
-        }
-    }
-
-    const fn eligibility_text(self) -> &'static str {
-        match self {
-            Self::Open => "Open to all ratings",
-            Self::LowSkill => "Glicko below 1400",
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LobbyPlayer {
@@ -799,7 +771,7 @@ mod tests {
             embed
                 .description
                 .as_deref()
-                .is_some_and(|description| description.starts_with("Glicko below 1400\n"))
+                .is_some_and(|description| description.starts_with("Glicko below 1500\n"))
         );
     }
 

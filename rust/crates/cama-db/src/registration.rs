@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::rating::cap_glicko_rd;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -115,14 +116,32 @@ impl RegistrationRepository {
         guild_id: Option<i64>,
         roles: &[String],
     ) -> Result<SetRolesOutcome, RegistrationRepositoryError> {
+        self.set_lobby_roles_atomic(discord_id, guild_id, roles, None)
+    }
+
+    pub fn set_lobby_roles_atomic(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        roles: &[String],
+        lobby: Option<LobbyKind>,
+    ) -> Result<SetRolesOutcome, RegistrationRepositoryError> {
         let guild_id = Self::normalize_guild_id(guild_id);
         let encoded = encode_roles(roles);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let assignment = match lobby {
+            Some(LobbyKind::Open) => "open_preferred_roles = ?1",
+            Some(LobbyKind::LowSkill) => "lowskill_preferred_roles = ?1",
+            None => {
+                "preferred_roles = ?1, open_preferred_roles = NULL, lowskill_preferred_roles = NULL"
+            }
+        };
         let updated = transaction.execute(
-            "UPDATE players
-             SET preferred_roles = ?1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3",
+            &format!(
+                "UPDATE players SET {assignment}, updated_at = CURRENT_TIMESTAMP
+                     WHERE discord_id = ?2 AND guild_id = ?3"
+            ),
             params![encoded, discord_id, guild_id],
         )?;
         if updated == 0 {

@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cama_db::moderation::LobbySuspension;
 use cama_db::readycheck_repository::PersistedLobbyState;
+pub use cama_domain::dota_lobby::LOWSKILL_RATING_CUTOFF;
+use cama_domain::dota_lobby::is_lowskill_eligible;
 use cama_domain::embed_safety::EmbedModel;
 use thiserror::Error;
 
@@ -24,7 +26,6 @@ use crate::dedicated_lobby_channel::{
 };
 use crate::embeds::{LobbyEmbedRequest, LobbyKind, LobbyPlayer, create_lobby_embed};
 
-pub const LOWSKILL_RATING_CUTOFF: f64 = 1_400.0;
 pub const DOTA_BET_SEED_AMOUNT: i64 = 50;
 
 /// Existing-schema persistence boundary used by the production runtime.
@@ -53,7 +54,7 @@ pub enum LobbyPersistenceError {
 pub trait LobbyPlayerPort {
     fn glicko_rating(&self, player_id: UserId, guild_id: GuildId) -> Option<f64>;
 
-    fn get_by_ids(&self, player_ids: &[UserId], guild_id: GuildId) -> Vec<LobbyPlayer>;
+    fn get_by_ids(&self, player_ids: &[UserId], scope: LobbyScope) -> Vec<LobbyPlayer>;
 
     fn active_low_priority_ids(&self, _player_ids: &[i64], _guild_id: GuildId) -> HashSet<i64> {
         HashSet::new()
@@ -477,9 +478,7 @@ where
     }
 
     fn is_low_skill_eligible(&self, player_id: UserId, guild_id: GuildId) -> bool {
-        self.player_port
-            .glicko_rating(player_id, guild_id)
-            .is_some_and(|rating| rating < LOWSKILL_RATING_CUTOFF)
+        is_lowskill_eligible(self.player_port.glicko_rating(player_id, guild_id))
     }
 
     /// Commit one lobby to durable storage. Callers hold
@@ -966,9 +965,7 @@ where
         name_overrides: Option<&BTreeMap<i64, String>>,
     ) -> EmbedModel {
         let player_ids = lobby.players.iter().copied().collect::<Vec<_>>();
-        let mut players = self
-            .player_port
-            .get_by_ids(&player_ids, lobby.scope.guild_id);
+        let mut players = self.player_port.get_by_ids(&player_ids, lobby.scope);
         if let Some(name_overrides) = name_overrides {
             for player in &mut players {
                 // Runtime callers supply live Discord names or a readable

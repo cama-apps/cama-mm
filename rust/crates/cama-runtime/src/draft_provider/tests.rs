@@ -4768,6 +4768,14 @@ async fn draft_start_releases_its_reservation_when_a_selected_player_has_a_pendi
 #[tokio::test]
 async fn start_reserves_the_shared_lobby_and_restart_releases_only_that_pool() {
     let (database, _lobby, lobbies, drafts, discord) = populated_lobby_fixture().await;
+    Connection::open(database.path())
+        .unwrap()
+        .execute(
+            r#"UPDATE players SET open_preferred_roles='["4","5"]', lowskill_preferred_roles='["2"]'
+           WHERE guild_id=42"#,
+            [],
+        )
+        .unwrap();
     let config = ApplicationConfig::from_lookup(|name| match name {
         "DISCORD_BOT_TOKEN" => Some("test-token".to_owned()),
         "ADMIN_USER_IDS" => Some("9001".to_owned()),
@@ -4795,6 +4803,12 @@ async fn start_reserves_the_shared_lobby_and_restart_releases_only_that_pool() {
     let state = drafts.get_state(Some(42)).expect("active draft");
     let snapshot = state.lock().expect("state lock").clone();
     assert_eq!(snapshot.player_pool_ids.len(), DRAFT_POOL_SIZE);
+    assert!(
+        snapshot
+            .player_pool_ids
+            .iter()
+            .all(|id| snapshot.player_pool_data[id].roles == ["4", "5"])
+    );
     let selected = snapshot
         .player_pool_ids
         .iter()

@@ -14,10 +14,10 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use cama_domain::dota_lobby::LOWSKILL_RATING_CUTOFF;
 use cama_domain::game_date::{GAME_DAY_SECONDS, next_game_day_start_ts};
 
 pub const TRIVIA_COOLDOWN_SECONDS: i64 = 21_600;
-pub const LOWSKILL_RATING_CUTOFF: f64 = 1_400.0;
 
 pub const WHEEL_REMINDER_MESSAGE: &str =
     "Your wheel cooldown has expired! You can `/gamba` again now.";

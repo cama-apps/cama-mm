@@ -109,6 +109,20 @@ pub const PLEA_LINES: &[&str] = &[
     "Last plea, we swear: {needed} more and the day finally begins.",
 ];
 
+/// Whine & Cheese lobby pleas. Slots: `{lobby}`, `{in}`, `{needed}`.
+pub const JV_PLEA_LINES: &[&str] = &[
+    "Please queue for JV. Our coach drew up a five-man smoke and forgot to buy the smoke.",
+    "{lobby} needs {needed} more. We saved you a seat and, by accident, all the wards.",
+    "JV practice is going great. We have {in} people arguing about who gets the practice dummy.",
+    "Please join Whine & Cheese. The offlaner brought actual crackers and nobody has the heart to tell them.",
+    "JV has a ward on Roshan and a sentry on the ward. Send {needed} more before somebody buys another ward.",
+    "Our Whine & Cheese scout says you own Dota and you're here. We'd like to offer you a starting spot.",
+    "Coach says the JV draft starts when the lobby fills. Please hurry, he's still erasing yesterday's arrows.",
+    "The JV bench is passing around a clipboard. Put your name down before somebody draws another Pudge.",
+    "Whine & Cheese requests your presence in lane. We pulled the wave and would love to know where it went.",
+    "JV needs {needed} more. Bring a friend who knows where the secret shop is. Ours keeps it a secret.",
+];
+
 /// Rare first-game lobby pleas. Slot: `{needed}`.
 pub const RIGGED_PLEA_LINES: &[&str] = &[
     "Queue up. Jeff changed his name to Chobo and now I have to rig this thing twice.",
@@ -117,6 +131,13 @@ pub const RIGGED_PLEA_LINES: &[&str] = &[
     "Queue up before Toasty notices both sides of the coin say Dire.",
     "Chobo asked to see the shuffle code. Somebody join so I can close this tab.",
     "Need {needed} more. The envelope marked 'Toasty gets last pick' isn't going to open itself.",
+];
+
+/// Whine & Cheese's rare shuffle-rigging pleas. Slot: `{needed}`.
+pub const JV_RIGGED_PLEA_LINES: &[&str] = &[
+    "Queue for JV before coach checks the draft envelope. Both slips say last pick.",
+    "Whine & Cheese needs {needed} more. Please come witness the shuffle. It just asked which team brought snacks.",
+    "Please join JV. The captains agreed to flip for first pick and the coin is a cheese slice.",
 ];
 
 /// Post-game bait blaming one loser. Slot: `{loser}`.
@@ -431,6 +452,8 @@ mod tests {
     const POOLS: &[(&str, &[&str], &[&str], usize)] = &[
         ("plea", PLEA_LINES, &["lobby", "in", "needed"], 100),
         ("rigged plea", RIGGED_PLEA_LINES, &["needed"], 6),
+        ("JV plea", JV_PLEA_LINES, &["lobby", "in", "needed"], 10),
+        ("JV rigged plea", JV_RIGGED_PLEA_LINES, &["needed"], 3),
         ("blame", BAIT_BLAME_LOSER, &["loser"], 20),
         ("crown", BAIT_CROWN_WINNER, &["winner"], 15),
         ("versus", BAIT_VERSUS, &["winner", "loser"], 15),
@@ -469,8 +492,8 @@ mod tests {
                 );
             }
         }
-        let bait = POOLS[2..9].iter().map(|pool| pool.1.len()).sum::<usize>();
-        let roasts = POOLS[9..].iter().map(|pool| pool.1.len()).sum::<usize>();
+        let bait = POOLS[4..11].iter().map(|pool| pool.1.len()).sum::<usize>();
+        let roasts = POOLS[11..].iter().map(|pool| pool.1.len()).sum::<usize>();
         assert!(bait >= 100 && roasts >= 100);
     }
 

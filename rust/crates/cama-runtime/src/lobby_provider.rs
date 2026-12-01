@@ -25,15 +25,16 @@ use cama_app::lobby_runtime::{
 };
 use cama_app::lobby_service::{
     DOTA_BET_SEED_AMOUNT, FirstGamePoolPreviewPort, FirstGamePoolPreviews, JoinContext,
-    JoinFailure, LobbyCreationError, LobbyModerationPort, LobbyPersistencePort, LobbyPlayerPort,
-    LobbyService, LobbySnapshot, PendingMatchPort, PendingMatchState, SystemLobbyClock,
+    JoinFailure, LOWSKILL_RATING_CUTOFF, LobbyCreationError, LobbyModerationPort,
+    LobbyPersistencePort, LobbyPlayerPort, LobbyService, LobbySnapshot, PendingMatchPort,
+    PendingMatchState, SystemLobbyClock,
 };
 use cama_app::moderation::{ModerationService, RecordKick};
 use cama_app::readycheck::{
     CommitPublicationResult, ExistingMessageState, MINIMUM_READYCHECK_PLAYERS, PublicationMode,
-    ReadinessGroup, ReadyLobby, ReadycheckCommandFailure, ReadycheckCommandPlan,
-    ReadycheckCommandRequest, ReadycheckGeneration, ReadycheckPlayerData, ReadycheckService,
-    ReadycheckTransportOperation, ready_announcement, readycheck_description,
+    READYCHECK_SWEEP_SECONDS, ReadinessGroup, ReadyLobby, ReadycheckCommandFailure,
+    ReadycheckCommandPlan, ReadycheckCommandRequest, ReadycheckGeneration, ReadycheckPlayerData,
+    ReadycheckService, ReadycheckTransportOperation, ready_announcement, readycheck_description,
 };
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::curfew::CurfewRepository;
@@ -253,29 +254,31 @@ impl LobbyPlayerPort for SqliteLobbyPlayers {
             .and_then(|player| player.glicko_rating)
     }
 
-    fn get_by_ids(&self, player_ids: &[AppUserId], guild_id: AppGuildId) -> Vec<LobbyPlayer> {
+    fn get_by_ids(&self, player_ids: &[AppUserId], scope: LobbyScope) -> Vec<LobbyPlayer> {
         let ids = player_ids
             .iter()
             .map(|player_id| player_id.0)
             .collect::<Vec<_>>();
         self.repository
-            .get_by_ids(&ids, Some(guild_id.0))
+            .get_by_ids(&ids, Some(scope.guild_id.0))
             .unwrap_or_default()
             .into_iter()
             .filter_map(|player| {
                 let discord_id = player.discord_id?;
+                let preferred_roles = scope
+                    .kind
+                    .preferred_roles(&player)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|role| role.parse::<u8>().ok())
+                    .collect();
                 Some(LobbyPlayer {
                     discord_id,
                     name: player.name,
                     low_priority: false,
                     glicko_rating: player.glicko_rating,
                     mmr: player.mmr.and_then(|mmr| i32::try_from(mmr).ok()),
-                    preferred_roles: player
-                        .preferred_roles
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|role| role.parse::<u8>().ok())
-                        .collect(),
+                    preferred_roles,
                     guild_id: player.guild_id,
                 })
             })
@@ -419,7 +422,7 @@ impl ResetPendingMatchPort for SqlitePendingMatches {
     }
 }
 
-fn parse_lobby_kind(value: &str) -> Option<LobbyKind> {
+pub(crate) fn parse_lobby_kind(value: &str) -> Option<LobbyKind> {
     match value {
         "open" => Some(LobbyKind::Open),
         "lowskill" => Some(LobbyKind::LowSkill),
@@ -2271,7 +2274,7 @@ impl RegistrationProvider for LobbyRegistrationProvider {
     }
 }
 
-fn lobby_choice_option(description: &str) -> CommandOptionSpec {
+pub(crate) fn lobby_choice_option(description: &str) -> CommandOptionSpec {
     let mut option = CommandOptionSpec::new("lobby", description, CommandOptionKind::String);
     option.choices = vec![
         CommandOptionChoice::String {
@@ -2530,12 +2533,15 @@ impl LobbyInteractionHandler {
         Ok(result)
     }
 
-    /// Sweep every open lobby whose ready check has passed its deadline,
-    /// returning how many players were removed.
+    /// Deliver halfway reminders and sweep expired checks in every open lobby.
     async fn sweep_due_readychecks(&self, now: f64) -> usize {
+        let started = std::time::Instant::now();
         let mut removed = 0;
         for lobby in self.state.service.open_lobbies() {
-            match self.sweep_due_readycheck(lobby.scope, now).await {
+            match self
+                .sweep_due_readycheck(lobby.scope, now + started.elapsed().as_secs_f64())
+                .await
+            {
                 Ok(count) => removed += count,
                 Err(error) => {
                     warn!(%error, scope = ?lobby.scope, "ready-check sweep failed; will retry");
@@ -2551,10 +2557,58 @@ impl LobbyInteractionHandler {
     /// afterwards, so a failure here is retried on the next wake. Players
     /// reserved by an in-flight shuffle or draft stay.
     async fn sweep_due_readycheck(&self, scope: LobbyScope, now: f64) -> Result<usize, String> {
+        let started = std::time::Instant::now();
         let operation_lock = self.state.commands.scope_operation_lock(scope);
         let _guard = operation_lock.lock().await;
         self.state.sync_ready_lobby(scope);
-        let Some(sweep) = self.state.readychecks.due_sweep(scope, now) else {
+        let current_time = || now + started.elapsed().as_secs_f64();
+        if let Some(reminder) = self.state.readychecks.due_reminder(scope, current_time()) {
+            let guild_id = to_u64(scope.guild_id.0)?;
+            let mut members = BTreeSet::new();
+            for player in reminder.unconfirmed {
+                let user_id = to_u64(player.0)?;
+                if self
+                    .state
+                    .transport
+                    .guild_member(guild_id, user_id)
+                    .await?
+                    .is_some()
+                {
+                    members.insert(player);
+                }
+            }
+            // Reactions can arrive while Discord resolves members. Check the live roster and
+            // deadline again before sending, then consume this reminder only on success.
+            if let Some(current) = self.state.readychecks.due_reminder(scope, current_time()) {
+                let users: BTreeSet<u64> = current
+                    .unconfirmed
+                    .intersection(&members)
+                    .map(|player| to_u64(player.0))
+                    .collect::<Result<_, _>>()?;
+                if !users.is_empty() {
+                    let jump_url =
+                        discord_jump_url(scope.guild_id, current.channel_id, current.message_id)?;
+                    let heading = format!("{} ready check reminder", scope.kind.label());
+                    // Refreshes reuse the Discord message, but each has its own reminder.
+                    let delivery_key = format!(
+                        "readycheck-reminder:{}:{}",
+                        current.message_id.0, current.deadline_unix_seconds
+                    );
+                    self.state
+                        .transport
+                        .send_message_with_delivery_key(
+                            to_u64(current.channel_id.0)?,
+                            &delivery_key,
+                            readycheck_ping_message(&heading, users, Some(&jump_url)),
+                        )
+                        .await?;
+                }
+                self.state
+                    .readychecks
+                    .mark_reminder_sent(scope, current.message_id);
+            }
+        }
+        let Some(sweep) = self.state.readychecks.due_sweep(scope, current_time()) else {
             return Ok(0);
         };
         let removed = if sweep.unconfirmed.is_empty() {
@@ -2722,7 +2776,8 @@ impl LobbyInteractionHandler {
                 plan.scope.guild_id,
                 generation.channel_id,
                 generation.message_id,
-            )?;
+            )
+            .map_err(ReadycheckRunError::Transport)?;
             if mirror_invocation
                 && invocation_channel_id != generation.channel_id
                 && !plan.mention_ids.is_empty()
@@ -2868,24 +2923,12 @@ impl LobbyInteractionHandler {
         if users.is_empty() {
             return Ok(());
         }
-        let tags = users
-            .iter()
-            .map(|user_id| format!("<@{user_id}>"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut content = format!("⚔️ **{} ready check!** {tags}", kind.label());
-        if let Some(jump_url) = jump_url {
-            content.push_str(&format!("\n[React in the lobby thread]({jump_url})"));
-        }
+        let heading = format!("{} ready check!", kind.label());
         self.state
             .transport
             .send_message(
                 to_u64(channel_id.0).map_err(ReadycheckRunError::Transport)?,
-                DiscordMessage::mentioning(
-                    InteractionResponse::message(content)
-                        .with_user_mentions(users.iter().copied().collect()),
-                    users,
-                ),
+                readycheck_ping_message(&heading, users, jump_url),
             )
             .await
             .map(|_| ())
@@ -3220,7 +3263,7 @@ impl LobbyInteractionHandler {
             Err(LobbyCreationError::RatingTooHigh) => {
                 return followup_ephemeral(
                     &responder,
-                    "❌ Only players below 1400 Glicko can create Whine & Cheese.",
+                    &format!("❌ Only players below {LOWSKILL_RATING_CUTOFF} Glicko can create Whine & Cheese."),
                 )
                 .await;
             }
@@ -3775,10 +3818,9 @@ impl LobbyInteractionHandler {
     ) -> Result<SeatOutcome, InteractionHandlerError> {
         let player_id = joiner.id;
         let label = scope.kind.label();
-        if joiner
-            .player
-            .preferred_roles
-            .as_ref()
+        if scope
+            .kind
+            .preferred_roles(joiner.player)
             .is_none_or(Vec::is_empty)
         {
             return Ok(SeatOutcome::refused(
@@ -3867,7 +3909,9 @@ impl LobbyInteractionHandler {
                 (format!("❌ {label} is full."), JoinRejection::LobbyFull)
             }
             (Some(JoinFailure::RatingTooHigh), _) => (
-                "❌ Whine & Cheese is limited to players below 1400 Glicko.".to_owned(),
+                format!(
+                    "❌ Whine & Cheese is limited to players below {LOWSKILL_RATING_CUTOFF} Glicko."
+                ),
                 JoinRejection::RatingTooHigh,
             ),
             (Some(JoinFailure::InFlight), _) => (
@@ -4202,6 +4246,26 @@ fn readycheck_notice_scope(notice: &ReadycheckPrunedNotice) -> Option<LobbyScope
     Some(LobbyScope::new(AppGuildId(notice.guild_id), kind))
 }
 
+fn readycheck_ping_message(
+    heading: &str,
+    users: BTreeSet<u64>,
+    jump_url: Option<&str>,
+) -> DiscordMessage {
+    let tags = users
+        .iter()
+        .map(|id| format!("<@{id}>"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut content = format!("⚔️ **{heading}** {tags}");
+    if let Some(url) = jump_url {
+        content.push_str(&format!("\n[React in the lobby thread]({url})"));
+    }
+    DiscordMessage::mentioning(
+        InteractionResponse::message(content).with_user_mentions(users.iter().copied().collect()),
+        users,
+    )
+}
+
 fn readycheck_pruned_players_message(
     kind: LobbyKind,
     users: &BTreeSet<u64>,
@@ -4250,7 +4314,10 @@ fn readycheck_embed(
     let mut embed = InteractionEmbed::titled(format!("{} Ready Check", kind.label()))
         .description(readycheck_description(player_data.len(), ready_threshold))
         .color(0x34_98_db)
-        .footer("React with ✅ within 5 minutes or be removed from the lobby");
+        .footer(format!(
+            "React with ✅ within {} minutes or be removed from the lobby",
+            READYCHECK_SWEEP_SECONDS / 60.0
+        ));
     if !active.is_empty() {
         embed = embed.field(
             format!("✅ Likely Active ({})", active.len()),
@@ -4306,12 +4373,12 @@ fn discord_jump_url(
     guild_id: AppGuildId,
     channel_id: AppChannelId,
     message_id: AppMessageId,
-) -> Result<String, ReadycheckRunError> {
+) -> Result<String, String> {
     Ok(format!(
         "https://discord.com/channels/{}/{}/{}",
-        to_u64(guild_id.0).map_err(ReadycheckRunError::Transport)?,
-        to_u64(channel_id.0).map_err(ReadycheckRunError::Transport)?,
-        to_u64(message_id.0).map_err(ReadycheckRunError::Transport)?
+        to_u64(guild_id.0)?,
+        to_u64(channel_id.0)?,
+        to_u64(message_id.0)?
     ))
 }
 

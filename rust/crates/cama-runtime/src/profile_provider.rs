@@ -12,6 +12,7 @@ use cama_app::drawing::{
     draw_balance_chart, draw_gamba_chart, draw_hero_performance_chart, draw_lane_distribution,
     draw_position_winrate_radar, draw_rating_history_chart, draw_role_graph,
 };
+use cama_app::embeds::LobbyKind;
 use cama_app::match_discovery::SteamId;
 use cama_app::opendota_http::{OpenDotaHttpClient, OpenDotaRuntimeServices};
 use cama_app::opendota_player_service::{
@@ -833,16 +834,31 @@ impl ProfileDataSources {
                     )
                 },
             );
-        let roles = player.preferred_roles.as_ref().map_or_else(
-            || "Not set".to_owned(),
-            |roles| {
-                roles
-                    .iter()
-                    .map(|role| role_name(role))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-        );
+        let display_roles = |roles: Option<&Vec<String>>| {
+            roles.map_or_else(
+                || "Not set".to_owned(),
+                |roles| {
+                    roles
+                        .iter()
+                        .map(|role| role_name(role))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            )
+        };
+        let open = LobbyKind::Open.preferred_roles(&player);
+        let jv = LobbyKind::LowSkill.preferred_roles(&player);
+        let roles = if open == jv {
+            display_roles(open)
+        } else {
+            format!(
+                "{}: {}\n{}: {}",
+                LobbyKind::Open.display_name(),
+                display_roles(open),
+                LobbyKind::LowSkill.display_name(),
+                display_roles(jv)
+            )
+        };
         let mut page = ProfilePage::new(format!("Profile: {target_name}"), DISCORD_BLUE)
             .field("Rating", format!("{glicko}\n{openskill}"), true)
             .field("Record", record, true)

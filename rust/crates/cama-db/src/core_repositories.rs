@@ -576,9 +576,7 @@ impl PlayerRepository {
         let mut rows_by_id = HashMap::with_capacity(unique_ids.len());
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
             let sql = format!(
-                "SELECT player.*, player.last_match_date, player.exclusion_count
-                 FROM ({PLAYER_SELECT}) AS player
-                 WHERE player.guild_id = ? AND player.discord_id IN ({})",
+                "{PLAYER_SELECT} WHERE guild_id = ? AND discord_id IN ({})",
                 placeholders(chunk.len())
             );
             let mut statement = connection.prepare(&sql)?;
@@ -588,13 +586,13 @@ impl PlayerRepository {
                 Ok((
                     player.discord_id.unwrap_or_default(),
                     player,
-                    match row.get_ref(23)? {
+                    match row.get_ref("last_match_date")? {
                         ValueRef::Text(text) => {
                             std::str::from_utf8(text).ok().and_then(parse_sql_datetime)
                         }
                         _ => None,
                     },
-                    row.get::<_, Option<i64>>(24)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>("exclusion_count")?.unwrap_or(0),
                 ))
             })?;
             for row in rows {
@@ -1332,7 +1330,7 @@ const PLAYER_SELECT: &str = "SELECT discord_username, current_mmr, initial_mmr, 
             COALESCE(personal_best_win_streak, 0), COALESCE(total_bets_placed, 0),
             COALESCE(first_leverage_used, 0), COALESCE(is_solo_grinder, 0),
             solo_grinder_checked_at,
-            last_match_date, exclusion_count
+            last_match_date, exclusion_count, open_preferred_roles, lowskill_preferred_roles
      FROM players";
 
 /// Parse a stored match timestamp: RFC 3339, or SQLite's naive UTC text.
@@ -1372,7 +1370,11 @@ fn query_player_by_id(
 }
 
 fn player_from_row(row: &rusqlite::Row<'_>) -> Result<Player, rusqlite::Error> {
-    let roles: Option<String> = row.get(5)?;
+    let roles = |column: &str| -> rusqlite::Result<Option<Vec<String>>> {
+        Ok(row
+            .get::<_, Option<String>>(column)?
+            .and_then(|json| decode_string_array(&json).ok()))
+    };
     let mmr = python_optional_i64(row.get_ref(1)?);
     let initial_mmr = python_optional_i64(row.get_ref(2)?);
     // Per-role records are loaded separately by the balancing path, which
@@ -1388,9 +1390,9 @@ fn player_from_row(row: &rusqlite::Row<'_>) -> Result<Player, rusqlite::Error> {
         initial_mmr,
         wins: row.get(3)?,
         losses: row.get(4)?,
-        preferred_roles: roles
-            .as_deref()
-            .and_then(|json| decode_string_array(json).ok()),
+        preferred_roles: roles("preferred_roles")?,
+        open_preferred_roles: roles("open_preferred_roles")?,
+        lowskill_preferred_roles: roles("lowskill_preferred_roles")?,
         main_role: row.get(6)?,
         glicko_rating: row.get(7)?,
         glicko_rd: row.get::<_, Option<f64>>(8)?.map(cap_glicko_rd),
@@ -9462,7 +9464,8 @@ mod tests {
             discord_id INTEGER NOT NULL, guild_id INTEGER NOT NULL DEFAULT 0,
             discord_username TEXT NOT NULL, dotabuff_url TEXT, initial_mmr INTEGER,
             current_mmr REAL, wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0,
-            preferred_roles TEXT, main_role TEXT, glicko_rating REAL, glicko_rd REAL,
+            preferred_roles TEXT, open_preferred_roles TEXT, lowskill_preferred_roles TEXT,
+            main_role TEXT, glicko_rating REAL, glicko_rd REAL,
             glicko_volatility REAL, os_mu REAL, os_sigma REAL, steam_id INTEGER,
             jopacoin_balance INTEGER DEFAULT 3, exclusion_count INTEGER DEFAULT 0,
             lowest_balance_ever INTEGER, last_match_date TIMESTAMP,

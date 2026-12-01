@@ -463,10 +463,9 @@ impl ApplicationConfig {
                 initial_glicko_rd: p.f64("INITIAL_GLICKO_RD", MAX_GLICKO_RD).min(MAX_GLICKO_RD),
                 jopacoin_exclusion_reward: p.i64("JOPACOIN_EXCLUSION_REWARD", 5),
                 jopacoin_min_bet: p.i64("JOPACOIN_MIN_BET", 1),
-                // Base Dota rewards are source-controlled so deployments cannot
-                // silently drift from the 10/5 payout policy.
-                jopacoin_per_game: 5,
-                jopacoin_win_reward: 10,
+                // Dota losses and wins have separate, source-controlled base payouts.
+                jopacoin_per_game: 10,
+                jopacoin_win_reward: 20,
                 leverage_tiers: p.i64_list("LEVERAGE_TIERS", &[2, 3, 5]),
                 loan_cooldown_seconds: p.i64("LOAN_COOLDOWN_SECONDS", 259200),
                 loan_fee_rate: p.f64("LOAN_FEE_RATE", 0.2),
@@ -869,8 +868,8 @@ mod tests {
             ("JOPACOIN_WIN_REWARD", "3"),
             ("JOPACOIN_PER_GAME", "2"),
         ]);
-        assert_eq!(config.values.jopacoin_win_reward, 10);
-        assert_eq!(config.values.jopacoin_per_game, 5);
+        assert_eq!(config.values.jopacoin_win_reward, 20);
+        assert_eq!(config.values.jopacoin_per_game, 10);
     }
 
     #[test]

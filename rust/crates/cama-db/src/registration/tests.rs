@@ -560,6 +560,8 @@ CREATE TABLE players (
     initial_mmr INTEGER,
     current_mmr REAL,
     preferred_roles TEXT,
+    open_preferred_roles TEXT,
+    lowskill_preferred_roles TEXT,
     glicko_rating REAL,
     glicko_rd REAL,
     glicko_volatility REAL,

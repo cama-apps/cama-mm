@@ -1,6 +1,6 @@
-//! Production worker that removes lobby members who have not confirmed a
-//! ready check five minutes after it was posted or refreshed, and retires
-//! that ready check. The policy and the removal live in
+//! Production worker that reminds unconfirmed lobby members halfway through
+//! a ready check, then removes those still unconfirmed at the deadline.
+//! The policy and delivery live in
 //! [`crate::lobby_provider`]; this worker only supplies the wake-up.
 
 use std::sync::Arc;
