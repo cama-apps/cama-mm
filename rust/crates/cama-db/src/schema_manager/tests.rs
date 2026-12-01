@@ -3315,3 +3315,75 @@ fn full_wrapped_item_counts_backfill_recounts_existing_facts_only() {
     initialize_or_migrate(database.path()).unwrap();
     assert_eq!(facts(&connection), expected, "a rerun recounts identically");
 }
+
+#[test]
+fn inflation_target_override_column_supports_fresh_upgrade_and_idempotent_retry() {
+    fn override_rows(path: &Path) -> Vec<(i64, f64, Option<f64>)> {
+        Connection::open(path)
+            .expect("open policy database")
+            .prepare(
+                "SELECT guild_id,target_annual_rate,target_annual_rate_override
+                 FROM economy_policy_state ORDER BY guild_id",
+            )
+            .expect("prepare policy rows")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("read policy rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect policy rows")
+    }
+
+    let file = empty_database();
+    initialize_or_migrate(file.path()).expect("initialize fresh policy schema");
+    let connection = Connection::open(file.path()).expect("open fresh policy fixture");
+    connection
+        .execute(
+            "INSERT INTO economy_policy_state(guild_id,updated_at) VALUES(6,100)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(override_rows(file.path()), [(6, 0.05, None)]);
+
+    connection
+        .execute_batch(
+            "ALTER TABLE economy_policy_state DROP COLUMN target_annual_rate_override;
+             INSERT INTO economy_policy_state(guild_id,mode,target_annual_rate,updated_at)
+             VALUES (7,'normal',0.03,100);",
+        )
+        .expect("simulate a database predating the override column");
+    initialize_or_migrate(file.path()).expect("upgrade policy schema");
+    assert_eq!(
+        override_rows(file.path()),
+        [(6, 0.05, None), (7, 0.03, None)]
+    );
+    assert!(initialize_or_migrate(file.path()).unwrap().was_current());
+
+    // Servers that already supported overrides had a 2% SQL default and a ceiling.
+    let prior = empty_database();
+    let connection = Connection::open(prior.path()).expect("open old policy fixture");
+    connection
+        .execute_batch(
+            "CREATE TABLE economy_policy_state (
+                 guild_id INTEGER PRIMARY KEY,
+                 mode TEXT NOT NULL DEFAULT 'normal' CHECK(mode IN ('recovery','normal','disabled')),
+                 target_annual_rate REAL NOT NULL DEFAULT 0.02,
+                 inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+                 recovery_started_at INTEGER, stable_since INTEGER, updated_at INTEGER NOT NULL,
+                 target_annual_rate_override REAL
+             );
+             INSERT INTO economy_policy_state(guild_id,target_annual_rate,target_annual_rate_override,updated_at)
+             VALUES(7,0.19,0.19,100);",
+        )
+        .unwrap();
+    initialize_or_migrate(prior.path()).expect("upgrade policy with a pinned guild");
+    connection
+        .execute(
+            "INSERT INTO economy_policy_state(guild_id,updated_at) VALUES(8,100)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        override_rows(prior.path()),
+        [(7, 0.19, Some(0.19)), (8, 0.05, None)]
+    );
+    assert!(initialize_or_migrate(prior.path()).unwrap().was_current());
+}

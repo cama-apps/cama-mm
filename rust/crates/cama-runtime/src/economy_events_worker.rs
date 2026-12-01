@@ -75,17 +75,26 @@ impl EconomyEventsClock for SystemEconomyEventsClock {
 
 #[async_trait]
 pub trait EconomyEventAnnouncementPort: Send + Sync {
-    async fn announce(&self, channel_id: i64, event: &EconomyEvent) -> Result<(), String>;
+    async fn announce(
+        &self,
+        channel_id: i64,
+        event: &EconomyEvent,
+        target_annual_rate: f64,
+    ) -> Result<(), String>;
 }
 
 struct DiscordEconomyEventAnnouncement {
     discord: Arc<dyn DiscordTransport>,
-    target_annual_rate: f64,
 }
 
 #[async_trait]
 impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
-    async fn announce(&self, channel_id: i64, event: &EconomyEvent) -> Result<(), String> {
+    async fn announce(
+        &self,
+        channel_id: i64,
+        event: &EconomyEvent,
+        target_annual_rate: f64,
+    ) -> Result<(), String> {
         let channel_id = u64::try_from(channel_id)
             .map_err(|_| format!("Discord channel id {channel_id} is invalid"))?;
         let icon_url = EVENT_CATALOG
@@ -119,11 +128,8 @@ impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
                     || (event.direction.as_str() == "deflationary" && event.severity >= 3),
             },
         };
-        let public = build_public_economy_event_embed(
-            &display,
-            self.target_annual_rate,
-            icon_url.as_deref(),
-        );
+        let public =
+            build_public_economy_event_embed(&display, target_annual_rate, icon_url.as_deref());
         let mut embed = InteractionEmbed::titled(public.title)
             .description(public.description)
             .color(public.color)
@@ -192,12 +198,16 @@ impl EconomyEventsWorker {
         worker
     }
 
-    async fn ensure_guild(&self, guild_id: i64, now: i64) -> Result<Option<EconomyEvent>, String> {
+    async fn ensure_guild(
+        &self,
+        guild_id: i64,
+        now: i64,
+    ) -> Result<Option<(EconomyEvent, f64)>, String> {
         let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             service
-                .ensure_daily_event_at(guild_id, now)
-                .map(|(event, _created)| event)
+                .ensure_daily_event_with_target_at(guild_id, now)
+                .map(|(event, _, rate)| event.map(|event| (event, rate)))
                 .map_err(|error| error.to_string())
         })
         .await
@@ -260,7 +270,7 @@ impl EconomyEventsWorker {
                     continue;
                 }
             };
-            let Some(event) = event else {
+            let Some((event, target_annual_rate)) = event else {
                 continue;
             };
             let Some(slot) = SqliteEconomyEventService::<
@@ -278,7 +288,9 @@ impl EconomyEventsWorker {
                 );
                 continue;
             };
-            let delivery = self.announcements.announce(channel_id, &event);
+            let delivery = self
+                .announcements
+                .announce(channel_id, &event, target_annual_rate);
             let delivered = tokio::select! {
                 result = delivery => result,
                 () = context.cancelled() => return Ok(Duration::ZERO),
@@ -337,10 +349,7 @@ pub fn economy_events_worker_spec(
 ) -> Option<BackgroundWorkerSpec> {
     let config = EconomyEventsWorkerConfig::from_application_config(application_config);
     let announcements: Arc<dyn EconomyEventAnnouncementPort> =
-        Arc::new(DiscordEconomyEventAnnouncement {
-            discord,
-            target_annual_rate: config.event.normal_annual_rate,
-        });
+        Arc::new(DiscordEconomyEventAnnouncement { discord });
     economy_events_worker_spec_with_announcement(
         database_path,
         config,

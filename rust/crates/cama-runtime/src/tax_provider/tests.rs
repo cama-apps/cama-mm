@@ -171,7 +171,7 @@ fn user(name: &str, id: u64) -> InteractionOption {
 }
 
 #[test]
-fn schema_has_all_nine_exact_subcommands_and_options() {
+fn schema_has_all_ten_exact_subcommands_and_options() {
     let fixture = Fixture::migrated();
     let registry = fixture.registry();
     let command = registry.commands().next().expect("tax command");
@@ -193,6 +193,7 @@ fn schema_has_all_nine_exact_subcommands_and_options() {
             "resetcooldown",
             "bankruptcy",
             "ledger",
+            "inflation",
         ]
     );
     assert_eq!(
@@ -256,6 +257,10 @@ fn schema_has_all_nine_exact_subcommands_and_options() {
                     ("page", CommandOptionKind::Integer, false),
                 ],
             ),
+            (
+                "inflation",
+                vec![("percent", CommandOptionKind::Number, false)],
+            ),
         ]
     );
     let fine = command
@@ -282,6 +287,14 @@ fn schema_has_all_nine_exact_subcommands_and_options() {
     assert_eq!(ledger.options[1].min_integer, Some(1));
     assert_eq!(ledger.options[1].max_integer, Some(25));
     assert_eq!(ledger.options[2].max_integer, Some(10_000));
+    let percent = &command
+        .options
+        .iter()
+        .find(|sub| sub.name == "inflation")
+        .unwrap()
+        .options[0];
+    assert_eq!(percent.min_number, Some(-99.0));
+    assert_eq!(percent.max_number, None);
     let bankruptcy = command
         .options
         .iter()
@@ -476,6 +489,112 @@ async fn audit_and_policy_use_live_migrated_economy_state() {
     assert!(description.contains("**Mode:** Disabled"));
     assert!(description.contains("**Annual target:** +5.00%"));
     assert!(!description.contains("ceiling"));
+}
+
+fn percent(value: f64) -> InteractionOption {
+    InteractionOption {
+        name: "percent".to_owned(),
+        value: InteractionValue::Number(value),
+    }
+}
+
+async fn policy_description(fixture: &Fixture, interaction_id: u64) -> String {
+    let handler = fixture.registry().command_handler("tax").expect("handler");
+    let responder = Arc::new(Responder::default());
+    handler
+        .handle(
+            command(TAX_MAN, Some(GUILD), "policy", Vec::new(), interaction_id),
+            responder.clone(),
+        )
+        .await
+        .expect("monetary policy");
+    responder.followups.lock().expect("followups")[0].embeds[0]
+        .description
+        .clone()
+        .expect("policy description")
+}
+
+#[tokio::test]
+async fn inflation_requires_an_admin_and_a_finite_target_at_least_minus_99_percent() {
+    let fixture = Fixture::migrated();
+    let handler = fixture.registry().command_handler("tax").expect("handler");
+
+    for (actor, options, expected) in [
+        (
+            98,
+            vec![percent(5.0)],
+            "Only admins can change the inflation target.",
+        ),
+        (
+            TAX_MAN,
+            vec![percent(-100.0)],
+            "The target must be a finite percentage of at least -99%.",
+        ),
+        (
+            TAX_MAN,
+            vec![percent(f64::INFINITY)],
+            "The target must be a finite percentage of at least -99%.",
+        ),
+    ] {
+        let rejected = Arc::new(Responder::default());
+        handler
+            .handle(
+                command(actor, Some(GUILD), "inflation", options, 700),
+                rejected.clone(),
+            )
+            .await
+            .expect("rejected inflation change");
+        assert!(rejected.defers.lock().expect("defers").is_empty());
+        let responses = rejected.immediate.lock().expect("immediate");
+        assert_eq!(responses[0].content, expected);
+        assert!(responses[0].ephemeral);
+    }
+    assert!(
+        policy_description(&fixture, 701)
+            .await
+            .contains("**Annual target:** +5.00%")
+    );
+}
+
+#[tokio::test]
+async fn inflation_pins_the_policy_target_until_restored() {
+    let fixture = Fixture::migrated();
+    let handler = fixture.registry().command_handler("tax").expect("handler");
+
+    let set = Arc::new(Responder::default());
+    handler
+        .handle(
+            command(TAX_MAN, Some(GUILD), "inflation", vec![percent(150.0)], 710),
+            set.clone(),
+        )
+        .await
+        .expect("set inflation target");
+    assert_eq!(set.defers.lock().expect("defers").as_slice(), [true]);
+    let reply = set.followups.lock().expect("followups")[0].clone();
+    assert!(reply.ephemeral);
+    assert!(reply.content.contains("**+150.00%**"));
+    let pinned = policy_description(&fixture, 711).await;
+    assert!(pinned.contains("**Annual target:** +150.00%"));
+    assert!(!pinned.contains("ceiling"));
+
+    let restore = Arc::new(Responder::default());
+    handler
+        .handle(
+            command(TAX_MAN, Some(GUILD), "inflation", Vec::new(), 712),
+            restore.clone(),
+        )
+        .await
+        .expect("restore inflation target");
+    assert!(
+        restore.followups.lock().expect("followups")[0]
+            .content
+            .contains("default **+5.00%**")
+    );
+    assert!(
+        policy_description(&fixture, 713)
+            .await
+            .contains("**Annual target:** +5.00%")
+    );
 }
 
 #[tokio::test]

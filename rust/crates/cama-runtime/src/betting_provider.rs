@@ -6130,7 +6130,7 @@ fn disbursement_proposal_response_with_disabled_buttons_impl(
         .collect::<Vec<_>>();
     let mut embed = InteractionEmbed::titled("🏛️ Jopacoin Reserve Allocation Vote")
         .description(format!(
-            "**{}** {} is locked from the reserve. Choose what happens to it — every option is explained below.",
+            "At the last update, this vote held **{}** {}. Weekly pet-care refunds can reduce the amount available for disbursement.",
             proposal.fund_amount, JOPACOIN_EMOTE
         ))
         .color(0xE9_1E_63);

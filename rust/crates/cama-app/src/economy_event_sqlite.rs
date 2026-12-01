@@ -91,6 +91,16 @@ where
         guild_id: i64,
         now: i64,
     ) -> Result<(Option<db::EconomyEvent>, bool), SqliteEconomyEventError> {
+        self.ensure_daily_event_with_target_at(guild_id, now)
+            .map(|(event, created, _)| (event, created))
+    }
+
+    /// Also return the effective guild policy used for this wake's announcements.
+    pub fn ensure_daily_event_with_target_at(
+        &self,
+        guild_id: i64,
+        now: i64,
+    ) -> Result<(Option<db::EconomyEvent>, bool, f64), SqliteEconomyEventError> {
         let planner = self.planning_service(now);
         let event_date = planner.event_date_for_timestamp(now)?;
         let policy_mode = if self.config.enabled {
@@ -105,17 +115,17 @@ where
             now,
         )?;
         if !self.config.enabled || policy.mode == db::PolicyMode::Disabled {
-            return Ok((None, false));
+            return Ok((None, false, policy.target_annual_rate));
         }
         if let Some(existing) = self
             .repository
             .get_event_for_date(Some(guild_id), &event_date)?
         {
             self.ensure_activation_snapshot(guild_id, &event_date, now)?;
-            return Ok((Some(existing), false));
+            return Ok((Some(existing), false, policy.target_annual_rate));
         }
         if planner.is_before_daily_trigger(now)? {
-            return Ok((None, false));
+            return Ok((None, false, policy.target_annual_rate));
         }
 
         let before = self.repository.capture_balance_sheet(Some(guild_id))?;
@@ -208,7 +218,11 @@ where
             .repository
             .activate_event_atomic(Some(guild_id), &draft)?;
         self.ensure_activation_snapshot(guild_id, &event_date, now)?;
-        Ok((Some(activated.event), activated.created))
+        Ok((
+            Some(activated.event),
+            activated.created,
+            policy.target_annual_rate,
+        ))
     }
 
     pub fn seconds_until_next_trigger(&self) -> Result<i64, SqliteEconomyEventError> {

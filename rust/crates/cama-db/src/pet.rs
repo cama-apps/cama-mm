@@ -1954,6 +1954,17 @@ impl PetRepository {
         Ok(balance)
     }
 
+    /// Coins the weekly care refund can draw on: the reserve locked in an
+    /// active disburse vote or the available reserve budget, whichever is
+    /// greater.
+    pub fn get_refund_pool_balance(
+        &self,
+        guild_id: Option<i64>,
+    ) -> Result<i64, PetRepositoryError> {
+        let connection = self.connection()?;
+        Ok(refund_pool(&connection, Self::normalize_guild_id(guild_id))?.balance())
+    }
+
     pub fn pay_refunds_atomic(
         &self,
         guild_id: Option<i64>,
@@ -1995,6 +2006,29 @@ impl PetRepository {
             &format!("weekly pet care refund {week_key}"),
             None,
         )?;
+        let pool = refund_pool(&transaction, guild_id)?;
+        if pool.balance() < total {
+            clear_ledger_context(&transaction)?;
+            return Err(PetRepositoryFailure::FundShort.into());
+        }
+        if pool.draws_on_vote() {
+            // Release the refund out of the vote's locked reserve so the
+            // debit below is ledgered against the reserve like any payout.
+            transaction.execute(
+                "UPDATE disburse_proposals SET fund_amount = fund_amount - ?1
+                 WHERE guild_id = ?2 AND status = 'active'",
+                params![total, guild_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO nonprofit_fund (guild_id, total_collected)
+                 VALUES (?2, ?1)
+                 ON CONFLICT(guild_id) DO UPDATE SET
+                     total_collected = COALESCE(nonprofit_fund.total_collected, 0)
+                         + excluded.total_collected,
+                     updated_at = CURRENT_TIMESTAMP",
+                params![total, guild_id],
+            )?;
+        }
         let debited = transaction.execute(
             "UPDATE nonprofit_fund
              SET total_collected = total_collected - ?1, updated_at = CURRENT_TIMESTAMP
@@ -2032,6 +2066,20 @@ impl PetRepository {
                  WHERE guild_id = ?2",
                 params![unpaid, guild_id],
             )?;
+            if pool.draws_on_vote() {
+                // Undelivered shares go back where they came from.
+                transaction.execute(
+                    "UPDATE nonprofit_fund
+                     SET total_collected = total_collected - ?1, updated_at = CURRENT_TIMESTAMP
+                     WHERE guild_id = ?2",
+                    params![unpaid, guild_id],
+                )?;
+                transaction.execute(
+                    "UPDATE disburse_proposals SET fund_amount = fund_amount + ?1
+                     WHERE guild_id = ?2 AND status = 'active'",
+                    params![unpaid, guild_id],
+                )?;
+            }
             // The announcement was serialized before the credits ran, so a
             // payout that matched no players row would otherwise be announced
             // publicly as paid. Rewrite it to the coins actually delivered,
@@ -2393,6 +2441,50 @@ impl StdError for UnsupportedPetValue {}
 
 fn unsupported_pet_value(index: usize, kind: Type, column: &'static str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, kind, Box::new(UnsupportedPetValue(column)))
+}
+
+/// Weekly care refunds draw on the larger of the available reserve and the
+/// funds still locked in an active disbursement proposal.
+struct RefundPool {
+    available: i64,
+    vote_locked: Option<i64>,
+}
+
+impl RefundPool {
+    /// The vote's locked reserve funds the refund when it is at least as
+    /// large as the available budget.
+    fn draws_on_vote(&self) -> bool {
+        self.vote_locked
+            .is_some_and(|locked| locked >= self.available)
+    }
+
+    fn balance(&self) -> i64 {
+        self.vote_locked.unwrap_or(0).max(self.available)
+    }
+}
+
+fn refund_pool(connection: &Connection, guild_id: i64) -> Result<RefundPool, rusqlite::Error> {
+    let available = connection
+        .query_row(
+            "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
+            [guild_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten()
+        .unwrap_or(0);
+    let vote_locked = connection
+        .query_row(
+            "SELECT COALESCE(fund_amount, 0) FROM disburse_proposals
+             WHERE guild_id = ?1 AND status = 'active'",
+            [guild_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(RefundPool {
+        available,
+        vote_locked,
+    })
 }
 
 fn serialize_refund_announcement(notice: &RefundNotice) -> String {
@@ -2774,6 +2866,13 @@ mod tests {
                          announcement_payload TEXT,
                          announced_at         INTEGER,
                          PRIMARY KEY(guild_id, week_key)
+                     );
+                     CREATE TABLE disburse_proposals (
+                         guild_id        INTEGER PRIMARY KEY,
+                         proposal_id     INTEGER NOT NULL,
+                         fund_amount     INTEGER NOT NULL,
+                         quorum_required INTEGER NOT NULL DEFAULT 0,
+                         status          TEXT NOT NULL DEFAULT 'active'
                      );",
                     )
                     .expect("create Python-compatible pet repository schema template");
@@ -2845,6 +2944,26 @@ mod tests {
                     params![guild_id, amount],
                 )
                 .expect("seed nonprofit fund");
+        }
+
+        fn seed_disburse_vote(&self, guild_id: i64, fund_amount: i64, status: &str) {
+            self.connection()
+                .execute(
+                    "INSERT INTO disburse_proposals (guild_id, proposal_id, fund_amount, status)
+                     VALUES (?1, 1, ?2, ?3)",
+                    params![guild_id, fund_amount, status],
+                )
+                .expect("seed disburse vote");
+        }
+
+        fn disburse_vote_fund(&self, guild_id: i64) -> i64 {
+            self.connection()
+                .query_row(
+                    "SELECT fund_amount FROM disburse_proposals WHERE guild_id = ?1",
+                    [guild_id],
+                    |row| row.get(0),
+                )
+                .expect("read disburse vote fund")
         }
 
         fn adopt_result(&self, options: AdoptOptions) -> Result<Pet, PetRepositoryError> {
@@ -4762,6 +4881,110 @@ mod tests {
                     .unwrap(),
                 460
             );
+        }
+
+        #[test]
+        fn test_refund_draws_on_active_vote_when_it_holds_more() {
+            let fixture = rich_fixture();
+            fixture.seed_nonprofit(TEST_GUILD_ID, 10);
+            fixture.seed_disburse_vote(TEST_GUILD_ID, 500, "active");
+            assert_eq!(
+                fixture
+                    .repository
+                    .get_refund_pool_balance(Some(TEST_GUILD_ID))
+                    .unwrap(),
+                500
+            );
+            assert!(
+                fixture
+                    .repository
+                    .pay_refunds_atomic(
+                        Some(TEST_GUILD_ID),
+                        WEEK,
+                        &[(100, 40), (999_999, 60)],
+                        NOW,
+                        None
+                    )
+                    .unwrap()
+            );
+            assert_eq!(fixture.balance(100, TEST_GUILD_ID), 1_040);
+            // The undelivered 60 returns to the vote; the budget is untouched.
+            assert_eq!(fixture.disburse_vote_fund(TEST_GUILD_ID), 460);
+            assert_eq!(
+                fixture
+                    .repository
+                    .get_nonprofit_balance(Some(TEST_GUILD_ID))
+                    .unwrap(),
+                10
+            );
+        }
+
+        #[test]
+        fn test_refund_draws_on_budget_when_it_exceeds_active_vote() {
+            let fixture = rich_fixture();
+            fixture.seed_nonprofit(TEST_GUILD_ID, 500);
+            fixture.seed_disburse_vote(TEST_GUILD_ID, 100, "active");
+            assert_eq!(
+                fixture
+                    .repository
+                    .get_refund_pool_balance(Some(TEST_GUILD_ID))
+                    .unwrap(),
+                500
+            );
+            assert!(
+                fixture
+                    .repository
+                    .pay_refunds_atomic(Some(TEST_GUILD_ID), WEEK, &[(100, 40)], NOW, None)
+                    .unwrap()
+            );
+            assert_eq!(fixture.disburse_vote_fund(TEST_GUILD_ID), 100);
+            assert_eq!(
+                fixture
+                    .repository
+                    .get_nonprofit_balance(Some(TEST_GUILD_ID))
+                    .unwrap(),
+                460
+            );
+        }
+
+        #[test]
+        fn test_refund_ignores_finished_vote_and_never_combines_pools() {
+            let fixture = rich_fixture();
+            fixture.seed_nonprofit(TEST_GUILD_ID, 30);
+            fixture.seed_disburse_vote(TEST_GUILD_ID, 500, "completed");
+            assert_eq!(
+                fixture
+                    .repository
+                    .get_refund_pool_balance(Some(TEST_GUILD_ID))
+                    .unwrap(),
+                30
+            );
+            assert_failure(
+                fixture.repository.pay_refunds_atomic(
+                    Some(TEST_GUILD_ID),
+                    WEEK,
+                    &[(100, 40)],
+                    NOW,
+                    None,
+                ),
+                PetRepositoryFailure::FundShort,
+            );
+
+            let split = rich_fixture();
+            split.seed_nonprofit(TEST_GUILD_ID, 30);
+            split.seed_disburse_vote(TEST_GUILD_ID, 30, "active");
+            assert_failure(
+                split.repository.pay_refunds_atomic(
+                    Some(TEST_GUILD_ID),
+                    WEEK,
+                    &[(100, 40)],
+                    NOW,
+                    None,
+                ),
+                PetRepositoryFailure::FundShort,
+            );
+            assert_eq!(split.disburse_vote_fund(TEST_GUILD_ID), 30);
+            assert_eq!(split.balance(100, TEST_GUILD_ID), 1_000);
         }
 
         #[test]

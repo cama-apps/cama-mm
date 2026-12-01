@@ -3395,7 +3395,8 @@ fn disbursement_petition_embed_explains_every_option_and_progress() {
         embed
             .description
             .as_deref()
-            .is_some_and(|description| description.contains("**250**"))
+            .is_some_and(|description| description.contains("**250**")
+                && description.contains("pet-care refunds"))
     );
     let expected_options = [
         ("Even Split", "Repays every debtor evenly", "**2 votes**"),
@@ -3592,15 +3593,12 @@ async fn reserve_shows_an_active_disbursement_after_the_available_budget_is_spen
     DisbursementRepository::new(database.path())
         .create_proposal_atomic(Some(42), 900, 250)
         .unwrap();
-    PlayerRepository::new(database.path())
-        .add(&NewPlayer::new(1, "recipient", Some(42)))
-        .unwrap();
-    assert!(
-        cama_db::pet_repository::PetRepository::new(database.path())
-            .pay_refunds_atomic(Some(42), "test-week", &[(1, 25)], 100, None)
-            .unwrap()
+    assert_eq!(
+        loans
+            .deduct_from_nonprofit_fund(Some(42), 25, None)
+            .unwrap(),
+        0
     );
-    assert_eq!(loans.get_nonprofit_fund(Some(42)).unwrap(), 0);
     let provider = partial_member_cache_provider(&database, Arc::default());
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -3616,6 +3614,36 @@ async fn reserve_shows_an_active_disbursement_after_the_available_budget_is_spen
         .find(|field| field.name == "Status")
         .unwrap();
     assert_eq!(status.value, "Proposal active (225 reserved)");
+}
+
+#[test]
+fn disbursement_settles_only_the_funds_remaining_after_pet_care_refunds() {
+    let database = NamedTempFile::new().unwrap();
+    initialize_or_migrate(database.path()).unwrap();
+    let loans = LoanRepository::new(database.path());
+    loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
+    PlayerRepository::new(database.path())
+        .add(&NewPlayer::new(1, "recipient", Some(42)))
+        .unwrap();
+    let votes = DisbursementRepository::new(database.path());
+    let starting_wallet = loans.get_player_balance(1, Some(42)).unwrap().unwrap();
+    let proposal = votes.create_proposal_atomic(Some(42), 900, 250).unwrap();
+    assert_eq!(proposal.fund_amount, 225);
+    assert!(
+        cama_db::pet_repository::PetRepository::new(database.path())
+            .pay_refunds_atomic(Some(42), "test-week", &[(1, 25)], 100, None)
+            .unwrap()
+    );
+    votes.add_vote(Some(42), 900, 1, "richest").unwrap();
+    let settled = votes
+        .complete_and_disburse_atomic(Some(42), 900, "richest", true, 0, |_| 0)
+        .unwrap();
+    assert_eq!(settled.distributions, [(1, 200)]);
+    assert_eq!(
+        loans.get_player_balance(1, Some(42)).unwrap(),
+        Some(starting_wallet + 25 + 200)
+    );
+    assert_eq!(loans.get_nonprofit_fund(Some(42)).unwrap(), 25);
 }
 
 #[tokio::test]

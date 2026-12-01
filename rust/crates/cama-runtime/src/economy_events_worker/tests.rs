@@ -56,7 +56,7 @@ impl GambaGuildSource for FakeGamba {
 
 #[derive(Default)]
 struct MockDiscordAnnouncements {
-    calls: Mutex<Vec<(i64, i64)>>,
+    calls: Mutex<Vec<(i64, f64)>>,
     outcomes: Mutex<VecDeque<Result<(), String>>>,
 }
 
@@ -68,18 +68,23 @@ impl MockDiscordAnnouncements {
         }
     }
 
-    fn calls(&self) -> Vec<(i64, i64)> {
+    fn calls(&self) -> Vec<(i64, f64)> {
         self.calls.lock().expect("announcement calls lock").clone()
     }
 }
 
 #[async_trait]
 impl EconomyEventAnnouncementPort for MockDiscordAnnouncements {
-    async fn announce(&self, channel_id: i64, event: &EconomyEvent) -> Result<(), String> {
+    async fn announce(
+        &self,
+        channel_id: i64,
+        _event: &EconomyEvent,
+        target_annual_rate: f64,
+    ) -> Result<(), String> {
         self.calls
             .lock()
             .expect("announcement calls lock")
-            .push((channel_id, event.event_id));
+            .push((channel_id, target_annual_rate));
         self.outcomes
             .lock()
             .expect("announcement outcomes lock")
@@ -379,6 +384,11 @@ async fn discord_failure_is_isolated_per_guild() {
     let fixture = Fixture::migrated();
     fixture.seed_economy(GUILD);
     fixture.seed_economy(OTHER_GUILD);
+    let policies = EconomyEventRepository::new(&fixture.path);
+    policies
+        .set_target_annual_rate_override(Some(GUILD), Some(1.5), 0.05, TRIGGER)
+        .unwrap();
+    let clock = Arc::new(FixedWorkerClock::new(TRIGGER));
     let announcements = Arc::new(MockDiscordAnnouncements::with_outcomes([
         Err("guild one unavailable".to_owned()),
         Ok(()),
@@ -396,8 +406,8 @@ async fn discord_failure_is_isolated_per_guild() {
                 channel_id: OTHER_CHANNEL,
             },
         ],
-        announcements,
-        Arc::new(FixedWorkerClock::new(TRIGGER)),
+        announcements.clone(),
+        clock.clone(),
     );
     let (_shutdown, mut context) = worker_context();
 
@@ -408,6 +418,25 @@ async fn discord_failure_is_isolated_per_guild() {
 
     assert_eq!(fixture.stamps(GUILD), Some((None, None)));
     assert_eq!(fixture.stamps(OTHER_GUILD), Some((Some(TRIGGER), None)));
+    assert_eq!(
+        announcements.calls(),
+        [(CHANNEL, 1.5), (OTHER_CHANNEL, 0.05)]
+    );
+    worker.wake_once(&mut context).await.expect("initial retry");
+    assert_eq!(announcements.calls()[2], (CHANNEL, 1.5));
+
+    clock.set(TRIGGER + 12 * 60 * 60);
+    policies
+        .set_target_annual_rate_override(Some(GUILD), None, 0.05, TRIGGER + 1)
+        .unwrap();
+    worker
+        .wake_once(&mut context)
+        .await
+        .expect("reminders after reset");
+    assert_eq!(
+        &announcements.calls()[3..],
+        [(CHANNEL, 0.05), (OTHER_CHANNEL, 0.05)]
+    );
 }
 
 #[tokio::test]

@@ -345,7 +345,10 @@ impl EconomyEventRepository {
              ) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(guild_id) DO UPDATE SET
                  mode=excluded.mode,
-                 target_annual_rate=excluded.target_annual_rate,
+                 target_annual_rate=COALESCE(
+                     economy_policy_state.target_annual_rate_override,
+                     excluded.target_annual_rate
+                 ),
                  recovery_started_at=CASE
                      WHEN excluded.mode='recovery'
                       AND economy_policy_state.mode!='recovery'
@@ -367,6 +370,30 @@ impl EconomyEventRepository {
                 value: guild_id.to_string(),
             }
         })
+    }
+
+    /// Pin the guild's annual target to an admin-chosen rate, or clear the
+    /// pin with `None` so the configured default applies again. The pinned
+    /// rate survives subsequent [`Self::ensure_policy_state`] calls.
+    pub fn set_target_annual_rate_override(
+        &self,
+        guild_id: Option<i64>,
+        rate: Option<f64>,
+        default_rate: f64,
+        now: i64,
+    ) -> Result<(), EconomyEventRepositoryError> {
+        let connection = self.connection()?;
+        connection.execute(
+            "INSERT INTO economy_policy_state (
+                 guild_id, target_annual_rate, target_annual_rate_override, updated_at
+             ) VALUES (?1, COALESCE(?2, ?3), ?2, ?4)
+             ON CONFLICT(guild_id) DO UPDATE SET
+                 target_annual_rate=excluded.target_annual_rate,
+                 target_annual_rate_override=excluded.target_annual_rate_override,
+                 updated_at=excluded.updated_at",
+            params![Self::normalize_guild_id(guild_id), rate, default_rate, now],
+        )?;
+        Ok(())
     }
 
     pub fn get_policy_state(
@@ -1495,6 +1522,33 @@ mod tests {
     }
 
     #[test]
+    fn target_rate_override_survives_policy_refresh_until_cleared() {
+        let file = fixture();
+        let repository = EconomyEventRepository::new(file.path());
+        repository
+            .set_target_annual_rate_override(Some(GUILD), Some(0.15), 0.05, 50)
+            .unwrap();
+        let pinned = repository
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.05, 100)
+            .unwrap();
+        assert_eq!(pinned.target_annual_rate, 0.15);
+        let other = repository
+            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Normal, 0.05, 100)
+            .unwrap();
+        assert_eq!(other.target_annual_rate, 0.05);
+
+        repository
+            .set_target_annual_rate_override(Some(GUILD), None, 0.07, 200)
+            .unwrap();
+        let restored = repository.get_policy_state(Some(GUILD)).unwrap().unwrap();
+        assert_eq!(restored.target_annual_rate, 0.07);
+        let refreshed = repository
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.08, 250)
+            .unwrap();
+        assert_eq!(refreshed.target_annual_rate, 0.08);
+    }
+
+    #[test]
     fn legacy_policy_adopts_five_percent_and_preserves_recovery_state() {
         let file = NamedTempFile::new().unwrap();
         let connection = Connection::open(file.path()).unwrap();
@@ -2433,7 +2487,8 @@ mod tests {
             target_annual_rate REAL NOT NULL DEFAULT 0.05,
             recovery_started_at INTEGER,
             stable_since INTEGER,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            target_annual_rate_override REAL
         );
         CREATE TABLE economy_daily_snapshots (
             guild_id INTEGER NOT NULL,
