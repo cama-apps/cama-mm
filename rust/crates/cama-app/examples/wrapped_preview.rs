@@ -139,6 +139,7 @@ fn two_beat(
         treatment: media_punch(copy.treatment),
     });
     slide.art_png = hero.and_then(|slug| hero_image(slug, true));
+    slide.hero_portrait_png = hero.and_then(|slug| hero_image(slug, false));
     slide
 }
 

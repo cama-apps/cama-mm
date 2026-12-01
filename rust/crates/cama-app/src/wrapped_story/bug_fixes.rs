@@ -726,8 +726,8 @@ mod tests {
 
     use super::*;
 
-    /// 2026-01-03 02:00 UTC: nine in the evening in New York, the default
-    /// zone, and three in the morning in Berlin.
+    /// 2026-01-03 02:00 UTC: six in the evening in Los Angeles and three
+    /// in the morning in Berlin.
     const EVENING: i64 = 1_767_405_600;
 
     /// `count` quiet games for player 7, a day apart, each won on a hero

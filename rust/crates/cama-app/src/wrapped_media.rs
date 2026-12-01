@@ -273,6 +273,8 @@ pub struct WrappedSlideData {
     /// Trusted bundled art for this player, such as their pet, a boss scene,
     /// or a hero render. Never user-supplied bytes.
     pub art_png: Option<Vec<u8>>,
+    /// Steam's framed portrait for this two-beat card's hero.
+    pub hero_portrait_png: Option<Vec<u8>>,
     pub chapter_index: usize,
     pub chapter_count: usize,
     pub kind: String,
@@ -295,7 +297,7 @@ pub struct WrappedSlideData {
     pub series: Vec<f64>,
     pub secondary_series: Vec<f64>,
     pub gamba: Option<WrappedGambaData>,
-    /// Copy for a `TwoBeat` card. Its hero art travels in `art_png`.
+    /// Copy for a `TwoBeat` card.
     pub beat: Option<WrappedBeat>,
 }
 
@@ -309,6 +311,7 @@ impl WrappedSlideData {
             theme,
             artwork: WrappedArtwork::None,
             art_png: None,
+            hero_portrait_png: None,
             chapter_index: 0,
             chapter_count: 1,
             kind,

@@ -387,7 +387,7 @@ fn late_rows(timezone_hour_utc: u32, minute: u32, target_games: i64) -> Vec<Dist
         let utc_hour = match (index < late_games, player) {
             (false, _) => 18,
             (true, 1) => timezone_hour_utc,
-            (true, _) => 6,
+            (true, _) => 9,
         };
         let day = 1 + index as u32;
         row.finished_at = Some(
@@ -421,8 +421,8 @@ fn night_owl_uses_player_timezone() {
     assert_eq!(owl.display, "12:30 AM");
 
     let invalid = distinct_stories(&rows, &target_roster("Not/AZone"), 1, 3);
-    let owl = story_for(&invalid, "night_owl").expect("default timezone is Eastern");
-    assert_eq!(owl.display, "3:30 AM");
+    let owl = story_for(&invalid, "night_owl").expect("invalid timezone falls back to Pacific");
+    assert_eq!(owl.display, "12:30 AM");
 }
 
 #[test]
@@ -435,8 +435,25 @@ fn night_owl_only_counts_local_late_hours() {
         story_for(&pacific, "night_owl").map(|story| story.display.as_str()),
         Some("3:00 AM")
     );
-    let eastern = distinct_stories(&rows, &target_roster("Not/AZone"), 1, 3);
+    let eastern = distinct_stories(&rows, &target_roster("America/New_York"), 1, 3);
     assert!(story_for(&eastern, "night_owl").is_none());
+}
+
+#[test]
+fn wrapped_default_midnight_follows_pacific_daylight_saving_time() {
+    for (month, midnight_utc_hour) in [(1, 8), (7, 7)] {
+        let midnight = Utc
+            .with_ymd_and_hms(2026, month, 15, midnight_utc_hour, 0, 0)
+            .unwrap()
+            .timestamp();
+        for zone in [None, Some("Not/AZone"), Some("America/Los_Angeles")] {
+            let clock = |at| local_time(at, zone).unwrap().time();
+            assert_eq!(clock(midnight - 1).to_string(), "23:59:59");
+            assert_eq!(clock(midnight).to_string(), "00:00:00");
+        }
+        let eastern = local_time(midnight, Some("America/New_York")).unwrap();
+        assert_eq!(eastern.time().to_string(), "03:00:00");
+    }
 }
 
 #[test]
@@ -646,7 +663,7 @@ type RecordLine = (
 );
 
 /// Five games of player 7, one of them a 27-kill Invoker loss that finished
-/// at 03:30 UTC on March 4 (still March 3 in New York), plus a stranger's
+/// at 03:30 UTC on March 4 (still March 3 in Los Angeles), plus a stranger's
 /// bigger numbers that must never count.
 fn record_rows() -> (Vec<DistinctMatch>, i64) {
     let late = Utc
@@ -773,7 +790,7 @@ fn records_pick_personal_extremes_with_hero_and_date() {
         assert!(RECORD_KEYS.iter().any(|(known, _)| *known == key), "{key}");
     }
 
-    // The date is the player's own: New York by default.
+    // The date is the player's own: Los Angeles by default.
     assert_eq!(month_day(late, None).as_deref(), Some("Mar 3"));
     assert_eq!(
         month_day(late, Some("Europe/Berlin")).as_deref(),
@@ -781,7 +798,7 @@ fn records_pick_personal_extremes_with_hero_and_date() {
     );
     // So is the clock: Tuesday night at home, Wednesday morning in Berlin.
     let clock = |zone| local_time(late, zone).map(|time| time.format("%a %H:%M").to_string());
-    assert_eq!(clock(None).as_deref(), Some("Tue 22:30"));
+    assert_eq!(clock(None).as_deref(), Some("Tue 19:30"));
     assert_eq!(clock(Some("Europe/Berlin")).as_deref(), Some("Wed 04:30"));
     assert_eq!(clock(Some("Not/AZone")), clock(None));
 

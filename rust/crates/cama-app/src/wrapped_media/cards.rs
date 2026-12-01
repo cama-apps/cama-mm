@@ -343,8 +343,7 @@ fn big_number(stage: &mut Stage<'_>) {
 
 fn top_list(stage: &mut Stage<'_>) {
     let (slide, p) = (stage.slide, stage.palette);
-    // The main hero's render stands in a tile beside the heading, which
-    // narrows to make room.
+    // The heading narrows to make room for the main hero's picture.
     let art = stage
         .art
         .as_ref()

@@ -112,8 +112,7 @@ impl ArtSources {
         (bytes.len() <= 1024 * 1024).then_some(bytes)
     }
 
-    /// The hero's full render when startup has already cached it. Never
-    /// downloads; callers fall back to the portrait.
+    /// The hero's full render when startup has already cached it.
     pub(super) fn hero_render(&self, hero_id: i64) -> Option<Vec<u8>> {
         let url = self.heroes.image_url(hero_id, HeroImageSize::Render)?;
         let path = TriviaImageCache::new(&self.hero_cache)

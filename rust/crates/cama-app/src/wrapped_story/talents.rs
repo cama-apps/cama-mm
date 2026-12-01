@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn week_and_half_year_pairs_follow_the_players_clock() {
         // 2026-01-03 02:00 UTC is a Saturday in Berlin and still Friday in
-        // New York, the default zone.
+        // Los Angeles.
         let saturday_utc = 1_767_405_600;
         let rows = (0..10)
             .map(|id| DistinctMatch {

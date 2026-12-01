@@ -857,7 +857,11 @@ fn test_player_lobby_status_has_no_target_player_option() {
     assert!(status.options.is_empty());
 }
 
-async fn lobby_status_response(database: &NamedTempFile, user_id: u64) -> InteractionResponse {
+async fn player_status_response(
+    database: &NamedTempFile,
+    user_id: u64,
+    group: &str,
+) -> InteractionResponse {
     let server = RouteServer::start(Vec::new());
     let provider = PlayerRegistrationProvider::with_config(
         database.path(),
@@ -879,7 +883,7 @@ async fn lobby_status_response(database: &NamedTempFile, user_id: u64) -> Intera
                 channel_id: Some(9),
                 member_permissions: None,
                 options: vec![InteractionOption {
-                    name: "lobby".to_owned(),
+                    name: group.to_owned(),
                     value: InteractionValue::SubcommandGroup(vec![InteractionOption {
                         name: "status".to_owned(),
                         value: InteractionValue::Subcommand(Vec::new()),
@@ -889,14 +893,37 @@ async fn lobby_status_response(database: &NamedTempFile, user_id: u64) -> Intera
             responder.clone(),
         )
         .await
-        .expect("lobby status response");
+        .expect("player status response");
     let captured = responder.captured.lock().expect("response capture");
     assert_eq!(captured.deferred, [true]);
     captured
         .followups
         .last()
-        .expect("lobby status followup")
+        .expect("player status followup")
         .clone()
+}
+
+#[tokio::test]
+async fn timezone_status_identifies_the_wrapped_default_and_saved_preference() {
+    let database = database();
+    seed_curfew_player(&database, 42);
+    let unset = player_status_response(&database, 42, "timezone").await;
+    assert!(unset.content.contains("Wrapped uses America/Los_Angeles"));
+    assert!(
+        unset
+            .content
+            .contains("Curfews default to America/New_York")
+    );
+
+    Connection::open(database.path())
+        .unwrap()
+        .execute(
+            "UPDATE players SET timezone='America/New_York' WHERE discord_id=42 AND guild_id=42",
+            [],
+        )
+        .unwrap();
+    let saved = player_status_response(&database, 42, "timezone").await;
+    assert_eq!(saved.content, "Your timezone is **America/New_York**.");
 }
 
 #[tokio::test]
@@ -919,7 +946,7 @@ async fn test_player_lobby_status_exposes_only_the_callers_suspension_and_low_pr
             now + 9_000
         ))
         .expect("seed private lobby status");
-    let response = lobby_status_response(&database, 42).await;
+    let response = player_status_response(&database, 42, "lobby").await;
     assert!(response.ephemeral);
     assert!(response.content.contains("Lobby suspension"));
     assert!(response.content.contains("All You Can Feed"));
@@ -959,7 +986,7 @@ async fn test_player_lobby_status_reports_low_priority_without_a_suspension() {
              ) VALUES(42,42,3,1,1,NULL,1,999);",
         )
         .expect("seed low priority without a suspension");
-    let response = lobby_status_response(&database, 42).await;
+    let response = player_status_response(&database, 42, "lobby").await;
     assert!(response.ephemeral);
     assert!(!response.content.contains("Lobby suspension"));
     assert!(!response.content.contains("All clear"));
@@ -989,7 +1016,7 @@ async fn test_player_lobby_status_ignores_served_and_other_guild_low_priority() 
              ) VALUES(43,42,5,5,1,'somebody else',999);",
         )
         .expect("seed drained, cross-guild, and foreign low priority");
-    let response = lobby_status_response(&database, 42).await;
+    let response = player_status_response(&database, 42, "lobby").await;
     assert!(response.content.contains("All clear"));
     assert!(!response.content.contains("**Low priority**"));
     assert!(!response.content.contains("wins completed"));
@@ -1001,7 +1028,7 @@ async fn test_player_lobby_status_ignores_served_and_other_guild_low_priority() 
 #[tokio::test]
 async fn test_player_lobby_status_reports_no_active_suspension() {
     let database = database();
-    let response = lobby_status_response(&database, 88).await;
+    let response = player_status_response(&database, 88, "lobby").await;
     assert!(response.ephemeral);
     assert_eq!(
         response.content,
@@ -2256,7 +2283,7 @@ async fn test_player_lobby_status_hides_reasons_written_before_they_were_player_
              ) VALUES(42,42,3,2,1,'reported by Bob for griefing',0,987654321098);",
         )
         .expect("seed a row authored under the admin-only reason contract");
-    let response = lobby_status_response(&database, 42).await;
+    let response = player_status_response(&database, 42, "lobby").await;
     assert!(
         response
             .content
