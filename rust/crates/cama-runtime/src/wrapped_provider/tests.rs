@@ -1977,6 +1977,7 @@ fn hero_render_reads_cache_and_never_downloads() {
     let cache = heroes.path().join("trivia");
     std::fs::create_dir_all(cache.join("heroes/renders")).unwrap();
     std::fs::write(cache.join("heroes/renders/antimage.png"), b"render").unwrap();
+    std::fs::write(cache.join("heroes/axe.png"), b"portrait").unwrap();
     std::fs::write(
         cache.join("heroes/renders/axe.png"),
         vec![0_u8; 4 * 1024 * 1024 + 1],
@@ -1990,6 +1991,13 @@ fn hero_render_reads_cache_and_never_downloads() {
     // Oversized files, unknown heroes and uncached renders yield nothing.
     assert_eq!(art.hero_render(2), None);
     assert_eq!(art.hero_render(999), None);
+    let mut slide = base_slide("story_record", "Record", "Player", "2026");
+    distinct::set_hero_art(&mut slide, &art, Some(2));
+    assert_eq!(
+        slide.hero_portrait_png.as_deref(),
+        Some(b"portrait".as_slice())
+    );
+    assert_eq!(slide.art_png, None);
 }
 
 /// Peers carry snowflake-sized ids, so a leaked id shows as a long digit run.
@@ -2076,7 +2084,7 @@ impl Fixture {
             // The sixth game is the one the player's team threw.
             let gold = (index == 5)
                 .then_some(r#"{"radiant_gold_adv":[0,1500,6000,12000,15000,9000,2000,-4000]}"#);
-            // 08:30 UTC finishes are the small hours in New York.
+            // 08:30 UTC finishes are in the small hours in Los Angeles.
             game(
                 match_id,
                 format!("2026-03-{:02} 08:30:00", index + 1),
@@ -2720,11 +2728,13 @@ fn deck_respects_the_story_budget_for_an_all_activity_player() {
 }
 
 #[test]
-fn record_cards_use_hero_render_and_credit_the_game() {
+fn record_cards_use_hero_portrait_and_render_and_credit_the_game() {
     let fixture = Fixture::league(12);
     seed_record_games(&fixture);
     seed_first_bloods(&fixture);
-    let (_heroes, art, render) = anti_mage_art();
+    let (heroes, art, render) = anti_mage_art();
+    let portrait = std::fs::read(repository_assets().join("wrapped/ward.png")).unwrap();
+    std::fs::write(heroes.path().join("trivia/heroes/antimage.png"), &portrait).unwrap();
     let raw = WrappedSources::with_art(&fixture.path, art)
         .load(GUILD as i64, OWNER as i64, 2026)
         .unwrap()
@@ -2767,9 +2777,19 @@ fn record_cards_use_hero_render_and_credit_the_game() {
     );
     let cinema = story
         .iter()
-        .filter_map(|slide| slide.beat.as_ref())
-        .find(|beat| beat.treatment == WrappedPunch::Cinema)
+        .find(|slide| {
+            slide
+                .beat
+                .as_ref()
+                .is_some_and(|beat| beat.treatment == WrappedPunch::Cinema)
+        })
         .expect("the best game's cinema card");
+    assert_eq!(cinema.art_png.as_deref(), Some(render.as_slice()));
+    assert_eq!(
+        cinema.hero_portrait_png.as_deref(),
+        Some(portrait.as_slice())
+    );
+    let cinema = cinema.beat.as_ref().unwrap();
     assert!(
         cinema.credit.starts_with("31 / 13 / 10"),
         "{}",
@@ -2779,6 +2799,10 @@ fn record_cards_use_hero_render_and_credit_the_game() {
     for (slide, beat) in records.iter().zip(&beats) {
         assert_eq!(slide.layout, WrappedLayout::TwoBeat);
         assert_eq!(slide.art_png.as_deref(), Some(render.as_slice()));
+        assert_eq!(
+            slide.hero_portrait_png.as_deref(),
+            Some(portrait.as_slice())
+        );
         assert_eq!(beat.treatment, WrappedPunch::Plain);
         assert!(!beat.setup.is_empty() && !beat.punch.is_empty());
         render_wrapped_slide(slide).expect("a record card renders");
@@ -2794,6 +2818,7 @@ fn record_cards_use_hero_render_and_credit_the_game() {
         ("83%", "Won 10 of 12 on Anti-Mage")
     );
     assert_eq!(hero.art_png.as_deref(), Some(render.as_slice()));
+    assert_eq!(hero.hero_portrait_png.as_deref(), Some(portrait.as_slice()));
 }
 
 #[test]

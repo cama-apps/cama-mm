@@ -12,9 +12,9 @@ pub(super) const ROW_FRAME: (usize, usize) = (128, 72);
 pub(super) const RECAP_ROW_FRAME: (usize, usize) = (80, 45);
 /// The hero inside a two-beat setup's frame, 16:9 like Steam's portraits.
 pub(super) const BEAT_FRAME: (usize, usize) = (384, 216);
-/// The open letterbox of a Cinema punchline: full width, cut from a 16:9 still.
+/// The available letterbox for a Cinema punchline.
 pub(super) const CINEMA_FRAME: (usize, usize) = (720, 332);
-/// The main hero's render beside the top-heroes heading.
+/// Space for the main hero beside the top-heroes heading.
 pub(super) const TOP_HERO_FRAME: (usize, usize) = (220, 220);
 
 fn battlefield() -> Option<&'static DecodedPng> {
@@ -68,15 +68,13 @@ pub(super) fn prepare(slide: &WrappedSlideData) -> Option<PreparedArt> {
             let (width, height) = fit_within(&image, SPOTLIGHT_FRAME);
             resample(&image, width, height)
         }),
-        // Trusted hero renders arrive at full size; show the head and torso.
         WrappedLayout::TopList => slide
-            .art_png
-            .as_deref()
-            .and_then(decode_art_png)
-            .map(|image| {
-                let region = hero_region(&image, TOP_HERO_FRAME, 0.45);
-                resample_region(&image, region, TOP_HERO_FRAME)
-            }),
+            .rows
+            .first()
+            .and_then(|row| row.image_png.as_deref())
+            .and_then(decode_png)
+            .or_else(|| slide.art_png.as_deref().and_then(decode_art_png))
+            .map(|image| fitted(&image, TOP_HERO_FRAME)),
         WrappedLayout::BigNumber => {
             let kind = character(slide.artwork)?;
             Some(resample(kind, CHARACTER_FRAME.0, CHARACTER_FRAME.1))
@@ -147,91 +145,27 @@ fn fitted(image: &DecodedPng, frame: (usize, usize)) -> PreparedArt {
     resample_region(image, region, fit_within(image, frame))
 }
 
-/// A two-beat card's hero: framed beside the setup, letterboxed full width on
-/// a Cinema punchline, and standing beside a Plain punchline wherever its
-/// silhouette clears the type. One decode serves all three.
+/// Framed shots use the Steam portrait. The full-body render stands beside
+/// a Plain punchline. If only one image decodes, it serves both roles.
 pub(super) fn prepare_beat(
     slide: &WrappedSlideData,
 ) -> (Option<PreparedArt>, Option<PreparedArt>, Option<PlacedArt>) {
-    let Some(image) = slide.art_png.as_deref().and_then(decode_art_png) else {
+    let portrait = slide.hero_portrait_png.as_deref().and_then(decode_png);
+    let treatment = slide.beat.as_ref().map(|beat| beat.treatment);
+    let render = if portrait.is_none() || treatment == Some(WrappedPunch::Plain) {
+        slide.art_png.as_deref().and_then(decode_art_png)
+    } else {
+        None
+    };
+    let Some(framed) = portrait.as_ref().or(render.as_ref()) else {
         return (None, None, None);
     };
-    let cinema = slide
-        .beat
-        .as_ref()
-        .is_some_and(|beat| beat.treatment == WrappedPunch::Cinema);
-    let framed = resample_region(&image, hero_region(&image, BEAT_FRAME, 0.32), BEAT_FRAME);
-    let still = cinema.then(|| {
-        vignette(resample_region(
-            &image,
-            hero_region(&image, CINEMA_FRAME, 0.3),
-            CINEMA_FRAME,
-        ))
+    let still =
+        (treatment == Some(WrappedPunch::Cinema)).then(|| vignette(fitted(framed, CINEMA_FRAME)));
+    let beside = super::beats::punch_art_clearance(slide).and_then(|taken| {
+        super::placement::place_beside(render.as_ref().unwrap_or(framed), &taken)
     });
-    let beside = super::beats::punch_art_clearance(slide)
-        .and_then(|taken| super::placement::place_beside(&image, &taken));
-    (Some(framed), still, beside)
-}
-
-/// The source rectangle `(left, top, width, height)` to show in `frame`. A
-/// transparent full-body render is cut to its head and shoulders, `reach` of
-/// the figure's height. Art already cut off at its bottom edge is only fitted:
-/// from the top for a cutout, about the center for an opaque portrait.
-fn hero_region(image: &DecodedPng, frame: (usize, usize), reach: f32) -> (f32, f32, f32, f32) {
-    let aspect = frame.0 as f32 / frame.1 as f32;
-    let (image_width, image_height) = (image.width as f32, image.height as f32);
-    let alpha = |x: usize, y: usize| image.pixels[(y * image.width + x) * 4 + 3];
-    let last_y = image.height - 1;
-    let cutout = super::placement::is_cutout(image);
-    // Smoke and glows are see-through; the figure is what is mostly opaque.
-    let opaque = |x: usize, y: usize| alpha(x, y) >= 128;
-    let solid = |y: usize| (0..image.width).any(|x| opaque(x, y));
-    let figure = cutout
-        .then(|| {
-            let top = (0..image.height).find(|y| solid(*y))?;
-            let bottom = (top..image.height).rev().find(|y| solid(*y))?;
-            Some((top, bottom))
-        })
-        .flatten();
-    let Some((top, bottom)) = figure.filter(|(_, bottom)| *bottom < last_y) else {
-        let width = image_width.min(image_height * aspect);
-        let height = width / aspect;
-        let top = if cutout {
-            0.0
-        } else {
-            (image_height - height) / 2.0
-        };
-        return ((image_width - width) / 2.0, top, width, height);
-    };
-    // Center on the head: the weighted middle of the figure's top rows.
-    let figure_height = (bottom - top + 1) as f32;
-    // Millions of weighted positions: accumulate wide so the sum stays exact.
-    let (mut weight, mut sum) = (0_u64, 0_u64);
-    for y in top..top + (figure_height * 0.22) as usize {
-        for x in 0..image.width {
-            let value = if opaque(x, y) {
-                u64::from(alpha(x, y))
-            } else {
-                0
-            };
-            weight += value;
-            sum += value * x as u64;
-        }
-    }
-    let center = if weight > 0 {
-        (sum as f64 / weight as f64) as f32
-    } else {
-        image_width / 2.0
-    };
-    let mut height = figure_height * reach;
-    let mut width = height * aspect;
-    if width > image_width {
-        width = image_width;
-        height = width / aspect;
-    }
-    let left = (center - width / 2.0).clamp(0.0, image_width - width);
-    let top = (top as f32 - height * 0.06).clamp(0.0, (image_height - height).max(0.0));
-    (left, top, width, height.min(image_height))
+    (Some(fitted(framed, BEAT_FRAME)), still, beside)
 }
 
 /// Resample `region` of `image` into `frame`, averaging several premultiplied
@@ -495,53 +429,6 @@ mod tests {
         slide.art_png = Some(b"not png".to_vec());
         assert!(prepare(&slide).is_none());
         assert!(render_wrapped_slide(&slide).is_ok());
-    }
-
-    #[test]
-    fn hero_art_frames_a_renders_head_and_only_fits_other_art() {
-        // A 200x800 figure standing clear of every edge of a 1000 px render.
-        let mut render = DecodedPng {
-            width: 1000,
-            height: 1000,
-            pixels: vec![0; 1000 * 1000 * 4],
-        };
-        fn fill(render: &mut DecodedPng, rows: std::ops::Range<usize>) {
-            for y in rows {
-                for x in 400..600 {
-                    render.pixels[(y * 1000 + x) * 4 + 3] = 255;
-                }
-            }
-        }
-        fill(&mut render, 100..900);
-        // See-through smoke above and beside the head is not the head, and
-        // does not pull the frame off it.
-        let haze = [(20..100, 300..700), (100..200, 0..380)];
-        for (rows, columns) in haze {
-            for y in rows {
-                for x in columns.clone() {
-                    render.pixels[(y * 1000 + x) * 4 + 3] = 60;
-                }
-            }
-        }
-        let (left, top, width, height) = hero_region(&render, (16, 9), 0.25);
-        assert_eq!(height, 200.0, "a quarter of the figure");
-        assert!((top - 88.0).abs() < 0.01, "just above the head: {top}");
-        assert!((left + width / 2.0 - 499.5).abs() < 0.01, "centered on it");
-        // Art already cut off at the bottom is fitted from its top.
-        fill(&mut render, 900..1000);
-        assert_eq!(
-            hero_region(&render, (16, 9), 0.25),
-            (0.0, 0.0, 1000.0, 562.5)
-        );
-        // An opaque portrait is cropped about its center.
-        let portrait = DecodedPng {
-            width: 256,
-            height: 144,
-            pixels: vec![255; 256 * 144 * 4],
-        };
-        let (left, top, width, height) = hero_region(&portrait, CINEMA_FRAME, 0.3);
-        assert_eq!((left, width), (0.0, 256.0));
-        assert!((top * 2.0 + height - 144.0).abs() < 0.01);
     }
 
     #[test]

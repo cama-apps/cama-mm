@@ -131,7 +131,7 @@ fn tracked(
     }
 }
 
-/// A movie title card: the hero letterboxed full width, the punchline in
+/// A movie title card: the hero in a letterbox, the punchline in
 /// spaced serif caps, and the credit as a tracked caption.
 pub(super) fn cinema(stage: &mut Stage<'_>, beat: &WrappedBeat, look: Look) {
     let style = punch_type(WrappedPunch::Cinema);

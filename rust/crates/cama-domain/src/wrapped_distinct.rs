@@ -13,7 +13,6 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Tz;
 
-use crate::timezone::DEFAULT_TIMEZONE;
 use crate::wrapped_activity::ServerRank;
 
 use Direction::{Popoff, Roast};
@@ -26,6 +25,9 @@ pub use records::{
     COUNT_RECORDS, HeroLine, HeroYear, PersonalRecord, RECORD_KEYS, hero_year, local_time,
     month_day, personal_records, record_twin, select_records,
 };
+
+/// The clock Wrapped uses when a player has no valid timezone preference.
+pub const WRAPPED_DEFAULT_TIMEZONE: Tz = chrono_tz::America::Los_Angeles;
 
 /// Below this many eligible players a metric is too thin to rank.
 pub const SMALL_POPULATION: usize = 12;
@@ -840,8 +842,7 @@ fn place(row: &Row, high: Direction, value: f64, population: &[f64]) -> Option<P
 fn zone_for(timezone: Option<&str>) -> Tz {
     timezone
         .and_then(|name| Tz::from_str(name).ok())
-        .or_else(|| Tz::from_str(DEFAULT_TIMEZONE).ok())
-        .unwrap_or(Tz::UTC)
+        .unwrap_or(WRAPPED_DEFAULT_TIMEZONE)
 }
 
 fn compare_stories(a: &DistinctStory, b: &DistinctStory) -> Ordering {

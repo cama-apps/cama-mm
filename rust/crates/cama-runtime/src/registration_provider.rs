@@ -2230,9 +2230,10 @@ impl PlayerRegistrationHandler {
                 followup_ephemeral(
                     &responder,
                     format!(
-                        "You haven't set a timezone yet (defaults to {} where needed). \
-                         Use `/player timezone set`.",
-                        cama_domain::timezone::DEFAULT_TIMEZONE
+                        "You haven't set a timezone yet. Wrapped uses {} for your local time. \
+                         Curfews default to {}. Use `/player timezone set`.",
+                        cama_domain::wrapped_distinct::WRAPPED_DEFAULT_TIMEZONE,
+                        cama_domain::curfew::DEFAULT_TIMEZONE
                     ),
                 )
                 .await

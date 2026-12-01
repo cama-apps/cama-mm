@@ -83,8 +83,7 @@ pub(super) fn distinct_slides(
             username,
             year_label,
         );
-        // Every story about a hero wears that hero's render.
-        slide.art_png = story.hero_id.and_then(|hero| hero_art(art, hero));
+        set_hero_art(&mut slide, art, story.hero_id);
         copy.treatment = treat(&mut slide, story, copy.treatment, rows, target, gold);
         set_beat(&mut slide, story.direction, copy);
         cards.push((story.direction, slide));
@@ -194,9 +193,10 @@ fn team_gold(
     (series.iter().filter(|lead| lead.is_finite()).count() >= 2).then_some(series)
 }
 
-/// The hero's full render, or its portrait when no render is cached.
-pub(super) fn hero_art(art: &ArtSources, hero: i64) -> Option<Vec<u8>> {
-    art.hero_render(hero).or_else(|| art.hero_portrait(hero))
+/// Framed close-ups use the portrait; standing figures use the full render.
+pub(super) fn set_hero_art(slide: &mut WrappedSlideData, art: &ArtSources, hero: Option<i64>) {
+    slide.hero_portrait_png = hero.and_then(|id| art.hero_portrait(id));
+    slide.art_png = hero.and_then(|id| art.hero_render(id));
 }
 
 pub(super) fn set_beat(slide: &mut WrappedSlideData, direction: Direction, copy: StoryCopy) {

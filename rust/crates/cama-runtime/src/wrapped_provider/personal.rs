@@ -15,7 +15,7 @@ use cama_domain::wrapped_distinct::{
 use super::activity::ArtSources;
 use super::base_slide;
 use super::deck::{MOST_HERO_STORIES, MOST_RECORDS};
-use super::distinct::{hero_art, set_beat};
+use super::distinct::{set_beat, set_hero_art};
 
 /// How many record cards `candidates` can fill.
 pub(super) fn record_count(candidates: &[PersonalRecord]) -> usize {
@@ -66,7 +66,7 @@ pub(super) fn record_story_slides(
                 .and_then(|finished| month_day(finished, timezone));
             let copy = record_copy(record, hero, date.as_deref(), seed);
             let mut slide = base_slide("story_record", "Personal records", username, year_label);
-            slide.art_png = record.hero_id.and_then(|hero| hero_art(art, hero));
+            set_hero_art(&mut slide, art, record.hero_id);
             set_beat(&mut slide, record.direction, copy);
             slide
         })
@@ -147,8 +147,7 @@ pub(super) fn hero_story_slides(
         .take(limit)
         .map(|story| {
             let mut slide = base_slide("story_hero_year", story.title, username, year_label);
-            // A split is about the map, not one hero, so it carries no art.
-            slide.art_png = story.hero_id.and_then(|hero| hero_art(art, hero));
+            set_hero_art(&mut slide, art, story.hero_id);
             set_beat(&mut slide, story.direction, story.copy.clone());
             slide
         })

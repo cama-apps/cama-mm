@@ -440,7 +440,6 @@ fn setup(stage: &mut Stage<'_>, beat: &WrappedBeat) {
             stage.canvas.rounded_rect(frame, FRAME_RADIUS, INK);
         }
         let (art_left, art_top) = (left + FRAME_BORDER, y + FRAME_BORDER);
-        // Hero renders are cutouts; the frame's ink shows through behind them.
         super::artwork::draw(
             stage,
             art_left,

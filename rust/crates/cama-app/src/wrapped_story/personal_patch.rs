@@ -1291,8 +1291,8 @@ mod tests {
 
     #[test]
     fn weekday_specialist_uses_the_players_clock() {
-        // 2026-01-03 02:00 UTC: Friday evening in New York, the default
-        // zone, and Saturday morning in Berlin. Then weekly.
+        // 2026-01-03 02:00 UTC: Friday evening in Los Angeles and Saturday
+        // morning in Berlin. Then weekly.
         let rows = |wins: usize| {
             (0..5_i64)
                 .map(|week| DistinctMatch {

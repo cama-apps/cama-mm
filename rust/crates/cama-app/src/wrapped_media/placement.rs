@@ -30,7 +30,7 @@ struct Silhouette {
 }
 
 /// Whether the image is a transparent cutout: all four corners see-through.
-pub(super) fn is_cutout(image: &DecodedPng) -> bool {
+fn is_cutout(image: &DecodedPng) -> bool {
     let (last_x, last_y) = (image.width - 1, image.height - 1);
     [(0, 0), (last_x, 0), (0, last_y), (last_x, last_y)]
         .into_iter()

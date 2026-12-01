@@ -615,6 +615,39 @@ fn portrait() -> Vec<u8> {
 }
 
 #[test]
+fn framed_hero_uses_the_portrait_and_standing_hero_uses_the_render() {
+    let mut slide = two_beat(WrappedPunch::Cinema);
+    slide.art_png = Some(full_render());
+    slide.hero_portrait_png = Some(portrait());
+    let center = |art: &stage::PreparedArt| {
+        let offset = (art.height / 2 * art.width + art.width / 2) * 4;
+        art.pixels[offset..offset + 4].to_vec()
+    };
+    let stage = stage::Stage::new(&slide);
+    assert_eq!(center(stage.art.as_ref().unwrap()), [160, 40, 60, 255]);
+    assert_eq!(
+        center(stage.still_art.as_ref().unwrap()),
+        [160, 40, 60, 255]
+    );
+
+    slide.beat.as_mut().unwrap().treatment = WrappedPunch::Plain;
+    let standing = stage::Stage::new(&slide).punch_art.unwrap();
+    assert_ne!(center(&standing.art), [160, 40, 60, 255]);
+    slide.art_png = None;
+    assert_eq!(
+        center(stage::Stage::new(&slide).art.as_ref().unwrap()),
+        [160, 40, 60, 255]
+    );
+    slide.hero_portrait_png = Some(b"broken portrait".to_vec());
+    slide.art_png = Some(full_render());
+    let fallback = stage::Stage::new(&slide).art.unwrap();
+    assert_eq!(
+        fallback.width, fallback.height,
+        "the whole square render fits"
+    );
+}
+
+#[test]
 fn plain_punchline_keeps_the_hero_clear_of_its_type() {
     for punch in [
         "Stop picking it.",
@@ -1043,7 +1076,7 @@ fn top_heroes_show_portraits_and_keep_slots_for_missing_ones() {
         .map(|index| WrappedRow::new(format!("Hero {index}"), "10 games"))
         .collect();
     let green = [0, 200, 0];
-    slide.rows[0].image_png = Some(encode_png(&Canvas::new(256, 144, Rgba::rgb(0, 200, 0))));
+    slide.rows[1].image_png = Some(encode_png(&Canvas::new(256, 144, Rgba::rgb(0, 200, 0))));
     slide.rows[2].image_png = Some(b"not png".to_vec());
     let count = |slide: &WrappedSlideData| {
         decode_png(&render_wrapped_slide(slide).unwrap())
@@ -1063,7 +1096,7 @@ fn top_heroes_show_portraits_and_keep_slots_for_missing_ones() {
 }
 
 #[test]
-fn top_heroes_stand_the_main_hero_render_beside_the_heading() {
+fn top_heroes_show_the_main_hero_portrait_beside_the_heading() {
     let mut slide = WrappedSlideData::new("story_hero", "Your heroes");
     slide.stat_label = "12 heroes across 120 recorded picks".to_owned();
     slide.badge = "#1 by Anti-Mage games (40 players)".to_owned();
@@ -1071,15 +1104,15 @@ fn top_heroes_stand_the_main_hero_render_beside_the_heading() {
         .map(|index| WrappedRow::new(format!("Hero {index}"), "10 games · 60% wins"))
         .collect();
     let green = encode_png(&Canvas::new(256, 144, Rgba::rgb(0, 200, 0)));
-    slide.rows[0].image_png = Some(green);
     let plain = stage::render_still(&slide);
+    slide.rows[0].image_png = Some(green);
     slide.art_png = Some(full_render());
     let prepared = stage::Stage::new(&slide);
-    let art = prepared.art.as_ref().expect("the full render decodes");
+    let art = prepared.art.as_ref().expect("the portrait decodes");
     assert_eq!(
         (art.width, art.height),
-        super::artwork::TOP_HERO_FRAME,
-        "one head-and-shoulders tile"
+        (220, 123),
+        "the whole widescreen portrait fits in the tile"
     );
     let framed = stage::render_still(&slide);
     // The tile sits in the top-right corner, clear of the left text column.
@@ -1092,7 +1125,8 @@ fn top_heroes_stand_the_main_hero_render_beside_the_heading() {
             })
             .count()
     };
-    assert!(changed(470, 90, 670, 280) > 200 * 190 / 2);
+    assert!(changed(470, 90, 670, 180) > 200 * 90 / 2);
+    assert!(art.pixels.chunks_exact(4).all(|p| p == [0, 200, 0, 255]));
     // The portrait rows still have room for their pictures.
     let portrait = framed
         .pixels
