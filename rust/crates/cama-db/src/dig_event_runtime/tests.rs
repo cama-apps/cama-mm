@@ -25,7 +25,12 @@ impl Fixture {
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA busy_timeout = 5000;
-                 CREATE TABLE players (
+                 CREATE TABLE nonprofit_fund (
+                    guild_id INTEGER PRIMARY KEY,
+                    total_collected INTEGER DEFAULT 0,
+                    updated_at TIMESTAMP
+                );
+                CREATE TABLE players (
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL DEFAULT 0,
                      discord_username TEXT NOT NULL,
@@ -219,6 +224,7 @@ fn gear_request<'a>(
         buff_mutation: EventJsonMutation::Replace(r#"{"id":"armory_focus","digs_remaining":3}"#),
         curse_mutation: EventJsonMutation::Clear,
         balance_delta: 13,
+        splash_burn: 0,
         reward: Some(DigEventReward::Gear {
             item_id: "glassbreaker_pick",
             slot: "weapon",
@@ -502,7 +508,8 @@ fn duplicate_delivery_returns_original_receipt_without_second_write() {
         .actor_snapshot_for_event(key(ACTOR, Some(GUILD)))
         .unwrap()
         .unwrap();
-    let request = gear_request(&expected, "interaction:duplicate");
+    let mut request = gear_request(&expected, "interaction:duplicate");
+    request.splash_burn = 20;
     let first = fixture
         .repository
         .settle_actor_atomic_for_event(request)
@@ -523,6 +530,14 @@ fn duplicate_delivery_returns_original_receipt_without_second_write() {
     assert_eq!(first.reward_row_id, second.reward_row_id);
 
     let connection = fixture.connection();
+    let collected = connection
+        .query_row(
+            "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
+            [GUILD],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(collected, 20 - request.balance_delta);
     for table in ["dig_actions", "dig_gear", "economy_ledger_entries"] {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         assert_eq!(

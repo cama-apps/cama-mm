@@ -619,9 +619,8 @@ impl DeadlockBettingRepository {
                 )?;
             }
         }
-        // Dota's zero-winning-stake rule pays no bettors. Return unused seed
-        // to its funding source; unclaimed player stakes remain a sink, just
-        // like Dota. Taxes likewise remain sinks, never a new seed subsidy.
+        // If nobody backed the winner, the original Deadlock seed goes back
+        // to its own fund. Player-funded proceeds go to the guild nonprofit.
         if payouts.is_empty() {
             fund_credit(&tx, guild_id, current.seed)?;
             receipt(
@@ -634,6 +633,24 @@ impl DeadlockBettingRepository {
                 "{}",
                 now,
             )?;
+        }
+        let funded_pool = if payouts.is_empty() {
+            total
+        } else {
+            total + current.seed
+        };
+        let paid: i128 = result.gross_payouts.values().copied().map(i128::from).sum();
+        let withheld: i128 = result.deductions.values().copied().map(i128::from).sum();
+        let collected = i64::try_from((i128::from(funded_pool) - paid).max(0) + withheld)
+            .map_err(|_| invalid("Nonprofit proceeds overflow"))?;
+        if collected > 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO economy_ledger_context(id,source,related_type,related_id,reason)
+                 VALUES (1,'deadlock_settlement','deadlock_market',?1,'unpaid pool and wager deductions')",
+                [&current.market_id],
+            )?;
+            cama_db_core::credit_nonprofit(&tx, guild_id, collected)?;
+            tx.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
         }
         receipt(
             &tx,
@@ -1435,6 +1452,8 @@ mod tests {
         assert_eq!(balance(&repo.connection().unwrap(), 1, 10).unwrap(), 20);
         assert_eq!(&repo.settle_recorded(1, 1, 40).unwrap(), result);
         assert!(repo.recover(50).unwrap().is_empty());
+        let loans = crate::loan_repository::LoanRepository::new(&repo.path);
+        assert_eq!(loans.get_nonprofit_fund(Some(1)).unwrap(), 16);
         assert!(repo.refund_aborted(1, 1, 50).is_err());
     }
     #[test]
@@ -1505,13 +1524,17 @@ mod tests {
         assert_eq!(balance(&repo.connection().unwrap(), 1, 9).unwrap(), 5);
     }
     #[test]
-    fn no_winning_stakes_preserves_existing_sink_policy() {
+    fn no_winning_stakes_go_to_the_nonprofit_once() {
         let (_db, repo) = fixture();
         repo.open_market(1, 1, &terms(), 0).unwrap();
         repo.place_bet(&bet(9, 2, 25, "lose")).unwrap();
         record(&repo, 1);
         repo.settle_recorded(1, 1, 30).unwrap();
+        repo.settle_recorded(1, 1, 31).unwrap();
         assert_eq!(repo.seed_balance(1).unwrap(), 0);
+        let loans = crate::loan_repository::LoanRepository::new(&repo.path);
+        assert_eq!(loans.get_nonprofit_fund(Some(1)).unwrap(), 25);
+        assert_eq!(loans.get_nonprofit_fund(Some(2)).unwrap(), 0);
         assert_eq!(repo.connection().unwrap().query_row("SELECT amount FROM deadlock_economic_receipts WHERE receipt_id='deadlock:1:unclaimed_pool'",[],|r|r.get::<_,i64>(0)).unwrap(),25);
         assert_eq!(balance(&repo.connection().unwrap(), 1, 9).unwrap(), 75);
     }

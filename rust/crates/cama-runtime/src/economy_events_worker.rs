@@ -49,9 +49,7 @@ impl EconomyEventsWorkerConfig {
             event: EconomyEventConfig {
                 enabled: values.economy_events_enabled,
                 normal_annual_rate: values.economy_normal_annual_rate,
-                inflation_ceiling: values.economy_inflation_ceiling,
                 lookback_days: values.economy_event_lookback_days,
-                max_reserve_burn_pct: values.economy_event_max_reserve_burn_pct,
                 max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
                 trigger_hour_local: u8::try_from(
                     values.economy_event_trigger_hour_local.clamp(0, 23),
@@ -77,7 +75,12 @@ impl EconomyEventsClock for SystemEconomyEventsClock {
 
 #[async_trait]
 pub trait EconomyEventAnnouncementPort: Send + Sync {
-    async fn announce(&self, channel_id: i64, event: &EconomyEvent) -> Result<(), String>;
+    async fn announce(
+        &self,
+        channel_id: i64,
+        event: &EconomyEvent,
+        target_annual_rate: f64,
+    ) -> Result<(), String>;
 }
 
 struct DiscordEconomyEventAnnouncement {
@@ -86,7 +89,12 @@ struct DiscordEconomyEventAnnouncement {
 
 #[async_trait]
 impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
-    async fn announce(&self, channel_id: i64, event: &EconomyEvent) -> Result<(), String> {
+    async fn announce(
+        &self,
+        channel_id: i64,
+        event: &EconomyEvent,
+        target_annual_rate: f64,
+    ) -> Result<(), String> {
         let channel_id = u64::try_from(channel_id)
             .map_err(|_| format!("Discord channel id {channel_id} is invalid"))?;
         let icon_url = EVENT_CATALOG
@@ -115,11 +123,13 @@ impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
                 reserve_release_jc: event.effects.reserve_release_jc,
                 wallet_burn_rate: event.effects.wallet_burn_rate,
                 wallet_burn_jc: event.effects.wallet_burn_jc,
+                wallet_collection_jc: event.effects.wallet_collection_jc,
                 reserve_voting_disabled: event.effects.reserve_voting_disabled
                     || (event.direction.as_str() == "deflationary" && event.severity >= 3),
             },
         };
-        let public = build_public_economy_event_embed(&display, icon_url.as_deref());
+        let public =
+            build_public_economy_event_embed(&display, target_annual_rate, icon_url.as_deref());
         let mut embed = InteractionEmbed::titled(public.title)
             .description(public.description)
             .color(public.color)
@@ -188,12 +198,16 @@ impl EconomyEventsWorker {
         worker
     }
 
-    async fn ensure_guild(&self, guild_id: i64, now: i64) -> Result<Option<EconomyEvent>, String> {
+    async fn ensure_guild(
+        &self,
+        guild_id: i64,
+        now: i64,
+    ) -> Result<Option<(EconomyEvent, f64)>, String> {
         let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             service
-                .ensure_daily_event_at(guild_id, now)
-                .map(|(event, _created)| event)
+                .ensure_daily_event_with_target_at(guild_id, now)
+                .map(|(event, _, rate)| event.map(|event| (event, rate)))
                 .map_err(|error| error.to_string())
         })
         .await
@@ -256,7 +270,7 @@ impl EconomyEventsWorker {
                     continue;
                 }
             };
-            let Some(event) = event else {
+            let Some((event, target_annual_rate)) = event else {
                 continue;
             };
             let Some(slot) = SqliteEconomyEventService::<
@@ -274,7 +288,9 @@ impl EconomyEventsWorker {
                 );
                 continue;
             };
-            let delivery = self.announcements.announce(channel_id, &event);
+            let delivery = self
+                .announcements
+                .announce(channel_id, &event, target_annual_rate);
             let delivered = tokio::select! {
                 result = delivery => result,
                 () = context.cancelled() => return Ok(Duration::ZERO),

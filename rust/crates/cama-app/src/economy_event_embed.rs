@@ -4,6 +4,7 @@
 use cama_domain::formatting::format_grouped;
 
 use crate::economy_event_service::EconomyEventEffects;
+use crate::tax_commands::public_event_footer;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EconomyEvent {
@@ -110,6 +111,12 @@ fn immediate_effect_text(effects: &EconomyEventEffects) -> String {
             format_grouped(effects.reserve_burn_jc)
         ));
     }
+    if effects.wallet_collection_jc != 0 {
+        actions.push(format!(
+            "**{} JC** collected from positive wallets for the Jopa Reserve",
+            format_grouped(effects.wallet_collection_jc)
+        ));
+    }
     if effects.wallet_burn_jc != 0 {
         actions.push(format!(
             "**{} JC** burned from positive wallets",
@@ -136,6 +143,7 @@ fn immediate_effect_text(effects: &EconomyEventEffects) -> String {
 #[must_use]
 pub fn build_public_economy_event_embed(
     event: &EconomyEvent,
+    target_annual_rate: f64,
     icon_url: Option<&str>,
 ) -> PublicEconomyEventEmbed {
     let name = event.name.as_deref().unwrap_or("Economic Event");
@@ -173,11 +181,7 @@ pub fn build_public_economy_event_embed(
             ),
         ],
         thumbnail_url: icon_url.map(str::to_owned),
-        footer: concat!(
-            "The treasury watches. Bands follow the rolling 7-day change ",
-            "around a 2% annual target."
-        )
-        .to_owned(),
+        footer: public_event_footer(target_annual_rate),
     }
 }
 
@@ -201,9 +205,29 @@ mod tests {
     }
 
     #[test]
+    fn collections_and_historical_burns_show_the_actual_destination() {
+        let effects = EconomyEventEffects {
+            wallet_collection_jc: 14,
+            ..Default::default()
+        };
+        assert!(
+            immediate_effect_text(&effects)
+                .contains("14 JC** collected from positive wallets for the Jopa Reserve")
+        );
+        let historical = EconomyEventEffects {
+            wallet_burn_jc: 14,
+            ..Default::default()
+        };
+        assert!(
+            immediate_effect_text(&historical).contains("14 JC** burned from positive wallets")
+        );
+    }
+
+    #[test]
     fn test_economy_event_announcement_uses_shared_public_embed() {
         let embed = build_public_economy_event_embed(
             &ravage_event(),
+            0.125,
             Some("https://cdn.example/ravage.png"),
         );
         assert_eq!(embed.title, "🌑 Ravage — Level III");
@@ -215,7 +239,7 @@ mod tests {
         );
         assert_eq!(
             embed.footer,
-            "The treasury watches. Bands follow the rolling 7-day change around a 2% annual target."
+            "The treasury watches. Bands follow the rolling 7-day change around a 12.50% annual target."
         );
     }
 }

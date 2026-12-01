@@ -89,9 +89,7 @@ impl TaxRegistrationProvider {
         let economy_config = EconomyEventConfig {
             enabled: values.economy_events_enabled,
             normal_annual_rate: values.economy_normal_annual_rate,
-            inflation_ceiling: values.economy_inflation_ceiling,
             lookback_days: values.economy_event_lookback_days,
-            max_reserve_burn_pct: values.economy_event_max_reserve_burn_pct,
             max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
             trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
                 .unwrap_or(10),
@@ -201,7 +199,6 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
         CommandOptionKind::Number,
     );
     inflation_percent.min_number = Some(-99.0);
-    inflation_percent.max_number = Some(100.0);
     vec![
         subcommand("audit", "View guild-wide monetary exposure", Vec::new()),
         subcommand("policy", "View daily Jopacoin monetary policy", Vec::new()),
@@ -581,17 +578,17 @@ impl TaxHandler {
             return respond_ephemeral(&responder, "Only admins can change the inflation target.")
                 .await;
         }
+        let invalid_target = "The target must be a finite percentage of at least -99%.";
         let percent = match crate::option_ext::option_value(&command.options, "percent") {
-            Some(InteractionValue::Number(value)) => Some(*value),
-            Some(InteractionValue::Integer(value)) => Some(*value as f64),
-            _ => None,
+            Some(InteractionValue::Number(value)) if value.is_finite() && *value >= -99.0 => {
+                Some(*value)
+            }
+            Some(InteractionValue::Integer(value)) if *value >= -99 => Some(*value as f64),
+            Some(_) => return respond_ephemeral(&responder, invalid_target).await,
+            None => None,
         };
         let default_rate = self.economy.config.normal_annual_rate;
         let rate = percent.map(|percent| percent / 100.0);
-        if rate.is_some_and(|rate| !(-0.99..=1.0).contains(&rate)) {
-            return respond_ephemeral(&responder, "The target must be between -99% and 100%.")
-                .await;
-        }
         defer(&responder, true).await?;
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
@@ -599,7 +596,12 @@ impl TaxHandler {
             let guild_id = signed_id(guild_id, "guild").map_err(|error| error.to_string())?;
             economy
                 .repository
-                .set_target_annual_rate_override(Some(guild_id), rate, Utc::now().timestamp())
+                .set_target_annual_rate_override(
+                    Some(guild_id),
+                    rate,
+                    default_rate,
+                    Utc::now().timestamp(),
+                )
                 .map_err(|error| error.to_string())
         })
         .await
@@ -1413,7 +1415,6 @@ impl EconomyStatusPort for SqliteEconomyStatusPort {
                     PolicyMode::Disabled
                 },
                 self.config.normal_annual_rate,
-                self.config.inflation_ceiling,
                 now,
             )
             .map_err(|error| error.to_string())?;
@@ -1490,7 +1491,6 @@ impl EconomyStatusPort for SqliteEconomyStatusPort {
             policy: EconomyPolicy {
                 mode: policy.mode.as_str().to_owned(),
                 target_annual_rate: policy.target_annual_rate,
-                inflation_ceiling: policy.inflation_ceiling,
             },
             balance_sheet: BalanceSheet {
                 monetary_stock: sheet.monetary_stock,
@@ -1560,6 +1560,7 @@ fn economy_event(event: cama_db::economy_event_repository::EconomyEvent) -> Econ
             reserve_voting_disabled,
             reserve_burn_jc: event.effects.reserve_burn_jc,
             wallet_burn_jc: event.effects.wallet_burn_jc,
+            wallet_collection_jc: event.effects.wallet_collection_jc,
             reserve_release_jc: event.effects.reserve_release_jc,
         },
         forecast_flow_jc: event.forecast_flow_jc,

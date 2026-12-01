@@ -631,14 +631,17 @@ impl DigSocialRuntimeRepository {
                     expected.actor_key.discord_id,
                     expected.actor_key.guild_id
                 ],
-            );
+            )?;
+            if result != 1 {
+                return Ok(DigSabotageSettlementOutcome::MissingActorPlayer);
+            }
             clear_ledger_context(&transaction)?;
-            result?;
         }
         if fail_after_actor_debit {
             return Err(DigSocialRuntimeRepositoryError::InjectedFailure);
         }
         let mut target_deductions = ProfitDeductions::default();
+        let mut target_credit = 0;
         if settlement.target_jc_credit > 0 {
             set_ledger_context(
                 &transaction,
@@ -663,6 +666,7 @@ impl DigSocialRuntimeRepository {
             // A target without a player row receives nothing, so there is
             // nothing to withhold from either.
             if result? == 1 {
+                target_credit = settlement.target_jc_credit;
                 let Some(withheld) = withhold_profit_deductions(
                     &transaction,
                     expected.target_key.guild_id,
@@ -682,6 +686,22 @@ impl DigSocialRuntimeRepository {
                 };
                 target_deductions = withheld;
             }
+        }
+        if settlement.actor_jc_cost > target_credit {
+            set_ledger_context(
+                &transaction,
+                expected.actor_key.discord_id,
+                settlement.action_type,
+                expected.target_key.discord_id,
+                "dig sabotage cost",
+                settlement.detail_json,
+            )?;
+            cama_db_core::credit_nonprofit(
+                &transaction,
+                expected.actor_key.guild_id,
+                settlement.actor_jc_cost - target_credit,
+            )?;
+            clear_ledger_context(&transaction)?;
         }
         if settlement.target_depth_delta != 0 {
             transaction.execute(
@@ -867,6 +887,22 @@ impl DigSocialRuntimeRepository {
             "target_bonus": bonus_credited,
         })
         .to_string();
+        if reflected > bonus_credited {
+            set_ledger_context(
+                &transaction,
+                settlement.target_id,
+                "vendetta_reflect",
+                settlement.target_id,
+                "dig vendetta reflect debit",
+                settlement.reflect_detail_json,
+            )?;
+            cama_db_core::credit_nonprofit(
+                &transaction,
+                settlement.guild_id,
+                reflected - bonus_credited,
+            )?;
+            clear_ledger_context(&transaction)?;
+        }
         transaction.execute(
             "INSERT INTO dig_actions
                 (guild_id,actor_id,target_id,action_type,depth_before,depth_after,

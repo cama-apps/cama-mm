@@ -72,6 +72,7 @@ fn ravage_draft(service: &TestService, event_date: &str, stock: i64, now: i64) -
             reserve_release_jc: 0,
             wallet_burn_rate: 0.01,
             wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
             reserve_voting_disabled: false,
         },
         announcement: "A tidal shock hits the economy.".into(),
@@ -157,6 +158,15 @@ fn test_reward_volume_includes_trivia_and_generated_mana() {
             })
             .expect("ledger entry");
     }
+    economy
+        .add_ledger_entry(LedgerEntry {
+            guild_id: GuildId(TEST_GUILD_ID),
+            account: LedgerAccount::Nonprofit,
+            delta: 50,
+            source: "dig".into(),
+            created_at: now,
+        })
+        .unwrap();
     let volumes = economy
         .surface_daily_volumes(GuildId(TEST_GUILD_ID), 1, now)
         .expect("daily volumes");
@@ -276,7 +286,7 @@ fn test_distribution_indicators_report_concentration() {
 }
 
 #[test]
-fn test_atomic_event_burns_once_and_records_ledger() {
+fn wallet_collections_fund_the_reserve_once_and_preserve_supply() {
     let now = local_timestamp(2026, 7, 18, 10, 0);
     let (service, store, economy, _) = service_at(now, EconomyEventConfig::default());
     let draft = ravage_draft(&service, "2026-07-18", 2_500, now);
@@ -285,9 +295,10 @@ fn test_atomic_event_burns_once_and_records_ledger() {
     assert!(created);
     assert!(!created_again);
     assert_eq!(second.event_id, first.event_id);
-    assert_eq!(first.effects.reserve_burn_jc, 100);
-    assert_eq!(first.effects.wallet_burn_jc, 15);
-    assert_eq!(first.direct_effect_jc, -115);
+    assert_eq!(first.effects.reserve_burn_jc, 0);
+    assert_eq!(first.effects.wallet_burn_jc, 0);
+    assert_eq!(first.effects.wallet_collection_jc, 15);
+    assert_eq!(first.direct_effect_jc, 0);
     assert_eq!(
         economy
             .player_balance(GuildId(TEST_GUILD_ID), 1)
@@ -302,13 +313,13 @@ fn test_atomic_event_burns_once_and_records_ledger() {
     );
     assert_eq!(
         economy.reserve(GuildId(TEST_GUILD_ID)).expect("reserve"),
-        900
+        1_015
     );
     assert_eq!(
         economy
             .ledger_totals(GuildId(TEST_GUILD_ID), "economy_event")
             .expect("ledger totals"),
-        BTreeMap::from([("nonprofit", -100), ("player", -15)])
+        BTreeMap::from([("nonprofit", 15), ("player", -15)])
     );
 
     // The same date in another guild has an independent idempotency key and
@@ -319,10 +330,10 @@ fn test_atomic_event_burns_once_and_records_ledger() {
     other_draft.effects.reserve_burn_jc = 10;
     other_draft.effects.wallet_burn_rate = 0.0;
     activate_draft(&store, &economy, other, other_draft);
-    assert_eq!(economy.reserve(other).expect("other reserve"), 990);
+    assert_eq!(economy.reserve(other).expect("other reserve"), 1_000);
     assert_eq!(
         economy.reserve(GuildId(TEST_GUILD_ID)).expect("reserve"),
-        900
+        1_015
     );
 }
 
@@ -445,15 +456,61 @@ fn test_disabled_service_returns_neutral_effects() {
 }
 
 #[test]
-fn test_policy_targets_two_percent_without_a_recovery_override() {
+fn test_policy_targets_five_percent_without_a_recovery_override() {
     let now = 1_000;
     let (service, _, _, _) = service_at(now, EconomyEventConfig::default());
     let policy = service
         .ensure_policy(Some(TEST_GUILD_ID))
         .expect("policy state");
     assert_eq!(policy.mode, PolicyMode::Normal);
-    assert_close(policy.target_annual_rate, 0.02);
+    assert_close(policy.target_annual_rate, 0.05);
     assert!(policy.recovery_started_at.is_none());
+}
+
+#[test]
+fn policy_accepts_a_configured_annual_target_above_the_old_ceiling() {
+    let (service, _, _, _) = service_at(
+        1_000,
+        EconomyEventConfig {
+            normal_annual_rate: 0.15,
+            ..EconomyEventConfig::default()
+        },
+    );
+    let policy = service
+        .ensure_policy(Some(TEST_GUILD_ID))
+        .expect("policy state");
+    assert_close(policy.target_annual_rate, 0.15);
+}
+
+#[test]
+fn only_nonfinite_annual_targets_fall_back_to_the_default() {
+    let default = EconomyEventConfig::default().normal_annual_rate;
+    for (rate, expected) in [
+        (f64::NAN, default),
+        (f64::INFINITY, default),
+        (f64::NEG_INFINITY, default),
+        (-1.0, -0.99),
+        (f64::MAX, f64::MAX),
+    ] {
+        let config = EconomyEventConfig {
+            normal_annual_rate: rate,
+            ..EconomyEventConfig::default()
+        };
+        assert_eq!(config.normalized().normal_annual_rate, expected);
+    }
+}
+
+#[test]
+fn daily_correction_handles_weekly_changes_beyond_i64() {
+    // A large but representable daily correction follows a stock decline.
+    assert_eq!(
+        daily_target_correction(1 << 62, 2.0, -(1 << 61), 4.0),
+        5 << 59
+    );
+    assert_eq!(
+        daily_target_correction(i64::MAX, f64::MAX, -1, 7.0),
+        i64::MAX
+    );
 }
 
 macro_rules! weekly_band_case {
@@ -938,14 +995,11 @@ fn test_seconds_until_next_trigger_tracks_dst_2026_10_31_90000() {
 fn test_estimate_effect_treats_reserve_redistribution_as_supply_neutral() {
     let effects = EconomyEventEffects {
         reserve_release_jc: 250,
+        wallet_burn_rate: 0.02,
         ..EconomyEventEffects::default()
     };
     assert_eq!(
-        TestService::estimate_effect(
-            &effects,
-            &SurfaceVolumes::default(),
-            &BalanceSheet::default()
-        ),
+        TestService::estimate_effect(&effects, &SurfaceVolumes::default()),
         0
     );
 }

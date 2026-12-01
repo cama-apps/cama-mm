@@ -287,6 +287,14 @@ fn schema_has_all_ten_exact_subcommands_and_options() {
     assert_eq!(ledger.options[1].min_integer, Some(1));
     assert_eq!(ledger.options[1].max_integer, Some(25));
     assert_eq!(ledger.options[2].max_integer, Some(10_000));
+    let percent = &command
+        .options
+        .iter()
+        .find(|sub| sub.name == "inflation")
+        .unwrap()
+        .options[0];
+    assert_eq!(percent.min_number, Some(-99.0));
+    assert_eq!(percent.max_number, None);
     let bankruptcy = command
         .options
         .iter()
@@ -477,12 +485,10 @@ async fn audit_and_policy_use_live_migrated_economy_state() {
         policy_response.embeds[0].title.as_deref(),
         Some("Jopacoin Monetary Policy")
     );
-    assert!(
-        policy_response.embeds[0]
-            .description
-            .as_deref()
-            .is_some_and(|description| description.contains("**Mode:** Disabled"))
-    );
+    let description = policy_response.embeds[0].description.as_deref().unwrap();
+    assert!(description.contains("**Mode:** Disabled"));
+    assert!(description.contains("**Annual target:** +5.00%"));
+    assert!(!description.contains("ceiling"));
 }
 
 fn percent(value: f64) -> InteractionOption {
@@ -509,7 +515,7 @@ async fn policy_description(fixture: &Fixture, interaction_id: u64) -> String {
 }
 
 #[tokio::test]
-async fn inflation_is_admin_only_and_bounded() {
+async fn inflation_requires_an_admin_and_a_finite_target_at_least_minus_99_percent() {
     let fixture = Fixture::migrated();
     let handler = fixture.registry().command_handler("tax").expect("handler");
 
@@ -521,8 +527,13 @@ async fn inflation_is_admin_only_and_bounded() {
         ),
         (
             TAX_MAN,
-            vec![percent(150.0)],
-            "The target must be between -99% and 100%.",
+            vec![percent(-100.0)],
+            "The target must be a finite percentage of at least -99%.",
+        ),
+        (
+            TAX_MAN,
+            vec![percent(f64::INFINITY)],
+            "The target must be a finite percentage of at least -99%.",
         ),
     ] {
         let rejected = Arc::new(Responder::default());
@@ -541,7 +552,7 @@ async fn inflation_is_admin_only_and_bounded() {
     assert!(
         policy_description(&fixture, 701)
             .await
-            .contains("**Annual target:** +2.00%")
+            .contains("**Annual target:** +5.00%")
     );
 }
 
@@ -553,7 +564,7 @@ async fn inflation_pins_the_policy_target_until_restored() {
     let set = Arc::new(Responder::default());
     handler
         .handle(
-            command(TAX_MAN, Some(GUILD), "inflation", vec![percent(5.5)], 710),
+            command(TAX_MAN, Some(GUILD), "inflation", vec![percent(150.0)], 710),
             set.clone(),
         )
         .await
@@ -561,10 +572,10 @@ async fn inflation_pins_the_policy_target_until_restored() {
     assert_eq!(set.defers.lock().expect("defers").as_slice(), [true]);
     let reply = set.followups.lock().expect("followups")[0].clone();
     assert!(reply.ephemeral);
-    assert!(reply.content.contains("**+5.50%**"));
+    assert!(reply.content.contains("**+150.00%**"));
     let pinned = policy_description(&fixture, 711).await;
-    assert!(pinned.contains("**Annual target:** +5.50%"));
-    assert!(pinned.contains("**Inflation ceiling:** 5.50%"));
+    assert!(pinned.contains("**Annual target:** +150.00%"));
+    assert!(!pinned.contains("ceiling"));
 
     let restore = Arc::new(Responder::default());
     handler
@@ -577,12 +588,12 @@ async fn inflation_pins_the_policy_target_until_restored() {
     assert!(
         restore.followups.lock().expect("followups")[0]
             .content
-            .contains("default **+2.00%**")
+            .contains("default **+5.00%**")
     );
     assert!(
         policy_description(&fixture, 713)
             .await
-            .contains("**Annual target:** +2.00%")
+            .contains("**Annual target:** +5.00%")
     );
 }
 

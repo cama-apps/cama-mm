@@ -485,8 +485,7 @@ CREATE TABLE economy_policy_state (
                 guild_id INTEGER PRIMARY KEY,
                 mode TEXT NOT NULL DEFAULT 'normal'
                     CHECK(mode IN ('recovery', 'normal', 'disabled')),
-                target_annual_rate REAL NOT NULL DEFAULT 0.02,
-                inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+                target_annual_rate REAL NOT NULL DEFAULT 0.05,
                 recovery_started_at INTEGER,
                 stable_since INTEGER,
                 updated_at INTEGER NOT NULL,

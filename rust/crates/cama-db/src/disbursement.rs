@@ -15,7 +15,10 @@ use thiserror::Error;
 
 use crate::open_runtime_connection;
 
-pub const DISBURSE_METHODS: [&str; 10] = [
+/// The smallest reserve that can lock one whole JC while retaining at least 10%.
+pub const MINIMUM_PROPOSAL_BALANCE: i64 = 2;
+
+pub const DISBURSE_METHODS: [&str; 9] = [
     "even",
     "proportional",
     "neediest",
@@ -23,7 +26,6 @@ pub const DISBURSE_METHODS: [&str; 10] = [
     "lottery",
     "social_security",
     "richest",
-    "burn",
     "next_match_pot",
     "cancel",
 ];
@@ -172,8 +174,8 @@ impl DisbursementRepository {
         Ok(())
     }
 
-    /// Lock the current Reserve amount and create one active proposal in the
-    /// same transaction, using the guild's current match activity.
+    /// Lock 90% of the available Reserve, rounded down, and create the ballot
+    /// in the same transaction, using the guild's current match activity.
     pub fn create_proposal_atomic(
         &self,
         guild_id: Option<i64>,
@@ -211,6 +213,7 @@ impl DisbursementRepository {
             None => proposal_id,
         };
         let available = nonprofit_total(&transaction, guild_id)?;
+        let minimum_fund = minimum_fund.max(MINIMUM_PROPOSAL_BALANCE);
         if available < minimum_fund {
             return Err(DisbursementRepositoryError::InsufficientFunds {
                 available,
@@ -218,15 +221,12 @@ impl DisbursementRepository {
             });
         }
         let quorum_required = active_quorum(&transaction, guild_id)?;
-        let fund_amount = available;
-        let updated = available
-            .checked_sub(fund_amount)
-            .ok_or(DisbursementRepositoryError::AmountOverflow)?;
+        let fund_amount = (i128::from(available) * 90 / 100) as i64;
         with_ledger_context(
             &transaction,
             proposal_id,
             "Jopacoin Reserve funds locked for allocation vote",
-            || set_nonprofit_total(&transaction, guild_id, updated),
+            || set_nonprofit_total(&transaction, guild_id, available - fund_amount),
         )?;
         // `guild_id` is the table primary key, so a completed or reset row still
         // occupies the slot. Drop it only after confirming there is no active vote.
@@ -429,7 +429,7 @@ impl DisbursementRepository {
         method: &str,
         require_quorum: bool,
     ) -> Result<i64, DisbursementRepositoryError> {
-        if !matches!(method, "burn" | "next_match_pot") {
+        if method != "next_match_pot" {
             return Err(DisbursementRepositoryError::InvalidMethod(
                 method.to_owned(),
             ));
@@ -462,16 +462,14 @@ impl DisbursementRepository {
              WHERE guild_id = ?1 AND proposal_id = ?2 AND status = 'active'",
             params![guild_id, proposal_id],
         )?;
-        if method == "next_match_pot" {
-            transaction.execute(
-                "INSERT INTO nonprofit_fund(guild_id, total_collected, next_match_pot, updated_at)
+        transaction.execute(
+            "INSERT INTO nonprofit_fund(guild_id, total_collected, next_match_pot, updated_at)
                  VALUES (?1, 0, ?2, CURRENT_TIMESTAMP)
                  ON CONFLICT(guild_id) DO UPDATE SET
                     next_match_pot = COALESCE(nonprofit_fund.next_match_pot, 0) + excluded.next_match_pot,
                     updated_at = CURRENT_TIMESTAMP",
-                params![guild_id, amount],
-            )?;
-        }
+            params![guild_id, amount],
+        )?;
         transaction.execute(
             "INSERT INTO disburse_history
                  (guild_id, disbursed_at, total_amount, method, recipient_count, recipients)
@@ -732,8 +730,10 @@ fn read_active_proposal(
     })?;
     for row in rows {
         let (method, count) = row?;
-        if let Some(slot) = proposal.votes.get_mut(&method) {
-            *slot = count;
+        // Previously cast Burn votes now return the locked funds through Cancel.
+        let method = if method == "burn" { "cancel" } else { &method };
+        if let Some(slot) = proposal.votes.get_mut(method) {
+            *slot += count;
         }
     }
     Ok(Some(proposal))
@@ -863,6 +863,95 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn proposal_reserves_ninety_percent_and_leaves_later_income_available() {
+        let database = NamedTempFile::new().unwrap();
+        copy_migrated_database(database.path()).unwrap();
+        let repository = DisbursementRepository::new(database.path());
+        let loans = crate::loan_repository::LoanRepository::new(database.path());
+        loans.add_to_nonprofit_fund(Some(7), 251, None).unwrap();
+        let proposal = repository
+            .create_proposal_atomic(Some(7), 100, 251)
+            .unwrap();
+        assert_eq!(proposal.fund_amount, 225);
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 26);
+        loans.add_to_nonprofit_fund(Some(7), 10, None).unwrap();
+        repository
+            .add_vote(Some(7), 100, 1, "next_match_pot")
+            .unwrap();
+        let amount = repository
+            .complete_reserve_allocation_atomic(Some(7), 100, "next_match_pot", true)
+            .unwrap();
+        assert_eq!(amount, 225);
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 36);
+    }
+
+    #[test]
+    fn proposal_requires_a_positive_lock_even_when_the_configured_minimum_is_zero() {
+        let database = NamedTempFile::new().unwrap();
+        copy_migrated_database(database.path()).unwrap();
+        let repository = DisbursementRepository::new(database.path());
+        let loans = crate::loan_repository::LoanRepository::new(database.path());
+        loans.add_to_nonprofit_fund(Some(7), 1, None).unwrap();
+        assert!(matches!(
+            repository.create_proposal_atomic(Some(7), 100, 0),
+            Err(DisbursementRepositoryError::InsufficientFunds {
+                available: 1,
+                minimum: 2
+            })
+        ));
+        assert!(repository.get_active_proposal(Some(7)).unwrap().is_none());
+        loans.add_to_nonprofit_fund(Some(7), 1, None).unwrap();
+        assert_eq!(
+            repository
+                .create_proposal_atomic(Some(7), 100, 0)
+                .unwrap()
+                .fund_amount,
+            1
+        );
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 1);
+    }
+
+    #[test]
+    fn legacy_burn_votes_count_toward_cancel_and_return_funds_once() {
+        let database = NamedTempFile::new().unwrap();
+        copy_migrated_database(database.path()).unwrap();
+        let repository = DisbursementRepository::new(database.path());
+        repository.connection().unwrap().execute_batch(
+            "INSERT INTO disburse_proposals(guild_id,proposal_id,fund_amount,quorum_required,status)
+             VALUES(7,100,250,3,'active');
+             INSERT INTO disburse_votes(guild_id,proposal_id,discord_id,vote_method,voted_at)
+             VALUES(7,100,1,'burn',1),(7,100,2,'cancel',2),(7,100,3,'richest',3);"
+        ).unwrap();
+        let proposal = repository.get_active_proposal(Some(7)).unwrap().unwrap();
+        assert_eq!(proposal.votes["cancel"], 2);
+        assert_eq!(proposal.total_votes(), 3);
+        assert!(matches!(
+            repository.add_vote(Some(7), 100, 4, "burn"),
+            Err(DisbursementRepositoryError::InvalidMethod(_))
+        ));
+        assert!(matches!(
+            repository.complete_reserve_allocation_atomic(Some(7), 100, "burn", false),
+            Err(DisbursementRepositoryError::InvalidMethod(_))
+        ));
+        assert!(
+            repository
+                .cancel_voted_proposal_atomic(Some(7), 100, true)
+                .unwrap()
+        );
+        assert!(
+            !repository
+                .cancel_voted_proposal_atomic(Some(7), 100, true)
+                .unwrap()
+        );
+        let loans = crate::loan_repository::LoanRepository::new(database.path());
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 250);
+        assert_eq!(repository.connection().unwrap().query_row(
+            "SELECT proposal_outcome FROM disburse_vote_history WHERE guild_id=7 AND vote_method='burn'",
+            [], |row| row.get::<_, String>(0)
+        ).unwrap(), "cancelled");
+    }
+
+    #[test]
     fn open_quorum_tracks_recent_match_participants_and_ignores_legacy_target() {
         let database = NamedTempFile::new().unwrap();
         copy_migrated_database(database.path()).unwrap();
@@ -888,7 +977,9 @@ mod tests {
                 .iter()
                 .all(|player| player.discord_id > 0)
         );
-        let ballot = repository.add_vote(Some(7), 100, 1, "burn").unwrap();
+        let ballot = repository
+            .add_vote(Some(7), 100, 1, "next_match_pot")
+            .unwrap();
         assert_eq!(ballot.quorum_required, 2);
         assert!(!ballot.quorum_reached());
         db.execute(
@@ -905,7 +996,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            repository.complete_reserve_allocation_atomic(Some(7), 100, "burn", true),
+            repository.complete_reserve_allocation_atomic(Some(7), 100, "next_match_pot", true),
             Err(DisbursementRepositoryError::QuorumNotReached)
         ));
     }
@@ -919,12 +1010,14 @@ mod tests {
             .add_to_nonprofit_fund(Some(7), 50, None)
             .expect("reserve");
         repository.create_proposal_atomic(Some(7), 100, 10).unwrap();
-        repository.add_vote(Some(7), 100, 1, "burn").unwrap();
+        repository
+            .add_vote(Some(7), 100, 1, "next_match_pot")
+            .unwrap();
         repository.add_vote(Some(7), 100, 1, "even").unwrap();
 
         assert!(
             repository
-                .complete_reserve_allocation_atomic(Some(7), 100, "burn", true)
+                .complete_reserve_allocation_atomic(Some(7), 100, "next_match_pot", true)
                 .is_err()
         );
         assert_eq!(
@@ -942,6 +1035,9 @@ mod tests {
         let database = NamedTempFile::new().expect("temporary database");
         copy_migrated_database(database.path()).expect("schema");
         let repository = DisbursementRepository::new(database.path());
+        crate::loan_repository::LoanRepository::new(database.path())
+            .add_to_nonprofit_fund(Some(7), 2, None)
+            .unwrap();
         repository.create_proposal_atomic(Some(7), 100, 0).unwrap();
         repository
             .reset_and_return_fund_atomic(Some(7), "reset")
@@ -965,15 +1061,13 @@ mod tests {
         let replacement = repository.get_active_proposal(Some(7)).unwrap().unwrap();
 
         assert!(matches!(
-            repository.add_vote(Some(7), 100, 1, "burn"),
+            repository.add_vote(Some(7), 100, 1, "even"),
             Err(DisbursementRepositoryError::StaleProposal)
         ));
-        for method in ["burn", "next_match_pot"] {
-            assert!(matches!(
-                repository.complete_reserve_allocation_atomic(Some(7), 100, method, false),
-                Err(DisbursementRepositoryError::StaleProposal)
-            ));
-        }
+        assert!(matches!(
+            repository.complete_reserve_allocation_atomic(Some(7), 100, "next_match_pot", false),
+            Err(DisbursementRepositoryError::StaleProposal)
+        ));
         assert!(matches!(
             repository.complete_and_disburse_atomic(
                 Some(7),
@@ -993,7 +1087,7 @@ mod tests {
             repository.get_active_proposal(Some(7)).unwrap().unwrap(),
             replacement
         );
-        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 0);
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 5);
         assert!(repository.get_last_disbursement(Some(7)).unwrap().is_none());
     }
 
@@ -1003,18 +1097,21 @@ mod tests {
         copy_migrated_database(database.path()).expect("schema");
         let repository = DisbursementRepository::new(database.path());
         repository.connection().unwrap().execute_batch(
-            "INSERT INTO players(guild_id,discord_id,discord_username) VALUES(7,1,'a'),(7,2,'b'),(7,3,'c');
+            "INSERT INTO nonprofit_fund(guild_id,total_collected) VALUES(7,2);
+             INSERT INTO players(guild_id,discord_id,discord_username) VALUES(7,1,'a'),(7,2,'b'),(7,3,'c');
              INSERT INTO matches(match_id,guild_id,team1_players,team2_players) VALUES(1,7,'[]','[]');
              INSERT INTO match_participants(match_id,guild_id,discord_id,team_number) VALUES(1,7,1,1),(1,7,2,1),(1,7,3,2);"
         ).unwrap();
         repository.create_proposal_atomic(Some(7), 100, 0).unwrap();
-        repository.add_vote(Some(7), 100, 1, "burn").unwrap();
+        repository
+            .add_vote(Some(7), 100, 1, "next_match_pot")
+            .unwrap();
         assert!(matches!(
-            repository.complete_reserve_allocation_atomic(Some(7), 100, "burn", true),
+            repository.complete_reserve_allocation_atomic(Some(7), 100, "next_match_pot", true),
             Err(DisbursementRepositoryError::QuorumNotReached)
         ));
         repository
-            .complete_reserve_allocation_atomic(Some(7), 100, "burn", false)
+            .complete_reserve_allocation_atomic(Some(7), 100, "next_match_pot", false)
             .unwrap();
         assert!(repository.get_active_proposal(Some(7)).unwrap().is_none());
     }
@@ -1024,6 +1121,9 @@ mod tests {
         let database = NamedTempFile::new().expect("temporary database");
         copy_migrated_database(database.path()).expect("schema");
         let repository = DisbursementRepository::new(database.path());
+        crate::loan_repository::LoanRepository::new(database.path())
+            .add_to_nonprofit_fund(Some(7), 2, None)
+            .unwrap();
         let old = repository.create_proposal_atomic(Some(7), 100, 0).unwrap();
         repository
             .reset_and_return_fund_atomic(Some(7), "reset")
@@ -1056,7 +1156,7 @@ mod tests {
         let proposal = repository
             .create_proposal_atomic(Some(7), 100, 10)
             .expect("proposal");
-        assert_eq!(proposal.fund_amount, 50);
+        assert_eq!(proposal.fund_amount, 45);
         let proposal = repository.add_vote(Some(7), 100, 1, "even").expect("vote");
         assert!(proposal.quorum_reached());
         assert_eq!(
@@ -1110,7 +1210,7 @@ mod tests {
             )
             .unwrap();
         let loans = crate::loan_repository::LoanRepository::new(database.path());
-        for (proposal_id, index, winner) in [(100, 0, 2), (101, 1, 4)] {
+        for (proposal_id, index, winner, expected) in [(100, 0, 2, 225), (101, 1, 4, 247)] {
             loans.add_to_nonprofit_fund(Some(7), 250, None).unwrap();
             repository
                 .create_proposal_atomic(Some(7), proposal_id, 250)
@@ -1132,7 +1232,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(payout.distributions, vec![(winner, 250)]);
+            assert_eq!(payout.distributions, vec![(winner, expected)]);
         }
     }
 
@@ -1164,7 +1264,7 @@ mod tests {
                 |_| unreachable!(),
             )
             .unwrap();
-        assert_eq!(payout.distributions, vec![(4, 60), (5, 40)]);
+        assert_eq!(payout.distributions, vec![(4, 54), (5, 36)]);
     }
 
     #[test]
@@ -1231,9 +1331,9 @@ mod tests {
             .create_proposal_atomic(Some(7), 200, 10)
             .expect("second proposal");
         assert_eq!(proposal.proposal_id, 200);
-        assert_eq!(proposal.fund_amount, 30);
+        assert_eq!(proposal.fund_amount, 27);
         assert_eq!(proposal.status, "active");
-        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 0);
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 3);
         assert_eq!(
             repository
                 .get_active_proposal(Some(7))
@@ -1272,8 +1372,8 @@ mod tests {
             .create_proposal_atomic(Some(7), 200, 10)
             .expect("second proposal");
         assert_eq!(proposal.proposal_id, 200);
-        assert_eq!(proposal.fund_amount, 50);
-        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 0);
+        assert_eq!(proposal.fund_amount, 45);
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 5);
     }
 
     #[test]
@@ -1300,6 +1400,6 @@ mod tests {
                 .proposal_id,
             100
         );
-        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 0);
+        assert_eq!(loans.get_nonprofit_fund(Some(7)).unwrap(), 5);
     }
 }

@@ -612,6 +612,13 @@ fn apply_balance(
             "player balance CAS changed after snapshot",
         ));
     }
+    if request.expected.balance > request.proposed.balance {
+        cama_db_core::credit_nonprofit(
+            transaction,
+            request.expected.guild_id,
+            request.expected.balance - request.proposed.balance,
+        )?;
+    }
     transaction.execute("DELETE FROM economy_ledger_context", [])?;
     Ok(())
 }

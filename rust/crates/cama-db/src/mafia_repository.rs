@@ -1694,6 +1694,9 @@ impl MafiaRepository {
              WHERE discord_id=?1 AND guild_id=?2",
             params![discord_id, guild_id],
         )?;
+        if changed == 1 {
+            cama_db_core::credit_nonprofit(&transaction, guild_id, 1)?;
+        }
         clear_ledger_context(&transaction)?;
         transaction.commit()?;
         Ok(changed == 1)

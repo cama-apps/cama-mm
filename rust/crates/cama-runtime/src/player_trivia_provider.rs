@@ -37,7 +37,7 @@ use crate::registration::{
 
 const COMPONENT_PREFIX: &str = "player_trivia:";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
-const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.";
+const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
 const JOPACOIN_EMOTE: &str = "<:jopacoin:954159801049440297>";
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
 const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;

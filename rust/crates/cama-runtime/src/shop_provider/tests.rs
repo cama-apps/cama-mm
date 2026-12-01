@@ -981,6 +981,83 @@ async fn blood_pact_purchase_copy_advertises_an_uncapped_skim() {
 }
 
 #[tokio::test]
+async fn mana_burn_spells_split_only_actual_losses_with_the_reserve_once() {
+    let guild_id = i64::try_from(GUILD).unwrap();
+    for (spell, cost) in [("pyroclasm", 25), ("wildfire", 150)] {
+        let fixture = Fixture::migrated();
+        for id in [BUYER, TARGET, PAYLOAD_ONLY] {
+            fixture.player(id, 1_000);
+        }
+        let db = fixture.connection();
+        let now = unix_timestamp().unwrap();
+        db.execute(
+            "INSERT INTO player_mana(discord_id,guild_id,current_land,assigned_date,consumed_today)
+             VALUES(?1,?2,'Mountain',?3,0)",
+            params![
+                i64::try_from(BUYER).unwrap(),
+                guild_id,
+                pacific_mana_day(now).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO manashop_buffs(discord_id,guild_id,buff_type,granted_at,expires_at,triggered)
+             VALUES(?1,?2,'counterspell',?3,?4,0)",
+            params![i64::try_from(TARGET).unwrap(), guild_id, now - 1, now + 3_600],
+        ).unwrap();
+        let balance = |id: u64| {
+            db.query_row(
+                "SELECT jopacoin_balance FROM players WHERE discord_id=?1 AND guild_id=?2",
+                params![i64::try_from(id).unwrap(), guild_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let reserve = || {
+            db.query_row(
+                "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
+                [guild_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let handler = fixture.registry().command_handler("shop").unwrap();
+        let mut first_balances = None;
+        for _ in 0..2 {
+            let responder = Arc::new(Responder::default());
+            handler
+                .handle(
+                    command("mana", vec![string("item", spell)], 10_000),
+                    responder.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(balance(TARGET), 1_000, "{spell} must respect Counterspell");
+            let applied = 1_000 - balance(PAYLOAD_ONLY);
+            assert!(applied > 0, "{spell} should debit the unprotected player");
+            if spell == "wildfire" && first_balances.is_none() {
+                let responses = responder.followups.lock().unwrap();
+                assert!(responses[0].content.contains(&format!(
+                    "Drained **{applied} {JOPACOIN_EMOTE}** from 1 player."
+                )));
+            }
+            let reward = if spell == "pyroclasm" {
+                (applied / 2).min(35)
+            } else {
+                applied * 45 / 100
+            };
+            assert_eq!(balance(BUYER), 1_000 - cost + reward);
+            assert_eq!(reserve(), cost + applied - reward);
+            let balances = (balance(BUYER), balance(PAYLOAD_ONLY), reserve());
+            if let Some(first) = first_balances {
+                assert_eq!(balances, first, "{spell} replay changed balances");
+            }
+            first_balances = Some(balances);
+        }
+    }
+}
+
+#[tokio::test]
 async fn all_fifteen_mana_items_complete_durably_and_reject_replay_after_restart() {
     for (index, spec) in MANA_ITEMS.iter().copied().enumerate() {
         let fixture = Fixture::migrated();

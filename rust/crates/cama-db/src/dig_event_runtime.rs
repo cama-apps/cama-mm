@@ -210,6 +210,8 @@ pub struct AtomicDigEventSettlement<'a> {
     pub buff_mutation: EventJsonMutation<'a>,
     pub curse_mutation: EventJsonMutation<'a>,
     pub balance_delta: i64,
+    /// Victim losses already collected by this event's burn splash.
+    pub splash_burn: i64,
     pub reward: Option<DigEventReward<'a>>,
     pub inventory_capacity: usize,
     pub detail_json: &'a str,
@@ -1477,7 +1479,12 @@ impl DigEventRuntimeRepository {
         }
         let detail = JsonValue::Object(detail).to_string();
 
-        if request.balance_delta != 0 {
+        let reserve_credit = request
+            .splash_burn
+            .checked_sub(request.balance_delta)
+            .ok_or(DigEventRuntimeRepositoryError::ArithmeticOverflow)?
+            .max(0);
+        if request.balance_delta != 0 || reserve_credit > 0 {
             set_ledger_context(&transaction, request, &detail)?;
             let changed = transaction.execute(
                 "UPDATE players
@@ -1495,6 +1502,7 @@ impl DigEventRuntimeRepository {
                 transaction.rollback()?;
                 return Ok(DigEventSettlementOutcome::Conflict);
             }
+            cama_db_core::credit_nonprofit(&transaction, guild_id, reserve_credit)?;
             clear_ledger_context(&transaction)?;
         }
 

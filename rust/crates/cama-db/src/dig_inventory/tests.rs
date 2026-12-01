@@ -60,6 +60,11 @@ fn fixture_database(durable: bool) -> FixtureDatabase {
                     insured_until INTEGER,
                     PRIMARY KEY (discord_id, guild_id)
                 );
+                CREATE TABLE nonprofit_fund (
+                    guild_id INTEGER PRIMARY KEY,
+                    total_collected INTEGER DEFAULT 0,
+                    updated_at TIMESTAMP
+                );
                 CREATE TABLE dig_inventory (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     discord_id INTEGER NOT NULL,
@@ -298,6 +303,15 @@ fn test_buy_item_debits_balance_and_adds_inventory() {
     };
     assert_eq!(cost, 5);
     assert_eq!(balance_after, 95);
+    let reserve: i64 = fixture
+        .connection()
+        .query_row(
+            "SELECT COALESCE(SUM(total_collected), 0) FROM nonprofit_fund WHERE guild_id=?1",
+            [GUILD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reserve, cost);
     assert_eq!(fixture.repository.balance(USER, Some(GUILD)).unwrap(), 95);
     let inventory = fixture.repository.inventory(USER, Some(GUILD)).unwrap();
     assert_eq!(inventory.len(), 1);

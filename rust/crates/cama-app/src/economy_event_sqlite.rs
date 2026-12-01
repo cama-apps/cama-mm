@@ -16,7 +16,7 @@ use crate::economy_event_service::{
     BalanceSheet, Clock, DeterministicEventRng, Direction, EVENT_CATALOG, EconomyEventConfig,
     EconomyEventEffects, EconomyEventError, EconomyEventService, EventRng, FixedClock, GuildId,
     MemoryEconomy, MemoryEventStore, SECOND_ANNOUNCEMENT_DELAY_SECONDS, SurfaceVolumes,
-    SystemClock, apply_reward_multiplier,
+    SystemClock, apply_reward_multiplier, daily_target_correction,
 };
 
 type PlanningService =
@@ -91,6 +91,16 @@ where
         guild_id: i64,
         now: i64,
     ) -> Result<(Option<db::EconomyEvent>, bool), SqliteEconomyEventError> {
+        self.ensure_daily_event_with_target_at(guild_id, now)
+            .map(|(event, created, _)| (event, created))
+    }
+
+    /// Also return the effective guild policy used for this wake's announcements.
+    pub fn ensure_daily_event_with_target_at(
+        &self,
+        guild_id: i64,
+        now: i64,
+    ) -> Result<(Option<db::EconomyEvent>, bool, f64), SqliteEconomyEventError> {
         let planner = self.planning_service(now);
         let event_date = planner.event_date_for_timestamp(now)?;
         let policy_mode = if self.config.enabled {
@@ -102,21 +112,20 @@ where
             Some(guild_id),
             policy_mode,
             self.config.normal_annual_rate,
-            self.config.inflation_ceiling,
             now,
         )?;
         if !self.config.enabled || policy.mode == db::PolicyMode::Disabled {
-            return Ok((None, false));
+            return Ok((None, false, policy.target_annual_rate));
         }
         if let Some(existing) = self
             .repository
             .get_event_for_date(Some(guild_id), &event_date)?
         {
             self.ensure_activation_snapshot(guild_id, &event_date, now)?;
-            return Ok((Some(existing), false));
+            return Ok((Some(existing), false, policy.target_annual_rate));
         }
         if planner.is_before_daily_trigger(now)? {
-            return Ok((None, false));
+            return Ok((None, false, policy.target_annual_rate));
         }
 
         let before = self.repository.capture_balance_sheet(Some(guild_id))?;
@@ -138,10 +147,12 @@ where
                 let weekly_deviation = weekly.period_rate - target_period_rate;
                 let (direction, severity) =
                     PlanningService::band_for_weekly_deviation(weekly_deviation);
-                let target_change =
-                    (weekly.anchor_stock as f64 * target_period_rate).round_ties_even() as i64;
-                let required_effect = ((target_change - weekly.change_jc) as f64 / elapsed_days)
-                    .round_ties_even() as i64;
+                let required_effect = daily_target_correction(
+                    weekly.anchor_stock,
+                    target_period_rate,
+                    weekly.change_jc,
+                    elapsed_days,
+                );
                 let observed_daily_flow =
                     (weekly.change_jc as f64 / elapsed_days).round_ties_even() as i64;
                 (direction, severity, required_effect, observed_daily_flow)
@@ -159,7 +170,7 @@ where
             .filter(|template| template.direction == direction)
             .map(|template| {
                 let effects = planner.effects_for(template, severity, &balance_sheet);
-                let expected = PlanningService::estimate_effect(&effects, &volumes, &balance_sheet);
+                let expected = PlanningService::estimate_effect(&effects, &volumes);
                 (
                     required_effect.abs_diff(expected),
                     template,
@@ -207,7 +218,11 @@ where
             .repository
             .activate_event_atomic(Some(guild_id), &draft)?;
         self.ensure_activation_snapshot(guild_id, &event_date, now)?;
-        Ok((Some(activated.event), activated.created))
+        Ok((
+            Some(activated.event),
+            activated.created,
+            policy.target_annual_rate,
+        ))
     }
 
     pub fn seconds_until_next_trigger(&self) -> Result<i64, SqliteEconomyEventError> {
@@ -388,6 +403,7 @@ fn app_event_effects(effects: &db::EventEffects) -> EconomyEventEffects {
         reserve_release_jc: effects.reserve_release_jc,
         wallet_burn_rate: effects.wallet_burn_rate,
         wallet_burn_jc: effects.wallet_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
         reserve_voting_disabled: effects.reserve_voting_disabled,
     }
 }
@@ -413,6 +429,7 @@ fn db_effects(effects: &crate::economy_event_service::EconomyEventEffects) -> db
         reserve_release_jc: effects.reserve_release_jc,
         wallet_burn_rate: effects.wallet_burn_rate,
         wallet_burn_jc: effects.wallet_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
         reserve_voting_disabled: effects.reserve_voting_disabled,
     }
 }

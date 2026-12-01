@@ -20,7 +20,6 @@ fn global_silence_status() -> PolicyStatus {
         policy: EconomyPolicy {
             mode: "recovery".to_owned(),
             target_annual_rate: -0.035,
-            inflation_ceiling: 0.02,
         },
         balance_sheet: BalanceSheet {
             monetary_stock: 124_464,
@@ -54,6 +53,7 @@ fn global_silence_status() -> PolicyStatus {
                 reserve_voting_disabled: Some(true),
                 reserve_burn_jc: 0,
                 wallet_burn_jc: 0,
+                wallet_collection_jc: 0,
                 reserve_release_jc: 0,
             },
             forecast_flow_jc: 2_237,
@@ -275,7 +275,7 @@ fn test_public_event_embed_supports_level_five_and_explains_policy_window() {
         embed.model.title.as_deref(),
         Some("🌑 Global Silence — Level V")
     );
-    assert!(embed.text().contains("2% annual target"));
+    assert!(embed.text().contains("-3.50% annual target"));
     assert!(embed.text().contains("rolling 7-day change"));
 }
 
@@ -302,6 +302,7 @@ fn test_public_event_embed_names_immediate_reserve_and_wallet_actions() {
     *effects = EconomyEffects {
         reserve_burn_jc: 300,
         wallet_burn_jc: 75,
+        wallet_collection_jc: 0,
         ..EconomyEffects::neutral()
     };
     let text = build_public_event_embed(&status, None).text();

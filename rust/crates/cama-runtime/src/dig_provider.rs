@@ -487,9 +487,7 @@ impl DigRegistrationProvider {
                 EconomyEventConfig {
                     enabled: config.values.economy_events_enabled,
                     normal_annual_rate: config.values.economy_normal_annual_rate,
-                    inflation_ceiling: config.values.economy_inflation_ceiling,
                     lookback_days: config.values.economy_event_lookback_days,
-                    max_reserve_burn_pct: config.values.economy_event_max_reserve_burn_pct,
                     max_wallet_burn_pct: config.values.economy_event_max_wallet_burn_pct,
                     trigger_hour_local: u8::try_from(
                         config.values.economy_event_trigger_hour_local.clamp(0, 23),
@@ -4057,7 +4055,7 @@ impl DigInteractionHandler {
                 return followup(
                     responder,
                     InteractionResponse::message(format!(
-                        "The earth here is silent. Your tools belong in <#{expected}> — a single jopacoin dissolves into the ether as penance."
+                        "The earth here is silent. Your tools belong in <#{expected}>. The reserve collects a single jopacoin as penance."
                     ))
                     .ephemeral(),
                 )
@@ -4077,7 +4075,7 @@ impl DigInteractionHandler {
         followup(
             responder,
             InteractionResponse::message(
-                "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.",
+                "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.",
             )
             .ephemeral(),
         )

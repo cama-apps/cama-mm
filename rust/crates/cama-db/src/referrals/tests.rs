@@ -128,6 +128,7 @@ impl Fixture {
                  END;",
             )
             .expect("create disposable referral schema");
+        crate::test_support::install_nonprofit_schema(&connection);
         drop(connection);
         let repository = ReferralRepository::new(file.path());
         Self { file, repository }
@@ -527,10 +528,13 @@ fn test_referral_rewards_withhold_scaled_bankruptcy_penalty_and_taxes() {
             (20, "referral_reward".to_owned(), 100),
             (10, "referral_reward".to_owned(), 100),
             (10, "referral_reward".to_owned(), -5),
+            (GUILD, "referral_reward".to_owned(), 5),
             (21, "referral_reward".to_owned(), 100),
             (21, "vanity_tax".to_owned(), -10),
+            (GUILD, "vanity_tax".to_owned(), 10),
             (11, "referral_reward".to_owned(), 100),
             (11, "referral_reward".to_owned(), -30),
+            (GUILD, "referral_reward".to_owned(), 30),
         ]
     );
     assert_eq!(
@@ -554,7 +558,15 @@ fn test_referral_rewards_withhold_scaled_bankruptcy_penalty_and_taxes() {
     assert!(!retry.inserted);
     assert_eq!(retry.rewards, outcome.rewards);
     assert_eq!(retry.referral_jc_changes, outcome.referral_jc_changes);
-    assert_eq!(fixture.all_ledger_entries().len(), 7);
+    assert_eq!(fixture.all_ledger_entries().len(), 10);
+    assert!(
+        fixture
+            .repository
+            .ledger_entries()
+            .unwrap()
+            .iter()
+            .all(|entry| entry.account_id != GUILD)
+    );
 }
 
 #[test]
@@ -582,6 +594,7 @@ fn test_referral_reward_withholds_the_low_priority_share() {
             (22, "referral_reward".to_owned(), 100),
             (12, "referral_reward".to_owned(), 100),
             (12, "low_priority_tax".to_owned(), -25),
+            (GUILD, "low_priority_tax".to_owned(), 25),
         ]
     );
 }

@@ -1364,10 +1364,10 @@ fn resolve_hostile_mechanic(
         recipient_id: Some(user_id),
         clamp,
     };
-    let burn = |victim_id: i64, requested: i64| PlannedWheelLoss {
+    let collect = |victim_id: i64, requested: i64| PlannedWheelLoss {
         victim_id,
         requested,
-        destination: DbHostileDestination::Burn,
+        destination: DbHostileDestination::Reserve,
         recipient_id: None,
         clamp: true,
     };
@@ -1429,7 +1429,7 @@ fn resolve_hostile_mechanic(
                 && let Some(victim_id) = victim.discord_id
             {
                 // Python: min(scale_minigame_jc_delta(randint(...)), balance).
-                plan.push(burn(
+                plan.push(collect(
                     victim_id,
                     crate::wheel::hostile_flat_loss(
                         rng.i64(WHEEL_BANANA_PEEL_LOSS_MIN..WHEEL_BANANA_PEEL_LOSS_MAX + 1),
@@ -1461,7 +1461,7 @@ fn resolve_hostile_mechanic(
             for victim in sampled.iter().take(WHEEL_BOMB_OMB_VICTIM_COUNT) {
                 if let Some(victim_id) = victim.discord_id {
                     // Python: min(scale_minigame_jc_delta(randint(...)), balance).
-                    plan.push(burn(
+                    plan.push(collect(
                         victim_id,
                         crate::wheel::hostile_flat_loss(
                             rng.i64(
@@ -1591,7 +1591,7 @@ fn resolve_hostile_mechanic(
                 if let Some(victim_id) = victim.discord_id
                     && victim.jopacoin_balance >= crate::wheel::HOSTILE_LOSS_MIN_BALANCE
                 {
-                    plan.push(burn(
+                    plan.push(collect(
                         victim_id,
                         cama_domain::economy_scaling::scale_minigame_jc_delta(20.0, scale),
                     ));
@@ -1838,7 +1838,7 @@ fn hostile_result_note(
             )
         }
         WheelMechanic::Emergency => format!(
-            "Economic crisis: **{}** player(s) each lost up to **{}** {}. Total drained: **{}** {} (vanished).",
+            "Economic crisis: **{}** player(s) each lost up to **{}** {}. The reserve collected **{}** {}.",
             outcome.count,
             cama_domain::economy_scaling::scale_minigame_jc_delta(
                 20.0,
@@ -1902,7 +1902,7 @@ fn hostile_result_note(
             "You dropped a banana peel, but no one was riding your bumper.".to_owned()
         }
         WheelMechanic::BananaPeel => format!(
-            "**{}** (ranked just below you) slipped on your peel and lost **{}** {} — burned into the void.",
+            "**{}** (ranked just below you) slipped on your peel and paid **{}** {} to the reserve.",
             victim_name.as_deref().unwrap_or("the player behind you"),
             outcome.total,
             JOPACOIN_EMOTE,
@@ -1932,7 +1932,7 @@ fn hostile_result_note(
                 })
                 .collect::<String>();
             format!(
-                "KABOOM!\n{}Total burned: **{}** {} (vanished, not banked).",
+                "KABOOM!\n{}The reserve collected **{}** {}.",
                 victims, outcome.total, JOPACOIN_EMOTE
             )
         }

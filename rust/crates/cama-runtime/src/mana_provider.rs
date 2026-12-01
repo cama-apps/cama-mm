@@ -45,7 +45,7 @@ use crate::registration::{
 
 const COMPONENT_PREFIX: &str = "mana:board:";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
-const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. A single jopacoin dissolves into the ether as penance.";
+const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
 const PAGE_SIZE: usize = 12;
 const COMMAND_RATE: usize = 3;
 const COMMAND_PERIOD: Duration = Duration::from_secs(10);

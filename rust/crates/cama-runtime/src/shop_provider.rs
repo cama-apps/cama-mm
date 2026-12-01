@@ -1415,6 +1415,7 @@ impl ShopInteractionHandler {
                             Some("hostile_loss_reward"), Some(&reward_id), Some("manashop pyroclasm bounty"),
                             Some(&json!({"kind": "pyroclasm", "applied_loss": total_destroyed, "absorbed_amount": total_absorbed})))?;
                     }
+                    effects.credit_spell_proceeds(guild_id, user_id, &reward_id, total_destroyed - bounty)?;
                     Ok(outcomes)
                 }).await?;
                 let selected_ids = selected
@@ -1459,7 +1460,8 @@ impl ShopInteractionHandler {
                     String::new()
                 };
                 Ok(format!(
-                    "⛰️🔥 **PYROCLASM** — {user_name} unleashes chaos!\n{victims}\n**{total_destroyed} {JOPACOIN_EMOTE} burned**.{shield} You claim **{bounty} {JOPACOIN_EMOTE}** from the ash.\n(cost: {} {JOPACOIN_EMOTE}, balance: {})",
+                    "⛰️🔥 **PYROCLASM** — {user_name} unleashes chaos!\n{victims}\nYou claim **{bounty} {JOPACOIN_EMOTE}** from the ash. The reserve receives **{} {JOPACOIN_EMOTE}**.{shield}\n(cost: {} {JOPACOIN_EMOTE}, balance: {})",
+                    total_destroyed - bounty,
                     spec.cost,
                     balance_after_purchase + bounty
                 ))
@@ -1706,18 +1708,25 @@ impl ShopInteractionHandler {
                             Some("hostile_loss_reward"), Some(&reward_id), Some("manashop wildfire harvest"),
                             Some(&json!({"kind": "wildfire", "applied_loss": total, "absorbed_amount": absorbed})))?;
                     }
+                    effects.credit_spell_proceeds(guild_id, user_id, &reward_id, total - gain)?;
                     Ok(outcomes)
                 }).await?;
                 let (total, absorbed) = hostile_totals(&outcomes);
                 let gain = wildfire_harvest(total);
+                let drained = outcomes
+                    .iter()
+                    .flatten()
+                    .filter(|loss| loss.applied > 0)
+                    .count();
+                let player_label = if drained == 1 { "player" } else { "players" };
                 let shield = if absorbed > 0 {
                     format!(" Shields absorbed **{absorbed} {JOPACOIN_EMOTE}**.")
                 } else {
                     String::new()
                 };
                 Ok(format!(
-                    "⛰️🔥🔥 **WILDFIRE** — {user_name} consumes the day's color in flame.\nDrained **{total} {JOPACOIN_EMOTE}** from {} players. You claim **{gain} {JOPACOIN_EMOTE}** of the harvest.{shield}\n(cost: {} {JOPACOIN_EMOTE}, mana spent, balance: {})",
-                    eligible.len(),
+                    "⛰️🔥🔥 **WILDFIRE** — {user_name} consumes the day's color in flame.\nDrained **{total} {JOPACOIN_EMOTE}** from {drained} {player_label}. You claim **{gain} {JOPACOIN_EMOTE}** of the harvest. The reserve receives **{} {JOPACOIN_EMOTE}**.{shield}\n(cost: {} {JOPACOIN_EMOTE}, mana spent, balance: {})",
+                    total - gain,
                     spec.cost,
                     new_balance + gain
                 ))
@@ -1783,7 +1792,7 @@ impl ShopInteractionHandler {
                 .await
                 .map_err(|_| "Could not strike the bargain; refunded.".to_owned())?;
                 Ok(format!(
-                    "🌿💀 **DARK BARGAIN** — {user_name} signs in red ink.\n+800 {JOPACOIN_EMOTE} now. 700 due in 7 days. Default: -1600 + bankruptcy +5 matches.\n(cost: {} {JOPACOIN_EMOTE}, mana spent, balance: {})",
+                    "🌿💀 **DARK BARGAIN** — {user_name} signs in red ink.\n+800 {JOPACOIN_EMOTE} now. 700 due in 7 days. Default costs 1,600, including 900 for the reserve, and adds 5 bankruptcy matches.\n(cost: {} {JOPACOIN_EMOTE}, mana spent, balance: {})",
                     spec.cost,
                     new_balance + DARK_BARGAIN_PRINCIPAL
                 ))
@@ -2914,9 +2923,7 @@ fn shop_economy_config(config: &ApplicationConfig) -> EconomyEventConfig {
     EconomyEventConfig {
         enabled: values.economy_events_enabled,
         normal_annual_rate: values.economy_normal_annual_rate,
-        inflation_ceiling: values.economy_inflation_ceiling,
         lookback_days: values.economy_event_lookback_days,
-        max_reserve_burn_pct: values.economy_event_max_reserve_burn_pct,
         max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
         trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
             .unwrap_or(10),
@@ -2997,7 +3004,7 @@ fn mana_choices() -> Vec<CommandOptionChoice> {
     const NAMES: &[(&str, &str)] = &[
         (
             "pyroclasm",
-            "Red • Cheap • Pyroclasm (25 JC) — burn JC from 3 players, claim a bounty",
+            "Red • Cheap • Pyroclasm (25 JC) — drain up to 3 players and split the JC with the reserve",
         ),
         (
             "dynamite_cache",
@@ -3005,7 +3012,7 @@ fn mana_choices() -> Vec<CommandOptionChoice> {
         ),
         (
             "wildfire",
-            "Red • Ult • Wildfire (150 JC, taps mana) — drain JC from every positive player",
+            "Red • Ult • Wildfire (150 JC, taps mana) — drain players and split the JC with the reserve",
         ),
         (
             "insight",

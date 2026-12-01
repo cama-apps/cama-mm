@@ -37,6 +37,7 @@ impl Fixture {
                      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                      PRIMARY KEY (discord_id, guild_id)
                  );
+                 CREATE TABLE nonprofit_fund (guild_id INTEGER PRIMARY KEY, total_collected INTEGER DEFAULT 0, updated_at TIMESTAMP);
                  CREATE TABLE player_mana (
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL DEFAULT 0,
@@ -407,6 +408,33 @@ fn purchase_completion_failure_rolls_back_effect_and_rebate_then_recovers_pendin
 }
 
 #[test]
+fn applying_purchase_credits_its_price_only_when_completed() {
+    let fixture = Fixture::new();
+    fixture.register(USER, GUILD, 100);
+    let repo = &fixture.repository;
+    repo.try_purchase_item_atomic(purchase("legacy", "insight", 20, false))
+        .unwrap();
+    assert!(
+        repo.mark_item_purchase_applying_atomic("legacy", NOW)
+            .unwrap()
+    );
+    let collected = || {
+        fixture
+            .connection()
+            .query_row(
+                "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(collected(), 0);
+    assert!(repo.complete_item_purchase_atomic("legacy", NOW).unwrap());
+    assert!(!repo.complete_item_purchase_atomic("legacy", NOW).unwrap());
+    assert_eq!(collected(), 20);
+}
+
+#[test]
 fn completed_purchase_cannot_replay_or_refund_its_effect_and_rebate() {
     let fixture = Fixture::new();
     fixture.register(USER, GUILD, 200);
@@ -444,6 +472,17 @@ fn completed_purchase_cannot_replay_or_refund_its_effect_and_rebate() {
         });
     assert!(replay.is_err());
     assert_eq!(restarted.balance(USER, Some(GUILD)).unwrap(), Some(132));
+    assert_eq!(
+        fixture
+            .connection()
+            .query_row(
+                "SELECT COALESCE(SUM(total_collected), 0) FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+        68
+    );
     assert!(restarted.is_mana_consumed(USER, Some(GUILD)).unwrap());
     assert_eq!(
         fixture

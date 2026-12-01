@@ -3146,9 +3146,7 @@ fn wheel_interaction_timeout_policy_matches_python_views() {
             lottery_activity_days: 14,
             economy_events_enabled: false,
             economy_normal_annual_rate: 0.0,
-            economy_inflation_ceiling: 0.0,
             economy_event_lookback_days: 0,
-            economy_event_max_reserve_burn_pct: 0.0,
             economy_event_max_wallet_burn_pct: 0.0,
             economy_event_trigger_hour_local: 0,
             neon_degen_enabled: false,
@@ -3320,14 +3318,15 @@ fn disbursement_vote_audit_matches_python_pagination_contract() {
                 .iter()
                 .map(|method| ((*method).to_owned(), 0))
                 .collect::<BTreeMap<_, _>>();
-            votes.insert("even".to_owned(), 16);
+            votes.insert("even".to_owned(), 15);
+            votes.insert("cancel".to_owned(), 1);
             votes
         },
     };
     let votes = (0..16)
         .map(|index| DisbursementVote {
             discord_id: 1_000 + index,
-            vote_method: "even".to_owned(),
+            vote_method: if index == 0 { "burn" } else { "even" }.to_owned(),
             voted_at: 10_000 + index,
         })
         .collect::<Vec<_>>();
@@ -3345,7 +3344,10 @@ fn disbursement_vote_audit_matches_python_pagination_contract() {
     };
     let response = disbursement_votes_response(&state);
     let voters = &response.embeds[0].fields[2].value;
-    assert!(voters.contains("• First Voter → Even Split"), "{voters}");
+    assert!(
+        voters.contains("• First Voter → Burn (counts as Cancel)"),
+        "{voters}"
+    );
     assert!(voters.contains("• Unknown player → Even Split"), "{voters}");
     assert!(!voters.contains("<@"), "{voters}");
     assert!(!voters.contains("1001"), "{voters}");
@@ -3370,7 +3372,7 @@ fn disbursement_petition_embed_explains_every_option_and_progress() {
         .map(|method| ((*method).to_owned(), 0))
         .collect::<BTreeMap<_, _>>();
     votes.insert("even".to_owned(), 2);
-    votes.insert("burn".to_owned(), 1);
+    votes.insert("cancel".to_owned(), 1);
     let proposal = DisbursementProposal {
         guild_id: 42,
         proposal_id: 900,
@@ -3393,7 +3395,8 @@ fn disbursement_petition_embed_explains_every_option_and_progress() {
         embed
             .description
             .as_deref()
-            .is_some_and(|description| description.contains("**250**"))
+            .is_some_and(|description| description.contains("**250**")
+                && description.contains("pet-care refunds"))
     );
     let expected_options = [
         ("Even Split", "Repays every debtor evenly", "**2 votes**"),
@@ -3403,9 +3406,8 @@ fn disbursement_petition_embed_explains_every_option_and_progress() {
         ("Lottery", "randomly selected", "**0 votes**"),
         ("Social Security", "games played", "**0 votes**"),
         ("Richest", "highest balance", "**0 votes**"),
-        ("Burn", "from circulation", "**1 vote**"),
         ("Next Match Pot", "next match's betting pot", "**0 votes**"),
-        ("Cancel", "returns all locked funds", "**0 votes**"),
+        ("Cancel", "returns all locked funds", "**1 vote**"),
     ];
     for (label, explanation, count) in expected_options {
         let field = embed
@@ -3425,9 +3427,10 @@ fn disbursement_petition_embed_explains_every_option_and_progress() {
     assert!(progress.value.contains("**3/10**"));
     assert!(progress.value.contains("**30%**"));
     assert!(progress.value.contains("7 more votes needed"));
-    assert_eq!(embed.fields.len(), 11);
+    assert_eq!(embed.fields.len(), 10);
     assert_eq!(response.components.len(), 2);
-    assert!(response.components.iter().all(|row| row.buttons.len() == 5));
+    assert_eq!(response.components[0].buttons.len(), 5);
+    assert_eq!(response.components[1].buttons.len(), 4);
     assert!(
         response
             .components
@@ -3492,12 +3495,16 @@ async fn disbursement_worker_settles_a_legacy_ballot_without_another_vote() {
         provider.handler.reconcile_disbursements().await.unwrap();
         assert!(repository.get_active_proposal(Some(42)).unwrap().is_none());
         assert_eq!(
+            LoanRepository::new(database.path())
+                .get_nonprofit_fund(Some(42))
+                .unwrap(),
+            50
+        );
+        assert!(
             repository
                 .get_last_disbursement(Some(42))
                 .unwrap()
-                .unwrap()
-                .total_amount,
-            50
+                .is_none()
         );
         let empty = repository.get_active_proposal(Some(43)).unwrap().unwrap();
         assert_eq!(empty.quorum_required, 1);
@@ -3510,6 +3517,9 @@ async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
     let database = NamedTempFile::new().unwrap();
     initialize_or_migrate(database.path()).unwrap();
     let repository = DisbursementRepository::new(database.path());
+    LoanRepository::new(database.path())
+        .add_to_nonprofit_fund(Some(42), 2, None)
+        .unwrap();
     let proposal = repository.create_proposal_atomic(Some(42), 900, 0).unwrap();
     repository.set_proposal_message(&proposal, 55, 77).unwrap();
     let queued = repository.get_active_proposal(Some(42)).unwrap().unwrap();
@@ -3520,7 +3530,7 @@ async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
          INSERT INTO match_participants(match_id,guild_id,discord_id,team_number) VALUES(1,42,1,1),(1,42,2,1),(1,42,3,2);"
     ).unwrap();
     let latest = repository
-        .add_vote(Some(42), queued.proposal_id, 1, "burn")
+        .add_vote(Some(42), queued.proposal_id, 1, "cancel")
         .unwrap();
     assert_eq!(latest.quorum_required, 2);
     let config = ApplicationConfig::from_lookup(|name| {
@@ -3575,10 +3585,75 @@ async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
 }
 
 #[tokio::test]
+async fn reserve_shows_an_active_disbursement_after_the_available_budget_is_spent() {
+    let database = NamedTempFile::new().unwrap();
+    initialize_or_migrate(database.path()).unwrap();
+    let loans = LoanRepository::new(database.path());
+    loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
+    DisbursementRepository::new(database.path())
+        .create_proposal_atomic(Some(42), 900, 250)
+        .unwrap();
+    assert_eq!(
+        loans
+            .deduct_from_nonprofit_fund(Some(42), 25, None)
+            .unwrap(),
+        0
+    );
+    let provider = partial_member_cache_provider(&database, Arc::default());
+    let recording = RecordingResponder::default();
+    let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
+    provider
+        .handler
+        .reserve(Some(42), &responder)
+        .await
+        .unwrap();
+    let responses = recording.responses.lock().unwrap();
+    let status = responses[0].embeds[0]
+        .fields
+        .iter()
+        .find(|field| field.name == "Status")
+        .unwrap();
+    assert_eq!(status.value, "Proposal active (225 reserved)");
+}
+
+#[test]
+fn disbursement_settles_only_the_funds_remaining_after_pet_care_refunds() {
+    let database = NamedTempFile::new().unwrap();
+    initialize_or_migrate(database.path()).unwrap();
+    let loans = LoanRepository::new(database.path());
+    loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
+    PlayerRepository::new(database.path())
+        .add(&NewPlayer::new(1, "recipient", Some(42)))
+        .unwrap();
+    let votes = DisbursementRepository::new(database.path());
+    let starting_wallet = loans.get_player_balance(1, Some(42)).unwrap().unwrap();
+    let proposal = votes.create_proposal_atomic(Some(42), 900, 250).unwrap();
+    assert_eq!(proposal.fund_amount, 225);
+    assert!(
+        cama_db::pet_repository::PetRepository::new(database.path())
+            .pay_refunds_atomic(Some(42), "test-week", &[(1, 25)], 100, None)
+            .unwrap()
+    );
+    votes.add_vote(Some(42), 900, 1, "richest").unwrap();
+    let settled = votes
+        .complete_and_disburse_atomic(Some(42), 900, "richest", true, 0, |_| 0)
+        .unwrap();
+    assert_eq!(settled.distributions, [(1, 200)]);
+    assert_eq!(
+        loans.get_player_balance(1, Some(42)).unwrap(),
+        Some(starting_wallet + 25 + 200)
+    );
+    assert_eq!(loans.get_nonprofit_fund(Some(42)).unwrap(), 25);
+}
+
+#[tokio::test]
 async fn disbursement_status_links_to_the_original_ballot() {
     let database = NamedTempFile::new().unwrap();
     initialize_or_migrate(database.path()).unwrap();
     let repository = DisbursementRepository::new(database.path());
+    LoanRepository::new(database.path())
+        .add_to_nonprofit_fund(Some(42), 2, None)
+        .unwrap();
     let proposal = repository.create_proposal_atomic(Some(42), 900, 0).unwrap();
     assert!(repository.set_proposal_message(&proposal, 55, 77).unwrap());
     let config = ApplicationConfig::from_lookup(|name| {
@@ -3618,6 +3693,9 @@ async fn disbursement_old_buttons_cannot_vote_on_a_replacement() {
         .add(&NewPlayer::new(1, "voter", Some(42)))
         .unwrap();
     let repository = DisbursementRepository::new(database.path());
+    LoanRepository::new(database.path())
+        .add_to_nonprofit_fund(Some(42), 2, None)
+        .unwrap();
     repository.create_proposal_atomic(Some(42), 900, 0).unwrap();
     repository
         .reset_and_return_fund_atomic(Some(42), "reset")
@@ -3632,7 +3710,11 @@ async fn disbursement_old_buttons_cannot_vote_on_a_replacement() {
         &config,
         Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
     );
-    for custom_id in ["disburse:burn", "disburse:900:burn"] {
+    for custom_id in [
+        "disburse:cancel",
+        "disburse:900:cancel",
+        "disburse:901:burn",
+    ] {
         let recording = RecordingResponder::default();
         provider
             .handler

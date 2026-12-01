@@ -428,7 +428,7 @@ impl ReferralRepository {
         let mut statement = connection.prepare(
             "SELECT account_id, delta, source, related_type, related_id, metadata
              FROM economy_ledger_entries
-             WHERE source = 'referral_reward' ORDER BY ledger_id",
+             WHERE account_type = 'player' AND source = 'referral_reward' ORDER BY ledger_id",
         )?;
         statement
             .query_map([], |row| {

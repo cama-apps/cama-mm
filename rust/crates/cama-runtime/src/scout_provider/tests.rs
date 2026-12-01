@@ -427,6 +427,15 @@ async fn wrong_channel_blocks_both_scout_commands_and_charges_one_coin() {
             .unwrap();
         assert_eq!(fixture.balance(GUILD), 2);
         assert_eq!(fixture.balance(GUILD + 1), 8);
+        let reserve = fixture
+            .connection()
+            .query_row(
+                "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
+                [GUILD],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(reserve, 1);
         let lowest: i64 = fixture
             .connection()
             .query_row(

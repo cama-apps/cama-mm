@@ -51,6 +51,8 @@ pub struct AbandonedBossStake<'a> {
     /// (negative, never more than the balance holds) or the unforfeited half
     /// of an escrowed carried wager (positive).
     pub balance_delta: i64,
+    /// Already-paid stake retained when the paused fight or carried wager is dropped.
+    pub escrow_forfeit: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,7 +258,7 @@ impl DigAbandonRuntimeRepository {
             }
             clear?;
         }
-        if boss_stake_delta != 0 {
+        if boss_stake_delta != 0 || request.boss_stake.escrow_forfeit > 0 {
             set_ledger_context(
                 &transaction,
                 request,
@@ -273,12 +275,17 @@ impl DigAbandonRuntimeRepository {
                     request.expected.key.discord_id,
                     request.expected.key.guild_id
                 ],
-            );
-            let clear = clear_ledger_context(&transaction);
-            if update? == 0 {
+            )?;
+            if update != 1 {
                 return Ok(DigAbandonSettlementOutcome::MissingPlayer);
             }
-            clear?;
+            let forfeit = if boss_stake_delta < 0 {
+                -boss_stake_delta
+            } else {
+                request.boss_stake.escrow_forfeit
+            };
+            cama_db_core::credit_nonprofit(&transaction, request.expected.key.guild_id, forfeit)?;
+            clear_ledger_context(&transaction)?;
         }
 
         let updated = transaction.execute(

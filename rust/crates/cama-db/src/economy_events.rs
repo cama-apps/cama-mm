@@ -55,7 +55,6 @@ pub struct PolicyState {
     pub guild_id: i64,
     pub mode: PolicyMode,
     pub target_annual_rate: f64,
-    pub inflation_ceiling: f64,
     pub recovery_started_at: Option<i64>,
     pub stable_since: Option<i64>,
     pub updated_at: i64,
@@ -185,6 +184,7 @@ pub struct EventEffects {
     pub reserve_release_jc: i64,
     pub wallet_burn_rate: f64,
     pub wallet_burn_jc: i64,
+    pub wallet_collection_jc: i64,
     pub reserve_voting_disabled: bool,
 }
 
@@ -202,6 +202,7 @@ impl Default for EventEffects {
             reserve_release_jc: 0,
             wallet_burn_rate: 0.0,
             wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
             reserve_voting_disabled: false,
         }
     }
@@ -225,7 +226,7 @@ impl EventEffects {
                 "\"reserve_voting_disabled\": {}, ",
                 "\"reward_multiplier\": {}, ",
                 "\"wallet_burn_jc\": {}, ",
-                "\"wallet_burn_rate\": {}}}"
+                "\"wallet_burn_rate\": {}, \"wallet_collection_jc\": {}}}"
             ),
             float_json(self.bet_payout_multiplier),
             float_json(self.gamba_loss_multiplier),
@@ -239,6 +240,7 @@ impl EventEffects {
             float_json(self.reward_multiplier),
             self.wallet_burn_jc,
             float_json(self.wallet_burn_rate),
+            self.wallet_collection_jc,
         )
     }
 }
@@ -333,28 +335,19 @@ impl EconomyEventRepository {
         guild_id: Option<i64>,
         mode: PolicyMode,
         target_annual_rate: f64,
-        inflation_ceiling: f64,
         now: i64,
     ) -> Result<PolicyState, EconomyEventRepositoryError> {
         let guild_id = Self::normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO economy_policy_state (
-                 guild_id, mode, target_annual_rate, inflation_ceiling,
-                 recovery_started_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 guild_id, mode, target_annual_rate, recovery_started_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(guild_id) DO UPDATE SET
                  mode=excluded.mode,
                  target_annual_rate=COALESCE(
                      economy_policy_state.target_annual_rate_override,
                      excluded.target_annual_rate
-                 ),
-                 inflation_ceiling=MAX(
-                     excluded.inflation_ceiling,
-                     COALESCE(
-                         economy_policy_state.target_annual_rate_override,
-                         excluded.inflation_ceiling
-                     )
                  ),
                  recovery_started_at=CASE
                      WHEN excluded.mode='recovery'
@@ -367,7 +360,6 @@ impl EconomyEventRepository {
                 guild_id,
                 mode.as_str(),
                 target_annual_rate,
-                inflation_ceiling,
                 (mode == PolicyMode::Recovery).then_some(now),
                 now,
             ],
@@ -382,27 +374,24 @@ impl EconomyEventRepository {
 
     /// Pin the guild's annual target to an admin-chosen rate, or clear the
     /// pin with `None` so the configured default applies again. The pinned
-    /// rate survives every later [`Self::ensure_policy_state`] call and lifts
-    /// the guild's inflation ceiling when it exceeds the configured one.
+    /// rate survives subsequent [`Self::ensure_policy_state`] calls.
     pub fn set_target_annual_rate_override(
         &self,
         guild_id: Option<i64>,
         rate: Option<f64>,
+        default_rate: f64,
         now: i64,
     ) -> Result<(), EconomyEventRepositoryError> {
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO economy_policy_state (
                  guild_id, target_annual_rate, target_annual_rate_override, updated_at
-             ) VALUES (?1, COALESCE(?2, 0.02), ?2, ?3)
+             ) VALUES (?1, COALESCE(?2, ?3), ?2, ?4)
              ON CONFLICT(guild_id) DO UPDATE SET
-                 target_annual_rate=COALESCE(
-                     excluded.target_annual_rate_override,
-                     economy_policy_state.target_annual_rate
-                 ),
+                 target_annual_rate=excluded.target_annual_rate,
                  target_annual_rate_override=excluded.target_annual_rate_override,
                  updated_at=excluded.updated_at",
-            params![Self::normalize_guild_id(guild_id), rate, now],
+            params![Self::normalize_guild_id(guild_id), rate, default_rate, now],
         )?;
         Ok(())
     }
@@ -414,7 +403,7 @@ impl EconomyEventRepository {
         let connection = self.connection()?;
         connection
             .query_row(
-                "SELECT guild_id, mode, target_annual_rate, inflation_ceiling,
+                "SELECT guild_id, mode, target_annual_rate,
                         recovery_started_at, stable_since, updated_at
                  FROM economy_policy_state WHERE guild_id=?1",
                 [Self::normalize_guild_id(guild_id)],
@@ -427,7 +416,6 @@ impl EconomyEventRepository {
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
-                        row.get(6)?,
                     ))
                 },
             )
@@ -437,10 +425,9 @@ impl EconomyEventRepository {
                     guild_id: row.0,
                     mode: PolicyMode::from_database(&row.1)?,
                     target_annual_rate: row.2,
-                    inflation_ceiling: row.3,
-                    recovery_started_at: row.4,
-                    stable_since: row.5,
-                    updated_at: row.6,
+                    recovery_started_at: row.3,
+                    stable_since: row.4,
+                    updated_at: row.5,
                 }))
             })
     }
@@ -863,7 +850,7 @@ impl EconomyEventRepository {
                     COALESCE(SUM(CASE WHEN delta>0 THEN delta ELSE 0 END),0),
                     COALESCE(-SUM(CASE WHEN delta<0 THEN delta ELSE 0 END),0)
              FROM economy_ledger_entries
-             WHERE guild_id=?1 AND created_at>=?2
+             WHERE guild_id=?1 AND created_at>=?2 AND account_type='player'
                AND source IN ('dig','trivia','player_trivia','mana_reward',
                    'manashop_buff','gamba','bet_settlement','prediction_resolution')
              GROUP BY source",
@@ -955,8 +942,7 @@ impl EconomyEventRepository {
             ],
         )?;
         let event_id = transaction.last_insert_rowid();
-        let mut direct_effect_jc = 0_i64;
-        let mut available = transaction
+        let available = transaction
             .query_row(
                 "SELECT COALESCE(total_collected,0) FROM nonprofit_fund WHERE guild_id=?1",
                 [guild_id],
@@ -965,29 +951,11 @@ impl EconomyEventRepository {
             .optional()?
             .unwrap_or(0);
 
-        let reserve_burn = available.min(effects.reserve_burn_jc.max(0));
-        if reserve_burn > 0 {
-            let reason = format!("{} reserve burn", draft.name);
-            let metadata = event_date_metadata(&draft.event_date);
-            with_ledger_context(&transaction, event_id, &reason, &metadata, || {
-                transaction.execute(
-                    "UPDATE nonprofit_fund
-                         SET total_collected=total_collected-?1,
-                             updated_at=CURRENT_TIMESTAMP
-                         WHERE guild_id=?2",
-                    params![reserve_burn, guild_id],
-                )?;
-                Ok(())
-            })?;
-            available -= reserve_burn;
-            direct_effect_jc -= reserve_burn;
-        }
-
         let wallet_burn_rate = effects.wallet_burn_rate.max(0.0);
-        let mut wallet_burn_jc = 0_i64;
+        let mut collected = 0_i64;
         if wallet_burn_rate > 0.0 {
             let players = player_balances(&transaction, guild_id)?;
-            let reason = format!("{} wallet burn", draft.name);
+            let reason = format!("{} wallet collection for the Jopa Reserve", draft.name);
             let metadata = format!(
                 "{{\"event_date\": {}, \"rate\": {}}}",
                 json_string(&draft.event_date),
@@ -1006,15 +974,16 @@ impl EconomyEventRepository {
                              WHERE guild_id=?2 AND discord_id=?3",
                         params![debit, guild_id, player_id],
                     )?;
-                    wallet_burn_jc += debit;
+                    collected = collected
+                        .checked_add(debit)
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
                 }
-                Ok(())
+                cama_db_core::credit_nonprofit(&transaction, guild_id, collected)
             })?;
-            direct_effect_jc -= wallet_burn_jc;
         }
 
         let requested_release = effects.reserve_release_jc.max(0);
-        let reserve_release = available.min(requested_release);
+        let reserve_release = available.saturating_add(collected).min(requested_release);
         let mut released_jc = 0_i64;
         if reserve_release > 0 {
             let player_ids = player_ids(&transaction, guild_id)?;
@@ -1052,13 +1021,14 @@ impl EconomyEventRepository {
             }
         }
 
-        effects.reserve_burn_jc = reserve_burn;
-        effects.wallet_burn_jc = wallet_burn_jc;
+        effects.reserve_burn_jc = 0;
+        effects.wallet_burn_jc = 0;
+        effects.wallet_collection_jc = collected;
         effects.reserve_release_jc = released_jc;
         transaction.execute(
             "UPDATE economy_daily_events
-             SET effects=?1,direct_effect_jc=?2 WHERE event_id=?3",
-            params![effects.to_json(), direct_effect_jc, event_id],
+             SET effects=?1 WHERE event_id=?2",
+            params![effects.to_json(), event_id],
         )?;
         let event = select_event_by_id(&transaction, event_id)?.ok_or_else(|| {
             EconomyEventRepositoryError::InvalidDatabaseValue {
@@ -1211,7 +1181,9 @@ const EVENT_SELECT: &str = "SELECT event_id,guild_id,event_date,name,hero,direct
                 THEN json_extract(effects,'$.reserve_voting_disabled') END,0)
             ,CASE WHEN json_valid(effects)
                        AND json_type(effects,'$.reserve_voting_disabled') IS NOT NULL
-                  THEN 1 ELSE 0 END
+                  THEN 1 ELSE 0 END,
+            COALESCE(CASE WHEN json_valid(effects)
+                THEN json_extract(effects,'$.wallet_collection_jc') END,0)
      FROM economy_daily_events";
 
 fn select_event_for_date(
@@ -1326,6 +1298,7 @@ fn raw_event_row(row: &Row<'_>) -> rusqlite::Result<RawEconomyEvent> {
             reserve_release_jc: row.get(27)?,
             wallet_burn_rate: row.get(28)?,
             wallet_burn_jc: row.get(29)?,
+            wallet_collection_jc: row.get(32)?,
             reserve_voting_disabled: row.get::<_, i64>(30)? != 0,
         },
         reserve_voting_disabled_explicit: row.get::<_, i64>(31)? != 0,
@@ -1496,6 +1469,7 @@ mod tests {
                 reserve_release_jc: 0,
                 wallet_burn_rate: 0.01,
                 wallet_burn_jc: 0,
+                wallet_collection_jc: 0,
                 reserve_voting_disabled: false,
             },
             announcement: "A tidal shock hits the economy.".to_owned(),
@@ -1525,13 +1499,13 @@ mod tests {
         let file = fixture();
         let repository = EconomyEventRepository::new(file.path());
         let first = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.02, 0.04, 100)
+            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.02, 100)
             .unwrap();
         let retry = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.03, 0.05, 200)
+            .ensure_policy_state(Some(GUILD), PolicyMode::Recovery, 0.03, 200)
             .unwrap();
         repository
-            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Disabled, 0.0, 0.0, 300)
+            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Disabled, 0.0, 300)
             .unwrap();
 
         assert_eq!(first.recovery_started_at, Some(100));
@@ -1551,49 +1525,89 @@ mod tests {
     fn target_rate_override_survives_policy_refresh_until_cleared() {
         let file = fixture();
         let repository = EconomyEventRepository::new(file.path());
-        // Works before the guild has any policy row.
         repository
-            .set_target_annual_rate_override(Some(GUILD), Some(0.05), 50)
+            .set_target_annual_rate_override(Some(GUILD), Some(0.15), 0.05, 50)
             .unwrap();
         let pinned = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.10, 100)
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.05, 100)
             .unwrap();
-        assert_eq!(pinned.target_annual_rate, 0.05);
-        assert_eq!(pinned.inflation_ceiling, 0.10);
-
-        // A pinned rate above the configured ceiling lifts the ceiling with
-        // it, and other guilds are untouched.
-        let lifted = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.03, 150)
-            .unwrap();
-        assert_eq!(lifted.target_annual_rate, 0.05);
-        assert_eq!(lifted.inflation_ceiling, 0.05);
+        assert_eq!(pinned.target_annual_rate, 0.15);
         let other = repository
-            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Normal, 0.02, 0.10, 150)
+            .ensure_policy_state(Some(GUILD + 1), PolicyMode::Normal, 0.05, 100)
             .unwrap();
-        assert_eq!(other.target_annual_rate, 0.02);
+        assert_eq!(other.target_annual_rate, 0.05);
 
         repository
-            .set_target_annual_rate_override(Some(GUILD), None, 200)
+            .set_target_annual_rate_override(Some(GUILD), None, 0.07, 200)
             .unwrap();
-        let restored = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.10, 250)
+        let restored = repository.get_policy_state(Some(GUILD)).unwrap().unwrap();
+        assert_eq!(restored.target_annual_rate, 0.07);
+        let refreshed = repository
+            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.08, 250)
             .unwrap();
-        assert_eq!(restored.target_annual_rate, 0.02);
-        assert_eq!(restored.inflation_ceiling, 0.10);
+        assert_eq!(refreshed.target_annual_rate, 0.08);
     }
 
     #[test]
-    fn test_policy_targets_two_percent_without_a_recovery_override() {
-        let file = fixture();
+    fn legacy_policy_adopts_five_percent_and_preserves_recovery_state() {
+        let file = NamedTempFile::new().unwrap();
+        let connection = Connection::open(file.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE economy_policy_state (
+                     guild_id INTEGER PRIMARY KEY,
+                     mode TEXT NOT NULL DEFAULT 'normal'
+                         CHECK(mode IN ('recovery','normal','disabled')),
+                     target_annual_rate REAL NOT NULL DEFAULT 0.02,
+                     inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+                     recovery_started_at INTEGER,
+                     stable_since INTEGER,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO economy_policy_state VALUES
+                     (7,'recovery',0.02,0.02,11,12,13),
+                     (8,'normal',0.07,0.02,NULL,NULL,14);",
+            )
+            .unwrap();
+        let migrate = || crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        assert!(
+            migrate()
+                .rebuilt_tables
+                .iter()
+                .any(|table| table == "economy_policy_state")
+        );
+
         let repository = EconomyEventRepository::new(file.path());
         let policy = repository
-            .ensure_policy_state(Some(GUILD), PolicyMode::Normal, 0.02, 0.02, 1_000)
+            .ensure_policy_state(Some(7), PolicyMode::Recovery, 0.05, 100)
             .unwrap();
+        assert_eq!(policy.target_annual_rate, 0.05);
+        assert_eq!(
+            (policy.recovery_started_at, policy.stable_since),
+            (Some(11), Some(12))
+        );
+        assert_eq!(
+            repository
+                .get_policy_state(Some(8))
+                .unwrap()
+                .unwrap()
+                .target_annual_rate,
+            0.07
+        );
 
-        assert_eq!(policy.mode, PolicyMode::Normal);
-        assert!((policy.target_annual_rate - 0.02).abs() < f64::EPSILON);
-        assert_eq!(policy.recovery_started_at, None);
+        connection
+            .execute(
+                "INSERT INTO economy_policy_state (guild_id, updated_at) VALUES (9,100)",
+                [],
+            )
+            .unwrap();
+        let fresh = repository.get_policy_state(Some(9)).unwrap().unwrap();
+        assert_eq!(fresh.target_annual_rate, 0.05);
+        assert_eq!(fresh.mode, PolicyMode::Normal);
+        let retry = migrate();
+        assert!(retry.newly_applied.is_empty());
+        assert!(retry.rebuilt_tables.is_empty());
+        assert!(retry.created_tables.is_empty());
     }
 
     #[test]
@@ -1844,6 +1858,10 @@ mod tests {
                 .unwrap();
         }
 
+        connection.execute(
+            "INSERT INTO economy_ledger_entries (guild_id,account_type,account_id,delta,balance_before,balance_after,source,created_at)
+             VALUES (?1,'nonprofit',?1,50,0,50,'dig',?2)", params![GUILD, now],
+        ).unwrap();
         let volumes = repository
             .get_surface_daily_volumes(Some(GUILD), 1, now)
             .unwrap();
@@ -1977,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_atomic_event_burns_once_and_records_ledger() {
+    fn wallet_collections_fund_the_reserve_once_and_preserve_supply() {
         let file = fixture();
         seed_economy(file.path());
         let repository = EconomyEventRepository::new(file.path());
@@ -1991,9 +2009,10 @@ mod tests {
         assert!(first.created);
         assert!(!second.created);
         assert_eq!(second.event.event_id, first.event.event_id);
-        assert_eq!(first.event.effects.reserve_burn_jc, 100);
-        assert_eq!(first.event.effects.wallet_burn_jc, 15);
-        assert_eq!(first.event.direct_effect_jc, -115);
+        assert_eq!(first.event.effects.reserve_burn_jc, 0);
+        assert_eq!(first.event.effects.wallet_burn_jc, 0);
+        assert_eq!(first.event.effects.wallet_collection_jc, 15);
+        assert_eq!(first.event.direct_effect_jc, 0);
         let connection = Connection::open(file.path()).unwrap();
         let balances = connection
             .prepare("SELECT jopacoin_balance FROM players WHERE guild_id=?1 ORDER BY discord_id")
@@ -2011,7 +2030,7 @@ mod tests {
                     |row| row.get::<_, i64>(0),
                 )
                 .unwrap(),
-            900
+            1_015
         );
         let ledger = connection
             .prepare(
@@ -2037,7 +2056,7 @@ mod tests {
             vec![
                 (
                     "nonprofit".to_owned(),
-                    -100,
+                    15,
                     "daily_economy_event".to_owned(),
                     first.event.event_id.to_string(),
                 ),
@@ -2210,7 +2229,7 @@ mod tests {
                     |row| row.get::<_, i64>(0),
                 )
                 .unwrap(),
-            200
+            302
         );
     }
 
@@ -2465,8 +2484,7 @@ mod tests {
             guild_id INTEGER PRIMARY KEY,
             mode TEXT NOT NULL DEFAULT 'normal'
                 CHECK(mode IN ('recovery','normal','disabled')),
-            target_annual_rate REAL NOT NULL DEFAULT 0.02,
-            inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+            target_annual_rate REAL NOT NULL DEFAULT 0.05,
             recovery_started_at INTEGER,
             stable_since INTEGER,
             updated_at INTEGER NOT NULL,

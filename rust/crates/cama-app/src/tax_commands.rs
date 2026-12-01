@@ -68,6 +68,7 @@ pub struct EconomyEffects {
     pub reserve_voting_disabled: Option<bool>,
     pub reserve_burn_jc: i64,
     pub wallet_burn_jc: i64,
+    pub wallet_collection_jc: i64,
     pub reserve_release_jc: i64,
 }
 
@@ -85,6 +86,7 @@ impl EconomyEffects {
             reserve_voting_disabled: None,
             reserve_burn_jc: 0,
             wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
             reserve_release_jc: 0,
         }
     }
@@ -115,7 +117,6 @@ pub struct EconomyEvent {
 pub struct EconomyPolicy {
     pub mode: String,
     pub target_annual_rate: f64,
-    pub inflation_ceiling: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -171,6 +172,14 @@ pub struct PolicyStatus {
 }
 
 #[must_use]
+pub fn public_event_footer(target_annual_rate: f64) -> String {
+    format!(
+        "The treasury watches. Bands follow the rolling 7-day change around a {:.2}% annual target.",
+        target_annual_rate * 100.0
+    )
+}
+
+#[must_use]
 pub fn build_public_event_embed(status: &PolicyStatus, icon_url: Option<&str>) -> TaxEmbed {
     let Some(event) = &status.event else {
         return TaxEmbed {
@@ -211,10 +220,7 @@ pub fn build_public_event_embed(status: &PolicyStatus, icon_url: Option<&str>) -
     let mut model = EmbedModel {
         title: Some(format!("{icon} {} — Level {level}", event.name)),
         description: Some(format!("*{flavor}*\n\n**{edict}** {expiry}")),
-        footer: Some(
-            "The treasury watches. Bands follow the rolling 7-day change around a 2% annual target."
-                .to_owned(),
-        ),
+        footer: Some(public_event_footer(status.policy.target_annual_rate)),
         ..EmbedModel::default()
     };
     model.add_field(
@@ -305,6 +311,12 @@ fn immediate_effect_text(effects: &EconomyEffects) -> String {
             format_grouped(effects.reserve_burn_jc)
         ));
     }
+    if effects.wallet_collection_jc != 0 {
+        actions.push(format!(
+            "**{} JC** collected from positive wallets for the Jopa Reserve",
+            format_grouped(effects.wallet_collection_jc)
+        ));
+    }
     if effects.wallet_burn_jc != 0 {
         actions.push(format!(
             "**{} JC** burned from positive wallets",
@@ -333,9 +345,8 @@ pub fn build_policy_embed(status: &PolicyStatus) -> TaxEmbed {
     let mut model = EmbedModel {
         title: Some("Jopacoin Monetary Policy".to_owned()),
         description: Some(format!(
-            "**Mode:** {mode}\n**Annual target:** {:+.2}%\n**Inflation ceiling:** {:.2}%\n**Generated payout baseline:** {:.0}%\n**Reserve voting:** {}",
+            "**Mode:** {mode}\n**Annual target:** {:+.2}%\n**Generated payout baseline:** {:.0}%\n**Reserve voting:** {}",
             policy.target_annual_rate * 100.0,
-            policy.inflation_ceiling * 100.0,
             DEFAULT_MINIGAME_JC_DELTA_SCALE * 100.0,
             if mode == "Recovery" { "Paused" } else { "Enabled" }
         )),
@@ -428,7 +439,12 @@ pub fn build_policy_embed(status: &PolicyStatus) -> TaxEmbed {
     );
 
     if let Some(event) = &status.event {
-        let immediate = if event.direct_effect_jc == 0 {
+        let immediate = if event.direct_effect_jc == 0 && event.effects.wallet_collection_jc > 0 {
+            format!(
+                "**0 JC** ({} JC moved from wallets to the reserve)",
+                format_grouped(event.effects.wallet_collection_jc)
+            )
+        } else if event.direct_effect_jc == 0 {
             "**None** — this event works through adjusted outcomes".to_owned()
         } else {
             format!("**{} JC**", format_grouped_signed(event.direct_effect_jc))

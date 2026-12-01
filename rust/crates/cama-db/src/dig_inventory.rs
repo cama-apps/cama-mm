@@ -918,15 +918,12 @@ fn debit_player(
          WHERE discord_id = ?2 AND guild_id = ?3
            AND jopacoin_balance >= ?4",
         params![cost, discord_id, guild_id, required_balance],
-    );
-    let clear = clear_ledger_context(transaction);
-    match debit {
-        Ok(row_count) => {
-            clear?;
-            Ok(row_count == 1)
-        }
-        Err(error) => Err(error.into()),
+    )?;
+    if debit == 1 {
+        cama_db_core::credit_nonprofit(transaction, guild_id, cost)?;
     }
+    clear_ledger_context(transaction)?;
+    Ok(debit == 1)
 }
 
 #[cfg(test)]

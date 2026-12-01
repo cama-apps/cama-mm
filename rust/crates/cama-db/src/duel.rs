@@ -614,6 +614,7 @@ impl DuelChallengeRepository {
             let voided = find_challenge(&transaction, challenge_id, guild_id)?.ok_or(
                 DuelRepositoryError::Invalid("Voided duel challenge could not be read."),
             )?;
+            collect_issuance_fee(&transaction, &challenge)?;
             transaction.commit()?;
             return Ok(voided);
         }
@@ -641,6 +642,7 @@ impl DuelChallengeRepository {
         let accepted = find_challenge(&transaction, challenge_id, guild_id)?.ok_or(
             DuelRepositoryError::Invalid("Accepted duel challenge could not be read."),
         )?;
+        collect_issuance_fee(&transaction, &challenge)?;
         transaction.commit()?;
         Ok(accepted)
     }
@@ -721,6 +723,7 @@ impl DuelChallengeRepository {
         let declined = find_challenge(&transaction, challenge_id, guild_id)?.ok_or(
             DuelRepositoryError::Invalid("Declined duel challenge could not be read."),
         )?;
+        collect_issuance_fee(&transaction, &challenge)?;
         transaction.commit()?;
         Ok(declined)
     }
@@ -800,6 +803,7 @@ impl DuelChallengeRepository {
         let expired = find_challenge(&transaction, challenge_id, guild_id)?.ok_or(
             DuelRepositoryError::Invalid("Expired duel challenge could not be read."),
         )?;
+        collect_issuance_fee(&transaction, &challenge)?;
         transaction.commit()?;
         Ok(expired)
     }
@@ -1343,6 +1347,23 @@ fn update_player_balance(
     Ok(())
 }
 
+// A failed initial delivery refunds the fee with the stake. Once the challenge
+// leaves pending status through gameplay, the fee belongs to the reserve.
+fn collect_issuance_fee(
+    transaction: &rusqlite::Transaction<'_>,
+    challenge: &DuelChallenge,
+) -> rusqlite::Result<()> {
+    set_ledger_context(
+        transaction,
+        Some(challenge.challenger_id),
+        challenge.challenge_id,
+        "duel issuance fee",
+        "{}",
+    )?;
+    cama_db_core::credit_nonprofit(transaction, challenge.guild_id, challenge.issuance_fee)?;
+    clear_ledger_context(transaction)
+}
+
 fn set_ledger_context(
     connection: &Connection,
     actor_id: Option<i64>,
@@ -1400,7 +1421,12 @@ mod tests {
 
     const TEST_SCHEMA: &str = "
         PRAGMA journal_mode=WAL;
-        CREATE TABLE players (
+        CREATE TABLE nonprofit_fund (
+                    guild_id INTEGER PRIMARY KEY,
+                    total_collected INTEGER DEFAULT 0,
+                    updated_at TIMESTAMP
+                );
+                CREATE TABLE players (
             discord_id INTEGER NOT NULL,
             guild_id INTEGER NOT NULL DEFAULT 0,
             discord_username TEXT NOT NULL,
@@ -2723,6 +2749,17 @@ mod tests {
             .expect("accept duel");
         assert_eq!(accepted.status, DuelStatus::Accepted);
         assert_eq!(balance(&fixture.file, 2, GUILD_ID), 0);
+        let reserve = || {
+            Connection::open(fixture.file.path())
+                .unwrap()
+                .query_row(
+                    "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
+                    [GUILD_ID],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(reserve(), accepted.issuance_fee);
         let resolved = fixture
             .repository
             .resolve_atomic(
@@ -2735,6 +2772,7 @@ mod tests {
             )
             .expect("resolve duel");
         assert_eq!(resolved.challenge.status, DuelStatus::Resolved);
+        assert_eq!(reserve(), accepted.issuance_fee);
         assert_eq!(
             resolved.deductions,
             ProfitDeductions {

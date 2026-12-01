@@ -68,6 +68,7 @@ fn victory_commit<'a>(
         proposed: state,
         audit: Some(DigBossRuntimeAudit {
             action_type: "boss_fight",
+            loss_to_reserve: 0,
             target_id: None,
             detail_json: r#"{"boss_id":"grothak","won":true,"gross_jc":100}"#,
             created_at: 1_700_000_000,
@@ -649,6 +650,7 @@ fn concurrent_victory_and_loss_from_one_snapshot_commit_exactly_one_outcome() {
                     commit.echo = None;
                     commit.audit = Some(DigBossRuntimeAudit {
                         action_type: "boss_fight",
+                        loss_to_reserve: 0,
                         target_id: None,
                         detail_json: r#"{"boss_id":"grothak","won":false}"#,
                         created_at: 1_700_000_000,
@@ -835,6 +837,7 @@ fn stake_commit<'a>(
         proposed: state,
         audit: (state.balance != snapshot.balance).then_some(DigBossRuntimeAudit {
             action_type: "boss_wager_escrow",
+            loss_to_reserve: 0,
             target_id: None,
             detail_json: r#"{"boss_id":"grothak","wager":40}"#,
             created_at: 1_700_000_000,

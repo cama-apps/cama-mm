@@ -104,11 +104,9 @@ pub struct Values {
     pub double_or_nothing_cooldown_seconds: i64,
     pub economy_events_enabled: bool,
     pub economy_event_lookback_days: i64,
-    pub economy_event_max_reserve_burn_pct: f64,
     pub economy_event_max_wallet_burn_pct: f64,
     pub economy_event_trigger_hour_local: i64,
     pub economy_event_wake_seconds: i64,
-    pub economy_inflation_ceiling: f64,
     pub economy_normal_annual_rate: f64,
     pub enrichment_discovery_time_window: i64,
     pub enrichment_history_limit: i64,
@@ -444,14 +442,11 @@ impl ApplicationConfig {
                     .i64("DOUBLE_OR_NOTHING_COOLDOWN_SECONDS", 2592000),
                 economy_events_enabled: p.bool("ECONOMY_EVENTS_ENABLED", true),
                 economy_event_lookback_days: p.i64("ECONOMY_EVENT_LOOKBACK_DAYS", 7),
-                economy_event_max_reserve_burn_pct: p
-                    .f64("ECONOMY_EVENT_MAX_RESERVE_BURN_PCT", 0.03),
                 economy_event_max_wallet_burn_pct: p
                     .f64("ECONOMY_EVENT_MAX_WALLET_BURN_PCT", 0.0025),
                 economy_event_trigger_hour_local: p.i64("ECONOMY_EVENT_TRIGGER_HOUR_LOCAL", 10),
                 economy_event_wake_seconds: p.i64("ECONOMY_EVENT_WAKE_SECONDS", 3600),
-                economy_inflation_ceiling: p.f64("ECONOMY_INFLATION_CEILING", 0.02),
-                economy_normal_annual_rate: p.f64("ECONOMY_NORMAL_ANNUAL_RATE", 0.02),
+                economy_normal_annual_rate: p.f64("ECONOMY_NORMAL_ANNUAL_RATE", 0.05),
                 enrichment_discovery_time_window: p.i64("ENRICHMENT_DISCOVERY_TIME_WINDOW", 7200),
                 enrichment_history_limit: p.i64("ENRICHMENT_HISTORY_LIMIT", 500),
                 // Parsed-stat repair is intentionally slower than the anonymous
@@ -1070,13 +1065,20 @@ mod tests {
     #[test]
     fn configuration_catalog_entries_are_unique() {
         let catalog = config_py_env_keys().collect::<BTreeSet<_>>();
-        assert_eq!(catalog.len(), 158, "catalog entries must remain unique");
+        assert_eq!(catalog.len(), 156);
+        assert_eq!(
+            catalog.len(),
+            config_py_env_keys().count(),
+            "catalog entries must remain unique"
+        );
     }
 
     #[test]
     fn retired_unread_settings_are_not_captured_and_do_not_break_old_env_files() {
         const RETIRED_ENV_KEYS: &[&str] = &[
             "BET_UNDERDOG_PING_RATIO",
+            "ECONOMY_EVENT_MAX_RESERVE_BURN_PCT",
+            "ECONOMY_INFLATION_CEILING",
             "ENRICHMENT_MIN_PLAYER_MATCH",
             "EXCLUSION_PENALTY_WEIGHT",
             "LIGHTNING_BOLT_PCT_MAX",

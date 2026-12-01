@@ -32,6 +32,8 @@ pub enum ShopRuntimeRepositoryError {
     MissingRecipient,
     #[error("shop runtime recipient cannot be the victim")]
     RecipientIsVictim,
+    #[error("hostile loss exceeds the account balance range")]
+    HostileBalanceOverflow,
     #[error("shop runtime event key already has a different payload")]
     EventPayloadConflict,
     #[error("shop runtime protection pool is not eligible for reconciliation")]
@@ -408,9 +410,13 @@ impl ShopRuntimeRepository {
                AND COALESCE(jopacoin_balance,0)>=?1
                AND ({column} IS NULL OR {column}<=?5)"
         );
-        let changed = transaction.execute(&sql, params![cost, now, discord_id, guild_id, cutoff]);
+        let changed =
+            transaction.execute(&sql, params![cost, now, discord_id, guild_id, cutoff])?;
+        if changed == 1 {
+            cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        }
         clear_ledger_context(&transaction)?;
-        if changed? == 1 {
+        if changed == 1 {
             update_lowest_balance(&transaction, discord_id, guild_id)?;
             let balance = player_balance(&transaction, discord_id, guild_id)?;
             transaction.commit()?;
@@ -525,6 +531,8 @@ impl ShopRuntimeRepository {
             params![after, request.now, request.discord_id, request.guild_id],
         )?;
         update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
+        let collected = if request.won { request.cost } else { balance };
+        cama_db_core::credit_nonprofit(&transaction, request.guild_id, collected)?;
         transaction.execute(
             "INSERT INTO double_or_nothing_spins
                  (guild_id,discord_id,cost,balance_before,balance_after,won,spin_time)
@@ -1349,8 +1357,16 @@ pub(crate) fn apply_hostile_loss_in(
 
     let applied = remaining;
     let absorbed = attempted - applied;
-    let victim_after = victim_before - applied;
-    let destination_after = destination_before.map(|balance| balance.saturating_add(applied));
+    let victim_after = victim_before
+        .checked_sub(applied)
+        .ok_or(ShopRuntimeRepositoryError::HostileBalanceOverflow)?;
+    let destination_after = destination_before
+        .map(|balance| {
+            balance
+                .checked_add(applied)
+                .ok_or(ShopRuntimeRepositoryError::HostileBalanceOverflow)
+        })
+        .transpose()?;
     let details_json = details_to_json(&details).to_string();
     let metadata = (!request.metadata.is_null()).then(|| request.metadata.to_string());
     connection.execute(

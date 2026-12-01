@@ -224,9 +224,7 @@ fn event_service_keeps_live_runtime_config() {
         EconomyEventConfig {
             enabled: true,
             normal_annual_rate: 0.12,
-            inflation_ceiling: 0.4,
             lookback_days: 9,
-            max_reserve_burn_pct: 0.2,
             max_wallet_burn_pct: 0.1,
             trigger_hour_local: 4,
         },
@@ -1451,6 +1449,16 @@ fn burn_splash_scales_actor_payout_from_actual_destroyed_jc() {
     assert!((ratio - (1.0 / 3.0)).abs() < 1e-9);
     assert!(resolution.economy_gross_jc < 59);
     let victim_balance = fixture.balance(ACTOR + 1);
+    let reserve =
+        || {
+            fixture.connection().query_row(
+            "SELECT COALESCE(SUM(total_collected), 0) FROM nonprofit_fund WHERE guild_id=?1",
+            [GUILD],
+            |row| row.get::<_, i64>(0),
+        ).unwrap()
+        };
+    let retained = (splash.total_moved - resolution.jc).max(0);
+    assert_eq!(reserve(), retained);
 
     let mut config = service.config().clone();
     config.minigame_jc_delta_scale = 2.0;
@@ -1461,6 +1469,7 @@ fn burn_splash_scales_actor_payout_from_actual_destroyed_jc() {
     assert_eq!(replayed.splash_payout_ratio, resolution.splash_payout_ratio);
     assert_eq!(replayed.jc, resolution.jc);
     assert_eq!(fixture.balance(ACTOR + 1), victim_balance);
+    assert_eq!(reserve(), retained);
 }
 
 #[test]

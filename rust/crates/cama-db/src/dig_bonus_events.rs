@@ -149,6 +149,16 @@ impl DigBonusRepository {
                 guild_id,
             });
         }
+        if request.delta < 0 {
+            cama_db_core::credit_nonprofit(
+                &transaction,
+                guild_id,
+                request
+                    .delta
+                    .checked_neg()
+                    .ok_or(DigBonusRepositoryError::ArithmeticOverflow)?,
+            )?;
+        }
         clear_ledger_context(&transaction)?;
         transaction.commit()?;
         Ok(BalanceAdjustment {

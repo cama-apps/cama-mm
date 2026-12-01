@@ -103,6 +103,8 @@ impl From<&DigBossRuntimeSnapshot> for DigBossRuntimeState {
 #[derive(Clone, Copy, Debug)]
 pub struct DigBossRuntimeAudit<'a> {
     pub action_type: &'a str,
+    /// Collected repair cost or forfeited wager, which may already be held in escrow.
+    pub loss_to_reserve: i64,
     pub target_id: Option<i64>,
     pub detail_json: &'a str,
     pub created_at: i64,
@@ -1105,7 +1107,10 @@ fn apply_balance(
         .balance
         .saturating_sub(request.expected.balance);
     let gross_delta = net_delta.saturating_add(withheld);
-    if gross_delta == 0 && withheld == 0 {
+    if gross_delta == 0
+        && withheld == 0
+        && request.audit.is_none_or(|audit| audit.loss_to_reserve == 0)
+    {
         return Ok(());
     }
     let audit = request
@@ -1176,6 +1181,12 @@ fn apply_balance(
         if changed != 1 {
             return Err(DigBossRuntimeRepositoryError::InvalidState(conflict));
         }
+        let collected = if index == 0 {
+            audit.loss_to_reserve
+        } else {
+            balance - next_balance
+        };
+        cama_db_core::credit_nonprofit(transaction, request.expected.key.guild_id, collected)?;
         transaction.execute("DELETE FROM economy_ledger_context", [])?;
         balance = next_balance;
     }

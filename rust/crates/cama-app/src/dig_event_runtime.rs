@@ -1149,6 +1149,11 @@ impl DigEventRuntimeService {
                 None => EventJsonMutation::Preserve,
             },
             balance_delta: resolution.jc,
+            splash_burn: splash_execution
+                .outcome
+                .as_ref()
+                .filter(|splash| splash.mode == "burn")
+                .map_or(0, |splash| splash.total_moved),
             reward: reward.as_ref().map(|reward| reward.as_db(&reward_source)),
             inventory_capacity: EVENT_INVENTORY_CAPACITY,
             detail_json: &detail.to_string(),

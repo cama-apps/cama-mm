@@ -308,8 +308,9 @@ impl BossRepositoryPort for SqliteBossRepository {
             .audit
             .as_ref()
             .zip(detail.as_deref())
-            .map(|(_audit, detail_json)| DigBossRuntimeAudit {
+            .map(|(audit, detail_json)| DigBossRuntimeAudit {
                 action_type: "boss_fight",
+                loss_to_reserve: if audit.won { 0 } else { -audit.jc_delta },
                 target_id: None,
                 detail_json,
                 created_at: self.now,
@@ -319,6 +320,7 @@ impl BossRepositoryPort for SqliteBossRepository {
                     .as_deref()
                     .map(|detail_json| DigBossRuntimeAudit {
                         action_type: BOSS_WAGER_ESCROW_ACTION,
+                        loss_to_reserve: 0,
                         target_id: None,
                         detail_json,
                         created_at: self.now,
@@ -2859,6 +2861,7 @@ impl DigBossRuntimeService {
                     proposed: &proposed,
                     audit: Some(DigBossRuntimeAudit {
                         action_type: "boss_retreat",
+                        loss_to_reserve: carried_wager_forfeit + abandoned_wager_forfeit,
                         target_id: None,
                         detail_json: &detail,
                         created_at: request.now,
@@ -4334,6 +4337,7 @@ impl DigBossRuntimeService {
             .to_string();
             let audit = DigBossRuntimeAudit {
                 action_type: "pinnacle_fight",
+                loss_to_reserve: if input.won { 0 } else { -jc_delta },
                 target_id: None,
                 detail_json: &detail,
                 created_at: request.now,
@@ -4831,6 +4835,7 @@ impl DigBossRuntimeService {
                     proposed: &proposed,
                     audit: Some(DigBossRuntimeAudit {
                         action_type: "boss_duel_abandoned",
+                        loss_to_reserve: wager_forfeit,
                         target_id: None,
                         detail_json: &detail,
                         created_at: request.now,

@@ -86,6 +86,8 @@ pub struct DigFlavorReceipt {
 
 #[derive(Debug, Error)]
 pub enum DigFlavorRepositoryError {
+    #[error("flavor charge exceeds SQLite INTEGER range")]
+    ChargeOverflow,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error("invalid persisted JSON in {field}: {message}")]
@@ -474,8 +476,22 @@ impl DigFlavorRepository {
                  WHERE discord_id=?2 AND guild_id=?3",
                 params![delta, actor_id, guild_id],
             );
+            if update_result? != 1 {
+                return Err(DigFlavorRepositoryError::PlayerNotFound {
+                    discord_id: actor_id,
+                    guild_id,
+                });
+            }
+            if delta < 0 {
+                cama_db_core::credit_nonprofit(
+                    &transaction,
+                    guild_id,
+                    delta
+                        .checked_neg()
+                        .ok_or(DigFlavorRepositoryError::ChargeOverflow)?,
+                )?;
+            }
             clear_ledger_context(&transaction)?;
-            update_result?;
         }
 
         if let Some(memory_update) = receipt.memory_update.as_deref() {
@@ -617,8 +633,22 @@ impl DigFlavorRepository {
              WHERE discord_id=?2 AND guild_id=?3",
             params![delta, discord_id, guild_id],
         );
+        if update_result? != 1 {
+            return Err(DigFlavorRepositoryError::PlayerNotFound {
+                discord_id,
+                guild_id,
+            });
+        }
+        if delta < 0 {
+            cama_db_core::credit_nonprofit(
+                &transaction,
+                guild_id,
+                delta
+                    .checked_neg()
+                    .ok_or(DigFlavorRepositoryError::ChargeOverflow)?,
+            )?;
+        }
         clear_ledger_context(&transaction)?;
-        update_result?;
         let detail = serde_json::to_string(&json!({
             "source_action_id": action_id,
             "delta": delta,
@@ -1151,7 +1181,12 @@ mod tests {
                 .expect("open flavor database")
                 .execute_batch(
                     "PRAGMA journal_mode=WAL;
-                     CREATE TABLE players (
+                     CREATE TABLE nonprofit_fund (
+                    guild_id INTEGER PRIMARY KEY,
+                    total_collected INTEGER DEFAULT 0,
+                    updated_at TIMESTAMP
+                );
+                CREATE TABLE players (
                          discord_id INTEGER NOT NULL,
                          guild_id INTEGER NOT NULL,
                          discord_username TEXT NOT NULL,

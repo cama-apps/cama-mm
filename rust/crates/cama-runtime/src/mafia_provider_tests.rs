@@ -327,7 +327,7 @@ async fn migrated_sqlite_resolution_wires_bookie_mvp_overflow_and_taxes() {
             .repository
             .nonprofit_fund(Some(77))
             .expect("reserve"),
-        20
+        20 + 21 + 10
     );
     let settled = fixture
         .repository
@@ -375,6 +375,16 @@ async fn migrated_sqlite_resolution_wires_bookie_mvp_overflow_and_taxes() {
     assert!(ledger.iter().any(|row| row.0 == 2 && row.1 == -10));
     assert!(ledger.iter().any(|row| row.0 == 3 && row.1 == 50));
     assert!(ledger.iter().any(|row| row.0 == 77 && row.1 == 20));
+    assert!(
+        ledger
+            .iter()
+            .any(|row| row.0 == 77 && row.1 == 21 && row.2 == "mafia_bankruptcy_penalty")
+    );
+    assert!(
+        ledger
+            .iter()
+            .any(|row| row.0 == 77 && row.1 == 10 && row.2 == "vanity_tax")
+    );
     let payout_ledger = ledger
         .iter()
         .find(|row| row.0 == 2 && row.1 == 50 && row.2 == "mafia_payout")

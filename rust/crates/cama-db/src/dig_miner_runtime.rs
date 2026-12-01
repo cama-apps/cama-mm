@@ -386,15 +386,16 @@ impl DigMinerRuntimeRepository {
                     updated_at=CURRENT_TIMESTAMP
              WHERE discord_id=?2 AND guild_id=?3 AND jopacoin_balance>=?1",
             params![cost, discord_id, guild_id],
-        );
-        clear_ledger_context(&transaction)?;
-        if debited? != 1 {
+        )?;
+        if debited != 1 {
             transaction.rollback()?;
             return Ok(outcome(
                 DigMinerMutationStatus::InsufficientBalance,
                 self.snapshot(discord_id, guild_id)?,
             ));
         }
+        cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        clear_ledger_context(&transaction)?;
         if fail_after_debit {
             return Err(DigMinerRuntimeRepositoryError::InjectedFailure);
         }

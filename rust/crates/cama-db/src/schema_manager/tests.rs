@@ -3334,21 +3334,56 @@ fn inflation_target_override_column_supports_fresh_upgrade_and_idempotent_retry(
 
     let file = empty_database();
     initialize_or_migrate(file.path()).expect("initialize fresh policy schema");
-    assert!(override_rows(file.path()).is_empty());
+    let connection = Connection::open(file.path()).expect("open fresh policy fixture");
+    connection
+        .execute(
+            "INSERT INTO economy_policy_state(guild_id,updated_at) VALUES(6,100)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(override_rows(file.path()), [(6, 0.05, None)]);
 
-    // Simulate a database written before the override column existed.
-    Connection::open(file.path())
-        .expect("open policy fixture")
+    connection
         .execute_batch(
             "ALTER TABLE economy_policy_state DROP COLUMN target_annual_rate_override;
-             INSERT INTO economy_policy_state(guild_id,mode,target_annual_rate,
-                 inflation_ceiling,updated_at)
-             VALUES (7,'normal',0.03,0.04,100);",
+             INSERT INTO economy_policy_state(guild_id,mode,target_annual_rate,updated_at)
+             VALUES (7,'normal',0.03,100);",
         )
         .expect("simulate a database predating the override column");
-
     initialize_or_migrate(file.path()).expect("upgrade policy schema");
-    assert_eq!(override_rows(file.path()), vec![(7, 0.03, None)]);
-    initialize_or_migrate(file.path()).expect("retry policy schema upgrade");
-    assert_eq!(override_rows(file.path()), vec![(7, 0.03, None)]);
+    assert_eq!(
+        override_rows(file.path()),
+        [(6, 0.05, None), (7, 0.03, None)]
+    );
+    assert!(initialize_or_migrate(file.path()).unwrap().was_current());
+
+    // Servers that already supported overrides had a 2% SQL default and a ceiling.
+    let prior = empty_database();
+    let connection = Connection::open(prior.path()).expect("open old policy fixture");
+    connection
+        .execute_batch(
+            "CREATE TABLE economy_policy_state (
+                 guild_id INTEGER PRIMARY KEY,
+                 mode TEXT NOT NULL DEFAULT 'normal' CHECK(mode IN ('recovery','normal','disabled')),
+                 target_annual_rate REAL NOT NULL DEFAULT 0.02,
+                 inflation_ceiling REAL NOT NULL DEFAULT 0.02,
+                 recovery_started_at INTEGER, stable_since INTEGER, updated_at INTEGER NOT NULL,
+                 target_annual_rate_override REAL
+             );
+             INSERT INTO economy_policy_state(guild_id,target_annual_rate,target_annual_rate_override,updated_at)
+             VALUES(7,0.19,0.19,100);",
+        )
+        .unwrap();
+    initialize_or_migrate(prior.path()).expect("upgrade policy with a pinned guild");
+    connection
+        .execute(
+            "INSERT INTO economy_policy_state(guild_id,updated_at) VALUES(8,100)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        override_rows(prior.path()),
+        [(7, 0.19, Some(0.19)), (8, 0.05, None)]
+    );
+    assert!(initialize_or_migrate(prior.path()).unwrap().was_current());
 }

@@ -269,7 +269,7 @@ impl ScoutHandler {
         if !allowed {
             let players = self.player_repository.clone();
             tokio::task::spawn_blocking(move || {
-                players.add_balance_with_context(invoking_user_id, Some(guild_id), -1, None)
+                players.collect_channel_penalty(invoking_user_id, guild_id, "scout")
             })
             .await
             .map_err(|error| format!("Scout channel penalty task failed: {error}"))?
