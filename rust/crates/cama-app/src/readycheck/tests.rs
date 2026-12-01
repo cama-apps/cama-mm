@@ -988,7 +988,67 @@ fn test_stale_repost_removes_no_one() {
 }
 
 #[test]
-fn test_sweep_is_not_due_before_five_minutes() {
+fn halfway_reminder_targets_live_unconfirmed_members_once_and_refresh_rearms_it() {
+    let service = staleness_service(1..=5);
+    publish_new(
+        &service,
+        1_000.0,
+        grouped_data(&[
+            (1, ReadinessGroup::Afk),
+            (2, ReadinessGroup::Recent),
+            (3, ReadinessGroup::Afk),
+            (4, ReadinessGroup::Afk),
+            (5, ReadinessGroup::Afk),
+        ]),
+    );
+    assert!(service.add_readycheck_reaction(scope(), player(3), Some(MESSAGE)));
+    assert!(service.leave_lobby(scope(), player(4)));
+    assert!(service.due_reminder(scope(), 1_209.9).is_none());
+    let reminder = service.due_reminder(scope(), 1_210.0).unwrap();
+    assert_eq!(reminder.unconfirmed, BTreeSet::from([player(5)]));
+    assert!(!service.mark_reminder_sent(scope(), MessageId(999)));
+    assert_eq!(service.due_reminder(scope(), 1_215.0), Some(reminder));
+    assert!(service.mark_reminder_sent(scope(), MESSAGE));
+    assert!(!service.mark_reminder_sent(scope(), MESSAGE));
+    assert!(service.due_reminder(scope(), 1_220.0).is_none());
+
+    let mut refresh = request(1_250.0);
+    refresh.existing_message = ExistingMessageState::Available;
+    service
+        .prepare_command(refresh, data([1, 2, 3, 5]))
+        .unwrap();
+    assert!(service.due_reminder(scope(), 1_459.9).is_none());
+    assert_eq!(
+        service.due_reminder(scope(), 1_460.0).unwrap().unconfirmed,
+        BTreeSet::from([player(5)])
+    );
+    assert!(service.due_reminder(scope(), 1_670.0).is_none());
+    assert!(service.due_sweep(scope(), 1_669.9).is_none());
+    assert!(service.due_sweep(scope(), 1_670.0).is_some());
+}
+
+#[test]
+fn empty_halfway_reminder_can_be_consumed_without_pinging_a_late_joiner() {
+    let service = staleness_service([1]);
+    publish_new(&service, 1_000.0, data([1]));
+    assert!(
+        service
+            .due_reminder(scope(), 1_210.0)
+            .unwrap()
+            .unconfirmed
+            .is_empty()
+    );
+    assert!(service.mark_reminder_sent(scope(), MESSAGE));
+    assert!(service.join_lobby_at(scope(), player(2), 1_211.0));
+    assert!(service.due_reminder(scope(), 1_212.0).is_none());
+    assert_eq!(
+        service.due_sweep(scope(), 1_420.0).unwrap().unconfirmed,
+        BTreeSet::from([player(2)])
+    );
+}
+
+#[test]
+fn test_sweep_is_not_due_before_the_response_deadline() {
     let service = staleness_service([1, 2, 3]);
     publish_new(&service, 1_000.0, data([1, 2, 3]));
 
@@ -1019,6 +1079,7 @@ fn test_due_sweep_names_unconfirmed_players_regardless_of_presence() {
         Some(ReadycheckSweep {
             message_id: MESSAGE,
             channel_id: CHANNEL,
+            deadline_unix_seconds: 1_420,
             unconfirmed: BTreeSet::from([player(3), player(4)]),
         })
     );
@@ -1032,7 +1093,9 @@ fn test_due_sweep_takes_a_player_who_explicitly_unreadied() {
     assert!(service.add_readycheck_reaction(scope(), player(3), None));
     assert!(service.remove_readycheck_reaction(scope(), player(2), None));
 
-    let sweep = service.due_sweep(scope(), 1_300.0).expect("due sweep");
+    let sweep = service
+        .due_sweep(scope(), 1_000.0 + READYCHECK_SWEEP_SECONDS)
+        .expect("due sweep");
 
     assert_eq!(sweep.unconfirmed, BTreeSet::from([player(2)]));
 }
@@ -1043,7 +1106,9 @@ fn test_due_sweep_only_names_live_lobby_members() {
     publish_new(&service, 1_000.0, data([1, 2, 3]));
     assert!(service.leave_lobby(scope(), player(2)));
 
-    let sweep = service.due_sweep(scope(), 1_300.0).expect("due sweep");
+    let sweep = service
+        .due_sweep(scope(), 1_000.0 + READYCHECK_SWEEP_SECONDS)
+        .expect("due sweep");
 
     assert_eq!(sweep.unconfirmed, BTreeSet::from([player(3)]));
 }
@@ -1054,7 +1119,11 @@ fn test_completed_sweep_retires_the_ready_check() {
     publish_new(&service, 1_000.0, data([1, 2]));
 
     assert_eq!(service.complete_sweep(scope(), MessageId(999)), None);
-    assert!(service.due_sweep(scope(), 1_300.0).is_some());
+    assert!(
+        service
+            .due_sweep(scope(), 1_000.0 + READYCHECK_SWEEP_SECONDS)
+            .is_some()
+    );
     let retired = service
         .complete_sweep(scope(), MESSAGE)
         .expect("the swept generation is handed back for its final repaint");
@@ -1094,10 +1163,13 @@ fn test_refresh_restarts_the_sweep_clock() {
         .prepare_command(refresh, data([1, 2]))
         .expect("fresh refresh");
 
-    assert_eq!(service.due_sweep(scope(), 1_300.0), None);
+    assert_eq!(
+        service.due_sweep(scope(), 1_000.0 + READYCHECK_SWEEP_SECONDS),
+        None
+    );
     let sweep = service
         .due_sweep(scope(), 1_121.0 + READYCHECK_SWEEP_SECONDS)
-        .expect("sweep due five minutes after the refresh");
+        .expect("sweep due at the refreshed deadline");
     assert_eq!(sweep.unconfirmed, BTreeSet::from([player(2)]));
 }
 

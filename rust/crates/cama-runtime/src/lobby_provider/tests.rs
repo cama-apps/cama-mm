@@ -2521,6 +2521,15 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
         "only the confirmed player stays in the lobby"
     );
     let sent = transport.sent_messages();
+    assert!(
+        sent[sent_before..].iter().all(|sent| !sent
+            .message
+            .response
+            .content
+            .to_lowercase()
+            .contains("ready check reminder")),
+        "a worker waking after expiry must not send the missed halfway reminder"
+    );
     let notice = sent[sent_before..]
         .iter()
         .find(|sent| {
@@ -2573,7 +2582,7 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
 }
 
 #[tokio::test]
-async fn readycheck_sweep_waits_for_the_five_minute_deadline() {
+async fn readycheck_sweep_waits_for_the_response_deadline() {
     let database = database_with_players(&[(10, "Creator"), (20, "Away One"), (30, "Away Two")]);
     let transport = Arc::new(RecordingTransport::default());
     let provider = unconfirmed_readycheck_fixture(&database, transport).await;
@@ -2595,7 +2604,7 @@ async fn readycheck_sweep_waits_for_the_five_minute_deadline() {
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(posted_at + 299.0)
+            .sweep_due_readychecks(posted_at + 419.0)
             .await,
         0
     );
@@ -2604,7 +2613,7 @@ async fn readycheck_sweep_waits_for_the_five_minute_deadline() {
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(posted_at + 300.0)
+            .sweep_due_readychecks(posted_at + 420.0)
             .await,
         2
     );
@@ -2612,6 +2621,123 @@ async fn readycheck_sweep_waits_for_the_five_minute_deadline() {
         lobby_snapshot(&provider, LobbyKind::Open).players,
         BTreeSet::from([AppUserId(10)])
     );
+}
+
+#[tokio::test]
+async fn halfway_readycheck_reminder_pings_outstanding_members_once_in_the_original_thread() {
+    let database = database_with_players(&[(10, "Creator"), (20, "Away One"), (30, "Away Two")]);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = unconfirmed_readycheck_fixture(&database, transport.clone()).await;
+    let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
+    dispatch_command(
+        &provider,
+        "readycheck",
+        10,
+        "Creator",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+    let generation = provider
+        .handler
+        .state
+        .readychecks
+        .readycheck_generation(scope)
+        .unwrap();
+    assert_eq!(generation.reacted, BTreeSet::from([AppUserId(10)]));
+    // This player was present at publication but has since left the guild.
+    transport.state.lock().unwrap().members.remove(&(42, 30));
+    let sent_before = transport.sent_messages().len();
+
+    assert_eq!(
+        provider
+            .handler
+            .sweep_due_readychecks(generation.created_at + 209.0)
+            .await,
+        0
+    );
+    assert_eq!(transport.sent_messages().len(), sent_before);
+    assert_eq!(
+        provider
+            .handler
+            .sweep_due_readychecks(generation.created_at + 210.0)
+            .await,
+        0
+    );
+    let sent = transport.sent_messages();
+    let [reminder] = &sent[sent_before..] else {
+        panic!("expected exactly one public halfway reminder");
+    };
+    let thread = u64::try_from(generation.channel_id.0).unwrap();
+    assert_eq!(reminder.channel_id, thread);
+    let content = &reminder.message.response.content;
+    assert!(
+        content.to_lowercase().contains("ready check reminder"),
+        "{content}"
+    );
+    assert!(
+        content.contains(&format!(
+            "https://discord.com/channels/42/{thread}/{}",
+            generation.message_id.0
+        )),
+        "{content}"
+    );
+    assert!(content.contains("<@20>"), "{content}");
+    assert!(
+        !content.contains("<@10>") && !content.contains("<@30>"),
+        "{content}"
+    );
+    assert_eq!(
+        reminder.message.allowed_mentions,
+        DiscordAllowedMentions::Users(BTreeSet::from([20]))
+    );
+    let key = format!(
+        "readycheck-reminder:{}:{}",
+        generation.message_id.0, generation.sweep_due_at as i64
+    );
+    assert_eq!(
+        transport.state.lock().unwrap().delivery_keys[&(thread, key)].message_id,
+        reminder.message_id,
+    );
+
+    assert_eq!(
+        provider
+            .handler
+            .sweep_due_readychecks(generation.created_at + 211.0)
+            .await,
+        0
+    );
+    assert_eq!(
+        transport.sent_messages().len(),
+        sent.len(),
+        "the next wake must not ping again"
+    );
+    assert_eq!(lobby_snapshot(&provider, LobbyKind::Open).players.len(), 3);
+}
+
+#[tokio::test]
+async fn halfway_readycheck_reminder_skips_confirmed_players_and_leavers() {
+    let database = database_with_players(&[(10, "Creator"), (20, "Away One"), (30, "Away Two")]);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = unconfirmed_readycheck_fixture(&database, transport.clone()).await;
+    let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
+    let state = &provider.handler.state;
+    let generation = state.readychecks.readycheck_generation(scope).unwrap();
+    assert!(state.readychecks.add_readycheck_reaction(
+        scope,
+        AppUserId(20),
+        Some(generation.message_id)
+    ));
+    assert!(state.service.leave_lobby(AppUserId(30), scope));
+    let sent_before = transport.sent_messages().len();
+
+    assert_eq!(
+        provider
+            .handler
+            .sweep_due_readychecks(generation.created_at + 210.0)
+            .await,
+        0
+    );
+    assert_eq!(transport.sent_messages().len(), sent_before);
 }
 
 #[tokio::test]
@@ -2898,7 +3024,7 @@ async fn unconfirmed_readycheck_fixture(
         .expect("load lobby row")
         .expect("persisted lobby");
     let long_ago = unix_time_now() - 3_605.0;
-    let overdue_check_at = unix_time_now() - 301.0;
+    let overdue_check_at = unix_time_now() - READYCHECK_SWEEP_SECONDS - 1.0;
     persisted.player_join_times = BTreeMap::from([(10, long_ago), (20, long_ago), (30, long_ago)]);
     repository.save(&persisted).expect("age lobby signups");
 
@@ -5307,6 +5433,45 @@ async fn test_lobby_command_join_refusal_is_private_and_still_links_the_lobby() 
     let state = transport.state.lock().expect("transport state");
     assert_eq!(state.sent.len(), sent_before, "nothing is posted publicly");
     assert!(state.direct_messages.is_empty());
+}
+
+#[tokio::test]
+async fn lobby_scoped_roles_gate_joins_and_appear_on_the_matching_roster() {
+    let database = database_with_players(&[(99, "Creator")]);
+    cama_db::open_runtime_connection(database.path())
+        .unwrap()
+        .execute(
+            r#"UPDATE players SET preferred_roles=NULL, lowskill_preferred_roles='["3"]'
+               WHERE discord_id=99 AND guild_id=42"#,
+            [],
+        )
+        .unwrap();
+    let provider = provider_for(&database, Arc::new(RecordingTransport::default()));
+    for kind in [LobbyKind::Open, LobbyKind::LowSkill] {
+        dispatch_command(&provider, "lobby", 99, "Creator", vec![lobby_option(kind)]).await;
+    }
+    assert!(
+        lobby_snapshot(&provider, LobbyKind::Open)
+            .players
+            .is_empty()
+    );
+    let jv = lobby_snapshot(&provider, LobbyKind::LowSkill);
+    assert!(jv.players.contains(&AppUserId(99)));
+    let embed = provider
+        .handler
+        .state
+        .service
+        .build_lobby_embed_with_name_overrides(
+            &jv,
+            None,
+            Some(&BTreeMap::from([(99, "Creator".to_owned())])),
+        );
+    assert!(embed.fields.iter().any(|field| {
+        field
+            .value
+            .lines()
+            .any(|line| line.contains("Creator") && line.contains("🛡️"))
+    }));
 }
 
 #[tokio::test]

@@ -118,7 +118,7 @@ complete list, and Discord's slash-command autocomplete shows per-option details
 ### Lobby & Shuffle
 
 There are two lobbies — 🍽️ All You Can Feed (open to all ratings) and 🧀 Whine & Cheese
-(Glicko below 1400) — and you can queue in **both at once** if you're eligible. Whichever one
+(Glicko below 1500) — and you can queue in **both at once** if you're eligible. Whichever one
 shuffles or drafts first takes you; you're removed from the other automatically, and the
 players it benched keep their place in it.
 
@@ -142,9 +142,9 @@ Leave every matchmaking lobby you're queued in. A lobby whose shuffle or draft h
 started keeps you until it finishes.
 
 #### `/readycheck`
-Check lobby players' online status and ping those who are away. Players who have not
-confirmed after five minutes are removed from the lobby and the ready check expires; run
-`/readycheck` again to start a new one.
+Players have seven minutes to confirm. Halfway through, the bot pings the players still
+unconfirmed in the lobby thread with a link to the ready check. At the deadline, it removes
+unconfirmed players. Refreshing an active check restarts the timer.
 
 **Options:**
 - `lobby` (optional): Which lobby to check (defaults to the lobby you're in)
@@ -253,7 +253,7 @@ at 4:00 AM in fixed UTC-8 (12:00 UTC), without daylight-saving shifts.
 - `/player register` — Register yourself with your Steam32 ID; fetches MMR from OpenDota to seed your rating
 - `/refer` — Refer a player before their first game
 - `/player link` / `/player unlink` / `/player steamids` — Link, unlink, and list your Steam accounts
-- `/player roles` — Set preferred roles (1-5) for matchmaking
+- `/player roles` — Set preferred roles (1–5) for matchmaking. Choose a lobby to change only that lobby, or omit it to replace the roles in both lobbies.
 - `/player exclusion` — Check your exclusion factor
 - `/player lobby autonotify enabled:<true|false>` — Enable or disable persistent public alerts when lobbies reach 8 and 9 players
 - `/player lobby autonotify playername:<player>` — Get one DM the next time that player joins a lobby in this server

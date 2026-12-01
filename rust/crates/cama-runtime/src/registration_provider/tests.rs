@@ -600,6 +600,13 @@ fn command_schema_matches_python_extension() {
             ("set_primary", CommandOptionKind::Boolean, false)
         ]
     );
+    let roles = &player.options[8].options;
+    assert_eq!(roles[0].name, "roles");
+    assert!(roles[0].required);
+    assert_eq!(
+        roles[1],
+        lobby_choice_option("Limit this change to one lobby (omit to set roles for all lobbies)")
+    );
     let lobby = &player.options[0];
     assert_eq!(lobby.kind, CommandOptionKind::SubcommandGroup);
     assert_eq!(lobby.description, "Lobby notification preferences");
@@ -2044,7 +2051,7 @@ async fn roles_deduplicate_in_order_commit_atomically_and_reply_publicly() {
     assert!(!captured.followups[0].ephemeral);
     assert_eq!(
         captured.followups[0].content,
-        "✅ Set your preferred roles to: ⚕️ Hard Support, 🔥 Soft Support, 🛡️ Offlane, 🏹 Mid, ⚔️ Carry"
+        "✅ Set your preferred roles for all lobbies to: ⚕️ Hard Support, 🔥 Soft Support, 🛡️ Offlane, 🏹 Mid, ⚔️ Carry"
     );
     drop(captured);
     let stored: String = Connection::open(database.path())
@@ -2056,6 +2063,90 @@ async fn roles_deduplicate_in_order_commit_atomically_and_reply_publicly() {
         )
         .expect("registered player roles");
     assert_eq!(stored, r#"["5","4","3","2","1"]"#);
+}
+
+#[tokio::test]
+async fn player_roles_supports_lobby_overrides_and_global_reset() {
+    use cama_domain::dota_lobby::LobbyKind;
+
+    let database = database();
+    let conn = cama_db::open_runtime_connection(database.path()).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO players(discord_id,guild_id,discord_username,preferred_roles)
+           VALUES (300,42,'Player','["1"]'), (300,43,'Player','["2"]');"#,
+    )
+    .unwrap();
+    let server = RouteServer::start(Vec::new());
+    let provider = PlayerRegistrationProvider::with_config(
+        database.path(),
+        services(&server),
+        Arc::new(MockDiscord::default()),
+        config(),
+    );
+    let registry = registry(&provider);
+    let handler = registry.command_handler("player").unwrap();
+    let players = PlayerRepository::new(database.path());
+    for (scope, input, expected_open, expected_jv, label) in [
+        (Some("lowskill"), "4", "1", "4", "Whine & Cheese"),
+        (Some("open"), "3", "3", "4", "All You Can Feed"),
+        (None, "5", "5", "5", "all lobbies"),
+    ] {
+        let mut options = vec![option("roles", InteractionValue::String(input.to_owned()))];
+        if let Some(scope) = scope {
+            options.push(option("lobby", InteractionValue::String(scope.to_owned())));
+        }
+        let responder = Arc::new(CapturingResponder::default());
+        handler
+            .handle(
+                player_command(301, 300, "roles", options),
+                responder.clone(),
+            )
+            .await
+            .unwrap();
+        let response = &responder.captured.lock().unwrap().followups[0];
+        assert!(response.content.contains(label));
+        assert!(!response.ephemeral);
+        let player = players.get_by_id(300, Some(42)).unwrap().unwrap();
+        assert_eq!(
+            LobbyKind::Open.preferred_roles(&player).unwrap(),
+            &[expected_open]
+        );
+        assert_eq!(
+            LobbyKind::LowSkill.preferred_roles(&player).unwrap(),
+            &[expected_jv]
+        );
+        let other = players.get_by_id(300, Some(43)).unwrap().unwrap();
+        assert_eq!(other.preferred_roles.unwrap(), ["2"]);
+        assert!(other.open_preferred_roles.is_none() && other.lowskill_preferred_roles.is_none());
+    }
+
+    for invalid in [
+        InteractionValue::String("typo".into()),
+        InteractionValue::Integer(8),
+    ] {
+        let options = vec![
+            option("roles", InteractionValue::String("1".into())),
+            option("lobby", invalid),
+        ];
+        let responder = Arc::new(CapturingResponder::default());
+        handler
+            .handle(
+                player_command(301, 300, "roles", options),
+                responder.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(responder.captured.lock().unwrap().followups[0].ephemeral);
+        assert_eq!(
+            players
+                .get_by_id(300, Some(42))
+                .unwrap()
+                .unwrap()
+                .preferred_roles
+                .unwrap(),
+            ["5"]
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2584,7 +2675,7 @@ fn is_prewritten_plea(line: &str) -> bool {
     (0..1_000).any(|seed| {
         QueueHype::new(None).plea(
             &PleaFacts {
-                lobby: "All You Can Feed".to_owned(),
+                lobby: cama_app::embeds::LobbyKind::Open,
                 players_in: 8,
                 players_needed: 2,
                 names: Vec::new(),
@@ -2677,6 +2768,52 @@ async fn rally_gains_a_plea_before_the_first_game_of_the_day() {
             .len(),
         2,
         "the plea adds no message of its own"
+    );
+}
+
+#[tokio::test]
+async fn jv_rally_pings_eligible_subscribers_and_posts_a_jv_plea() {
+    let database = database();
+    let players = PlayerRepository::new(database.path());
+    let notifications = NotificationRepository::new(database.path());
+    for (id, rating) in [(21, Some(1_499.99)), (22, Some(1_500.0)), (23, None)] {
+        let mut player = cama_db::core_repositories::NewPlayer::new(id, "Subscriber", Some(42));
+        player.glicko_rating = rating;
+        players.add(&player).expect("register subscriber");
+        notifications
+            .set_preference(id, Some(42), NotificationKind::Lobby, true, 1)
+            .expect("enable auto-notify");
+    }
+    let server = RouteServer::start(Vec::new());
+    let discord = Arc::new(MockDiscord::default());
+    let provider = PlayerRegistrationProvider::with_config(
+        database.path(),
+        services(&server),
+        discord.clone(),
+        config(),
+    );
+    provider
+        .attach_queue_hype(Arc::new(QueueHype::new(None)))
+        .expect("attach queue hype");
+    provider
+        .lobby_join_observer()
+        .confirmed_lobby_join(ConfirmedLobbyJoin {
+            lobby_kind: cama_app::embeds::LobbyKind::LowSkill,
+            ..plea_join(8)
+        })
+        .await
+        .expect("deliver JV rally");
+
+    let edits = plea_edits(&discord, 1).await;
+    let line = plea_line(&edits[0].2);
+    assert!(
+        line.contains("JV") || line.contains("Whine & Cheese"),
+        "{line}"
+    );
+    let state = discord.state.lock().expect("Discord state");
+    assert_eq!(
+        state.channel_messages[0].1.allowed_mentions,
+        crate::discord_transport::DiscordAllowedMentions::Users(BTreeSet::from([21]))
     );
 }
 

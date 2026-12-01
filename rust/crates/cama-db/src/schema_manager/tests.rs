@@ -14,6 +14,47 @@ fn empty_database() -> NamedTempFile {
 }
 
 #[test]
+fn lobby_role_preferences_inherit_legacy_roles_and_keep_overrides_on_retry() {
+    use cama_domain::dota_lobby::LobbyKind;
+
+    let db = empty_database();
+    initialize_or_migrate(db.path()).unwrap();
+    let conn = open_runtime_connection(db.path()).unwrap();
+    conn.execute_batch(
+        r#"ALTER TABLE players DROP COLUMN open_preferred_roles;
+         ALTER TABLE players DROP COLUMN lowskill_preferred_roles;
+         DELETE FROM schema_migrations WHERE name='add_lobby_role_preferences';
+         INSERT INTO players(discord_id,guild_id,discord_username,preferred_roles)
+         VALUES(1,42,'Player','["1","3"]');"#,
+    )
+    .unwrap();
+
+    let upgraded = initialize_or_migrate(db.path()).unwrap();
+    assert_eq!(upgraded.newly_applied, ["add_lobby_role_preferences"]);
+    let players = PlayerRepository::new(db.path());
+    let player = players.get_by_id(1, Some(42)).unwrap().unwrap();
+    for lobby in [LobbyKind::Open, LobbyKind::LowSkill] {
+        assert_eq!(lobby.preferred_roles(&player).unwrap(), &["1", "3"]);
+    }
+
+    conn.execute(
+        "UPDATE players SET lowskill_preferred_roles = ?1 WHERE discord_id=1 AND guild_id=42",
+        [r#"["5","4"]"#],
+    )
+    .unwrap();
+    assert!(initialize_or_migrate(db.path()).unwrap().was_current());
+    let player = players.get_by_id(1, Some(42)).unwrap().unwrap();
+    assert_eq!(
+        LobbyKind::Open.preferred_roles(&player).unwrap(),
+        &["1", "3"]
+    );
+    assert_eq!(
+        LobbyKind::LowSkill.preferred_roles(&player).unwrap(),
+        &["5", "4"]
+    );
+}
+
+#[test]
 fn loan_match_watermark_migrates_outstanding_loans_and_preserves_it_on_retry() {
     let db = empty_database();
     initialize_or_migrate(db.path()).unwrap();

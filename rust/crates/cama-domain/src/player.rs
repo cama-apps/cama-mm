@@ -27,6 +27,8 @@ pub struct Player {
     pub wins: i64,
     pub losses: i64,
     pub preferred_roles: Option<Vec<String>>,
+    pub open_preferred_roles: Option<Vec<String>>,
+    pub lowskill_preferred_roles: Option<Vec<String>>,
     pub main_role: Option<String>,
     pub glicko_rating: Option<f64>,
     pub glicko_rd: Option<f64>,

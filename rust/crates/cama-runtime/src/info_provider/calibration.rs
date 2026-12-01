@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cama_app::drawing::draw_rating_distribution_with_median;
+use cama_app::embeds::LobbyKind;
 use cama_db::core_repositories::{LobbyTypeStats, MatchRepository, PlayerRepository};
 use cama_domain::openskill::CamaOpenSkillSystem;
 use cama_domain::player::Player;
@@ -1380,22 +1381,19 @@ impl CalibrationDataSources {
                     entry.games
                 }
         });
-        let roles = player.preferred_roles.as_deref().unwrap_or_default();
-        let prefers_support = roles.iter().any(|role| role == "4" || role == "5")
-            && !roles
-                .iter()
-                .any(|role| role == "1" || role == "2" || role == "3");
-        let prefers_core = roles
-            .iter()
-            .any(|role| role == "1" || role == "2" || role == "3")
-            && !roles.iter().any(|role| role == "4" || role == "5");
+        let mut roles = [LobbyKind::Open, LobbyKind::LowSkill]
+            .into_iter()
+            .filter_map(|kind| kind.preferred_roles(player))
+            .flatten();
+        let prefers_support = roles.clone().any(|role| role == "4" || role == "5");
+        let prefers_core = roles.any(|role| role == "1" || role == "2" || role == "3");
         let core_rate = core as f64 / total as f64;
-        Ok(if prefers_support && core_rate > 0.6 {
+        Ok(if prefers_support && !prefers_core && core_rate > 0.6 {
             Some(format!(
                 "⚠️ Prefers Support but plays {:.0}% Core heroes",
                 core_rate * 100.0
             ))
-        } else if prefers_core && core_rate < 0.4 {
+        } else if prefers_core && !prefers_support && core_rate < 0.4 {
             Some(format!(
                 "⚠️ Prefers Core but plays {:.0}% Support heroes",
                 (1.0 - core_rate) * 100.0
@@ -1849,6 +1847,22 @@ mod configured_model_tests {
         fn is_support(&self, _hero_id: i64) -> Result<bool, String> {
             Err("catalog unavailable".to_owned())
         }
+    }
+
+    #[test]
+    fn mixed_lobby_roles_do_not_trigger_a_support_only_warning() {
+        let mut sources = CalibrationDataSources::new("unused.db", &non_default_config());
+        sources.heroes = Arc::new(BrokenHeroCatalog);
+        let player = Player {
+            preferred_roles: Some(vec!["5".to_owned()]),
+            lowskill_preferred_roles: Some(vec!["2".to_owned()]),
+            ..Player::default()
+        };
+        let counts = [HeroRoleCount {
+            hero_id: 999,
+            games: 5,
+        }];
+        assert_eq!(sources.role_mismatch(&player, &counts).unwrap(), None);
     }
 
     #[test]

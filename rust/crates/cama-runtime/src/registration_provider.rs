@@ -38,6 +38,7 @@ use cama_db::registration_repository::{
     MmrPromptState, RegistrationRepository, STEAM_ACCOUNT_ID_UPPER_BOUND, SetRolesOutcome,
 };
 use cama_domain::curfew::CurfewMode;
+use cama_domain::dota_lobby::is_lowskill_eligible;
 use cama_domain::formatting::{escape_discord_text, format_role_display};
 use cama_domain::game_date::game_date_for;
 use cama_domain::openskill::CamaOpenSkillSystem;
@@ -50,8 +51,9 @@ use crate::discord_transport::{
     DiscordTransport, cached_guild_player_names, resolve_guild_player_names,
 };
 use crate::ids::signed_id;
+use crate::lobby_provider::{lobby_choice_option, parse_lobby_kind};
 use crate::neon_llm::NeonLlm;
-use crate::option_ext::{boolean_option, integer_option, string_option, user_option};
+use crate::option_ext::{boolean_option, integer_option, option_value, string_option, user_option};
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionButton, InteractionHandler,
@@ -278,11 +280,14 @@ pub(crate) fn player_command_options() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "roles",
             "Set your preferred roles",
-            vec![required_option(
-                "roles",
-                "Roles (1-5, e.g., '123' or '1,2,3' for carry, mid, offlane)",
-                CommandOptionKind::String,
-            )],
+            vec![
+                required_option(
+                    "roles",
+                    "Roles (1-5, e.g., '123' or '1,2,3' for carry, mid, offlane)",
+                    CommandOptionKind::String,
+                ),
+                lobby_choice_option("Limit this change to one lobby (omit to set roles for all lobbies)"),
+            ],
         ),
         CommandOptionSpec::subcommand("exclusion", "Check your exclusion factor", Vec::new()),
         CommandOptionSpec::new(
@@ -891,9 +896,7 @@ impl PlayerRegistrationHandler {
                 Ok::<_, cama_db::core_repositories::CoreRepositoryError>(
                     players
                         .into_iter()
-                        .filter(|player| {
-                            player.glicko_rating.is_some_and(|rating| rating < 1_400.0)
-                        })
+                        .filter(|player| is_lowskill_eligible(player.glicko_rating))
                         .filter_map(|player| player.discord_id)
                         .collect::<Vec<_>>(),
                 )
@@ -1089,7 +1092,7 @@ async fn add_first_game_plea(
     let names =
         resolve_guild_player_names(discord.as_ref(), Some(event.guild_id), &player_ids).await;
     let facts = PleaFacts {
-        lobby: event.lobby_kind.display_name().to_owned(),
+        lobby: event.lobby_kind,
         players_in: event.player_ids.len(),
         players_needed: needed,
         names: player_ids
@@ -1910,12 +1913,24 @@ impl PlayerRegistrationHandler {
                     .await;
             }
         };
+        let lobby = match option_value(options, "lobby") {
+            None => None,
+            Some(value) => {
+                let kind = match value {
+                    InteractionValue::String(value) => parse_lobby_kind(value),
+                    _ => None,
+                };
+                let Some(kind) = kind else {
+                    return followup_ephemeral(&responder, "❌ Choose a valid lobby.").await;
+                };
+                Some(kind)
+            }
+        };
         let repository = self.registration.clone();
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
-        let saved_roles = roles.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            repository.set_roles_atomic(user_id, Some(guild), &saved_roles)
+            repository.set_lobby_roles_atomic(user_id, Some(guild), &roles, lobby)
         })
         .await
         .map_err(|error| format!("roles update task failed: {error}"))?
@@ -1924,10 +1939,11 @@ impl PlayerRegistrationHandler {
             SetRolesOutcome::MissingPlayer => {
                 followup_ephemeral(&responder, "❌ Player not registered.").await
             }
-            SetRolesOutcome::Updated(_) => responder
+            SetRolesOutcome::Updated(roles) => responder
                 .followup(
                     InteractionResponse::message(format!(
-                        "✅ Set your preferred roles to: {}",
+                        "✅ Set your preferred roles for {} to: {}",
+                        lobby.map_or("all lobbies", |kind| kind.display_name()),
                         roles
                             .iter()
                             .map(|role| format_role_display(role))

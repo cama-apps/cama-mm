@@ -23,7 +23,7 @@ pub const READYCHECK_STALE_SECONDS: f64 = 30.0 * 60.0;
 /// post or a refresh) are swept from the lobby. The sweep also retires the
 /// ready check: it stops tracking reactions and roster changes, and the next
 /// `/readycheck` posts a new one.
-pub const READYCHECK_SWEEP_SECONDS: f64 = 5.0 * 60.0;
+pub const READYCHECK_SWEEP_SECONDS: f64 = 7.0 * 60.0;
 #[must_use]
 pub fn readycheck_description(player_count: usize, ready_threshold: usize) -> String {
     let mut description = format!("**{player_count}** players in lobby");
@@ -169,6 +169,7 @@ pub struct ReadycheckGeneration {
     pub created_at: f64,
     /// When the unconfirmed sweep falls due and retires this generation.
     pub sweep_due_at: f64,
+    pub reminder_sent: bool,
     pub completion_notified: bool,
 }
 
@@ -195,12 +196,12 @@ pub struct LobbyReadycheckSnapshot {
     pub readycheck: Option<ConfirmationSnapshot>,
 }
 
-/// A ready check whose sweep deadline has passed, with the live lobby members
-/// who never confirmed it.
+/// A ready check and its live unconfirmed members when a reminder or sweep falls due.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadycheckSweep {
     pub message_id: MessageId,
     pub channel_id: ChannelId,
+    pub deadline_unix_seconds: i64,
     pub unconfirmed: BTreeSet<UserId>,
 }
 
@@ -434,6 +435,7 @@ impl ReadycheckService {
             declined: BTreeSet::new(),
             created_at,
             sweep_due_at: created_at + READYCHECK_SWEEP_SECONDS,
+            reminder_sent: false,
             completion_notified: false,
         };
         let mut state = self.lock();
@@ -753,6 +755,7 @@ impl ReadycheckService {
             generation.lobby_ids = live_ids.clone();
             generation.player_data = player_data;
             generation.sweep_due_at = request.now + READYCHECK_SWEEP_SECONDS;
+            generation.reminder_sent = false;
             generation
                 .reacted
                 .retain(|player_id| live_ids.contains(player_id));
@@ -917,10 +920,39 @@ impl ReadycheckService {
             declined: BTreeSet::new(),
             created_at,
             sweep_due_at: created_at + READYCHECK_SWEEP_SECONDS,
+            reminder_sent: false,
             completion_notified: false,
         });
         scoped.pending_publication = None;
         CommitPublicationResult::Applied
+    }
+
+    /// The first poll at or after halfway offers the current unconfirmed roster.
+    /// Acknowledge a successful delivery (or an empty roster) while holding
+    /// the same scope operation lock used by refresh and expiry.
+    #[must_use]
+    pub fn due_reminder(&self, scope: LobbyScope, now: f64) -> Option<ReadycheckSweep> {
+        self.due_roster(scope, |generation| {
+            let deadline = generation.sweep_due_at;
+            !generation.reminder_sent
+                && (deadline - READYCHECK_SWEEP_SECONDS / 2.0..deadline).contains(&now)
+        })
+    }
+
+    pub fn mark_reminder_sent(&self, scope: LobbyScope, expected_message_id: MessageId) -> bool {
+        let mut state = self.lock();
+        let Some(generation) = state
+            .scopes
+            .get_mut(&scope)
+            .and_then(|scoped| scoped.readycheck.as_mut())
+            .filter(|generation| {
+                generation.message_id == expected_message_id && !generation.reminder_sent
+            })
+        else {
+            return false;
+        };
+        generation.reminder_sent = true;
+        true
     }
 
     /// The sweep owed by this scope's ready check, once its deadline has
@@ -928,6 +960,14 @@ impl ReadycheckService {
     /// failed removal is retried.
     #[must_use]
     pub fn due_sweep(&self, scope: LobbyScope, now: f64) -> Option<ReadycheckSweep> {
+        self.due_roster(scope, |generation| now >= generation.sweep_due_at)
+    }
+
+    fn due_roster(
+        &self,
+        scope: LobbyScope,
+        is_due: impl FnOnce(&ReadycheckGeneration) -> bool,
+    ) -> Option<ReadycheckSweep> {
         let state = self.lock();
         let scoped = state.scopes.get(&scope)?;
         let lobby = scoped
@@ -935,12 +975,13 @@ impl ReadycheckService {
             .as_ref()
             .filter(|lobby| lobby.status == LobbyStatus::Open)?;
         let generation = scoped.readycheck.as_ref()?;
-        if now < generation.sweep_due_at {
+        if !is_due(generation) {
             return None;
         }
         Some(ReadycheckSweep {
             message_id: generation.message_id,
             channel_id: generation.channel_id,
+            deadline_unix_seconds: generation.sweep_due_at as i64,
             unconfirmed: lobby
                 .players
                 .iter()

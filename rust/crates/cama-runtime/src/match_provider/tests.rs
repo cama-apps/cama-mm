@@ -7404,6 +7404,44 @@ async fn shuffle_embed_omits_server_recommendation() {
 }
 
 #[tokio::test]
+async fn lobby_scoped_roles_drive_shuffle_values_and_off_role_markers() {
+    let fixture = MatchRuntimeFixture::new();
+    let ids = fixture.add_shuffle_pool(10, false);
+    Connection::open(fixture.database.path())
+        .unwrap()
+        .execute(
+            r#"UPDATE players SET open_preferred_roles='["1"]' WHERE guild_id=?1"#,
+            [GUILD],
+        )
+        .unwrap();
+    let mut pending = fixture.prepare_shuffle(ids, "glicko", Vec::new()).pending;
+    let handler = &fixture.provider.handler;
+    let off_role_rating = cama_domain::team::calculate_off_role_value(
+        1_500.0,
+        handler.config.off_role_multiplier,
+        handler.config.off_role_flat_value_penalty,
+    );
+    let team_value = 1_500.0 + 4.0 * off_role_rating;
+    assert!((pending.state.radiant_value - team_value).abs() < 1e-8);
+    assert!((pending.state.dire_value - team_value).abs() < 1e-8);
+    for (lobby, off_roles) in [("open", 8), ("lowskill", 0)] {
+        pending.state.lobby_kind = Some(lobby.to_owned());
+        let embed = handler.render_shuffle_embed(&pending).await.unwrap();
+        assert!(embed.fields.iter().any(|field| field.name == "📊 Balance"
+            && field.value.contains(&format!("(Total: {off_roles})"))));
+        assert_eq!(
+            embed
+                .fields
+                .iter()
+                .filter(|field| field.name.starts_with("🟢 Radiant"))
+                .map(|field| field.value.matches("⚠️").count())
+                .sum::<usize>(),
+            off_roles
+        );
+    }
+}
+
+#[tokio::test]
 async fn shuffle_embed_omits_value_difference() {
     let fixture = MatchRuntimeFixture::new();
     let player_ids = fixture.add_shuffle_pool(10, false);

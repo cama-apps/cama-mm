@@ -54,7 +54,7 @@ impl LobbyPlayerPort for FakePlayers {
         )
     }
 
-    fn get_by_ids(&self, player_ids: &[UserId], _guild_id: GuildId) -> Vec<LobbyPlayer> {
+    fn get_by_ids(&self, player_ids: &[UserId], _scope: LobbyScope) -> Vec<LobbyPlayer> {
         player_ids
             .iter()
             .map(|player_id| LobbyPlayer::new(player_id.0, format!("Player{}", player_id.0)))

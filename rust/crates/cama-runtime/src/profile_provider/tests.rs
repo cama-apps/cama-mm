@@ -1643,6 +1643,32 @@ fn test_heroes_tab_runs_independent_reads_and_drawing_concurrently() {
 }
 
 #[test]
+fn profile_overview_names_each_lobby_only_when_preferences_differ() {
+    let database = migrated_player_fixture();
+    let role_field = || {
+        profile_page(&database, ProfileTab::Overview)
+            .fields
+            .into_iter()
+            .find(|field| field.name == "Roles")
+            .expect("overview roles")
+            .value
+    };
+    assert_eq!(role_field(), "Carry, Hard Support");
+
+    Connection::open(database.path())
+        .unwrap()
+        .execute(
+            "UPDATE players SET lowskill_preferred_roles = ?1 WHERE discord_id = 100 AND guild_id = 42",
+            [r#"["2","3"]"#],
+        )
+        .unwrap();
+    assert_eq!(
+        role_field(),
+        "All You Can Feed: Carry, Hard Support\nWhine & Cheese: Mid, Offlane"
+    );
+}
+
+#[test]
 fn overview_omits_retired_server_preference() {
     let database = migrated_player_fixture();
     let page = profile_page(&database, ProfileTab::Overview);

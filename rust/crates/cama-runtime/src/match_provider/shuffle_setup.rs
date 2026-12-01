@@ -39,6 +39,7 @@ impl MatchHandler {
 
         let now = Utc::now();
         for player in &mut players {
+            request.lobby_kind.apply_preferred_roles(player);
             let Some(player_id) = player.discord_id else {
                 continue;
             };

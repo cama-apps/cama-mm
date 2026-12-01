@@ -51,12 +51,12 @@ impl LobbyPlayerPort for FakePlayers {
             .or(self.default_rating)
     }
 
-    fn get_by_ids(&self, player_ids: &[UserId], guild_id: GuildId) -> Vec<LobbyPlayer> {
+    fn get_by_ids(&self, player_ids: &[UserId], scope: LobbyScope) -> Vec<LobbyPlayer> {
         player_ids
             .iter()
             .map(|player_id| {
                 let mut player = LobbyPlayer::new(player_id.0, format!("Player {}", player_id.0));
-                player.glicko_rating = self.glicko_rating(*player_id, guild_id);
+                player.glicko_rating = self.glicko_rating(*player_id, scope.guild_id);
                 player
             })
             .collect()
@@ -517,17 +517,17 @@ fn test_join_lobby_allows_player_not_in_pending_match() {
 }
 
 #[test]
-fn test_lowskill_join_uses_strict_1400_cutoff_1399_99_true() {
+fn test_lowskill_join_allows_a_rating_just_below_1500() {
     let players = FakePlayers::default();
-    players.set_rating(UserId(1), GUILD, 1_399.99);
+    players.set_rating(UserId(1), GUILD, 1_499.99);
     let service = service(players, 12);
     assert_joined(&service.join_lobby(UserId(1), scope(LobbyKind::LowSkill)));
 }
 
 #[test]
-fn test_lowskill_join_uses_strict_1400_cutoff_1400_false() {
+fn test_lowskill_join_rejects_a_rating_of_1500() {
     let players = FakePlayers::default();
-    players.set_rating(UserId(1), GUILD, 1_400.0);
+    players.set_rating(UserId(1), GUILD, 1_500.0);
     let service = service(players, 12);
     assert_eq!(
         service.join_lobby(UserId(1), scope(LobbyKind::LowSkill)),
@@ -556,7 +556,7 @@ fn test_player_can_join_both_lobby_kinds() {
 #[test]
 fn test_lowskill_eligibility_still_gates_the_second_queue() {
     let players = FakePlayers::default();
-    players.set_rating(UserId(1), GUILD, 1_400.0);
+    players.set_rating(UserId(1), GUILD, 1_500.0);
     let service = service(players, 12);
     service
         .get_or_create_lobby(None, scope(LobbyKind::Open))
@@ -719,7 +719,7 @@ fn test_same_lobby_players_cannot_be_reserved_by_two_match_starts() {
 #[test]
 fn test_high_rated_player_can_view_but_not_create_lowskill_lobby() {
     let players = FakePlayers::default();
-    players.set_rating(UserId(1), GUILD, 1_400.0);
+    players.set_rating(UserId(1), GUILD, 1_500.0);
     let service = service(players, 12);
     assert_eq!(
         service.get_or_create_lobby(Some(UserId(1)), scope(LobbyKind::LowSkill)),

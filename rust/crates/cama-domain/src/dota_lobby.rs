@@ -2,7 +2,66 @@
 
 use std::collections::BTreeSet;
 
+use crate::player::Player;
+
 pub const STEAM_INDIVIDUAL_BASE: u64 = 76_561_197_960_265_728;
+pub const LOWSKILL_RATING_CUTOFF: f64 = 1_500.0;
+
+pub fn is_lowskill_eligible(glicko_rating: Option<f64>) -> bool {
+    glicko_rating.is_some_and(|rating| rating < LOWSKILL_RATING_CUTOFF)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LobbyKind {
+    #[default]
+    Open,
+    LowSkill,
+}
+
+impl LobbyKind {
+    /// Unset lobby overrides inherit the original all-lobby preferences.
+    pub fn preferred_roles(self, player: &Player) -> Option<&Vec<String>> {
+        match self {
+            Self::Open => player.open_preferred_roles.as_ref(),
+            Self::LowSkill => player.lowskill_preferred_roles.as_ref(),
+        }
+        .or(player.preferred_roles.as_ref())
+    }
+
+    /// Select the preferences used by the single-lobby matchmaking input.
+    pub fn apply_preferred_roles(self, player: &mut Player) {
+        let open = player.open_preferred_roles.take();
+        let lowskill = player.lowskill_preferred_roles.take();
+        let scoped = match self {
+            Self::Open => open,
+            Self::LowSkill => lowskill,
+        };
+        if let Some(roles) = scoped {
+            player.preferred_roles = Some(roles);
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Open => "All You Can Feed",
+            Self::LowSkill => "Whine & Cheese",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Open => "🍽️ All You Can Feed",
+            Self::LowSkill => "🧀 Whine & Cheese",
+        }
+    }
+
+    pub fn eligibility_text(self) -> String {
+        match self {
+            Self::Open => "Open to all ratings".to_owned(),
+            Self::LowSkill => format!("Glicko below {LOWSKILL_RATING_CUTOFF}"),
+        }
+    }
+}
 
 /// Valve's game-rules states are not ordered: map loading is 10 and team
 /// showcase is 8, while playable pregame is 4. Only these explicit states

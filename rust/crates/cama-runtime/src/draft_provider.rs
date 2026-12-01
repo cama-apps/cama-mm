@@ -2993,7 +2993,7 @@ impl DraftHandler {
                             PlayerPoolEntry {
                                 name: player.name.clone(),
                                 rating: player.glicko_rating.unwrap_or(1500.0),
-                                roles: player.preferred_roles.clone().unwrap_or_default(),
+                                roles: kind.preferred_roles(player).cloned().unwrap_or_default(),
                             },
                         )
                     })

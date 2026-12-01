@@ -1386,6 +1386,8 @@ CREATE TABLE "players" (
                 wins INTEGER DEFAULT 0,
                 losses INTEGER DEFAULT 0,
                 preferred_roles TEXT,
+                open_preferred_roles TEXT,
+                lowskill_preferred_roles TEXT,
                 main_role TEXT,
                 glicko_rating REAL,
                 glicko_rd REAL,

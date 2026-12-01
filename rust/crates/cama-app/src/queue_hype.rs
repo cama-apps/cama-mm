@@ -6,13 +6,15 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::escape_discord_text;
 
 use crate::ai_services::{AIService, FlavorPersona, betting_personas, contains_link_or_markup};
 use crate::duel_flavor::sanitize_detail;
 use crate::flavor_lines::{
     BAIT_BET_LOST, BAIT_BLAME_LOSER, BAIT_CROWN_WINNER, BAIT_GENERIC, BAIT_STREAK, BAIT_UPSET,
-    BAIT_VERSUS, PLEA_LINES, RIGGED_PLEA_LINES, fill, mix, pick_line,
+    BAIT_VERSUS, JV_PLEA_LINES, JV_RIGGED_PLEA_LINES, PLEA_LINES, RIGGED_PLEA_LINES, fill, mix,
+    pick_line,
 };
 
 const PLEA_FEATURE: &str = "queue_hype.plea";
@@ -30,7 +32,7 @@ const UPSET_WIN_PROBABILITY: f64 = 0.45;
 /// What a lobby plea may mention. Names are readable display names.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PleaFacts {
-    pub lobby: String,
+    pub lobby: LobbyKind,
     pub players_in: usize,
     pub players_needed: usize,
     pub names: Vec<String>,
@@ -76,12 +78,16 @@ impl QueueHype {
     /// A plea for the day's first lobby. Blocking; never empty.
     #[must_use]
     pub fn plea(&self, facts: &PleaFacts, seed: u64) -> String {
+        let (fallback, rigged) = match facts.lobby {
+            LobbyKind::Open => (PLEA_LINES, RIGGED_PLEA_LINES),
+            LobbyKind::LowSkill => (JV_PLEA_LINES, JV_RIGGED_PLEA_LINES),
+        };
         if mix(seed.wrapping_add(1)).is_multiple_of(20) {
-            return self.prewritten_plea(RIGGED_PLEA_LINES, facts, seed);
+            return self.prewritten_plea(rigged, facts, seed);
         }
         let (system, prompt) = plea_prompt(facts, seed);
         self.model_line(&system, &prompt, PLEA_FEATURE, &facts.names, PLEA_MAX_CHARS)
-            .unwrap_or_else(|| self.prewritten_plea(PLEA_LINES, facts, seed))
+            .unwrap_or_else(|| self.prewritten_plea(fallback, facts, seed))
     }
 
     /// Prefer a fresh line, or the least recently posted if the pool is exhausted.
@@ -107,7 +113,7 @@ impl QueueHype {
             recent.push_back(template);
             template
         };
-        let lobby = escape_discord_text(&facts.lobby);
+        let lobby = escape_discord_text(facts.lobby.display_name());
         let players_in = facts.players_in.to_string();
         let needed = facts.players_needed.to_string();
         fill(
@@ -176,7 +182,7 @@ fn plea_prompt(facts: &PleaFacts, seed: u64) -> (String, String) {
     );
     let mut prompt = format!(
         "Lobby: {}\nPlayers in: {} of {}\nStill needed: {}\n",
-        sanitize_detail(&facts.lobby),
+        facts.lobby.display_name(),
         facts.players_in,
         facts.players_in + facts.players_needed,
         facts.players_needed
@@ -184,6 +190,12 @@ fn plea_prompt(facts: &PleaFacts, seed: u64) -> (String, String) {
     let names = prompt_names(&facts.names);
     if !names.is_empty() {
         prompt.push_str(&format!("Already in: {names}\n"));
+    }
+    if facts.lobby == LobbyKind::LowSkill {
+        prompt.push_str(
+            "Recruit for Whine & Cheese, the server's JV squad. Give it the voice of a bench \
+             begging for a substitute. Make the joke about the team, never a player's skill.\n",
+        );
     }
     prompt.push_str("Write the plea.");
     (system, prompt)
@@ -443,7 +455,7 @@ mod tests {
 
     fn plea_facts() -> PleaFacts {
         PleaFacts {
-            lobby: "All You Can Feed".to_owned(),
+            lobby: LobbyKind::Open,
             players_in: 8,
             players_needed: 2,
             names: vec!["Alice".to_owned(), "Mr.Bean".to_owned()],
@@ -516,6 +528,34 @@ mod tests {
         }
         assert_eq!(seen, rigging_lines);
         assert!((180..=220).contains(&count), "{count} rigging pleas");
+    }
+
+    #[test]
+    fn jv_uses_its_own_model_prompt_and_prewritten_pleas() {
+        let facts = PleaFacts {
+            lobby: LobbyKind::LowSkill,
+            ..plea_facts()
+        };
+        let (hype, provider) = hype_with(Err(ProviderErrorKind::Unavailable));
+        for (seed, pool) in [(1, JV_PLEA_LINES), (28, JV_RIGGED_PLEA_LINES)] {
+            let line = hype.plea(&facts, seed);
+            assert!(
+                pool.iter().any(|template| {
+                    fill(
+                        template,
+                        &[("lobby", "Whine & Cheese"), ("in", "8"), ("needed", "2")],
+                    ) == line
+                }),
+                "{line}"
+            );
+        }
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].messages[1]
+                .content
+                .contains("the server's JV squad")
+        );
     }
 
     #[test]
