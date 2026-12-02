@@ -286,7 +286,7 @@ CREATE TABLE duel_challenges (
                 challenger_id INTEGER NOT NULL,
                 recipient_id INTEGER NOT NULL,
                 wager INTEGER NOT NULL CHECK (wager BETWEEN 500 AND 1000),
-                issuance_fee INTEGER NOT NULL DEFAULT 50 CHECK (issuance_fee = 50),
+                issuance_fee INTEGER NOT NULL DEFAULT 50 CHECK (issuance_fee IN (0,50)),
                 status TEXT NOT NULL CHECK (status IN (
                     'pending', 'accepted', 'declined', 'expired',
                     'resolved', 'voided', 'delivery_failed'
@@ -426,6 +426,7 @@ CREATE TABLE economy_daily_events (
                 created_at INTEGER NOT NULL,
                 reminder_announced_at INTEGER, announced_at INTEGER,
                 includes_deadlock_stock INTEGER NOT NULL DEFAULT 1,
+                includes_challenge_escrow INTEGER NOT NULL DEFAULT 1,
                 UNIQUE(guild_id, event_date)
             );
 
@@ -448,6 +449,7 @@ CREATE TABLE economy_daily_snapshots (
                 annualized_30d REAL,
                 annualized_90d REAL,
                 includes_deadlock_stock INTEGER NOT NULL DEFAULT 1,
+                includes_challenge_escrow INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (guild_id, snapshot_date)
             );
 
