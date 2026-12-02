@@ -93,22 +93,33 @@ pub(super) fn animate(slide: &WrappedSlideData) -> Result<Vec<u8>, gif::Encoding
     let mut bytes = Vec::new();
     {
         let mut encoder = gif::Encoder::new(&mut bytes, WIDTH as u16, HEIGHT as u16, &table)?;
-        let mut previous: Option<Vec<u8>> = None;
+        let mut previous_pixels = vec![0; WIDTH * HEIGHT * 4];
+        let mut previous = vec![0; WIDTH * HEIGHT];
+        let mut indexed = vec![0; WIDTH * HEIGHT];
         let mut pending: Option<gif::Frame<'static>> = None;
         for index in 0..frames {
             let t = frame_time(slide.layout, index, frames);
-            let indexed = mapper.map(&stage.paint(t).pixels);
-            let frame = match &previous {
-                None => Some(sub_frame(
+            let pixels = &stage.paint(t).pixels;
+            for (y, row) in pixels.chunks_exact(WIDTH * 4).enumerate() {
+                let range = y * WIDTH..(y + 1) * WIDTH;
+                if index > 0 && row == &previous_pixels[range.start * 4..range.end * 4] {
+                    indexed[range.clone()].copy_from_slice(&previous[range]);
+                } else {
+                    mapper.map(row, &mut indexed[range]);
+                }
+            }
+            let frame = if index == 0 {
+                Some(sub_frame(
                     None,
                     &indexed,
                     (0, 0, WIDTH, HEIGHT),
                     transparent,
                     frame_delay,
-                )),
-                Some(before) => changed_region(before, &indexed).map(|region| {
-                    sub_frame(Some(before), &indexed, region, transparent, frame_delay)
-                }),
+                ))
+            } else {
+                changed_region(&previous, &indexed).map(|region| {
+                    sub_frame(Some(&previous), &indexed, region, transparent, frame_delay)
+                })
             };
             if let Some(frame) = frame {
                 if let Some(ready) = pending.replace(frame) {
@@ -117,7 +128,8 @@ pub(super) fn animate(slide: &WrappedSlideData) -> Result<Vec<u8>, gif::Encoding
             } else if let Some(frame) = &mut pending {
                 frame.delay = frame.delay.saturating_add(frame_delay);
             }
-            previous = Some(indexed);
+            std::mem::swap(&mut previous_pixels, &mut stage.canvas.pixels);
+            std::mem::swap(&mut previous, &mut indexed);
         }
         if let Some(mut frame) = pending {
             frame.delay = FINAL_HOLD;
@@ -134,38 +146,42 @@ fn shared_palette(stage: &mut Stage<'_>, frames: usize) -> Vec<u8> {
     let count = if frames > FRAMES { 6 } else { 4 };
     let samples = (0..count).map(|index| 1.0 - index as f32 / count as f32);
     let mut stacked = Vec::with_capacity(WIDTH * HEIGHT * 4 * count);
-    let mut unique = HashSet::new();
     for t in samples {
-        let pixels = &stage.paint(t).pixels;
-        let mut last = [0_u8; 4];
-        for pixel in pixels.chunks_exact(4) {
-            if pixel != last {
-                unique.insert([pixel[0], pixel[1], pixel[2]]);
-                last.copy_from_slice(pixel);
-            }
-        }
-        stacked.extend_from_slice(pixels);
+        stacked.extend_from_slice(&stage.paint(t).pixels);
     }
-    if unique.len() <= COLORS {
+    let mut unique = HashSet::new();
+    let mut last = [0_u8; 4];
+    for pixel in stacked.chunks_exact(4) {
+        if pixel != last {
+            unique.insert([pixel[0], pixel[1], pixel[2]]);
+            if unique.len() > 256 {
+                break;
+            }
+            last.copy_from_slice(pixel);
+        }
+    }
+    let mut palette = if unique.len() <= 256 {
         let mut colors = unique.into_iter().collect::<Vec<_>>();
         // Sorting keeps output reproducible.
         colors.sort_unstable();
-        return colors.concat();
-    }
-    let frame =
-        gif::Frame::from_rgba_speed(WIDTH as u16, (HEIGHT * count) as u16, &mut stacked, 10);
-    let mut palette = frame.palette.unwrap_or_default();
+        colors.concat()
+    } else {
+        // Only the RGB table is needed here. Indexing the sample as a GIF
+        // frame would remap every pixel before the animation even starts.
+        color_quant::NeuQuant::new(10, 256, &stacked).color_map_rgb()
+    };
     // Free one slot for transparency by retiring the least-used color.
     if palette.len() / 3 > COLORS {
         let mut uses = vec![0_usize; palette.len() / 3];
-        for index in ColorMapper::new(&palette).map(&stacked[..WIDTH * HEIGHT * 4]) {
+        let mut final_frame = vec![0; WIDTH * HEIGHT];
+        ColorMapper::new(&palette).map(&stacked[..WIDTH * HEIGHT * 4], &mut final_frame);
+        for index in final_frame {
             uses[index as usize] += 1;
         }
         let rarest = (0..uses.len())
             .min_by_key(|index| uses[*index])
             .unwrap_or(0);
         palette.drain(rarest * 3..rarest * 3 + 3);
-        palette.truncate(COLORS * 3);
     }
     palette
 }
@@ -183,21 +199,19 @@ impl<'a> ColorMapper<'a> {
         }
     }
 
-    fn map(&mut self, pixels: &[u8]) -> Vec<u8> {
-        let mut output = Vec::with_capacity(pixels.len() / 4);
+    fn map(&mut self, pixels: &[u8], output: &mut [u8]) {
         // Flat cards are long runs of one color; remembering the last pixel
         // skips almost every lookup.
         let mut last = [pixels[0], pixels[1], pixels[2]];
         let mut last_index = self.lookup(last);
-        for pixel in pixels.chunks_exact(4) {
+        for (pixel, index) in pixels.chunks_exact(4).zip(output) {
             let color = [pixel[0], pixel[1], pixel[2]];
             if color != last {
                 last = color;
                 last_index = self.lookup(color);
             }
-            output.push(last_index);
+            *index = last_index;
         }
-        output
     }
 
     fn lookup(&mut self, color: [u8; 3]) -> u8 {

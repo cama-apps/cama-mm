@@ -15,17 +15,46 @@ use crate::test_support::initialize_test_database as initialize_or_migrate;
 const GUILD: u64 = 42;
 const OWNER: u64 = 100;
 
+fn build_slides(
+    raw: WrappedRawData,
+    profiles: &BTreeMap<i64, WrappedDiscordProfile>,
+    target_id: i64,
+    target_name: &str,
+    year: i32,
+    minimum_games: usize,
+    minimum_bets: i64,
+) -> Vec<WrappedSlideData> {
+    let awards = generate_awards(&raw, minimum_games, minimum_bets);
+    assemble_slides(
+        raw,
+        profiles,
+        target_id,
+        target_name,
+        year,
+        minimum_games,
+        awards,
+    )
+}
+
 struct Fixture {
     _directory: TempDir,
     path: std::path::PathBuf,
 }
 
 impl Fixture {
-    fn migrated() -> Self {
+    fn empty() -> Self {
         let directory = tempfile::tempdir().expect("temporary Wrapped directory");
         let path = directory.path().join("cama.sqlite3");
         initialize_or_migrate(&path).expect("migrate Wrapped database");
-        let connection = Connection::open(&path).expect("open Wrapped fixture");
+        Self {
+            _directory: directory,
+            path,
+        }
+    }
+
+    fn migrated() -> Self {
+        let fixture = Self::empty();
+        let connection = Connection::open(&fixture.path).expect("open Wrapped fixture");
         connection
             .pragma_update(None, "foreign_keys", false)
             .expect("disable fixture foreign keys");
@@ -188,10 +217,7 @@ impl Fixture {
                 [],
             )
             .expect("insert Wrapped bankruptcy");
-        Self {
-            _directory: directory,
-            path,
-        }
+        fixture
     }
 }
 
@@ -697,8 +723,7 @@ fn an_unreadable_year_row_leaves_the_rest_of_wrapped_standing() {
         .unwrap();
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .expect("the bad row does not fail the deck")
-        .expect("the year still has games");
+        .expect("the bad row does not fail the deck");
     assert!(raw.year_rows.is_empty() && raw.year_players.is_empty());
     assert_eq!(raw.people, PeopleYear::default());
     assert_eq!(raw.matches.len(), 3);
@@ -740,7 +765,7 @@ fn annual_bets_reuse_lifetime_settlement_without_charging_last_years_tax_again()
         .unwrap()
         .unwrap()
         .degen_score;
-    let raw = sources.load(42, 100, 2026).unwrap().unwrap();
+    let raw = sources.load(42, 100, 2026).unwrap();
     assert_eq!(raw.lifetime_degen.unwrap(), expected);
     let events = raw.activity.gamba.events;
     assert_eq!(events.len(), 3);
@@ -752,7 +777,6 @@ fn missing_or_unreadable_profiles_never_show_discord_ids() {
     let fixture = Fixture::migrated();
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "<@100>", 2026, 3, 3);
     assert!(
@@ -772,7 +796,6 @@ fn sparse_wrapped_does_not_invent_zero_combat_or_identity() {
     let fixture = Fixture::migrated();
     let mut raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     raw.player_heroes.clear();
     raw.rating_changes.clear();
@@ -832,7 +855,6 @@ fn review_hero_without_combat_does_not_claim_zero_kda() {
     Connection::open(&fixture.path).unwrap().execute("UPDATE match_participants SET kills=NULL, deaths=NULL, assists=NULL WHERE discord_id=100", []).unwrap();
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
     let hero = slides
@@ -857,7 +879,6 @@ fn review_historical_matches_survive_a_missing_registration_row() {
         .unwrap();
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     assert_eq!(raw.matches.len(), 3);
     let slides = build_slides(
@@ -889,7 +910,6 @@ fn review_summary_keeps_win_rate_and_aggregate_kda() {
     let fixture = Fixture::migrated();
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
     let summary = slides
@@ -910,7 +930,6 @@ fn personal_story_does_not_invent_a_percentile_without_a_comparison_cohort() {
     let fixture = Fixture::migrated();
     let mut raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     raw.player_stats.clear();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
@@ -919,7 +938,32 @@ fn personal_story_does_not_invent_a_percentile_without_a_comparison_cohort() {
         .find(|slide| slide.kind == "story_games")
         .unwrap();
     assert_eq!(games.stat_value, "3");
-    assert!(!games.lines.iter().any(|line| line.contains("percentile")));
+    assert!(games.badge.is_empty());
+}
+
+#[test]
+fn games_badge_only_counts_other_players_with_strictly_fewer_games() {
+    let fixture = Fixture::migrated();
+    let sources = WrappedSources::new(&fixture.path);
+    let badge = || {
+        let raw = sources.load(GUILD as i64, OWNER as i64, 2026).unwrap();
+        let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
+        slides
+            .into_iter()
+            .find(|slide| slide.kind == "story_games")
+            .unwrap()
+            .badge
+    };
+    assert!(badge().is_empty(), "both players played three games");
+    Connection::open(&fixture.path)
+        .unwrap()
+        .execute(
+            "INSERT INTO match_participants(match_id,discord_id,guild_id,team_number,side,won)
+         VALUES(1,300,42,2,'dire',0),(1,400,42,2,'dire',0)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(badge(), "More games than 67% of other players");
 }
 
 #[tokio::test]
@@ -1167,7 +1211,6 @@ async fn migrated_sqlite_builds_personal_story_and_preserves_detailed_stats() {
     }
     assert_eq!(session.lock().await.current, 1);
     assert_eq!(session.lock().await.rendered.len(), 2);
-    assert_eq!(session.lock().await.expiry_generation, 1);
 
     handler
         .handle(component(&next_id, 999), responder.clone())
@@ -1218,6 +1261,47 @@ async fn migrated_sqlite_builds_personal_story_and_preserves_detailed_stats() {
         responder.immediate.lock().unwrap().last().unwrap().content,
         "This wrapped has expired."
     );
+}
+
+#[tokio::test]
+async fn wrapped_falls_back_to_the_targets_resolved_interaction_name() {
+    use crate::registration::{InteractionOption, InteractionValue};
+
+    let fixture = Fixture::migrated();
+    let provider = build_provider(
+        &fixture,
+        ProfileProbe::new(BTreeMap::from([(200, profile(UNKNOWN_PLAYER))])),
+        STORY_TIMEOUT,
+    );
+    let handler = build_registry(&provider)
+        .command_handler("wrapped")
+        .unwrap();
+    let mut selected = command(300, Some(GUILD));
+    if let InteractionRequest::Command {
+        interaction_id,
+        options,
+        ..
+    } = &mut selected
+    {
+        *interaction_id = 2;
+        options.push(InteractionOption {
+            name: "user".to_owned(),
+            value: InteractionValue::User {
+                id: 200,
+                display_name: Some("Selected member".to_owned()),
+                is_bot: Some(false),
+            },
+        });
+    }
+    for (request, expected) in [
+        (command(OWNER, Some(GUILD)), "Command Owner"),
+        (selected, "Selected member"),
+    ] {
+        let responder = Arc::new(Responder::default());
+        handler.handle(request, responder.clone()).await.unwrap();
+        let messages = responder.followups.lock().unwrap();
+        assert!(messages[0].content.contains(&format!("for {expected}\n")));
+    }
 }
 
 #[tokio::test]
@@ -1287,6 +1371,42 @@ async fn guild_guard_cooldown_and_no_data_paths_preserve_privacy_contracts() {
     assert_eq!(no_data.content, "No match data found for 2026.");
 }
 
+#[tokio::test]
+async fn side_game_only_year_has_personal_chapters_without_dota_records() {
+    let fixture = Fixture::empty();
+    seed_life_outside_the_queue(&fixture);
+    let provider = build_provider(&fixture, FakeDiscord::production(), STORY_TIMEOUT);
+    let responder = Arc::new(Responder::default());
+    build_registry(&provider)
+        .command_handler("wrapped")
+        .unwrap()
+        .handle(command(OWNER, Some(GUILD)), responder.clone())
+        .await
+        .unwrap();
+    assert!(!responder.followups.lock().unwrap()[0].ephemeral);
+    let session = provider.handler.sessions.lock().unwrap()[&1].clone();
+    let session = session.lock().await;
+    for kind in ["story_dig", "story_pet", "story_mafia", "story_finale"] {
+        assert!(
+            session.slides.iter().any(|slide| slide.kind == kind),
+            "{kind}"
+        );
+    }
+    assert!(session.slides.iter().chain(&session.details).all(|slide| {
+        !matches!(
+            slide.kind.as_str(),
+            "server_summary" | "awards" | "story_games"
+        )
+    }));
+    let mut raw = WrappedSources::new(&fixture.path)
+        .load(GUILD as i64, OWNER as i64, 2026)
+        .unwrap();
+    raw.activity.dig = Default::default();
+    raw.activity.mafia = Default::default();
+    let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
+    assert_eq!(slides.last().unwrap().lines, ["1|pet kept this year"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeout_deletes_public_followup_and_late_button_is_private() {
     let fixture = Fixture::migrated();
@@ -1305,16 +1425,27 @@ async fn timeout_deletes_public_followup_and_late_button_is_private() {
     let next_id = responder.followups.lock().unwrap()[0].components[0].buttons[1]
         .custom_id
         .clone();
+    tokio::time::advance(Duration::from_secs(400)).await;
     let navigator = Arc::new(Responder::default());
     handler
         .handle(component(&next_id, OWNER), navigator.clone())
         .await
         .unwrap();
-    tokio::time::advance(Duration::from_secs(601)).await;
+    let released = Arc::downgrade(&navigator);
+    drop(navigator);
+    assert!(
+        released.upgrade().is_none(),
+        "navigation retained the interaction"
+    );
+    tokio::time::advance(Duration::from_secs(201)).await;
+    tokio::task::yield_now().await;
+    assert!(responder.deleted.lock().unwrap().is_empty());
+    assert_eq!(provider.handler.sessions.lock().unwrap().len(), 1);
+    tokio::time::advance(Duration::from_secs(400)).await;
     tokio::task::yield_now().await;
     assert!(provider.handler.sessions.lock().unwrap().is_empty());
     assert_eq!(
-        *navigator.deleted.lock().unwrap(),
+        *responder.deleted.lock().unwrap(),
         vec![InteractionMessageReceipt {
             message_id: 77,
             channel_id: 88,
@@ -1333,7 +1464,10 @@ async fn timeout_deletes_public_followup_and_late_button_is_private() {
 #[test]
 fn awards_match_python_tie_exclusions_hero_thresholds_and_flavor() {
     let raw = WrappedRawData {
-        summary: WrappedServerSummary::default(),
+        summary: WrappedServerSummary {
+            total_matches: 4,
+            ..Default::default()
+        },
         player_stats: vec![
             WrappedPlayerStats {
                 discord_id: 1,
@@ -1428,6 +1562,11 @@ fn awards_match_python_tie_exclusions_hero_thresholds_and_flavor() {
         gold: Box::new(|_| None),
     };
     let awards = generate_awards(&raw, 3, 3);
+    assert!(
+        awards
+            .iter()
+            .any(|award| award.title == "Highest win rate" && award.stat == "100%")
+    );
     let titles = awards.iter().map(|award| award.title).collect::<Vec<_>>();
     assert!(titles.contains(&"Most focused hero pool"));
     assert!(titles.contains(&"Most heroes played"));
@@ -1452,7 +1591,7 @@ fn awards_match_python_tie_exclusions_hero_thresholds_and_flavor() {
         .cloned()
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(rendered_lines.contains("MOST GAMES - Unknown player -"));
+    assert!(rendered_lines.contains("MOST GAMES - Unknown player - 3W 0L (100% WR)"));
     assert!(!rendered_lines.contains("MOST GAMES - One -"));
 }
 
@@ -1583,7 +1722,6 @@ fn top_heroes_wear_portraits_from_the_warm_cache_only() {
         .unwrap();
     let raw = WrappedSources::with_art(&fixture.path, art)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
     let card = slides
@@ -1625,10 +1763,7 @@ fn life_outside_the_queue_gets_its_own_chapters_and_a_cama_type() {
     seed_life_outside_the_queue(&fixture);
     let sources =
         WrappedSources::with_art(&fixture.path, ArtSources::for_assets(&repository_assets()));
-    let raw = sources
-        .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
-        .unwrap();
+    let raw = sources.load(GUILD as i64, OWNER as i64, 2026).unwrap();
     assert_eq!(raw.activity.dig.digs, 6);
     assert_eq!(raw.activity.mafia.games, 2);
     assert!(
@@ -1636,7 +1771,7 @@ fn life_outside_the_queue_gets_its_own_chapters_and_a_cama_type() {
         "the most-fought boss brings its authored scenes"
     );
     assert!(raw.activity.pet_art.is_some(), "the living pet is drawn");
-    let profile_ids = prefetch_ids(&raw, OWNER as i64, 3, 3);
+    let profile_ids = prefetch_ids(&raw, OWNER as i64, &generate_awards(&raw, 3, 3));
     assert!(
         profile_ids.contains(&300),
         "chapter subjects are prefetched"
@@ -1747,7 +1882,6 @@ fn chapters_never_name_people_without_a_readable_name() {
     seed_life_outside_the_queue(&fixture);
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     // 300 only ever had mention markup where a name should be.
     let profiles = named(&[(100, "Guild Owner"), (300, "<@300>")]);
@@ -1870,7 +2004,6 @@ fn thin_decks_borrow_personal_awards_without_fine_print() {
     let fixture = Fixture::migrated();
     let mut raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     for row in &mut raw.matches {
         row.pings = Some(80);
@@ -1947,7 +2080,6 @@ fn personal_superlatives_are_absent_without_observed_match_evidence() {
     let fixture = Fixture::migrated();
     let mut raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     raw.matches.clear();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
@@ -2168,7 +2300,6 @@ fn league_deck(
 ) -> Vec<WrappedSlideData> {
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     build_slides(raw, profiles, OWNER as i64, "Guild Owner", 2026, 3, 3)
 }
@@ -2179,7 +2310,6 @@ fn personal_patch_cards_use_recorded_changes_and_fit_the_story() {
     seed_all_activity(&fixture);
     let mut raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     for row in &mut raw.year_rows {
         if row.discord_id == OWNER as i64 {
@@ -2374,7 +2504,6 @@ fn deck_contains_no_package_deal_or_moderation_content() {
         .unwrap();
     let raw = WrappedSources::new(&fixture.path)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3);
     for slide in &slides {
@@ -2493,7 +2622,6 @@ fn story_cards_have_no_coverage_fine_print() {
             let fixture = Fixture::migrated();
             let raw = WrappedSources::new(&fixture.path)
                 .load(GUILD as i64, OWNER as i64, 2026)
-                .unwrap()
                 .unwrap();
             build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3)
         },
@@ -2737,7 +2865,6 @@ fn record_cards_use_hero_portrait_and_render_and_credit_the_game() {
     std::fs::write(heroes.path().join("trivia/heroes/antimage.png"), &portrait).unwrap();
     let raw = WrappedSources::with_art(&fixture.path, art)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(
         raw,
@@ -3097,7 +3224,6 @@ fn neighboring_story_cards_never_share_a_background() {
         {
             let raw = WrappedSources::new(&default.path)
                 .load(GUILD as i64, OWNER as i64, 2026)
-                .unwrap()
                 .unwrap();
             build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3)
         },
@@ -3160,7 +3286,6 @@ fn hero_stories_wear_the_hero_render() {
     let (_heroes, art, render) = anti_mage_art();
     let raw = WrappedSources::with_art(&fixture.path, art)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     let slides = build_slides(
         raw,
@@ -3276,7 +3401,6 @@ fn patch_chapter_tells_heroes_items_talents_and_fixes_with_game_icons() {
     let (_directory, art) = patch_chapter_art();
     let mut raw = WrappedSources::with_art(&fixture.path, art)
         .load(GUILD as i64, OWNER as i64, 2026)
-        .unwrap()
         .unwrap();
     // Twelve dated games: Axe for the first six, Anti-Mage for the rest;
     // Radiant favorites early and Dire underdogs late; cores in short games

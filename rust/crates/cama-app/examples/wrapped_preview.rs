@@ -12,8 +12,8 @@
 //! from the Steam image cache that production warms (`STEAM_IMAGE_CACHE_ROOT`,
 //! default `.cache`) when it is present.
 use cama_app::wrapped_media::{
-    WrappedArtwork, WrappedBeat, WrappedLayout, WrappedPunch, WrappedRow, WrappedSlideData,
-    WrappedTheme, render_wrapped_frame, render_wrapped_media, render_wrapped_slide,
+    WrappedArtwork, WrappedLayout, WrappedRow, WrappedSlideData, WrappedTheme,
+    render_wrapped_frame, render_wrapped_media, render_wrapped_slide,
 };
 use cama_app::wrapped_story::personal_patch::{BalanceChange, BalanceDirection, personal_patch};
 use cama_app::wrapped_story::roast_pools::{
@@ -103,23 +103,6 @@ fn pet_card(assets: &str) -> Vec<u8> {
         .to_vec()
 }
 
-/// `Punch` and `WrappedPunch` live in crates that cannot see each other.
-fn media_punch(punch: Punch) -> WrappedPunch {
-    match punch {
-        Punch::Plain => WrappedPunch::Plain,
-        Punch::Cinema => WrappedPunch::Cinema,
-        Punch::GoldGraph => WrappedPunch::GoldGraph,
-        Punch::Stonks => WrappedPunch::Stonks,
-        Punch::NotStonks => WrappedPunch::NotStonks,
-        Punch::Calculated => WrappedPunch::Calculated,
-        Punch::TaskFailed => WrappedPunch::TaskFailed,
-        Punch::LossTiles => WrappedPunch::LossTiles,
-        Punch::PressF => WrappedPunch::PressF,
-        Punch::SkillIssue => WrappedPunch::SkillIssue,
-        Punch::Clock => WrappedPunch::Clock,
-    }
-}
-
 /// One two-beat card from real copy, with `hero`'s full-body render on it.
 fn two_beat(
     kind: &str,
@@ -130,14 +113,7 @@ fn two_beat(
 ) -> WrappedSlideData {
     let mut slide = styled(kind, title, WrappedLayout::TwoBeat, theme);
     slide.stat_value = copy.value.clone();
-    slide.beat = Some(WrappedBeat {
-        setup: copy.setup,
-        value: copy.value,
-        setup_label: copy.label,
-        punch: copy.punch,
-        credit: copy.credit,
-        treatment: media_punch(copy.treatment),
-    });
+    slide.beat = Some(copy.into());
     slide.art_png = hero.and_then(|slug| hero_image(slug, true));
     slide.hero_portrait_png = hero.and_then(|slug| hero_image(slug, false));
     slide
@@ -393,7 +369,7 @@ fn side_cards(assets: &str) -> Vec<WrappedSlideData> {
     dig.headline = "You went looking for trouble.".to_owned();
     dig.stat_value = "1,284".to_owned();
     dig.stat_label = "blocks dug; deepest level 412".to_owned();
-    dig.badge = "Dug more than 92% of players".to_owned();
+    dig.badge = "#2 of 14 diggers".to_owned();
     dig.lines = lines(&["Busiest day: 41 digs on 2026-03-01."]);
 
     let mut pet = styled(

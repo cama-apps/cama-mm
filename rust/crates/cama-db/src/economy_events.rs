@@ -470,11 +470,13 @@ impl EconomyEventRepository {
                  FROM predictions
                  WHERE guild_id=:gid AND status IN ('open','locked')
              ), duel_totals AS (
-                 SELECT COALESCE(SUM(CASE
-                     WHEN status='accepted' THEN wager*2
-                     WHEN status='pending' THEN wager
-                     ELSE 0 END),0) AS duel_escrow
-                 FROM duel_challenges WHERE guild_id=:gid
+                 SELECT COALESCE(SUM(CASE status WHEN 'pending' THEN wager+issuance_fee
+                     ELSE wager*2 END),0) AS duel_escrow
+                 FROM duel_challenges WHERE guild_id=:gid AND status IN ('pending','accepted')
+             ), brawl_totals AS (
+                 SELECT COALESCE(SUM(fee + CASE status WHEN 'active' THEN wager*2
+                     ELSE wager END),0) AS brawl_escrow
+                 FROM pet_brawls WHERE guild_id=:gid AND status IN ('pending','active')
              ), mafia_totals AS (
                  SELECT COALESCE(SUM(entry_fee*roster_size),0) AS mafia_escrow
                  FROM mafia_games
@@ -499,12 +501,13 @@ impl EconomyEventRepository {
                     l.reserve_locked+COALESCE(r.reserve_first_game_pools,0)
                       +fc.active_claims+COALESCE(df.balance,0),
                     COALESCE(r.reserve_next_match_pot,0), pr.prediction_open_cash,
-                    d.duel_escrow+m.mafia_escrow+b.bet_escrow+de.escrow
+                    d.duel_escrow+pb.brawl_escrow+m.mafia_escrow+b.bet_escrow+de.escrow
              FROM player_totals p
              CROSS JOIN locked_totals l
              CROSS JOIN first_game_claim_totals fc
              CROSS JOIN prediction_totals pr
              CROSS JOIN duel_totals d
+             CROSS JOIN brawl_totals pb
              CROSS JOIN mafia_totals m
              CROSS JOIN bet_totals b
              CROSS JOIN deadlock_escrow de
@@ -580,6 +583,7 @@ impl EconomyEventRepository {
              ON CONFLICT(guild_id,snapshot_date) DO UPDATE SET
                  captured_at=excluded.captured_at,
                  includes_deadlock_stock=excluded.includes_deadlock_stock,
+                 includes_challenge_escrow=excluded.includes_challenge_escrow,
                  player_wallets=excluded.player_wallets,
                  positive_wallets=excluded.positive_wallets,
                  visible_debt=excluded.visible_debt,
@@ -635,7 +639,8 @@ impl EconomyEventRepository {
                         prediction_open_cash, wager_escrow, monetary_stock,
                         annualized_30d, annualized_90d
                  FROM economy_daily_snapshots
-                 WHERE guild_id=?1 AND includes_deadlock_stock=1 ORDER BY snapshot_date DESC LIMIT 1",
+                 WHERE guild_id=?1 AND includes_deadlock_stock=1 AND includes_challenge_escrow=1
+                 ORDER BY snapshot_date DESC LIMIT 1",
                 [Self::normalize_guild_id(guild_id)],
                 row_to_snapshot,
             )
@@ -670,7 +675,8 @@ impl EconomyEventRepository {
                 .query_row(
                     "SELECT snapshot_date, captured_at, monetary_stock
                      FROM economy_daily_snapshots
-                     WHERE guild_id=?1 AND includes_deadlock_stock=1 AND captured_at BETWEEN ?2 AND ?3
+                     WHERE guild_id=?1 AND includes_deadlock_stock=1 AND includes_challenge_escrow=1
+                       AND captured_at BETWEEN ?2 AND ?3
                      ORDER BY ABS(captured_at-?4), captured_at DESC LIMIT 1",
                     params![
                         guild_id,
@@ -1088,7 +1094,7 @@ impl EconomyEventRepository {
                  SELECT event_id FROM economy_daily_events
                  WHERE guild_id=?2 AND event_date<?3
                  ORDER BY event_date DESC LIMIT 1
-             ) AND includes_deadlock_stock=1 AND actual_stock_change_jc IS NULL",
+             ) AND includes_deadlock_stock=1 AND includes_challenge_escrow=1 AND actual_stock_change_jc IS NULL",
             params![
                 current_stock,
                 Self::normalize_guild_id(guild_id),
@@ -1109,7 +1115,8 @@ fn annualized_change(
         .query_row(
             "SELECT monetary_stock, julianday(?1)-julianday(snapshot_date)
              FROM economy_daily_snapshots
-             WHERE guild_id=?2 AND includes_deadlock_stock=1 AND snapshot_date<=date(?1,?3)
+             WHERE guild_id=?2 AND includes_deadlock_stock=1 AND includes_challenge_escrow=1
+               AND snapshot_date<=date(?1,?3)
              ORDER BY snapshot_date DESC LIMIT 1",
             params![snapshot_date, guild_id, format!("-{days} days")],
             |row| {
@@ -1652,7 +1659,7 @@ mod tests {
                  INSERT INTO pending_matches VALUES ({GUILD},11);
                  INSERT INTO first_game_pool_claims VALUES ({GUILD},11,20,0);
                  INSERT INTO predictions VALUES ({GUILD},'open',30);
-                 INSERT INTO duel_challenges VALUES ({GUILD},'accepted',40);
+                 INSERT INTO duel_challenges VALUES ({GUILD},'accepted',40,50);
                  INSERT INTO mafia_games VALUES ({GUILD},'ACTIVE','RUNNING',5,4);
                  INSERT INTO bets VALUES ({GUILD},11,10,3);
                  UPDATE nonprofit_fund SET first_game_open_pool=6,
@@ -1667,6 +1674,50 @@ mod tests {
         assert_eq!(balance.prediction_open_cash, 30);
         assert_eq!(balance.wager_escrow, 130);
         assert_eq!(balance.monetary_stock, 2_810);
+    }
+
+    #[test]
+    fn challenge_escrow_preserves_stock_until_duels_and_brawls_settle() {
+        let file = fixture();
+        seed_economy(file.path());
+        let connection = Connection::open(file.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE players SET jopacoin_balance=1000 WHERE guild_id=?1 AND discord_id=2",
+                [GUILD],
+            )
+            .unwrap();
+        let repository = EconomyEventRepository::new(file.path());
+        let sheet = || repository.capture_balance_sheet(Some(GUILD)).unwrap();
+        let starting = sheet();
+        connection.execute_batch(&format!(
+            "UPDATE players SET jopacoin_balance=jopacoin_balance-571 WHERE guild_id={GUILD} AND discord_id=1;
+             INSERT INTO duel_challenges VALUES ({GUILD},'pending',500,50),(2,'pending',500,50);
+             INSERT INTO pet_brawls VALUES ({GUILD},'pending',20,1),(2,'active',20,1);"
+        )).unwrap();
+        let pending = sheet();
+        assert_eq!(pending.wager_escrow, 571);
+        assert_eq!(pending.monetary_stock, starting.monetary_stock);
+
+        connection.execute_batch(&format!(
+            "UPDATE players SET jopacoin_balance=jopacoin_balance-520 WHERE guild_id={GUILD} AND discord_id=2;
+             UPDATE nonprofit_fund SET total_collected=total_collected+50 WHERE guild_id={GUILD};
+             UPDATE duel_challenges SET status='accepted' WHERE guild_id={GUILD};
+             UPDATE pet_brawls SET status='active' WHERE guild_id={GUILD};"
+        )).unwrap();
+        let accepted = sheet();
+        assert_eq!(accepted.wager_escrow, 1_041);
+        assert_eq!(accepted.monetary_stock, starting.monetary_stock);
+
+        connection.execute_batch(&format!(
+            "UPDATE players SET jopacoin_balance=jopacoin_balance+1040 WHERE guild_id={GUILD} AND discord_id=1;
+             UPDATE nonprofit_fund SET total_collected=total_collected+1 WHERE guild_id={GUILD};
+             UPDATE duel_challenges SET status='resolved' WHERE guild_id={GUILD};
+             UPDATE pet_brawls SET status='done' WHERE guild_id={GUILD};"
+        )).unwrap();
+        let settled = sheet();
+        assert_eq!(settled.wager_escrow, 0);
+        assert_eq!(settled.monetary_stock, starting.monetary_stock);
     }
 
     #[test]
@@ -1719,6 +1770,153 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(sheet(), funded);
+    }
+
+    #[test]
+    fn challenge_escrow_upgrade_skips_only_baselines_that_overlap_escrow() {
+        let file = NamedTempFile::new().unwrap();
+        let migrate = || crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        migrate();
+        let connection = open_runtime_connection(file.path()).unwrap();
+        let repository = EconomyEventRepository::new(file.path());
+        let day = SECONDS_PER_DAY;
+        for at in 1..=4 {
+            let date = format!("2026-07-0{at}");
+            repository
+                .save_snapshot(Some(GUILD), &date, &sheet(10_000), at * day)
+                .unwrap();
+            repository
+                .activate_event_atomic(
+                    Some(GUILD),
+                    &EventDraft {
+                        effects: EventEffects::default(),
+                        created_at: at * day,
+                        ..draft(&date)
+                    },
+                )
+                .unwrap();
+        }
+        connection.execute(
+            "INSERT INTO duel_challenges(guild_id,channel_id,challenger_id,recipient_id,wager,status,
+                challenger_glicko,challenger_rd,recipient_glicko,recipient_rd,created_at,expires_at,
+                responded_at,resolved_at) VALUES (?1,3,1,2,500,'resolved',1500,100,1500,100,?2,?3,?3,?4)",
+            params![GUILD, day*2-10, day*2+10, day*4+10],
+        ).unwrap();
+        // A pre-fee duel gained the default issuance_fee, and an old expired
+        // duel lacks its resolution time. Their wallet entries bound the loss.
+        connection.execute(
+            "INSERT INTO duel_challenges(challenge_id,guild_id,channel_id,challenger_id,recipient_id,wager,
+                status,challenger_glicko,challenger_rd,recipient_glicko,recipient_rd,created_at,expires_at)
+             VALUES (2,?1,3,1,2,500,'pending',1500,100,1500,100,0,?2),
+                    (3,?1,3,1,2,500,'expired',1500,100,1500,100,?2,?3)",
+            params![GUILD, day*2-10, day*2+5],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO economy_ledger_entries(guild_id,account_id,account_type,delta,balance_before,
+                balance_after,source,related_type,related_id,reason,created_at) VALUES
+                (?1,1,'player',-500,1000,500,'duel_challenge','duel_challenge','2','challenger_escrow',0),
+                (?1,1,'player',500,500,1000,'duel_challenge','duel_challenge','3','expired challenger escrow refund',?2)",
+            params![GUILD, day*2+10],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO pet_brawls(guild_id,channel_id,challenger_id,recipient_id,challenger_pet_id,
+                status,wager,fee,created_at,expires_at,resolved_at) VALUES
+                (?1,3,1,2,1,'done',20,1,?2,?3,?3), (?1,3,1,2,1,'active',0,0,0,?3,NULL),
+                (2,3,1,2,1,'active',20,1,0,?3,NULL)",
+            params![GUILD, day*3-10, day*3+10],
+        ).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE economy_daily_snapshots DROP COLUMN includes_challenge_escrow;
+             ALTER TABLE economy_daily_events DROP COLUMN includes_challenge_escrow;
+             DELETE FROM schema_migrations WHERE name='include_challenges_in_economy_stock';",
+            )
+            .unwrap();
+        migrate();
+        let live = || repository.capture_balance_sheet(Some(GUILD)).unwrap();
+        assert_eq!(live().wager_escrow, 500);
+        connection
+            .execute(
+                "INSERT INTO players(discord_id,guild_id,discord_username,jopacoin_balance)
+             VALUES (1,?1,'one',500)",
+                [GUILD],
+            )
+            .unwrap();
+        let stock = live().monetary_stock;
+        let refunded = crate::duel_repository::DuelChallengeRepository::new(file.path())
+            .mark_delivery_failed_atomic(2, Some(GUILD), 2 * day, 1)
+            .unwrap();
+        assert_eq!(refunded.issuance_fee, 0);
+        assert_eq!(live().player_wallets, 1_000);
+        assert_eq!(live().monetary_stock, stock);
+        for table in ["economy_daily_snapshots", "economy_daily_events"] {
+            let markers: Vec<i64> = connection
+                .prepare(&format!(
+                    "SELECT includes_challenge_escrow FROM {table} WHERE guild_id=?1 ORDER BY rowid"
+                ))
+                .unwrap()
+                .query_map([GUILD], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(markers, [1, 0, 0, 1]);
+        }
+        assert!(
+            !repository
+                .reconcile_prior_event(Some(GUILD), "2026-07-04", 10_000)
+                .unwrap()
+        );
+        assert!(
+            repository
+                .get_monetary_trends(Some(GUILD), 10_000, day * 4)
+                .unwrap()[&1]
+                .is_none()
+        );
+        repository
+            .save_snapshot(Some(GUILD), "2026-07-03", &sheet(10_000), day * 3)
+            .unwrap();
+        assert_eq!(
+            repository
+                .get_monetary_trends(Some(GUILD), 10_000, day * 4)
+                .unwrap()[&1]
+                .as_ref()
+                .unwrap()
+                .change_jc,
+            0
+        );
+        assert!(migrate().newly_applied.is_empty());
+    }
+
+    #[test]
+    fn challenge_escrow_upgrade_from_schema_without_fees_preserves_acceptance_stock() {
+        use crate::duel_repository::{DuelChallengeRepository, DuelTrial};
+
+        let file = NamedTempFile::new().unwrap();
+        let migrate = || crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        migrate();
+        let connection = open_runtime_connection(file.path()).unwrap();
+        connection.execute_batch(
+            "ALTER TABLE duel_challenges DROP COLUMN issuance_fee;
+             DELETE FROM schema_migrations WHERE name='include_challenges_in_economy_stock';
+             INSERT INTO players(discord_id,guild_id,discord_username,jopacoin_balance)
+                 VALUES (1,42,'one',500),(2,42,'two',500);
+             INSERT INTO duel_challenges(guild_id,channel_id,challenger_id,recipient_id,wager,status,
+                challenger_glicko,challenger_rd,recipient_glicko,recipient_rd,created_at,expires_at)
+                 VALUES (42,3,1,2,500,'pending',1500,100,1500,100,10,100);"
+        ).unwrap();
+        migrate();
+        let repository = EconomyEventRepository::new(file.path());
+        let live = || repository.capture_balance_sheet(Some(42)).unwrap();
+        let pending = live();
+        assert_eq!(pending.wager_escrow, 500);
+        let accepted = DuelChallengeRepository::new(file.path())
+            .accept_atomic(1, Some(42), 2, DuelTrial::TrialByCombat, 20, 2)
+            .unwrap();
+        assert_eq!(accepted.issuance_fee, 0);
+        let live = live();
+        assert_eq!(live.wager_escrow, 1_000);
+        assert_eq!(live.reserve_available, 0);
+        assert_eq!(live.monetary_stock, pending.monetary_stock);
     }
 
     #[test]
@@ -2470,7 +2668,8 @@ mod tests {
             guild_id INTEGER,pending_match_id INTEGER,amount INTEGER,settled INTEGER
         );
         CREATE TABLE predictions (guild_id INTEGER,status TEXT,lp_pnl INTEGER);
-        CREATE TABLE duel_challenges (guild_id INTEGER,status TEXT,wager INTEGER);
+        CREATE TABLE duel_challenges (guild_id INTEGER,status TEXT,wager INTEGER,issuance_fee INTEGER);
+        CREATE TABLE pet_brawls (guild_id INTEGER,status TEXT,wager INTEGER,fee INTEGER);
         CREATE TABLE mafia_games (
             guild_id INTEGER,status TEXT,phase TEXT,entry_fee INTEGER,roster_size INTEGER
         );
@@ -2508,6 +2707,7 @@ mod tests {
             annualized_30d REAL,
             annualized_90d REAL,
             includes_deadlock_stock INTEGER NOT NULL DEFAULT 1,
+            includes_challenge_escrow INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY(guild_id,snapshot_date)
         );
         CREATE TABLE economy_daily_events (
@@ -2532,6 +2732,7 @@ mod tests {
             announced_at INTEGER,
             reminder_announced_at INTEGER,
             includes_deadlock_stock INTEGER NOT NULL DEFAULT 1,
+            includes_challenge_escrow INTEGER NOT NULL DEFAULT 1,
             UNIQUE(guild_id,event_date)
         );
         CREATE TABLE economy_ledger_entries (

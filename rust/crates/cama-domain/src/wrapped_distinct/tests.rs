@@ -150,6 +150,24 @@ fn nulls_are_excluded_not_zero() {
 }
 
 #[test]
+fn invalid_odds_and_nonfinite_gold_do_not_displace_real_records() {
+    let rows = population(1, 4, |_, index, row| {
+        row.expected_win = Some([-0.25, 1.25, 0.25, 0.75][index as usize]);
+        row.comeback = Some(if index == 0 { f64::INFINITY } else { 6_000.0 });
+        row.throw = Some(if index == 1 { f64::INFINITY } else { 9_000.0 });
+    });
+    let stories = distinct_stories(&rows, &players(1), 1, 3);
+    for (key, expected) in [
+        ("upset_win", "25%"),
+        ("upset_loss", "75%"),
+        ("comeback", "6,000"),
+        ("throw", "9,000"),
+    ] {
+        assert_eq!(story_for(&stories, key).unwrap().display, expected, "{key}");
+    }
+}
+
+#[test]
 fn ties_never_claim_first() {
     let rows = population(30, 5, |player, _, row| {
         row.enriched = true;

@@ -937,6 +937,18 @@ fn prepare_legacy_required_values(
     transaction: &Transaction<'_>,
     pending_migrations: &[String],
 ) -> Result<(), SchemaMigrationError> {
+    if pending(pending_migrations, "include_challenges_in_economy_stock")
+        && table_exists(transaction, "duel_challenges")?
+        && !table_columns(transaction, "duel_challenges")?
+            .iter()
+            .any(|column| column.name == "issuance_fee")
+    {
+        // No duel in a pre-fee schema paid an issuance fee. Preserve that
+        // fact when the canonical table is rebuilt with the current default.
+        transaction.execute_batch(
+            "ALTER TABLE duel_challenges ADD COLUMN issuance_fee INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     if pending(
         pending_migrations,
         "create_match_discovery_attempts_and_unique_valve_ids",
@@ -1397,6 +1409,43 @@ fn run_consolidated_backfills(
                      SELECT guild_id FROM deadlock_betting_funds WHERE balance>0
                      UNION SELECT guild_id FROM deadlock_betting_markets WHERE seed>0
                      UNION SELECT guild_id FROM deadlock_wagers
+                 )"
+            ))?;
+        }
+    }
+    if pending(pending_migrations, "include_challenges_in_economy_stock") {
+        // Earlier upgrades assigned the default fee to pre-fee rows. Correct
+        // it where the original wallet debit proves only the stake was paid.
+        transaction.execute_batch(
+            "UPDATE duel_challenges AS d SET issuance_fee=0 WHERE issuance_fee>0 AND EXISTS (
+                 SELECT 1 FROM economy_ledger_entries l WHERE l.guild_id=d.guild_id
+                   AND l.source='duel_challenge' AND l.related_type='duel_challenge'
+                   AND l.related_id=CAST(d.challenge_id AS TEXT) AND l.account_type='player'
+                   AND l.account_id=d.challenger_id AND l.reason='challenger_escrow' AND l.delta=-d.wager
+             )"
+        )?;
+        // Measurements are timestamped in whole seconds. Also exclude the
+        // boundary second, where the order of capture and release is unknown.
+        for (table, timestamp) in [
+            ("economy_daily_snapshots", "captured_at"),
+            ("economy_daily_events", "created_at"),
+        ] {
+            transaction.execute_batch(&format!(
+                "UPDATE {table} AS baseline SET includes_challenge_escrow=0
+                 WHERE EXISTS (
+                     SELECT 1 FROM duel_challenges d WHERE d.guild_id=baseline.guild_id AND d.issuance_fee>0
+                       AND d.created_at<=baseline.{timestamp}
+                       AND COALESCE(d.responded_at,d.resolved_at,baseline.{timestamp})>=baseline.{timestamp}
+                       AND NOT EXISTS (
+                           SELECT 1 FROM economy_ledger_entries l WHERE l.guild_id=d.guild_id
+                             AND l.source='duel_challenge' AND l.related_type='duel_challenge'
+                             AND l.related_id=CAST(d.challenge_id AS TEXT) AND l.account_type='player'
+                             AND l.reason!='challenger_escrow' AND l.created_at<baseline.{timestamp}
+                       )
+                 ) OR EXISTS (
+                     SELECT 1 FROM pet_brawls b WHERE b.guild_id=baseline.guild_id AND b.wager>0
+                       AND b.created_at<=baseline.{timestamp}
+                       AND COALESCE(b.resolved_at,baseline.{timestamp})>=baseline.{timestamp}
                  )"
             ))?;
         }

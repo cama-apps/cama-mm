@@ -571,6 +571,17 @@ pub(super) fn recap_numbers(
             format_grouped(activity.pets.jc_spent)
         ));
     }
+    if numbers.is_empty() {
+        let pets = activity.pets.pets.len();
+        if pets > 0 {
+            let label = if pets == 1 { "pet kept" } else { "pets kept" };
+            numbers.push(format!("{pets}|{label} this year"));
+        } else if activity.dig.cave_ins > 0 {
+            let count = activity.dig.cave_ins;
+            let label = if count == 1 { "cave-in" } else { "cave-ins" };
+            numbers.push(format!("{count}|{label} this year"));
+        }
+    }
     numbers.truncate(5);
     numbers
 }

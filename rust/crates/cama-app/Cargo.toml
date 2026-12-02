@@ -15,6 +15,7 @@ cama-db = { path = "../cama-db" }
 cama-domain = { path = "../cama-domain" }
 chrono.workspace = true
 chrono-tz.workspace = true
+color_quant.workspace = true
 fontdue.workspace = true
 flate2.workspace = true
 fastrand.workspace = true

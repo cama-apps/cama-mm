@@ -7,6 +7,8 @@ use std::io::Read;
 use std::sync::OnceLock;
 
 use crate::drawing::{GambaPoint, GambaStats};
+pub use crate::wrapped_story::roast_pools::Punch as WrappedPunch;
+use crate::wrapped_story::roast_pools::StoryCopy;
 use flate2::read::ZlibDecoder;
 use fontdue::{Font, FontSettings};
 use thiserror::Error;
@@ -207,51 +209,6 @@ impl WrappedTheme {
     }
 }
 
-/// How a two-beat card lands its punchline. Each look is type, hero art and
-/// clean graphics only.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum WrappedPunch {
-    /// The punchline in big type on the setup's contrast colors.
-    #[default]
-    Plain,
-    /// A letterboxed hero still under a serif title.
-    Cinema,
-    /// A team gold lead line from `series`, green above zero and red below.
-    GoldGraph,
-    /// A rising `series` line under condensed caps.
-    Stonks,
-    /// A falling `series` line under condensed caps.
-    NotStonks,
-    /// A win-chance bar filled to the percent in `stat_value`.
-    Calculated,
-    /// A defeat banner over the K/D/A `value`.
-    TaskFailed,
-    /// One loss tile per `series` entry.
-    LossTiles,
-    /// A keycap pressed once.
-    PressF,
-    /// A rank bar with the player's marker at the bottom end.
-    SkillIssue,
-    /// A digital clock showing the `h:mm AM` `value`.
-    Clock,
-}
-
-impl WrappedPunch {
-    pub const ALL: [Self; 11] = [
-        Self::Plain,
-        Self::Cinema,
-        Self::GoldGraph,
-        Self::Stonks,
-        Self::NotStonks,
-        Self::Calculated,
-        Self::TaskFailed,
-        Self::LossTiles,
-        Self::PressF,
-        Self::SkillIssue,
-        Self::Clock,
-    ];
-}
-
 /// The copy of a two-beat card. The setup beat shows `setup` over the big
 /// `value` and `setup_label`; the punchline shows `punch` with `credit`, the
 /// small fact line that lets the finished still stand alone.
@@ -263,6 +220,19 @@ pub struct WrappedBeat {
     pub punch: String,
     pub credit: String,
     pub treatment: WrappedPunch,
+}
+
+impl From<StoryCopy> for WrappedBeat {
+    fn from(copy: StoryCopy) -> Self {
+        Self {
+            setup: copy.setup,
+            value: copy.value,
+            setup_label: copy.label,
+            punch: copy.punch,
+            credit: copy.credit,
+            treatment: copy.treatment,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

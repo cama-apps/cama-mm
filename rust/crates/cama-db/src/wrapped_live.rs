@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cama_domain::wrapped_distinct::{DistinctMatch, DistinctPlayer};
-use chrono::{DateTime, NaiveDateTime};
 use rusqlite::{OptionalExtension, params};
 use thiserror::Error;
 
@@ -144,17 +143,6 @@ pub enum WrappedLiveRepositoryError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// `matches.match_date` is stored as RFC3339 or `YYYY-MM-DD HH:MM:SS` (UTC).
-fn parse_match_date(raw: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|date| date.timestamp())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
-                .map(|date| date.and_utc().timestamp())
-        })
-        .ok()
-}
-
 /// `{"blink":1,"tango":2}` sorted by key; `{}` is a parsed log with no
 /// purchase, and malformed text is unknown.
 fn parse_item_counts(raw: &str) -> Option<Vec<(String, i64)>> {
@@ -188,18 +176,18 @@ impl WrappedLiveRepository {
                     COUNT(DISTINCT mp.discord_id),
                     COUNT(DISTINCT mp.hero_id)
                FROM matches AS m
-               JOIN match_participants AS mp ON mp.match_id = m.match_id
+               JOIN match_participants AS mp ON mp.match_id = m.match_id AND mp.guild_id = m.guild_id
               WHERE m.winning_team IS NOT NULL
                 AND m.guild_id = ?1
-                AND m.match_date >= datetime(?2, 'unixepoch')
-                AND m.match_date < datetime(?3, 'unixepoch')",
+                AND datetime(m.match_date, 'auto') >= datetime(?2, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?3, 'unixepoch')",
             params![guild_id, start_ts, end_ts],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let total_wagered = connection.query_row(
             "SELECT COALESCE(SUM(b.amount * COALESCE(b.leverage, 1)), 0)
                FROM bets AS b
-               JOIN matches AS m ON m.match_id = b.match_id
+               JOIN matches AS m ON m.match_id = b.match_id AND m.guild_id = b.guild_id
               WHERE m.winning_team IS NOT NULL
                 AND b.guild_id = ?1
                 AND b.bet_time >= ?2
@@ -224,7 +212,7 @@ impl WrappedLiveRepository {
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
             "SELECT mp.discord_id, p.discord_username,
-                    COUNT(DISTINCT m.match_id),
+                    COUNT(*),
                     SUM(CASE WHEN mp.won = 1 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN mp.won = 0 THEN 1 ELSE 0 END),
                     COALESCE(AVG(mp.gpm), 0), COALESCE(AVG(mp.xpm), 0),
@@ -235,15 +223,15 @@ impl WrappedLiveRepository {
                     COALESCE(SUM(mp.assists), 0),
                     COALESCE(SUM(COALESCE(mp.obs_placed, 0) + COALESCE(mp.sen_placed, 0)), 0),
                     COALESCE(SUM(mp.fantasy_points), 0)
-               FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
-               JOIN players AS p ON p.discord_id = mp.discord_id AND p.guild_id = ?1
+               FROM matches AS m
+              CROSS JOIN match_participants AS mp ON mp.match_id = m.match_id AND mp.guild_id = m.guild_id
+              CROSS JOIN players AS p ON p.discord_id = mp.discord_id AND p.guild_id = m.guild_id
               WHERE m.winning_team IS NOT NULL
                 AND m.guild_id = ?1
-                AND m.match_date >= datetime(?2, 'unixepoch')
-                AND m.match_date < datetime(?3, 'unixepoch')
+                AND datetime(m.match_date, 'auto') >= datetime(?2, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?3, 'unixepoch')
            GROUP BY mp.discord_id
-           ORDER BY COUNT(DISTINCT m.match_id) DESC",
+           ORDER BY COUNT(*) DESC, mp.discord_id",
         )?;
         statement
             .query_map(params![guild_id, start_ts, end_ts], |row| {
@@ -278,11 +266,11 @@ impl WrappedLiveRepository {
             "SELECT mp.hero_id, COUNT(*),
                     SUM(CASE WHEN mp.won = 1 THEN 1 ELSE 0 END)
                FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
+               JOIN matches AS m ON m.match_id = mp.match_id AND m.guild_id = mp.guild_id
               WHERE m.winning_team IS NOT NULL AND mp.hero_id IS NOT NULL
                 AND m.guild_id = ?1
-                AND m.match_date >= datetime(?2, 'unixepoch')
-                AND m.match_date < datetime(?3, 'unixepoch')
+                AND datetime(m.match_date, 'auto') >= datetime(?2, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?3, 'unixepoch')
            GROUP BY mp.hero_id ORDER BY COUNT(*) DESC",
         )?;
         statement
@@ -310,11 +298,11 @@ impl WrappedLiveRepository {
                     COALESCE(SUM(mp.kills), 0), COALESCE(SUM(mp.deaths), 0),
                     COALESCE(SUM(mp.assists), 0)
                FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
+               JOIN matches AS m ON m.match_id = mp.match_id AND m.guild_id = mp.guild_id
               WHERE m.winning_team IS NOT NULL AND mp.hero_id IS NOT NULL
                 AND m.guild_id = ?1
-                AND m.match_date >= datetime(?2, 'unixepoch')
-                AND m.match_date < datetime(?3, 'unixepoch')
+                AND datetime(m.match_date, 'auto') >= datetime(?2, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?3, 'unixepoch')
            GROUP BY mp.discord_id, mp.hero_id
            ORDER BY mp.discord_id, COUNT(*) DESC",
         )?;
@@ -342,56 +330,43 @@ impl WrappedLiveRepository {
     ) -> Result<Vec<WrappedRatingChange>, WrappedLiveRepositoryError> {
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
-            "WITH first_rating AS (
-                 SELECT discord_id, rating_before AS first_rating,
+            "WITH annual AS (
+                 SELECT discord_id, id, rating_before, rating, julianday(timestamp, 'auto') AS at
+                   FROM rating_history
+                  WHERE guild_id = ?3
+                    AND datetime(timestamp, 'auto') >= datetime(?1, 'unixepoch')
+                    AND datetime(timestamp, 'auto') < datetime(?2, 'unixepoch')
+             ), ranked AS (
+                 SELECT annual.*,
                         ROW_NUMBER() OVER (
-                            PARTITION BY discord_id ORDER BY timestamp ASC
-                        ) AS rn
-                   FROM rating_history
-                  WHERE timestamp >= datetime(?1, 'unixepoch')
-                    AND timestamp < datetime(?2, 'unixepoch')
-                    AND guild_id = ?3 AND rating_before IS NOT NULL
-             ), last_rating AS (
-                 SELECT discord_id, rating AS last_rating,
+                            PARTITION BY discord_id ORDER BY rating_before IS NULL, at, id
+                        ) AS first_row,
                         ROW_NUMBER() OVER (
-                            PARTITION BY discord_id ORDER BY timestamp DESC
-                        ) AS rn
-                   FROM rating_history
-                  WHERE timestamp >= datetime(?1, 'unixepoch')
-                    AND timestamp < datetime(?2, 'unixepoch')
-                    AND guild_id = ?3 AND rating IS NOT NULL
-             ), rating_variance AS (
-                 SELECT discord_id,
-                        AVG(rating * rating) - AVG(rating) * AVG(rating)
-                            AS rating_variance
-                   FROM rating_history
-                  WHERE timestamp >= datetime(?1, 'unixepoch')
-                    AND timestamp < datetime(?2, 'unixepoch')
-                    AND guild_id = ?3 AND rating IS NOT NULL
-               GROUP BY discord_id
+                            PARTITION BY discord_id ORDER BY rating IS NULL, at DESC, id DESC
+                        ) AS last_row
+                   FROM annual
              )
-             SELECT first.discord_id, player.discord_username,
-                    first.first_rating, last.last_rating,
-                    last.last_rating - first.first_rating, variance.rating_variance
-               FROM first_rating AS first
-               JOIN last_rating AS last
-                 ON last.discord_id = first.discord_id AND last.rn = 1
-               JOIN players AS player
-                 ON player.discord_id = first.discord_id AND player.guild_id = ?3
-          LEFT JOIN rating_variance AS variance
-                 ON variance.discord_id = first.discord_id
-              WHERE first.rn = 1
-           ORDER BY 5 DESC",
+             SELECT r.discord_id, p.discord_username,
+                    MAX(CASE WHEN first_row = 1 THEN rating_before END) AS first_rating,
+                    MAX(CASE WHEN last_row = 1 THEN rating END) AS last_rating,
+                    AVG(rating * rating) - AVG(rating) * AVG(rating)
+               FROM ranked AS r
+               JOIN players AS p ON p.discord_id = r.discord_id AND p.guild_id = ?3
+           GROUP BY r.discord_id
+             HAVING first_rating IS NOT NULL AND last_rating IS NOT NULL
+           ORDER BY last_rating - first_rating DESC, r.discord_id",
         )?;
         statement
             .query_map(params![start_ts, end_ts, guild_id], |row| {
+                let first_rating = row.get(2)?;
+                let last_rating = row.get(3)?;
                 Ok(WrappedRatingChange {
                     discord_id: row.get(0)?,
                     discord_username: row.get(1)?,
-                    first_rating: row.get(2)?,
-                    last_rating: row.get(3)?,
-                    rating_change: row.get(4)?,
-                    rating_variance: row.get(5)?,
+                    first_rating,
+                    last_rating,
+                    rating_change: last_rating - first_rating,
+                    rating_variance: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()
@@ -443,8 +418,8 @@ impl WrappedLiveRepository {
         let mut statement = connection.prepare(
             "SELECT mp.discord_id, p.discord_username, COUNT(b.bet_id)
                FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
-               JOIN bets AS b ON b.match_id = m.match_id
+               JOIN matches AS m ON m.match_id = mp.match_id AND m.guild_id = mp.guild_id
+               JOIN bets AS b ON b.match_id = m.match_id AND b.guild_id = m.guild_id
                  AND b.discord_id != mp.discord_id
                  AND ((mp.side = 'radiant' AND b.team_bet_on = 'dire')
                    OR (mp.side = 'dire' AND b.team_bet_on = 'radiant'))
@@ -510,20 +485,20 @@ impl WrappedLiveRepository {
                     mp.assists, mp.last_hits, mp.denies, mp.gpm, mp.xpm,
                     mp.hero_damage, mp.tower_damage, mp.hero_healing,
                     mp.obs_placed, mp.sen_placed, mp.stuns, mp.towers_killed,
-                    mp.won, m.match_date, m.duration_seconds, m.valve_match_id,
+                    mp.won, datetime(m.match_date, 'auto'), m.duration_seconds, m.valve_match_id,
                     mp.side, m.radiant_score, m.dire_score, wf.match_id,
                     wf.actions_per_min, wf.courier_kills, wf.pings,
                     COALESCE(wf.rapier_count, 0), wf.lane_role, wf.comeback, wf.throw
                FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
+               JOIN matches AS m ON m.match_id = mp.match_id AND m.guild_id = mp.guild_id
           LEFT JOIN wrapped_enrichment_facts AS wf
                  ON wf.guild_id = m.guild_id AND wf.match_id = mp.match_id
                 AND wf.discord_id = mp.discord_id
               WHERE mp.discord_id = ?1 AND m.guild_id = ?2
                 AND m.winning_team IS NOT NULL
-                AND m.match_date >= datetime(?3, 'unixepoch')
-                AND m.match_date < datetime(?4, 'unixepoch')
-           ORDER BY m.match_date ASC",
+                AND datetime(m.match_date, 'auto') >= datetime(?3, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?4, 'unixepoch')
+           ORDER BY julianday(m.match_date, 'auto'), m.match_id",
         )?;
         statement
             .query_map(params![discord_id, guild_id, start_ts, end_ts], |row| {
@@ -578,9 +553,9 @@ impl WrappedLiveRepository {
             "SELECT rating, rating_before, os_mu_after, won, CAST(timestamp AS TEXT)
                FROM rating_history
               WHERE discord_id = ?1 AND guild_id = ?2
-                AND timestamp >= datetime(?3, 'unixepoch')
-                AND timestamp < datetime(?4, 'unixepoch')
-           ORDER BY timestamp DESC, id DESC",
+                AND datetime(timestamp, 'auto') >= datetime(?3, 'unixepoch')
+                AND datetime(timestamp, 'auto') < datetime(?4, 'unixepoch')
+           ORDER BY julianday(timestamp, 'auto') DESC, id DESC",
         )?;
         statement
             .query_map(params![discord_id, guild_id, start_ts, end_ts], |row| {
@@ -606,9 +581,10 @@ impl WrappedLiveRepository {
     ) -> Result<(Vec<DistinctMatch>, Vec<DistinctPlayer>), WrappedLiveRepositoryError> {
         let connection = open_runtime_connection(&self.path)?;
         // Correction replays can leave several rating rows for one player and
-        // match; the latest id is the one that stands.
+        // match; the latest id is the one that stands. Walk the year's matches
+        // and their rosters, then probe just that match's rating rows.
         let mut statement = connection.prepare(
-            "SELECT mp.match_id, mp.discord_id, mp.side, mp.won, m.match_date,
+            "SELECT mp.match_id, mp.discord_id, mp.side, mp.won, unixepoch(m.match_date, 'auto'),
                     m.duration_seconds, mp.hero_id, mp.kills, mp.deaths, mp.assists,
                     mp.last_hits, mp.gpm, mp.hero_damage, mp.hero_healing,
                     CASE WHEN mp.obs_placed IS NULL AND mp.sen_placed IS NULL THEN NULL
@@ -621,36 +597,35 @@ impl WrappedLiveRepository {
                     p.timezone, mp.firstblood_claimed, mp.roshans_killed,
                     mp.derived_role, mp.last_hits_at_10, mp.teamfight_participation,
                     mp.net_worth, mp.denies, mp.tower_damage
-               FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
-               JOIN players AS p ON p.discord_id = mp.discord_id AND p.guild_id = ?1
+               FROM matches AS m
+              CROSS JOIN match_participants AS mp ON mp.match_id = m.match_id AND mp.guild_id = m.guild_id
+              CROSS JOIN players AS p ON p.discord_id = mp.discord_id AND p.guild_id = m.guild_id
           LEFT JOIN wrapped_enrichment_facts AS wf
                  ON wf.guild_id = m.guild_id AND wf.match_id = mp.match_id
                 AND wf.discord_id = mp.discord_id
           LEFT JOIN rating_history AS rh
-                 ON rh.id = (SELECT MAX(r2.id) FROM rating_history AS r2
+                 ON rh.id = (SELECT MAX(r2.id) FROM rating_history AS r2 INDEXED BY idx_rating_history_match_id
                               WHERE r2.match_id = mp.match_id
                                 AND r2.discord_id = mp.discord_id
                                 AND r2.guild_id = m.guild_id)
               WHERE m.winning_team IS NOT NULL
                 AND m.guild_id = ?1
-                AND m.match_date >= datetime(?2, 'unixepoch')
-                AND m.match_date < datetime(?3, 'unixepoch')
-           ORDER BY m.match_date ASC, mp.match_id ASC, mp.discord_id ASC",
+                AND datetime(m.match_date, 'auto') >= datetime(?2, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?3, 'unixepoch')
+           ORDER BY julianday(m.match_date, 'auto'), mp.match_id, mp.discord_id",
         )?;
         let mut matches = Vec::new();
         let mut players = BTreeMap::new();
         let mut rows = statement.query(params![guild_id, start_ts, end_ts])?;
         while let Some(row) = rows.next()? {
             let discord_id: i64 = row.get(1)?;
-            let match_date: Option<String> = row.get(4)?;
             let item_counts: Option<String> = row.get(24)?;
             matches.push(DistinctMatch {
                 match_id: row.get(0)?,
                 discord_id,
                 side: row.get(2)?,
                 won: row.get::<_, Option<i64>>(3)?.map(|won| won != 0),
-                finished_at: match_date.as_deref().and_then(parse_match_date),
+                finished_at: row.get(4)?,
                 duration_seconds: row.get(5)?,
                 hero_id: row.get(6)?,
                 kills: row.get(7)?,
@@ -720,7 +695,7 @@ impl WrappedLiveRepository {
         let mut statement = connection.prepare(
             "SELECT mb.hero_id, COUNT(DISTINCT mb.match_id) AS games
                FROM match_participants AS mp
-               JOIN matches AS m ON m.match_id = mp.match_id
+               JOIN matches AS m ON m.match_id = mp.match_id AND m.guild_id = mp.guild_id
                JOIN players AS p ON p.discord_id = mp.discord_id AND p.guild_id = ?1
                JOIN match_bans AS mb
                  ON mb.match_id = mp.match_id
@@ -731,8 +706,8 @@ impl WrappedLiveRepository {
               WHERE mp.discord_id = ?2
                 AND m.winning_team IS NOT NULL
                 AND m.guild_id = ?1
-                AND m.match_date >= datetime(?3, 'unixepoch')
-                AND m.match_date < datetime(?4, 'unixepoch')
+                AND datetime(m.match_date, 'auto') >= datetime(?3, 'unixepoch')
+                AND datetime(m.match_date, 'auto') < datetime(?4, 'unixepoch')
            GROUP BY mb.hero_id
            ORDER BY games DESC, mb.hero_id ASC",
         )?;
@@ -985,6 +960,124 @@ mod tests {
         let finished: Vec<_> = matches.iter().map(|m| m.finished_at).collect();
         assert!(finished.contains(&Some(START)));
         assert!(finished.contains(&Some(END - 1)));
+    }
+
+    #[test]
+    fn annual_queries_use_utc_for_numeric_and_mixed_format_match_dates() {
+        let (file, db) = year_fixture();
+        for (id, date) in [
+            (1, START.to_string()),
+            (2, "2026-06-10T07:00:00Z".into()),
+            (3, "2026-06-10 22:00:00".into()),
+            (4, "2025-12-31T21:01:00-03:00".into()),
+            (5, "2026-12-31T23:59:59-05:00".into()),
+            (6, "2026-01-01T00:00:00+02:00".into()),
+            (7, "2026-06-10 08:00:00.125".into()),
+            (8, "2026-01-01T03:00:00+05:00".into()),
+        ] {
+            add_match(&db, id, 42, &date, &[7]);
+            db.execute(
+                "INSERT INTO match_bans(match_id,ban_index,team,hero_id) VALUES (?1,0,1,?1)",
+                [id],
+            )
+            .unwrap();
+        }
+        let repo = WrappedLiveRepository::new(file.path());
+        let summary = repo.server_summary(42, START, END).unwrap();
+        assert_eq!(summary.total_matches, 5);
+        assert_eq!(
+            repo.player_stats(42, START, END).unwrap()[0].games_played,
+            5
+        );
+        assert_eq!(repo.hero_stats(42, START, END).unwrap()[0].picks, 5);
+        assert_eq!(repo.player_hero_stats(42, START, END).unwrap()[0].picks, 5);
+        let games = repo.player_year_matches(7, 42, START, END).unwrap();
+        assert_eq!(
+            games.iter().map(|g| g.match_id).collect::<Vec<_>>(),
+            [1, 4, 2, 7, 3]
+        );
+        assert_eq!(games[1].match_date.as_deref(), Some("2026-01-01 00:01:00"));
+        let (rows, _) = repo.guild_year_rows(42, START, END).unwrap();
+        assert_eq!(
+            rows.iter().map(|g| g.match_id).collect::<Vec<_>>(),
+            [1, 4, 2, 7, 3]
+        );
+        assert!(rows.iter().all(|g| g.finished_at.is_some()));
+        assert_eq!(
+            repo.bans_against(42, 7, START, END).unwrap(),
+            [(1, 1), (2, 1), (3, 1), (4, 1), (7, 1)]
+        );
+    }
+
+    #[test]
+    fn annual_ratings_use_actual_time_then_history_id() {
+        let (file, db) = year_fixture();
+        db.execute_batch(
+            "INSERT INTO players(discord_id,guild_id,discord_username) VALUES(7,42,'P');
+             INSERT INTO rating_history(discord_id,guild_id,rating_before,rating,timestamp)
+             VALUES(7,42,900,950,'2026-01-01T00:00:00+02:00'),
+                   (7,42,1000,1100,'2025-12-31T22:00:00-02:00'),
+                   (7,42,1100,1200,1767229200),
+                   (7,42,1200,1300,'2026-01-01 02:00:00'),
+                   (7,42,1300,1400,'2026-01-01 02:00:00'),
+                   (7,42,1500,1600,'2026-12-31T23:59:59-02:00');",
+        )
+        .unwrap();
+        let repo = WrappedLiveRepository::new(file.path());
+        let ratings = repo.rating_history(7, 42, START, END).unwrap();
+        assert_eq!(
+            ratings.iter().filter_map(|r| r.rating).collect::<Vec<_>>(),
+            [1400.0, 1300.0, 1200.0, 1100.0]
+        );
+        let change = repo.rating_changes(42, START, END).unwrap().remove(0);
+        assert_eq!(
+            (
+                change.first_rating,
+                change.last_rating,
+                change.rating_change
+            ),
+            (1000.0, 1400.0, 400.0)
+        );
+    }
+
+    #[test]
+    fn annual_bets_and_participants_must_belong_to_the_match_guild() {
+        let (file, db) = year_fixture();
+        add_match(&db, 1, 42, "2026-06-10 22:00:00", &[7]);
+        add_match(&db, 2, 99, "2026-06-10 22:00:00", &[7]);
+        db.execute_batch(
+            "INSERT INTO players(discord_id,guild_id,discord_username) VALUES(8,42,'P');
+             INSERT INTO match_participants(match_id,discord_id,guild_id,side,hero_id)
+                VALUES(1,8,99,'radiant',22);
+             INSERT INTO bets(guild_id,match_id,discord_id,team_bet_on,amount,bet_time)
+                VALUES(42,1,9,'dire',10,1767225601),(42,2,9,'dire',100,1767225601);
+             INSERT INTO match_bans(match_id,ban_index,team,hero_id) VALUES(1,0,1,22);",
+        )
+        .unwrap();
+        let repo = WrappedLiveRepository::new(file.path());
+        let summary = repo.server_summary(42, START, END).unwrap();
+        assert_eq!(
+            (
+                summary.total_matches,
+                summary.total_players,
+                summary.unique_heroes,
+                summary.total_wagered
+            ),
+            (1, 1, 1, 10)
+        );
+        assert_eq!(repo.player_stats(42, START, END).unwrap().len(), 1);
+        assert_eq!(repo.hero_stats(42, START, END).unwrap().len(), 1);
+        assert_eq!(repo.player_hero_stats(42, START, END).unwrap().len(), 1);
+        assert!(
+            repo.player_year_matches(8, 42, START, END)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(repo.guild_year_rows(42, START, END).unwrap().0.len(), 1);
+        assert!(repo.bans_against(42, 8, START, END).unwrap().is_empty());
+        let against = repo.bets_against(42, START, END).unwrap();
+        assert_eq!(against.len(), 1);
+        assert_eq!((against[0].discord_id, against[0].bets_against), (7, 1));
     }
 
     #[test]

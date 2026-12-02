@@ -119,7 +119,7 @@ fn gamba_curve_and_report_tell_the_true_story() {
             "biggest loss (JC)",
             "wheel spins",
             "highest leverage",
-            "bankruptcies, lifetime"
+            "bankruptcies this year"
         ]
     );
     assert!(report.lines[0].contains("bankrupted you 1 time"));
@@ -185,7 +185,7 @@ fn dig_chapter_spotlights_the_most_fought_boss_and_feuds() {
     assert_eq!(dig.mood, CardMood::DigDeep);
     assert_eq!(dig.stat_value, "1,284");
     assert_eq!(dig.stat_label, "blocks dug. Deepest: 412 in Magma.");
-    assert_eq!(dig.badge, "Dug more than 92% of the server");
+    assert_eq!(dig.badge, "#2 of 14 diggers");
     // The card leads with an everyday dig joke; 92% is not the top 5%.
     assert_eq!(dig.lines[0], dig.headline);
     assert_eq!(dig.headline, side_joke("dig", Tier::Notable, SEED));

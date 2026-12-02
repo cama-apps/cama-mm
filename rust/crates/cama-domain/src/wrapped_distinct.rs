@@ -451,7 +451,7 @@ impl Player<'_> {
         self.games
             .iter()
             .copied()
-            .filter_map(|game| Some((score(game)?, game)))
+            .filter_map(|game| Some((score(game).filter(|value| value.is_finite())?, game)))
             .fold(None, |best, candidate| match best {
                 Some((value, _)) if candidate.0 <= value => best,
                 _ => Some(candidate),
@@ -715,14 +715,17 @@ const CATALOG: &[Row] = &[
     Row::new("upset_win", Clutch, Popoff, None, true, |p, _| {
         let (value, game) = p.best(|game| {
             game.expected_win
-                .filter(|odds| won(game) && *odds <= 0.35)
+                .filter(|odds| won(game) && (0.0..=0.35).contains(odds))
                 .map(|odds| 1.0 - odds)
         })?;
         Some(Measure::new(value, percent(1.0 - value)).game(game))
     }),
     Row::new("upset_loss", Clutch, Roast, None, true, |p, _| {
         p.record(
-            |game| game.expected_win.filter(|odds| lost(game) && *odds >= 0.70),
+            |game| {
+                game.expected_win
+                    .filter(|odds| lost(game) && (0.70..=1.0).contains(odds))
+            },
             percent,
         )
     }),
@@ -777,16 +780,6 @@ fn score(percentile: f64, tier: Tier, theme: Theme) -> f64 {
         + theme_weight(theme)
 }
 
-/// Mid-rank percentile of `query` among `values`.
-fn percentile(query: f64, values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 50.0;
-    }
-    let below = values.iter().filter(|value| **value < query).count() as f64;
-    let equal = values.iter().filter(|value| **value == query).count() as f64;
-    ((below + equal * 0.5) / values.len() as f64) * 100.0
-}
-
 struct Placement {
     direction: Direction,
     end: TableEnd,
@@ -802,7 +795,7 @@ fn place(row: &Row, high: Direction, value: f64, population: &[f64]) -> Option<P
     let below = population.iter().filter(|other| **other < value).count();
     let equal = population.iter().filter(|other| **other == value).count();
     let above = n - below - equal;
-    let percentile = percentile(value, population);
+    let percentile = ((below as f64 + equal as f64 * 0.5) / n as f64) * 100.0;
 
     let (direction, end, strength, beyond) = if percentile >= 50.0 {
         (high, TableEnd::Top, percentile, above)
@@ -883,9 +876,9 @@ pub fn distinct_stories(
             },
         );
     }
-    if !eligible.contains_key(&target) {
+    let Some(target_player) = eligible.remove(&target) else {
         return Vec::new();
-    }
+    };
 
     let mut stories = Vec::new();
     let mut best_item: Option<DistinctStory> = None;
@@ -894,18 +887,20 @@ pub fn distinct_stories(
         .copied()
         .chain(TRACKED_ITEMS.iter().map(|item| item_row(item)));
     for row in rows {
-        let measures: BTreeMap<i64, Measure> = eligible
-            .iter()
-            .filter_map(|(id, player)| Some((*id, (row.measure)(player, row.param)?)))
-            .collect();
-        let Some(mine) = measures.get(&target) else {
+        let Some(mine) = (row.measure)(&target_player, row.param) else {
             continue;
         };
+        let mut population = vec![mine.value];
+        if eligible.len() + 1 >= SMALL_POPULATION {
+            population.extend(eligible.values().filter_map(|player| {
+                (row.measure)(player, row.param).map(|measure| measure.value)
+            }));
+        }
         let high = mine
             .direction
             .filter(|turn| row.turns == Some(*turn))
             .unwrap_or(row.high);
-        let story = if measures.len() < SMALL_POPULATION {
+        let story = if population.len() < SMALL_POPULATION {
             if !row.record {
                 continue;
             }
@@ -917,7 +912,6 @@ pub fn distinct_stories(
                 rank: None,
             }
         } else {
-            let population: Vec<f64> = measures.values().map(|measure| measure.value).collect();
             let Some(placement) = place(&row, high, mine.value, &population) else {
                 continue;
             };
@@ -929,12 +923,12 @@ pub fn distinct_stories(
             direction: story.direction,
             tier: story.tier,
             value: mine.value,
-            display: mine.display.clone(),
+            display: mine.display,
             rank: story.rank,
             end: story.end,
             hero_id: mine.hero_id,
             match_id: mine.match_id,
-            item: mine.item.clone(),
+            item: mine.item,
             score: score(story.percentile, story.tier, row.theme),
         };
         if row.key == "item" {
