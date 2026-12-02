@@ -500,11 +500,11 @@ impl Default for BalancedShuffler {
             off_role_flat_penalty: 890.0,
             role_matchup_delta_weight: ROLE_MATCHUP_DELTA_WEIGHT,
             exclusion_penalty_weight: 72.0,
-            rd_priority_weight: 0.2,
-            recent_match_penalty_weight: 340.0,
-            soft_avoid_penalty: 160.0,
-            package_deal_penalty: 97.0,
-            package_deal_split_penalty: 97.0,
+            rd_priority_weight: 0.22,
+            recent_match_penalty_weight: 370.0,
+            soft_avoid_penalty: 180.0,
+            package_deal_penalty: 120.0,
+            package_deal_split_penalty: 120.0,
             rating_spread_multiplier: 0.22,
             role_assignment_provider: Arc::new(GlobalRoleAssignmentProvider),
             diagnostics: Arc::new(DiagnosticCounters::default()),
@@ -3512,7 +3512,7 @@ mod tests {
                 Some(&avoids),
                 None,
             ),
-            160.0
+            180.0
         );
     }
 
@@ -3672,7 +3672,7 @@ mod tests {
     }
 
     #[test]
-    fn test_goodness_adds_340_for_selected_last_match_player() {
+    fn test_goodness_adds_recent_match_penalty_for_selected_last_match_player() {
         let players = (0..10)
             .map(|index| {
                 player(
@@ -3707,7 +3707,7 @@ mod tests {
                 },
             )
             .expect("recent-player shuffle");
-        assert_eq!(penalized.score - baseline.score, 340.0);
+        assert_eq!(penalized.score - baseline.score, 370.0);
     }
 
     #[test]
@@ -4276,7 +4276,7 @@ mod tests {
         let shuffler = BalancedShuffler::default();
         assert_eq!(
             shuffler.calculate_package_deal_penalty(&team1_ids, &team2_ids, Some(&deals), None,),
-            97.0
+            120.0
         );
     }
 
@@ -4620,12 +4620,12 @@ mod tests {
         assert_eq!(
             shuffler
                 .calculate_package_deal_split_penalty(&selected, &excluded, Some(&deals), None,),
-            97.0
+            120.0
         );
     }
 
     #[test]
-    fn test_package_deal_split_adds_80_goodness() {
+    fn test_package_deal_split_adds_configured_penalty() {
         let players = package_players(14, 2_000);
         let deals = [PackageDeal {
             buyer_discord_id: 100,
@@ -5616,7 +5616,7 @@ mod tests {
     fn test_config_default_value() {
         assert_eq!(
             BalancedShuffler::default().recent_match_penalty_weight,
-            340.0
+            370.0
         );
     }
 
@@ -7053,7 +7053,7 @@ mod tests {
     }
 
     #[test]
-    fn test_draft_select_uses_shared_340_recent_match_penalty() {
+    fn test_draft_select_uses_shared_recent_match_penalty() {
         let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
         let candidates = with_discord_ids(draft_candidates(8, 1_500.0, 0.0));
         let recent = HashSet::from([id(&candidates[0])]);
@@ -7065,7 +7065,7 @@ mod tests {
             .select_draft_pool(&captain_a, &captain_b, &candidates, None, Some(&recent))
             .expect("recent-aware draft pool");
 
-        approx(with_recent.pool_score - baseline.pool_score, 340.0);
+        approx(with_recent.pool_score - baseline.pool_score, 370.0);
     }
 
     #[test]
@@ -7377,7 +7377,7 @@ mod tests {
                     "Pin11:12|Pin2:3|Pin4:5",
                 ],
                 [
-                    0xc0b6_ba0a_0246_62ae,
+                    0xc0b6_a30a_0246_62ae,
                     0x40c4_e283_716a_3639,
                     0x40c4_e18b_78d9_d30b,
                 ],

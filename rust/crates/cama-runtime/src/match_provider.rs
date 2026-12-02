@@ -4658,6 +4658,8 @@ impl MatchHandler {
         } else {
             "shuffle".to_owned()
         };
+        match_record.glicko_max_rating_swing = self.rating.config.max_rating_swing_per_game;
+        match_record.openskill_max_rating_swing = self.openskill.config().max_rating_swing_per_game;
         match_record.lobby_kind = pending.state.lobby_kind.clone();
         match_record.balancing_rating_system = pending.state.balancing_rating_system.clone();
         match_record.betting_mode = pending.state.betting_mode.clone();

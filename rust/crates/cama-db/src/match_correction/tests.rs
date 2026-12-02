@@ -1690,6 +1690,76 @@ fn test_correction_moves_win_bonus_exactly() {
 }
 
 #[test]
+fn corrections_and_replay_use_the_rating_caps_recorded_for_each_match() {
+    let fixture = Fixture::new();
+    let legacy = fixture.seed_match_at(10_800, NOW - 1, MatchSide::Radiant);
+    let capped = fixture.add_match_for_teams(&legacy, NOW, MatchSide::Dire);
+    let connection = fixture.connection();
+    connection.execute(
+        "UPDATE matches SET glicko_max_rating_swing=0, openskill_max_rating_swing=0 WHERE match_id=?1",
+        [capped.match_id],
+    ).unwrap();
+
+    let capped_updates = fixture
+        .repository
+        .prepare_rating_correction(capped.match_id, Some(GUILD), MatchSide::Radiant)
+        .unwrap();
+    let snapshots = fixture
+        .repository
+        .rating_snapshots(capped.match_id, Some(GUILD))
+        .unwrap();
+    for update in capped_updates {
+        let before = snapshots
+            .iter()
+            .find(|row| row.discord_id == update.discord_id)
+            .unwrap();
+        assert_eq!(Some(update.rating), before.rating_before);
+        assert_eq!(update.os_mu, before.os_mu_before);
+    }
+
+    let mut live_glicko = CamaRatingSystem::default();
+    live_glicko.config.max_rating_swing_per_game = 0.0;
+    let live_openskill = CamaOpenSkillSystem::default()
+        .with_match_rating_cap(Some(0.0))
+        .unwrap();
+    let legacy_updates = fixture
+        .repository
+        .prepare_rating_correction_configured(
+            legacy.match_id,
+            Some(GUILD),
+            MatchSide::Dire,
+            &live_openskill,
+            &live_glicko,
+        )
+        .unwrap();
+    assert!(
+        legacy_updates
+            .iter()
+            .all(|update| update.rating != 1500.0 && update.os_mu != Some(35.0))
+    );
+
+    fixture.request_openskill_replay("check historical caps");
+    let (replay, _) = fixture
+        .repository
+        .replay_openskill_atomic_configured(
+            Some(GUILD),
+            &live_openskill,
+            &live_glicko,
+            NEW_PLAYER_MMR_DISCOUNT,
+        )
+        .unwrap();
+    assert!(replay.errors.is_empty());
+    let changed_players = |match_id| {
+        connection.query_row(
+        "SELECT COUNT(*) FROM rating_history WHERE match_id=?1 AND os_mu_before != os_mu_after",
+        [match_id], |row| row.get::<_, i64>(0),
+    ).unwrap()
+    };
+    assert_eq!(changed_players(legacy.match_id), 10);
+    assert_eq!(changed_players(capped.match_id), 0);
+}
+
+#[test]
 fn test_correction_applies_streak_multipliers() {
     let fixture = Fixture::new();
     let seeded = fixture.seed_match(11_000);
@@ -3262,7 +3332,9 @@ CREATE TABLE matches (
     win_reward_jc INTEGER,
     betting_mode TEXT,
     bonuses_paid INTEGER DEFAULT 0,
-    pending_match_id INTEGER
+    pending_match_id INTEGER,
+    glicko_max_rating_swing REAL NOT NULL DEFAULT 400.0,
+    openskill_max_rating_swing REAL
 );
 CREATE TABLE pending_matches(pending_match_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,payload TEXT NOT NULL);
 CREATE TABLE match_participants (

@@ -1805,6 +1805,7 @@ mod configured_model_tests {
         let os_config = openskill.config();
         assert_eq!(os_config.calibration_threshold, 3.0);
         assert_eq!(os_config.performance_strength, 0.25);
+        assert_eq!(os_config.max_rating_swing_per_game, Some(333.0));
         assert_eq!(os_config.streak_threshold, 9);
         assert_eq!(os_config.streak_multiplier_per_game, 0.42);
         assert_eq!(os_config.sigma_decay_grace_period_days, 11);

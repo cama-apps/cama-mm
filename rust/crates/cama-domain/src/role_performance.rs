@@ -32,10 +32,10 @@ pub const MIN_GAMES_FOR_WINRATE: u32 = 10;
 pub const ROLE_SAMPLE_PRIOR_GAMES: u32 = 20;
 
 /// Lowest multiplier the factor can reach.
-pub const MIN_ROLE_FACTOR: f64 = 0.9;
+pub const MIN_ROLE_FACTOR: f64 = 0.85;
 
 /// Highest multiplier the factor can reach.
-pub const MAX_ROLE_FACTOR: f64 = 1.1;
+pub const MAX_ROLE_FACTOR: f64 = 1.15;
 
 /// A win/loss record: one role's, or a player's combined across roles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

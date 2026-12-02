@@ -55,6 +55,32 @@ fn lobby_role_preferences_inherit_legacy_roles_and_keep_overrides_on_retry() {
 }
 
 #[test]
+fn rating_cap_migration_preserves_historical_model_rules_on_restart() {
+    let db = empty_database();
+    initialize_or_migrate(db.path()).unwrap();
+    let connection = open_runtime_connection(db.path()).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE matches DROP COLUMN openskill_max_rating_swing;
+         ALTER TABLE matches DROP COLUMN glicko_max_rating_swing;
+         DELETE FROM schema_migrations WHERE name='snapshot_match_rating_caps';
+         INSERT INTO matches(match_id,team1_players,team2_players) VALUES(1,'[]','[]');",
+        )
+        .unwrap();
+    let settings = MigrationSettings::from_lookup(|key| {
+        (key == "MAX_RATING_SWING_PER_GAME").then(|| "275".to_owned())
+    });
+    initialize_or_migrate_with_settings(db.path(), &settings).unwrap();
+    initialize_or_migrate_with_settings(db.path(), &MigrationSettings::default()).unwrap();
+    let caps: (f64, Option<f64>) = connection.query_row(
+        "SELECT glicko_max_rating_swing, openskill_max_rating_swing FROM matches WHERE match_id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(caps, (275.0, None));
+}
+
+#[test]
 fn loan_match_watermark_migrates_outstanding_loans_and_preserves_it_on_retry() {
     let db = empty_database();
     initialize_or_migrate(db.path()).unwrap();
@@ -655,6 +681,7 @@ fn migration_settings_match_python_rating_environment_semantics() {
     let values = BTreeMap::from([
         ("STREAK_THRESHOLD", "5"),
         ("STREAK_MULTIPLIER_PER_GAME", "0.42"),
+        ("MAX_RATING_SWING_PER_GAME", "333"),
         ("NEW_PLAYER_MMR_DISCOUNT", "725"),
         ("OPENSKILL_CALIBRATION_SIGMA_THRESHOLD", "3.25"),
         ("OPENSKILL_PERFORMANCE_STRENGTH", "0.18"),
@@ -667,6 +694,8 @@ fn migration_settings_match_python_rating_environment_semantics() {
 
     assert_eq!(settings.streak_threshold, 5);
     assert_eq!(settings.new_player_mmr_discount, 725);
+    assert_eq!(settings.legacy_glicko_max_rating_swing, 333.0);
+    assert_eq!(settings.openskill.max_rating_swing_per_game, Some(333.0));
     assert_eq!(settings.openskill.streak_threshold, 5);
     assert_eq!(settings.openskill.streak_multiplier_per_game, 0.42);
     assert_eq!(settings.openskill.calibration_threshold, 3.25);

@@ -15,7 +15,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use cama_db_core::profit_deductions::OwnedProfitDeductionPolicy;
 use cama_domain::openskill::{CamaOpenSkillSystem, OPENSKILL_ALGORITHM_VERSION};
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, Player};
-use cama_domain::rating::cap_glicko_rd;
+use cama_domain::rating::{MAX_RATING_SWING_PER_GAME, STREAK_MULTIPLIER_PER_GAME, cap_glicko_rd};
 use cama_domain::role_derivation::{
     DerivationFailure, FARM_PRIORITY_MINUTE, LaneStats, derive_positions,
 };
@@ -34,7 +34,6 @@ use crate::referrals::{
 
 const BULK_CHUNK_SIZE: usize = 900;
 const NEW_PLAYER_EXCLUSION_BOOST: i64 = 4;
-const DEFAULT_STREAK_MULTIPLIER_PER_GAME: f64 = 0.36;
 const DEFAULT_STREAK_THRESHOLD: i64 = 3;
 
 #[derive(Debug, Error)]
@@ -2075,6 +2074,8 @@ pub struct MatchRecord {
     pub lobby_kind: Option<String>,
     pub balancing_rating_system: String,
     pub betting_mode: String,
+    pub glicko_max_rating_swing: f64,
+    pub openskill_max_rating_swing: Option<f64>,
     /// Shuffler-assigned role per player, positionally aligned with
     /// `team1_ids`/`team2_ids`.
     ///
@@ -2107,6 +2108,8 @@ impl MatchRecord {
             lobby_kind: None,
             balancing_rating_system: "glicko".to_owned(),
             betting_mode: "pool".to_owned(),
+            glicko_max_rating_swing: MAX_RATING_SWING_PER_GAME,
+            openskill_max_rating_swing: Some(MAX_RATING_SWING_PER_GAME),
             team1_roles: Vec::new(),
             team2_roles: Vec::new(),
         }
@@ -2334,7 +2337,7 @@ pub struct StreakInsertDefaults {
 impl Default for StreakInsertDefaults {
     fn default() -> Self {
         Self {
-            multiplier_per_game: DEFAULT_STREAK_MULTIPLIER_PER_GAME,
+            multiplier_per_game: STREAK_MULTIPLIER_PER_GAME,
             threshold: DEFAULT_STREAK_THRESHOLD,
         }
     }
@@ -4142,9 +4145,10 @@ fn insert_match(
         "INSERT INTO matches (
             guild_id, team1_players, team2_players, winning_team,
             dotabuff_match_id, notes, lobby_type, lobby_kind,
-            balancing_rating_system, betting_mode, pending_match_id, match_date
+            balancing_rating_system, betting_mode, pending_match_id, match_date,
+            glicko_max_rating_swing, openskill_max_rating_swing
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                   COALESCE(?12, CURRENT_TIMESTAMP))",
+                   COALESCE(?12, CURRENT_TIMESTAMP), ?13, ?14)",
         params![
             MatchRepository::normalize_guild_id(record.guild_id),
             encode_i64_array(&record.team1_ids),
@@ -4158,6 +4162,8 @@ fn insert_match(
             record.betting_mode,
             pending_match_id,
             match_date,
+            record.glicko_max_rating_swing,
+            record.openskill_max_rating_swing,
         ],
     )?;
     Ok(transaction.last_insert_rowid())
@@ -9493,7 +9499,8 @@ mod tests {
             guild_id INTEGER NOT NULL DEFAULT 0, betting_mode TEXT DEFAULT 'pool',
             pending_match_id INTEGER, bonuses_paid INTEGER NOT NULL DEFAULT 0,
             win_reward_jc INTEGER, jc_changes TEXT,
-            lobby_kind TEXT CHECK(lobby_kind IS NULL OR lobby_kind IN ('open','lowskill')), parsed_refresh_attempts INTEGER NOT NULL DEFAULT 0
+            lobby_kind TEXT CHECK(lobby_kind IS NULL OR lobby_kind IN ('open','lowskill')), parsed_refresh_attempts INTEGER NOT NULL DEFAULT 0,
+            glicko_max_rating_swing REAL NOT NULL DEFAULT 400.0, openskill_max_rating_swing REAL
         );
         CREATE UNIQUE INDEX uq_matches_guild_pending_match ON matches(guild_id,pending_match_id) WHERE pending_match_id IS NOT NULL;
         CREATE TABLE match_gc_statistics (

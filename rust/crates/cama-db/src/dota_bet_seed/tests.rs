@@ -234,7 +234,7 @@ fn fund_daily_and_claim(
 // production.
 
 #[test]
-fn test_daily_funding_moves_exact_pair_and_preserves_monetary_stock() {
+fn test_daily_funding_issues_flat_bonuses_and_debits_only_the_reserve_contribution() {
     let fixture = MigratedFixture::new();
     fixture.fund(GUILD, 500);
     let stock_before = fixture
@@ -254,8 +254,8 @@ fn test_daily_funding_moves_exact_pair_and_preserves_monetary_stock() {
     assert_eq!(
         result.balances,
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100
+            open: 200,
+            low_skill: 200
         }
     );
     assert_eq!(
@@ -268,12 +268,12 @@ fn test_daily_funding_moves_exact_pair_and_preserves_monetary_stock() {
             .seed_stock(Some(GUILD))
             .unwrap()
             .monetary_stock(),
-        stock_before
+        stock_before + 200
     );
 }
 
 #[test]
-fn test_daily_funding_skips_both_pools_when_reserve_is_below_pair_cost() {
+fn test_daily_funding_credits_only_the_flat_bonuses_when_reserve_is_below_pair_cost() {
     let fixture = MigratedFixture::new();
     fixture.fund(GUILD, 199);
 
@@ -281,6 +281,10 @@ fn test_daily_funding_skips_both_pools_when_reserve_is_below_pair_cost() {
         .repository
         .fund_first_game_pools(Some(GUILD), "2026-08-05", 100)
         .unwrap();
+    assert_eq!(
+        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
+        199
+    );
     fixture.fund(GUILD, 399);
     let retry = fixture
         .repository
@@ -296,7 +300,10 @@ fn test_daily_funding_skips_both_pools_when_reserve_is_below_pair_cost() {
     );
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
-        FirstGamePoolBalances::default()
+        FirstGamePoolBalances {
+            open: 100,
+            low_skill: 100
+        }
     );
 }
 
@@ -324,8 +331,8 @@ fn test_daily_funding_stacks_missed_game_dates_oldest_first() {
     assert_eq!(
         result.balances,
         FirstGamePoolBalances {
-            open: 300,
-            low_skill: 300
+            open: 600,
+            low_skill: 600
         }
     );
 }
@@ -349,13 +356,16 @@ fn test_daily_funding_is_guild_scoped() {
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100
+            open: 200,
+            low_skill: 200
         }
     );
     assert_eq!(
         fixture.repository.pool_balances(Some(other)).unwrap(),
-        FirstGamePoolBalances::default()
+        FirstGamePoolBalances {
+            open: 100,
+            low_skill: 100
+        }
     );
 }
 
@@ -374,8 +384,8 @@ fn test_pool_previews_add_regular_seed_to_each_lobby_balance() {
             .first_game_pool_previews(Some(GUILD), 50, None, 0)
             .unwrap(),
         FirstGamePoolBalances {
-            open: 90,
-            low_skill: 90
+            open: 190,
+            low_skill: 190
         }
     );
 }
@@ -391,8 +401,8 @@ fn test_pool_previews_include_unprocessed_current_day_funding() {
             .first_game_pool_previews(Some(GUILD), 50, Some("2026-08-05"), 100)
             .unwrap(),
         FirstGamePoolBalances {
-            open: 150,
-            low_skill: 150
+            open: 250,
+            low_skill: 250
         }
     );
     assert_eq!(
@@ -420,8 +430,8 @@ fn test_pool_previews_do_not_repeat_processed_current_day_funding() {
             .first_game_pool_previews(Some(GUILD), 50, Some("2026-08-05"), 100)
             .unwrap(),
         FirstGamePoolBalances {
-            open: 150,
-            low_skill: 150
+            open: 250,
+            low_skill: 250
         }
     );
 }
@@ -475,8 +485,8 @@ fn test_pool_previews_keep_lobby_balances_isolated() {
             .first_game_pool_previews(Some(GUILD), 50, None, 0)
             .unwrap(),
         FirstGamePoolBalances {
-            open: 150,
-            low_skill: 150
+            open: 250,
+            low_skill: 250
         }
     );
 
@@ -494,7 +504,7 @@ fn test_pool_previews_keep_lobby_balances_isolated() {
 }
 
 #[test]
-fn test_pool_previews_return_empty_lobby_balances_for_missing_fund_row() {
+fn test_pool_previews_match_first_funding_for_a_guild_without_a_fund_row() {
     let fixture = MigratedFixture::new();
     assert_eq!(
         fixture
@@ -502,6 +512,36 @@ fn test_pool_previews_return_empty_lobby_balances_for_missing_fund_row() {
             .first_game_pool_previews(Some(GUILD), 50, None, 0)
             .unwrap(),
         FirstGamePoolBalances::default()
+    );
+    let preview = fixture
+        .repository
+        .first_game_player_pool_previews(Some(GUILD), Some("2026-08-05"), 200)
+        .unwrap();
+    assert_eq!(
+        preview,
+        FirstGamePoolBalances {
+            open: 100,
+            low_skill: 100
+        }
+    );
+    let funding = fixture
+        .repository
+        .fund_first_game_pools_and_queue_refresh(Some(GUILD), "2026-08-05", 200)
+        .unwrap();
+    assert_eq!(funding.balances, preview);
+    assert_eq!(
+        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
+        0
+    );
+    assert_eq!(
+        fixture
+            .repository
+            .pending_first_game_pool_refreshes()
+            .unwrap(),
+        [FirstGamePoolRefresh {
+            guild_id: GUILD,
+            generation: "2026-08-05".to_owned()
+        }]
     );
 }
 
@@ -526,8 +566,8 @@ fn test_pool_previews_are_guild_scoped() {
             .first_game_pool_previews(Some(GUILD), 50, None, 0)
             .unwrap(),
         FirstGamePoolBalances {
-            open: 150,
-            low_skill: 150
+            open: 250,
+            low_skill: 250
         }
     );
     assert_eq!(
@@ -536,8 +576,8 @@ fn test_pool_previews_are_guild_scoped() {
             .first_game_pool_previews(Some(other), 50, None, 0)
             .unwrap(),
         FirstGamePoolBalances {
-            open: 60,
-            low_skill: 60
+            open: 160,
+            low_skill: 160
         }
     );
 }
@@ -559,7 +599,7 @@ fn test_claims_are_once_per_game_date_and_independent_by_lobby() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-08-05", 501)
             .unwrap(),
-        100
+        200
     );
     assert_eq!(
         fixture
@@ -573,7 +613,7 @@ fn test_claims_are_once_per_game_date_and_independent_by_lobby() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::LowSkill, "2026-08-05", 503)
             .unwrap(),
-        100
+        200
     );
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
@@ -596,7 +636,7 @@ fn test_same_pending_match_reclaim_after_game_date_rollover_is_idempotent() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-08-05", 701)
             .unwrap(),
-        100
+        200
     );
 
     assert_eq!(
@@ -604,7 +644,7 @@ fn test_same_pending_match_reclaim_after_game_date_rollover_is_idempotent() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-08-06", 701)
             .unwrap(),
-        100
+        200
     );
     fixture
         .repository
@@ -615,7 +655,7 @@ fn test_same_pending_match_reclaim_after_game_date_rollover_is_idempotent() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-08-06", 702)
             .unwrap(),
-        100
+        200
     );
 }
 
@@ -634,7 +674,7 @@ fn test_next_game_date_claim_receives_newly_stacked_balance() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-08-05", 601)
             .unwrap(),
-        100
+        200
     );
 
     fixture
@@ -646,7 +686,7 @@ fn test_next_game_date_claim_receives_newly_stacked_balance() {
             .repository
             .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-08-06", 602)
             .unwrap(),
-        100
+        200
     );
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap().open,
@@ -784,13 +824,13 @@ fn test_first_pool_match_claims_stacked_seed_once_for_each_lobby() {
         .reserve_seed_atomic(Some(GUILD), 12, 50, low_first, BettingMode::Pool)
         .unwrap();
 
-    assert_eq!((open_first, open_second, low_first), (100, 0, 100));
-    assert_eq!(open_first_seed.reserved, 150);
+    assert_eq!((open_first, open_second, low_first), (200, 0, 200));
+    assert_eq!(open_first_seed.reserved, 250);
     assert_eq!(
         open_first_seed.split,
         SeedSplit {
-            radiant: 75,
-            dire: 75,
+            radiant: 125,
+            dire: 125,
             bonus: 0
         }
     );
@@ -827,10 +867,10 @@ fn test_cancelled_first_pool_match_restores_pool_and_daily_claim() {
         .reserve_seed_atomic(Some(GUILD), 21, 50, second_claim, BettingMode::Pool)
         .unwrap();
 
-    assert_eq!(abort.first_game_restored, 100);
+    assert_eq!(abort.first_game_restored, 200);
     assert_eq!(abort.returned_to_fund, 50);
-    assert_eq!(second_claim, 100);
-    assert_eq!(second.reserved, 150);
+    assert_eq!(second_claim, 200);
+    assert_eq!(second.reserved, 250);
     assert_eq!(
         fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
         50
@@ -839,7 +879,7 @@ fn test_cancelled_first_pool_match_restores_pool_and_daily_claim() {
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
             open: 0,
-            low_skill: 100
+            low_skill: 200
         }
     );
 }
@@ -860,14 +900,14 @@ fn test_claimed_first_pool_stays_in_monetary_stock_while_match_is_pending() {
         .reserve_seed_atomic(Some(GUILD), 30, 0, first_game, BettingMode::Pool)
         .unwrap();
 
-    assert_eq!(first_game, 100);
+    assert_eq!(first_game, 200);
     assert_eq!(
         fixture
             .repository
             .seed_stock(Some(GUILD))
             .unwrap()
             .monetary_stock(),
-        before
+        before + 200
     );
 }
 
@@ -896,13 +936,13 @@ fn test_settled_first_game_claim_cannot_be_restored_by_later_abort_retry() {
         .abort_seed_atomic(Some(GUILD), 40)
         .unwrap();
 
-    assert_eq!(settlement.first_game_settled, 100);
+    assert_eq!(settlement.first_game_settled, 200);
     assert_eq!(abort, SeedAbort::default());
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
             open: 0,
-            low_skill: 100
+            low_skill: 200
         }
     );
     assert_eq!(
@@ -911,7 +951,7 @@ fn test_settled_first_game_claim_cannot_be_restored_by_later_abort_retry() {
             .seed_stock(Some(GUILD))
             .unwrap()
             .monetary_stock(),
-        before
+        before + 200
     );
 }
 
@@ -953,7 +993,7 @@ fn test_settled_daily_claim_stays_consumed_after_older_match_restores_pool() {
     assert_eq!(later, 0);
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap().open,
-        100
+        200
     );
 }
 
@@ -976,13 +1016,13 @@ fn test_first_game_claim_retry_recovers_after_seed_state_persist_failure() {
     assert_eq!(
         committed,
         SeedReservation {
-            reserved: 100,
+            reserved: 200,
             split: SeedSplit {
-                radiant: 50,
-                dire: 50,
+                radiant: 100,
+                dire: 100,
                 bonus: 0
             },
-            first_game_reserved: 100
+            first_game_reserved: 200
         }
     );
     assert_eq!(reloaded, committed);
@@ -1001,7 +1041,7 @@ fn test_settlement_recovers_first_game_claim_when_seed_state_never_persisted() {
         .monetary_stock();
     assert_eq!(
         fund_daily_and_claim(&fixture, FirstGameLobby::Open, "2026-08-05", 70),
-        100
+        200
     );
 
     let settlement = fixture
@@ -1012,21 +1052,21 @@ fn test_settlement_recovers_first_game_claim_when_seed_state_never_persisted() {
     assert_eq!(
         settlement.routed,
         SeedSplit {
-            radiant: 50,
-            dire: 50,
+            radiant: 100,
+            dire: 100,
             bonus: 0
         }
     );
-    assert_eq!(settlement.returned_to_fund, 100);
+    assert_eq!(settlement.returned_to_fund, 200);
     assert_eq!(
         fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
-        100
+        200
     );
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
             open: 0,
-            low_skill: 100
+            low_skill: 200
         }
     );
     assert_eq!(
@@ -1035,7 +1075,7 @@ fn test_settlement_recovers_first_game_claim_when_seed_state_never_persisted() {
             .seed_stock(Some(GUILD))
             .unwrap()
             .monetary_stock(),
-        before
+        before + 200
     );
 }
 
@@ -1054,7 +1094,7 @@ fn test_regular_seed_persist_failure_cannot_strand_or_double_deduct() {
         .reserve_seed_atomic(Some(GUILD), 80, 50, claim, BettingMode::Pool)
         .unwrap();
 
-    assert_eq!(first.reserved, 150);
+    assert_eq!(first.reserved, 250);
     assert_eq!(retry, first);
     assert_eq!(
         fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
@@ -1072,8 +1112,8 @@ fn test_regular_seed_persist_failure_cannot_strand_or_double_deduct() {
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100
+            open: 200,
+            low_skill: 200
         }
     );
 }
@@ -1447,12 +1487,16 @@ fn stronger_seed_rows_are_guild_isolated_even_with_same_pending_id() {
 }
 
 #[test]
-fn stronger_daily_funding_catches_up_dates_and_records_unfunded_days() {
+fn stronger_daily_funding_catches_up_dates_and_records_days_without_reserve_funding() {
     let fixture = Fixture::new();
     fixture.fund(GUILD, 500);
     let first = fixture
         .repository
         .fund_first_game_pools(Some(GUILD), "2026-02-28", 100)
+        .unwrap();
+    let preview = fixture
+        .repository
+        .first_game_player_pool_previews(Some(GUILD), Some("2026-03-02"), 100)
         .unwrap();
     let catch_up = fixture
         .repository
@@ -1461,13 +1505,14 @@ fn stronger_daily_funding_catches_up_dates_and_records_unfunded_days() {
 
     assert_eq!(first.funded_dates, ["2026-02-28"]);
     assert_eq!(catch_up.processed_dates, ["2026-03-01", "2026-03-02"]);
+    assert_eq!(preview, catch_up.balances);
     assert_eq!(catch_up.funded_dates, ["2026-03-01"]);
     assert_eq!(catch_up.skipped_dates, ["2026-03-02"]);
     assert_eq!(
         catch_up.balances,
         FirstGamePoolBalances {
-            open: 200,
-            low_skill: 200
+            open: 500,
+            low_skill: 500
         }
     );
 }

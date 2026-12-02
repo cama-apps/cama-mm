@@ -19,7 +19,8 @@ use cama_domain::openskill::{
 };
 use cama_domain::rating::{
     CamaRatingSystem, LEGACY_STREAK_MULTIPLIER_PER_GAME, LEGACY_STREAK_THRESHOLD,
-    NEW_PLAYER_MMR_DISCOUNT, STREAK_MULTIPLIER_PER_GAME, STREAK_THRESHOLD,
+    MAX_RATING_SWING_PER_GAME, NEW_PLAYER_MMR_DISCOUNT, STREAK_MULTIPLIER_PER_GAME,
+    STREAK_THRESHOLD,
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
@@ -46,6 +47,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct MigrationSettings {
     pub streak_threshold: i64,
     pub new_player_mmr_discount: i32,
+    /// Glicko cap used before matches recorded both models' caps.
+    pub legacy_glicko_max_rating_swing: f64,
     pub openskill: OpenSkillConfig,
 }
 
@@ -59,6 +62,7 @@ impl Default for MigrationSettings {
         Self {
             streak_threshold: STREAK_THRESHOLD,
             new_player_mmr_discount: NEW_PLAYER_MMR_DISCOUNT,
+            legacy_glicko_max_rating_swing: 400.0,
             openskill,
         }
     }
@@ -86,6 +90,11 @@ impl MigrationSettings {
             "OPENSKILL_PERFORMANCE_STRENGTH",
             openskill.performance_strength,
         );
+        let swing_override = lookup("MAX_RATING_SWING_PER_GAME")
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|cap| cap.is_finite() && *cap >= 0.0);
+        openskill.max_rating_swing_per_game =
+            Some(swing_override.unwrap_or(MAX_RATING_SWING_PER_GAME));
         openskill.streak_threshold = streak_threshold;
         openskill.streak_multiplier_per_game = parse_env_or(
             &mut lookup,
@@ -109,6 +118,8 @@ impl MigrationSettings {
         );
         Self {
             streak_threshold,
+            legacy_glicko_max_rating_swing: swing_override
+                .unwrap_or(defaults.legacy_glicko_max_rating_swing),
             new_player_mmr_discount: parse_env_or(
                 &mut lookup,
                 "NEW_PLAYER_MMR_DISCOUNT",
@@ -1124,6 +1135,12 @@ fn run_consolidated_backfills(
     pending_migrations: &[String],
     settings: &MigrationSettings,
 ) -> Result<(), SchemaMigrationError> {
+    if pending(pending_migrations, "snapshot_match_rating_caps") {
+        transaction.execute(
+            "UPDATE matches SET glicko_max_rating_swing=?1 WHERE openskill_max_rating_swing IS NULL",
+            [settings.legacy_glicko_max_rating_swing],
+        )?;
+    }
     if pending(pending_migrations, "add_survey_receipt_checked_attempt") {
         transaction.execute_batch(
             "UPDATE survey_recipients
@@ -2293,6 +2310,7 @@ struct ReplayMatch {
     team2_players: String,
     streak_rate: Option<f64>,
     streak_threshold: Option<i64>,
+    openskill_max_rating_swing: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -2358,7 +2376,7 @@ fn load_replay_matches(transaction: &Transaction<'_>) -> Result<Vec<ReplayMatch>
                  ORDER BY rh.id LIMIT 1),
                 (SELECT rh.streak_threshold FROM rating_history rh
                  WHERE rh.guild_id=m.guild_id AND rh.match_id=m.match_id
-                 ORDER BY rh.id LIMIT 1)
+                 ORDER BY rh.id LIMIT 1), m.openskill_max_rating_swing
          FROM matches m WHERE m.winning_team IN (1,2)",
     )?;
     let mut matches = statement
@@ -2374,6 +2392,7 @@ fn load_replay_matches(transaction: &Transaction<'_>) -> Result<Vec<ReplayMatch>
                 team2_players: row.get(5)?,
                 streak_rate: row.get(6)?,
                 streak_threshold: row.get(7)?,
+                openskill_max_rating_swing: row.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2538,6 +2557,9 @@ fn replay_openskill(
     let mut recent_outcomes: BTreeMap<(i64, i64), Vec<bool>> = BTreeMap::new();
 
     for game in matches {
+        let system = system
+            .with_match_rating_cap(game.openskill_max_rating_swing)
+            .map_err(|error| SchemaMigrationError::OpenSkillReplay(error.to_string()))?;
         if let Some(guild_events) = events.get(&game.guild_id) {
             let offset = event_offsets.entry(game.guild_id).or_default();
             while *offset < guild_events.len() {

@@ -2317,13 +2317,13 @@ fn daily_player_pool_preview_excludes_queued_and_regular_betting_money() {
     let preview = repository
         .first_game_player_pool_previews(Some(GUILD), Some("2026-09-09"), 10)
         .unwrap();
-    assert_eq!(preview.open, 40);
-    assert_eq!(preview.low_skill, 30);
+    assert_eq!(preview.open, 140);
+    assert_eq!(preview.low_skill, 130);
     let combined = repository
         .first_game_pool_previews(Some(GUILD), 50, Some("2026-09-09"), 10)
         .unwrap();
-    assert_eq!(combined.open, 817);
-    assert_eq!(combined.low_skill, 807);
+    assert_eq!(combined.open, 917);
+    assert_eq!(combined.low_skill, 907);
 }
 
 #[test]

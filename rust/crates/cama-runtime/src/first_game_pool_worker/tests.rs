@@ -181,8 +181,8 @@ async fn migrated_database_wake_catches_up_missed_dates_immediately() {
     assert_eq!(
         fixture.repository().pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 300,
-            low_skill: 300
+            open: 600,
+            low_skill: 600
         }
     );
     assert_eq!(
@@ -218,8 +218,8 @@ async fn discord_failure_after_commit_is_recovered_without_double_funding() {
     assert_eq!(
         fixture.repository().pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100
+            open: 200,
+            low_skill: 200
         }
     );
     assert_eq!(
@@ -248,8 +248,8 @@ async fn discord_failure_after_commit_is_recovered_without_double_funding() {
     assert_eq!(
         fixture.repository().pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100
+            open: 200,
+            low_skill: 200
         }
     );
     assert!(
@@ -360,8 +360,8 @@ async fn cancellation_during_display_refresh_preserves_outbox_for_restart() {
     assert_eq!(
         fixture.repository().pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100,
+            open: 200,
+            low_skill: 200,
         }
     );
     assert_eq!(
@@ -398,8 +398,8 @@ async fn cancellation_during_display_refresh_preserves_outbox_for_restart() {
     assert_eq!(
         fixture.repository().pool_balances(Some(GUILD)).unwrap(),
         FirstGamePoolBalances {
-            open: 100,
-            low_skill: 100,
+            open: 200,
+            low_skill: 200,
         },
         "restart recovery must not fund the same game-date twice"
     );
