@@ -488,6 +488,17 @@ impl MatchCorrectionRepository {
                 "a correction requires persisted match participants",
             ));
         }
+        let (glicko_cap, openskill_cap) = connection.query_row(
+            "SELECT glicko_max_rating_swing, openskill_max_rating_swing
+             FROM matches WHERE guild_id=?1 AND match_id=?2",
+            params![guild_id, match_id],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, Option<f64>>(1)?)),
+        )?;
+        let mut rating_system = *rating_system;
+        rating_system.config.max_rating_swing_per_game = glicko_cap;
+        let openskill = openskill
+            .with_match_rating_cap(openskill_cap)
+            .map_err(|error| MatchCorrectionError::Rating(error.to_string()))?;
         let snapshots = self.rating_snapshots(match_id, Some(guild_id))?;
         let snapshot_by_id = snapshots
             .iter()
@@ -599,8 +610,8 @@ impl MatchCorrectionRepository {
         let radiant = build_team(&radiant_ids)?;
         let dire = build_team(&dire_ids)?;
         let rated = rate_match(
-            rating_system,
-            openskill,
+            &rating_system,
+            &openskill,
             &MatchRatingRequest {
                 radiant: &radiant,
                 dire: &dire,
@@ -2332,7 +2343,10 @@ fn run_replay(
             raw_probability,
             calibrated_probability,
         });
-        let updates = match system.update_ratings_after_match(
+        let match_system = system
+            .with_match_rating_cap(replay_match.openskill_max_rating_swing)
+            .map_err(|error| MatchCorrectionError::Rating(error.to_string()))?;
+        let updates = match match_system.update_ratings_after_match(
             &radiant,
             &dire,
             if replay_match.winning_team == MatchSide::Radiant {
@@ -2634,6 +2648,7 @@ struct ReplayMatch {
     team2_players: Option<String>,
     streak_rate: Option<f64>,
     streak_threshold: Option<i64>,
+    openskill_max_rating_swing: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -2745,7 +2760,7 @@ fn load_replay_matches(
                     FROM rating_history rh
                     WHERE rh.guild_id=m.guild_id AND rh.match_id=m.match_id
                     ORDER BY rh.id LIMIT 1
-                )
+                ), m.openskill_max_rating_swing
          FROM matches m
          WHERE m.guild_id=:guild AND m.winning_team IN (1,2) {}
          ORDER BY julianday(m.match_date) IS NULL,julianday(m.match_date),m.match_id",
@@ -2763,6 +2778,7 @@ fn load_replay_matches(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<f64>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<f64>>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2777,6 +2793,7 @@ fn load_replay_matches(
                 team2_players,
                 streak_rate,
                 streak_threshold,
+                openskill_max_rating_swing,
             )| {
                 Ok(ReplayMatch {
                     match_id,
@@ -2787,6 +2804,7 @@ fn load_replay_matches(
                     team2_players,
                     streak_rate,
                     streak_threshold,
+                    openskill_max_rating_swing,
                 })
             },
         )

@@ -2266,6 +2266,6 @@ mod tests {
         let adjustment =
             CamaRatingSystem::default().calculate_streak_multiplier(&outcomes, true, None, None);
         assert_eq!(adjustment.streak_length, 4);
-        assert!((adjustment.multiplier - 1.72).abs() < 1e-12);
+        assert!((adjustment.multiplier - 1.64).abs() < 1e-12);
     }
 }

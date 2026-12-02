@@ -14,6 +14,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::dota_bet_seed_repository::FIRST_GAME_POOL_DAILY_BONUS;
+
 /// Schema nested inside Draft finalization plan v2.
 pub const DRAFT_FINANCIAL_SETUP_PLAN_VERSION: u64 = 1;
 
@@ -1342,21 +1344,27 @@ fn simulate_daily_funding(
     let mut steps = Vec::new();
     while next <= target {
         let funded = fund.total >= pair_cost;
-        if funded {
+        let pool_credit = if funded {
             fund.total -= pair_cost;
-            fund.open = fund
-                .open
+            FIRST_GAME_POOL_DAILY_BONUS
                 .checked_add(daily_amount)
-                .ok_or(DraftFinancialSetupError::Overflow)?;
-            fund.low_skill = fund
-                .low_skill
-                .checked_add(daily_amount)
-                .ok_or(DraftFinancialSetupError::Overflow)?;
-        }
+                .ok_or(DraftFinancialSetupError::Overflow)?
+        } else {
+            FIRST_GAME_POOL_DAILY_BONUS
+        };
+        fund.open = fund
+            .open
+            .checked_add(pool_credit)
+            .ok_or(DraftFinancialSetupError::Overflow)?;
+        fund.low_skill = fund
+            .low_skill
+            .checked_add(pool_credit)
+            .ok_or(DraftFinancialSetupError::Overflow)?;
         steps.push(json!({
             "game_date": next.to_string(),
             "daily_amount": daily_amount,
             "funded": funded,
+            "pool_credit": pool_credit,
         }));
         next = next.next();
     }

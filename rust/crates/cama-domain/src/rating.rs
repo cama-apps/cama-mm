@@ -13,14 +13,14 @@ use std::hash::Hash;
 pub const CALIBRATION_RD_THRESHOLD: f64 = 100.0;
 pub const MAX_GLICKO_RD: f64 = 250.0;
 pub const INITIAL_GLICKO_RD: f64 = MAX_GLICKO_RD;
-pub const MAX_RATING_SWING_PER_GAME: f64 = 400.0;
+pub const MAX_RATING_SWING_PER_GAME: f64 = 360.0;
 pub const BASE_RATING_DELTA_MULTIPLIER: f64 = 0.98;
 pub const MAX_RD_CONTRACTION_PER_GAME: f64 = 0.059;
 pub const NEW_PLAYER_MMR_DISCOUNT: i32 = 500;
 pub const RD_DECAY_CONSTANT: f64 = 100.0;
 pub const RD_DECAY_GRACE_PERIOD_DAYS: i32 = 7;
 pub const STREAK_THRESHOLD: i64 = 3;
-pub const STREAK_MULTIPLIER_PER_GAME: f64 = 0.36;
+pub const STREAK_MULTIPLIER_PER_GAME: f64 = 0.32;
 
 pub const LEGACY_STREAK_MULTIPLIER_PER_GAME: f64 = 0.20;
 pub const LEGACY_STREAK_THRESHOLD: i64 = 3;
@@ -28,6 +28,30 @@ pub const LEGACY_STREAK_THRESHOLD: i64 = 3;
 pub const GLICKO2_SCALE: f64 = 173.7178;
 pub const GLICKO2_TAU: f64 = 0.5;
 const VOLATILITY_EPSILON: f64 = 0.000_001;
+
+/// Bound both the continuous rating change and the difference between rounded displayed ratings.
+pub(crate) fn cap_rating_update(
+    old: f64,
+    adjusted: f64,
+    cap: f64,
+    display_origin: f64,
+    display_scale: f64,
+) -> f64 {
+    let bounded = adjusted.clamp(old - cap / display_scale, old + cap / display_scale);
+    let display = |value: f64| {
+        ((value - display_origin) * display_scale)
+            .max(0.0)
+            .round_ties_even()
+    };
+    let old_display = display(old);
+    let displayed_delta = display(bounded) - old_display;
+    if displayed_delta.abs() <= cap {
+        return bounded;
+    }
+    // Near a half-point, rounding each endpoint can add one displayed point.
+    let limit = old_display + cap.floor().copysign(displayed_delta);
+    (display_origin + limit / display_scale).clamp(old.min(bounded), old.max(bounded))
+}
 
 /// Win-only gain bonus based on pre-match MMR, with exclusive upper bounds.
 pub(crate) fn low_mmr_win_multiplier(rating: f64) -> f64 {
@@ -488,14 +512,17 @@ impl CamaRatingSystem {
                 delta *= low_mmr_win_multiplier(player.rating);
             }
         }
-        delta = delta.clamp(
-            -self.config.max_rating_swing_per_game,
+        let rating = cap_rating_update(
+            player.rating,
+            player.rating + delta,
             self.config.max_rating_swing_per_game,
+            0.0,
+            1.0,
         );
 
         let contraction_floor = player.rd * (1.0 - self.config.max_rd_contraction_per_game);
         UpdatedPlayer {
-            rating: (player.rating + delta).max(0.0),
+            rating: rating.max(0.0),
             rd: player.rd.min(synthetic.rd.max(contraction_floor)),
             volatility: synthetic.volatility,
         }
@@ -1673,38 +1700,38 @@ mod tests {
     }
 
     #[test]
-    fn test_three_game_streak_returns_multiplier_1_36() {
+    fn test_three_game_streak_returns_multiplier_1_32() {
         let adjustment = streak(&[true, true], true);
         assert_eq!(adjustment.streak_length, 3);
-        assert_close(adjustment.multiplier, 1.36, 1e-12);
+        assert_close(adjustment.multiplier, 1.32, 1e-12);
     }
 
     #[test]
-    fn test_four_game_streak_returns_multiplier_1_72() {
+    fn test_four_game_streak_returns_multiplier_1_64() {
         let adjustment = streak(&[true, true, true], true);
         assert_eq!(adjustment.streak_length, 4);
-        assert_close(adjustment.multiplier, 1.72, 1e-12);
+        assert_close(adjustment.multiplier, 1.64, 1e-12);
     }
 
     #[test]
-    fn test_five_game_streak_returns_multiplier_2_08() {
+    fn test_five_game_streak_returns_multiplier_1_96() {
         let adjustment = streak(&[true, true, true, true], true);
         assert_eq!(adjustment.streak_length, 5);
-        assert_close(adjustment.multiplier, 2.08, 1e-12);
+        assert_close(adjustment.multiplier, 1.96, 1e-12);
     }
 
     #[test]
-    fn test_ten_game_streak_returns_multiplier_3_88() {
+    fn test_ten_game_streak_returns_multiplier_3_56() {
         let adjustment = streak(&[true; 9], true);
         assert_eq!(adjustment.streak_length, 10);
-        assert_close(adjustment.multiplier, 3.88, 1e-12);
+        assert_close(adjustment.multiplier, 3.56, 1e-12);
     }
 
     #[test]
     fn test_loss_streak_works_same_as_win_streak() {
         let adjustment = streak(&[false, false, false], false);
         assert_eq!(adjustment.streak_length, 4);
-        assert_close(adjustment.multiplier, 1.72, 1e-12);
+        assert_close(adjustment.multiplier, 1.64, 1e-12);
     }
 
     #[test]
@@ -1738,7 +1765,7 @@ mod tests {
     fn test_continuing_streak_from_history() {
         let adjustment = streak(&[true, true, true, false, false], true);
         assert_eq!(adjustment.streak_length, 4);
-        assert_close(adjustment.multiplier, 1.72, 1e-12);
+        assert_close(adjustment.multiplier, 1.64, 1e-12);
     }
 
     #[test]
@@ -1749,7 +1776,7 @@ mod tests {
     #[test]
     fn test_config_constants_have_expected_values() {
         assert_eq!(STREAK_THRESHOLD, 3);
-        assert_close(STREAK_MULTIPLIER_PER_GAME, 0.36, 1e-12);
+        assert_close(STREAK_MULTIPLIER_PER_GAME, 0.32, 1e-12);
     }
 
     #[test]
@@ -1773,7 +1800,7 @@ mod tests {
             Some(3),
         );
         assert_eq!(adjustment.streak_length, 3);
-        assert_close(adjustment.multiplier, 1.36, 1e-12);
+        assert_close(adjustment.multiplier, 1.32, 1e-12);
     }
 
     #[test]
@@ -1914,6 +1941,28 @@ mod tests {
     }
 
     #[test]
+    fn large_gain_at_a_rounding_boundary_stays_within_the_displayed_mmr_cap() {
+        let system = CamaRatingSystem::default();
+        let player = Player::new(101.5_f64.next_down(), 350.0, 0.06);
+        let updated = system.update_player_rating_with_modifiers(
+            player,
+            1000.0,
+            3000.0,
+            30.0,
+            1.0,
+            PlayerUpdateModifiers {
+                streak_multiplier: 3.0,
+                ..PlayerUpdateModifiers::default()
+            },
+        );
+        assert_eq!(
+            system.rating_to_display(updated.rating) - system.rating_to_display(player.rating),
+            360
+        );
+        assert!(updated.rating - player.rating <= 360.0);
+    }
+
+    #[test]
     fn test_gain_multiplier_is_applied_before_the_rating_cap() {
         let system = CamaRatingSystem::default();
         let player = Player::new(1000.0, 350.0, 0.06);
@@ -1929,10 +1978,6 @@ mod tests {
                 gain_multiplier: 1.10,
             },
         );
-        assert_close(
-            updated.rating - player.rating,
-            MAX_RATING_SWING_PER_GAME,
-            1e-12,
-        );
+        assert_close(updated.rating - player.rating, 360.0, 1e-12);
     }
 }

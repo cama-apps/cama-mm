@@ -105,7 +105,9 @@ pub struct FirstGamePoolBalances {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FundingOutcome {
     pub processed_dates: Vec<String>,
+    /// Dates on which the nonprofit contributed to both pools.
     pub funded_dates: Vec<String>,
+    /// Dates on which both pools received only the flat daily bonus.
     pub skipped_dates: Vec<String>,
     pub balances: FirstGamePoolBalances,
 }
@@ -118,6 +120,9 @@ pub struct FirstGamePoolRefresh {
     pub guild_id: i64,
     pub generation: String,
 }
+
+/// Newly issued JC per lobby pool on each processed game date.
+pub(crate) const FIRST_GAME_POOL_DAILY_BONUS: i64 = 100;
 
 const FIRST_GAME_POOL_REFRESH_KEY: &str = "first_game_pool_display_refresh";
 
@@ -196,9 +201,8 @@ impl DotaBetSeedRepository {
         }
     }
 
-    /// Process every unhandled game date through `game_date`, funding both
-    /// lobby pools or neither on each date. A failed-funds date is still
-    /// recorded, matching Python's catch-up/idempotency contract.
+    /// Credit each lobby's flat bonus once per game date, plus the configured
+    /// contribution when the nonprofit can fund both lobbies.
     pub fn fund_first_game_pools(
         &self,
         guild_id: Option<i64>,
@@ -264,6 +268,14 @@ impl DotaBetSeedRepository {
                 params![pair_cost, daily_amount, guild_id],
             )? == 1;
             transaction.execute(
+                "UPDATE nonprofit_fund
+                    SET first_game_open_pool = first_game_open_pool + ?1,
+                        first_game_lowskill_pool = first_game_lowskill_pool + ?1,
+                        updated_at = CURRENT_TIMESTAMP
+                  WHERE guild_id = ?2",
+                params![FIRST_GAME_POOL_DAILY_BONUS, guild_id],
+            )?;
+            transaction.execute(
                 "INSERT INTO first_game_pool_funding_days
                      (guild_id, game_date, daily_amount, funded)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -277,7 +289,7 @@ impl DotaBetSeedRepository {
             }
             next = next.next();
         }
-        if queue_refresh && !outcome.funded_dates.is_empty() {
+        if queue_refresh && !outcome.processed_dates.is_empty() {
             transaction.execute(
                 "INSERT INTO app_kv (guild_id, key, value)
                  VALUES (?1, ?2, ?3)
@@ -558,11 +570,11 @@ impl DotaBetSeedRepository {
         pool_balances_on_connection(&connection, guild_id)
     }
 
-    /// Return the reserve-backed amount each lobby could seed if it shuffled
+    /// Return the amount each lobby could seed if it shuffled
     /// immediately, without changing any persisted state.
     ///
     /// When a current game date and positive daily amount are supplied, the
-    /// preview simulates the same oldest-first, both-pools-or-neither catch-up
+    /// preview simulates the same oldest-first daily funding
     /// performed by [`Self::fund_first_game_pools`]. A queued next-match pot
     /// takes precedence over the regular capped seed exactly as it does during
     /// reservation.
@@ -630,9 +642,7 @@ impl DotaBetSeedRepository {
                 },
             )
             .optional()?;
-        let Some((available, queued, open, low_skill, last_processed)) = row else {
-            return Ok(FirstGamePoolBalances::default());
-        };
+        let (available, queued, open, low_skill, last_processed) = row.unwrap_or_default();
 
         let mut available = available.max(0);
         let mut previews = FirstGamePoolBalances {
@@ -649,11 +659,13 @@ impl DotaBetSeedRepository {
                 .ok_or(DotaBetSeedRepositoryError::DailyAmountOverflow)?;
             let mut next = last_processed.map_or(target, CivilDate::next);
             while next <= target {
+                let mut credit = FIRST_GAME_POOL_DAILY_BONUS;
                 if available >= pair_cost {
                     available -= pair_cost;
-                    previews.open = previews.open.saturating_add(daily_amount);
-                    previews.low_skill = previews.low_skill.saturating_add(daily_amount);
+                    credit += daily_amount;
                 }
+                previews.open = previews.open.saturating_add(credit);
+                previews.low_skill = previews.low_skill.saturating_add(credit);
                 next = next.next();
             }
         }

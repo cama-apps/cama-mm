@@ -14,7 +14,7 @@ use cama_app::opendota_http::{OpenDotaHttpBuildError, OpenDotaRuntimeServices};
 use cama_app::service_container::ServiceContainerOptions;
 use cama_app::shop_commands::SHOP_SOFT_AVOID_COST;
 use cama_db::schema_manager::MigrationSettings;
-use cama_domain::rating::MAX_GLICKO_RD;
+use cama_domain::rating::{MAX_GLICKO_RD, MAX_RATING_SWING_PER_GAME};
 
 use crate::RuntimeConfig;
 
@@ -478,7 +478,10 @@ impl ApplicationConfig {
                 low_priority_mmr_multiplier: 1.10,
                 low_priority_profit_tax_rate: p.clamped_rate("LOW_PRIORITY_PROFIT_TAX_RATE", 0.10),
                 max_debt: p.i64("MAX_DEBT", 500),
-                max_rating_swing_per_game: p.f64("MAX_RATING_SWING_PER_GAME", 400.0),
+                max_rating_swing_per_game: migration
+                    .openskill
+                    .max_rating_swing_per_game
+                    .unwrap_or(MAX_RATING_SWING_PER_GAME),
                 max_rd_contraction_per_game: p.f64("MAX_RD_CONTRACTION_PER_GAME", 0.059),
                 minigame_jc_delta_scale: p.f64("MINIGAME_JC_DELTA_SCALE", 1.0),
                 mmr_modal_retry_limit: p.i64("MMR_MODAL_RETRY_LIMIT", 3),
@@ -496,8 +499,8 @@ impl ApplicationConfig {
                 off_role_multiplier: 0.98,
                 openskill_shuffle_chance: 0.05,
                 package_deal_games_duration: p.i64("PACKAGE_DEAL_GAMES_DURATION", 10),
-                package_deal_penalty: 97.0,
-                package_deal_split_penalty: 97.0,
+                package_deal_penalty: 116.0,
+                package_deal_split_penalty: 116.0,
                 pet_hunger_decay_per_day: p.i64("PET_HUNGER_DECAY_PER_DAY", 20),
                 pingedash_cooldown_seconds: p.i64("PINGEDASH_COOLDOWN_SECONDS", 86400),
                 pingedash_cost: p.i64("PINGEDASH_COST", 10),
@@ -536,7 +539,7 @@ impl ApplicationConfig {
                 prediction_tick_size: p.i64("PREDICTION_TICK_SIZE", 1),
                 rd_decay_constant: p.f64("RD_DECAY_CONSTANT", 100.0),
                 rd_decay_grace_period_days: p.i64("RD_DECAY_GRACE_PERIOD_DAYS", 7),
-                rd_priority_weight: 0.2,
+                rd_priority_weight: 0.22,
                 recalibration_cooldown_seconds: p.i64("RECALIBRATION_COOLDOWN_SECONDS", 7776000),
                 recalibration_initial_rd: p
                     .f64("RECALIBRATION_INITIAL_RD", MAX_GLICKO_RD)
@@ -551,7 +554,7 @@ impl ApplicationConfig {
                 shop_package_deal_rating_divisor: p.f64("SHOP_PACKAGE_DEAL_RATING_DIVISOR", 10.0),
                 shop_recalibrate_cost: p.i64("SHOP_RECALIBRATE_COST", 300),
                 shop_soft_avoid_cost: p.i64("SHOP_SOFT_AVOID_COST", SHOP_SOFT_AVOID_COST),
-                soft_avoid_penalty: 160.0,
+                soft_avoid_penalty: 180.0,
                 streak_multiplier_per_game: migration.openskill.streak_multiplier_per_game,
                 streak_threshold: migration.streak_threshold,
                 streaming_bonus: p.i64("STREAMING_BONUS", 1),
@@ -569,7 +572,7 @@ impl ApplicationConfig {
                 white_bankrupt_stipend: p.i64("WHITE_BANKRUPT_STIPEND", 5),
                 wrapped_min_bets: p.i64("WRAPPED_MIN_BETS", 3),
                 wrapped_min_games: p.i64("WRAPPED_MIN_GAMES", 3),
-                recent_match_penalty_weight: 340.0,
+                recent_match_penalty_weight: 370.0,
                 rating_spread_multiplier: 0.22,
                 pingedkevin_cost: p.i64("PINGEDASH_COST", 10),
                 pingedkevin_cooldown_seconds: p.i64("PINGEDASH_COOLDOWN_SECONDS", 86_400),
@@ -795,7 +798,7 @@ mod tests {
         assert_eq!(config.values.auto_spectator_bet_percentage, 0.01);
         assert_eq!(config.values.auto_spectator_bet_top_percentage, 0.02);
         assert_eq!(config.values.pingedash_cost, 10);
-        assert_eq!(config.values.recent_match_penalty_weight, 340.0);
+        assert_eq!(config.values.recent_match_penalty_weight, 370.0);
         assert_eq!(config.values.enrichment_history_limit, 500);
         assert_eq!(config.values.enrichment_refresh_interval_ms, 1_250);
         assert_eq!(60_000 / config.values.enrichment_refresh_interval_ms, 48);
@@ -878,9 +881,9 @@ mod tests {
         assert_eq!(config.values.new_player_exclusion_boost, 4);
         assert_eq!(config.values.off_role_flat_value_penalty, 65.0);
         assert_eq!(config.values.off_role_flat_penalty, 890.0);
-        assert_eq!(config.values.soft_avoid_penalty, 160.0);
-        assert_eq!(config.values.package_deal_penalty, 97.0);
-        assert_eq!(config.values.package_deal_split_penalty, 97.0);
+        assert_eq!(config.values.soft_avoid_penalty, 180.0);
+        assert_eq!(config.values.package_deal_penalty, 116.0);
+        assert_eq!(config.values.package_deal_split_penalty, 116.0);
         assert_eq!(config.values.rating_spread_multiplier, 0.22);
     }
 
@@ -1029,7 +1032,7 @@ mod tests {
         assert_eq!(config.values.low_priority_mmr_multiplier, 1.10);
         assert_eq!(config.values.off_role_multiplier, 0.98);
         assert_eq!(config.values.openskill_shuffle_chance, 0.05);
-        assert_eq!(config.values.rd_priority_weight, 0.2);
+        assert_eq!(config.values.rd_priority_weight, 0.22);
     }
 
     #[test]

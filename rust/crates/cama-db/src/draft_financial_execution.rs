@@ -631,8 +631,15 @@ fn apply_seed(
                 "first-game funding day changed after financial planning",
             );
         }
-        if funded {
-            let pair_cost = daily_amount
+        let contribution = if funded { daily_amount } else { 0 };
+        // Plans frozen before the flat bonus include only the nonprofit contribution.
+        let pool_credit = if step.contains_key("pool_credit") {
+            integer(step, "pool_credit")?
+        } else {
+            contribution
+        };
+        if pool_credit > 0 {
+            let pair_cost = contribution
                 .checked_mul(2)
                 .ok_or_else(|| invalid("seed daily pair cost overflowed"))?;
             set_ledger_context(
@@ -641,7 +648,7 @@ fn apply_seed(
                 "game_date",
                 game_date,
                 "daily Open and Lowskill first-game pool funding",
-                json!({"daily_amount": daily_amount, "pair_cost": pair_cost}),
+                json!({"daily_amount": daily_amount, "pair_cost": pair_cost, "pool_credit": pool_credit}),
             )?;
             let changed = transaction.execute(
                 "UPDATE nonprofit_fund
@@ -649,8 +656,8 @@ fn apply_seed(
                         first_game_open_pool=first_game_open_pool+?2,
                         first_game_lowskill_pool=first_game_lowskill_pool+?2,
                         updated_at=CURRENT_TIMESTAMP
-                  WHERE guild_id=?3 AND total_collected>=?1",
-                params![pair_cost, daily_amount, identity.guild_id],
+                  WHERE guild_id=?3 AND (?1=0 OR total_collected>=?1)",
+                params![pair_cost, pool_credit, identity.guild_id],
             )?;
             clear_ledger_context(transaction)?;
             if changed != 1 {
@@ -2079,6 +2086,70 @@ mod tests {
             ),
             5
         );
+    }
+
+    #[test]
+    fn draft_daily_pool_credits_match_the_frozen_plan_across_a_reserve_shortfall() {
+        for (legacy, expected_pool) in [(false, 250), (true, 50)] {
+            let file = FinancialTestDatabase::Fast(fast_migrated_database());
+            insert_players_and_financial_state(file.path(), false);
+            let connection = Connection::open(file.path()).expect("open daily funding fixture");
+            connection
+                .execute_batch(
+                    "INSERT INTO nonprofit_fund(guild_id,total_collected)
+                         VALUES (42,105);
+                     INSERT INTO first_game_pool_funding_days(guild_id,game_date,daily_amount,funded)
+                         VALUES (42,'2026-08-12',50,0);",
+                )
+                .expect("seed two unprocessed days and reserve for one pair");
+            let mut financial = policy(false);
+            financial.first_game_daily_amount = 50;
+            let fixture = link_prepared_fixture(file, pending_payload(), financial);
+            if legacy {
+                // A job frozen before flat bonuses records only the reserve-backed day.
+                let raw: String = connection
+                    .query_row("SELECT plan_json FROM draft_finalization_jobs", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("read frozen plan");
+                let mut plan: Value = serde_json::from_str(&raw).expect("decode frozen plan");
+                let seed = &mut plan["financial_setup"]["effects"][0]["intended"];
+                for step in seed["funding_steps"].as_array_mut().expect("funding steps") {
+                    step.as_object_mut()
+                        .expect("daily step")
+                        .remove("pool_credit");
+                }
+                seed["first_game_reserved"] = json!(50);
+                seed["reserved"] = json!(50);
+                seed["radiant"] = json!(25);
+                seed["dire"] = json!(25);
+                connection
+                    .execute(
+                        "UPDATE draft_finalization_jobs SET plan_json=?1",
+                        [plan.to_string()],
+                    )
+                    .expect("restore historical plan");
+            }
+            fixture
+                .repository
+                .run_leased_financial_setup(
+                    &fixture.completion_key,
+                    fixture.claimed_revision,
+                    "worker-a",
+                    LEASE_NOW + 1,
+                )
+                .expect("execute frozen daily funding");
+            let balances: (i64, i64, i64, i64) = connection
+                .query_row(
+                    "SELECT f.total_collected,f.first_game_open_pool,f.first_game_lowskill_pool,c.amount
+                       FROM nonprofit_fund f JOIN first_game_pool_claims c USING (guild_id)
+                      WHERE f.guild_id=42 AND c.lobby_kind='open'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("read reserve, outstanding pools and claimed bonus");
+            assert_eq!(balances, (5, 0, expected_pool, expected_pool));
+        }
     }
 
     #[test]

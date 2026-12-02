@@ -4870,6 +4870,58 @@ fn record_match_updates_every_rating_and_last_match_date_without_extra_decay() {
 }
 
 #[test]
+fn recording_caps_both_rating_systems_in_displayed_mmr() {
+    let config = ApplicationConfig::from_lookup(|key| match key {
+        "DISCORD_BOT_TOKEN" => Some("test-token".into()),
+        "MAX_RATING_SWING_PER_GAME" => Some("10".into()),
+        _ => None,
+    })
+    .unwrap();
+    let fixture = MatchRuntimeFixture::new_with_config_and_discord(
+        config,
+        Arc::new(PublicationDiscord::default()),
+    );
+    let pending = fixture.pending(unix_seconds() + 120);
+    let connection = Connection::open(fixture.database.path()).unwrap();
+    // Start both teams above the OpenSkill display floor so losses remain visible.
+    connection
+        .execute("UPDATE players SET os_mu=55.0 WHERE guild_id=?1", [GUILD])
+        .unwrap();
+    let handler = &fixture.provider.handler;
+    let recorded = handler
+        .record_match_blocking(&pending, "radiant", None)
+        .unwrap();
+    let caps: (f64, Option<f64>) = connection
+        .query_row(
+            "SELECT glicko_max_rating_swing, openskill_max_rating_swing
+               FROM matches WHERE guild_id=?1 AND match_id=?2",
+            params![GUILD, recorded.match_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(caps, (10.0, Some(10.0)));
+    for (team, delta) in [
+        (&pending.state.radiant_team_ids, 10),
+        (&pending.state.dire_team_ids, -10),
+    ] {
+        for id in team {
+            let (rating, mu): (f64, f64) = connection
+                .query_row(
+                    "SELECT glicko_rating,os_mu FROM players WHERE guild_id=?1 AND discord_id=?2",
+                    params![GUILD, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(rating - 1500.0, f64::from(delta));
+            assert_eq!(
+                handler.openskill.mu_to_display(mu) - handler.openskill.mu_to_display(55.0),
+                delta
+            );
+        }
+    }
+}
+
+#[test]
 fn test_final_low_priority_win_boosts_both_rating_gains_before_release() {
     let fixture = MatchRuntimeFixture::new();
     let (pending, target, peer) = fixture.final_low_priority_pending();

@@ -415,11 +415,11 @@ mod tests {
         };
 
         assert_eq!(flex.overall_role_record(), RoleRecord::new(22, 22));
-        assert!((flex.role_factor_for("1") - 1.025).abs() < 1e-9);
-        assert!((flex.role_factor_for("2") - 0.975).abs() < 1e-9);
+        assert!((flex.role_factor_for("1") - 1.0375).abs() < 1e-9);
+        assert!((flex.role_factor_for("2") - 0.9625).abs() < 1e-9);
         assert_eq!(flex.role_factor_for("3"), 1.0);
-        assert!((flex.role_adjusted_value("1", true, false, false) - 2_050.0).abs() < 1e-9);
-        assert!((flex.role_adjusted_value("2", true, false, false) - 1_950.0).abs() < 1e-9);
+        assert!((flex.role_adjusted_value("1", true, false, false) - 2_075.0).abs() < 1e-9);
+        assert!((flex.role_adjusted_value("2", true, false, false) - 1_925.0).abs() < 1e-9);
     }
 
     #[test]

@@ -123,7 +123,10 @@ async fn seed_failure_compensates_pending_and_first_game_claim() {
         .unwrap();
     assert_eq!(claims, 0);
     let funds:i64=connection.query_row("SELECT total_collected+first_game_open_pool+first_game_lowskill_pool FROM nonprofit_fund WHERE guild_id=?1",[GUILD],|r|r.get(0)).unwrap();
-    assert_eq!(funds, 1000);
+    assert_eq!(
+        funds, 1200,
+        "compensation preserves both daily 100 JC grants"
+    );
     let exclusions: i64 = connection
         .query_row(
             "SELECT SUM(exclusion_count) FROM players WHERE guild_id=?1",

@@ -701,7 +701,7 @@ mod tests {
         // too, which the old off-role-only multiplier never did.
         use crate::role_performance::RoleRecord;
         // 20-0 on carry against 0-20 on mid: 50 points above their overall
-        // form at half weight, a factor of 1.05.
+        // form at half weight, a factor of 1.075.
         let mut proven = player("P1", 2_000, &["1"]);
         proven.role_records = [
             ("1".to_owned(), RoleRecord::new(20, 0)),
@@ -733,7 +733,7 @@ mod tests {
             build(proven)
                 .get_team_value(false, 1.0, false, false)
                 .expect("roles are assigned"),
-            2_100.0
+            2_150.0
         );
         assert_eq!(
             build(unproven)
@@ -754,7 +754,7 @@ mod tests {
         // The record that matters is the one for the role being assigned, so
         // moving the same player to another position changes their value.
         // 20-0 on carry and 0-20 on mid, beside even records elsewhere, leave
-        // the overall record at 50%: carry is worth 1.05 and mid 0.95.
+        // the overall record at 50%: carry is worth 1.075 and mid 0.925.
         let mut versatile = player("P1", 1_000, &["1", "2"]);
         versatile.role_records.insert(
             "1".to_owned(),
@@ -779,14 +779,14 @@ mod tests {
         let (_, as_carry) = team
             .get_player_by_role_with_off_role_value_penalty("1", false, 1.0, false, false, 0.0)
             .expect("roles are assigned");
-        assert_eq!(as_carry, 1_050.0);
+        assert_eq!(as_carry, 1_075.0);
 
         let mut swapped = team.clone();
         swapped.role_assignments = Some(["2", "1", "3", "4", "5"].map(str::to_owned).to_vec());
         let (_, as_mid) = swapped
             .get_player_by_role_with_off_role_value_penalty("2", false, 1.0, false, false, 0.0)
             .expect("roles are assigned");
-        assert_eq!(as_mid, 950.0);
+        assert_eq!(as_mid, 925.0);
     }
 
     #[test]

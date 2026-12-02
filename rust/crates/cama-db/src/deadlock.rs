@@ -684,6 +684,7 @@ impl DeadlockRepository {
         let team2: Vec<_> = current.team2.iter().map(to_player).collect();
         let system = CamaOpenSkillSystem::with_config(OpenSkillConfig {
             low_mmr_win_bonus: false,
+            max_rating_swing_per_game: None,
             ..OpenSkillConfig::default()
         })
         .map_err(|e| invalid(e.to_string()))?;

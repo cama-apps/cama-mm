@@ -38,11 +38,11 @@ fn test_role_won_as_often_as_overall_is_neutral() {
 #[test]
 fn test_role_above_own_form_is_scaled_up_and_below_is_scaled_down() {
     // 15-5 and 5-15 make an overall 50%, a gap of 25 points each way. Twenty
-    // games carry half weight, so the factor moves 0.2 * 0.25 * 0.5.
+    // games carry half weight, so the factor moves 0.3 * 0.25 * 0.5.
     let best = RoleRecord::new(15, 5);
     let worst = RoleRecord::new(5, 15);
-    approx(factor_for_first(&[best, worst]), 1.025);
-    approx(factor_for_first(&[worst, best]), 0.975);
+    approx(factor_for_first(&[best, worst]), 1.0375);
+    approx(factor_for_first(&[worst, best]), 0.9625);
 }
 
 #[test]
@@ -61,15 +61,15 @@ fn test_deeper_sample_moves_the_factor_further_for_the_same_gap() {
     // The same 25-point gap at 20, 60, and 180 games: weights 1/2, 3/4, 9/10.
     approx(
         factor_for_first(&[RoleRecord::new(15, 5), RoleRecord::new(5, 15)]),
-        1.025,
-    );
-    approx(
-        factor_for_first(&[RoleRecord::new(45, 15), RoleRecord::new(15, 45)]),
         1.0375,
     );
     approx(
+        factor_for_first(&[RoleRecord::new(45, 15), RoleRecord::new(15, 45)]),
+        1.05625,
+    );
+    approx(
         factor_for_first(&[RoleRecord::new(135, 45), RoleRecord::new(45, 135)]),
-        1.045,
+        1.0675,
     );
 }
 
@@ -92,11 +92,11 @@ fn test_below_ten_games_leaves_the_rating_untouched_regardless_of_winrate() {
 #[test]
 fn test_exactly_ten_games_is_enough_sample() {
     // Ten games is the documented threshold. 10-0 beside 0-10 is a 50-point
-    // gap at a third of full weight: 0.2 * 0.5 * (10 / 30).
+    // gap at a third of full weight: 0.3 * 0.5 * (10 / 30).
     let unbeaten = RoleRecord::new(10, 0);
     let winless = RoleRecord::new(0, 10);
-    approx(factor_for_first(&[unbeaten, winless]), 1.0 + 0.1 / 3.0);
-    approx(factor_for_first(&[winless, unbeaten]), 1.0 - 0.1 / 3.0);
+    approx(factor_for_first(&[unbeaten, winless]), 1.0 + 0.15 / 3.0);
+    approx(factor_for_first(&[winless, unbeaten]), 1.0 - 0.15 / 3.0);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn test_thin_roles_still_count_toward_overall_form() {
     let thin = RoleRecord::new(0, 9);
     approx(
         factor_for_first(&[deep, thin]),
-        1.0 + 0.2 * (9.0 / 29.0) * 0.5,
+        1.0 + 0.3 * (9.0 / 29.0) * 0.5,
     );
     approx(factor_for_first(&[thin, deep]), 1.0);
 }
@@ -125,15 +125,15 @@ fn test_mid_specialist_who_climbed_is_valued_near_their_rating() {
     assert_eq!(overall, RoleRecord::new(77, 39));
 
     let mid_factor = role_factor(mid, overall);
-    assert!((mid_factor - 1.0064).abs() < 1e-4, "mid was {mid_factor}");
+    assert!((mid_factor - 1.0096).abs() < 1e-4, "mid was {mid_factor}");
     let carry_factor = role_factor(carry, overall);
     assert!(
-        (carry_factor - 0.9958).abs() < 1e-4,
+        (carry_factor - 0.9937).abs() < 1e-4,
         "carry was {carry_factor}"
     );
     let offlane_factor = role_factor(offlane, overall);
     assert!(
-        (offlane_factor - 0.9852).abs() < 1e-4,
+        (offlane_factor - 0.9777).abs() < 1e-4,
         "offlane was {offlane_factor}"
     );
 }
@@ -162,7 +162,7 @@ fn test_factor_always_stays_inside_the_documented_band() {
 #[test]
 fn test_extreme_gap_is_held_at_the_band_edges() {
     // A deep role lost every time by a player who wins everything else, and
-    // the reverse: the raw scale would pass 0.9 and 1.1, the band does not.
+    // the reverse: the raw scale would pass 0.85 and 1.15, the band does not.
     let winless = RoleRecord::new(0, 1_000);
     let unbeaten = RoleRecord::new(1_000, 0);
     approx(

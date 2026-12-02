@@ -146,10 +146,11 @@ impl FirstGamePoolWorker {
             }
             match self.fund_guild(guild_id, game_date.clone()).await {
                 Ok(outcome) => {
-                    if !outcome.funded_dates.is_empty() {
+                    if !outcome.processed_dates.is_empty() {
                         info!(
                             guild_id,
-                            ?outcome.funded_dates,
+                            ?outcome.processed_dates,
+                            reserve_funded_dates = ?outcome.funded_dates,
                             open_pool = outcome.balances.open,
                             low_skill_pool = outcome.balances.low_skill,
                             "funded first-game betting pools"

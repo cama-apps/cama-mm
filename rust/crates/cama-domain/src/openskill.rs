@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
 
-use crate::rating::low_mmr_win_multiplier;
+use crate::rating::{
+    MAX_RATING_SWING_PER_GAME, STREAK_MULTIPLIER_PER_GAME, cap_rating_update,
+    low_mmr_win_multiplier,
+};
 
 /// Version stamped beside every persisted OpenSkill rating. Bump it together
 /// with the replay migration that rewrites stored ratings for a new algorithm.
@@ -110,6 +113,8 @@ pub struct OpenSkillConfig {
     pub streak_threshold: i64,
     pub streak_multiplier_per_game: f64,
     pub low_priority_gain_multiplier: f64,
+    /// Maximum change in displayed MMR after bonuses. Historical games can be uncapped.
+    pub max_rating_swing_per_game: Option<f64>,
     /// Dota win bonus; disabled for other games sharing the rating model.
     pub low_mmr_win_bonus: bool,
     pub sigma_decay_grace_period_days: i64,
@@ -125,8 +130,9 @@ impl Default for OpenSkillConfig {
             calibration_threshold: 4.0,
             performance_strength: 0.10,
             streak_threshold: 3,
-            streak_multiplier_per_game: 0.36,
+            streak_multiplier_per_game: STREAK_MULTIPLIER_PER_GAME,
             low_priority_gain_multiplier: 1.10,
+            max_rating_swing_per_game: Some(MAX_RATING_SWING_PER_GAME),
             low_mmr_win_bonus: true,
             sigma_decay_grace_period_days: 7,
             sigma_decay_per_week: 2.0,
@@ -156,6 +162,7 @@ impl OpenSkillConfig {
                 "\"limit_sigma\":false,",
                 "\"low_mmr_win_policy\":\"{}\",",
                 "\"low_priority_gain_multiplier\":{},",
+                "{}",
                 "\"mu\":{},",
                 "\"openskill_package\":\"{}\",",
                 "\"performance_strength\":{},",
@@ -182,6 +189,10 @@ impl OpenSkillConfig {
                 "disabled"
             },
             python_json_number(self.low_priority_gain_multiplier),
+            self.max_rating_swing_per_game
+                .map_or_else(String::new, |cap| {
+                    format!("\"max_rating_swing_per_game\":{},", python_json_number(cap))
+                }),
             python_json_number(CamaOpenSkillSystem::DEFAULT_MU),
             CamaOpenSkillSystem::OPENSKILL_PACKAGE_VERSION,
             python_json_number(self.performance_strength),
@@ -213,6 +224,8 @@ pub enum OpenSkillError {
     InvalidPerformanceStrength(f64),
     NegativeSigmaDecay(f64),
     InvalidProbabilityTemperature(f64),
+    InvalidRatingSwing(f64),
+    InvalidDisplayScale(f64),
     InvalidWinningTeam(u8),
     EmptyTeam,
     DuplicatePlayerId(u64),
@@ -237,6 +250,18 @@ impl fmt::Display for OpenSkillError {
                 formatter,
                 "OpenSkill probability temperature must be positive, got {value}"
             ),
+            Self::InvalidRatingSwing(value) => {
+                write!(
+                    formatter,
+                    "maximum rating swing must be finite and nonnegative, got {value}"
+                )
+            }
+            Self::InvalidDisplayScale(value) => {
+                write!(
+                    formatter,
+                    "display scale must be finite and positive, got {value}"
+                )
+            }
             Self::InvalidWinningTeam(value) => {
                 write!(formatter, "winning team must be 1 or 2, got {value}")
             }
@@ -302,12 +327,28 @@ impl CamaOpenSkillSystem {
                 config.sigma_decay_per_week,
             ));
         }
+        if let Some(cap) = config.max_rating_swing_per_game {
+            if !cap.is_finite() || cap < 0.0 {
+                return Err(OpenSkillError::InvalidRatingSwing(cap));
+            }
+            if !config.display_scale.is_finite() || config.display_scale <= 0.0 {
+                return Err(OpenSkillError::InvalidDisplayScale(config.display_scale));
+            }
+        }
         Ok(Self { config })
     }
 
     #[must_use]
     pub const fn config(&self) -> &OpenSkillConfig {
         &self.config
+    }
+
+    /// Restore the recorded cap while retaining the rest of the configured model.
+    pub fn with_match_rating_cap(&self, cap: Option<f64>) -> Result<Self, OpenSkillError> {
+        Self::with_config(OpenSkillConfig {
+            max_rating_swing_per_game: cap,
+            ..self.config.clone()
+        })
     }
 
     /// OpenSkill's default `(1, 2)` weight expansion is intentionally disabled.
@@ -392,6 +433,29 @@ impl CamaOpenSkillSystem {
         display.round_ties_even() as i32
     }
 
+    fn apply_overlays(&self, old_mu: f64, native_mu: f64, streak: f64, gain: f64) -> f64 {
+        let streaked = if streak == 1.0 {
+            native_mu
+        } else {
+            old_mu + (native_mu - old_mu) * streak
+        };
+        let adjusted = if gain == 1.0 || streaked <= old_mu {
+            streaked
+        } else {
+            old_mu + (streaked - old_mu) * gain
+        };
+        let Some(cap) = self.config.max_rating_swing_per_game else {
+            return adjusted;
+        };
+        cap_rating_update(
+            old_mu,
+            adjusted,
+            cap,
+            self.config.display_origin,
+            self.config.display_scale,
+        )
+    }
+
     /// Update both teams through the weighted native posterior.
     pub fn update_ratings_after_match(
         &self,
@@ -447,7 +511,7 @@ impl CamaOpenSkillSystem {
             } else {
                 1.0
             };
-            let mu = apply_overlays(
+            let mu = self.apply_overlays(
                 old_mu,
                 native.mu,
                 streak_multipliers.get(&player.id).copied().unwrap_or(1.0),
@@ -468,7 +532,7 @@ impl CamaOpenSkillSystem {
             } else {
                 1.0
             };
-            let mu = apply_overlays(
+            let mu = self.apply_overlays(
                 old_mu,
                 native.mu,
                 streak_multipliers.get(&player.id).copied().unwrap_or(1.0),
@@ -718,19 +782,6 @@ fn update_team(
             )
         })
         .collect()
-}
-
-fn apply_overlays(old_mu: f64, native_mu: f64, streak: f64, gain: f64) -> f64 {
-    let streaked = if streak == 1.0 {
-        native_mu
-    } else {
-        old_mu + (native_mu - old_mu) * streak
-    };
-    if gain == 1.0 || streaked <= old_mu {
-        streaked
-    } else {
-        old_mu + (streaked - old_mu) * gain
-    }
 }
 
 fn validate_player_ids(
@@ -1176,6 +1227,63 @@ mod tests {
     }
 
     #[test]
+    fn rating_cap_applies_after_overlays_to_both_sides_at_the_configured_display_scale() {
+        for scale in [50.0, 100.0] {
+            let system = CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                display_scale: scale,
+                ..OpenSkillConfig::default()
+            })
+            .unwrap();
+            let legacy = system.with_match_rating_cap(None).unwrap();
+            let start = 45.0;
+            let team1 = [weighted(1, start, 8.0, 20.0)];
+            let team2 = [weighted(2, start, 8.0, 15.0)];
+            let streaks = BTreeMap::from([(1, 10.0), (2, 10.0)]);
+            let gains = BTreeMap::from([(1, 1.10), (2, 1.10)]);
+            for winner in [WinningTeam::Team1, WinningTeam::Team2] {
+                let updates = |model: &CamaOpenSkillSystem| {
+                    model
+                        .update_ratings_after_match(&team1, &team2, winner, &streaks, &gains)
+                        .unwrap()
+                };
+                let capped = updates(&system);
+                let uncapped = updates(&legacy);
+                for id in [1, 2] {
+                    let original_delta = (uncapped[&id].rating.mu - start) * scale;
+                    assert!(original_delta.abs() > 360.0);
+                    close(
+                        (capped[&id].rating.mu - start) * scale,
+                        360.0_f64.copysign(original_delta),
+                        1e-10,
+                    );
+                    assert_eq!(capped[&id].rating.sigma, uncapped[&id].rating.sigma);
+                    assert_eq!(
+                        capped[&id].contribution_weight,
+                        uncapped[&id].contribution_weight
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rating_cap_respects_rounded_display_points_and_preserves_subzero_skill() {
+        let system = CamaOpenSkillSystem::new();
+        for (old, native, expected_delta) in [(25.11, 75.0, 360), (35.47, 0.0, -360)] {
+            let new = system.apply_overlays(old, native, 1.0, 1.0);
+            assert_eq!(
+                system.mu_to_display(new) - system.mu_to_display(old),
+                expected_delta
+            );
+            assert!((new - old).abs() <= 7.2 + 1e-12);
+        }
+        let below_origin = system.apply_overlays(24.0, 0.0, 1.0, 1.0);
+        close(below_origin, 16.8, 1e-12);
+        assert_eq!(system.mu_to_display(below_origin), 0);
+        assert_eq!(system.apply_overlays(30.0, 31.25, 1.0, 1.0), 31.25);
+    }
+
+    #[test]
     fn test_uncertain_upset_is_not_capped_at_two_mu() {
         let system = CamaOpenSkillSystem::new();
         let result = system
@@ -1481,6 +1589,24 @@ mod tests {
     }
 
     #[test]
+    fn algorithm_fingerprint_supports_uncapped_historical_matches() {
+        let historical = OpenSkillConfig {
+            max_rating_swing_per_game: None,
+            streak_multiplier_per_game: 0.36,
+            ..OpenSkillConfig::default()
+        };
+        assert_eq!(historical.algorithm_fingerprint(), "2cbce22ae3a3ded5");
+        let capped = OpenSkillConfig {
+            max_rating_swing_per_game: Some(360.0),
+            ..historical.clone()
+        };
+        assert_ne!(
+            historical.algorithm_fingerprint(),
+            capped.algorithm_fingerprint()
+        );
+    }
+
+    #[test]
     fn test_algorithm_fingerprint_includes_positive_gain_configuration() {
         let original = CamaOpenSkillSystem::new();
         assert!(
@@ -1519,7 +1645,7 @@ mod tests {
     #[test]
     fn default_algorithm_fingerprint_includes_low_mmr_win_policy() {
         let system = CamaOpenSkillSystem::new();
-        assert_eq!(system.algorithm_fingerprint(), "2cbce22ae3a3ded5");
+        assert_eq!(system.algorithm_fingerprint(), "2a820e271f0e02cd");
     }
 
     #[test]
@@ -1540,7 +1666,7 @@ mod tests {
         );
         assert_eq!(
             OpenSkillConfig::default().algorithm_fingerprint(),
-            "2cbce22ae3a3ded5"
+            "2a820e271f0e02cd"
         );
     }
 
