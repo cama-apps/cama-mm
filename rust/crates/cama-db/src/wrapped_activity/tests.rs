@@ -306,7 +306,8 @@ fn pet_year_covers_pets_alive_during_the_year() {
                     (2,{ME},{GUILD},'Gone Before','any',{LAST_YEAR},{LAST_YEAR},0,0,0,99,0,{LAST_YEAR},'starvation'),
                     (3,{ME},{GUILD},'Sir Fluff','any',{MARCH},{MARCH},0,0,0,12,1,NULL,NULL),
                     (4,{ME},{OTHER_GUILD},'Elsewhere','any',{MARCH},{MARCH},0,0,0,50,1,NULL,NULL),
-                    (5,{FRIEND},{GUILD},'Rex','any',{MARCH},{MARCH},0,0,0,80,1,NULL,NULL);
+                    (5,{FRIEND},{GUILD},'Rex','any',{MARCH},{MARCH},0,0,0,80,1,NULL,NULL),
+                    (6,{ME},{GUILD},'Next Year','any',{MARCH},{MARCH},0,0,0,1,0,{end},'starvation');
              INSERT INTO pet_brawls(guild_id,channel_id,challenger_id,recipient_id,challenger_pet_id,
                   status,created_at,expires_at,resolved_at,winner_id)
              VALUES ({GUILD},1,{ME},{FRIEND},3,'done',{MARCH},{MARCH},{MARCH},{ME}),
@@ -322,7 +323,8 @@ fn pet_year_covers_pets_alive_during_the_year() {
                     ({GUILD},'player',{ME},15,60,75,'pet',{MARCH}),
                     ({GUILD},'player',{ME},-9,75,66,'bet',{MARCH}),
                     ({GUILD},'player',{ME},-7,66,59,'pet',{LAST_YEAR}),
-                    ({GUILD},'player',{FRIEND},-10,50,40,'pet',{MARCH});"
+                    ({GUILD},'player',{FRIEND},-10,50,40,'pet',{MARCH});",
+            end = YEAR.end,
         ))
         .unwrap();
     let year = f.repository.pet_year(GUILD, ME, YEAR).unwrap();
@@ -331,10 +333,15 @@ fn pet_year_covers_pets_alive_during_the_year() {
             .iter()
             .map(|pet| pet.name.as_str())
             .collect::<Vec<_>>(),
-        ["Old Timer", "Sir Fluff"]
+        ["Old Timer", "Sir Fluff", "Next Year"]
     );
-    assert_eq!(year.lifetime_meals(), 42);
+    assert_eq!(year.lifetime_meals(), 43);
     assert_eq!(year.losses().len(), 1);
+    assert_eq!(year.losses()[0].name, "Old Timer");
+    assert_eq!(
+        (year.pets[2].died_at, &year.pets[2].death_cause),
+        (None, &None)
+    );
     assert!(year.pets[1].is_active);
     assert_eq!(year.jc_spent, 40);
     assert_eq!(

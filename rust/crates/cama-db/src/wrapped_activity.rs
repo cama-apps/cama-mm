@@ -242,7 +242,9 @@ impl WrappedActivityRepository {
         let alive_during = "adopted_at < ?4 AND (died_at IS NULL OR died_at >= ?3)";
         let pets = connection
             .prepare(&format!(
-                "SELECT pet_id, name, species, adopted_at, died_at, death_cause,
+                "SELECT pet_id, name, species, adopted_at,
+                        CASE WHEN died_at < ?4 THEN died_at END,
+                        CASE WHEN died_at < ?4 THEN death_cause END,
                         times_fed, is_active
                    FROM pets
                   WHERE guild_id = ?1 AND discord_id = ?2 AND {alive_during}

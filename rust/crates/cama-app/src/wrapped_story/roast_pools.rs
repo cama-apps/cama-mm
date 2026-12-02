@@ -30,22 +30,49 @@ pub struct Beat {
     pub punch: &'static str,
 }
 
-/// How a card lands its punchline. Mirrors `wrapped_media::WrappedPunch`,
-/// which this crate cannot depend on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How a two-beat card lands its punchline. Each look is type, hero art and
+/// clean graphics only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Punch {
+    /// The punchline in big type on the setup's contrast colors.
     #[default]
     Plain,
+    /// A letterboxed hero still under a serif title.
     Cinema,
+    /// A team gold lead line from `series`, green above zero and red below.
     GoldGraph,
+    /// A rising `series` line under condensed caps.
     Stonks,
+    /// A falling `series` line under condensed caps.
     NotStonks,
+    /// A win-chance bar filled to the percent in `stat_value`.
     Calculated,
+    /// A defeat banner over the K/D/A `value`.
     TaskFailed,
+    /// One loss tile per `series` entry.
     LossTiles,
+    /// A keycap pressed once.
     PressF,
+    /// A rank bar with the player's marker at the bottom end.
     SkillIssue,
+    /// A digital clock showing the `h:mm AM` `value`.
     Clock,
+}
+
+impl Punch {
+    pub const ALL: [Self; 11] = [
+        Self::Plain,
+        Self::Cinema,
+        Self::GoldGraph,
+        Self::Stonks,
+        Self::NotStonks,
+        Self::Calculated,
+        Self::TaskFailed,
+        Self::LossTiles,
+        Self::PressF,
+        Self::SkillIssue,
+        Self::Clock,
+    ];
 }
 
 /// Readable values the caller knows about a story. Ranks come from the story

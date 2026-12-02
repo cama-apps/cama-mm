@@ -180,9 +180,7 @@ struct StorySession {
     story_position: usize,
     showing_details: bool,
     animated: bool,
-    expiry_generation: u64,
-    receipt: Option<InteractionMessageReceipt>,
-    active: bool,
+    expires_at: tokio::time::Instant,
     /// The recap was posted to the channel; it can be shared once per story.
     shared: bool,
 }
@@ -222,20 +220,12 @@ impl WrappedSources {
         }
     }
 
-    fn load(
-        &self,
-        guild_id: i64,
-        target_id: i64,
-        year: i32,
-    ) -> Result<Option<WrappedRawData>, String> {
+    fn load(&self, guild_id: i64, target_id: i64, year: i32) -> Result<WrappedRawData, String> {
         let (start_ts, end_ts) = year_timestamps(year);
         let summary = self
             .wrapped
             .server_summary(guild_id, start_ts, end_ts)
             .map_err(|error| error.to_string())?;
-        if summary.total_matches == 0 {
-            return Ok(None);
-        }
         let player_stats = self
             .wrapped
             .player_stats(guild_id, start_ts, end_ts)
@@ -331,7 +321,7 @@ impl WrappedSources {
                 })
         });
 
-        Ok(Some(WrappedRawData {
+        Ok(WrappedRawData {
             summary,
             player_stats,
             hero_stats,
@@ -351,7 +341,7 @@ impl WrappedSources {
             hero_art,
             art: self.art.clone(),
             gold,
-        }))
+        })
     }
 
     /// Portraits for every hero the top-heroes card could rank. Ties at the
@@ -472,15 +462,20 @@ impl WrappedHandler {
             warn!(%error, "unable to defer /wrapped interaction");
             return Ok(());
         }
-        let (target_id, _target_name) = user_option(&options, "user")?
+        let (target_id, target_name) = user_option(&options, "user")?
             .map(|user| (user.raw_id, user.readable_display_name()))
             .unwrap_or((user_id, user_display_name));
         let (signed_guild, signed_target) =
             (signed_id(guild_id, "guild")?, signed_id(target_id, "user")?);
         let year = self.fixed_year.unwrap_or_else(|| Utc::now().year());
         let sources = self.sources.clone();
-        let raw = match tokio::task::spawn_blocking(move || {
-            sources.load(signed_guild, signed_target, year)
+        let minimum_games = self.minimum_games;
+        let minimum_bets = self.minimum_bets;
+        let (raw, awards, profile_ids) = match tokio::task::spawn_blocking(move || {
+            let raw = sources.load(signed_guild, signed_target, year)?;
+            let awards = generate_awards(&raw, minimum_games, minimum_bets);
+            let profile_ids = prefetch_ids(&raw, signed_target, &awards);
+            Ok::<_, String>((raw, awards, profile_ids))
         })
         .await
         {
@@ -494,35 +489,25 @@ impl WrappedHandler {
                 return wrapped_failure(&responder).await;
             }
         };
-        let Some(raw) = raw else {
-            return responder
-                .followup(
-                    InteractionResponse::message(format!("No match data found for {year}."))
-                        .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
-        };
-
-        let profile_ids = prefetch_ids(&raw, signed_target, self.minimum_games, self.minimum_bets);
-        let profiles = self.prefetch_profiles(guild_id, profile_ids).await;
-        let minimum_games = self.minimum_games;
-        let minimum_bets = self.minimum_bets;
-        let slide_target_name = profiles
-            .get(&signed_target)
-            .map(|profile| profile.display_name.as_str())
-            .and_then(readable_player_name)
-            .unwrap_or(UNKNOWN_PLAYER)
-            .to_owned();
+        let mut profiles = self.prefetch_profiles(guild_id, profile_ids).await;
+        let target_profile = profiles.entry(signed_target).or_default();
+        if readable_player_name(&target_profile.display_name)
+            .is_none_or(|name| name == UNKNOWN_PLAYER)
+        {
+            target_profile.display_name = readable_player_name(&target_name)
+                .unwrap_or(UNKNOWN_PLAYER)
+                .to_owned();
+        }
+        let slide_target_name = target_profile.display_name.clone();
         let slides = match tokio::task::spawn_blocking(move || {
-            build_slides(
+            assemble_slides(
                 raw,
                 &profiles,
                 signed_target,
                 &slide_target_name,
                 year,
                 minimum_games,
-                minimum_bets,
+                awards,
             )
         })
         .await
@@ -536,7 +521,7 @@ impl WrappedHandler {
         if slides.is_empty() {
             return responder
                 .followup(
-                    InteractionResponse::message(format!("No wrapped data available for {year}."))
+                    InteractionResponse::message(format!("No match data found for {year}."))
                         .ephemeral(),
                 )
                 .await
@@ -572,9 +557,7 @@ impl WrappedHandler {
             story_position: 0,
             showing_details: false,
             animated: true,
-            expiry_generation: 0,
-            receipt: None,
-            active: true,
+            expires_at: tokio::time::Instant::now() + self.timeout,
             shared: false,
         }));
         self.sessions
@@ -592,8 +575,8 @@ impl WrappedHandler {
                 return Err(response_error(error));
             }
         };
-        session.lock().await.receipt = receipt;
-        self.schedule_expiry(session_id, 0, responder);
+        session.lock().await.expires_at = tokio::time::Instant::now() + self.timeout;
+        self.schedule_expiry(session_id, session, receipt, responder);
         Ok(())
     }
 
@@ -631,7 +614,8 @@ impl WrappedHandler {
         // Acknowledge before waiting behind another click's render or delivery.
         responder.defer(false).await.map_err(response_error)?;
         let mut session = session.lock().await;
-        if !session.active || Some(session.guild_id) != guild_id {
+        let now = tokio::time::Instant::now();
+        if session.expires_at <= now || Some(session.guild_id) != guild_id {
             return responder
                 .followup(
                     InteractionResponse::message("This wrapped has expired.")
@@ -652,9 +636,7 @@ impl WrappedHandler {
                 .await
                 .map_err(response_error);
         }
-        session.expiry_generation = session.expiry_generation.wrapping_add(1);
-        let expiry_generation = session.expiry_generation;
-        self.schedule_expiry(session_id, expiry_generation, Arc::clone(&responder));
+        session.expires_at = now + self.timeout;
         let mut showing_details = session.showing_details;
         let mut animated = session.animated;
         let mut story_position = session.story_position;
@@ -848,26 +830,21 @@ impl WrappedHandler {
     fn schedule_expiry(
         &self,
         session_id: u64,
-        expiry_generation: u64,
+        session: Arc<AsyncMutex<StorySession>>,
+        receipt: Option<InteractionMessageReceipt>,
         responder: Arc<dyn InteractionResponder>,
     ) {
         let sessions = Arc::clone(&self.sessions);
-        let timeout = self.timeout;
         tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            let session = sessions
-                .lock()
-                .ok()
-                .and_then(|sessions| sessions.get(&session_id).cloned());
-            let Some(session) = session else {
-                return;
-            };
-            let mut locked = session.lock().await;
-            if !locked.active || locked.expiry_generation != expiry_generation {
-                return;
+            loop {
+                let current = session.lock().await;
+                let deadline = current.expires_at;
+                if deadline <= tokio::time::Instant::now() {
+                    break;
+                }
+                drop(current);
+                tokio::time::sleep_until(deadline).await;
             }
-            locked.active = false;
-            let receipt = locked.receipt;
             if let Ok(mut sessions) = sessions.lock()
                 && sessions
                     .get(&session_id)
@@ -875,7 +852,6 @@ impl WrappedHandler {
             {
                 sessions.remove(&session_id);
             }
-            drop(locked);
             if let Some(receipt) = receipt
                 && let Err(error) = responder
                     .delete_message(InteractionMessageReceipt {
@@ -1050,14 +1026,9 @@ fn number_chapters(slides: &mut [WrappedSlideData]) {
 
 /// Everyone the story might name: the player, award winners, this year's
 /// people, and the side games' rivals.
-fn prefetch_ids(
-    raw: &WrappedRawData,
-    target_id: i64,
-    minimum_games: usize,
-    minimum_bets: i64,
-) -> BTreeSet<i64> {
-    let mut profile_ids = generate_awards(raw, minimum_games, minimum_bets)
-        .into_iter()
+fn prefetch_ids(raw: &WrappedRawData, target_id: i64, awards: &[StoryAward]) -> BTreeSet<i64> {
+    let mut profile_ids = awards
+        .iter()
         .map(|award| award.discord_id)
         .collect::<BTreeSet<_>>();
     profile_ids.insert(target_id);
@@ -1153,14 +1124,14 @@ fn story_position(kind: &str) -> usize {
     }
 }
 
-fn build_slides(
+fn assemble_slides(
     raw: WrappedRawData,
     profiles: &BTreeMap<i64, WrappedDiscordProfile>,
     target_id: i64,
     target_display_name: &str,
     year: i32,
     minimum_games: usize,
-    minimum_bets: i64,
+    all_awards: Vec<StoryAward>,
 ) -> Vec<WrappedSlideData> {
     let target_display_name = readable_player_name(target_display_name).unwrap_or(UNKNOWN_PLAYER);
     let year_label = format!("Cama Wrapped {year}");
@@ -1195,7 +1166,7 @@ fn build_slides(
     if raw.matches.is_empty() {
         intro
             .lines
-            .push("No games recorded for you this year. Here are the server stats.".to_owned());
+            .push("No Dota matches recorded for you this year.".to_owned());
     }
     slides.push(intro);
     let mut server = base_slide(
@@ -1217,15 +1188,14 @@ fn build_slides(
         .find(|player| player.games_played >= minimum_games as i64)
     {
         server.lines.push(format!(
-            "MOST GAMES - {} - {}W {}L ({:.0}% WR)",
+            "MOST GAMES - {} - {}W {}L ({})",
             display_name(player.discord_id, &player.discord_username),
             player.wins,
-            player.games_played - player.wins,
-            if player.games_played == 0 {
-                0.0
-            } else {
-                player.wins as f64 / player.games_played as f64 * 100.0
-            },
+            player.losses,
+            win_rate(player).map_or_else(
+                || "no results recorded".to_owned(),
+                |rate| format!("{:.0}% WR", rate * 100.0)
+            ),
         ));
     }
     if let Some(hero) = raw.hero_stats.first() {
@@ -1255,20 +1225,14 @@ fn build_slides(
         "{} players participated",
         raw.summary.total_players
     ));
-    slides.push(server);
+    if raw.summary.total_matches > 0 {
+        slides.push(server);
+    }
 
-    let all_awards = generate_awards(&raw, minimum_games, minimum_bets);
     if !all_awards.is_empty() {
-        let mut selected = all_awards
-            .iter()
-            .filter(|award| award.discord_id == target_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut other_awards = all_awards
-            .iter()
-            .filter(|award| award.discord_id != target_id)
-            .cloned()
-            .collect::<Vec<_>>();
+        let (mut selected, mut other_awards): (Vec<_>, Vec<_>) = all_awards
+            .into_iter()
+            .partition(|award| award.discord_id == target_id);
         fastrand::shuffle(&mut other_awards);
         selected.extend(
             other_awards
@@ -1621,6 +1585,9 @@ fn build_slides(
         target_display_name,
         &year_label,
     ));
+    if raw.summary.total_matches == 0 && side.is_empty() {
+        return Vec::new();
+    }
     let side_cards = deck::budget_side_cards(&mut side, &raw.activity);
     // A Press F card moved to More stats leaves its count on the dig card.
     if side
@@ -1975,11 +1942,18 @@ fn push_personal_slides(
     reveal.stat_value = personal.games_played.to_string();
     reveal.stat_label = "games played".to_owned();
     reveal.artwork = WrappedArtwork::Courier;
-    if has_cohort && personal.games_played_percentile >= 50.0 {
-        reveal.badge = format!(
-            "More games than {:.0}% of the server",
-            personal.games_played_percentile
-        );
+    if has_cohort {
+        let fewer = raw
+            .player_stats
+            .iter()
+            .filter(|row| {
+                row.discord_id != personal.discord_id && row.games_played < personal.games_played
+            })
+            .count();
+        let percent = 100.0 * fewer as f64 / (raw.player_stats.len() - 1) as f64;
+        if percent >= 50.0 {
+            reveal.badge = format!("More games than {percent:.0}% of other players");
+        }
     }
     reveal.accent = [241, 196, 15];
     slides.push(reveal);
@@ -2393,27 +2367,33 @@ fn generate_awards(
         |row| format!("{} assists", row.total_assists),
         "award_assist_machine",
     );
-    let best_win_rate = first_max_by(eligible.iter().copied(), |row| win_rate(row));
-    if let Some(row) = best_win_rate
-        && win_rate(row) > 0.5
+    let rates = || {
+        eligible
+            .iter()
+            .filter(|row| row.wins + row.losses >= minimum_games as i64)
+            .filter_map(|&row| win_rate(row).map(|rate| (row, rate)))
+    };
+    let best_win_rate = first_max_by(rates(), |(_, rate)| *rate);
+    if let Some((row, rate)) = best_win_rate
+        && rate > 0.5
     {
         push_award(
             &mut awards,
             row,
             "Highest win rate",
-            format!("{:.0}%", win_rate(row) * 100.0),
+            format!("{:.0}%", rate * 100.0),
             "award_win_merchant",
         );
     }
-    if let Some(row) = first_min_by(eligible.iter().copied(), |row| win_rate(row))
-        && win_rate(row) < 0.5
-        && best_win_rate.is_some_and(|best| best.discord_id != row.discord_id)
+    if let Some((row, rate)) = first_min_by(rates(), |(_, rate)| *rate)
+        && rate < 0.5
+        && best_win_rate.is_some_and(|(best, _)| best.discord_id != row.discord_id)
     {
         push_award(
             &mut awards,
             row,
             "Lowest win rate",
-            format!("{:.0}%", win_rate(row) * 100.0),
+            format!("{:.0}%", rate * 100.0),
             "award_charity_case",
         );
     }
@@ -2700,12 +2680,9 @@ fn bankruptcy_award(row: &WrappedBankruptcy) -> StoryAward {
         flavor: random_flavor("award_bankruptcy_speedrunner"),
     }
 }
-fn win_rate(row: &WrappedPlayerStats) -> f64 {
-    if row.games_played == 0 {
-        0.0
-    } else {
-        row.wins as f64 / row.games_played as f64
-    }
+fn win_rate(row: &WrappedPlayerStats) -> Option<f64> {
+    let decided = row.wins + row.losses;
+    (decided > 0).then(|| row.wins as f64 / decided as f64)
 }
 fn betting_roi(row: &WrappedBettingStats) -> f64 {
     if row.total_wagered == 0 {

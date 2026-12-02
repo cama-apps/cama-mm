@@ -5,9 +5,7 @@
 
 use std::collections::VecDeque;
 
-use cama_app::wrapped_media::{
-    WrappedBeat, WrappedLayout, WrappedPunch, WrappedSlideData, WrappedTheme,
-};
+use cama_app::wrapped_media::{WrappedLayout, WrappedSlideData, WrappedTheme};
 use cama_app::wrapped_story::chapters::{PRESS_F_CAVE_INS, side_tier};
 use cama_app::wrapped_story::roast_pools::{
     CopyVars, Punch, StoryCopy, people_copy, persona_title, side_game_copy, story_copy,
@@ -205,31 +203,7 @@ pub(super) fn set_beat(slide: &mut WrappedSlideData, direction: Direction, copy:
         Direction::Roast => WrappedTheme::BeatRoast,
         Direction::Popoff => WrappedTheme::BeatPopoff,
     };
-    slide.beat = Some(WrappedBeat {
-        setup: copy.setup,
-        value: copy.value,
-        setup_label: copy.label,
-        punch: copy.punch,
-        credit: copy.credit,
-        treatment: media_punch(copy.treatment),
-    });
-}
-
-/// `Punch` and `WrappedPunch` live in crates that cannot see each other.
-fn media_punch(punch: Punch) -> WrappedPunch {
-    match punch {
-        Punch::Plain => WrappedPunch::Plain,
-        Punch::Cinema => WrappedPunch::Cinema,
-        Punch::GoldGraph => WrappedPunch::GoldGraph,
-        Punch::Stonks => WrappedPunch::Stonks,
-        Punch::NotStonks => WrappedPunch::NotStonks,
-        Punch::Calculated => WrappedPunch::Calculated,
-        Punch::TaskFailed => WrappedPunch::TaskFailed,
-        Punch::LossTiles => WrappedPunch::LossTiles,
-        Punch::PressF => WrappedPunch::PressF,
-        Punch::SkillIssue => WrappedPunch::SkillIssue,
-        Punch::Clock => WrappedPunch::Clock,
-    }
+    slide.beat = Some(copy.into());
 }
 
 const fn theme_title(theme: Theme) -> &'static str {
@@ -435,25 +409,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn every_story_punch_has_a_media_twin() {
-        let all = [
-            Punch::Plain,
-            Punch::Cinema,
-            Punch::GoldGraph,
-            Punch::Stonks,
-            Punch::NotStonks,
-            Punch::Calculated,
-            Punch::TaskFailed,
-            Punch::LossTiles,
-            Punch::PressF,
-            Punch::SkillIssue,
-            Punch::Clock,
-        ];
-        let mapped = all.map(media_punch);
-        assert_eq!(mapped, WrappedPunch::ALL);
-    }
-
     fn curve(series: &[f64]) -> WrappedSlideData {
         let mut slide = WrappedSlideData::new("chart_gamba", "Gamba");
         slide.series = series.to_vec();
@@ -470,7 +425,7 @@ mod tests {
         assert_eq!(down.layout, WrappedLayout::TwoBeat);
         assert_eq!(down.theme, WrappedTheme::BeatRoast);
         let beat = down.beat.expect("Not Stonks copy");
-        assert_eq!(beat.treatment, WrappedPunch::NotStonks);
+        assert_eq!(beat.treatment, Punch::NotStonks);
         assert_eq!(beat.value, "-20 JC");
         assert_eq!(beat.credit, "-20 JC across 3 gambles");
         assert!(beat.punch.to_lowercase().contains("not stonks"));
@@ -478,10 +433,7 @@ mod tests {
         let mut up = curve(&[0.0, -50.0, 20.0]);
         stonks(&mut up, &gamba, 7);
         assert_eq!(up.theme, WrappedTheme::BeatPopoff);
-        assert_eq!(
-            up.beat.expect("Stonks copy").treatment,
-            WrappedPunch::Stonks
-        );
+        assert_eq!(up.beat.expect("Stonks copy").treatment, Punch::Stonks);
 
         // A flat year is neither meme; its chart moves to More stats.
         let mut flat = curve(&[0.0, 40.0, 0.0]);
@@ -522,7 +474,7 @@ mod tests {
         assert_eq!(slide.kind, "story_dig_cave_in");
         assert_eq!(slide.layout, WrappedLayout::TwoBeat);
         let beat = slide.beat.expect("Press F copy");
-        assert_eq!(beat.treatment, WrappedPunch::PressF);
+        assert_eq!(beat.treatment, Punch::PressF);
         assert_eq!(beat.value, "3");
         assert_eq!(beat.credit, "3 cave-ins this year");
         assert!(beat.punch.contains('F'));

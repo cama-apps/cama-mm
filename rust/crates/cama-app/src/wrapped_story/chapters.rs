@@ -144,14 +144,16 @@ fn side_joke(key: &str, tier: Tier, seed: u64) -> String {
     }
 }
 
-/// "More than 92% of the server" style comparisons, only when they flatter.
-fn rank_badge(rank: Option<ServerRank>, verb: &str, champion: &str) -> String {
+/// Show the player's place among participants. Tied players share a place.
+fn rank_badge(rank: Option<ServerRank>, participant: &str) -> String {
     let Some(rank) = rank else {
         return String::new();
     };
     match rank.ahead_of_percent() {
-        Some(_) if rank.rank == 1 => format!("#1 {champion} on the server"),
-        Some(percent) if percent >= 50.0 => format!("{verb} {percent:.0}% of the server"),
+        Some(_) if rank.rank == 1 => format!("#1 {participant} on the server"),
+        Some(percent) if percent >= 50.0 => {
+            format!("#{} of {} {participant}s", rank.rank, rank.of)
+        }
         _ => String::new(),
     }
 }
@@ -328,7 +330,7 @@ pub fn gamba_cards(
     .to_owned();
     curve.stat_value = format!("{} JC", format_grouped_signed(summary.net));
     curve.stat_label = format!("across {}", plural(summary.count, "gamble", "gambles"));
-    curve.badge = rank_badge(year.rank, "Wagered more than", "bettor");
+    curve.badge = rank_badge(year.rank, "bettor");
     if summary.peak > 0 && summary.net < summary.peak {
         curve.lines.push(format!(
             "Highest net profit: {} JC.",
@@ -391,9 +393,9 @@ pub fn gamba_cards(
         report.rows.push((
             format_grouped(bankruptcies),
             if bankruptcies == 1 {
-                "bankruptcy, lifetime"
+                "bankruptcy this year"
             } else {
-                "bankruptcies, lifetime"
+                "bankruptcies this year"
             }
             .to_owned(),
         ));
@@ -480,7 +482,7 @@ pub fn dig_cards(
     } else {
         "digs".to_owned()
     };
-    dig.badge = rank_badge(year.rank, "Dug more than", "digger");
+    dig.badge = rank_badge(year.rank, "digger");
     // A year of cave-ins gets its own Press F card; the deck adds
     // `cave_in_line` here only when that card moves to More stats.
     if year.artifacts > 0 {
@@ -635,7 +637,7 @@ pub fn pet_cards(year: &PetYear, names: NameLookup<'_>, seed: u64) -> Vec<Chapte
         pet.stat_value = plural(year.lifetime_meals(), "meal", "meals");
         pet.stat_label = format!("served{across}, lifetime");
     }
-    pet.badge = rank_badge(year.rank, "Spent more on pets than", "pet parent");
+    pet.badge = rank_badge(year.rank, "pet parent");
     pet.lines.push(side_joke("pet", side_tier(year.rank), seed));
     let brawls = year.brawl_wins + year.brawl_losses + year.brawl_draws;
     if brawls > 0 {
