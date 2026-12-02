@@ -499,8 +499,8 @@ impl ApplicationConfig {
                 off_role_multiplier: 0.98,
                 openskill_shuffle_chance: 0.05,
                 package_deal_games_duration: p.i64("PACKAGE_DEAL_GAMES_DURATION", 10),
-                package_deal_penalty: 116.0,
-                package_deal_split_penalty: 116.0,
+                package_deal_penalty: 120.0,
+                package_deal_split_penalty: 120.0,
                 pet_hunger_decay_per_day: p.i64("PET_HUNGER_DECAY_PER_DAY", 20),
                 pingedash_cooldown_seconds: p.i64("PINGEDASH_COOLDOWN_SECONDS", 86400),
                 pingedash_cost: p.i64("PINGEDASH_COST", 10),
@@ -882,8 +882,8 @@ mod tests {
         assert_eq!(config.values.off_role_flat_value_penalty, 65.0);
         assert_eq!(config.values.off_role_flat_penalty, 890.0);
         assert_eq!(config.values.soft_avoid_penalty, 180.0);
-        assert_eq!(config.values.package_deal_penalty, 116.0);
-        assert_eq!(config.values.package_deal_split_penalty, 116.0);
+        assert_eq!(config.values.package_deal_penalty, 120.0);
+        assert_eq!(config.values.package_deal_split_penalty, 120.0);
         assert_eq!(config.values.rating_spread_multiplier, 0.22);
     }
 

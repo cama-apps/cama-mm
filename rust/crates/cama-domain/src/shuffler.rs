@@ -503,8 +503,8 @@ impl Default for BalancedShuffler {
             rd_priority_weight: 0.22,
             recent_match_penalty_weight: 370.0,
             soft_avoid_penalty: 180.0,
-            package_deal_penalty: 116.0,
-            package_deal_split_penalty: 116.0,
+            package_deal_penalty: 120.0,
+            package_deal_split_penalty: 120.0,
             rating_spread_multiplier: 0.22,
             role_assignment_provider: Arc::new(GlobalRoleAssignmentProvider),
             diagnostics: Arc::new(DiagnosticCounters::default()),
@@ -4276,7 +4276,7 @@ mod tests {
         let shuffler = BalancedShuffler::default();
         assert_eq!(
             shuffler.calculate_package_deal_penalty(&team1_ids, &team2_ids, Some(&deals), None,),
-            116.0
+            120.0
         );
     }
 
@@ -4620,7 +4620,7 @@ mod tests {
         assert_eq!(
             shuffler
                 .calculate_package_deal_split_penalty(&selected, &excluded, Some(&deals), None,),
-            116.0
+            120.0
         );
     }
 
@@ -7377,7 +7377,7 @@ mod tests {
                     "Pin11:12|Pin2:3|Pin4:5",
                 ],
                 [
-                    0xc0b6_a70a_0246_62ae,
+                    0xc0b6_a30a_0246_62ae,
                     0x40c4_e283_716a_3639,
                     0x40c4_e18b_78d9_d30b,
                 ],
