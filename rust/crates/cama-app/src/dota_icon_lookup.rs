@@ -30,6 +30,7 @@ pub struct DotaItem {
 #[derive(Debug, Default)]
 struct Icons {
     items: Vec<DotaItem>,
+    items_by_id: BTreeMap<i64, DotaItem>,
     abilities: BTreeMap<i64, Vec<String>>,
 }
 
@@ -78,6 +79,11 @@ impl DotaIconLookup {
     #[must_use]
     pub fn item(&self, key: &str) -> Option<&DotaItem> {
         self.items().iter().find(|item| item.key == key)
+    }
+
+    #[must_use]
+    pub fn item_by_id(&self, id: i64) -> Option<&DotaItem> {
+        self.icons().items_by_id.get(&id)
     }
 
     /// Icon URLs for the hero's abilities in cast order, at most
@@ -134,10 +140,6 @@ fn catalog_icons(source: impl TriviaDataSource) -> Icons {
         let Some(key) = icon_key(icon_url) else {
             continue;
         };
-        // Leveled items share an icon; the first row is the base item.
-        if icons.items.iter().any(|known| known.key == key) {
-            continue;
-        }
         // The catalog numbers a leveled item's name ("Dagon 1"); the shop
         // calls it by the plain name.
         let level = item
@@ -148,12 +150,23 @@ fn catalog_icons(source: impl TriviaDataSource) -> Icons {
             .as_deref()
             .and_then(|suffix| item.localized_name.strip_suffix(suffix))
             .unwrap_or(&item.localized_name);
-        icons.items.push(DotaItem {
+        let dota_item = DotaItem {
             key: key.to_owned(),
             name: name.to_owned(),
             cost: item.cost.unwrap_or(0),
             icon_url: icon_url.to_owned(),
-        });
+        };
+        if item.id > 0 {
+            icons
+                .items_by_id
+                .entry(item.id)
+                .or_insert_with(|| dota_item.clone());
+        }
+        // Leveled items share an icon; the first row is the base item.
+        if icons.items.iter().any(|known| known.key == key) {
+            continue;
+        }
+        icons.items.push(dota_item);
     }
     for ability in catalog.load_abilities().unwrap_or_default() {
         let (Some(hero_id), Some(url), false) =
@@ -175,6 +188,13 @@ mod tests {
 
     fn item(name: &str, cost: Option<i64>, key: Option<&str>) -> RawItem {
         RawItem {
+            id: match key {
+                Some("blink") => 1,
+                Some("dagon") => 104,
+                Some("dagon_2") => 201,
+                Some("tango") => 44,
+                _ => 0,
+            },
             localized_name: Some(name.to_owned()),
             cost,
             icon_path: key.map(|key| format!("/panorama/images/items/{key}_png.png")),
@@ -252,6 +272,9 @@ mod tests {
                 .ends_with("/items/blink.png")
         );
         assert!(lookup.item("rapier").is_none());
+        assert_eq!(lookup.item_by_id(1).unwrap().key, "blink");
+        assert_eq!(lookup.item_by_id(201).unwrap().key, "dagon_2");
+        assert!(lookup.item_by_id(9999).is_none());
     }
 
     #[test]
