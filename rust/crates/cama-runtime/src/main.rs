@@ -693,7 +693,10 @@ async fn run_serve() -> ExitCode {
         discord_transport.clone(),
         &application_config,
     );
-    let dota_info_provider = match DotaInfoRegistrationProvider::production() {
+    let dota_info_provider = match DotaInfoRegistrationProvider::production_with_recent(
+        &config.db_path,
+        Arc::clone(&opendota),
+    ) {
         Ok(provider) => provider,
         Err(error) => {
             error!(%error, "bundled Dotabase catalog refused startup");

@@ -713,13 +713,13 @@ impl Canvas {
 }
 
 #[derive(Clone, Debug)]
-struct DecodedPng {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
+pub(crate) struct DecodedPng {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<u8>,
 }
 
-fn decode_png(bytes: &[u8]) -> Option<DecodedPng> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<DecodedPng> {
     decode_png_within(bytes, 1024)
 }
 

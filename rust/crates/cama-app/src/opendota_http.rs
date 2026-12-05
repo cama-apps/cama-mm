@@ -987,6 +987,52 @@ impl OpenDotaHttpClient {
             })
     }
 
+    /// Fetch a bounded recent-match list with full per-match stats and item
+    /// slots for `/dota recent`.
+    pub async fn get_player_recent_matches_with_items(
+        &self,
+        steam_id: i64,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let mut params = vec![
+            ("limit".to_owned(), limit.to_string()),
+            ("significant".to_owned(), "0".to_owned()),
+        ];
+        for field in [
+            "match_id",
+            "player_slot",
+            "radiant_win",
+            "duration",
+            "hero_id",
+            "start_time",
+            "kills",
+            "deaths",
+            "assists",
+            "gold_per_min",
+            "xp_per_min",
+            "hero_damage",
+            "last_hits",
+            "item_0",
+            "item_1",
+            "item_2",
+            "item_3",
+            "item_4",
+            "item_5",
+            "item_neutral",
+            "lobby_type",
+            "game_mode",
+        ] {
+            params.push(("project".to_owned(), field.to_owned()));
+        }
+        self.get_json_diagnostic(&format!("/players/{steam_id}/matches"), &params)
+            .await
+            .and_then(|value| {
+                value.as_array().cloned().ok_or_else(|| {
+                    format!("OpenDota player history for {steam_id} was not a JSON array")
+                })
+            })
+    }
+
     /// Fetch raw match details. Empty/error objects are treated as missing,
     /// just as the Python integration does after JSON decoding.
     pub async fn get_match_details(&self, match_id: i64) -> Option<Value> {

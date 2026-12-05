@@ -86,6 +86,7 @@ pub mod queue_hype;
 pub mod rating_analysis_command;
 pub mod rating_analysis_media;
 pub mod readycheck;
+pub mod recent_matches;
 pub mod reminder_sqlite;
 pub mod scout;
 pub mod service_container;
