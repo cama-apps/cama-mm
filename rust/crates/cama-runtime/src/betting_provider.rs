@@ -2068,6 +2068,7 @@ impl BettingInteractionHandler {
                 self.disburse(
                     user_id,
                     guild_id,
+                    channel_id,
                     member_permissions.unwrap_or_default(),
                     &options,
                     &responder,
@@ -5235,6 +5236,7 @@ impl BettingInteractionHandler {
         &self,
         user_id: i64,
         guild_id: Option<i64>,
+        channel_id: Option<u64>,
         permissions: u64,
         options: &[InteractionOption],
         responder: &Arc<dyn InteractionResponder>,
@@ -5262,6 +5264,13 @@ impl BettingInteractionHandler {
                 let path = self.database_path.clone();
                 let minimum = self.config.disburse_min_fund;
                 let result = sqlite("disbursement proposal", move || {
+                    let repository = DisbursementRepository::new(&path);
+                    if let Some(proposal) = repository
+                        .get_active_proposal(Some(guild_id))
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Ok(proposal);
+                    }
                     let players = PlayerRepository::new(&path);
                     let registered = players
                         .get_all(Some(guild_id))
@@ -5269,7 +5278,7 @@ impl BettingInteractionHandler {
                     if !registered.iter().any(|player| player.jopacoin_balance < 0) {
                         return Err("No players with negative balance to receive funds.".to_owned());
                     }
-                    DisbursementRepository::new(&path)
+                    repository
                         .create_proposal_atomic(
                             Some(guild_id),
                             unix_seconds().map_err(|error| error.to_string())?,
@@ -5280,6 +5289,14 @@ impl BettingInteractionHandler {
                 .await;
                 match result {
                     Ok(proposal) => {
+                        if let Some(original) = proposal.channel_id
+                            && !is_tax_man
+                            && channel_id.and_then(|id| i64::try_from(id).ok()) != Some(original)
+                        {
+                            return respond_ephemeral(responder, &format!(
+                                "Run `/economy disburse action:propose` in <#{original}> to repost the ballot there."
+                            )).await;
+                        }
                         self.send_persistent_disbursement_message(proposal, responder)
                             .await
                     }
@@ -5315,7 +5332,7 @@ impl BettingInteractionHandler {
                     (proposal.channel_id, proposal.message_id)
                 {
                     let message = format!(
-                        "Reserve ballot: {}/{} votes. [Open the ballot](https://discord.com/channels/{guild_id}/{channel_id}/{message_id})",
+                        "Reserve ballot: {}/{} votes. [Open the ballot](https://discord.com/channels/{guild_id}/{channel_id}/{message_id}). Use `/economy disburse action:propose` in <#{channel_id}> to repost it.",
                         proposal.total_votes(),
                         proposal.quorum_required,
                     );
@@ -5482,13 +5499,27 @@ impl BettingInteractionHandler {
         let message_id = signed_id(receipt.message_id, "disbursement message")?;
         let channel_id = signed_id(receipt.channel_id, "disbursement channel")?;
         let path = self.database_path.clone();
-        sqlite("disbursement message persistence", move || {
-            DisbursementRepository::new(path)
+        let previous = sqlite("disbursement message persistence", move || {
+            let saved = DisbursementRepository::new(path)
                 .set_proposal_message(&proposal, message_id, channel_id)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            Ok(saved.then_some(proposal))
         })
-        .await
+        .await?;
+        if let Some(previous) = previous
+            && previous.message_id.is_some()
+        {
+            let guild_id = previous.guild_id;
+            let moved = InteractionEmbed::titled("Reserve ballot reposted").description(format!(
+                "[Vote on the latest ballot](https://discord.com/channels/{guild_id}/{channel_id}/{message_id}). Existing votes still count."
+            ));
+            self.update_persistent_disbursement_message(
+                &previous,
+                InteractionResponse::message("").embed(moved),
+            )
+            .await;
+        }
+        Ok(())
     }
 
     async fn update_persistent_disbursement_message(
