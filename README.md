@@ -230,7 +230,7 @@ at 4:00 AM in fixed UTC-8 (12:00 UTC), without daylight-saving shifts.
 - `/economy bankruptcy` — Declare bankruptcy to clear debt (1-week cooldown; win-reward penalty for your next 3 wins)
 - `/economy loan` — Borrow up to 100 jopacoin with a 20% fee, auto-repaid after your next match
 - `/economy reserve` — View the Jopacoin Reserve, the server operations budget
-- `/economy disburse` — Propose or manage Reserve allocation voting (`propose`, `status`, `reset`, `votes`, `execute`)
+- `/economy disburse` — Propose or manage Reserve allocation voting (`propose`, `status`, `reset`, `votes`, `execute`). Use `propose` again in the ballot channel to repost with all votes intact. Tax Men can repost in another channel. `status` privately links to the latest ballot.
 
 ### Shop — `/shop`
 

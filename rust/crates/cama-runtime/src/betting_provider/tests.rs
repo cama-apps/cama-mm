@@ -3551,10 +3551,14 @@ async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
     let (published, ()) = tokio::join!(provider.handler.reconcile_disbursement(&queued), async {
         edit_gate.0.notified().await;
         let actions = [action];
-        let reset =
-            provider
-                .handler
-                .disburse(1, Some(42), MANAGE_GUILD_PERMISSION, &actions, &responder);
+        let reset = provider.handler.disburse(
+            1,
+            Some(42),
+            None,
+            MANAGE_GUILD_PERMISSION,
+            &actions,
+            &responder,
+        );
         tokio::pin!(reset);
         tokio::select! {
             biased;
@@ -3647,6 +3651,71 @@ fn disbursement_settles_only_the_funds_remaining_after_pet_care_refunds() {
 }
 
 #[tokio::test]
+async fn disbursement_propose_reposts_the_active_ballot_with_existing_votes() {
+    let database = NamedTempFile::new().unwrap();
+    initialize_or_migrate(database.path()).unwrap();
+    let repository = DisbursementRepository::new(database.path());
+    let loans = LoanRepository::new(database.path());
+    loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
+    PlayerRepository::new(database.path())
+        .add(&NewPlayer::new(1, "voter", Some(42)))
+        .unwrap();
+    let proposal = repository
+        .create_proposal_atomic(Some(42), 123, 250)
+        .unwrap();
+    assert!(repository.set_proposal_message(&proposal, 55, 9).unwrap());
+    let mut expected = repository.add_vote(Some(42), 123, 1, "cancel").unwrap();
+    let discord = Arc::new(PartialMemberCacheDiscord::default());
+    let provider = partial_member_cache_provider(&database, discord.clone());
+    let recording = ReceiptResponder::default();
+    let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
+    let action = InteractionOption {
+        name: "action".to_owned(),
+        value: InteractionValue::String("propose".to_owned()),
+    };
+    let actions = [action];
+    provider
+        .handler
+        .disburse(1, Some(42), Some(77), 0, &actions, &responder)
+        .await
+        .unwrap();
+    let denied = recording.events();
+    assert!(denied[0].1.ephemeral);
+    assert!(denied[0].1.content.contains("<#9>"));
+    assert!(discord.edits.lock().unwrap().is_empty());
+
+    let recording = ReceiptResponder::default();
+    let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
+    provider
+        .handler
+        .disburse(1, Some(42), Some(9), 0, &actions, &responder)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        recording.events(),
+        [("followup", disbursement_proposal_response(&expected))]
+    );
+    expected.channel_id = Some(9);
+    expected.message_id = Some(900);
+    assert_eq!(
+        repository.get_active_proposal(Some(42)).unwrap(),
+        Some(expected)
+    );
+    assert_eq!(loans.get_nonprofit_fund(Some(42)).unwrap(), 25);
+    let edits = discord.edits.lock().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert!(edits[0].response.components.is_empty());
+    assert!(
+        edits[0].response.embeds[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("https://discord.com/channels/42/9/900")
+    );
+}
+
+#[tokio::test]
 async fn disbursement_status_links_to_the_original_ballot() {
     let database = NamedTempFile::new().unwrap();
     initialize_or_migrate(database.path()).unwrap();
@@ -3669,7 +3738,7 @@ async fn disbursement_status_links_to_the_original_ballot() {
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
     provider
         .handler
-        .disburse(1, Some(42), 0, &[], &responder)
+        .disburse(1, Some(42), None, 0, &[], &responder)
         .await
         .unwrap();
     let responses = recording.responses.lock().unwrap();
