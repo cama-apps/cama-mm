@@ -47,9 +47,9 @@ pub struct RegisteredPlayer {
     pub initial_mmr: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RegistrationPlayerPreferences {
-    pub exclusion_count: i64,
+    pub exclusion_count: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

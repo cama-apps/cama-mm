@@ -1668,6 +1668,44 @@ async fn stale_sibling_roster_is_blocked_before_and_after_a_pending_match_commit
 }
 
 #[test]
+fn low_priority_queue_ban_tracks_assignment_across_both_lobbies() {
+    let database = database_with_players(&[(10, "Player")]);
+    let repository = LowPriorityRepository::new(database.path());
+    let moderation = SqliteLobbyModeration::new(database.path());
+    let assignment = SetLowPriorityInput::new(10, Some(42), 900, None);
+    repository.set_low_priority(&assignment).unwrap();
+    let db = rusqlite::Connection::open(database.path()).unwrap();
+    db.execute("UPDATE low_priority_state SET created_at = datetime(100, 'unixepoch'), updated_at = CURRENT_TIMESTAMP", []).unwrap();
+    let players = BTreeSet::from([AppUserId(10)]);
+    for kind in [LobbyKind::Open, LobbyKind::LowSkill] {
+        let scope = LobbyScope::new(AppGuildId(42), kind);
+        let blocked = |now| {
+            moderation
+                .active_suspension(AppUserId(10), scope, now)
+                .unwrap()
+                .is_some()
+        };
+        assert!(blocked(86_499));
+        assert!(!blocked(86_500));
+        assert!(moderation.any_suspended(&players, scope, 86_499).unwrap());
+        assert!(!moderation.any_suspended(&players, scope, 86_500).unwrap());
+        assert!(
+            !moderation
+                .any_suspended(&players, LobbyScope::new(AppGuildId(43), kind), 86_499)
+                .unwrap()
+        );
+    }
+    repository.set_low_priority(&assignment).unwrap();
+    let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
+    let now = unix_time_now() as i64;
+    assert!(moderation.any_suspended(&players, scope, now).unwrap());
+    repository
+        .clear_low_priority(10, Some(42), 900, None)
+        .unwrap();
+    assert!(!moderation.any_suspended(&players, scope, now).unwrap());
+}
+
+#[test]
 fn reservation_checks_only_selected_players_and_closes_expired_suspensions() {
     let database = database_with_players(&[(10, "Expired"), (20, "Suspended")]);
     let moderation = SqliteLobbyModeration::new(database.path());
@@ -1708,10 +1746,33 @@ fn reservation_checks_only_selected_players_and_closes_expired_suspensions() {
     );
     assert!(!moderation.any_suspended(&both, low, 600).unwrap());
     assert!(moderation.any_suspended(&both, open, 600).unwrap());
+
+    // A separate open-only suspension survives both placement and release.
+    let low_priority = LowPriorityRepository::new(database.path());
+    low_priority
+        .set_low_priority(&SetLowPriorityInput::new(20, Some(42), 900, None))
+        .unwrap();
+    assert!(matches!(
+        moderation
+            .active_suspension(AppUserId(20), open, 600)
+            .unwrap(),
+        Some(LobbyRestriction::Suspension(_))
+    ));
+    assert!(matches!(
+        moderation
+            .active_suspension(AppUserId(20), low, 600)
+            .unwrap(),
+        Some(LobbyRestriction::LowPriority { .. })
+    ));
+    low_priority
+        .clear_low_priority(20, Some(42), 900, None)
+        .unwrap();
+    assert!(!moderation.any_suspended(&both, low, 600).unwrap());
+    assert!(moderation.any_suspended(&both, open, 600).unwrap());
 }
 
 #[tokio::test]
-async fn suspension_rejects_slash_and_button_with_private_context_while_low_priority_still_joins() {
+async fn suspension_and_first_day_of_low_priority_block_private_joins() {
     let database =
         database_with_players(&[(10, "Creator"), (20, "Suspended"), (30, "Low Priority")]);
     let transport = Arc::new(RecordingTransport::default());
@@ -1801,12 +1862,29 @@ async fn suspension_rejects_slash_and_button_with_private_context_while_low_prio
         );
     }
 
+    let blocked = join_via_button(&provider, LobbyKind::Open, 30, "Low Priority").await;
+    let message = only_ephemeral_followup(&blocked);
+    assert!(
+        message.contains("low priority") && message.contains("<t:"),
+        "{message}"
+    );
+    assert!(!message.contains("Play low-priority matches"));
+    assert!(
+        !lobby_snapshot(&provider, LobbyKind::Open)
+            .players
+            .contains(&AppUserId(30))
+    );
+
+    rusqlite::Connection::open(database.path()).unwrap().execute(
+        "UPDATE low_priority_state SET created_at = datetime('now', '-1 day') WHERE discord_id = 30",
+        [],
+    ).unwrap();
     join_via_button(&provider, LobbyKind::Open, 30, "Low Priority").await;
     assert!(
         lobby_snapshot(&provider, LobbyKind::Open)
             .players
             .contains(&AppUserId(30)),
-        "Python low-priority state changes shuffle/rating policy but is not a join rejection"
+        "the player can queue to serve low priority after one day"
     );
 }
 
@@ -5992,6 +6070,9 @@ async fn lobby_roster_shows_current_low_priority_only_in_the_assigning_guild() {
             .set_low_priority(&SetLowPriorityInput::new(id, Some(guild), 900, None))
             .unwrap();
     }
+    rusqlite::Connection::open(database.path()).unwrap().execute(
+        "UPDATE low_priority_state SET created_at = datetime('now', '-2 days') WHERE guild_id = 42", [],
+    ).unwrap();
     let provider = provider_for(&database, transport.clone());
     dispatch_command(&provider, "lobby", 10, "Creator", Vec::new()).await;
     join_via_button(&provider, LobbyKind::Open, 20, "Joiner").await;

@@ -151,23 +151,9 @@ impl MatchHandler {
         shuffler.rating_spread_multiplier = self.config.rating_spread_multiplier;
 
         let recent_match_ids = last_match_participant_ids(&self.database_path, request.guild_id)?;
-        let exclusion_counts = players
-            .iter()
-            .filter_map(|player| {
-                player.discord_id.map(|player_id| {
-                    (
-                        player_id,
-                        usize::try_from(
-                            exclusion_counts
-                                .get(&player_id)
-                                .copied()
-                                .unwrap_or_default()
-                                .max(0),
-                        )
-                        .unwrap_or(usize::MAX),
-                    )
-                })
-            })
+        let exclusion_counts = exclusion_counts
+            .into_iter()
+            .map(|(id, count)| (id, count.max(0.0)))
             .collect::<HashMap<_, _>>();
         let result = shuffler
             .shuffle_from_pool(
@@ -283,7 +269,6 @@ impl MatchHandler {
             effective_deal_ids,
             exclusion_updates_deferred: true,
             full_exclusion_increment_ids: excluded_set.into_iter().collect(),
-            half_exclusion_increment_ids: Vec::new(),
             ..PendingMatchState::default()
         };
         if let Some(message_id) = request.source_lobby_message_id {

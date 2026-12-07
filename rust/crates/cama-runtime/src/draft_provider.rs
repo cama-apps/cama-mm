@@ -2977,7 +2977,6 @@ impl DraftHandler {
                 .copied()
                 .filter(|id| snapshot.player_ids.contains(id))
                 .collect();
-            current.half_exclusion_increment_ids = Vec::new();
             current.captain1_id = Some(captain_pair.captain1_id);
             current.captain2_id = Some(captain_pair.captain2_id);
             current.captain1_rating = captain_pair.captain1_rating;
@@ -4983,7 +4982,7 @@ fn db_pending_state(
         radiant_team_ids: state.radiant_player_ids.clone(),
         dire_team_ids: state.dire_player_ids.clone(),
         excluded_player_ids: state.excluded_player_ids.clone(),
-        excluded_conditional_player_ids: state.conditional_exclusion_ids().to_vec(),
+        excluded_conditional_player_ids: state.excluded_conditional_player_ids.clone(),
         radiant_value,
         dire_value,
         value_diff: (radiant_value - dire_value).abs(),
@@ -5003,7 +5002,6 @@ fn db_pending_state(
         lobby_kind: Some(state.lobby_kind.value().to_owned()),
         exclusion_updates_deferred: true,
         full_exclusion_increment_ids: state.full_exclusion_increment_ids.clone(),
-        half_exclusion_increment_ids: state.half_exclusion_increment_ids.clone(),
         shuffle_message_id: state.draft_message_id,
         shuffle_channel_id: state.draft_channel_id,
         origin_channel_id: state.draft_channel_id,

@@ -78,7 +78,6 @@ pub struct PendingMatchState {
     pub effective_deal_ids: Vec<i64>,
     pub exclusion_updates_deferred: bool,
     pub full_exclusion_increment_ids: Vec<i64>,
-    pub half_exclusion_increment_ids: Vec<i64>,
 
     pub shuffle_channel_id: Option<i64>,
     pub shuffle_message_id: Option<i64>,
@@ -126,7 +125,6 @@ impl Default for PendingMatchState {
             effective_deal_ids: Vec::new(),
             exclusion_updates_deferred: false,
             full_exclusion_increment_ids: Vec::new(),
-            half_exclusion_increment_ids: Vec::new(),
             shuffle_channel_id: None,
             shuffle_message_id: None,
             shuffle_message_jump_url: None,
@@ -333,15 +331,7 @@ impl PendingMatchRepository {
         guild_id: i64,
         state: &PendingMatchState,
     ) -> Result<PendingMatchRecord, PendingMatchRepositoryError> {
-        let mut payload = serde_json::to_value(state).map_err(|e| {
-            PendingMatchRepositoryError::MalformedPayload {
-                pending_match_id: 0,
-                message: e.to_string(),
-            }
-        })?;
-        if let Some(object) = payload.as_object_mut() {
-            object.remove("pending_match_id");
-        }
+        let mut payload = state_payload(state)?;
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if state.extra.contains_key("shuffle_setup_complete") {
@@ -714,13 +704,7 @@ impl PendingMatchRepository {
         )?;
         if changed == 1 {
             for discord_id in participant_ids.iter().copied().collect::<BTreeSet<_>>() {
-                transaction.execute(
-                    "UPDATE players
-                     SET exclusion_count = COALESCE(exclusion_count, 0) + 1,
-                         updated_at = CURRENT_TIMESTAMP
-                     WHERE discord_id = ?1 AND guild_id = ?2",
-                    params![discord_id, guild_id],
-                )?;
+                cama_db_core::grant_exclusion_credit(&transaction, guild_id, discord_id, 1)?;
             }
         }
         transaction.commit()?;
@@ -1187,15 +1171,20 @@ fn decode_raw(raw: RawPendingMatch) -> Result<PendingMatchRecord, PendingMatchRe
     })
 }
 
-fn encode_state(state: &PendingMatchState) -> Result<String, PendingMatchRepositoryError> {
+fn state_payload(state: &PendingMatchState) -> Result<Value, PendingMatchRepositoryError> {
     let mut payload = serde_json::to_value(state)
         .map_err(|error| PendingMatchRepositoryError::EncodePayload(error.to_string()))?;
     if let Some(object) = payload.as_object_mut() {
         // This is row metadata even if a caller manually placed it in `extra`.
         object.remove("pending_match_id");
+        // Older matches carry this retired award in the flattened extra fields.
+        object.remove("half_exclusion_increment_ids");
     }
-    serde_json::to_string(&payload)
-        .map_err(|error| PendingMatchRepositoryError::EncodePayload(error.to_string()))
+    Ok(payload)
+}
+
+fn encode_state(state: &PendingMatchState) -> Result<String, PendingMatchRepositoryError> {
+    Ok(state_payload(state)?.to_string())
 }
 
 #[cfg(test)]
@@ -1509,6 +1498,7 @@ mod tests {
                     guild_id INTEGER,
                     pending_match_id INTEGER
                 );
+                CREATE TABLE low_priority_state(guild_id INTEGER,discord_id INTEGER,active INTEGER,wins_remaining INTEGER);
                 CREATE TABLE bets(guild_id INTEGER,pending_match_id INTEGER,match_id INTEGER);
                 CREATE TABLE first_game_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);",
             )
@@ -1637,6 +1627,21 @@ mod tests {
             payload["betting_control_audit"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn legacy_partial_credit_is_ignored_when_resaving_a_match() {
+        let pending: PendingMatchState = serde_json::from_value(json!({
+            "full_exclusion_increment_ids": [11],
+            "half_exclusion_increment_ids": [12],
+            "future_field": true
+        }))
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&super::encode_state(&pending).unwrap()).unwrap();
+        assert_eq!(saved["full_exclusion_increment_ids"], json!([11]));
+        assert!(saved.get("half_exclusion_increment_ids").is_none());
+        assert_eq!(saved["future_field"], true);
     }
 
     #[test]
@@ -1779,6 +1784,12 @@ mod tests {
                 )
                 .expect("insert abort player fixture");
         }
+        connection
+            .execute(
+                "INSERT INTO low_priority_state VALUES (?1,11,1,2)",
+                [GUILD_A],
+            )
+            .unwrap();
         let aborted = repository
             .create_pending_match(GUILD_A, &state(&[11, 12]))
             .expect("create aborted pending match");
@@ -1814,16 +1825,16 @@ mod tests {
                     "SELECT exclusion_count FROM players
                      WHERE guild_id=?1 AND discord_id=?2",
                     params![guild_id, discord_id],
-                    |row| row.get::<_, i64>(0),
+                    |row| row.get::<_, f64>(0),
                 )
                 .expect("read abort exclusion count")
         };
-        assert_eq!(exclusion_count(GUILD_A, 11), 6);
-        assert_eq!(exclusion_count(GUILD_A, 12), 6);
-        assert_eq!(exclusion_count(GUILD_B, 11), 9);
-        assert_eq!(exclusion_count(GUILD_B, 12), 9);
-        assert_eq!(exclusion_count(GUILD_A, 21), 7);
-        assert_eq!(exclusion_count(GUILD_A, 22), 7);
+        assert_eq!(exclusion_count(GUILD_A, 11), 5.5);
+        assert_eq!(exclusion_count(GUILD_A, 12), 6.0);
+        assert_eq!(exclusion_count(GUILD_B, 11), 9.0);
+        assert_eq!(exclusion_count(GUILD_B, 12), 9.0);
+        assert_eq!(exclusion_count(GUILD_A, 21), 7.0);
+        assert_eq!(exclusion_count(GUILD_A, 22), 7.0);
         assert!(
             repository
                 .pending_match(GUILD_A, aborted.pending_match_id)

@@ -345,7 +345,7 @@ fn test_exclusion_preferences_are_guild_scoped() {
     fixture
         .connection()
         .execute(
-            "UPDATE players SET exclusion_count=4 WHERE discord_id=3 AND guild_id=?1",
+            "UPDATE players SET exclusion_count=4.5 WHERE discord_id=3 AND guild_id=?1",
             params![GUILD],
         )
         .expect("set primary guild exclusion count");
@@ -365,7 +365,7 @@ fn test_exclusion_preferences_are_guild_scoped() {
             .expect("read primary guild")
             .expect("primary guild row")
             .exclusion_count,
-        4
+        4.5
     );
     assert_eq!(
         fixture
@@ -374,7 +374,7 @@ fn test_exclusion_preferences_are_guild_scoped() {
             .expect("read secondary guild")
             .expect("secondary guild row")
             .exclusion_count,
-        1
+        1.0
     );
 }
 

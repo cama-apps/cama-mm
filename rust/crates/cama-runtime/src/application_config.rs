@@ -13,6 +13,7 @@ use std::sync::Arc;
 use cama_app::opendota_http::{OpenDotaHttpBuildError, OpenDotaRuntimeServices};
 use cama_app::service_container::ServiceContainerOptions;
 use cama_app::shop_commands::SHOP_SOFT_AVOID_COST;
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use cama_db::schema_manager::MigrationSettings;
 use cama_domain::rating::{MAX_GLICKO_RD, MAX_RATING_SWING_PER_GAME};
 
@@ -476,7 +477,7 @@ impl ApplicationConfig {
                 lobby_ready_threshold: p.i64("LOBBY_READY_THRESHOLD", 10),
                 lottery_activity_days: p.i64("LOTTERY_ACTIVITY_DAYS", 14),
                 low_priority_mmr_multiplier: 1.10,
-                low_priority_profit_tax_rate: p.clamped_rate("LOW_PRIORITY_PROFIT_TAX_RATE", 0.10),
+                low_priority_profit_tax_rate: p.clamped_rate("LOW_PRIORITY_PROFIT_TAX_RATE", 0.15),
                 max_debt: p.i64("MAX_DEBT", 500),
                 max_rating_swing_per_game: migration
                     .openskill
@@ -565,7 +566,7 @@ impl ApplicationConfig {
                 trivia_cooldown_seconds: p.i64("TRIVIA_COOLDOWN_SECONDS", 21600),
                 trivia_reward_per_question: p.i64("TRIVIA_REWARD_PER_QUESTION", 1),
                 use_glicko: p.bool("USE_GLICKO", true),
-                vanity_tax_rate: p.clamped_rate("VANITY_TAX_RATE", 0.2),
+                vanity_tax_rate: p.clamped_rate("VANITY_TAX_RATE", DEFAULT_VANITY_TAX_RATE),
                 wheel_bankrupt_target_ev: p.f64("WHEEL_BANKRUPT_TARGET_EV", 12.0),
                 wheel_golden_target_ev: p.f64("WHEEL_GOLDEN_TARGET_EV", -82.5),
                 wheel_target_ev: p.f64("WHEEL_TARGET_EV", -27.5),
@@ -850,6 +851,13 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(debug.contains("DEADLOCK_STEAM_PASSWORD"));
         assert!(!debug.contains("deadlock-fixture-password"));
+    }
+
+    #[test]
+    fn profit_tax_defaults() {
+        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
+        assert_eq!(config.values.vanity_tax_rate, 0.30);
+        assert_eq!(config.values.low_priority_profit_tax_rate, 0.15);
     }
 
     #[test]

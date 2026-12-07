@@ -4696,7 +4696,6 @@ impl MatchHandler {
         if pending.state.exclusion_updates_deferred {
             core.exclusion_decay_ids = participant_ids.clone();
             core.full_exclusion_increment_ids = pending.state.full_exclusion_increment_ids.clone();
-            core.half_exclusion_increment_ids = pending.state.half_exclusion_increment_ids.clone();
         }
         if !pending.state.is_draft {
             core.effective_avoid_ids = pending.state.effective_avoid_ids.clone();

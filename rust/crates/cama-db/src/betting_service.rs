@@ -1256,11 +1256,7 @@ impl BettingServiceRepository {
             .intersection(&requested_participants)
             .filter(|id| grant_exclusions && **id > 0)
         {
-            transaction.execute(
-                "UPDATE players SET exclusion_count=COALESCE(exclusion_count,0)+1,
-                    updated_at=CURRENT_TIMESTAMP WHERE guild_id=?1 AND discord_id=?2",
-                params![guild_id, discord_id],
-            )?;
+            cama_db_core::grant_exclusion_credit(&transaction, guild_id, *discord_id, 1)?;
         }
         transaction.execute(
             "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)

@@ -118,7 +118,8 @@ pub enum AdminLobbyScope {
 pub struct AdminLobbyEjectionRequest {
     pub guild_id: i64,
     pub player_id: i64,
-    pub player_display_name: String,
+    /// Only explicit moderation suspensions announce the removal in the lobby thread.
+    pub announcement_name: Option<String>,
     pub scope: AdminLobbyScope,
 }
 

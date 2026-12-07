@@ -86,6 +86,19 @@ pub trait PendingMatchPort {
     }
 }
 
+/// Low priority and a moderator suspension can overlap and expire independently.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LobbyRestriction {
+    Suspension(Box<LobbySuspension>),
+    LowPriority { until: i64 },
+}
+
+impl From<LobbySuspension> for LobbyRestriction {
+    fn from(value: LobbySuspension) -> Self {
+        Self::Suspension(Box::new(value))
+    }
+}
+
 /// Existing-schema moderation boundary used by lobby membership mutations.
 ///
 /// Reads may close a completed suspension, so callers must never hold the
@@ -97,7 +110,7 @@ pub trait LobbyModerationPort: Send + Sync {
         player_id: UserId,
         scope: LobbyScope,
         now: i64,
-    ) -> Result<Option<LobbySuspension>, String>;
+    ) -> Result<Option<LobbyRestriction>, String>;
     fn any_suspended(
         &self,
         player_ids: &BTreeSet<UserId>,
@@ -158,7 +171,7 @@ pub enum LobbyCreationError {
     #[error("only eligible players may create the low-skill lobby")]
     RatingTooHigh,
     #[error("player is suspended from this lobby")]
-    Suspended(Box<LobbySuspension>),
+    Suspended(LobbyRestriction),
     #[error("could not verify lobby suspension: {0}")]
     ModerationGuard(String),
     #[error(transparent)]
@@ -174,7 +187,7 @@ pub struct JoinCommit {
 pub enum JoinContext {
     Joined(JoinCommit),
     PendingMatch(PendingMatchState),
-    Suspension(Box<LobbySuspension>),
+    Suspension(LobbyRestriction),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -223,11 +236,11 @@ impl JoinOutcome {
         }
     }
 
-    fn suspended(state: LobbySuspension) -> Self {
+    fn suspended(state: LobbyRestriction) -> Self {
         Self {
             success: false,
             failure: Some(JoinFailure::Suspended),
-            context: Some(JoinContext::Suspension(Box::new(state))),
+            context: Some(JoinContext::Suspension(state)),
         }
     }
 
@@ -495,7 +508,7 @@ where
         &self,
         player_id: UserId,
         scope: LobbyScope,
-    ) -> Result<Option<LobbySuspension>, String> {
+    ) -> Result<Option<LobbyRestriction>, String> {
         self.moderation.as_ref().map_or(Ok(None), |moderation| {
             moderation.active_suspension(
                 player_id,
@@ -556,7 +569,7 @@ where
                 .active_suspension(creator_id, scope)
                 .map_err(LobbyCreationError::ModerationGuard)?
         {
-            return Err(LobbyCreationError::Suspended(Box::new(suspension)));
+            return Err(LobbyCreationError::Suspended(suspension));
         }
         let _writes = self.lock_writes();
         // A concurrent creator may have published this scope while the

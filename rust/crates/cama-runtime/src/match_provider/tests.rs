@@ -2535,7 +2535,10 @@ async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_
     pending.state.excluded_player_ids = vec![81_110, 81_111];
     pending.state.exclusion_updates_deferred = true;
     pending.state.full_exclusion_increment_ids = vec![81_110];
-    pending.state.half_exclusion_increment_ids = vec![81_111];
+    // A pre-upgrade payload can still list a partial award. It must not pay out.
+    let mut legacy = serde_json::to_value(&pending.state).unwrap();
+    legacy["half_exclusion_increment_ids"] = json!([81_111]);
+    pending.state = serde_json::from_value(legacy).unwrap();
     pending.state.effective_avoid_ids = vec![avoid.id];
     assert!(
         PendingMatchRepository::new(fixture.database.path())
@@ -2610,7 +2613,7 @@ async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_
             },
         )
         .expect("read committed policy effects");
-    assert_eq!(policy_before, (2, 1, 9, 5, 10, 10));
+    assert_eq!(policy_before, (2, 1, 9, 4, 10, 10));
     drop(connection);
 
     let context = ReadyRecoveryContext::new(
@@ -4231,7 +4234,7 @@ async fn test_shuffle_abort_applies_single_participant_only_exclusion_credit() {
     for player_id in &participant_ids {
         assert_eq!(
             after.get(player_id).copied().expect("participant after"),
-            before.get(player_id).copied().expect("participant before") + 1
+            before.get(player_id).copied().expect("participant before") + 1.0
         );
     }
     for player_id in excluded_ids {
@@ -4329,13 +4332,6 @@ fn test_record_applies_deferred_exclusion_factor_updates() {
         prepared.pending.state.excluded_conditional_player_ids,
         [conditional_id]
     );
-    assert!(
-        prepared
-            .pending
-            .state
-            .half_exclusion_increment_ids
-            .is_empty()
-    );
     fixture
         .provider
         .handler
@@ -4358,13 +4354,13 @@ fn test_record_applies_deferred_exclusion_factor_updates() {
     for player_id in prepared.pending.state.participant_ids() {
         assert_eq!(
             after.get(&player_id).copied().expect("participant after"),
-            (before.get(&player_id).copied().expect("participant before") - 1).max(0)
+            (before.get(&player_id).copied().expect("participant before") - 1.0).max(0.0)
         );
     }
     for player_id in &prepared.pending.state.full_exclusion_increment_ids {
         assert_eq!(
             after.get(player_id).copied().expect("excluded after"),
-            before.get(player_id).copied().expect("excluded before") + 5
+            before.get(player_id).copied().expect("excluded before") + 5.0
         );
     }
     assert_eq!(
@@ -4597,7 +4593,7 @@ fn test_goodness_includes_low_priority_selection_penalty_and_team_bonus() {
         extra_f64(&penalized.pending.state, "goodness_score").expect("penalized goodness");
     // Two selected low-priority players at LOW_PRIORITY_GOODNESS_PENALTY each,
     // less the one-team grouping bonus.
-    assert!((penalized_score - baseline_score - 1_220.0).abs() < 1e-9);
+    assert!((penalized_score - baseline_score - 1_880.0).abs() < 1e-9);
 }
 
 #[test]
@@ -5207,7 +5203,7 @@ async fn recording_recovery_and_first_attempt_apply_the_same_streaming_tax() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(tax, 2, "recovery={recover}");
+        assert_eq!(tax, 3, "recovery={recover}");
     }
 }
 
@@ -7085,7 +7081,6 @@ async fn test_execute_shuffle_passes_no_conditional_exclusions_to_match_service(
         .next()
         .expect("regular shuffle persisted");
     assert!(pending.state.excluded_conditional_player_ids.is_empty());
-    assert!(pending.state.half_exclusion_increment_ids.is_empty());
 
     let mut wait_snapshot = roster_snapshot(vec![100, 101, 102], None, 10);
     wait_snapshot.player_join_times = BTreeMap::from([
@@ -7318,13 +7313,6 @@ fn test_readycheck_nonresponders_are_forwarded_to_normal_shuffle() {
     assert_eq!(
         prepared.pending.state.excluded_conditional_player_ids,
         nonresponders
-    );
-    assert!(
-        prepared
-            .pending
-            .state
-            .half_exclusion_increment_ids
-            .is_empty()
     );
 }
 

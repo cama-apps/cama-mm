@@ -26,7 +26,7 @@ pub const LOW_PRIORITY_EFFECTIVENESS: f64 = 0.5;
 /// Avoids aimed at a low-priority player are twice as effective.
 pub const LOW_PRIORITY_AVOID_TARGET_EFFECTIVENESS: f64 = 2.0;
 /// Match goodness penalty for every selected low-priority player.
-pub const LOW_PRIORITY_GOODNESS_PENALTY: f64 = 660.0;
+pub const LOW_PRIORITY_GOODNESS_PENALTY: f64 = 990.0;
 /// Goodness bonus for grouping low-priority players on one team.
 pub const LOW_PRIORITY_TEAM_GROUPING_BONUS: f64 = 100.0;
 
@@ -328,7 +328,7 @@ pub struct ShuffleConstraints<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct PoolOptions<'a> {
     /// Keyed by Discord ID; players without an ID have no exclusion history.
-    pub exclusion_counts: Option<&'a HashMap<i64, usize>>,
+    pub exclusion_counts: Option<&'a HashMap<i64, f64>>,
     /// Discord IDs of the previous match's participants.
     pub recent_match_ids: Option<&'a HashSet<i64>>,
     pub constraints: ShuffleConstraints<'a>,
@@ -648,7 +648,7 @@ impl BalancedShuffler {
         player_values.iter().sum::<f64>() * 0.32
     }
 
-    /// Bonus of 1.3 points per whole minute waited by selected players with Discord IDs.
+    /// Bonus of 1.4 points per whole minute waited by selected players with Discord IDs.
     #[must_use]
     pub fn calculate_lobby_wait_bonus(
         players: &[&Player],
@@ -662,7 +662,7 @@ impl BalancedShuffler {
             .filter_map(|player| player.discord_id)
             .map(|discord_id| wait_minutes.get(&discord_id).copied().unwrap_or_default())
             .sum::<i64>() as f64
-            * 1.3
+            * 1.4
     }
 
     /// Active rating system uncertainty bonus.
@@ -1362,7 +1362,7 @@ impl BalancedShuffler {
         captain_a: &Player,
         captain_b: &Player,
         candidates: &[Player],
-        exclusion_counts: Option<&HashMap<i64, usize>>,
+        exclusion_counts: Option<&HashMap<i64, f64>>,
         recent_match_ids: Option<&HashSet<i64>>,
     ) -> Result<DraftPoolResult, ShufflerError> {
         if candidates.len() < 8 {
@@ -1448,7 +1448,7 @@ impl BalancedShuffler {
         captain_a: &Player,
         captain_b: &Player,
         candidates: &[Player],
-        exclusion_counts: Option<&HashMap<i64, usize>>,
+        exclusion_counts: Option<&HashMap<i64, f64>>,
         recent_match_ids: Option<&HashSet<i64>>,
     ) -> Result<DraftPoolResult, ShufflerError> {
         if candidates.len() < 8 {
@@ -1636,7 +1636,7 @@ impl BalancedShuffler {
         candidates: &[Player],
         selected_indices: &[usize],
         excluded_indices: &[usize],
-        exclusion_counts: Option<&HashMap<i64, usize>>,
+        exclusion_counts: Option<&HashMap<i64, f64>>,
         recent_match_ids: Option<&HashSet<i64>>,
         context: &mut ScoringContext,
     ) -> Result<f64, ShufflerError> {
@@ -1701,7 +1701,7 @@ impl BalancedShuffler {
             let mut order = sorted.clone();
             order.sort_by(|left, right| {
                 let effective = |player: &&Player| {
-                    let base = exclusion_count(exclusion_counts, player) as f64;
+                    let base = exclusion_count(exclusion_counts, player);
                     if is_recent(recent_ids, player) && self.exclusion_penalty_weight != 0.0 {
                         base - self.recent_match_penalty_weight / self.exclusion_penalty_weight
                     } else {
@@ -1752,7 +1752,7 @@ impl BalancedShuffler {
 
         let exclusion_penalty = excluded
             .iter()
-            .map(|player| exclusion_count(exclusion_counts, player) as f64)
+            .map(|player| exclusion_count(exclusion_counts, player))
             .sum::<f64>()
             * self.exclusion_penalty_weight;
         let recent_penalty = recent_ids.map_or(0.0, |_| {
@@ -2032,7 +2032,7 @@ impl BalancedShuffler {
         });
         let exclusion_penalty = excluded_players
             .iter()
-            .map(|player| exclusion_count(options.exclusion_counts, player) as f64)
+            .map(|player| exclusion_count(options.exclusion_counts, player))
             .sum::<f64>()
             * self.exclusion_penalty_weight;
         let selected_ids = discord_ids(&selected_players);
@@ -2316,7 +2316,7 @@ impl BalancedShuffler {
                 .collect();
             let exclusion_penalty = excluded
                 .iter()
-                .map(|player| exclusion_count(options.exclusion_counts, player) as f64)
+                .map(|player| exclusion_count(options.exclusion_counts, player))
                 .sum::<f64>()
                 * self.exclusion_penalty_weight;
             let selected_ids = discord_ids(&selected);
@@ -2546,7 +2546,7 @@ fn discord_ids(players: &[&Player]) -> HashSet<i64> {
         .collect()
 }
 
-fn exclusion_count(exclusion_counts: Option<&HashMap<i64, usize>>, player: &Player) -> usize {
+fn exclusion_count(exclusion_counts: Option<&HashMap<i64, f64>>, player: &Player) -> f64 {
     player
         .discord_id
         .and_then(|discord_id| exclusion_counts?.get(&discord_id).copied())
@@ -2646,7 +2646,7 @@ fn draft_pool_result_from_indices(
 
 fn draft_exclusion_penalty<'a, I>(
     players: I,
-    exclusion_counts: Option<&HashMap<i64, usize>>,
+    exclusion_counts: Option<&HashMap<i64, f64>>,
     weight: f64,
 ) -> f64
 where
@@ -2654,7 +2654,7 @@ where
 {
     players
         .into_iter()
-        .map(|player| exclusion_count(exclusion_counts, player) as f64)
+        .map(|player| exclusion_count(exclusion_counts, player))
         .sum::<f64>()
         * weight
 }
@@ -2962,12 +2962,12 @@ mod tests {
     }
 
     #[test]
-    fn test_low_priority_penalty_is_660_per_selected_player() {
+    fn test_low_priority_penalty_is_990_per_selected_player() {
         let selected = HashSet::from([100, 101, 102]);
         let low_priority = HashSet::from([100, 101, 999]);
         assert_eq!(
             BalancedShuffler::calculate_low_priority_penalty(&selected, Some(&low_priority)),
-            1_320.0
+            1_980.0
         );
     }
 
@@ -3266,9 +3266,9 @@ mod tests {
                 (
                     id(player),
                     if low_priority.contains(&player.discord_id.unwrap()) {
-                        100
+                        100.0
                     } else {
-                        0
+                        0.0
                     },
                 )
             })
@@ -3328,9 +3328,9 @@ mod tests {
                 (
                     id(player),
                     if low_priority.contains(&player.discord_id.unwrap()) {
-                        20
+                        20.0
                     } else {
-                        0
+                        0.0
                     },
                 )
             })
@@ -3394,9 +3394,9 @@ mod tests {
                 (
                     id(player),
                     if low_priority.contains(&player.discord_id.unwrap()) {
-                        20
+                        20.0
                     } else {
-                        0
+                        0.0
                     },
                 )
             })
@@ -3620,12 +3620,12 @@ mod tests {
     }
 
     #[test]
-    fn test_goodness_adds_660_per_active_low_priority_player() {
+    fn test_goodness_adds_990_per_active_low_priority_player() {
         let selected = (1_000..1_010).collect::<HashSet<_>>();
         let active = HashSet::from([1_000, 1_001]);
         let baseline = BalancedShuffler::calculate_low_priority_penalty(&selected, None);
         let penalized = BalancedShuffler::calculate_low_priority_penalty(&selected, Some(&active));
-        assert_eq!(penalized - baseline, 1_320.0);
+        assert_eq!(penalized - baseline, 1_980.0);
     }
 
     #[test]
@@ -3646,7 +3646,7 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let baseline = BalancedShuffler::calculate_lobby_wait_bonus(&refs, None);
         let waited = BalancedShuffler::calculate_lobby_wait_bonus(&refs, Some(&waits));
-        approx(baseline - waited, -71.5);
+        approx(baseline - waited, -77.0);
     }
 
     #[test]
@@ -3763,7 +3763,7 @@ mod tests {
         let exclusion_counts = players
             .iter()
             .zip(exclusion_factors)
-            .map(|(player, factor)| (id(player), factor))
+            .map(|(player, factor)| (id(player), f64::from(factor)))
             .collect::<HashMap<_, _>>();
         let shuffler = BalancedShuffler {
             use_glicko: false,
@@ -4858,22 +4858,33 @@ mod tests {
             .collect();
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            exclusion_penalty_weight: 0.0,
+            exclusion_penalty_weight: 72.0,
             recent_match_penalty_weight: 0.0,
             rd_priority_weight: 0.0,
             ..BalancedShuffler::default()
         };
-        let waits = HashMap::from([(long_waiter_id, 30)]);
-        let result = shuffler
-            .shuffle_from_pool(
-                &players,
-                PoolOptions {
-                    lobby_wait_minutes: Some(&waits),
-                    ..PoolOptions::default()
-                },
-            )
-            .expect("pool shuffle succeeds");
-        assert!(selected_ids(&result).contains(&long_waiter_id));
+        // Everyone else has half a point of exclusion credit (36 points).
+        // At 1.4 per minute the waiter overtakes them between 25 and 26 minutes.
+        let exclusions = players
+            .iter()
+            .map(id)
+            .filter(|id| *id != long_waiter_id)
+            .map(|id| (id, 0.5))
+            .collect::<HashMap<_, _>>();
+        for (minutes, selected) in [(25, false), (26, true)] {
+            let waits = HashMap::from([(long_waiter_id, minutes)]);
+            let result = shuffler
+                .shuffle_from_pool(
+                    &players,
+                    PoolOptions {
+                        exclusion_counts: Some(&exclusions),
+                        lobby_wait_minutes: Some(&waits),
+                        ..PoolOptions::default()
+                    },
+                )
+                .expect("pool shuffle succeeds");
+            assert_eq!(selected_ids(&result).contains(&long_waiter_id), selected);
+        }
     }
 
     #[test]
@@ -5444,9 +5455,9 @@ mod tests {
         let players: Vec<Player> = (0..11)
             .map(|index| full_flex_player(format!("Player{index}"), 1_500, index + 1))
             .collect();
-        let mut counts: HashMap<i64, usize> =
-            players.iter().map(|player| (id(player), 5)).collect();
-        counts.insert(id(&players[0]), 0);
+        let mut counts: HashMap<i64, f64> =
+            players.iter().map(|player| (id(player), 5.0)).collect();
+        counts.insert(id(&players[0]), 0.0);
         let shuffler = BalancedShuffler {
             use_glicko: false,
             exclusion_penalty_weight: 500.0,
@@ -5481,9 +5492,9 @@ mod tests {
         players[0].name = "Twin".to_owned();
         players[1].name = "Twin".to_owned();
 
-        let mut counts: HashMap<i64, usize> =
-            players.iter().map(|player| (id(player), 5)).collect();
-        counts.insert(2, 0);
+        let mut counts: HashMap<i64, f64> =
+            players.iter().map(|player| (id(player), 5.0)).collect();
+        counts.insert(2, 0.0);
         let exclusion_shuffler = BalancedShuffler {
             use_glicko: false,
             exclusion_penalty_weight: 500.0,
@@ -5502,8 +5513,8 @@ mod tests {
             .expect("greedy shuffle succeeds");
         assert_eq!(excluded_ids(&greedy.excluded), HashSet::from([2]));
 
-        let zero_counts: HashMap<i64, usize> =
-            players.iter().map(|player| (id(player), 0)).collect();
+        let zero_counts: HashMap<i64, f64> =
+            players.iter().map(|player| (id(player), 0.0)).collect();
         let recent = HashSet::from([2_i64]);
         let recent_shuffler = BalancedShuffler {
             use_glicko: false,
@@ -5539,10 +5550,10 @@ mod tests {
             })
             .collect();
         let players = with_discord_ids(players);
-        let mut counts: HashMap<i64, usize> =
-            players.iter().map(|player| (id(player), 5)).collect();
-        counts.insert(id(&players[8]), 0);
-        counts.insert(id(&players[9]), 0);
+        let mut counts: HashMap<i64, f64> =
+            players.iter().map(|player| (id(player), 5.0)).collect();
+        counts.insert(id(&players[8]), 0.0);
+        counts.insert(id(&players[9]), 0.0);
         let shuffler = BalancedShuffler {
             use_glicko: false,
             off_role_flat_penalty: 50.0,
@@ -5578,10 +5589,10 @@ mod tests {
             })
             .collect();
         let players = with_discord_ids(players);
-        let counts: HashMap<i64, usize> = players
+        let counts: HashMap<i64, f64> = players
             .iter()
             .enumerate()
-            .map(|(index, player)| (id(player), index))
+            .map(|(index, player)| (id(player), index as f64))
             .collect();
         let recent = HashSet::from([id(&players[0]), id(&players[3]), id(&players[7])]);
         let result = BalancedShuffler {
@@ -5650,7 +5661,7 @@ mod tests {
         let recent = HashSet::from([id(&players[12]), id(&players[13])]);
         let counts = players
             .iter()
-            .map(|player| (id(player), 5))
+            .map(|player| (id(player), 5.0))
             .collect::<HashMap<_, _>>();
         let result = BalancedShuffler {
             use_glicko: false,
@@ -5676,7 +5687,7 @@ mod tests {
         let recent = HashSet::from([id(&players[0]), id(&players[1])]);
         let counts = players
             .iter()
-            .map(|player| (id(player), 0))
+            .map(|player| (id(player), 0.0))
             .collect::<HashMap<_, _>>();
         let shuffler = BalancedShuffler {
             use_glicko: false,
@@ -5716,7 +5727,7 @@ mod tests {
         let recent = players.iter().map(id).collect::<HashSet<_>>();
         let counts = players
             .iter()
-            .map(|player| (id(player), 0))
+            .map(|player| (id(player), 0.0))
             .collect::<HashMap<_, _>>();
         let shuffler = BalancedShuffler {
             use_glicko: false,
@@ -5753,7 +5764,7 @@ mod tests {
         let recent = players[..4].iter().map(id).collect::<HashSet<_>>();
         let counts = players
             .iter()
-            .map(|player| (id(player), 0))
+            .map(|player| (id(player), 0.0))
             .collect::<HashMap<_, _>>();
         let result = BalancedShuffler {
             use_glicko: false,
@@ -5780,9 +5791,9 @@ mod tests {
         let recent = HashSet::from([id(&players[0])]);
         let mut counts = players
             .iter()
-            .map(|player| (id(player), 0))
+            .map(|player| (id(player), 0.0))
             .collect::<HashMap<_, _>>();
-        counts.insert(id(&players[0]), 100);
+        counts.insert(id(&players[0]), 100.0);
         let result = BalancedShuffler {
             use_glicko: false,
             recent_match_penalty_weight: 25.0,
@@ -6017,7 +6028,7 @@ mod tests {
             let exclusions = players
                 .iter()
                 .enumerate()
-                .map(|(index, player)| (id(player), index % 3))
+                .map(|(index, player)| (id(player), (index % 3) as f64))
                 .collect::<HashMap<_, _>>();
             let waits = HashMap::from([(id(&players[0]), 12), (id(&players[2]), 30)]);
             let low_priority = HashSet::from([id(&players[3])]);
@@ -6339,9 +6350,9 @@ mod tests {
     fn assert_split_bound_matches(seed: u64, recent_count: usize, max_roles: usize) {
         let players = seeded_pool(seed, "Seeded", max_roles);
         let mut random = SplitMix64(seed ^ 0xB0A0D);
-        let counts: HashMap<i64, usize> = players
+        let counts: HashMap<i64, f64> = players
             .iter()
-            .map(|player| (id(player), random.index(6)))
+            .map(|player| (id(player), random.index(6) as f64))
             .collect();
         let recent: HashSet<i64> = players.iter().take(recent_count).map(id).collect();
         let shuffler = BalancedShuffler {
@@ -6736,7 +6747,7 @@ mod tests {
             })
             .collect();
         let players = with_discord_ids(players);
-        let counts: HashMap<i64, usize> = players.iter().map(|player| (id(player), 0)).collect();
+        let counts: HashMap<i64, f64> = players.iter().map(|player| (id(player), 0.0)).collect();
         let result = BalancedShuffler {
             off_role_flat_penalty: 100.0,
             exclusion_penalty_weight: 75.0,
@@ -6783,10 +6794,10 @@ mod tests {
     #[test]
     fn test_higher_weight_prevents_repeat_exclusions() {
         let players = with_discord_ids(create_players_with_roles(14, 1_500, 0));
-        let counts: HashMap<i64, usize> = players
+        let counts: HashMap<i64, f64> = players
             .iter()
             .enumerate()
-            .map(|(index, player)| (id(player), usize::from(index < 4) * 2))
+            .map(|(index, player)| (id(player), if index < 4 { 2.0 } else { 0.0 }))
             .collect();
         let result = BalancedShuffler {
             off_role_flat_penalty: 100.0,
@@ -7025,10 +7036,7 @@ mod tests {
     fn test_draft_select_exclusion_penalty_keeps_frequently_excluded() {
         let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
         let candidates = with_discord_ids(draft_candidates(10, 1_500.0, 10.0));
-        let counts = HashMap::from([
-            (id(&candidates[8]), 100_usize),
-            (id(&candidates[9]), 100_usize),
-        ]);
+        let counts = HashMap::from([(id(&candidates[8]), 100.0), (id(&candidates[9]), 100.0)]);
         let result = BalancedShuffler::default()
             .select_draft_pool(&captain_a, &captain_b, &candidates, Some(&counts), None)
             .expect("exclusion-aware draft pool");
@@ -7112,9 +7120,9 @@ mod tests {
         let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
         let candidates = with_discord_ids(draft_candidates(15, 1_500.0, 10.0));
         let counts = HashMap::from([
-            (id(&candidates[12]), 100_usize),
-            (id(&candidates[13]), 100_usize),
-            (id(&candidates[14]), 100_usize),
+            (id(&candidates[12]), 100.0),
+            (id(&candidates[13]), 100.0),
+            (id(&candidates[14]), 100.0),
         ]);
         let result = BalancedShuffler::default()
             .select_draft_pool_beam(&captain_a, &captain_b, &candidates, Some(&counts), None)
@@ -7312,9 +7320,9 @@ mod tests {
             .into_iter()
             .take(pool_size)
             .collect();
-        let counts: HashMap<i64, usize> = players
+        let counts: HashMap<i64, f64> = players
             .iter()
-            .map(|player| (id(player), (id(player) % 4) as usize))
+            .map(|player| (id(player), (id(player) % 4) as f64))
             .collect();
         let recent: HashSet<i64> = players.iter().take(4).map(id).collect();
         let avoids = [SoftAvoid {
@@ -7426,9 +7434,9 @@ mod tests {
                 buyer_discord_id: 4,
                 partner_discord_id: 9,
             }];
-            let counts: HashMap<i64, usize> = players
+            let counts: HashMap<i64, f64> = players
                 .iter()
-                .map(|player| (id(player), (id(player) % 3) as usize))
+                .map(|player| (id(player), (id(player) % 3) as f64))
                 .collect();
             let shuffler = BalancedShuffler {
                 off_role_flat_penalty: 60.0,

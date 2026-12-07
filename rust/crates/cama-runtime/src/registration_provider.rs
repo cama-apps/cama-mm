@@ -2607,7 +2607,16 @@ impl PlayerRegistrationHandler {
             sections.push(format_suspension(suspension));
         }
         if let Some(state) = low_priority.as_ref() {
-            sections.push(format_low_priority(state));
+            let mut status = format_low_priority(state);
+            if let Some(until) = state
+                .queue_blocked_until(now)
+                .map_err(|error| error.to_string())?
+            {
+                status.push_str(&format!(
+                    "\nThe low-priority queue block ends <t:{until}:F> (<t:{until}:R>)."
+                ));
+            }
+            sections.push(status);
         }
         let message = if sections.is_empty() {
             "✅ All clear — you have no active lobby suspension or low priority.".to_owned()

@@ -496,13 +496,13 @@ async fn migrated_sqlite_resolution_taxes_active_low_priority_profit() {
         .await
         .expect("resolve migrated SQLite game through provider");
 
-    // A 50 JC payout on an 8 JC entry fee is 42 JC of profit, taxed at 10%.
+    // A 50 JC payout on an 8 JC entry fee is 42 JC of profit, taxed at 15%.
     assert_eq!(
         fixture
             .repository
             .player_balance(2, Some(77))
             .expect("low-priority town wallet"),
-        146
+        144
     );
     assert_eq!(
         fixture
@@ -519,7 +519,7 @@ async fn migrated_sqlite_resolution_taxes_active_low_priority_profit() {
         .resolution_summary
         .expect("atomic resolution receipt");
     assert!(receipt.contains("\"vanity_taxes\":{}"));
-    assert!(receipt.contains("\"low_priority_taxes\":{\"2\":4}"));
+    assert!(receipt.contains("\"low_priority_taxes\":{\"2\":6}"));
 
     let ledger = fixture
         .connection()
@@ -545,7 +545,7 @@ async fn migrated_sqlite_resolution_taxes_active_low_priority_profit() {
     assert!(!ledger.iter().any(|row| row.2 == "vanity_tax"));
     let low_priority_ledger = ledger
         .iter()
-        .find(|row| row.0 == 2 && row.1 == -4)
+        .find(|row| row.0 == 2 && row.1 == -6)
         .expect("low priority ledger context");
     let game_id_text = game_id.to_string();
     assert_eq!(low_priority_ledger.2, "low_priority_tax");
@@ -560,7 +560,7 @@ async fn migrated_sqlite_resolution_taxes_active_low_priority_profit() {
     );
     assert_eq!(
         low_priority_ledger.6.as_deref(),
-        Some("{\"profit\":42,\"bankruptcy_penalty\":0,\"vanity_tax\":0,\"low_priority_tax\":4}")
+        Some("{\"profit\":42,\"bankruptcy_penalty\":0,\"vanity_tax\":0,\"low_priority_tax\":6}")
     );
 }
 

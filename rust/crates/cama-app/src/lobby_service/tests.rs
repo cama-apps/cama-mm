@@ -214,7 +214,7 @@ impl LobbyModerationPort for FakeModeration {
         player_id: UserId,
         lobby_scope: LobbyScope,
         _now: i64,
-    ) -> Result<Option<LobbySuspension>, String> {
+    ) -> Result<Option<LobbyRestriction>, String> {
         self.calls
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -225,21 +225,23 @@ impl LobbyModerationPort for FakeModeration {
             .unwrap_or_else(|error| error.into_inner())
             .pop_front()
         {
-            return response;
+            return response.map(|state| state.map(Into::into));
         }
         let state = self
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        Ok(state.filter(|state| {
-            state.scope == SuspensionScope::All
-                || state.scope
-                    == match lobby_scope.kind {
-                        LobbyKind::Open => SuspensionScope::Open,
-                        LobbyKind::LowSkill => SuspensionScope::Lowskill,
-                    }
-        }))
+        Ok(state
+            .filter(|state| {
+                state.scope == SuspensionScope::All
+                    || state.scope
+                        == match lobby_scope.kind {
+                            LobbyKind::Open => SuspensionScope::Open,
+                            LobbyKind::LowSkill => SuspensionScope::Lowskill,
+                        }
+            })
+            .map(Into::into))
     }
 }
 
@@ -379,7 +381,7 @@ impl LobbyModerationPort for HookModeration {
         player_id: UserId,
         lobby_scope: LobbyScope,
         _now: i64,
-    ) -> Result<Option<LobbySuspension>, String> {
+    ) -> Result<Option<LobbyRestriction>, String> {
         // Snapshot first. A hook that commits a suspension models it landing
         // immediately after this unlocked read returned.
         let result = self
@@ -404,7 +406,7 @@ impl LobbyModerationPort for HookModeration {
         if let Some(hook) = hook {
             hook(call, player_id, lobby_scope);
         }
-        Ok(result)
+        Ok(result.map(Into::into))
     }
 }
 
@@ -848,7 +850,7 @@ fn suspension_gate_is_kind_scoped_and_preserves_exact_context() {
                 assert_eq!(outcome.failure, Some(JoinFailure::Suspended));
                 assert_eq!(
                     outcome.context,
-                    Some(JoinContext::Suspension(Box::new(suspension(
+                    Some(JoinContext::Suspension(LobbyRestriction::from(suspension(
                         suspension_scope
                     ))))
                 );
@@ -872,9 +874,9 @@ fn suspended_creator_can_view_existing_lobby_but_cannot_create_a_new_one() {
     let open = scope(LobbyKind::Open);
     assert_eq!(
         service.get_or_create_lobby(Some(UserId(10)), open),
-        Err(LobbyCreationError::Suspended(Box::new(suspension(
-            SuspensionScope::All
-        ))))
+        Err(LobbyCreationError::Suspended(LobbyRestriction::from(
+            suspension(SuspensionScope::All)
+        )))
     );
     assert!(service.get_lobby(open).is_none());
 
@@ -916,7 +918,7 @@ fn racing_suspension_is_rechecked_after_provisional_add_and_rolls_back() {
 
     let outcome = service.join_lobby(UserId(10), open);
 
-    assert_eq!(outcome, JoinOutcome::suspended(expected));
+    assert_eq!(outcome, JoinOutcome::suspended(expected.into()));
     assert!(service.get_lobby(open).is_none());
     assert_eq!(moderation.call_count(), 2);
 }
@@ -966,7 +968,7 @@ fn assert_scoped_suspension(suspension_scope: SuspensionScope, blocked: &[LobbyK
         if blocked.contains(&kind) {
             assert_eq!(
                 outcome,
-                JoinOutcome::suspended(suspension(suspension_scope))
+                JoinOutcome::suspended(suspension(suspension_scope).into())
             );
             assert!(
                 service
@@ -1009,7 +1011,7 @@ fn test_lobby_service_returns_exact_suspension_context_from_locked_join() {
     assert_eq!(outcome.failure, Some(JoinFailure::Suspended));
     assert_eq!(
         outcome.context,
-        Some(JoinContext::Suspension(Box::new(expected)))
+        Some(JoinContext::Suspension(LobbyRestriction::from(expected)))
     );
     assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
 }
@@ -1022,7 +1024,9 @@ fn test_suspended_creator_cannot_create_a_lobby() {
 
     assert_eq!(
         service.get_or_create_lobby(Some(UserId(10)), scope(LobbyKind::Open)),
-        Err(LobbyCreationError::Suspended(Box::new(expected)))
+        Err(LobbyCreationError::Suspended(LobbyRestriction::from(
+            expected
+        )))
     );
     assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
 }
@@ -1080,7 +1084,7 @@ fn test_join_rolls_back_when_suspension_lands_during_the_join() {
 
     assert_eq!(
         service.join_lobby(UserId(10), scope(LobbyKind::Open)),
-        JoinOutcome::suspended(expected)
+        JoinOutcome::suspended(expected.into())
     );
     assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
     assert_eq!(moderation.call_count(), 2);
@@ -1388,9 +1392,9 @@ fn test_moderation_queries_run_outside_manager_state_lock() {
     moderation.suspend(suspension(SuspensionScope::All));
     assert_eq!(
         service.get_or_create_lobby(Some(UserId(10)), scope(LobbyKind::LowSkill)),
-        Err(LobbyCreationError::Suspended(Box::new(suspension(
-            SuspensionScope::All
-        ))))
+        Err(LobbyCreationError::Suspended(LobbyRestriction::from(
+            suspension(SuspensionScope::All)
+        )))
     );
     assert!(moderation.calls.load(Ordering::SeqCst) >= 4);
 }
