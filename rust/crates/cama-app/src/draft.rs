@@ -150,7 +150,6 @@ pub struct DraftState {
     pub full_exclusion_increment_ids: Vec<i64>,
     #[serde(default)]
     pub excluded_conditional_player_ids: Vec<i64>,
-    pub half_exclusion_increment_ids: Vec<i64>,
     pub captain1_id: Option<i64>,
     pub captain2_id: Option<i64>,
     pub captain1_rating: f64,
@@ -191,7 +190,6 @@ impl DraftState {
             excluded_player_ids: Vec::new(),
             full_exclusion_increment_ids: Vec::new(),
             excluded_conditional_player_ids: Vec::new(),
-            half_exclusion_increment_ids: Vec::new(),
             captain1_id: None,
             captain2_id: None,
             captain1_rating: 0.0,
@@ -233,15 +231,6 @@ impl DraftState {
             .copied()
             .filter(|player_id| !picked.contains(player_id) && !captains.contains(player_id))
             .collect()
-    }
-
-    #[must_use]
-    pub fn conditional_exclusion_ids(&self) -> &[i64] {
-        if self.excluded_conditional_player_ids.is_empty() {
-            &self.half_exclusion_increment_ids
-        } else {
-            &self.excluded_conditional_player_ids
-        }
     }
 
     #[must_use]
@@ -406,9 +395,29 @@ const fn default_draft_active() -> bool {
 /// The newtype keeps the pre-existing `DraftStateSnapshot` API while making
 /// every `DraftState` field durable.  It intentionally contains no derived
 /// or publication-only state.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct DraftStateSnapshot(DraftState);
+
+impl<'de> Deserialize<'de> for DraftStateSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Older snapshots used the retired award list as exclusion metadata.
+        // Both keys can coexist, so a serde alias would reject valid snapshots.
+        let mut raw = serde_json::Value::deserialize(deserializer)?;
+        let legacy = raw
+            .as_object_mut()
+            .and_then(|fields| fields.remove("half_exclusion_increment_ids"));
+        let mut state: DraftState =
+            serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        if state.excluded_conditional_player_ids.is_empty()
+            && let Some(ids) = legacy
+        {
+            state.excluded_conditional_player_ids =
+                serde_json::from_value(ids).map_err(serde::de::Error::custom)?;
+        }
+        Ok(Self(state))
+    }
+}
 
 impl DraftStateSnapshot {
     /// Borrow the complete authoritative state.
@@ -1946,7 +1955,6 @@ pub struct PendingMatchState {
     pub excluded_conditional_player_ids: Vec<i64>,
     pub exclusion_updates_deferred: bool,
     pub full_exclusion_increment_ids: Vec<i64>,
-    pub half_exclusion_increment_ids: Vec<i64>,
     pub radiant_value: f64,
     pub dire_value: f64,
     pub value_diff: f64,
@@ -2534,28 +2542,37 @@ mod tests {
         state.player_pool_ids = vec![1, 2, 3];
         state.full_exclusion_increment_ids = vec![11, 12];
         state.excluded_conditional_player_ids = vec![13];
-        state.half_exclusion_increment_ids = vec![13];
         let restored = DraftState::from_snapshot(state.to_snapshot());
         assert_eq!(restored, state);
     }
 
     #[test]
-    fn legacy_draft_state_uses_half_increments_as_conditional_metadata() {
-        let mut state = DraftState::with_session(123, LobbyKind::LowSkill, 7);
-        state.half_exclusion_increment_ids = vec![13];
-        let mut legacy = serde_json::to_value(state.to_snapshot()).expect("serialize draft");
-        legacy
-            .as_object_mut()
-            .expect("draft snapshot object")
-            .remove("excluded_conditional_player_ids");
-        let restored = DraftStateSnapshot::from_json(
-            &serde_json::to_string(&legacy).expect("serialize legacy draft"),
-        )
-        .expect("deserialize legacy draft")
-        .into_state();
-
-        assert!(restored.excluded_conditional_player_ids.is_empty());
-        assert_eq!(restored.conditional_exclusion_ids(), [13]);
+    fn legacy_draft_exclusions_survive_only_as_metadata() {
+        let state = DraftState::with_session(123, LobbyKind::LowSkill, 7);
+        let mut legacy = serde_json::to_value(state.to_snapshot()).unwrap();
+        legacy["half_exclusion_increment_ids"] = serde_json::json!([13]);
+        for current in [None, Some(vec![]), Some(vec![14])] {
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("excluded_conditional_player_ids");
+            if let Some(ids) = &current {
+                legacy["excluded_conditional_player_ids"] = serde_json::json!(ids);
+            }
+            let restored = DraftStateSnapshot::from_json(&legacy.to_string()).unwrap();
+            let expected = current.filter(|ids| !ids.is_empty()).unwrap_or(vec![13]);
+            assert_eq!(
+                restored.as_state().excluded_conditional_player_ids,
+                expected
+            );
+            assert!(restored.as_state().full_exclusion_increment_ids.is_empty());
+            assert!(
+                !restored
+                    .to_json()
+                    .unwrap()
+                    .contains("half_exclusion_increment_ids")
+            );
+        }
     }
 
     #[test]
@@ -2574,7 +2591,7 @@ mod tests {
         ]);
         state.excluded_player_ids = vec![44, 55];
         state.full_exclusion_increment_ids = vec![44];
-        state.half_exclusion_increment_ids = vec![55];
+        state.excluded_conditional_player_ids = vec![55];
         state.captain1_id = Some(11);
         state.captain2_id = Some(22);
         state.captain1_rating = 1812.5;
@@ -3294,14 +3311,12 @@ mod tests {
             lobby_kind: "lowskill".to_owned(),
             exclusion_updates_deferred: true,
             full_exclusion_increment_ids: vec![11, 12],
-            half_exclusion_increment_ids: vec![13],
             ..PendingMatchState::default()
         };
         let restored = PendingMatchState::from_snapshot(state.to_snapshot());
         assert_eq!(restored.lobby_kind, "lowskill");
         assert!(restored.exclusion_updates_deferred);
         assert_eq!(restored.full_exclusion_increment_ids, [11, 12]);
-        assert_eq!(restored.half_exclusion_increment_ids, [13]);
     }
 
     #[test]

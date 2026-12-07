@@ -2362,7 +2362,6 @@ pub struct CoreMatchRecord {
     pub first_calibration_unix: i64,
     pub exclusion_decay_ids: Vec<i64>,
     pub full_exclusion_increment_ids: Vec<i64>,
-    pub half_exclusion_increment_ids: Vec<i64>,
     pub effective_avoid_ids: Vec<i64>,
     pub effective_deal_ids: Vec<i64>,
     pub expected_openskill_revision: Option<i64>,
@@ -2412,7 +2411,6 @@ impl CoreMatchRecord {
             first_calibration_unix: 0,
             exclusion_decay_ids: Vec::new(),
             full_exclusion_increment_ids: Vec::new(),
-            half_exclusion_increment_ids: Vec::new(),
             effective_avoid_ids: Vec::new(),
             effective_deal_ids: Vec::new(),
             expected_openskill_revision: None,
@@ -4036,7 +4034,6 @@ impl MatchRepository {
             guild_id,
             &core.exclusion_decay_ids,
             &core.full_exclusion_increment_ids,
-            &core.half_exclusion_increment_ids,
         )?;
         for discord_id in &core.first_calibration_ids {
             transaction.execute(
@@ -4211,8 +4208,7 @@ fn update_exclusion_counts(
     transaction: &Transaction<'_>,
     guild_id: i64,
     decay_ids: &[i64],
-    full_increment_ids: &[i64],
-    half_increment_ids: &[i64],
+    increment_ids: &[i64],
 ) -> Result<(), rusqlite::Error> {
     for discord_id in decay_ids {
         transaction.execute(
@@ -4223,11 +4219,8 @@ fn update_exclusion_counts(
             params![discord_id, guild_id],
         )?;
     }
-    for discord_id in full_increment_ids {
+    for discord_id in increment_ids {
         cama_db_core::grant_exclusion_credit(transaction, guild_id, *discord_id, 5)?;
-    }
-    for discord_id in half_increment_ids {
-        cama_db_core::grant_exclusion_credit(transaction, guild_id, *discord_id, 1)?;
     }
     Ok(())
 }
@@ -8114,7 +8107,7 @@ mod tests {
             )
             .unwrap();
         let tx = connection.transaction().unwrap();
-        update_exclusion_counts(&tx, guild, &[], &[101, 103], &[102]).unwrap();
+        update_exclusion_counts(&tx, guild, &[], &[101, 103]).unwrap();
         tx.commit().unwrap();
         let ids = [101, 102, 103];
         let counts = fixture
@@ -8122,7 +8115,7 @@ mod tests {
             .get_exclusion_counts(&ids, Some(guild))
             .unwrap();
         assert_eq!(counts.get(&101), Some(&4.5));
-        assert_eq!(counts.get(&102), Some(&2.5));
+        assert_eq!(counts.get(&102), Some(&2.0));
         assert_eq!(counts.get(&103), Some(&7.0));
         assert_eq!(
             fixture
@@ -8139,14 +8132,14 @@ mod tests {
             [guild],
         )
         .unwrap();
-        update_exclusion_counts(&tx, guild, &[101], &[], &[102]).unwrap();
+        update_exclusion_counts(&tx, guild, &[101], &[102]).unwrap();
         tx.commit().unwrap();
         let counts = fixture
             .players
             .get_exclusion_counts(&ids, Some(guild))
             .unwrap();
         assert_eq!(counts.get(&101), Some(&3.5));
-        assert_eq!(counts.get(&102), Some(&3.5));
+        assert_eq!(counts.get(&102), Some(&7.0));
     }
 
     fn record_low_priority_win(

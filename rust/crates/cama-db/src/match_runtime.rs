@@ -78,7 +78,6 @@ pub struct PendingMatchState {
     pub effective_deal_ids: Vec<i64>,
     pub exclusion_updates_deferred: bool,
     pub full_exclusion_increment_ids: Vec<i64>,
-    pub half_exclusion_increment_ids: Vec<i64>,
 
     pub shuffle_channel_id: Option<i64>,
     pub shuffle_message_id: Option<i64>,
@@ -126,7 +125,6 @@ impl Default for PendingMatchState {
             effective_deal_ids: Vec::new(),
             exclusion_updates_deferred: false,
             full_exclusion_increment_ids: Vec::new(),
-            half_exclusion_increment_ids: Vec::new(),
             shuffle_channel_id: None,
             shuffle_message_id: None,
             shuffle_message_jump_url: None,
@@ -333,15 +331,7 @@ impl PendingMatchRepository {
         guild_id: i64,
         state: &PendingMatchState,
     ) -> Result<PendingMatchRecord, PendingMatchRepositoryError> {
-        let mut payload = serde_json::to_value(state).map_err(|e| {
-            PendingMatchRepositoryError::MalformedPayload {
-                pending_match_id: 0,
-                message: e.to_string(),
-            }
-        })?;
-        if let Some(object) = payload.as_object_mut() {
-            object.remove("pending_match_id");
-        }
+        let mut payload = state_payload(state)?;
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if state.extra.contains_key("shuffle_setup_complete") {
@@ -1181,15 +1171,20 @@ fn decode_raw(raw: RawPendingMatch) -> Result<PendingMatchRecord, PendingMatchRe
     })
 }
 
-fn encode_state(state: &PendingMatchState) -> Result<String, PendingMatchRepositoryError> {
+fn state_payload(state: &PendingMatchState) -> Result<Value, PendingMatchRepositoryError> {
     let mut payload = serde_json::to_value(state)
         .map_err(|error| PendingMatchRepositoryError::EncodePayload(error.to_string()))?;
     if let Some(object) = payload.as_object_mut() {
         // This is row metadata even if a caller manually placed it in `extra`.
         object.remove("pending_match_id");
+        // Older matches carry this retired award in the flattened extra fields.
+        object.remove("half_exclusion_increment_ids");
     }
-    serde_json::to_string(&payload)
-        .map_err(|error| PendingMatchRepositoryError::EncodePayload(error.to_string()))
+    Ok(payload)
+}
+
+fn encode_state(state: &PendingMatchState) -> Result<String, PendingMatchRepositoryError> {
+    Ok(state_payload(state)?.to_string())
 }
 
 #[cfg(test)]
@@ -1632,6 +1627,21 @@ mod tests {
             payload["betting_control_audit"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn legacy_partial_credit_is_ignored_when_resaving_a_match() {
+        let pending: PendingMatchState = serde_json::from_value(json!({
+            "full_exclusion_increment_ids": [11],
+            "half_exclusion_increment_ids": [12],
+            "future_field": true
+        }))
+        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&super::encode_state(&pending).unwrap()).unwrap();
+        assert_eq!(saved["full_exclusion_increment_ids"], json!([11]));
+        assert!(saved.get("half_exclusion_increment_ids").is_none());
+        assert_eq!(saved["future_field"], true);
     }
 
     #[test]

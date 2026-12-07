@@ -4094,7 +4094,7 @@ fn pending_state_preserves_exclusions_lock_and_draft_marker() {
     state.dire_player_ids = vec![2, 4, 6, 8, 10];
     state.excluded_player_ids = vec![11, 12];
     state.full_exclusion_increment_ids = vec![11];
-    state.half_exclusion_increment_ids = vec![12];
+    state.excluded_conditional_player_ids = vec![12];
     state.radiant_hero_pick_order = Some(1);
     let pending = db_pending_state(&state, 100, 300, true).expect("pending state");
     assert_eq!(pending.radiant_team_ids, state.radiant_player_ids);
@@ -4102,7 +4102,6 @@ fn pending_state_preserves_exclusions_lock_and_draft_marker() {
     assert_eq!(pending.excluded_player_ids, vec![11, 12]);
     assert_eq!(pending.excluded_conditional_player_ids, vec![12]);
     assert_eq!(pending.full_exclusion_increment_ids, vec![11]);
-    assert_eq!(pending.half_exclusion_increment_ids, vec![12]);
     assert_eq!(pending.bet_lock_until, Some(400));
     assert!(pending.is_draft);
     assert!(pending.is_bomb_pot);
@@ -4120,7 +4119,7 @@ fn pending_state_preserves_conditional_exclusions_without_incrementing_them() {
     let pending = db_pending_state(&state, 100, 300, true).expect("pending state");
 
     assert_eq!(pending.excluded_conditional_player_ids, vec![12]);
-    assert!(pending.half_exclusion_increment_ids.is_empty());
+    assert!(pending.full_exclusion_increment_ids.is_empty());
 }
 
 #[test]

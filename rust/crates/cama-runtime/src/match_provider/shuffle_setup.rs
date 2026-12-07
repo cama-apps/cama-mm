@@ -269,7 +269,6 @@ impl MatchHandler {
             effective_deal_ids,
             exclusion_updates_deferred: true,
             full_exclusion_increment_ids: excluded_set.into_iter().collect(),
-            half_exclusion_increment_ids: Vec::new(),
             ..PendingMatchState::default()
         };
         if let Some(message_id) = request.source_lobby_message_id {
