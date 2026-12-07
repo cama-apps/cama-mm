@@ -714,13 +714,7 @@ impl PendingMatchRepository {
         )?;
         if changed == 1 {
             for discord_id in participant_ids.iter().copied().collect::<BTreeSet<_>>() {
-                transaction.execute(
-                    "UPDATE players
-                     SET exclusion_count = COALESCE(exclusion_count, 0) + 1,
-                         updated_at = CURRENT_TIMESTAMP
-                     WHERE discord_id = ?1 AND guild_id = ?2",
-                    params![discord_id, guild_id],
-                )?;
+                cama_db_core::grant_exclusion_credit(&transaction, guild_id, discord_id, 1)?;
             }
         }
         transaction.commit()?;
@@ -1509,6 +1503,7 @@ mod tests {
                     guild_id INTEGER,
                     pending_match_id INTEGER
                 );
+                CREATE TABLE low_priority_state(guild_id INTEGER,discord_id INTEGER,active INTEGER,wins_remaining INTEGER);
                 CREATE TABLE bets(guild_id INTEGER,pending_match_id INTEGER,match_id INTEGER);
                 CREATE TABLE first_game_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);",
             )
@@ -1779,6 +1774,12 @@ mod tests {
                 )
                 .expect("insert abort player fixture");
         }
+        connection
+            .execute(
+                "INSERT INTO low_priority_state VALUES (?1,11,1,2)",
+                [GUILD_A],
+            )
+            .unwrap();
         let aborted = repository
             .create_pending_match(GUILD_A, &state(&[11, 12]))
             .expect("create aborted pending match");
@@ -1814,16 +1815,16 @@ mod tests {
                     "SELECT exclusion_count FROM players
                      WHERE guild_id=?1 AND discord_id=?2",
                     params![guild_id, discord_id],
-                    |row| row.get::<_, i64>(0),
+                    |row| row.get::<_, f64>(0),
                 )
                 .expect("read abort exclusion count")
         };
-        assert_eq!(exclusion_count(GUILD_A, 11), 6);
-        assert_eq!(exclusion_count(GUILD_A, 12), 6);
-        assert_eq!(exclusion_count(GUILD_B, 11), 9);
-        assert_eq!(exclusion_count(GUILD_B, 12), 9);
-        assert_eq!(exclusion_count(GUILD_A, 21), 7);
-        assert_eq!(exclusion_count(GUILD_A, 22), 7);
+        assert_eq!(exclusion_count(GUILD_A, 11), 5.5);
+        assert_eq!(exclusion_count(GUILD_A, 12), 6.0);
+        assert_eq!(exclusion_count(GUILD_B, 11), 9.0);
+        assert_eq!(exclusion_count(GUILD_B, 12), 9.0);
+        assert_eq!(exclusion_count(GUILD_A, 21), 7.0);
+        assert_eq!(exclusion_count(GUILD_A, 22), 7.0);
         assert!(
             repository
                 .pending_match(GUILD_A, aborted.pending_match_id)

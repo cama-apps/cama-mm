@@ -323,8 +323,8 @@ List all available commands with descriptions.
 - `/admin transferaccount lookup:Bismi` — Privately find registrations in this server by stored name, last-seen display name, exact Discord ID, or Steam32/Steam64 ID. Works after the old Discord account leaves or is deleted; shows copyable Discord IDs, Dotabuff links for every linked Steam account, and win/loss counts. Shows up to 10 matches; narrow the search if needed. Lookup requires an ID in `ADMIN_USER_IDS` and does not change any accounts.
 - `/admin transferaccount old_discord_id:<ID> new_account:@replacement` — After verifying the lookup result, transfer the old profile across all servers, preserving ratings, match history, balances, Steam links, progress, and active restrictions. Requires a configured bot admin and an unused replacement account that is a current server member. Joining the server and appearing in a guild-wide tax list are safe. An existing player profile, conflicting player history, or an active match or wager can block recovery. Old private notification routes are cleared; immutable moderation audit events retain their original IDs. Supplying `lookup` always performs a read-only search, even when a replacement is selected.
 - `/admin moderation suspend|lift|status|list|history` — Temporarily block selected lobby kinds by duration, future completed matches, or both, with private reasons and durable history
-- `/admin lowprio add|remove|status|list` — Admin-only private management and inspection of low-priority shuffle modifiers and 1.1× positive rating gains for 1–20 required wins. `add` also sends the affected player a short private notice naming the server, the required win count, and the reason; the issuing admin is never named, so write reasons that describe the behaviour rather than who raised it. Reasons written before the option became player-facing stay admin-only
-- `/player lobby status` — Privately view your active lobby suspension and your low-priority progress (wins completed and remaining)
+- `/admin lowprio add|remove|status|list` — Admin-only private management and inspection of low-priority shuffle modifiers and 1.1× positive rating gains for 1–20 required wins. Assigning or reassigning low priority blocks both Dota queues for 24 hours. Clearing low priority ends that block early. Separate suspensions still apply. `add` also sends the affected player a short private notice naming the server, the required win count, and the reason; the issuing admin is never named, so write reasons that describe the behaviour rather than who raised it. Reasons written before the option became player-facing stay admin-only
+- `/player lobby status` — Privately view your active lobby suspension and your low-priority progress (queue restriction, wins completed and remaining)
 - `/enrich` — Match enrichment and discovery: `setleague`, `discover`, `match`, `backfill`, `wipematch`, `wipeall`, `rebuildpairings`, `config`
 - `/trivia-reset-cooldown` — Reset a user's trivia cooldown
 - `/survey` — Manage and report on one-off anonymous DM surveys (`create`, `list`, `preview`, `delete`, `send`, `retry`, `results`, `close`, and `question add|edit|remove|move`)
@@ -382,7 +382,8 @@ Additional settings can be configured in `.env` (see the Rust application config
 - `LOAN_COOLDOWN_SECONDS`, `LOAN_MAX_AMOUNT`, `LOAN_FEE_RATE` - Loan system
 - `BANKRUPTCY_COOLDOWN_SECONDS`, `BANKRUPTCY_PENALTY_GAMES`, `BANKRUPTCY_PENALTY_RATE_PER_GAME` - Bankruptcy settings (default penalty: 3 games, 5% of profit withheld per outstanding game, capped at 100%)
 - `TIP_FEE_RATE` - Tipping fee (default: 1%)
-- `VANITY_TAX_RATE` - Profit tax on members without a server nickname (default: 20%)
+- `VANITY_TAX_RATE` - Profit tax on members without a server nickname (default: 30%)
+- `LOW_PRIORITY_PROFIT_TAX_RATE` - Additional profit tax on players in low priority (default: 15%)
 - `DISBURSE_MIN_FUND` - Disbursement voting minimum fund
 - `PINGEDASH_TARGET_USER_ID`, `PINGEDKEVIN_TARGET_USER_ID` - Discord user IDs
   targeted by the paid `/shop pingedash` and `/shop pingedkevin` commands

@@ -26,8 +26,8 @@ use cama_app::lobby_runtime::{
 use cama_app::lobby_service::{
     DOTA_BET_SEED_AMOUNT, FirstGamePoolPreviewPort, FirstGamePoolPreviews, JoinContext,
     JoinFailure, LOWSKILL_RATING_CUTOFF, LobbyCreationError, LobbyModerationPort,
-    LobbyPersistencePort, LobbyPlayerPort, LobbyService, LobbySnapshot, PendingMatchPort,
-    PendingMatchState, SystemLobbyClock,
+    LobbyPersistencePort, LobbyPlayerPort, LobbyRestriction, LobbyService, LobbySnapshot,
+    PendingMatchPort, PendingMatchState, SystemLobbyClock,
 };
 use cama_app::moderation::{ModerationService, RecordKick};
 use cama_app::readycheck::{
@@ -41,7 +41,7 @@ use cama_db::curfew::CurfewRepository;
 use cama_db::dota_bet_seed_repository::DotaBetSeedRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::moderation::{
-    LobbySuspension, ModerationRepository, ModerationSource, SuspensionCompletion, SuspensionScope,
+    ModerationRepository, ModerationSource, SuspensionCompletion, SuspensionScope,
 };
 use cama_db::pending_lobby::PendingLobbyRepository;
 use cama_db::readycheck_repository::{
@@ -302,12 +302,14 @@ pub struct SqlitePendingMatches {
 
 #[derive(Clone, Debug)]
 struct SqliteLobbyModeration {
+    low_priority: LowPriorityRepository,
     repository: ModerationRepository,
 }
 
 impl SqliteLobbyModeration {
     fn new(path: impl AsRef<Path>) -> Self {
         Self {
+            low_priority: LowPriorityRepository::new(path.as_ref()),
             repository: ModerationRepository::new(path),
         }
     }
@@ -319,14 +321,28 @@ impl LobbyModerationPort for SqliteLobbyModeration {
         player_id: AppUserId,
         scope: LobbyScope,
         now: i64,
-    ) -> Result<Option<LobbySuspension>, String> {
+    ) -> Result<Option<LobbyRestriction>, String> {
         let kind = match scope.kind {
             LobbyKind::Open => SuspensionScope::Open,
             LobbyKind::LowSkill => SuspensionScope::Lowskill,
         };
-        ModerationService::new(self.repository.clone())
+        if let Some(suspension) = ModerationService::new(self.repository.clone())
             .get_active_suspension(player_id.0, Some(scope.guild_id.0), Some(kind), now)
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| format!("{error:?}"))?
+        {
+            return Ok(Some(suspension.into()));
+        }
+        let Some(state) = self
+            .low_priority
+            .get_state(player_id.0, Some(scope.guild_id.0))
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        state
+            .queue_blocked_until(now)
+            .map(|until| until.map(|until| LobbyRestriction::LowPriority { until }))
+            .map_err(|error| error.to_string())
     }
 
     fn any_suspended(
@@ -356,6 +372,20 @@ impl LobbyModerationPort for SqliteLobbyModeration {
                 .is_some()
             {
                 // The ordinary expiry path records completion and handles a concurrent replacement.
+                return Ok(true);
+            }
+        }
+        for state in self
+            .low_priority
+            .list_active(Some(scope.guild_id.0))
+            .map_err(|error| error.to_string())?
+        {
+            if player_ids.contains(&AppUserId(state.discord_id))
+                && state
+                    .queue_blocked_until(now)
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            {
                 return Ok(true);
             }
         }
@@ -502,7 +532,15 @@ fn lobby_display_response(scope: LobbyScope, embed: InteractionEmbed) -> Interac
         .action_row(lobby_buttons(scope))
 }
 
-fn private_suspension_message(suspension: &LobbySuspension) -> String {
+fn private_suspension_message(restriction: &LobbyRestriction) -> String {
+    let suspension = match restriction {
+        LobbyRestriction::Suspension(suspension) => suspension,
+        LobbyRestriction::LowPriority { until } => {
+            return format!(
+                "You cannot queue during the first 24 hours of low priority. Queue reopens <t:{until}:F> (<t:{until}:R>)."
+            );
+        }
+    };
     let scope = match suspension.scope {
         SuspensionScope::All => "all matchmaking lobbies",
         SuspensionScope::Open => LobbyKind::Open.label(),
@@ -1604,6 +1642,9 @@ impl AdminLobbyControl for LobbyAdminControl {
             result.evicted_lobbies.push(kind.label().to_owned());
             self.state.sync_readycheck_with_lobby(scope).await;
             self.best_effort_display_refresh(scope, "suspension").await;
+            let Some(name) = &request.announcement_name else {
+                continue;
+            };
             if let Some(thread_id) = self
                 .state
                 .service
@@ -1616,8 +1657,7 @@ impl AdminLobbyControl for LobbyAdminControl {
                     .send_message(
                         thread_id,
                         DiscordMessage::silent(InteractionResponse::message(format!(
-                            "⛔ **{}** was temporarily suspended from matchmaking by an admin.",
-                            request.player_display_name
+                            "⛔ **{name}** was temporarily suspended from matchmaking by an admin."
                         ))),
                     )
                     .await

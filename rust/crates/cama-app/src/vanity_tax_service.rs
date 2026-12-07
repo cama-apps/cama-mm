@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use cama_db::vanity_tax_repository::VanityTaxRepository;
 use thiserror::Error;
 
-pub const DEFAULT_VANITY_TAX_BASIS_POINTS: i64 = 1_000;
+pub const DEFAULT_VANITY_TAX_BASIS_POINTS: i64 = 3_000;
+pub const DEFAULT_VANITY_TAX_RATE: f64 = DEFAULT_VANITY_TAX_BASIS_POINTS as f64 / 10_000.0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VanityMember {
@@ -113,12 +114,12 @@ impl Default for VanityTaxService {
 impl VanityTaxService {
     #[must_use]
     pub fn in_memory() -> Self {
-        Self::new(None, DEFAULT_VANITY_TAX_BASIS_POINTS)
+        Self::with_rate_fraction(None, DEFAULT_VANITY_TAX_RATE)
     }
 
     #[must_use]
     pub fn persistent(repository: Arc<dyn VanityTaxPersistence>) -> Self {
-        Self::new(Some(repository), DEFAULT_VANITY_TAX_BASIS_POINTS)
+        Self::with_rate_fraction(Some(repository), DEFAULT_VANITY_TAX_RATE)
     }
 
     /// Configure the exact Python floating-point vanity-tax rate.
@@ -127,14 +128,6 @@ impl VanityTaxService {
         repository: Option<Arc<dyn VanityTaxPersistence>>,
         rate: f64,
     ) -> Self {
-        Self::new_fraction(repository, rate)
-    }
-
-    fn new(repository: Option<Arc<dyn VanityTaxPersistence>>, rate_basis_points: i64) -> Self {
-        Self::new_fraction(repository, rate_basis_points as f64 / 10_000.0)
-    }
-
-    fn new_fraction(repository: Option<Arc<dyn VanityTaxPersistence>>, rate: f64) -> Self {
         Self {
             repository,
             rate: if rate.is_nan() {

@@ -112,7 +112,7 @@ pub fn assignment_direct_message(
         );
     format!(
         "You were placed in low priority {server} for **{wins_required} {wins}**.\n\
-         The matchmaker is asking for a small course correction.\
+         You cannot queue for Dota matches here for the first 24 hours.\
          {reason}\n\
          Win {wins_required} recorded {games} to return to regular matchmaking.\n\
          Use `/player lobby status` {server} to view your progress."
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(
             assignment_direct_message(3, Some("repeated abandons"), Some("Camaraderous")),
             "You were placed in low priority in **Camaraderous** for **3 wins**.\n\
-             The matchmaker is asking for a small course correction.\n\
+             You cannot queue for Dota matches here for the first 24 hours.\n\
              Reason: repeated abandons\n\
              Win 3 recorded games to return to regular matchmaking.\n\
              Use `/player lobby status` in **Camaraderous** to view your progress."
@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(
             assignment_direct_message(1, None, None),
             "You were placed in low priority in the server for **1 win**.\n\
-             The matchmaker is asking for a small course correction.\n\
+             You cannot queue for Dota matches here for the first 24 hours.\n\
              Win 1 recorded game to return to regular matchmaking.\n\
              Use `/player lobby status` in the server to view your progress."
         );

@@ -29,6 +29,27 @@ pub use runtime_connection::{RuntimeConnection, RuntimeConnectionReuse, open_run
 #[allow(dead_code)]
 mod test_support;
 
+/// SQLite's INTEGER affinity keeps whole scores as integers and stores half
+/// points exactly as REAL. Read scores as f64 so both representations work.
+pub fn grant_exclusion_credit(
+    transaction: &rusqlite::Transaction<'_>,
+    guild_id: i64,
+    discord_id: i64,
+    points: i64,
+) -> Result<(), rusqlite::Error> {
+    transaction.execute(
+        "UPDATE players
+         SET exclusion_count = COALESCE(exclusion_count, 0) + CASE WHEN EXISTS (
+             SELECT 1 FROM low_priority_state
+             WHERE guild_id = ?1 AND discord_id = ?2 AND active = 1 AND wins_remaining > 0
+         ) THEN ?3 * 0.5 ELSE ?3 END,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE guild_id = ?1 AND discord_id = ?2",
+        rusqlite::params![guild_id, discord_id, points],
+    )?;
+    Ok(())
+}
+
 /// Credit collected JC in the caller's transaction and ledger context.
 pub fn credit_nonprofit(
     connection: &Connection,

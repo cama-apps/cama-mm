@@ -4231,7 +4231,7 @@ async fn test_shuffle_abort_applies_single_participant_only_exclusion_credit() {
     for player_id in &participant_ids {
         assert_eq!(
             after.get(player_id).copied().expect("participant after"),
-            before.get(player_id).copied().expect("participant before") + 1
+            before.get(player_id).copied().expect("participant before") + 1.0
         );
     }
     for player_id in excluded_ids {
@@ -4358,13 +4358,13 @@ fn test_record_applies_deferred_exclusion_factor_updates() {
     for player_id in prepared.pending.state.participant_ids() {
         assert_eq!(
             after.get(&player_id).copied().expect("participant after"),
-            (before.get(&player_id).copied().expect("participant before") - 1).max(0)
+            (before.get(&player_id).copied().expect("participant before") - 1.0).max(0.0)
         );
     }
     for player_id in &prepared.pending.state.full_exclusion_increment_ids {
         assert_eq!(
             after.get(player_id).copied().expect("excluded after"),
-            before.get(player_id).copied().expect("excluded before") + 5
+            before.get(player_id).copied().expect("excluded before") + 5.0
         );
     }
     assert_eq!(
@@ -4597,7 +4597,7 @@ fn test_goodness_includes_low_priority_selection_penalty_and_team_bonus() {
         extra_f64(&penalized.pending.state, "goodness_score").expect("penalized goodness");
     // Two selected low-priority players at LOW_PRIORITY_GOODNESS_PENALTY each,
     // less the one-team grouping bonus.
-    assert!((penalized_score - baseline_score - 1_220.0).abs() < 1e-9);
+    assert!((penalized_score - baseline_score - 1_880.0).abs() < 1e-9);
 }
 
 #[test]
@@ -5207,7 +5207,7 @@ async fn recording_recovery_and_first_attempt_apply_the_same_streaming_tax() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(tax, 2, "recovery={recover}");
+        assert_eq!(tax, 3, "recovery={recover}");
     }
 }
 

@@ -2222,7 +2222,7 @@ impl DraftService {
         &self,
         regular_player_ids: &[i64],
         conditional_player_ids: &[i64],
-        exclusion_counts: &BTreeMap<i64, i64>,
+        exclusion_counts: &BTreeMap<i64, f64>,
         player_ratings: &BTreeMap<i64, f64>,
         forced_include_ids: &[i64],
         pool_size: usize,
@@ -2265,8 +2265,8 @@ impl DraftService {
                 exclusion_counts
                     .get(right_id)
                     .copied()
-                    .unwrap_or(0)
-                    .cmp(&exclusion_counts.get(left_id).copied().unwrap_or(0))
+                    .unwrap_or(0.0)
+                    .total_cmp(&exclusion_counts.get(left_id).copied().unwrap_or(0.0))
                     .then_with(|| {
                         player_ratings
                             .get(right_id)
@@ -3467,7 +3467,7 @@ mod tests {
             .select_player_pool(
                 &(1..=11).collect::<Vec<_>>(),
                 &[],
-                &BTreeMap::from([(11, 1)]),
+                &BTreeMap::from([(11, 0.5)]),
                 &player_ratings,
                 &[],
                 10,
@@ -3526,7 +3526,7 @@ mod tests {
             .select_player_pool(
                 &(1..=8).collect::<Vec<_>>(),
                 &[9, 10, 11, 12],
-                &BTreeMap::from([(9, 1), (10, 3), (11, 2), (12, 99)]),
+                &BTreeMap::from([(9, 1.0), (10, 3.0), (11, 2.0), (12, 99.0)]),
                 &(1..=12).map(|id| (id, 1500.0)).collect(),
                 &[],
                 10,

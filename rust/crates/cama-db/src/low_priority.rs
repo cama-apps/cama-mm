@@ -78,6 +78,20 @@ pub struct LowPriorityState {
     pub updated_at: String,
 }
 
+impl LowPriorityState {
+    /// Assignment and reassignment reset created_at (SQLite UTC). Progress
+    /// updates only updated_at, so it must never restart the queue restriction.
+    pub fn queue_blocked_until(&self, now: i64) -> Result<Option<i64>, chrono::ParseError> {
+        if !self.active || self.wins_remaining <= 0 {
+            return Ok(None);
+        }
+        let assigned =
+            chrono::NaiveDateTime::parse_from_str(&self.created_at, "%Y-%m-%d %H:%M:%S%.f")?;
+        let until = assigned.and_utc().timestamp() + 86_400;
+        Ok((now < until).then_some(until))
+    }
+}
+
 /// One assignment as it was written, and whether it replaced an active one.
 ///
 /// The caller cannot re-derive `replaced` afterwards: the assignment overwrote

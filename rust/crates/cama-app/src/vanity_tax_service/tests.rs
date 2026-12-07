@@ -171,7 +171,7 @@ fn test_refresh_taxes_only_members_without_server_nicknames() {
             None,
         )
         .expect("refresh guild");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 199), 19);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 199), 59);
     assert_eq!(service.calculate_tax(2, Some(GUILD), 199), 0);
 }
 
@@ -181,7 +181,7 @@ fn test_global_display_name_does_not_exempt_without_server_nickname() {
     service
         .refresh_guild(GUILD, &[member(1, None)], None)
         .expect("refresh guild");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 100), 10);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 100), 30);
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn test_member_updates_toggle_taxability_and_removal_fails_open() {
     service.update_member(GUILD, 1, Some("Real Name"));
     assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 0);
     service.update_member(GUILD, 1, None);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 50);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
     service.remove_member(GUILD, 1);
     assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 0);
 }
@@ -224,13 +224,13 @@ fn test_manual_taxation_persists_and_overrides_server_nickname() {
         .set_manual_taxation(GUILD, 1, true, 99)
         .expect("enforce taxation");
     assert!(service.is_manually_taxed(Some(GUILD), 1));
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 50);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
 
     let reloaded = VanityTaxService::persistent(repository.clone());
     reloaded
         .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
         .expect("reload refresh");
-    assert_eq!(reloaded.calculate_tax(1, Some(GUILD), 500), 50);
+    assert_eq!(reloaded.calculate_tax(1, Some(GUILD), 500), 150);
     reloaded
         .refresh_guild(GUILD + 1, &[member(1, Some("Skater"))], None)
         .expect("other guild refresh");
@@ -280,7 +280,7 @@ fn test_committed_manual_taxation_updates_cache_without_repository_reload() {
         service.eligibility_status(Some(GUILD), 1),
         VanityEligibility::ManualTaxation
     );
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 50);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn test_enforcement_started_during_refresh_wins_cache_publication() {
         service.eligibility_status(Some(GUILD), 1),
         VanityEligibility::ManualTaxation
     );
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 50);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
 }
 
 #[test]
@@ -523,14 +523,14 @@ fn test_superseded_refresh_generation_does_not_clobber_the_newer_store() {
 }
 
 #[test]
-fn test_tax_floors_ten_percent_and_ignores_unknown_or_nonpositive_profit() {
+fn test_tax_floors_default_rate_and_ignores_unknown_or_nonpositive_profit() {
     let service = VanityTaxService::in_memory();
     service
         .refresh_guild(GUILD, &[member(1, None)], None)
         .expect("refresh guild");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 9), 0);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 99), 9);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 100), 10);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 3), 0);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 99), 29);
+    assert_eq!(service.calculate_tax(1, Some(GUILD), 100), 30);
     assert_eq!(service.calculate_tax(1, Some(GUILD), 0), 0);
     assert_eq!(service.calculate_tax(1, Some(GUILD), -100), 0);
     assert_eq!(service.calculate_tax(999, Some(GUILD), 1_000), 0);

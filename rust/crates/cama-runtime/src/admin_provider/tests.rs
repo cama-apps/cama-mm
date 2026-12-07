@@ -884,14 +884,15 @@ impl AdminDiscordControl for RecordingDiscordControl {
 }
 
 #[derive(Default)]
-struct RecordingLobbyControl;
+struct RecordingLobbyControl(Mutex<Vec<AdminLobbyEjectionRequest>>);
 
 #[async_trait]
 impl AdminLobbyControl for RecordingLobbyControl {
     async fn eject_suspended_player(
         &self,
-        _request: AdminLobbyEjectionRequest,
+        request: AdminLobbyEjectionRequest,
     ) -> Result<AdminLobbyEjectionResult, String> {
+        self.0.lock().unwrap().push(request);
         Ok(AdminLobbyEjectionResult::default())
     }
 }
@@ -961,6 +962,7 @@ impl AdminMatchCorrectionControl for RecordingCorrectionControl {
 struct ProviderFixture {
     database: NamedTempFile,
     provider: AdminRegistrationProvider,
+    lobby: Arc<RecordingLobbyControl>,
     discord: Arc<RecordingDiscordControl>,
     transport: Arc<RecordingTransport>,
     matches: Arc<RecordingMatchControl>,
@@ -1006,6 +1008,7 @@ impl ProviderFixture {
             &config,
             transport.clone(),
         );
+        let lobby = Arc::new(RecordingLobbyControl::default());
         let provider = AdminRegistrationProvider::new(
             database.path(),
             &config,
@@ -1015,7 +1018,7 @@ impl ProviderFixture {
                 discord: transport.clone(),
                 discord_control: discord.clone(),
                 reminders: reminders.hooks(),
-                lobby: Arc::new(RecordingLobbyControl),
+                lobby: lobby.clone(),
                 matches: matches.clone(),
                 match_corrections: corrections.clone(),
             },
@@ -1025,6 +1028,7 @@ impl ProviderFixture {
         Self {
             database,
             provider,
+            lobby,
             discord,
             transport,
             matches,
@@ -2189,6 +2193,12 @@ async fn test_lowprio_add_dms_the_player_after_acknowledging_with_the_reason_onl
     let acknowledgement = responder.last();
     assert!(acknowledgement.ephemeral);
     assert!(acknowledgement.content.contains("4 wins required"));
+    let ejections = fixture.lobby.0.lock().unwrap().clone();
+    assert_eq!(ejections.len(), 1);
+    assert_eq!(ejections[0].scope, AdminLobbyScope::All);
+    assert_eq!(ejections[0].announcement_name, None);
+    assert_eq!(ejections[0].guild_id, i64::try_from(GUILD).unwrap());
+    assert_eq!(ejections[0].player_id, i64::try_from(TARGET).unwrap());
 
     let direct = fixture.direct_messages();
     assert_eq!(direct.len(), 1, "the placed player gets exactly one notice");

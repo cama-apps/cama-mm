@@ -216,7 +216,7 @@ pub struct ShuffleInputs {
     pub players: Vec<Player>,
     /// Last recorded match per player; `None` when absent or unparseable.
     pub last_match_dates: OrderedMap<i64, Option<DateTime<Utc>>>,
-    pub exclusion_counts: OrderedMap<i64, i64>,
+    pub exclusion_counts: OrderedMap<i64, f64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -591,7 +591,7 @@ impl PlayerRepository {
                         }
                         _ => None,
                     },
-                    row.get::<_, Option<i64>>("exclusion_count")?.unwrap_or(0),
+                    row.get::<_, Option<f64>>("exclusion_count")?.unwrap_or(0.0),
                 ))
             })?;
             for row in rows {
@@ -621,7 +621,7 @@ impl PlayerRepository {
         &self,
         discord_ids: &[i64],
         guild_id: Option<i64>,
-    ) -> Result<OrderedMap<i64, i64>, CoreRepositoryError> {
+    ) -> Result<OrderedMap<i64, f64>, CoreRepositoryError> {
         let unique_ids = unique_i64(discord_ids);
         let mut result = OrderedMap::new();
         if unique_ids.is_empty() {
@@ -638,7 +638,7 @@ impl PlayerRepository {
             let mut statement = connection.prepare(&sql)?;
             let parameters = std::iter::once(guild_id).chain(chunk.iter().copied());
             for row in statement.query_map(params_from_iter(parameters), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
             })? {
                 let (discord_id, count) = row?;
                 result.insert(discord_id, count);
@@ -4224,22 +4224,10 @@ fn update_exclusion_counts(
         )?;
     }
     for discord_id in full_increment_ids {
-        transaction.execute(
-            "UPDATE players
-             SET exclusion_count = COALESCE(exclusion_count, 0) + 5,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-        )?;
+        cama_db_core::grant_exclusion_credit(transaction, guild_id, *discord_id, 5)?;
     }
     for discord_id in half_increment_ids {
-        transaction.execute(
-            "UPDATE players
-             SET exclusion_count = COALESCE(exclusion_count, 0) + 1,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-        )?;
+        cama_db_core::grant_exclusion_credit(transaction, guild_id, *discord_id, 1)?;
     }
     Ok(())
 }
@@ -5384,8 +5372,8 @@ mod tests {
             inputs.last_match_dates.keys().copied().collect::<Vec<_>>(),
             [10_102, 10_101]
         );
-        assert_eq!(inputs.exclusion_counts.get(&10_102), Some(&11));
-        assert_eq!(inputs.exclusion_counts.get(&10_101), Some(&7));
+        assert_eq!(inputs.exclusion_counts.get(&10_102), Some(&11.0));
+        assert_eq!(inputs.exclusion_counts.get(&10_101), Some(&7.0));
     }
 
     #[test]
@@ -5571,8 +5559,8 @@ mod tests {
             .players
             .get_exclusion_counts(&[discord_id], Some(TEST_GUILD_ID_SECONDARY))
             .unwrap();
-        assert_eq!(counts_a.get(&discord_id), Some(&3));
-        assert_eq!(counts_b.get(&discord_id), Some(&99));
+        assert_eq!(counts_a.get(&discord_id), Some(&3.0));
+        assert_eq!(counts_b.get(&discord_id), Some(&99.0));
     }
 
     // Exact compatibility aliases for the retained facade-level database
@@ -8105,6 +8093,60 @@ mod tests {
                 params![discord_id, guild_id, wins_required, start_pending_match_id],
             )
             .expect("seed low-priority state");
+    }
+
+    #[test]
+    fn low_priority_halves_only_new_exclusion_credit_in_the_same_guild() {
+        let fixture = Fixture::new();
+        let guild = TEST_GUILD_ID;
+        for id in [101, 102, 103] {
+            fixture.add_player(id, guild);
+        }
+        fixture.add_player(103, TEST_GUILD_ID_SECONDARY);
+        seed_low_priority(&fixture, 101, guild, 3, None);
+        seed_low_priority(&fixture, 102, guild, 3, None);
+        seed_low_priority(&fixture, 103, TEST_GUILD_ID_SECONDARY, 3, None);
+        let mut connection = fixture.connection();
+        connection
+            .execute(
+                "UPDATE players SET exclusion_count=2 WHERE guild_id=?1",
+                [guild],
+            )
+            .unwrap();
+        let tx = connection.transaction().unwrap();
+        update_exclusion_counts(&tx, guild, &[], &[101, 103], &[102]).unwrap();
+        tx.commit().unwrap();
+        let ids = [101, 102, 103];
+        let counts = fixture
+            .players
+            .get_exclusion_counts(&ids, Some(guild))
+            .unwrap();
+        assert_eq!(counts.get(&101), Some(&4.5));
+        assert_eq!(counts.get(&102), Some(&2.5));
+        assert_eq!(counts.get(&103), Some(&7.0));
+        assert_eq!(
+            fixture
+                .players
+                .get_shuffle_inputs(&ids, Some(guild))
+                .unwrap()
+                .exclusion_counts,
+            counts
+        );
+
+        let tx = connection.transaction().unwrap();
+        tx.execute(
+            "UPDATE low_priority_state SET active=0 WHERE guild_id=?1",
+            [guild],
+        )
+        .unwrap();
+        update_exclusion_counts(&tx, guild, &[101], &[], &[102]).unwrap();
+        tx.commit().unwrap();
+        let counts = fixture
+            .players
+            .get_exclusion_counts(&ids, Some(guild))
+            .unwrap();
+        assert_eq!(counts.get(&101), Some(&3.5));
+        assert_eq!(counts.get(&102), Some(&3.5));
     }
 
     fn record_low_priority_win(

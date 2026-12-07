@@ -995,6 +995,11 @@ async fn test_player_lobby_status_reports_low_priority_without_a_suspension() {
         .expect("seed low priority without a suspension");
     let response = player_status_response(&database, 42, "lobby").await;
     assert!(response.ephemeral);
+    assert!(
+        response
+            .content
+            .contains("low-priority queue block ends <t:")
+    );
     assert!(!response.content.contains("Lobby suspension"));
     assert!(!response.content.contains("All clear"));
     assert!(

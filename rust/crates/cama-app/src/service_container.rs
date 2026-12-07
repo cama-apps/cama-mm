@@ -61,7 +61,7 @@ impl Default for ServiceContainerOptions {
             production_ai_service: None,
             dig_llm_enabled: true,
             pet_enabled: false,
-            vanity_tax_rate: 0.20,
+            vanity_tax_rate: crate::vanity_tax_service::DEFAULT_VANITY_TAX_RATE,
             opendota: None,
         }
     }

@@ -11,7 +11,7 @@ use cama_db::dota_bet_seed_repository::BettingTeam;
 
 pub type DiscordId = i64;
 
-pub const DEFAULT_VANITY_TAX_BASIS_POINTS: i64 = 1_000;
+pub use crate::vanity_tax_service::DEFAULT_VANITY_TAX_BASIS_POINTS;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Team {

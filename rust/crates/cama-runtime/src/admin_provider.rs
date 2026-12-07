@@ -555,12 +555,27 @@ impl AdminHandler {
         })
         .await
         .map_err(|error| format!("low-priority write task failed: {error}"))??;
+        // The join and match reservation checks enforce the restriction even
+        // if a lobby refresh fails or a match is already starting.
+        if let Err(error) = self
+            .ports
+            .lobby
+            .eject_suspended_player(AdminLobbyEjectionRequest {
+                guild_id,
+                player_id: target_id,
+                announcement_name: None,
+                scope: AdminLobbyScope::All,
+            })
+            .await
+        {
+            warn!(%error, guild_id, target_id, "low-priority lobby ejection failed");
+        }
         // The penalty is already committed, so the player is told either way:
         // acknowledge first, then notify, and only then surface an ack failure.
         let acknowledged = respond_ephemeral(
             &responder,
             format!(
-                "✅ Updated matchmaking state for **{}**. {} wins required.",
+                "✅ Updated matchmaking state for **{}**. Dota queues are blocked for 24 hours. {} wins required.",
                 name, state.wins_remaining
             ),
         )
@@ -2274,7 +2289,7 @@ impl AdminHandler {
             .eject_suspended_player(AdminLobbyEjectionRequest {
                 guild_id,
                 player_id: target_id,
-                player_display_name,
+                announcement_name: Some(player_display_name),
                 scope: lobby_scope,
             })
             .await
@@ -3440,7 +3455,7 @@ fn low_priority_options() -> Vec<CommandOptionSpec> {
     vec![
         CommandOptionSpec::subcommand(
             "add",
-            "Set restricted matchmaking state",
+            "Assign low priority and block Dota queues for 24 hours",
             vec![
                 required("user", "Player to update", CommandOptionKind::User),
                 assignment_reason,
