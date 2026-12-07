@@ -25,6 +25,9 @@ use cama_db::prediction_resolution_repository::{
     BASIS_POINTS, PredictionResolutionRepository, Resolution, ResolutionParticipant,
     SettlementAdjustments,
 };
+use cama_db::prediction_worker_repository::{
+    PredictionRefreshSettings, PredictionWorkerRepository, RefreshRequest,
+};
 use cama_db::predictions_repository::{
     Book, Cancellation, ContractSide, Market, MarketSnapshot, NewLevel, OpenPositionSummary,
     Position, PredictionRepository, PredictionRepositoryError, Trade, TradeReceipt,
@@ -362,6 +365,40 @@ pub struct PredictionCommandConfig {
 }
 
 impl PredictionCommandConfig {
+    fn refresh_settings(&self, request: RefreshRequest) -> PredictionRefreshSettings {
+        let (levels_per_side, size_per_level, outer_level_sizes, refresh_spread_ticks) =
+            if matches!(request, RefreshRequest::SetFair { .. }) {
+                (
+                    self.levels_per_side,
+                    self.size_per_level,
+                    self.outer_level_sizes.clone(),
+                    self.spread_ticks,
+                )
+            } else {
+                (
+                    self.refresh_levels_per_side,
+                    self.refresh_size_per_level,
+                    self.refresh_outer_level_sizes.clone(),
+                    self.refresh_spread_ticks,
+                )
+            };
+        PredictionRefreshSettings {
+            refresh_seconds: self.refresh_seconds,
+            levels_per_side,
+            size_per_level,
+            outer_level_sizes,
+            refresh_spread_ticks,
+            initial_spread_ticks: self.spread_ticks,
+            tick_size: self.tick_size,
+            fade_ticks: self.fade_ticks,
+            price_low: self.price_low,
+            price_high: self.price_high,
+            initial_fair: self.initial_fair_default,
+            recent_trades_shown: self.recent_trades_shown,
+            economy_events_enabled: self.economy_events_enabled,
+        }
+    }
+
     #[must_use]
     pub fn from_application_config(config: &ApplicationConfig) -> Self {
         let values = &config.values;
@@ -454,6 +491,7 @@ impl PredictionRegistrationProvider {
         Self {
             handler: Arc::new(PredictionInteractionHandler {
                 predictions: PredictionRepository::new(&path),
+                refreshes: PredictionWorkerRepository::new(&path),
                 penalties: LoanRepository::new(&path),
                 resolutions: PredictionResolutionRepository::new(&path),
                 pets: PetEvolutionRepository::new(&path),
@@ -496,6 +534,7 @@ impl RegistrationProvider for PredictionRegistrationProvider {
 }
 
 struct PredictionInteractionHandler {
+    refreshes: PredictionWorkerRepository,
     predictions: PredictionRepository,
     /// Charges the gamba-channel penance shared by every gamba command.
     penalties: LoanRepository,
@@ -1684,61 +1723,13 @@ impl PredictionInteractionHandler {
             )
             .await;
         }
-        let repository = self.predictions.clone();
-        let config = self.config.clone();
-        let old_price = market.current_price.unwrap_or(config.initial_fair_default);
-        spawn_sqlite("set prediction fair", move || {
-            let effects = repository.active_prediction_effects(
-                Some(market.guild_id),
-                now_seconds(),
-                config.economy_events_enabled,
-            )?;
-            let adjusted_spread = adjusted_spread(
-                config.spread_ticks,
-                effects.spread_ticks_delta,
-                config.tick_size,
-            );
-            let levels = configured_levels(
-                new_price,
-                config.levels_per_side,
-                config.size_per_level,
-                config.spread_ticks,
-                &config.outer_level_sizes,
-                config.tick_size,
-                effects.spread_ticks_delta,
-            );
-            repository.apply_refresh(
-                prediction_id,
-                new_price,
-                &levels,
-                now_seconds(),
-                "set_fair",
-                adjusted_spread.saturating_mul(config.tick_size),
-            )
-        })
-        .await?;
-        let announce = format!(
-            "📈 Market #{prediction_id} fair manually set by {}: YES {old_price}% → {new_price}%",
-            self.player_name(market.guild_id, command.user_id).await
-        );
-        followup(&responder, admin_announcement(&announce, command.user_id)).await?;
-        if let Err(error) = self.refresh_open_market_message(prediction_id).await {
-            warn!(prediction_id, %error, "set-fair market embed refresh failed");
-        }
-        if let Some(thread_id) = market.thread_id {
-            let send = DiscordMessage::mentioning(
-                InteractionResponse::message(announce),
-                BTreeSet::from([u64::try_from(command.user_id).unwrap_or_default()]),
-            );
-            if let Err(error) = self
-                .market_discord
-                .send_prediction_thread_message(thread_id, send)
-                .await
-            {
-                warn!(prediction_id, %error, "set-fair thread announcement failed");
-            }
-        }
-        Ok(())
+        self.manual_refresh(
+            &market,
+            command.user_id,
+            RefreshRequest::SetFair { price: new_price },
+            responder,
+        )
+        .await
     }
 
     async fn force_refresh(
@@ -1765,36 +1756,73 @@ impl PredictionInteractionHandler {
             )
             .await;
         }
-        let repository = self.predictions.clone();
-        let config = self.config.clone();
-        let market_for_refresh = market.clone();
-        let refresh = spawn_sqlite("force prediction refresh", move || {
-            refresh_market_now(&repository, &config, &market_for_refresh)
+        let drift = if self.config.drift_min >= self.config.drift_max {
+            self.config.drift_min
+        } else {
+            fastrand::i64(self.config.drift_min..=self.config.drift_max)
+        };
+        self.manual_refresh(
+            &market,
+            command.user_id,
+            RefreshRequest::Forced { drift },
+            responder,
+        )
+        .await
+    }
+
+    async fn manual_refresh(
+        &self,
+        market: &Market,
+        admin_id: i64,
+        request: RefreshRequest,
+        responder: Arc<dyn InteractionResponder>,
+    ) -> Result<(), String> {
+        let repository = self.refreshes.clone();
+        let prediction_id = market.prediction_id;
+        let guild_id = market.guild_id;
+        let settings = self.config.refresh_settings(request);
+        let Some(refresh) = spawn_sqlite("refresh prediction market", move || {
+            repository.refresh_market(guild_id, prediction_id, now_seconds(), request, &settings)
         })
-        .await?;
-        let announce = format!(
-            "🔧 Market #{prediction_id} manually refreshed by {}: YES {}% → {}% ({} trade{} since last refresh)",
-            self.player_name(market.guild_id, command.user_id).await,
-            refresh.old_price,
-            refresh.new_price,
-            refresh.trade_count,
-            if refresh.trade_count == 1 { "" } else { "s" }
-        );
-        followup(&responder, admin_announcement(&announce, command.user_id)).await?;
+        .await?
+        else {
+            return followup(
+                &responder,
+                InteractionResponse::message("Skipped (reason: not open)."),
+            )
+            .await;
+        };
+
+        let name = self.player_name(guild_id, admin_id).await;
+        let announce = if matches!(request, RefreshRequest::SetFair { .. }) {
+            format!(
+                "📈 Market #{prediction_id} fair manually set by {name}: YES {}% → {}%",
+                refresh.old_price, refresh.new_price
+            )
+        } else {
+            format!(
+                "🔧 Market #{prediction_id} manually refreshed by {name}: YES {}% → {}% ({} trade{} since last refresh)",
+                refresh.old_price,
+                refresh.new_price,
+                refresh.trade_count,
+                if refresh.trade_count == 1 { "" } else { "s" }
+            )
+        };
+        followup(&responder, admin_announcement(&announce, admin_id)).await?;
         if let Err(error) = self.refresh_open_market_message(prediction_id).await {
-            warn!(prediction_id, %error, "force-refresh market embed update failed");
+            warn!(prediction_id, %error, "manual refresh market embed update failed");
         }
         if let Some(thread_id) = market.thread_id {
             let send = DiscordMessage::mentioning(
                 InteractionResponse::message(announce),
-                BTreeSet::from([u64::try_from(command.user_id).unwrap_or_default()]),
+                BTreeSet::from([u64::try_from(admin_id).unwrap_or_default()]),
             );
             if let Err(error) = self
                 .market_discord
                 .send_prediction_thread_message(thread_id, send)
                 .await
             {
-                warn!(prediction_id, %error, "force-refresh thread announcement failed");
+                warn!(prediction_id, %error, "manual refresh thread announcement failed");
             }
         }
         Ok(())
@@ -2842,107 +2870,6 @@ fn configured_levels(
     .into_iter()
     .map(NewLevel::from)
     .collect()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ManualRefresh {
-    old_price: i64,
-    new_price: i64,
-    trade_count: i64,
-}
-
-fn refresh_market_now(
-    repository: &PredictionRepository,
-    config: &PredictionCommandConfig,
-    market: &Market,
-) -> Result<ManualRefresh, PredictionRepositoryError> {
-    let book = repository.get_book(market.prediction_id)?;
-    let since = market.last_refresh_at.unwrap_or_default();
-    let observed = match (book.yes_asks.first(), book.yes_bids.first()) {
-        (Some(ask), Some(bid)) => (ask.0 + bid.0) as f64 / 2.0,
-        (None, Some(bid)) => {
-            repository
-                .last_fill_price_since(market.prediction_id, &["buy_yes", "sell_no"], since)?
-                .unwrap_or(bid.0) as f64
-                + config.fade_ticks as f64
-        }
-        (Some(ask), None) => {
-            repository
-                .last_fill_price_since(market.prediction_id, &["buy_no", "sell_yes"], since)?
-                .unwrap_or(ask.0) as f64
-                - config.fade_ticks as f64
-        }
-        (None, None) => {
-            let lifted = repository.last_fill_price_since(
-                market.prediction_id,
-                &["buy_yes", "sell_no"],
-                since,
-            )?;
-            let hit = repository.last_fill_price_since(
-                market.prediction_id,
-                &["buy_no", "sell_yes"],
-                since,
-            )?;
-            match (lifted, hit) {
-                (Some(ask), Some(bid)) => (ask + bid) as f64 / 2.0,
-                (Some(ask), None) => (ask + config.fade_ticks) as f64,
-                (None, Some(bid)) => (bid - config.fade_ticks) as f64,
-                (None, None) => market.current_price.unwrap_or(config.initial_fair_default) as f64,
-            }
-        }
-    };
-    let drift = if config.drift_min >= config.drift_max {
-        config.drift_min
-    } else {
-        fastrand::i64(config.drift_min..=config.drift_max)
-    };
-    let old_price = market.current_price.unwrap_or(config.initial_fair_default);
-    let new_price = (python_round(observed) + drift).clamp(config.price_low, config.price_high);
-    let now = now_seconds();
-    let effects = repository.active_prediction_effects(
-        Some(market.guild_id),
-        now,
-        config.economy_events_enabled,
-    )?;
-    let levels = configured_levels(
-        new_price,
-        config.refresh_levels_per_side,
-        config.refresh_size_per_level,
-        config.refresh_spread_ticks,
-        &config.refresh_outer_level_sizes,
-        config.tick_size,
-        effects.spread_ticks_delta,
-    );
-    let minimum_offset = adjusted_spread(
-        config.spread_ticks,
-        effects.spread_ticks_delta,
-        config.tick_size,
-    )
-    .saturating_mul(config.tick_size);
-    repository.apply_refresh(
-        market.prediction_id,
-        new_price,
-        &levels,
-        now,
-        "refresh",
-        minimum_offset,
-    )?;
-    Ok(ManualRefresh {
-        old_price,
-        new_price,
-        trade_count: repository.trade_count_since(market.prediction_id, since)?,
-    })
-}
-
-fn python_round(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        let floor = floor as i64;
-        if floor % 2 == 0 { floor } else { floor + 1 }
-    } else {
-        value.round() as i64
-    }
 }
 
 /// An admin action names the admin and keeps the admin's deliberate ping.

@@ -5376,33 +5376,19 @@ impl BettingInteractionHandler {
             }
             "votes" => {
                 let path = self.database_path.clone();
-                let proposal = sqlite("disbursement votes proposal", move || {
+                let audit = sqlite("disbursement votes", move || {
                     DisbursementRepository::new(path)
-                        .get_active_proposal(Some(guild_id))
+                        .ballot_audit(Some(guild_id))
                         .map_err(|error| error.to_string())
                 })
                 .await?;
-                let Some(proposal) = proposal else {
+                let Some((proposal, votes)) = audit else {
                     return respond_ephemeral(
                         responder,
                         "No active disbursement proposal. Use `/economy disburse` and choose status to check.",
                     )
                     .await;
                 };
-                let path = self.database_path.clone();
-                let votes = sqlite("disbursement votes", move || {
-                    DisbursementRepository::new(path)
-                        .individual_votes(Some(guild_id))
-                        .map_err(|error| error.to_string())
-                })
-                .await?;
-                if votes.is_empty() {
-                    return respond_ephemeral(
-                        responder,
-                        "No active disbursement proposal. Use `/economy disburse` and choose status to check.",
-                    )
-                    .await;
-                }
                 let key = format!("{guild_id}:{user_id}:{}", proposal.proposal_id);
                 let voter_names =
                     self.cached_player_names(guild_id, votes.iter().map(|vote| vote.discord_id));
@@ -5642,7 +5628,8 @@ impl BettingInteractionHandler {
         proposal: &DisbursementProposal,
         require_quorum: bool,
     ) -> Result<DisbursementExecution, String> {
-        let method = winning_disbursement_method(&proposal.votes)
+        let method = proposal
+            .winning_method()
             .ok_or_else(|| "No votes have been cast yet".to_owned())?
             .to_owned();
         let path = self.database_path.clone();
@@ -6074,16 +6061,6 @@ fn disburse_method_details(method: &str) -> (&str, &str, &str) {
 
 fn disburse_method_label(method: &str) -> &str {
     disburse_method_details(method).1
-}
-
-fn winning_disbursement_method(votes: &BTreeMap<String, i64>) -> Option<&str> {
-    let max = votes.values().copied().max().unwrap_or(0);
-    (max > 0).then(|| {
-        DISBURSE_METHODS
-            .into_iter()
-            .find(|method| votes.get(*method).copied().unwrap_or(0) == max)
-            .unwrap_or("even")
-    })
 }
 
 fn disbursement_proposal_response(proposal: &DisbursementProposal) -> InteractionResponse {

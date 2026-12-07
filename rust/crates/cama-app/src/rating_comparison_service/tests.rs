@@ -34,18 +34,18 @@ impl RatingComparisonMatchPort for FakeMatches {
     fn all_matches_with_predictions(
         &mut self,
         guild_id: Option<GuildId>,
-    ) -> Vec<HistoricalRatingMatch> {
+    ) -> Result<Vec<HistoricalRatingMatch>, String> {
         self.all_calls.push(guild_id);
-        self.matches.clone()
+        Ok(self.matches.clone())
     }
 
     fn openskill_ratings_for_matches(
         &mut self,
         match_ids: &[MatchId],
         guild_id: Option<GuildId>,
-    ) -> HashMap<MatchId, HistoricalOpenSkillRatings> {
+    ) -> Result<HashMap<MatchId, HistoricalOpenSkillRatings>, String> {
         self.os_calls.push((match_ids.to_vec(), guild_id));
-        match_ids
+        Ok(match_ids
             .iter()
             .map(|match_id| {
                 (
@@ -56,42 +56,21 @@ impl RatingComparisonMatchPort for FakeMatches {
                         .unwrap_or_else(default_ratings),
                 )
             })
-            .collect()
+            .collect())
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct FakeCurrentPredictions {
-    calls: Vec<(Vec<PlayerId>, Vec<PlayerId>, Option<GuildId>)>,
-}
-
-impl CurrentOpenSkillPredictionPort for FakeCurrentPredictions {
-    fn predict_from_current_ratings(
-        &mut self,
-        team1_players: &[PlayerId],
-        team2_players: &[PlayerId],
-        guild_id: Option<GuildId>,
-    ) -> f64 {
-        self.calls
-            .push((team1_players.to_vec(), team2_players.to_vec(), guild_id));
-        0.5
-    }
-}
-
-type Service = RatingComparisonService<FakeMatches, FakeCurrentPredictions>;
+type Service = RatingComparisonService<FakeMatches>;
 
 fn service(matches: Vec<HistoricalRatingMatch>) -> Service {
-    Service::new(FakeMatches::new(matches), FakeCurrentPredictions::default())
+    Service::new(FakeMatches::new(matches))
 }
 
 fn service_with_ratings(
     matches: Vec<HistoricalRatingMatch>,
     ratings_by_match: HashMap<MatchId, HistoricalOpenSkillRatings>,
 ) -> Service {
-    Service::new(
-        FakeMatches::with_ratings(matches, ratings_by_match),
-        FakeCurrentPredictions::default(),
-    )
+    Service::new(FakeMatches::with_ratings(matches, ratings_by_match))
 }
 
 fn default_ratings() -> HistoricalOpenSkillRatings {
@@ -258,10 +237,35 @@ fn test_get_bucket_key_boundaries_1_0_90_100_percent() {
 }
 
 #[test]
+fn stored_predictions_skip_snapshot_loading_except_for_incomplete_pairs() {
+    let mut matches: Vec<_> = (0..10).map(historical_match).collect();
+    for row in &mut matches {
+        row.openskill_radiant_win_prob = Some(0.7);
+        row.openskill_raw_radiant_win_prob = Some(0.8);
+    }
+    let mut complete = service(matches.clone());
+    let report = complete.analyze_rating_systems(Some(1)).unwrap().unwrap();
+    assert_eq!(report.match_data[0].openskill_radiant_prob, 0.7);
+    assert!(complete.match_port().os_calls.is_empty());
+
+    matches[2].openskill_raw_radiant_win_prob = None;
+    matches[5].openskill_radiant_win_prob = None;
+    let mut mixed = service(matches);
+    let report = mixed.analyze_rating_systems(Some(1)).unwrap().unwrap();
+    assert_eq!(report.matches_analyzed, 10);
+    assert_eq!(mixed.match_port().os_calls, [(vec![2, 5], Some(1))]);
+}
+
+#[test]
 fn test_analyze_returns_none_when_no_matches() {
     let mut comparison = service(Vec::new());
 
-    assert!(comparison.analyze_rating_systems(Some(1)).is_none());
+    assert!(
+        comparison
+            .analyze_rating_systems(Some(1))
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(comparison.match_port().all_calls, [Some(1)]);
     assert!(comparison.match_port().os_calls.is_empty());
 }
@@ -271,11 +275,13 @@ fn test_analyze_returns_none_below_ten_complete_matches() {
     let matches = (0..9).map(historical_match).collect();
     let mut comparison = service(matches);
 
-    assert!(comparison.analyze_rating_systems(Some(1)).is_none());
-    assert_eq!(
-        comparison.match_port().os_calls,
-        [(Vec::from_iter(0..9), Some(1))]
+    assert!(
+        comparison
+            .analyze_rating_systems(Some(1))
+            .unwrap()
+            .is_none()
     );
+    assert!(comparison.match_port().os_calls.is_empty());
 }
 
 #[test]
@@ -292,8 +298,28 @@ fn test_analyze_skips_matches_missing_prob_or_rosters_then_guards() {
     }));
     let mut comparison = service(matches);
 
-    assert!(comparison.analyze_rating_systems(Some(1)).is_none());
-    assert_eq!(comparison.match_port().os_calls, [(vec![0, 1], Some(1))]);
+    assert!(
+        comparison
+            .analyze_rating_systems(Some(1))
+            .unwrap()
+            .is_none()
+    );
+    assert!(comparison.match_port().os_calls.is_empty());
+}
+
+#[test]
+fn incomplete_historical_snapshots_still_count_against_the_report_minimum() {
+    let matches = (0..10).map(historical_match).collect();
+    let mut comparison = service_with_ratings(
+        matches,
+        HashMap::from([(2, HistoricalOpenSkillRatings::default())]),
+    );
+    assert!(
+        comparison
+            .analyze_rating_systems(Some(1))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -302,14 +328,13 @@ fn test_analyze_passes_guild_id_to_historical_openskill_snapshots() {
     let matches = (0..10).map(historical_match).collect();
     let mut comparison = service(matches);
 
-    let result = comparison.analyze_rating_systems(Some(guild_id));
+    let result = comparison.analyze_rating_systems(Some(guild_id)).unwrap();
 
     assert!(result.is_some());
     assert_eq!(
         comparison.match_port().os_calls,
         [(Vec::from_iter(0..10), Some(guild_id))]
     );
-    assert!(comparison.current_prediction_port().calls.is_empty());
 }
 
 #[test]
@@ -330,9 +355,9 @@ fn test_analyze_uses_historical_openskill_not_current_rating_lookup() {
 
     let result = comparison
         .analyze_rating_systems(Some(1))
+        .unwrap()
         .expect("ten complete historical matches produce a result");
 
-    assert!(comparison.current_prediction_port().calls.is_empty());
     assert!(
         result
             .match_data

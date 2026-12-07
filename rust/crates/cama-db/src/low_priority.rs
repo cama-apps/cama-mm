@@ -271,42 +271,6 @@ impl LowPriorityRepository {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Return the requested IDs whose active assignment applies to one
-    /// pending match: it started before that match was created. This is the
-    /// same watermark rule match recording uses to count low-priority wins,
-    /// so a player placed after the shuffle is neither progressed nor
-    /// penalised by that match.
-    pub fn get_active_ids_for_pending_match(
-        &self,
-        discord_ids: &[i64],
-        guild_id: Option<i64>,
-        pending_match_id: i64,
-    ) -> Result<HashSet<i64>, LowPriorityRepositoryError> {
-        if discord_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-
-        let placeholders = std::iter::repeat_n("?", discord_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT discord_id
-             FROM low_priority_state
-             WHERE guild_id = ? AND active = 1 AND wins_remaining > 0
-               AND (start_pending_match_id IS NULL OR ? > start_pending_match_id)
-               AND discord_id IN ({placeholders})"
-        );
-        let mut parameters = Vec::with_capacity(discord_ids.len() + 2);
-        parameters.push(Value::Integer(Self::normalize_guild_id(guild_id)));
-        parameters.push(Value::Integer(pending_match_id));
-        parameters.extend(discord_ids.iter().copied().map(Value::Integer));
-
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(parameters.iter()), |row| row.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
     /// Active low-priority Discord IDs for one guild.
     ///
     /// Shaped as a `BTreeSet` so the economy paths that already gate a
@@ -368,6 +332,11 @@ impl LowPriorityRepository {
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A match can start while the command waits for the write lock.
+        let start_pending_match_id = Some(match start_pending_match_id {
+            Some(id) => id,
+            None => crate::moderation::query_watermark(&transaction, guild_id)?,
+        });
         let replaced = query_state(&transaction, input.discord_id, guild_id)?
             .is_some_and(|state| state.active);
         upsert_state(
@@ -616,6 +585,8 @@ mod tests {
             connection
                 .execute_batch(
                     "PRAGMA journal_mode=WAL;
+                     CREATE TABLE pending_matches(guild_id INTEGER, pending_match_id INTEGER);
+                     CREATE TABLE matches(guild_id INTEGER, pending_match_id INTEGER);
                      CREATE TABLE low_priority_state (
                          discord_id             INTEGER NOT NULL,
                          guild_id               INTEGER NOT NULL DEFAULT 0,
@@ -722,6 +693,46 @@ mod tests {
                 Some("default assignment".to_owned()),
             )
         }
+    }
+
+    #[test]
+    fn audited_assignment_captures_matches_created_before_each_write() {
+        let fixture = Fixture::new();
+        let input = fixture.assignment();
+        let connection = fixture.connection();
+        connection
+            .execute(
+                "INSERT INTO matches VALUES (?1, 17), (?1 + 1, 99)",
+                [TEST_GUILD_ID],
+            )
+            .unwrap();
+        let assignment = fixture
+            .repository
+            .set_low_priority_with_audit(&input, 1)
+            .unwrap();
+        assert_eq!(assignment.state.start_pending_match_id, Some(17));
+
+        connection
+            .execute(
+                "INSERT INTO pending_matches VALUES (?1, 20)",
+                [TEST_GUILD_ID],
+            )
+            .unwrap();
+        let replacement = fixture
+            .repository
+            .set_low_priority_with_audit(&input, 2)
+            .unwrap();
+        assert_eq!(replacement.state.start_pending_match_id, Some(20));
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT match_id FROM moderation_events WHERE event_type='lowprio_replace'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            20
+        );
     }
 
     #[test]

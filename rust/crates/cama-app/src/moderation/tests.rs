@@ -93,15 +93,6 @@ impl ModerationPort for MemoryPort {
         Ok(self.state().low_priority)
     }
 
-    fn pending_match_watermark(&self, guild_id: Option<i64>) -> Result<i64, Self::Error> {
-        Ok(self
-            .state()
-            .watermarks
-            .get(&guild_id.unwrap_or(0))
-            .copied()
-            .unwrap_or(0))
-    }
-
     fn suspension(
         &self,
         discord_id: i64,

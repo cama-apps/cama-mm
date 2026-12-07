@@ -15,7 +15,7 @@ use cama_app::ai_services::{
 use cama_app::neon_degen::{ansi_block, sanitize_llm_terminal_text};
 
 use crate::discord_transport::GuildPlayerNameResolver;
-use crate::match_provider::ProductionBettingPlayerContext;
+use crate::player_context::ProductionPlayerContext;
 
 /// Longest a caller waits for model text before using its fallback.
 pub(crate) const NEON_LLM_BUDGET: Duration = Duration::from_secs(8);
@@ -43,10 +43,7 @@ impl NeonLlm {
     ) -> Option<Self> {
         Some(Self::new(
             ai?,
-            Arc::new(ProductionBettingPlayerContext::new(
-                database_path,
-                player_names,
-            )),
+            Arc::new(ProductionPlayerContext::new(database_path, player_names)),
         ))
     }
 

@@ -195,6 +195,69 @@ fn worker_context() -> (watch::Sender<bool>, WorkerContext) {
 }
 
 #[test]
+fn dota_seed_reservation_and_abort_preserve_stock_with_partial_daily_records() {
+    use cama_db::dota_bet_seed_repository::{BettingMode, DotaBetSeedRepository, FirstGameLobby};
+
+    let fixture = Fixture::migrated();
+    // Exercise both funding sources and each recoverable form of the daily award.
+    for (guild, queued, recorded_daily, surviving_claim) in [
+        (1, 90, 20, Some(20)),
+        (2, 0, 20, Some(20)),
+        (3, 0, 20, None),
+        (4, 0, 20, Some(10)),
+        (5, 0, 10, Some(20)),
+    ] {
+        fixture.seed_economy(guild);
+        let connection = fixture.connection();
+        connection.execute(
+            "UPDATE nonprofit_fund SET next_match_pot=?1, first_game_open_pool=20 WHERE guild_id=?2",
+            params![queued, guild],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO pending_matches(guild_id,pending_match_id,payload) VALUES (?1,?1,'{}')",
+            [guild],
+        ).unwrap();
+        let economy = EconomyEventRepository::new(&fixture.path);
+        let sheet = || economy.capture_balance_sheet(Some(guild)).unwrap();
+        let before = sheet();
+        let seeds = DotaBetSeedRepository::new(&fixture.path);
+        let claimed = seeds
+            .claim_first_game_pool(Some(guild), FirstGameLobby::Open, "2026-07-18", guild)
+            .unwrap();
+        assert_eq!(claimed, 20);
+        assert_eq!(sheet().monetary_stock, before.monetary_stock);
+        seeds
+            .reserve_seed_atomic(Some(guild), guild, 50, recorded_daily, BettingMode::Pool)
+            .unwrap();
+        // Simulate a missing or incomplete legacy claim after the payload was saved.
+        if let Some(amount) = surviving_claim {
+            connection.execute(
+                "UPDATE first_game_pool_claims SET amount=?1 WHERE guild_id=?2 AND pending_match_id=?2",
+                params![amount, guild],
+            ).unwrap();
+        } else {
+            connection
+                .execute(
+                    "DELETE FROM first_game_pool_claims WHERE guild_id=?1 AND pending_match_id=?1",
+                    [guild],
+                )
+                .unwrap();
+        }
+        let pending = sheet();
+        assert_eq!(pending.reserve_next_match_pot, 0);
+        assert_eq!(
+            pending.reserve_available,
+            if queued > 0 { 1000 } else { 950 }
+        );
+        assert_eq!(pending.wager_escrow, if queued > 0 { 90 } else { 50 });
+        assert_eq!(pending.monetary_stock, before.monetary_stock);
+        seeds.abort_seed_atomic(Some(guild), guild).unwrap();
+        assert_eq!(sheet().monetary_stock, before.monetary_stock);
+        assert_eq!(sheet().wager_escrow, 0);
+    }
+}
+
+#[test]
 fn production_config_consumes_every_application_economy_value_and_gates_spec() {
     let application = ApplicationConfig::from_lookup(|name| {
         [

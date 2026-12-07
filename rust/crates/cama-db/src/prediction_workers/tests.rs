@@ -8,7 +8,7 @@ use crate::test_support::copy_migrated_database;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
-use super::refresh_levels;
+use super::{RefreshRequest, refresh_levels};
 
 const GUILD: i64 = 42;
 
@@ -125,7 +125,13 @@ fn configured_due_interval_and_refresh_outbox_commit_atomically() {
         prediction_id
     );
     let outcome = repository
-        .refresh_market_and_queue(prediction_id, 200, 3, &settings(100))
+        .refresh_market(
+            GUILD,
+            prediction_id,
+            200,
+            RefreshRequest::Scheduled { drift: 3 },
+            &settings(100),
+        )
         .unwrap()
         .expect("due market refreshed");
     assert_eq!((outcome.old_price, outcome.new_price), (50, 53));
@@ -151,6 +157,130 @@ fn configured_due_interval_and_refresh_outbox_commit_atomically() {
 }
 
 #[test]
+fn manual_refresh_uses_committed_prices_and_skips_closed_or_foreign_markets() {
+    let fixture = Fixture::migrated();
+    let id = fixture.create_market("Manual refresh", 100);
+    let repository = fixture.worker_repository();
+    let settings = settings(100);
+    let set = RefreshRequest::SetFair { price: 60 };
+    let force = RefreshRequest::Forced { drift: 0 };
+    assert!(
+        repository
+            .refresh_market(GUILD + 1, id, 101, set, &settings)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repository
+            .refresh_market(
+                GUILD,
+                id,
+                101,
+                RefreshRequest::Scheduled { drift: 0 },
+                &settings
+            )
+            .unwrap()
+            .is_none()
+    );
+    let first = repository
+        .refresh_market(GUILD, id, 101, set, &settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!((first.old_price, first.new_price), (50, 60));
+    let second = repository
+        .refresh_market(GUILD, id, 102, force, &settings)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.old_price, 60);
+    assert!(
+        repository
+            .pending_refresh_publications()
+            .unwrap()
+            .is_empty()
+    );
+
+    // The command may have read an open market before a concurrent resolution.
+    fixture
+        .connection()
+        .execute(
+            "UPDATE predictions SET status='resolved' WHERE prediction_id=?1",
+            [id],
+        )
+        .unwrap();
+    for request in [set, force] {
+        assert!(
+            repository
+                .refresh_market(GUILD, id, 103, request, &settings)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let market = PredictionRepository::new(&fixture.path)
+        .get_prediction(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(market.last_refresh_at, Some(102));
+    assert_eq!(market.current_price, Some(second.new_price));
+}
+
+#[test]
+fn delayed_manual_refresh_cannot_move_the_market_clock_backwards() {
+    let fixture = Fixture::migrated();
+    let id = fixture.create_market("Delayed refresh", 100);
+    let repository = fixture.worker_repository();
+    let settings = settings(100);
+    for request in [
+        RefreshRequest::SetFair { price: 61 },
+        RefreshRequest::Forced { drift: 0 },
+    ] {
+        let outcome = repository
+            .refresh_market(GUILD, id, 90, request, &settings)
+            .unwrap()
+            .unwrap();
+        let (last_refresh,snapshot,price):(i64,i64,i64) = fixture.connection().query_row(
+            "SELECT p.last_refresh_at,s.snapshot_at,s.fair_pct FROM predictions p
+             JOIN prediction_fair_snapshots s ON s.market_id=p.prediction_id AND s.guild_id=p.guild_id
+             WHERE p.prediction_id=?1 AND s.reason IN ('set_fair','refresh') ORDER BY s.rowid DESC LIMIT 1",
+            [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+        ).unwrap();
+        assert_eq!(
+            (last_refresh, snapshot, price),
+            (100, 100, outcome.new_price)
+        );
+        assert!(repository.due_refresh_markets(199, 100).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn missing_price_and_empty_book_preserve_each_refresh_fallback() {
+    let fixture = Fixture::migrated();
+    let mut settings = settings(100);
+    settings.initial_fair = 65;
+    for (request, expected) in [
+        (RefreshRequest::Scheduled { drift: 2 }, 52),
+        (RefreshRequest::Forced { drift: 2 }, 67),
+    ] {
+        let id = fixture.create_market("No price", 100);
+        let connection = fixture.connection();
+        connection
+            .execute("DELETE FROM prediction_levels WHERE prediction_id=?1", [id])
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE predictions SET current_price=NULL WHERE prediction_id=?1",
+                [id],
+            )
+            .unwrap();
+        let outcome = fixture
+            .worker_repository()
+            .refresh_market(GUILD, id, 200, request, &settings)
+            .unwrap()
+            .unwrap();
+        assert_eq!((outcome.old_price, outcome.new_price), (65, expected));
+    }
+}
+
+#[test]
 fn refresh_failure_rolls_back_market_and_all_publications() {
     let fixture = Fixture::migrated();
     let prediction_id = fixture.create_market("Will failure roll back?", 100);
@@ -167,7 +297,13 @@ fn refresh_failure_rolls_back_market_and_all_publications() {
 
     assert!(
         repository
-            .refresh_market_and_queue(prediction_id, 200, 1, &settings(100))
+            .refresh_market(
+                GUILD,
+                prediction_id,
+                200,
+                RefreshRequest::Scheduled { drift: 1 },
+                &settings(100)
+            )
             .is_err()
     );
     let market = PredictionRepository::new(&fixture.path)
@@ -190,7 +326,13 @@ fn refresh_acknowledgement_is_generation_safe() {
     let prediction_id = fixture.create_market("Will generations be safe?", 100);
     let repository = fixture.worker_repository();
     repository
-        .refresh_market_and_queue(prediction_id, 200, 0, &settings(100))
+        .refresh_market(
+            GUILD,
+            prediction_id,
+            200,
+            RefreshRequest::Scheduled { drift: 0 },
+            &settings(100),
+        )
         .unwrap();
     let publication = repository
         .pending_refresh_publications()

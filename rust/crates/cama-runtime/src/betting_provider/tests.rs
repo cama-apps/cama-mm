@@ -3651,6 +3651,45 @@ fn disbursement_settles_only_the_funds_remaining_after_pet_care_refunds() {
 }
 
 #[tokio::test]
+async fn disbursement_vote_audit_shows_an_active_ballot_before_the_first_vote() {
+    let database = NamedTempFile::new().unwrap();
+    initialize_or_migrate(database.path()).unwrap();
+    LoanRepository::new(database.path())
+        .add_to_nonprofit_fund(Some(42), 250, None)
+        .unwrap();
+    DisbursementRepository::new(database.path())
+        .create_proposal_atomic(Some(42), 123, 250)
+        .unwrap();
+    let provider = partial_member_cache_provider(&database, Arc::default());
+    let recording = RecordingResponder::default();
+    let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
+    let action = InteractionOption {
+        name: "action".to_owned(),
+        value: InteractionValue::String("votes".to_owned()),
+    };
+    provider
+        .handler
+        .disburse(
+            1,
+            Some(42),
+            Some(9),
+            ADMINISTRATOR_PERMISSION,
+            &[action],
+            &responder,
+        )
+        .await
+        .unwrap();
+    let responses = recording.responses.lock().unwrap();
+    assert!(responses[0].ephemeral);
+    assert!(
+        responses[0].embeds[0]
+            .fields
+            .iter()
+            .any(|field| field.value == "*No votes yet*")
+    );
+}
+
+#[tokio::test]
 async fn disbursement_propose_reposts_the_active_ballot_with_existing_votes() {
     let database = NamedTempFile::new().unwrap();
     initialize_or_migrate(database.path()).unwrap();
@@ -5072,7 +5111,7 @@ fn roast_provider(
         provider
             .attach_neon_llm(NeonLlm::new(
                 ai.service(),
-                Arc::new(crate::match_provider::ProductionBettingPlayerContext::new(
+                Arc::new(crate::player_context::ProductionPlayerContext::new(
                     database.path(),
                     names,
                 )),

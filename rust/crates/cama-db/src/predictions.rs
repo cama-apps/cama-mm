@@ -1042,7 +1042,8 @@ impl PredictionRepository {
         })
     }
 
-    pub fn apply_refresh(
+    #[cfg(test)]
+    fn apply_refresh(
         &self,
         prediction_id: i64,
         new_price: i64,
@@ -1054,61 +1055,19 @@ impl PredictionRepository {
         validate_levels(levels)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some((status, guild_id)) = transaction
-            .query_row(
-                "SELECT status,guild_id FROM predictions WHERE prediction_id=?1",
-                [prediction_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
+        let Some(market) =
+            select_market(&transaction, prediction_id)?.filter(|market| market.status == "open")
         else {
             return Ok(false);
         };
-        if status != "open" {
-            return Ok(false);
-        }
-        if min_quote_offset > 0 {
-            transaction.execute(
-                "DELETE FROM prediction_levels WHERE prediction_id=?1 AND (
-                    (side='yes_ask' AND price>?2 AND price<?3) OR
-                    (side='yes_bid' AND price<?2 AND price>?4))",
-                params![
-                    prediction_id,
-                    new_price,
-                    new_price + min_quote_offset,
-                    new_price - min_quote_offset
-                ],
-            )?;
-        }
-        for level in levels {
-            let level_id: Option<i64> = transaction
-                .query_row(
-                    "SELECT level_id FROM prediction_levels
-                     WHERE prediction_id=?1 AND side=?2 AND price=?3",
-                    params![prediction_id, level.side.as_str(), level.price],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(level_id) = level_id {
-                transaction.execute(
-                    "UPDATE prediction_levels
-                     SET remaining_size=remaining_size+?1,posted_at=?2 WHERE level_id=?3",
-                    params![level.size, now, level_id],
-                )?;
-            } else {
-                insert_level(&transaction, prediction_id, *level, now)?;
-            }
-        }
-        transaction.execute(
-            "UPDATE predictions SET prev_price=current_price,current_price=?1,
-                 last_refresh_at=?2 WHERE prediction_id=?3",
-            params![new_price, now, prediction_id],
-        )?;
-        transaction.execute(
-            "INSERT INTO prediction_fair_snapshots
-                 (market_id,guild_id,snapshot_at,fair_pct,reason)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![prediction_id, guild_id, now, new_price, reason],
+        write_refresh(
+            &transaction,
+            &market,
+            new_price,
+            levels,
+            now,
+            reason,
+            min_quote_offset,
         )?;
         transaction.commit()?;
         Ok(true)
@@ -1121,49 +1080,6 @@ impl PredictionRepository {
     ) -> Result<Vec<Trade>, PredictionRepositoryError> {
         let connection = self.connection()?;
         read_recent_trades(&connection, prediction_id, limit).map_err(Into::into)
-    }
-
-    pub fn trade_count_since(
-        &self,
-        prediction_id: i64,
-        since: i64,
-    ) -> Result<i64, PredictionRepositoryError> {
-        let connection = self.connection()?;
-        Ok(connection.query_row(
-            "SELECT COUNT(*) FROM prediction_trades
-             WHERE prediction_id=?1 AND trade_time>=?2",
-            params![prediction_id, since],
-            |row| row.get(0),
-        )?)
-    }
-
-    pub fn last_fill_price_since(
-        &self,
-        prediction_id: i64,
-        actions: &[&str],
-        since: i64,
-    ) -> Result<Option<i64>, PredictionRepositoryError> {
-        if actions.is_empty() {
-            return Ok(None);
-        }
-        let connection = self.connection()?;
-        // The service only asks the two fixed action pairs. Keeping the SQL
-        // static avoids interpolating caller input into a shared-DB query.
-        let pair = match actions {
-            ["buy_yes", "sell_no"] => ("buy_yes", "sell_no"),
-            ["buy_no", "sell_yes"] => ("buy_no", "sell_yes"),
-            _ => return Ok(None),
-        };
-        Ok(connection
-            .query_row(
-                "SELECT last_fill_price FROM prediction_trades
-                 WHERE prediction_id=?1 AND trade_time>=?2
-                   AND action IN (?3,?4) AND last_fill_price IS NOT NULL
-                 ORDER BY trade_id DESC LIMIT 1",
-                params![prediction_id, since, pair.0, pair.1],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     pub fn fair_history(
@@ -1353,6 +1269,63 @@ fn python_round_i64(value: f64) -> i64 {
     } else {
         value.round() as i64
     }
+}
+
+pub(crate) fn write_refresh(
+    transaction: &Transaction<'_>,
+    market: &Market,
+    new_price: i64,
+    levels: &[NewLevel],
+    now: i64,
+    reason: &str,
+    min_quote_offset: i64,
+) -> Result<(), rusqlite::Error> {
+    let prediction_id = market.prediction_id;
+    let guild_id = market.guild_id;
+    if min_quote_offset > 0 {
+        transaction.execute(
+            "DELETE FROM prediction_levels WHERE prediction_id=?1 AND (
+                (side='yes_ask' AND price>?2 AND price<?3) OR
+                (side='yes_bid' AND price<?2 AND price>?4))",
+            params![
+                prediction_id,
+                new_price,
+                new_price.saturating_add(min_quote_offset),
+                new_price.saturating_sub(min_quote_offset)
+            ],
+        )?;
+    }
+    for level in levels {
+        let level_id: Option<i64> = transaction
+            .query_row(
+                "SELECT level_id FROM prediction_levels
+                 WHERE prediction_id=?1 AND side=?2 AND price=?3",
+                params![prediction_id, level.side.as_str(), level.price],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(level_id) = level_id {
+            transaction.execute(
+                "UPDATE prediction_levels
+                 SET remaining_size=remaining_size+?1,posted_at=?2 WHERE level_id=?3",
+                params![level.size, now, level_id],
+            )?;
+        } else {
+            insert_level(transaction, prediction_id, *level, now)?;
+        }
+    }
+    transaction.execute(
+        "UPDATE predictions SET prev_price=current_price,current_price=?1,
+             last_refresh_at=?2 WHERE prediction_id=?3",
+        params![new_price, now, prediction_id],
+    )?;
+    transaction.execute(
+        "INSERT INTO prediction_fair_snapshots
+             (market_id,guild_id,snapshot_at,fair_pct,reason)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![prediction_id, guild_id, now, new_price, reason],
+    )?;
+    Ok(())
 }
 
 fn validate_levels(levels: &[NewLevel]) -> Result<(), PredictionRepositoryError> {
@@ -1591,7 +1564,10 @@ fn write_position(
     Ok(())
 }
 
-fn read_book(connection: &Connection, prediction_id: i64) -> Result<Book, rusqlite::Error> {
+pub(crate) fn read_book(
+    connection: &Connection,
+    prediction_id: i64,
+) -> Result<Book, rusqlite::Error> {
     let current_price = connection
         .query_row(
             "SELECT current_price FROM predictions WHERE prediction_id=?1",
@@ -1630,7 +1606,7 @@ fn read_book(connection: &Connection, prediction_id: i64) -> Result<Book, rusqli
     })
 }
 
-fn read_recent_trades(
+pub(crate) fn read_recent_trades(
     connection: &Connection,
     prediction_id: i64,
     limit: i64,
@@ -1656,7 +1632,7 @@ fn read_recent_trades(
     rows.collect()
 }
 
-fn select_market(
+pub(crate) fn select_market(
     connection: &Connection,
     prediction_id: i64,
 ) -> Result<Option<Market>, rusqlite::Error> {

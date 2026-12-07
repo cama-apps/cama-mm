@@ -862,7 +862,10 @@ fn invalid_value(index: usize, value: &str) -> rusqlite::Error {
     )
 }
 
-fn query_watermark(connection: &Connection, guild_id: i64) -> Result<i64, rusqlite::Error> {
+pub(crate) fn query_watermark(
+    connection: &Connection,
+    guild_id: i64,
+) -> Result<i64, rusqlite::Error> {
     connection.query_row(
         "SELECT COALESCE(MAX(pending_match_id),0) FROM (
              SELECT pending_match_id FROM pending_matches WHERE guild_id=?1

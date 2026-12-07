@@ -1,5 +1,7 @@
 use super::*;
-use cama_app::ai_services::{FlavorAiPort, FlavorPromptInput, build_flavor_prompt};
+use cama_app::ai_services::{
+    FlavorAiPort, FlavorPromptInput, PlayerContextPort, build_flavor_prompt,
+};
 use cama_app::shop_commands::MANA_ITEMS;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -1566,7 +1568,7 @@ fn shop_ai_prompt_uses_rendered_name_instead_of_stored_username() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 100_000);
     let ai = Arc::new(CapturingFlavorAi::default());
-    let player_context: Arc<dyn PlayerContextPort> = Arc::new(ProductionShopPlayerContext::new(
+    let player_context: Arc<dyn PlayerContextPort> = Arc::new(ProductionPlayerContext::new(
         &fixture.path,
         Arc::new(StaticPlayerNames),
     ));

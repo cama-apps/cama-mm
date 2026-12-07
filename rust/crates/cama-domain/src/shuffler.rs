@@ -30,6 +30,8 @@ pub const LOW_PRIORITY_GOODNESS_PENALTY: f64 = 990.0;
 /// Goodness bonus for grouping low-priority players on one team.
 pub const LOW_PRIORITY_TEAM_GROUPING_BONUS: f64 = 100.0;
 
+const MIN_PRESELECTION_POOL_SIZE: usize = 15;
+
 /// Canonical five-position role assignment.
 pub type RoleAssignment = [String; 5];
 
@@ -563,6 +565,13 @@ struct ScoredTeams {
 struct RoleScorePolicy {
     rd_priority: Option<f64>,
     value_diff_weight: f64,
+}
+
+struct RosterPenalties {
+    exclusion: f64,
+    combo: f64,
+    recent: f64,
+    grouping_lower_bound: f64,
 }
 
 struct PoolSelection<'a> {
@@ -1375,7 +1384,7 @@ impl BalancedShuffler {
             let mut context = ScoringContext::default();
             let best_split_score =
                 self.score_draft_pool_refs(captain_a, captain_b, candidates, &mut context)?;
-            let recent_penalty = draft_recent_penalty(
+            let recent_penalty = roster_recent_penalty(
                 candidates,
                 recent_match_ids,
                 self.recent_match_penalty_weight,
@@ -1413,12 +1422,12 @@ impl BalancedShuffler {
                 .collect::<Vec<_>>();
             let best_split_score =
                 self.score_draft_pool_ref_slice(captain_a, captain_b, &selected, &mut context)?;
-            let exclusion_penalty = draft_exclusion_penalty(
+            let exclusion_penalty = roster_exclusion_penalty(
                 excluded.iter().copied(),
                 exclusion_counts,
                 self.exclusion_penalty_weight,
             );
-            let recent_penalty = draft_recent_penalty(
+            let recent_penalty = roster_recent_penalty(
                 selected.iter().copied(),
                 recent_match_ids,
                 self.recent_match_penalty_weight,
@@ -1654,12 +1663,12 @@ impl BalancedShuffler {
             .map(|index| &candidates[*index])
             .collect::<Vec<_>>();
         Ok(best_split_score
-            + draft_exclusion_penalty(
+            + roster_exclusion_penalty(
                 excluded.iter().copied(),
                 exclusion_counts,
                 self.exclusion_penalty_weight,
             )
-            + draft_recent_penalty(
+            + roster_recent_penalty(
                 selected.iter().copied(),
                 recent_match_ids,
                 self.recent_match_penalty_weight,
@@ -1750,42 +1759,12 @@ impl BalancedShuffler {
             Some(rd_priority),
         )?;
 
-        let exclusion_penalty = excluded
-            .iter()
-            .map(|player| exclusion_count(exclusion_counts, player))
-            .sum::<f64>()
-            * self.exclusion_penalty_weight;
-        let recent_penalty = recent_ids.map_or(0.0, |_| {
-            selected
-                .iter()
-                .filter(|player| is_recent(recent_ids, player))
-                .count() as f64
-                * self.recent_match_penalty_weight
-        });
-        let selected_ids = discord_ids(&selected);
-        let excluded_ids = discord_ids(&excluded);
-        let split_penalty = self.calculate_package_deal_split_penalty(
-            &selected_ids,
-            &excluded_ids,
-            options.constraints.deals,
-            options.constraints.low_priority_ids,
-        );
-        let low_priority_penalty = Self::calculate_low_priority_penalty(
-            &selected_ids,
-            options.constraints.low_priority_ids,
-        );
         let values: Vec<f64> = selected
             .iter()
             .map(|player| self.player_value(player, context))
             .collect();
-        let score = scored.score
-            + exclusion_penalty
-            + recent_penalty
-            + split_penalty
-            + low_priority_penalty
-            + self.calculate_rating_spread_penalty(&values)
-            - Self::calculate_lobby_rating_bonus(&values)
-            - Self::calculate_lobby_wait_bonus(&selected, options.lobby_wait_minutes);
+        let penalties = self.roster_penalties(&selected, &excluded, &values, options);
+        let score = scored.score + penalties.recent + penalties.combo;
         Ok(GreedyResult {
             team1: scored.team1,
             team2: scored.team2,
@@ -1879,7 +1858,7 @@ impl BalancedShuffler {
                 &mut context,
             ));
         }
-        if players.len() >= 15 {
+        if players.len() >= MIN_PRESELECTION_POOL_SIZE {
             selections.sort_by(|left, right| {
                 left.preselection_score
                     .total_cmp(&right.preselection_score)
@@ -2001,6 +1980,50 @@ impl BalancedShuffler {
         })
     }
 
+    // The greedy upper bound, exhaustive search, and sampled search must charge
+    // the same roster terms or the bound can prune a better match.
+    fn roster_penalties(
+        &self,
+        selected: &[&Player],
+        excluded: &[&Player],
+        values: &[f64],
+        options: PoolOptions<'_>,
+    ) -> RosterPenalties {
+        let exclusion = roster_exclusion_penalty(
+            excluded.iter().copied(),
+            options.exclusion_counts,
+            self.exclusion_penalty_weight,
+        );
+        let recent = roster_recent_penalty(
+            selected.iter().copied(),
+            options.recent_match_ids,
+            self.recent_match_penalty_weight,
+        );
+        let selected_ids = discord_ids(selected);
+        let low_priority = options.constraints.low_priority_ids;
+        let split = self.calculate_package_deal_split_penalty(
+            &selected_ids,
+            &discord_ids(excluded),
+            options.constraints.deals,
+            low_priority,
+        );
+        let combo = exclusion
+            + split
+            + Self::calculate_low_priority_penalty(&selected_ids, low_priority)
+            + self.calculate_rating_spread_penalty(values)
+            - Self::calculate_lobby_rating_bonus(values)
+            - Self::calculate_lobby_wait_bonus(selected, options.lobby_wait_minutes);
+        RosterPenalties {
+            exclusion,
+            combo,
+            recent,
+            grouping_lower_bound: Self::low_priority_team_adjustment_lower_bound(
+                &selected_ids,
+                low_priority,
+            ),
+        }
+    }
+
     fn build_pool_selection<'a>(
         &self,
         players: &[&'a Player],
@@ -2023,69 +2046,44 @@ impl BalancedShuffler {
             .iter()
             .map(|player| player.name.clone())
             .collect();
-        let recent_penalty = options.recent_match_ids.map_or(0.0, |_| {
-            selected_players
-                .iter()
-                .filter(|player| is_recent(options.recent_match_ids, player))
-                .count() as f64
-                * self.recent_match_penalty_weight
-        });
-        let exclusion_penalty = excluded_players
-            .iter()
-            .map(|player| exclusion_count(options.exclusion_counts, player))
-            .sum::<f64>()
-            * self.exclusion_penalty_weight;
-        let selected_ids = discord_ids(&selected_players);
-        let excluded_ids = discord_ids(&excluded_players);
-        let split_penalty = self.calculate_package_deal_split_penalty(
-            &selected_ids,
-            &excluded_ids,
-            options.constraints.deals,
-            options.constraints.low_priority_ids,
-        );
-        let low_priority_penalty = Self::calculate_low_priority_penalty(
-            &selected_ids,
-            options.constraints.low_priority_ids,
-        );
         let values: Vec<f64> = selected_players
             .iter()
             .map(|player| self.player_value(player, context))
             .collect();
-        let combo_penalty = exclusion_penalty
-            + split_penalty
-            + low_priority_penalty
-            + self.calculate_rating_spread_penalty(&values)
-            - Self::calculate_lobby_rating_bonus(&values)
-            - Self::calculate_lobby_wait_bonus(&selected_players, options.lobby_wait_minutes);
+        let penalties =
+            self.roster_penalties(&selected_players, &excluded_players, &values, options);
         let rd_priority = self.calculate_rd_priority(&selected_players);
-        let total_value: f64 = values.iter().sum();
-        let split_value_diff = if values.iter().all(|value| value.is_finite()) {
-            unique_team_splits()
-                .iter()
-                .map(|(team1, _)| {
-                    let team1_value: f64 = team1.iter().map(|index| values[*index]).sum();
-                    (total_value - 2.0 * team1_value).abs()
-                })
-                .fold(f64::INFINITY, f64::min)
+        // Only sampled pools sort by this estimate. Exhaustive pools score
+        // each split directly, so scanning the splits here would repeat work.
+        let preselection_score = if players.len() >= MIN_PRESELECTION_POOL_SIZE {
+            let total_value: f64 = values.iter().sum();
+            let split_value_diff = if values.iter().all(|value| value.is_finite()) {
+                unique_team_splits()
+                    .iter()
+                    .map(|(team1, _)| {
+                        let team1_value: f64 = team1.iter().map(|index| values[*index]).sum();
+                        (total_value - 2.0 * team1_value).abs()
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            } else {
+                0.0
+            };
+            penalties.combo + penalties.recent - rd_priority
+                + split_value_diff * ADJUSTED_VALUE_DIFF_WEIGHT
+                + penalties.grouping_lower_bound
         } else {
             0.0
         };
-        let low_priority_team_lower_bound = Self::low_priority_team_adjustment_lower_bound(
-            &selected_ids,
-            options.constraints.low_priority_ids,
-        );
         PoolSelection {
             selected_indices,
             selected_players,
             excluded_players,
             excluded_names,
-            recent_penalty,
-            exclusion_penalty,
-            combo_penalty,
+            recent_penalty: penalties.recent,
+            exclusion_penalty: penalties.exclusion,
+            combo_penalty: penalties.combo,
             rd_priority,
-            preselection_score: combo_penalty + recent_penalty - rd_priority
-                + split_value_diff * ADJUSTED_VALUE_DIFF_WEIGHT
-                + low_priority_team_lower_bound,
+            preselection_score,
         }
     }
 
@@ -2314,52 +2312,21 @@ impl BalancedShuffler {
                 .filter(|(index, _)| !selected_set.contains(index))
                 .map(|(_, player)| *player)
                 .collect();
-            let exclusion_penalty = excluded
-                .iter()
-                .map(|player| exclusion_count(options.exclusion_counts, player))
-                .sum::<f64>()
-                * self.exclusion_penalty_weight;
-            let selected_ids = discord_ids(&selected);
-            let excluded_ids = discord_ids(&excluded);
-            let split_penalty = self.calculate_package_deal_split_penalty(
-                &selected_ids,
-                &excluded_ids,
-                options.constraints.deals,
-                options.constraints.low_priority_ids,
-            );
-            let low_priority_penalty = Self::calculate_low_priority_penalty(
-                &selected_ids,
-                options.constraints.low_priority_ids,
-            );
-            let low_priority_team_lower_bound = Self::low_priority_team_adjustment_lower_bound(
-                &selected_ids,
-                options.constraints.low_priority_ids,
-            );
             let selected_values: Vec<f64> = selected_indices
                 .iter()
                 .map(|index| values[*index])
                 .collect();
-            let combo_penalty = exclusion_penalty
-                + split_penalty
-                + low_priority_penalty
-                + self.calculate_rating_spread_penalty(&selected_values)
-                - Self::calculate_lobby_rating_bonus(&selected_values)
-                - Self::calculate_lobby_wait_bonus(&selected, options.lobby_wait_minutes);
+            let penalties = self.roster_penalties(&selected, &excluded, &selected_values, options);
+            let combo_penalty = penalties.combo;
             let rd_priority = self.calculate_rd_priority(&selected);
-            let combo_lower_bound = combo_penalty - rd_priority + low_priority_team_lower_bound;
+            let combo_lower_bound = combo_penalty - rd_priority + penalties.grouping_lower_bound;
             if base_terms_nonnegative && recent_nonnegative && combo_lower_bound >= best_score {
                 self.diagnostics
                     .branch_player_selections_pruned
                     .fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
-            let recent_penalty = options.recent_match_ids.map_or(0.0, |_| {
-                selected
-                    .iter()
-                    .filter(|player| is_recent(options.recent_match_ids, player))
-                    .count() as f64
-                    * self.recent_match_penalty_weight
-            });
+            let recent_penalty = penalties.recent;
             let lower_bound = recent_penalty + combo_lower_bound;
             if base_terms_nonnegative && lower_bound >= best_score {
                 self.diagnostics
@@ -2644,7 +2611,7 @@ fn draft_pool_result_from_indices(
     }
 }
 
-fn draft_exclusion_penalty<'a, I>(
+fn roster_exclusion_penalty<'a, I>(
     players: I,
     exclusion_counts: Option<&HashMap<i64, f64>>,
     weight: f64,
@@ -2659,7 +2626,7 @@ where
         * weight
 }
 
-fn draft_recent_penalty<'a, I>(
+fn roster_recent_penalty<'a, I>(
     players: I,
     recent_match_ids: Option<&HashSet<i64>>,
     weight: f64,
@@ -3818,6 +3785,15 @@ mod tests {
         );
 
         approx(selection.preselection_score, -2_662.0);
+
+        let exhaustive = shuffler.build_pool_selection(
+            &refs[..13],
+            (0..10).collect(),
+            PoolOptions::default(),
+            &mut super::ScoringContext::default(),
+        );
+        approx(exhaustive.preselection_score, 0.0);
+        approx(exhaustive.combo_penalty, selection.combo_penalty);
     }
 
     #[test]

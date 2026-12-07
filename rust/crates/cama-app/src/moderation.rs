@@ -23,7 +23,6 @@ pub trait ModerationPort {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<LowPriorityMigrationState>, Self::Error>;
-    fn pending_match_watermark(&self, guild_id: Option<i64>) -> Result<i64, Self::Error>;
     fn suspension(
         &self,
         discord_id: i64,
@@ -72,10 +71,6 @@ impl ModerationPort for ModerationRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<LowPriorityMigrationState>, Self::Error> {
         ModerationRepository::low_priority_migration_state(self, discord_id, guild_id)
-    }
-
-    fn pending_match_watermark(&self, guild_id: Option<i64>) -> Result<i64, Self::Error> {
-        ModerationRepository::pending_match_watermark(self, guild_id)
     }
 
     fn suspension(
