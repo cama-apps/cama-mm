@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
-use crate::predictions_repository::{Book, Market, MarketSnapshot, NewLevel, Trade};
+use crate::predictions_repository::{
+    Book, Market, MarketSnapshot, NewLevel, Trade, read_book, read_recent_trades, select_market,
+    write_refresh,
+};
 
 const REFRESH_EMBED_PREFIX: &str = "prediction_refresh_embed:";
 const REFRESH_SUMMARY_PREFIX: &str = "prediction_refresh_summary:";
@@ -46,6 +49,13 @@ pub struct DuePredictionMarket {
     pub guild_id: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RefreshRequest {
+    Scheduled { drift: i64 },
+    Forced { drift: i64 },
+    SetFair { price: i64 },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PredictionRefreshOutcome {
     pub prediction_id: i64,
@@ -53,7 +63,7 @@ pub struct PredictionRefreshOutcome {
     pub old_price: i64,
     pub new_price: i64,
     pub drift: i64,
-    pub trade_count: usize,
+    pub trade_count: i64,
     pub generation: String,
 }
 
@@ -168,35 +178,67 @@ impl PredictionWorkerRepository {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Recheck due/open state, refresh one market, and enqueue every Discord
-    /// side effect in the same immediate transaction.
-    pub fn refresh_market_and_queue(
+    /// Read the market, derive its price, and update its book under one write lock.
+    /// Only scheduled refreshes queue publications. Commands announce the committed result.
+    pub fn refresh_market(
         &self,
+        guild_id: i64,
         prediction_id: i64,
         now: i64,
-        drift: i64,
+        request: RefreshRequest,
         settings: &PredictionRefreshSettings,
     ) -> Result<Option<PredictionRefreshOutcome>, PredictionWorkerRepositoryError> {
-        validate_refresh_settings(settings)?;
+        let scheduled = matches!(request, RefreshRequest::Scheduled { .. });
+        validate_refresh_settings(settings, scheduled)?;
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(market) = select_market(&transaction, prediction_id)? else {
             transaction.commit()?;
             return Ok(None);
         };
-        if market.status != "open"
-            || market.last_refresh_at.unwrap_or(0) > now.saturating_sub(settings.refresh_seconds)
+        if market.guild_id != guild_id
+            || market.status != "open"
+            || (scheduled
+                && market.last_refresh_at.unwrap_or(0)
+                    > now.saturating_sub(settings.refresh_seconds))
         {
             transaction.commit()?;
             return Ok(None);
         }
 
         let previous_refresh = market.last_refresh_at.unwrap_or(0);
+        // A manual request may have sampled the clock before waiting for another writer.
+        let now = now.max(previous_refresh);
         let old_price = market.current_price.unwrap_or(settings.initial_fair);
-        let book = read_book(&transaction, prediction_id)?;
-        let observed_mid = observed_mid(&transaction, &market, &book, settings.fade_ticks)?;
-        let new_price =
-            (python_round(observed_mid) + drift).clamp(settings.price_low, settings.price_high);
+        let (new_price, drift, reason) = match request {
+            RefreshRequest::SetFair { price } => {
+                if !(settings.price_low..=settings.price_high).contains(&price) {
+                    return Err(PredictionWorkerRepositoryError::InvalidSettings(
+                        "fair price outside market bounds".to_owned(),
+                    ));
+                }
+                (price, 0, "set_fair")
+            }
+            RefreshRequest::Scheduled { drift } | RefreshRequest::Forced { drift } => {
+                let book = read_book(&transaction, prediction_id)?;
+                // With no quotes, fills or stored price, scheduled refreshes historically
+                // start at even odds. Manual refreshes use the configured starting fair.
+                let fallback = if scheduled {
+                    market.current_price.unwrap_or(50)
+                } else {
+                    old_price
+                };
+                let observed =
+                    observed_mid(&transaction, &market, &book, settings.fade_ticks, fallback)?;
+                (
+                    python_round(observed)
+                        .saturating_add(drift)
+                        .clamp(settings.price_low, settings.price_high),
+                    drift,
+                    "refresh",
+                )
+            }
+        };
         let spread_delta = if settings.economy_events_enabled {
             active_prediction_spread_delta(&transaction, market.guild_id, now)?
         } else {
@@ -213,7 +255,6 @@ impl PredictionWorkerRepository {
             settings.tick_size,
         );
         let levels = refresh_levels(new_price, adjusted_refresh_spread, settings);
-        let trades = trades_since(&transaction, prediction_id, previous_refresh)?;
 
         let minimum_quote_offset = adjusted_initial_spread
             .checked_mul(settings.tick_size)
@@ -222,90 +263,56 @@ impl PredictionWorkerRepository {
                     "minimum quote offset overflowed".to_owned(),
                 )
             })?;
-        if minimum_quote_offset > 0 {
-            transaction.execute(
-                "DELETE FROM prediction_levels WHERE prediction_id=?1 AND (
-                    (side='yes_ask' AND price>?2 AND price<?3) OR
-                    (side='yes_bid' AND price<?2 AND price>?4))",
-                params![
-                    prediction_id,
-                    new_price,
-                    new_price.saturating_add(minimum_quote_offset),
-                    new_price.saturating_sub(minimum_quote_offset)
-                ],
-            )?;
-        }
-        for level in &levels {
-            let existing: Option<i64> = transaction
-                .query_row(
-                    "SELECT level_id FROM prediction_levels
-                     WHERE prediction_id=?1 AND side=?2 AND price=?3",
-                    params![prediction_id, level_side(*level), level.price],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(level_id) = existing {
-                transaction.execute(
-                    "UPDATE prediction_levels
-                     SET remaining_size=remaining_size+?1,posted_at=?2
-                     WHERE level_id=?3",
-                    params![level.size, now, level_id],
-                )?;
-            } else {
-                transaction.execute(
-                    "INSERT INTO prediction_levels
-                         (prediction_id,side,price,remaining_size,posted_at)
-                     VALUES (?1,?2,?3,?4,?5)",
-                    params![
-                        prediction_id,
-                        level_side(*level),
-                        level.price,
-                        level.size,
-                        now
-                    ],
-                )?;
-            }
-        }
-        transaction.execute(
-            "UPDATE predictions SET prev_price=current_price,current_price=?1,
-                 last_refresh_at=?2 WHERE prediction_id=?3 AND status='open'",
-            params![new_price, now, prediction_id],
-        )?;
-        transaction.execute(
-            "INSERT INTO prediction_fair_snapshots
-                 (market_id,guild_id,snapshot_at,fair_pct,reason)
-             VALUES (?1,?2,?3,?4,'refresh')",
-            params![prediction_id, market.guild_id, now, new_price],
+        write_refresh(
+            &transaction,
+            &market,
+            new_price,
+            &levels,
+            now,
+            reason,
+            minimum_quote_offset,
         )?;
         let generation = transaction.last_insert_rowid().to_string();
 
-        if market.thread_id.is_some() && market.embed_message_id.is_some() {
-            transaction.execute(
-                "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)
+        let trade_count = if scheduled {
+            let trades = trades_since(&transaction, prediction_id, previous_refresh)?;
+            if market.thread_id.is_some() && market.embed_message_id.is_some() {
+                transaction.execute(
+                    "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)
                  ON CONFLICT(guild_id,key) DO UPDATE SET value=excluded.value",
-                params![
-                    market.guild_id,
-                    format!("{REFRESH_EMBED_PREFIX}{prediction_id}"),
-                    generation
-                ],
-            )?;
-        }
-        if let Some(thread_id) = market.thread_id.filter(|_| !trades.is_empty()) {
-            let content = refresh_summary_message(old_price, new_price, &trades);
-            let payload = RefreshSummaryPayload {
-                prediction_id,
-                thread_id,
-                content,
-            };
-            transaction.execute(
-                "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)",
-                params![
-                    market.guild_id,
-                    format!("{REFRESH_SUMMARY_PREFIX}{prediction_id}:{generation}"),
-                    serde_json::to_string(&payload)?
-                ],
-            )?;
-        }
+                    params![
+                        market.guild_id,
+                        format!("{REFRESH_EMBED_PREFIX}{prediction_id}"),
+                        generation
+                    ],
+                )?;
+            }
+            if let Some(thread_id) = market.thread_id.filter(|_| !trades.is_empty()) {
+                let content = refresh_summary_message(old_price, new_price, &trades);
+                let payload = RefreshSummaryPayload {
+                    prediction_id,
+                    thread_id,
+                    content,
+                };
+                transaction.execute(
+                    "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)",
+                    params![
+                        market.guild_id,
+                        format!("{REFRESH_SUMMARY_PREFIX}{prediction_id}:{generation}"),
+                        serde_json::to_string(&payload)?
+                    ],
+                )?;
+            }
+            i64::try_from(trades.len()).expect("a materialized trade count fits in SQLite INTEGER")
+        } else if matches!(request, RefreshRequest::Forced { .. }) {
+            transaction.query_row(
+                "SELECT COUNT(*) FROM prediction_trades WHERE prediction_id=?1 AND trade_time>=?2",
+                params![prediction_id, previous_refresh],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
         transaction.commit()?;
         Ok(Some(PredictionRefreshOutcome {
             prediction_id,
@@ -313,7 +320,7 @@ impl PredictionWorkerRepository {
             old_price,
             new_price,
             drift,
-            trade_count: trades.len(),
+            trade_count,
             generation,
         }))
     }
@@ -409,7 +416,7 @@ impl PredictionWorkerRepository {
             return Ok(None);
         };
         let book = read_book(&transaction, prediction_id)?;
-        let recent_trades = recent_trades(&transaction, prediction_id, recent_limit.max(0))?;
+        let recent_trades = read_recent_trades(&transaction, prediction_id, recent_limit.max(0))?;
         let volume_since_refresh = transaction.query_row(
             "SELECT COALESCE(SUM(contracts),0) FROM prediction_trades
              WHERE prediction_id=?1 AND trade_time>=?2",
@@ -571,8 +578,9 @@ struct RefreshSummaryPayload {
 
 fn validate_refresh_settings(
     settings: &PredictionRefreshSettings,
+    scheduled: bool,
 ) -> Result<(), PredictionWorkerRepositoryError> {
-    if settings.refresh_seconds <= 0 {
+    if scheduled && settings.refresh_seconds <= 0 {
         return Err(PredictionWorkerRepositoryError::InvalidSettings(
             "refresh interval must be positive".to_owned(),
         ));
@@ -613,18 +621,12 @@ fn refresh_levels(
     .collect()
 }
 
-fn level_side(level: NewLevel) -> &'static str {
-    match level.side.as_str() {
-        "yes_ask" => "yes_ask",
-        _ => "yes_bid",
-    }
-}
-
 fn observed_mid(
     connection: &Connection,
     market: &Market,
     book: &Book,
     fade_ticks: i64,
+    fallback: i64,
 ) -> Result<f64, rusqlite::Error> {
     let since = market.last_refresh_at.unwrap_or(0);
     match (book.yes_asks.first(), book.yes_bids.first()) {
@@ -666,7 +668,7 @@ fn observed_mid(
                 (Some(ask), Some(bid)) => (ask + bid) as f64 / 2.0,
                 (Some(ask), None) => (ask + fade_ticks) as f64,
                 (None, Some(bid)) => (bid - fade_ticks) as f64,
-                (None, None) => market.current_price.unwrap_or(50) as f64,
+                (None, None) => fallback as f64,
             })
         }
     }
@@ -737,21 +739,6 @@ fn trades_since(
     rows.collect()
 }
 
-fn recent_trades(
-    connection: &Connection,
-    prediction_id: i64,
-    limit: i64,
-) -> Result<Vec<Trade>, rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT trade_id,discord_id,action,contracts,jopacoins,vwap_x100,
-                last_fill_price,trade_time
-         FROM prediction_trades WHERE prediction_id=?1
-         ORDER BY trade_id DESC LIMIT ?2",
-    )?;
-    let rows = statement.query_map(params![prediction_id, limit], trade_from_row)?;
-    rows.collect()
-}
-
 fn trade_from_row(row: &Row<'_>) -> Result<Trade, rusqlite::Error> {
     Ok(Trade {
         trade_id: row.get(0)?,
@@ -796,85 +783,6 @@ fn refresh_summary_message(old_price: i64, new_price: i64, trades: &[Trade]) -> 
     format!(
         "📈 **Daily refresh** — volume {total_volume} contracts ({yes_volume} YES / {no_volume} NO), YES {old_price}% → {new_price}%{biggest}"
     )
-}
-
-fn select_market(
-    connection: &Connection,
-    prediction_id: i64,
-) -> Result<Option<Market>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT prediction_id,guild_id,creator_id,question,status,outcome,
-                    current_price,initial_fair,prev_price,last_refresh_at,
-                    COALESCE(lp_pnl,0),created_at,resolved_at,resolved_by,
-                    channel_id,thread_id,embed_message_id,channel_message_id
-             FROM predictions WHERE prediction_id=?1",
-            [prediction_id],
-            market_from_row,
-        )
-        .optional()
-}
-
-fn market_from_row(row: &Row<'_>) -> Result<Market, rusqlite::Error> {
-    Ok(Market {
-        prediction_id: row.get(0)?,
-        guild_id: row.get(1)?,
-        creator_id: row.get(2)?,
-        question: row.get(3)?,
-        status: row.get(4)?,
-        outcome: row.get(5)?,
-        current_price: row.get(6)?,
-        initial_fair: row.get(7)?,
-        prev_price: row.get(8)?,
-        last_refresh_at: row.get(9)?,
-        lp_pnl: row.get(10)?,
-        created_at: row.get(11)?,
-        resolved_at: row.get(12)?,
-        resolved_by: row.get(13)?,
-        channel_id: row.get(14)?,
-        thread_id: row.get(15)?,
-        embed_message_id: row.get(16)?,
-        channel_message_id: row.get(17)?,
-    })
-}
-
-fn read_book(connection: &Connection, prediction_id: i64) -> Result<Book, rusqlite::Error> {
-    let current_price = connection
-        .query_row(
-            "SELECT current_price FROM predictions WHERE prediction_id=?1",
-            [prediction_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    let mut statement = connection.prepare(
-        "SELECT side,price,remaining_size FROM prediction_levels
-         WHERE prediction_id=?1 AND remaining_size>0",
-    )?;
-    let rows = statement.query_map([prediction_id], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    let mut asks = Vec::new();
-    let mut bids = Vec::new();
-    for row in rows {
-        let (side, price, size) = row?;
-        match side.as_str() {
-            "yes_ask" => asks.push((price, size)),
-            "yes_bid" => bids.push((price, size)),
-            _ => {}
-        }
-    }
-    asks.sort_by_key(|level| level.0);
-    bids.sort_by_key(|level| Reverse(level.0));
-    Ok(Book {
-        current_price,
-        yes_asks: asks,
-        yes_bids: bids,
-    })
 }
 
 fn fair_history(

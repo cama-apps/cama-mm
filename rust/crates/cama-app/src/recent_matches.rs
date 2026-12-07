@@ -38,7 +38,6 @@ const GREEN_BG: Rgba = Rgba::rgb(0x1f, 0x38, 0x2b);
 const RED_ACCENT: Rgba = Rgba::rgb(0xf2, 0x3f, 0x43);
 const RED_TEXT: Rgba = Rgba::rgb(0xf6, 0x6b, 0x6e);
 const RED_BG: Rgba = Rgba::rgb(0x3b, 0x23, 0x26);
-const BLURPLE_ACCENT: Rgba = Rgba::rgb(0x58, 0x65, 0xf2);
 const GOLD_TEXT: Rgba = Rgba::rgb(0xf0, 0xb2, 0x32);
 
 /// Parse a Steam32 ID, Steam64 ID, `STEAM_0:Y:Z`, `[U:1:X]`, or
@@ -1201,9 +1200,6 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
-
-// Keep unused constant lint clean if BLURPLE_ACCENT is reserved for future accents.
-const _: Rgba = BLURPLE_ACCENT;
 
 #[cfg(test)]
 mod tests {

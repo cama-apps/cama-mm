@@ -49,6 +49,15 @@ impl DisbursementProposal {
         self.votes.values().sum()
     }
 
+    /// Ties go to the first method in ballot order.
+    #[must_use]
+    pub fn winning_method(&self) -> Option<&'static str> {
+        let maximum = self.votes.values().copied().max()?;
+        DISBURSE_METHODS
+            .into_iter()
+            .find(|method| maximum > 0 && self.votes.get(*method) == Some(&maximum))
+    }
+
     #[must_use]
     pub fn quorum_reached(&self) -> bool {
         self.total_votes() >= self.quorum_required
@@ -314,35 +323,30 @@ impl DisbursementRepository {
         Ok(proposal)
     }
 
-    pub fn individual_votes(
+    pub fn ballot_audit(
         &self,
         guild_id: Option<i64>,
-    ) -> Result<Vec<DisbursementVote>, DisbursementRepositoryError> {
-        let connection = self.connection()?;
+    ) -> Result<Option<(DisbursementProposal, Vec<DisbursementVote>)>, DisbursementRepositoryError>
+    {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
         let guild_id = Self::normalize_guild_id(guild_id);
-        let Some(proposal_id) = connection
-            .query_row(
-                "SELECT proposal_id FROM disburse_proposals
-                 WHERE guild_id = ?1 AND status = 'active'",
-                [guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-        else {
-            return Ok(Vec::new());
+        let Some(proposal) = read_active_proposal(&transaction, guild_id)? else {
+            return Ok(None);
         };
-        let mut statement = connection.prepare(
+        let mut statement = transaction.prepare(
             "SELECT discord_id, vote_method, voted_at FROM disburse_votes
              WHERE guild_id = ?1 AND proposal_id = ?2 ORDER BY voted_at ASC, discord_id ASC",
         )?;
-        let rows = statement.query_map(params![guild_id, proposal_id], |row| {
+        let rows = statement.query_map(params![guild_id, proposal.proposal_id], |row| {
             Ok(DisbursementVote {
                 discord_id: row.get(0)?,
                 vote_method: row.get(1)?,
                 voted_at: row.get(2)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let votes = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(Some((proposal, votes)))
     }
 
     pub fn reset_and_return_fund_atomic(
@@ -754,11 +758,7 @@ fn validate_allocation(
     if require_quorum && !proposal.quorum_reached() {
         return Err(DisbursementRepositoryError::QuorumNotReached);
     }
-    let maximum = proposal.votes.values().copied().max().unwrap_or(0);
-    let winner = DISBURSE_METHODS.into_iter().find(|candidate| {
-        maximum > 0 && proposal.votes.get(*candidate).copied().unwrap_or(0) == maximum
-    });
-    if winner != Some(method) {
+    if proposal.winning_method() != Some(method) {
         return Err(DisbursementRepositoryError::BallotChanged);
     }
     Ok(proposal)
@@ -861,6 +861,30 @@ mod tests {
     use crate::core_repositories::{NewPlayer, PlayerRepository};
     use crate::test_support::copy_migrated_database;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn ballot_audit_distinguishes_empty_votes_and_preserves_tie_order() {
+        let database = NamedTempFile::new().unwrap();
+        copy_migrated_database(database.path()).unwrap();
+        let repository = DisbursementRepository::new(database.path());
+        assert!(repository.ballot_audit(Some(7)).unwrap().is_none());
+        crate::loan_repository::LoanRepository::new(database.path())
+            .add_to_nonprofit_fund(Some(7), 250, None)
+            .unwrap();
+        repository
+            .create_proposal_atomic(Some(7), 100, 250)
+            .unwrap();
+        let (proposal, votes) = repository.ballot_audit(Some(7)).unwrap().unwrap();
+        assert!(votes.is_empty());
+        assert_eq!(proposal.winning_method(), None);
+
+        repository.add_vote(Some(7), 100, 1, "cancel").unwrap();
+        repository.add_vote(Some(7), 100, 2, "even").unwrap();
+        let (proposal, votes) = repository.ballot_audit(Some(7)).unwrap().unwrap();
+        assert_eq!(votes.len(), 2);
+        assert_eq!(proposal.total_votes(), 2);
+        assert_eq!(proposal.winning_method(), Some("even"));
+    }
 
     #[test]
     fn proposal_reserves_ninety_percent_and_leaves_later_income_available() {

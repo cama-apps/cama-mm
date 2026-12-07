@@ -1,6 +1,6 @@
 //! Rating-system comparison orchestration without a live repository or Discord.
 //!
-//! This module coordinates already-loaded historical match rows and immutable
+//! This module loads historical match rows and immutable
 //! pre-match OpenSkill snapshots through typed ports; runtime and persistence
 //! adapters remain outside the application layer.
 
@@ -40,24 +40,13 @@ pub trait RatingComparisonMatchPort {
     fn all_matches_with_predictions(
         &mut self,
         guild_id: Option<GuildId>,
-    ) -> Vec<HistoricalRatingMatch>;
+    ) -> Result<Vec<HistoricalRatingMatch>, String>;
 
     fn openskill_ratings_for_matches(
         &mut self,
         match_ids: &[MatchId],
         guild_id: Option<GuildId>,
-    ) -> HashMap<MatchId, HistoricalOpenSkillRatings>;
-}
-
-/// Retained constructor dependency from the Python service. The historical
-/// comparison deliberately never invokes this current-rating lookup.
-pub trait CurrentOpenSkillPredictionPort {
-    fn predict_from_current_ratings(
-        &mut self,
-        team1_players: &[PlayerId],
-        team2_players: &[PlayerId],
-        guild_id: Option<GuildId>,
-    ) -> f64;
+    ) -> Result<HashMap<MatchId, HistoricalOpenSkillRatings>, String>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,35 +94,22 @@ pub enum PredictionSystem {
     OpenSkill,
 }
 
-pub struct RatingComparisonService<Matches, CurrentPredictions> {
+pub struct RatingComparisonService<Matches> {
     matches: Matches,
-    current_predictions: CurrentPredictions,
     openskill: CamaOpenSkillSystem,
 }
 
-impl<Matches, CurrentPredictions> RatingComparisonService<Matches, CurrentPredictions>
-where
-    Matches: RatingComparisonMatchPort,
-    CurrentPredictions: CurrentOpenSkillPredictionPort,
-{
+impl<Matches: RatingComparisonMatchPort> RatingComparisonService<Matches> {
     #[must_use]
-    pub fn new(matches: Matches, current_predictions: CurrentPredictions) -> Self {
-        Self::with_openskill(matches, current_predictions, CamaOpenSkillSystem::default())
+    pub fn new(matches: Matches) -> Self {
+        Self::with_openskill(matches, CamaOpenSkillSystem::default())
     }
 
     /// Construct the comparison service with the deployment-configured
     /// OpenSkill model used for legacy pre-match snapshot fallback.
     #[must_use]
-    pub const fn with_openskill(
-        matches: Matches,
-        current_predictions: CurrentPredictions,
-        openskill: CamaOpenSkillSystem,
-    ) -> Self {
-        Self {
-            matches,
-            current_predictions,
-            openskill,
-        }
+    pub const fn with_openskill(matches: Matches, openskill: CamaOpenSkillSystem) -> Self {
+        Self { matches, openskill }
     }
 
     #[must_use]
@@ -141,56 +117,51 @@ where
         &self.matches
     }
 
-    #[must_use]
-    pub const fn current_prediction_port(&self) -> &CurrentPredictions {
-        &self.current_predictions
-    }
-
     /// Compare Glicko and immutable historical OpenSkill predictions. Fewer
     /// than ten complete rows intentionally suppress the report.
     pub fn analyze_rating_systems(
         &mut self,
         guild_id: Option<GuildId>,
-    ) -> Option<RatingComparisonResult> {
-        let matches = self.matches.all_matches_with_predictions(guild_id);
-        if matches.is_empty() {
-            return None;
+    ) -> Result<Option<RatingComparisonResult>, String> {
+        let matches = self.matches.all_matches_with_predictions(guild_id)?;
+        let eligible = matches
+            .iter()
+            .filter(|row| !row.team1_players.is_empty() && !row.team2_players.is_empty())
+            .filter_map(|row| {
+                Some((
+                    row,
+                    row.expected_radiant_win_prob?,
+                    row.openskill_radiant_win_prob
+                        .zip(row.openskill_raw_radiant_win_prob),
+                ))
+            });
+        let mut snapshot_match_ids = Vec::new();
+        let mut eligible_count = 0;
+        for (row, _, prediction) in eligible.clone() {
+            eligible_count += 1;
+            if prediction.is_none() {
+                snapshot_match_ids.push(row.match_id);
+            }
+        }
+        if eligible_count < MINIMUM_COMPLETE_MATCHES {
+            return Ok(None);
         }
 
-        let snapshot_match_ids: Vec<_> = matches
-            .iter()
-            .filter(|historical_match| {
-                historical_match.expected_radiant_win_prob.is_some()
-                    && !historical_match.team1_players.is_empty()
-                    && !historical_match.team2_players.is_empty()
-            })
-            .map(|historical_match| historical_match.match_id)
-            .collect();
-        let openskill_ratings = self
-            .matches
-            .openskill_ratings_for_matches(&snapshot_match_ids, guild_id);
+        let openskill_ratings = if snapshot_match_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.matches
+                .openskill_ratings_for_matches(&snapshot_match_ids, guild_id)?
+        };
 
-        let mut match_data = Vec::new();
-        for historical_match in matches {
-            let Some(glicko_radiant_prob) = historical_match.expected_radiant_win_prob else {
-                continue;
-            };
-            if historical_match.team1_players.is_empty()
-                || historical_match.team2_players.is_empty()
-            {
-                continue;
-            }
-
-            let (openskill_radiant_prob, raw_openskill_radiant_prob) = match (
-                historical_match.openskill_radiant_win_prob,
-                historical_match.openskill_raw_radiant_win_prob,
-            ) {
-                (Some(calibrated), Some(raw)) => (calibrated, raw),
-                _ => {
-                    let ratings = openskill_ratings
-                        .get(&historical_match.match_id)
-                        .cloned()
-                        .unwrap_or_default();
+        let mut match_data = Vec::with_capacity(eligible_count);
+        for (historical_match, glicko_radiant_prob, prediction) in eligible {
+            let (openskill_radiant_prob, raw_openskill_radiant_prob) = match prediction {
+                Some(pair) => pair,
+                None => {
+                    let Some(ratings) = openskill_ratings.get(&historical_match.match_id) else {
+                        continue;
+                    };
                     if ratings.team1.len() != historical_match.team1_players.len()
                         || ratings.team2.len() != historical_match.team2_players.len()
                     {
@@ -221,19 +192,19 @@ where
         }
 
         if match_data.len() < MINIMUM_COMPLETE_MATCHES {
-            return None;
+            return Ok(None);
         }
 
         let glicko =
             Self::calculate_system_stats("Glicko-2", &match_data, PredictionSystem::Glicko);
         let openskill =
             Self::calculate_system_stats("OpenSkill", &match_data, PredictionSystem::OpenSkill);
-        Some(RatingComparisonResult {
+        Ok(Some(RatingComparisonResult {
             glicko,
             openskill,
             matches_analyzed: match_data.len(),
             match_data,
-        })
+        }))
     }
 
     #[must_use]

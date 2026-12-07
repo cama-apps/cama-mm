@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use cama_app::ai_services::{
-    AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, PlayerContext, PlayerContextPort,
+    AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, PlayerContextPort,
 };
 use cama_app::betting_reminder_messaging::{
     AllowedMentions as ReminderAllowedMentions, BettingFlavorPort,
@@ -52,9 +52,6 @@ use cama_db::dota_bet_seed_repository::{
 };
 use cama_db::dota_session_repository::DotaSessionRepository;
 use cama_db::dota_streak_repository::{DotaStreakCredit, DotaStreakRepository};
-use cama_db::gambling_stats_repository::{
-    GamblingStatsPort, GamblingStatsRepository, GamblingStatsService,
-};
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_db::loan_repository::LoanRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
@@ -609,8 +606,9 @@ pub fn production_betting_flavor(
         return Arc::new(StaticBettingFlavor);
     };
     let path = database_path.as_ref().to_path_buf();
-    let player_context: Arc<dyn PlayerContextPort> =
-        Arc::new(ProductionBettingPlayerContext::new(&path, player_names));
+    let player_context: Arc<dyn PlayerContextPort> = Arc::new(
+        crate::player_context::ProductionPlayerContext::new(&path, player_names),
+    );
     let guild_config: Arc<dyn GuildAiConfigPort> = Arc::new(ProductionBettingGuildAiConfig {
         repository: GuildConfigRepository::new(&path, config.values.ai_features_enabled),
     });
@@ -4368,20 +4366,8 @@ impl MatchHandler {
             ),
         }
         .map_err(|error| error.to_string())?;
-        let low_priority = self
-            .low_priority
-            .get_active_ids(&participant_ids, Some(pending.guild_id))
-            .map_err(|error| error.to_string())?;
-        // The reduced gain follows the same pending-match watermark as win
-        // progress: an assignment made after this match was shuffled did not
-        // shape it, so it neither counts this win nor shrinks its gain.
-        let low_priority_gain_ids = self
-            .low_priority
-            .get_active_ids_for_pending_match(
-                &participant_ids,
-                Some(pending.guild_id),
-                pending.pending_match_id,
-            )
+        let low_priority = matches
+            .low_priority_for_match(&participant_ids, pending.guild_id, pending.pending_match_id)
             .map_err(|error| error.to_string())?;
         // Snapshot taxability before `record_match_core_atomic` below drains
         // the low-priority win counters. A player whose deciding win lands in
@@ -4478,7 +4464,7 @@ impl MatchHandler {
             );
             streak_multipliers.insert(*player_id, adjustment.multiplier);
             streak_data.insert(*player_id, adjustment);
-            if low_priority_gain_ids.contains(player_id) {
+            if low_priority.gain_ids.contains(player_id) {
                 gain_multipliers.insert(
                     *player_id,
                     self.openskill.config().low_priority_gain_multiplier,
@@ -4702,7 +4688,7 @@ impl MatchHandler {
             core.effective_deal_ids = pending.state.effective_deal_ids.clone();
         }
         core.expected_openskill_revision = Some(expected_openskill_revision);
-        core.expected_low_priority_ids = Some(low_priority.clone());
+        core.expected_low_priority = Some(low_priority);
         core.win_reward_jc = Some(self.config.jopacoin_win_reward);
         core.settle_referrals_at = Some(unix_seconds());
         let vanity_taxable_ids: BTreeSet<i64> = match pending
@@ -6106,82 +6092,6 @@ impl GuildAiConfigPort for ProductionBettingGuildAiConfig {
         self.repository
             .get_ai_enabled(guild_id)
             .map_err(|error| error.to_string())
-    }
-}
-
-pub(crate) struct ProductionBettingPlayerContext {
-    shop: ShopRuntimeRepository,
-    gambling: GamblingStatsRepository,
-    loans: LoanRepository,
-    player_names: Arc<dyn GuildPlayerNameResolver>,
-}
-
-impl ProductionBettingPlayerContext {
-    pub(crate) fn new(
-        path: impl AsRef<Path>,
-        player_names: Arc<dyn GuildPlayerNameResolver>,
-    ) -> Self {
-        Self {
-            shop: ShopRuntimeRepository::new(path.as_ref()),
-            gambling: GamblingStatsRepository::new(path.as_ref()),
-            loans: LoanRepository::new(path.as_ref()),
-            player_names,
-        }
-    }
-}
-
-impl PlayerContextPort for ProductionBettingPlayerContext {
-    fn player_context(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<PlayerContext>, String> {
-        let guild_id = guild_id.unwrap_or_default();
-        let Some(player) = self
-            .shop
-            .player(discord_id, guild_id)
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(None);
-        };
-        let games = player.games_played();
-        let stats = GamblingStatsService::new(self.gambling.clone())
-            .get_player_stats(discord_id, Some(guild_id))
-            .ok()
-            .flatten();
-        let bankruptcies = self
-            .gambling
-            .player_bankruptcy_count(discord_id, Some(guild_id))
-            .unwrap_or_default();
-        let loan = self
-            .loans
-            .get_state(discord_id, Some(guild_id))
-            .ok()
-            .flatten();
-        let username = self
-            .player_names
-            .names_for_guild(guild_id, &[discord_id])
-            .unwrap_or_default()
-            .resolve(discord_id);
-        Ok(Some(PlayerContext {
-            username,
-            balance: player.balance,
-            debt_amount: (player.balance < 0).then_some(player.balance.saturating_abs()),
-            win_rate: (games > 0).then_some(player.wins as f64 / games as f64 * 100.0),
-            degen_score: stats.as_ref().map(|stats| stats.degen_score.total),
-            bankruptcy_count: bankruptcies,
-            total_bets: stats.as_ref().map_or(0, |stats| stats.total_bets),
-            total_loans: loan.map_or(0, |state| state.total_loans_taken),
-            negative_loans: loan.map_or(0, |state| state.negative_loans_taken),
-            total_fees_paid: loan.map_or(0, |state| state.total_fees_paid),
-            biggest_win: stats.as_ref().map(|stats| stats.biggest_win),
-            biggest_loss: stats
-                .as_ref()
-                .map(|stats| stats.biggest_loss.saturating_abs()),
-            bet_win_rate: stats.as_ref().map(|stats| stats.win_rate * 100.0),
-            times_in_debt: bankruptcies,
-            lowest_balance: player.lowest_balance,
-        }))
     }
 }
 

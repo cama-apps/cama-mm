@@ -503,34 +503,9 @@ impl DotaBetSeedRepository {
         seed_state_on_connection(&connection, guild_id, pending_match_id)
     }
 
-    /// Consume and zero persisted seed fields, settle an active first-game
-    /// claim, normalize legacy house routing, and return the retained portion
-    /// to the reserve in one immediate transaction. `winning_team == None`
-    /// means there are no real winning bets.
-    pub fn settle_seed_atomic(
-        &self,
-        guild_id: Option<i64>,
-        pending_match_id: i64,
-        mode: BettingMode,
-        winning_team: Option<BettingTeam>,
-    ) -> Result<SeedSettlement, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let settlement = settle_seed_in_transaction(
-            &transaction,
-            guild_id,
-            pending_match_id,
-            mode,
-            winning_team,
-        )?;
-        transaction.commit()?;
-        Ok(settlement)
-    }
-
     /// Atomically zero the pending payload, restore any unsettled first-game
-    /// claim to its lobby pool, and return only the regular seed portion to the
-    /// nonprofit reserve. Repeating an abort is a no-op.
+    /// claim to its lobby pool, and return the remaining seed to the nonprofit
+    /// reserve. Repeating an abort is a no-op.
     pub fn abort_seed_atomic(
         &self,
         guild_id: Option<i64>,
@@ -783,55 +758,22 @@ pub(crate) fn abort_seed_in_transaction(
 ) -> Result<SeedAbort, DotaBetSeedRepositoryError> {
     let consumed = consume_seed_state(transaction, guild_id, pending_match_id)?;
     let first_game_restored = release_first_game_claim(transaction, guild_id, pending_match_id)?;
-    let returned_to_fund = consumed.reserved.saturating_sub(first_game_restored).max(0);
+    // Only the daily portion overlaps the restored claim. Keep the regular
+    // seed intact even when a legacy claim and payload disagree.
+    let regular = consumed
+        .reserved
+        .saturating_sub(consumed.first_game_reserved)
+        .max(0);
+    let unrestored_daily = consumed
+        .first_game_reserved
+        .saturating_sub(first_game_restored)
+        .max(0);
+    let returned_to_fund = regular.saturating_add(unrestored_daily);
     credit_fund(transaction, guild_id, returned_to_fund)?;
     Ok(SeedAbort {
         consumed,
         first_game_restored,
         returned_to_fund,
-    })
-}
-
-pub(crate) fn settle_seed_in_transaction(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-    pending_match_id: i64,
-    mode: BettingMode,
-    winning_team: Option<BettingTeam>,
-) -> Result<SeedSettlement, DotaBetSeedRepositoryError> {
-    let consumed = consume_seed_state(transaction, guild_id, pending_match_id)?;
-    let first_game_settled = settle_first_game_claim(transaction, guild_id, pending_match_id)?;
-    let missing_first_game = first_game_settled
-        .saturating_sub(consumed.first_game_reserved)
-        .max(0);
-    let recovered = split_seed(missing_first_game, mode);
-    let mut routed = SeedSplit {
-        radiant: consumed.split.radiant.saturating_add(recovered.radiant),
-        dire: consumed.split.dire.saturating_add(recovered.dire),
-        bonus: consumed.split.bonus.saturating_add(recovered.bonus),
-    };
-    if mode == BettingMode::House && (routed.radiant != 0 || routed.dire != 0) {
-        routed.bonus = routed
-            .bonus
-            .saturating_add(routed.radiant)
-            .saturating_add(routed.dire);
-        routed.radiant = 0;
-        routed.dire = 0;
-    }
-
-    let returned_to_fund = match (mode, winning_team) {
-        (_, None) => routed.total(),
-        (BettingMode::Pool, Some(BettingTeam::Radiant)) => routed.radiant,
-        (BettingMode::Pool, Some(BettingTeam::Dire)) => routed.dire,
-        (BettingMode::House, Some(_)) => 0,
-    };
-    let winner_seed = routed.total().saturating_sub(returned_to_fund);
-    credit_fund(transaction, guild_id, returned_to_fund)?;
-    Ok(SeedSettlement {
-        routed,
-        winner_seed,
-        returned_to_fund,
-        first_game_settled,
     })
 }
 

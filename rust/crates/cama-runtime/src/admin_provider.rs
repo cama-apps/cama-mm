@@ -532,17 +532,11 @@ impl AdminHandler {
                 .await;
         }
         let low_priority = self.low_priority.clone();
-        let moderation = self.moderation.clone();
         let actor_id = signed_id(context.actor_id, "actor")?;
         let now = now_seconds();
         let state = tokio::task::spawn_blocking(move || {
-            let watermark = moderation
-                .port()
-                .pending_match_watermark(Some(guild_id))
-                .map_err(|error| error.to_string())?;
             let mut input = SetLowPriorityInput::new(target_id, Some(guild_id), actor_id, reason);
             input.wins_required = PythonIntegerInput::Integer(wins);
-            input.start_pending_match_id = Some(PythonIntegerInput::Integer(watermark));
             // The option description this admin just read says the placed player
             // sees the reason, so this row's reason is theirs to read.
             input.reason_player_visible = true;
@@ -2213,10 +2207,6 @@ impl AdminHandler {
             } else {
                 None
             };
-            let watermark = moderation
-                .port()
-                .pending_match_watermark(Some(guild_id))
-                .map_err(|error| error.to_string())?;
             let state = moderation.create_suspension(CreateSuspension {
                 discord_id: target_id,
                 guild_id: Some(guild_id),
@@ -2228,7 +2218,7 @@ impl AdminHandler {
                 matches,
                 source: ModerationSource::Admin,
                 replace,
-                pending_match_watermark: Some(watermark),
+                pending_match_watermark: None,
                 now,
             });
             match state {

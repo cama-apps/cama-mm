@@ -13,12 +13,11 @@ use cama_app::rating_analysis_command::{
 };
 use cama_app::rating_analysis_media::NativeRatingAnalysisDrawing;
 use cama_app::rating_comparison_service::{
-    CalibrationBucket, CurrentOpenSkillPredictionPort, HistoricalOpenSkillRatings,
-    HistoricalRatingMatch, RatingComparisonMatchPort, RatingComparisonService,
+    CalibrationBucket, HistoricalOpenSkillRatings, HistoricalRatingMatch,
+    RatingComparisonMatchPort, RatingComparisonService,
 };
 use cama_db::rating_analysis::{
-    RatingAnalysisHistoricalMatch, RatingAnalysisHistoricalRatings, RatingAnalysisPlayer,
-    RatingAnalysisRepository,
+    RatingAnalysisHistoricalMatch, RatingAnalysisPlayer, RatingAnalysisRepository,
 };
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -385,21 +384,8 @@ impl ProductionComparisonPort {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Option<cama_app::rating_comparison_service::RatingComparisonResult>, String> {
-        let matches = self
-            .repository
-            .all_matches_with_predictions(guild_id)
-            .map_err(|error| error.to_string())?;
-        let ids = matches.iter().map(|row| row.match_id).collect::<Vec<_>>();
-        let ratings = self
-            .repository
-            .openskill_ratings_for_matches(&ids, guild_id)
-            .map_err(|error| error.to_string())?;
-        let mut service = RatingComparisonService::with_openskill(
-            LoadedComparisonRows { matches, ratings },
-            NeverCurrentPredictions,
-            self.openskill.clone(),
-        );
-        Ok(service.analyze_rating_systems(guild_id))
+        RatingComparisonService::with_openskill(self, self.openskill.clone())
+            .analyze_rating_systems(guild_id)
     }
 }
 
@@ -444,70 +430,55 @@ impl RatingAnalysisComparisonPort for ProductionComparisonPort {
     }
 }
 
-struct LoadedComparisonRows {
-    matches: Vec<RatingAnalysisHistoricalMatch>,
-    ratings: HashMap<i64, RatingAnalysisHistoricalRatings>,
-}
-
-impl RatingComparisonMatchPort for LoadedComparisonRows {
+impl RatingComparisonMatchPort for &ProductionComparisonPort {
     fn all_matches_with_predictions(
         &mut self,
-        _guild_id: Option<i64>,
-    ) -> Vec<HistoricalRatingMatch> {
-        self.matches.iter().map(historical_match).collect()
+        guild_id: Option<i64>,
+    ) -> Result<Vec<HistoricalRatingMatch>, String> {
+        self.repository
+            .all_matches_with_predictions(guild_id)
+            .map(|rows| rows.into_iter().map(historical_match).collect())
+            .map_err(|error| error.to_string())
     }
 
     fn openskill_ratings_for_matches(
         &mut self,
         match_ids: &[i64],
-        _guild_id: Option<i64>,
-    ) -> HashMap<i64, HistoricalOpenSkillRatings> {
-        match_ids
-            .iter()
-            .filter_map(|match_id| {
-                self.ratings.get(match_id).map(|ratings| {
-                    (
-                        *match_id,
-                        HistoricalOpenSkillRatings {
-                            team1: ratings
-                                .team1
-                                .iter()
-                                .map(|(mu, sigma)| Rating::new(*mu, *sigma))
-                                .collect(),
-                            team2: ratings
-                                .team2
-                                .iter()
-                                .map(|(mu, sigma)| Rating::new(*mu, *sigma))
-                                .collect(),
-                        },
-                    )
-                })
+        guild_id: Option<i64>,
+    ) -> Result<HashMap<i64, HistoricalOpenSkillRatings>, String> {
+        let rows = self
+            .repository
+            .openskill_ratings_for_matches(match_ids, guild_id)
+            .map_err(|error| error.to_string())?;
+        let team = |ratings: Vec<(f64, f64)>| {
+            ratings
+                .into_iter()
+                .map(|(mu, sigma)| Rating::new(mu, sigma))
+                .collect()
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(id, ratings)| {
+                (
+                    id,
+                    HistoricalOpenSkillRatings {
+                        team1: team(ratings.team1),
+                        team2: team(ratings.team2),
+                    },
+                )
             })
-            .collect()
+            .collect())
     }
 }
 
-struct NeverCurrentPredictions;
-
-impl CurrentOpenSkillPredictionPort for NeverCurrentPredictions {
-    fn predict_from_current_ratings(
-        &mut self,
-        _team1_players: &[i64],
-        _team2_players: &[i64],
-        _guild_id: Option<i64>,
-    ) -> f64 {
-        unreachable!("historical comparison must never read current OpenSkill ratings")
-    }
-}
-
-fn historical_match(row: &RatingAnalysisHistoricalMatch) -> HistoricalRatingMatch {
+fn historical_match(row: RatingAnalysisHistoricalMatch) -> HistoricalRatingMatch {
     HistoricalRatingMatch {
         match_id: row.match_id,
         match_date: parse_match_date(&row.match_date).unwrap_or(row.match_id),
         winning_team: row.winning_team,
         expected_radiant_win_prob: row.expected_radiant_win_prob,
-        team1_players: row.team1_players.clone(),
-        team2_players: row.team2_players.clone(),
+        team1_players: row.team1_players,
+        team2_players: row.team2_players,
         openskill_radiant_win_prob: row.openskill_radiant_win_prob,
         openskill_raw_radiant_win_prob: row.openskill_raw_radiant_win_prob,
     }

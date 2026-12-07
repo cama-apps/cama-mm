@@ -3039,7 +3039,7 @@ async fn neon_text_is_model_written_off_the_callers_path() {
     provider
         .attach_neon_llm(NeonLlm::new(
             ai.service(),
-            Arc::new(crate::match_provider::ProductionBettingPlayerContext::new(
+            Arc::new(crate::player_context::ProductionPlayerContext::new(
                 database.path(),
                 Arc::new(crate::discord_transport::DiscordIdPlayerNameResolver),
             )),

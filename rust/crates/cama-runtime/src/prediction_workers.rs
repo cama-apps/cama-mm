@@ -16,7 +16,7 @@ use cama_app::predictions::{neutralize_discord_mentions, resolve_and_neutralize_
 use cama_db::prediction_worker_repository::{
     DuePredictionMarket, PredictionDigestMarket, PredictionDigestPayload,
     PredictionDigestPublication, PredictionRefreshPublication, PredictionRefreshPublicationKind,
-    PredictionRefreshSettings, PredictionWorkerRepository,
+    PredictionRefreshSettings, PredictionWorkerRepository, RefreshRequest,
 };
 use cama_db::predictions_repository::{Book, MarketSnapshot};
 use cama_domain::discord_content::UNKNOWN_PLAYER;
@@ -251,7 +251,13 @@ impl PredictionRefreshWorker {
         let drift = self.drift.drift(self.drift_min, self.drift_max);
         let outcome = blocking("prediction market refresh blocking", move || {
             repository
-                .refresh_market_and_queue(market.prediction_id, now, drift, &settings)
+                .refresh_market(
+                    market.guild_id,
+                    market.prediction_id,
+                    now,
+                    RefreshRequest::Scheduled { drift },
+                    &settings,
+                )
                 .map_err(|error| error.to_string())
         })
         .await?;
@@ -958,7 +964,9 @@ fn prediction_digest_message(
             previous,
             current
         ));
-        embed = embed.image(format!("attachment://predict_{}.png", market.prediction_id));
+    }
+    if let Some(file) = &attachment {
+        embed = embed.image(format!("attachment://{}", file.filename));
     }
     if !description.is_empty() {
         embed = embed.description(description.join("\n\n"));

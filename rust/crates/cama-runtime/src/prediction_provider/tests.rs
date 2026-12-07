@@ -557,6 +557,7 @@ impl Fixture {
         PredictionRegistrationProvider {
             handler: Arc::new(PredictionInteractionHandler {
                 predictions: PredictionRepository::new(&self.path),
+                refreshes: PredictionWorkerRepository::new(&self.path),
                 penalties: LoanRepository::new(&self.path),
                 resolutions: PredictionResolutionRepository::new(&self.path),
                 pets: PetEvolutionRepository::new(&self.path),
@@ -581,6 +582,43 @@ impl Fixture {
             .expect("register prediction provider");
         builder.build()
     }
+}
+
+#[tokio::test]
+async fn manual_refresh_skips_announcements_when_market_closes_after_lookup() {
+    let fixture = Fixture::migrated();
+    let id = fixture.market("Close before refresh");
+    let provider = fixture.provider();
+    let market = provider
+        .handler
+        .predictions
+        .get_prediction(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(market.status, "open");
+    fixture
+        .connection()
+        .execute(
+            "UPDATE predictions SET status='resolved' WHERE prediction_id=?1",
+            [id],
+        )
+        .unwrap();
+    for request in [
+        RefreshRequest::SetFair { price: 60 },
+        RefreshRequest::Forced { drift: 0 },
+    ] {
+        let responder = Arc::new(CapturingResponder::default());
+        provider
+            .handler
+            .manual_refresh(&market, ADMIN, request, responder.clone())
+            .await
+            .unwrap();
+        let snapshot = responder.snapshot();
+        assert_eq!(snapshot.followups.len(), 1);
+        assert_eq!(snapshot.followups[0].content, "Skipped (reason: not open).");
+    }
+    assert!(fixture.market.messages.lock().unwrap().is_empty());
+    assert!(fixture.market.edits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2197,7 +2235,7 @@ async fn prediction_big_win_text_is_model_written_when_a_model_is_attached() {
     );
     neon.neon_llm = Some(NeonLlm::new(
         ai.service(),
-        Arc::new(crate::match_provider::ProductionBettingPlayerContext::new(
+        Arc::new(crate::player_context::ProductionPlayerContext::new(
             &fixture.path,
             Arc::new(DiscordIdPlayerNameResolver),
         )),

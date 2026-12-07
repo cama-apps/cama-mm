@@ -2343,6 +2343,13 @@ impl Default for StreakInsertDefaults {
     }
 }
 
+/// Reassignment can change eligibility without changing active membership.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MatchLowPriority {
+    active_ids: HashSet<i64>,
+    pub gain_ids: HashSet<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoreMatchRecord {
     pub match_record: MatchRecord,
@@ -2365,7 +2372,7 @@ pub struct CoreMatchRecord {
     pub effective_avoid_ids: Vec<i64>,
     pub effective_deal_ids: Vec<i64>,
     pub expected_openskill_revision: Option<i64>,
-    pub expected_low_priority_ids: Option<HashSet<i64>>,
+    pub expected_low_priority: Option<MatchLowPriority>,
     pub win_reward_jc: Option<i64>,
     /// When present, settle eligible first-match referrals in the match-core
     /// transaction at this Unix timestamp. `None` preserves raw/test seeding.
@@ -2414,7 +2421,7 @@ impl CoreMatchRecord {
             effective_avoid_ids: Vec::new(),
             effective_deal_ids: Vec::new(),
             expected_openskill_revision: None,
-            expected_low_priority_ids: None,
+            expected_low_priority: None,
             win_reward_jc: None,
             settle_referrals_at: None,
             referral_deductions: OwnedProfitDeductionPolicy::default(),
@@ -3461,13 +3468,20 @@ impl MatchRepository {
         guild_id: Option<i64>,
     ) -> Result<OrderedMap<i64, TeamOpenSkillRatings>, CoreRepositoryError> {
         let unique_ids = unique_i64(match_ids);
-        let mut result = OrderedMap::new();
-        for match_id in &unique_ids {
-            result.insert(*match_id, TeamOpenSkillRatings::default());
-        }
         if unique_ids.is_empty() {
-            return Ok(result);
+            return Ok(OrderedMap::new());
         }
+        let mut result = OrderedMap {
+            entries: unique_ids
+                .iter()
+                .map(|&id| (id, TeamOpenSkillRatings::default()))
+                .collect(),
+        };
+        let positions: HashMap<_, _> = unique_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
         let connection = self.connection()?;
         let guild_id = Self::normalize_guild_id(guild_id);
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
@@ -3483,7 +3497,8 @@ impl MatchRepository {
             let mut rows = statement.query(params_from_iter(parameters))?;
             while let Some(row) = rows.next()? {
                 let match_id = row.get::<_, i64>(0)?;
-                if let Some(ratings) = result.get_mut(&match_id) {
+                if let Some(&index) = positions.get(&match_id) {
+                    let ratings = &mut result.entries[index].1;
                     let rating = (row.get::<_, f64>(2)?, row.get::<_, f64>(3)?);
                     match row.get::<_, i64>(1)? {
                         1 => ratings.team1.push(rating),
@@ -3778,6 +3793,21 @@ impl MatchRepository {
         Ok(connection.last_insert_rowid())
     }
 
+    pub fn low_priority_for_match(
+        &self,
+        participants: &[i64],
+        guild_id: i64,
+        pending_match_id: i64,
+    ) -> Result<MatchLowPriority, CoreRepositoryError> {
+        let connection = self.connection()?;
+        Ok(match_low_priority(
+            &connection,
+            guild_id,
+            Some(pending_match_id),
+            participants,
+        )?)
+    }
+
     /// Atomically persist the core match slice exercised by repository parity.
     ///
     /// This includes durable match/participant rows, idempotency by pending
@@ -3895,7 +3925,7 @@ impl MatchRepository {
                 ));
             }
         }
-        if let Some(expected_ids) = core.expected_low_priority_ids.as_ref() {
+        if let Some(expected) = core.expected_low_priority.as_ref() {
             let participant_ids = unique_i64(
                 &core
                     .match_record
@@ -3905,21 +3935,13 @@ impl MatchRepository {
                     .copied()
                     .collect::<Vec<_>>(),
             );
-            let mut current_ids = HashSet::new();
-            for chunk in participant_ids.chunks(BULK_CHUNK_SIZE) {
-                let sql = format!(
-                    "SELECT discord_id FROM low_priority_state
-                     WHERE guild_id = ? AND active = 1 AND wins_remaining > 0
-                       AND discord_id IN ({})",
-                    placeholders(chunk.len())
-                );
-                let parameters = std::iter::once(guild_id).chain(chunk.iter().copied());
-                let mut statement = transaction.prepare(&sql)?;
-                for row in statement.query_map(params_from_iter(parameters), |row| row.get(0))? {
-                    current_ids.insert(row?);
-                }
-            }
-            if &current_ids != expected_ids {
+            let current = match_low_priority(
+                &transaction,
+                guild_id,
+                core.pending_match_id,
+                &participant_ids,
+            )?;
+            if &current != expected {
                 return Err(CoreRepositoryError::InvalidInput(
                     "Low-priority state changed while this match was being calculated; retry recording the match"
                         .to_owned(),
@@ -4522,6 +4544,41 @@ struct CompletingLowPriorityState {
     start_pending_match_id: Option<i64>,
 }
 
+// Bind ?1 to the guild and ?2 to the pending match in both rating and win queries.
+// A NULL pending ID qualifies only assignments without a watermark.
+const LOW_PRIORITY_APPLIES: &str =
+    "(start_pending_match_id IS NULL OR ?2 > start_pending_match_id)";
+
+fn match_low_priority(
+    connection: &Connection,
+    guild_id: i64,
+    pending_match_id: Option<i64>,
+    participant_ids: &[i64],
+) -> rusqlite::Result<MatchLowPriority> {
+    let mut snapshot = MatchLowPriority::default();
+    for chunk in participant_ids.chunks(BULK_CHUNK_SIZE) {
+        let mut statement = connection.prepare(&format!(
+            "SELECT discord_id, COALESCE({LOW_PRIORITY_APPLIES}, 0)
+             FROM low_priority_state
+             WHERE guild_id = ?1 AND active = 1 AND wins_remaining > 0
+               AND discord_id IN ({})",
+            placeholders(chunk.len())
+        ))?;
+        let parameters = [Some(guild_id), pending_match_id]
+            .into_iter()
+            .chain(chunk.iter().copied().map(Some));
+        let mut rows = statement.query(params_from_iter(parameters))?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            snapshot.active_ids.insert(id);
+            if row.get::<_, bool>(1)? {
+                snapshot.gain_ids.insert(id);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
 fn progress_low_priority_wins(
     transaction: &Transaction<'_>,
     guild_id: i64,
@@ -4537,17 +4594,13 @@ fn progress_low_priority_wins(
     let recorded_at = unix_now();
     for chunk in winning_ids.chunks(BULK_CHUNK_SIZE) {
         let eligible = format!(
-            "guild_id = ? AND active = 1 AND wins_remaining > 0
-             AND (
-                 start_pending_match_id IS NULL
-                 OR (? IS NOT NULL AND ? > start_pending_match_id)
-             )
+            "guild_id = ?1 AND active = 1 AND wins_remaining > 0
+             AND {LOW_PRIORITY_APPLIES}
              AND discord_id IN ({})",
             placeholders(chunk.len())
         );
-        let mut parameters = Vec::with_capacity(chunk.len() + 3);
+        let mut parameters = Vec::with_capacity(chunk.len() + 2);
         parameters.push(Value::Integer(guild_id));
-        parameters.push(pending_match_id.map_or(Value::Null, Value::Integer));
         parameters.push(pending_match_id.map_or(Value::Null, Value::Integer));
         parameters.extend(chunk.iter().copied().map(Value::Integer));
 
@@ -8390,6 +8443,50 @@ mod tests {
     }
 
     #[test]
+    fn recording_rejects_reassignment_that_changes_gain_eligibility() {
+        let fixture = Fixture::new();
+        let guild = Some(TEST_GUILD_ID);
+        let pending = fixture.matches.save_pending_match(guild, "{}").unwrap();
+        fixture.add_player(601, TEST_GUILD_ID);
+        fixture.add_player(602, TEST_GUILD_ID);
+        seed_low_priority(&fixture, 601, TEST_GUILD_ID, 2, None);
+        let snapshot = fixture
+            .matches
+            .low_priority_for_match(&[601, 602], TEST_GUILD_ID, pending)
+            .unwrap();
+        assert!(snapshot.gain_ids.contains(&601));
+        let record = MatchRecord::new(vec![601], vec![602], 1, guild);
+        let mut core = CoreMatchRecord::new(record, "2026-08-12T00:00:00+00:00");
+        core.pending_match_id = Some(pending);
+        core.winning_ids = vec![601];
+        core.losing_ids = vec![602];
+        core.expected_low_priority = Some(snapshot);
+        fixture
+            .connection()
+            .execute(
+                "UPDATE low_priority_state SET start_pending_match_id=?1 WHERE discord_id=601",
+                [pending],
+            )
+            .unwrap();
+        let error = fixture.matches.record_match_core_atomic(&core).unwrap_err();
+        assert!(error.to_string().contains("Low-priority state changed"));
+        assert_eq!(
+            fixture
+                .matches
+                .match_id_for_pending_match(TEST_GUILD_ID, pending)
+                .unwrap(),
+            None
+        );
+        let fresh = fixture
+            .matches
+            .low_priority_for_match(&[601, 602], TEST_GUILD_ID, pending)
+            .unwrap();
+        assert!(fresh.gain_ids.is_empty());
+        core.expected_low_priority = Some(fresh);
+        fixture.matches.record_match_core_atomic(&core).unwrap();
+    }
+
+    #[test]
     fn test_recording_rejects_low_priority_state_changed_after_rating_snapshot() {
         let fixture = Fixture::new();
         let winner_id = 601;
@@ -8403,7 +8500,12 @@ mod tests {
         let mut core = CoreMatchRecord::new(record, "2026-08-12T00:00:00+00:00");
         core.winning_ids = vec![winner_id];
         core.losing_ids = vec![loser_id];
-        core.expected_low_priority_ids = Some(HashSet::from([winner_id]));
+        core.expected_low_priority = Some(
+            fixture
+                .matches
+                .low_priority_for_match(&[winner_id, loser_id], TEST_GUILD_ID, 1)
+                .unwrap(),
+        );
         fixture
             .connection()
             .execute(

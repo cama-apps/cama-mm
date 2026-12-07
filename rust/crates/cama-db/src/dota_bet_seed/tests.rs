@@ -140,6 +140,23 @@ impl Fixture {
         Connection::open(&self.path).expect("open fixture")
     }
 
+    fn settle_without_players(&self, pending_match_id: i64, mode: BettingMode) -> SeedSettlement {
+        let mut connection = self.connection();
+        let transaction = connection.transaction().unwrap();
+        let (settlement, player_pool) = settle_seed_with_player_pool_in_transaction(
+            &transaction,
+            GUILD,
+            pending_match_id,
+            mode,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(player_pool, 0);
+        transaction.commit().unwrap();
+        settlement
+    }
+
     fn fund(&self, guild_id: i64, total: i64) {
         self.connection()
             .execute(
@@ -927,10 +944,7 @@ fn test_settled_first_game_claim_cannot_be_restored_by_later_abort_retry() {
         .reserve_seed_atomic(Some(GUILD), 40, 0, first_game, BettingMode::Pool)
         .unwrap();
 
-    let settlement = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 40, BettingMode::Pool, None)
-        .unwrap();
+    let settlement = fixture.settle_without_players(40, BettingMode::Pool);
     let abort = fixture
         .repository
         .abort_seed_atomic(Some(GUILD), 40)
@@ -972,10 +986,7 @@ fn test_settled_daily_claim_stays_consumed_after_older_match_restores_pool() {
         .repository
         .reserve_seed_atomic(Some(GUILD), 51, 0, current, BettingMode::Pool)
         .unwrap();
-    fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 51, BettingMode::Pool, None)
-        .unwrap();
+    fixture.settle_without_players(51, BettingMode::Pool);
     fixture
         .repository
         .abort_seed_atomic(Some(GUILD), 51)
@@ -1044,19 +1055,9 @@ fn test_settlement_recovers_first_game_claim_when_seed_state_never_persisted() {
         200
     );
 
-    let settlement = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 70, BettingMode::Pool, None)
-        .unwrap();
+    let settlement = fixture.settle_without_players(70, BettingMode::Pool);
 
-    assert_eq!(
-        settlement.routed,
-        SeedSplit {
-            radiant: 100,
-            dire: 100,
-            bonus: 0
-        }
-    );
+    assert_eq!(settlement.routed, SeedSplit::default());
     assert_eq!(settlement.returned_to_fund, 200);
     assert_eq!(
         fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
@@ -1165,10 +1166,7 @@ fn test_settlement_recovers_regular_seed_when_seed_state_never_persisted() {
         10
     );
 
-    let settlement = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 100, BettingMode::House, None)
-        .unwrap();
+    let settlement = fixture.settle_without_players(100, BettingMode::House);
 
     assert_eq!(settlement.returned_to_fund, 50);
     assert_eq!(
@@ -1277,10 +1275,7 @@ fn test_settlement_returns_all_seed_when_match_has_no_bets() {
         .reserve_seed_atomic(Some(GUILD), 140, 50, 0, BettingMode::Pool)
         .unwrap();
 
-    let settlement = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 140, BettingMode::Pool, None)
-        .unwrap();
+    let settlement = fixture.settle_without_players(140, BettingMode::Pool);
 
     assert_eq!(settlement.returned_to_fund, 50);
     assert_eq!(settlement.winner_seed, 0);
@@ -1299,15 +1294,9 @@ fn test_settlement_zeroes_persisted_seed_before_retry() {
         .repository
         .reserve_seed_atomic(Some(GUILD), 150, 50, 0, BettingMode::Pool)
         .unwrap();
-    let first = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 150, BettingMode::Pool, None)
-        .unwrap();
+    let first = fixture.settle_without_players(150, BettingMode::Pool);
     let reloaded = fixture.repository.seed_state(Some(GUILD), 150).unwrap();
-    let second = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 150, BettingMode::Pool, None)
-        .unwrap();
+    let second = fixture.settle_without_players(150, BettingMode::Pool);
 
     assert_eq!(first.returned_to_fund, 50);
     assert_eq!(reloaded, SeedReservation::default());
@@ -1328,10 +1317,7 @@ fn test_house_settlement_returns_seed_bonus_when_no_real_winners() {
         .reserve_seed_atomic(Some(GUILD), 160, 50, 0, BettingMode::House)
         .unwrap();
 
-    let settlement = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 160, BettingMode::House, None)
-        .unwrap();
+    let settlement = fixture.settle_without_players(160, BettingMode::House);
 
     assert_eq!(settlement.returned_to_fund, 50);
     assert_eq!(
@@ -1409,10 +1395,7 @@ fn test_house_settlement_returns_legacy_split_seed_when_no_winners() {
         },
     );
 
-    let settlement = fixture
-        .repository
-        .settle_seed_atomic(Some(GUILD), 190, BettingMode::House, None)
-        .unwrap();
+    let settlement = fixture.settle_without_players(190, BettingMode::House);
 
     assert_eq!(
         settlement.routed,

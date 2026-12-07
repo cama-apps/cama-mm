@@ -613,7 +613,13 @@ async fn refresh_leaves_foreign_market_and_outbox_untouched() {
     let live_id = fixture.market(GUILD, NOW - 200);
     let foreign_id = fixture.market(OTHER_GUILD, NOW - 200);
     PredictionWorkerRepository::new(&fixture.path)
-        .refresh_market_and_queue(foreign_id, NOW - 50, 0, &refresh_settings())
+        .refresh_market(
+            OTHER_GUILD,
+            foreign_id,
+            NOW - 50,
+            cama_db::prediction_worker_repository::RefreshRequest::Scheduled { drift: 0 },
+            &refresh_settings(),
+        )
         .expect("queue foreign publication")
         .expect("foreign refresh outcome");
     fixture
@@ -985,7 +991,22 @@ async fn digest_attachment_failure_retries_embed_only_without_losing_publication
     let sends = discord.sends();
     assert_eq!(sends.len(), 2);
     assert_eq!(sends[0].1.response.attachments.len(), 1);
+    assert_eq!(
+        sends[0].1.response.embeds[0].image_url.as_deref(),
+        Some(
+            format!(
+                "attachment://{}",
+                sends[0].1.response.attachments[0].filename
+            )
+            .as_str()
+        )
+    );
     assert!(sends[1].1.response.attachments.is_empty());
+    assert!(sends[1].1.response.embeds[0].image_url.is_none());
+    assert_eq!(
+        sends[1].1.response.embeds[0].description,
+        sends[0].1.response.embeds[0].description
+    );
 }
 
 #[tokio::test]

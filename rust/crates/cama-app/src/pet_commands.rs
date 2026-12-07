@@ -976,11 +976,6 @@ pub fn build_aspca_embed(
 }
 
 #[must_use]
-pub fn build_graveyard_embed(pets: &[Pet], owner_name: &str) -> Embed {
-    build_graveyard_embed_with_dex(pets, owner_name, None, None)
-}
-
-#[must_use]
 pub fn build_graveyard_embed_with_dex(
     pets: &[Pet],
     owner_name: &str,
@@ -1058,16 +1053,6 @@ pub fn build_graveyard_embed_with_dex(
         );
     }
     embed
-}
-
-#[must_use]
-pub fn build_leaderboard_embed(
-    pets: &[Pet],
-    decay_per_day: i64,
-    now: i64,
-    owner_name: &dyn Fn(i64) -> String,
-) -> Embed {
-    build_leaderboard_embed_with_records(pets, decay_per_day, now, None, owner_name)
 }
 
 #[must_use]

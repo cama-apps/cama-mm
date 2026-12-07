@@ -458,13 +458,24 @@ impl EconomyEventRepository {
                  SELECT COALESCE(SUM(fund_amount),0) AS reserve_locked
                  FROM disburse_proposals
                  WHERE guild_id=:gid AND status='active'
-             ), first_game_claim_totals AS (
-                 SELECT COALESCE(SUM(c.amount),0) AS active_claims
-                 FROM first_game_pool_claims c
-                 JOIN pending_matches pm
-                   ON pm.guild_id=c.guild_id
-                  AND pm.pending_match_id=c.pending_match_id
-                 WHERE c.guild_id=:gid AND c.settled=0
+             ), pending_seed AS (
+                 SELECT CASE WHEN json_valid(pm.payload) THEN
+                          CAST(COALESCE(json_extract(pm.payload,'$.bet_seed_reserved'),0) AS INTEGER)
+                        ELSE 0 END AS reserved,
+                        CASE WHEN json_valid(pm.payload) THEN
+                          MAX(0,CAST(COALESCE(json_extract(pm.payload,'$.first_game_pool_reserved'),0) AS INTEGER))
+                        ELSE 0 END AS daily,
+                        COALESCE(c.amount,0) AS claimed
+                 FROM pending_matches pm
+                 LEFT JOIN first_game_pool_claims c
+                   ON c.guild_id=pm.guild_id AND c.pending_match_id=pm.pending_match_id AND c.settled=0
+                 WHERE pm.guild_id=:gid
+             ), dota_seed AS (
+                 -- A claim may precede the payload or survive only in the payload.
+                 -- Both describe the same daily award, separate from regular seed.
+                 SELECT COALESCE(SUM(MAX(daily,claimed)),0) AS daily,
+                        COALESCE(SUM(MAX(0,reserved-daily)),0) AS escrow
+                 FROM pending_seed
              ), prediction_totals AS (
                  SELECT COALESCE(SUM(lp_pnl),0) AS prediction_open_cash
                  FROM predictions
@@ -499,16 +510,16 @@ impl EconomyEventRepository {
              SELECT p.player_count, p.player_wallets, p.positive_wallets,
                     p.visible_debt, COALESCE(r.reserve_available,0),
                     l.reserve_locked+COALESCE(r.reserve_first_game_pools,0)
-                      +fc.active_claims+COALESCE(df.balance,0),
+                      +ds.daily+COALESCE(df.balance,0),
                     COALESCE(r.reserve_next_match_pot,0), pr.prediction_open_cash,
-                    d.duel_escrow+pb.brawl_escrow+m.mafia_escrow+b.bet_escrow+de.escrow
+                    d.duel_escrow+pb.brawl_escrow+m.mafia_escrow+b.bet_escrow+ds.escrow+de.escrow
              FROM player_totals p
              CROSS JOIN locked_totals l
-             CROSS JOIN first_game_claim_totals fc
              CROSS JOIN prediction_totals pr
              CROSS JOIN duel_totals d
              CROSS JOIN brawl_totals pb
              CROSS JOIN mafia_totals m
+             CROSS JOIN dota_seed ds
              CROSS JOIN bet_totals b
              CROSS JOIN deadlock_escrow de
              LEFT JOIN deadlock_betting_funds df ON df.guild_id=:gid
@@ -1656,7 +1667,7 @@ mod tests {
         connection
             .execute_batch(&format!(
                 "INSERT INTO disburse_proposals VALUES ({GUILD},70,'active');
-                 INSERT INTO pending_matches VALUES ({GUILD},11);
+                 INSERT INTO pending_matches (guild_id,pending_match_id) VALUES ({GUILD},11);
                  INSERT INTO first_game_pool_claims VALUES ({GUILD},11,20,0);
                  INSERT INTO predictions VALUES ({GUILD},'open',30);
                  INSERT INTO duel_challenges VALUES ({GUILD},'accepted',40,50);
@@ -1674,6 +1685,37 @@ mod tests {
         assert_eq!(balance.prediction_open_cash, 30);
         assert_eq!(balance.wager_escrow, 130);
         assert_eq!(balance.monetary_stock, 2_810);
+    }
+
+    #[test]
+    fn pending_dota_seed_preserves_stock_without_counting_daily_claims_or_bets_twice() {
+        let file = fixture();
+        seed_economy(file.path());
+        let connection = Connection::open(file.path()).unwrap();
+        let repository = EconomyEventRepository::new(file.path());
+        let sheet = || repository.capture_balance_sheet(Some(GUILD)).unwrap();
+        connection.execute_batch(&format!(
+            r#"UPDATE nonprofit_fund SET next_match_pot=90, first_game_open_pool=20 WHERE guild_id={GUILD};
+               INSERT INTO pending_matches VALUES
+                 ({GUILD},11,'{{}}'),({GUILD},12,'invalid'),({},13,'{{"bet_seed_reserved":999}}');"#,
+            GUILD + 1
+        )).unwrap();
+        let before = sheet();
+        connection.execute_batch(&format!(
+            r#"UPDATE nonprofit_fund SET next_match_pot=0, first_game_open_pool=0 WHERE guild_id={GUILD};
+               UPDATE pending_matches SET payload='{{"bet_seed_reserved":110,"first_game_pool_reserved":20}}'
+                 WHERE guild_id={GUILD} AND pending_match_id=11;
+               INSERT INTO first_game_pool_claims VALUES ({GUILD},11,20,0);"#
+        )).unwrap();
+        let pending = sheet();
+        assert_eq!(pending.monetary_stock, before.monetary_stock);
+        assert_eq!(pending.wager_escrow, 90);
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO bets VALUES ({GUILD},11,10,1),({GUILD},11,15,2);"
+            ))
+            .unwrap();
+        assert_eq!(sheet().wager_escrow, 130);
     }
 
     #[test]
@@ -2662,7 +2704,7 @@ mod tests {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE disburse_proposals (guild_id INTEGER,fund_amount INTEGER,status TEXT);
-        CREATE TABLE pending_matches (guild_id INTEGER,pending_match_id INTEGER,
+        CREATE TABLE pending_matches (guild_id INTEGER,pending_match_id INTEGER,payload TEXT,
             PRIMARY KEY(guild_id,pending_match_id));
         CREATE TABLE first_game_pool_claims (
             guild_id INTEGER,pending_match_id INTEGER,amount INTEGER,settled INTEGER
