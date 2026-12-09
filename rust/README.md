@@ -1,159 +1,161 @@
-# Rust runtime
+# Running Cama
 
-`cama-rust` is the sole production runtime and the repository's only
-implementation. Historical behavior can be recovered from Git history when
-needed.
+For the Discord invite and token, start with the [project README](../README.md).
+For code changes and tests, see [Contributing](../CONTRIBUTING.md).
 
-## Draft analysis
+## Run the bot
 
-Successful match enrichment also requests a hero-composition estimate from Batru's
-free API. OpenDota's `radiant_captain` and `dire_captain` account IDs identify the
-hero drafters and are mapped to the participants' linked Discord accounts. No
-STRATZ or Batru API key is needed. Unknown captains remain unknown.
+Run commands from the repository root. Use one bot instance per database.
 
-Post-game and match-history embeds display both percentages, the drafters, and a
-Batru attribution link. Inclusive 48–52% estimates count as split drafts; missing
-estimates do not. Draft results are informational and do not affect match wins,
-ratings, rewards, or team balancing.
+### Docker Compose
 
-- `/enrich drafts` runs a background backfill of all linked historical matches
-  (admin only). `/enrich drafts status:true` shows progress. It reuses saved
-  OpenDota responses, fetches missing data when needed, and updates only draft
-  analysis. Calls are paced and share Batru's 60-request/minute allowance with
-  normal enrichment. Discord progress-message expiry does not stop the job.
-  Rerun after a process restart or provider outages; existing predictions retain
-  their original timestamp.
-- `/matches drafts [view:matches] [sort:recent|imbalance] [page:1] [user] [limit:5]` browses all
-  recorded matches, or ranks estimated drafts by imbalance. Previous/Next buttons
-  preserve the sort and drafter filter. Each entry includes the actual game winner,
-  draft percentages, captains, and external match links when a Valve ID is available.
-- `/matches drafts view:best_drafters` or `view:worst_drafters` ranks captains by
-  draft win rate, showing wins, losses, splits, and sample sizes. Drafters with
-  no decisive draft estimates are excluded from the rankings.
-- Player profiles show draft win rate: favored drafts divided by favored plus
-  unfavored drafts. Splits and unavailable estimates are listed separately.
+Install Docker with Compose. Put `DISCORD_BOT_TOKEN` in the root
+`.env` file. On a fresh Linux checkout, create the data directory for the
+container user. If you already have data, check that UID 1001 can read and
+write it and that the deployment account can make backups there.
 
-Historical estimates use Batru's model at the time of calculation, not a
-reconstruction of the model for the historical Dota patch. The database stores
-the probability, classification, hero lineup, provider, and calculation time.
-Provider failures leave an unavailable estimate without blocking match recording.
-
-## Workspace
-
-- `cama-domain`: storage- and transport-independent policy and models.
-- `cama-db`: SQLite schema ownership, migrations, audits, and repositories.
-- `cama-app`: application services and typed external ports.
-- `cama-runtime`: Tokio/Serenity providers, workers, health, and composition.
-
-Repository-wide architecture contracts are compiled into the
-`cama-runtime` test target. The retired cross-language parity `xtask` and its
-database conversion probes have been removed.
-
-## Local checks
-
-Run the required gates from the repository root:
-
-```bash
-cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-cargo clippy --locked --manifest-path rust/Cargo.toml \
-  --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --manifest-path rust/Cargo.toml \
-  --workspace --all-targets --all-features
+```sh
+# Fresh installation only
+sudo install -d -o 1001 -g 1001 -m 770 data
 ```
 
-The full suite includes loopback HTTP fixture servers. Run it in an environment
-that permits binding localhost ports.
+[Stage the assets](../scripts/stage-runtime-assets) before building. The
+script uses `curl`, `tar`, `unzip` and `sha256sum` to download and verify the
+pinned Dotabase catalog and fonts.
 
-## Database ownership
-
-Rust owns the current schema and migration ledger. Production startup opens the
-configured existing SQLite database and applies any future Rust migrations.
-Repositories never create or migrate databases themselves.
-
-Tests that need the current schema restore isolated in-memory databases from a
-single Rust-created template. Tests that exercise migration behavior create
-their own temporary legacy shapes explicitly; they do not invoke a retired
-runtime or rebuild an externally migrated database for each case.
-
-Never mutate `cama_shuffle.db` merely to validate it. Use a disposable copy for
-manual checks:
-
-```bash
-cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime -- \
-  db-check --db-path /path/to/disposable/cama_shuffle.db
-```
-
-`db-admit` additionally requires distinct source and candidate copies and is
-used by deployment before a candidate container starts.
-
-## Runtime data and container image
-
-Release resolves the latest published Dotabase version from package metadata,
-downloads its source archive, verifies the publisher SHA-256, and extracts only
-`dotabase.db`. Renderer fonts are also downloaded as verified data files. The
-staging step uses shell tooling only; it does not install a Python package or
-interpreter:
-
-```bash
+```sh
 ./scripts/stage-runtime-assets
+docker compose up -d --build bot
+docker compose logs -f bot
 ```
 
-`Dockerfile.rust` then packages the prebuilt release binary and staged data into
-a Debian runtime image. It is a deterministic packaging build; dependency and
-asset discovery happen before Docker. A local builder target remains available
-for development builds.
+Compose mounts `./data` at `/app/data`. Startup creates or upgrades
+`data/cama_shuffle.db` and checks its schema. Once connected, check the
+heartbeat and revision with the following command.
 
-## Running locally
-
-The Compose graph is Rust-only:
-
-```bash
-docker compose up --build bot
+```sh
+docker compose exec bot cama-rust health-check --max-age-seconds 90
 ```
 
-Or run the binary directly; `DB_PATH` defaults to `cama_shuffle.db`:
+### Cargo
 
-```bash
-cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime -- serve
+Use the [pinned Rust toolchain](../rust-toolchain.toml). Export settings in
+the process environment. Cargo does not load the Compose `.env` file.
+Run the staging script above and make `.cama-build/dotabase.db` and
+`.cama-build/fonts/` available at `/app/assets/dotabase.db` and
+`/app/assets/fonts/` respectively. The native database defaults to
+`cama_shuffle.db` in the working directory. Set `DB_PATH` to override it.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime --bin cama-rust -- serve
 ```
 
-Useful read-only checks:
+Use `inventory` in place of `serve` to list runtime components, or
+`health-check --max-age-seconds 90` to check a running instance. Use the
+same database path for the health check.
 
-```bash
-cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime -- inventory
-cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime -- \
-  health-check --maximum-age-seconds 120
+If commands are missing after startup, check the invite scopes and try
+`/admin sync`.
+
+## Configuration
+
+Restart after changing environment variables. For Compose, run
+`docker compose up -d bot` to apply changes. Keep credentials out of Git.
+See the [environment keys](crates/cama-runtime/src/config_env_catalog.txt)
+and [defaults](crates/cama-runtime/src/application_config.rs).
+
+| Setting | Effect |
+| --- | --- |
+| `ADMIN_USER_IDS` | Comma-separated Discord user IDs. Empty grants nobody access through this list. |
+| `LOBBY_CHANNEL_ID` | Post regular lobbies here. Otherwise use the command channel. |
+| `LOWSKILL_LOBBY_CHANNEL_ID` | Override the regular destination for Whine & Cheese. |
+| `DIG_CHANNEL_ID` | Limit Dig to this channel and its threads. Public output goes to the channel. |
+| `PET_CHANNEL_ID` | Enable pets and send announcements here. Leave unset to disable pets. |
+| `GAMBA_CHANNEL_ID` | Set the gambling channel. |
+| `STEAM_IMAGE_CACHE_ROOT` | Writable Trivia and Scout image cache. Defaults to `.cache` locally and `/app/data/image-cache` in Compose. |
+
+To hide commands in other channels, use **Server Settings → Integrations**
+in Discord. For game hosting, see [Dota](../DOTA_HOSTING.md) and
+[Deadlock](../DEADLOCK_HOSTING.md).
+
+### Game settings
+
+| Area | Settings and defaults |
+| --- | --- |
+| Lobbies and ratings | `LOBBY_READY_THRESHOLD` (10), `LOBBY_MAX_PLAYERS` (20), `RECALIBRATION_COOLDOWN_SECONDS`. Shuffle weights are fixed in code. |
+| Betting | `BET_LOCK_SECONDS` (1,200), `MAX_DEBT` (500), `LEVERAGE_TIERS` (2, 3, 5). See `AUTO_BLIND_*` and `AUTO_SPECTATOR_BET_*` for automatic bets. |
+| Loans and bankruptcy | `LOAN_*` controls fees, limits and cooldown. `BANKRUPTCY_*` sets cooldown and penalties. The default withholds 5% of profit per remaining penalty game, starting with three games. |
+| Fees and taxes | `TIP_FEE_RATE` (1%), `VANITY_TAX_RATE` (30% without a server nickname), `LOW_PRIORITY_PROFIT_TAX_RATE` (15%). Enter rates as fractions, e.g. `0.01`. |
+| Other payments | `DISBURSE_MIN_FUND` sets the minimum for voting. `WHEEL_TARGET_EV` sets expected winnings per regular spin (−27.5). See the shop target IDs in the environment list. |
+| Trivia | `TRIVIA_COOLDOWN_SECONDS` (21,600), `TRIVIA_ANSWER_TIMEOUT_SECONDS` (15). |
+
+### Optional AI
+
+`AI_FEATURES_ENABLED` defaults to false for servers without an override.
+Set `DIG_LLM_ENABLED=false` to stop Dig model requests across all servers.
+
+Supply `GROQ_API_KEY` or `CEREBRAS_API_KEY`. At startup the bot selects
+`groq/qwen/qwen3.6-27b` when a Groq key is present and
+`cerebras/gemma-4-31b` otherwise. Override with `AI_MODEL=provider/model`
+and the corresponding key. Failed requests stay with the selected provider.
+
+## Match data
+
+OpenDota supplies statistics. Dotabuff links are parsed locally. The bot
+limits OpenDota requests, including retries, to 50 per minute anonymously
+or 250 with `OPENDOTA_API_KEY`. Anonymous use also has a 3,000-request
+UTC daily budget. The counter persists beside the database in
+`cache/opendota/daily-quota-v1`. HTTP 429 pauses requests across the bot.
+Check `/admin health` for quota usage and verify any configured key.
+
+`ENRICHMENT_HISTORY_LIMIT` defaults to 500 recent matches per linked account.
+`ENRICHMENT_REFRESH_INTERVAL_MS` defaults to 1,250 ms between attempts to
+repair missing parsed stats.
+
+## Draft estimates
+
+Batru estimates each team's chances from the heroes. OpenDota captain IDs
+identify linked drafters when available. No Batru key is required. Estimates
+have no effect on recording, ratings, rewards or shuffles.
+
+- `/matches drafts` shows estimates alongside actual results. Filter by
+  drafter or sort by imbalance. Use `view:best_drafters` or `view:worst_drafters`
+  for rankings.
+- Draft win rate measures how often the drafter had the favored lineup.
+  Rankings and profiles exclude splits (48–52% inclusive) and missing estimates
+  from the denominator. Rankings omit drafters with no decisive estimates.
+- Admins can run `/enrich drafts` for historical matches and
+  `/enrich drafts status:true` for progress. The job reuses saved OpenDota
+  responses, updates only draft analysis and shares Batru's 60 requests per
+  minute with new matches. It continues after the Discord message expires.
+  Rerun after a restart or outage. Existing predictions keep their timestamps.
+  Historical estimates use the model available when calculated.
+
+## Database checks
+
+Back up the database before investigating. Use a consistent SQLite backup,
+or stop the bot and copy the database with any `-wal` and `-shm` files. Never reset
+the live database to diagnose a problem. Check a disposable copy.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime --bin cama-rust -- db-check --db-path /path/to/copy.db
 ```
 
-## CI, release, and deployment
+If startup fails, check the token, catalog, write permissions and whether
+another process holds the database lock. If Discord commands are missing,
+check the invite permissions and try `/admin sync`.
 
-Pull-request CI has two parallel Rust jobs:
+## Deployment
 
-- the complete workspace test suite;
-- formatting plus Clippy for all targets and features.
+[Prepare the server](../docs/server-setup.md) and start it once before using
+automatic deployment. The deployment script requires an existing database.
 
-Both restore Cargo build artifacts. They run concurrently so Clippy's check
-artifacts are no longer placed serially ahead of the test suite. Workspace
-source changes still require the affected crates and test binaries to be
-rebuilt; dependency caching cannot reuse an old linked workspace binary after
-its source changes.
-
-The main-branch Release workflow builds `cama-rust` on Ubuntu 22.04, stages the
-latest verified runtime data, and publishes an immutable image tagged with the
-commit SHA. Deploy consumes only that Rust image. It creates and admits a
-disposable database backup before startup and restores both the previous Rust
-image and exact SQLite file set if verification fails.
-
-The revision is carried end to end:
-
-- Release passes `github.sha` as Docker's `GIT_SHA` build argument.
-- The image stores it in `GIT_SHA` and
-  `org.opencontainers.image.revision`.
-- Deployment verifies the immutable image label before startup.
-- Post-deploy verification checks the container environment, health output,
-  and structured startup log.
-- The admin status command reads `GIT_SHA` and displays its short form.
-
-Deployment is triggered only after the Release workflow succeeds on `main`.
-The active workflows and runtime scripts are Rust-only and contain no
-legacy-runtime selector or rollback path.
+1. [Release](../.github/workflows/release.yml) builds `cama-rust` on `main`,
+   stages assets and publishes an image tagged with the commit SHA.
+2. After success, [Deploy](../.github/workflows/deploy.yml) runs
+   [deploy-runtime](../scripts/deploy-runtime). It checks the image revision,
+   backs up SQLite under `data/backups/` and tests migrations with `db-admit`
+   on a separate disposable copy before starting the new image.
+3. Verification checks `GIT_SHA`, health and startup logs. If verification
+   fails, the script restores the SQLite files and restarts the previous image
+   when available. Check the deployment log to confirm recovery.
