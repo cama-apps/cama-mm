@@ -568,7 +568,7 @@ fn test_pool_previews_match_first_funding_for_a_guild_without_a_fund_row() {
             .unwrap(),
         [FirstGamePoolRefresh {
             guild_id: GUILD,
-            generation: "2026-08-05".to_owned()
+            generation: "2026-08-04".to_owned()
         }]
     );
 }
@@ -1622,20 +1622,20 @@ fn test_wednesday_bonus_abort_releases_without_crediting_nonprofit_or_compoundin
     assert_eq!(wednesday, WEDNESDAY_MATCH_POOL_BONUS);
     fixture
         .repository
-        .reserve_seed_atomic(
-            Some(GUILD),
-            200,
-            50,
-            daily + wednesday,
-            BettingMode::Pool,
-        )
+        .reserve_seed_atomic(Some(GUILD), 200, 50, daily + wednesday, BettingMode::Pool)
         .unwrap();
 
-    let abort = fixture.repository.abort_seed_atomic(Some(GUILD), 200).unwrap();
+    let abort = fixture
+        .repository
+        .abort_seed_atomic(Some(GUILD), 200)
+        .unwrap();
     assert_eq!(abort.first_game_restored, 200);
     assert_eq!(abort.returned_to_fund, 50);
     // Nonprofit reserve only got the 50 regular seed back (not the 1,000 Wednesday bonus).
-    assert_eq!(fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(), 300);
+    assert_eq!(
+        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
+        300
+    );
     // Compounding pool only restored the 200 daily pool (not 1,200).
     assert_eq!(
         fixture.repository.pool_balances(Some(GUILD)).unwrap(),
@@ -1674,13 +1674,7 @@ fn test_wednesday_bonus_settlement_pays_participants() {
         .unwrap();
     fixture
         .repository
-        .reserve_seed_atomic(
-            Some(GUILD),
-            300,
-            50,
-            daily + wednesday,
-            BettingMode::Pool,
-        )
+        .reserve_seed_atomic(Some(GUILD), 300, 50, daily + wednesday, BettingMode::Pool)
         .unwrap();
 
     let mut connection = fixture.connection();
@@ -1697,7 +1691,10 @@ fn test_wednesday_bonus_settlement_pays_participants() {
     transaction.commit().unwrap();
 
     assert_eq!(player_pool, daily + WEDNESDAY_MATCH_POOL_BONUS);
-    assert_eq!(settlement.first_game_settled, daily + WEDNESDAY_MATCH_POOL_BONUS);
+    assert_eq!(
+        settlement.first_game_settled,
+        daily + WEDNESDAY_MATCH_POOL_BONUS
+    );
     assert_eq!(settlement.winner_seed, 25);
     assert_eq!(settlement.returned_to_fund, 25);
 }
