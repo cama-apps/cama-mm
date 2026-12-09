@@ -125,6 +125,17 @@ impl Fixture {
                      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                      PRIMARY KEY (guild_id, lobby_kind, game_date),
                      UNIQUE (guild_id, pending_match_id)
+                 );
+                 CREATE TABLE wednesday_pool_claims (
+                     guild_id INTEGER NOT NULL DEFAULT 0,
+                     lobby_kind TEXT NOT NULL CHECK(lobby_kind IN ('open', 'lowskill')),
+                     game_date TEXT NOT NULL,
+                     pending_match_id INTEGER NOT NULL,
+                     amount INTEGER NOT NULL CHECK(amount >= 0),
+                     settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
+                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                     PRIMARY KEY (guild_id, lobby_kind, game_date),
+                     UNIQUE (guild_id, pending_match_id)
                  );",
             )
             .expect("create Python-shaped fixture schema");
@@ -415,7 +426,7 @@ fn test_pool_previews_include_unprocessed_current_day_funding() {
     assert_eq!(
         fixture
             .repository
-            .first_game_pool_previews(Some(GUILD), 50, Some("2026-08-05"), 100)
+            .first_game_pool_previews(Some(GUILD), 50, Some("2026-08-04"), 100)
             .unwrap(),
         FirstGamePoolBalances {
             open: 250,
@@ -438,13 +449,13 @@ fn test_pool_previews_do_not_repeat_processed_current_day_funding() {
     fixture.fund(GUILD, 500);
     fixture
         .repository
-        .fund_first_game_pools(Some(GUILD), "2026-08-05", 100)
+        .fund_first_game_pools(Some(GUILD), "2026-08-04", 100)
         .unwrap();
 
     assert_eq!(
         fixture
             .repository
-            .first_game_pool_previews(Some(GUILD), 50, Some("2026-08-05"), 100)
+            .first_game_pool_previews(Some(GUILD), 50, Some("2026-08-04"), 100)
             .unwrap(),
         FirstGamePoolBalances {
             open: 250,
@@ -532,7 +543,7 @@ fn test_pool_previews_match_first_funding_for_a_guild_without_a_fund_row() {
     );
     let preview = fixture
         .repository
-        .first_game_player_pool_previews(Some(GUILD), Some("2026-08-05"), 200)
+        .first_game_player_pool_previews(Some(GUILD), Some("2026-08-04"), 200)
         .unwrap();
     assert_eq!(
         preview,
@@ -543,7 +554,7 @@ fn test_pool_previews_match_first_funding_for_a_guild_without_a_fund_row() {
     );
     let funding = fixture
         .repository
-        .fund_first_game_pools_and_queue_refresh(Some(GUILD), "2026-08-05", 200)
+        .fund_first_game_pools_and_queue_refresh(Some(GUILD), "2026-08-04", 200)
         .unwrap();
     assert_eq!(funding.balances, preview);
     assert_eq!(
@@ -1498,4 +1509,195 @@ fn stronger_daily_funding_catches_up_dates_and_records_days_without_reserve_fund
             low_skill: 500
         }
     );
+}
+
+#[test]
+fn test_wednesday_bonus_preview_claim_and_expiration_after_wednesday() {
+    let fixture = Fixture::new();
+    fixture.fund(GUILD, 500);
+    fixture.pending(GUILD, 100);
+    fixture.pending(GUILD, 101);
+    fixture.pending(GUILD, 102);
+
+    // Tuesday: no Wednesday bonus.
+    assert_eq!(
+        fixture
+            .repository
+            .claim_wednesday_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-08", 100)
+            .unwrap(),
+        0
+    );
+
+    // Wednesday: preview includes +1,000 for both Open and LowSkill separately.
+    fixture
+        .repository
+        .fund_first_game_pools(Some(GUILD), "2026-12-09", 100)
+        .unwrap();
+    assert_eq!(
+        fixture
+            .repository
+            .first_game_player_pool_previews(Some(GUILD), Some("2026-12-09"), 100)
+            .unwrap(),
+        FirstGamePoolBalances {
+            open: 200 + WEDNESDAY_MATCH_POOL_BONUS,
+            low_skill: 200 + WEDNESDAY_MATCH_POOL_BONUS,
+        }
+    );
+
+    // First Open lobby claims 1,000; second Open lobby on same Wednesday gets 0.
+    assert_eq!(
+        fixture
+            .repository
+            .claim_wednesday_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-09", 100)
+            .unwrap(),
+        WEDNESDAY_MATCH_POOL_BONUS
+    );
+    // Idempotent retry for the same pending match returns the same amount.
+    assert_eq!(
+        fixture
+            .repository
+            .claim_wednesday_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-09", 100)
+            .unwrap(),
+        WEDNESDAY_MATCH_POOL_BONUS
+    );
+    assert_eq!(
+        fixture
+            .repository
+            .claim_wednesday_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-09", 101)
+            .unwrap(),
+        0
+    );
+    // Preview drops by 1,000 for Open while LowSkill still has its 1,000.
+    assert_eq!(
+        fixture
+            .repository
+            .first_game_player_pool_previews(Some(GUILD), Some("2026-12-09"), 100)
+            .unwrap(),
+        FirstGamePoolBalances {
+            open: 200,
+            low_skill: 200 + WEDNESDAY_MATCH_POOL_BONUS,
+        }
+    );
+
+    // Thursday: unclaimed LowSkill Wednesday bonus does not carry over or compound.
+    assert_eq!(
+        fixture
+            .repository
+            .first_game_player_pool_previews(Some(GUILD), Some("2026-12-10"), 100)
+            .unwrap(),
+        FirstGamePoolBalances {
+            open: 400,
+            low_skill: 400,
+        }
+    );
+    assert_eq!(
+        fixture
+            .repository
+            .claim_wednesday_pool(Some(GUILD), FirstGameLobby::LowSkill, "2026-12-10", 102)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn test_wednesday_bonus_abort_releases_without_crediting_nonprofit_or_compounding() {
+    let fixture = Fixture::new();
+    fixture.fund(GUILD, 500);
+    fixture.pending(GUILD, 200);
+    fixture.pending(GUILD, 201);
+
+    fixture
+        .repository
+        .fund_first_game_pools(Some(GUILD), "2026-12-09", 100)
+        .unwrap();
+    let daily = fixture
+        .repository
+        .claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-09", 200)
+        .unwrap();
+    let wednesday = fixture
+        .repository
+        .claim_wednesday_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-09", 200)
+        .unwrap();
+    assert_eq!(daily, 200);
+    assert_eq!(wednesday, WEDNESDAY_MATCH_POOL_BONUS);
+    fixture
+        .repository
+        .reserve_seed_atomic(
+            Some(GUILD),
+            200,
+            50,
+            daily + wednesday,
+            BettingMode::Pool,
+        )
+        .unwrap();
+
+    let abort = fixture.repository.abort_seed_atomic(Some(GUILD), 200).unwrap();
+    assert_eq!(abort.first_game_restored, 200);
+    assert_eq!(abort.returned_to_fund, 50);
+    // Nonprofit reserve only got the 50 regular seed back (not the 1,000 Wednesday bonus).
+    assert_eq!(fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(), 300);
+    // Compounding pool only restored the 200 daily pool (not 1,200).
+    assert_eq!(
+        fixture.repository.pool_balances(Some(GUILD)).unwrap(),
+        FirstGamePoolBalances {
+            open: 200,
+            low_skill: 200,
+        }
+    );
+    // Another Open match on the same Wednesday can now claim the 1,000 Wednesday bonus.
+    assert_eq!(
+        fixture
+            .repository
+            .claim_wednesday_pool(Some(GUILD), FirstGameLobby::Open, "2026-12-09", 201)
+            .unwrap(),
+        WEDNESDAY_MATCH_POOL_BONUS
+    );
+}
+
+#[test]
+fn test_wednesday_bonus_settlement_pays_participants() {
+    let fixture = Fixture::new();
+    fixture.fund(GUILD, 500);
+    fixture.pending(GUILD, 300);
+
+    fixture
+        .repository
+        .fund_first_game_pools(Some(GUILD), "2026-12-09", 100)
+        .unwrap();
+    let daily = fixture
+        .repository
+        .claim_first_game_pool(Some(GUILD), FirstGameLobby::LowSkill, "2026-12-09", 300)
+        .unwrap();
+    let wednesday = fixture
+        .repository
+        .claim_wednesday_pool(Some(GUILD), FirstGameLobby::LowSkill, "2026-12-09", 300)
+        .unwrap();
+    fixture
+        .repository
+        .reserve_seed_atomic(
+            Some(GUILD),
+            300,
+            50,
+            daily + wednesday,
+            BettingMode::Pool,
+        )
+        .unwrap();
+
+    let mut connection = fixture.connection();
+    let transaction = connection.transaction().unwrap();
+    let (settlement, player_pool) = settle_seed_with_player_pool_in_transaction(
+        &transaction,
+        GUILD,
+        300,
+        BettingMode::Pool,
+        Some(BettingTeam::Radiant),
+        true,
+    )
+    .unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(player_pool, daily + WEDNESDAY_MATCH_POOL_BONUS);
+    assert_eq!(settlement.first_game_settled, daily + WEDNESDAY_MATCH_POOL_BONUS);
+    assert_eq!(settlement.winner_seed, 25);
+    assert_eq!(settlement.returned_to_fund, 25);
 }

@@ -686,6 +686,7 @@ impl PendingMatchRepository {
         let finances_pending: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM bets WHERE guild_id=?1 AND pending_match_id=?2 AND match_id IS NULL)
                 OR EXISTS(SELECT 1 FROM first_game_pool_claims WHERE guild_id=?1 AND pending_match_id=?2 AND settled=0)
+                OR EXISTS(SELECT 1 FROM wednesday_pool_claims WHERE guild_id=?1 AND pending_match_id=?2 AND settled=0)
                 OR EXISTS(SELECT 1 FROM pending_matches WHERE guild_id=?1 AND pending_match_id=?2
                     AND (COALESCE(json_extract(payload,'$.bet_seed_reserved'),0)>0
                         OR COALESCE(json_extract(payload,'$.bet_seed_radiant'),0)>0
@@ -1500,7 +1501,8 @@ mod tests {
                 );
                 CREATE TABLE low_priority_state(guild_id INTEGER,discord_id INTEGER,active INTEGER,wins_remaining INTEGER);
                 CREATE TABLE bets(guild_id INTEGER,pending_match_id INTEGER,match_id INTEGER);
-                CREATE TABLE first_game_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);",
+                CREATE TABLE first_game_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);
+                CREATE TABLE wednesday_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);",
             )
             .expect("create abort fixture schema");
     }

@@ -317,9 +317,13 @@ impl MatchHandler {
 
         let pending_id = pending.pending_match_id;
         let setup_result = (|| -> Result<PreparedShuffle, String> {
+            let game_date = cama_domain::game_date::get_game_date();
+            let lobby = match request.lobby_kind {
+                LobbyKind::Open => FirstGameLobby::Open,
+                LobbyKind::LowSkill => FirstGameLobby::LowSkill,
+            };
             let mut first_game_reserved = 0;
             if self.config.first_game_pool_daily_amount > 0 {
-                let game_date = cama_domain::game_date::get_game_date();
                 self.seeds
                     .fund_first_game_pools(
                         Some(request.guild_id),
@@ -331,21 +335,28 @@ impl MatchHandler {
                     .seeds
                     .claim_first_game_pool(
                         Some(request.guild_id),
-                        match request.lobby_kind {
-                            LobbyKind::Open => FirstGameLobby::Open,
-                            LobbyKind::LowSkill => FirstGameLobby::LowSkill,
-                        },
+                        lobby,
                         &game_date,
                         pending.pending_match_id,
                     )
                     .map_err(|error| error.to_string())?;
             }
+            let wednesday_reserved = self
+                .seeds
+                .claim_wednesday_pool(
+                    Some(request.guild_id),
+                    lobby,
+                    &game_date,
+                    pending.pending_match_id,
+                )
+                .map_err(|error| error.to_string())?;
+            let participant_pool_reserved = first_game_reserved.saturating_add(wednesday_reserved);
             self.seeds
                 .reserve_seed_atomic(
                     Some(request.guild_id),
                     pending.pending_match_id,
                     self.config.dota_bet_seed_amount,
-                    first_game_reserved,
+                    participant_pool_reserved,
                     SeedBettingMode::Pool,
                 )
                 .map_err(|error| error.to_string())?;

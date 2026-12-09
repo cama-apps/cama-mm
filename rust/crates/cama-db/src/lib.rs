@@ -170,6 +170,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "trivia_sessions",
     "tunnels",
     "vanity_tax_enforcements",
+    "wednesday_pool_claims",
     "wrapped_enrichment_facts",
     "wheel_spins",
 ];
@@ -438,6 +439,7 @@ mod tests {
                 CREATE TABLE economy_policy_state (guild_id INTEGER PRIMARY KEY);
                 CREATE TABLE first_game_pool_claims (id INTEGER PRIMARY KEY);
                 CREATE TABLE first_game_pool_funding_days (id INTEGER PRIMARY KEY);
+                CREATE TABLE wednesday_pool_claims (id INTEGER PRIMARY KEY);
                 CREATE TABLE guild_config (guild_id INTEGER PRIMARY KEY);
                 CREATE TABLE low_priority_state (
                     discord_id INTEGER,

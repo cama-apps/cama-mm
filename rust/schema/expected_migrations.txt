@@ -269,3 +269,4 @@ raise_economy_policy_target
 add_lobby_role_preferences
 include_challenges_in_economy_stock
 snapshot_match_rating_caps
+create_wednesday_pool_claims
