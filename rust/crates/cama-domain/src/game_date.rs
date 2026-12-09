@@ -9,7 +9,9 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc, Weekday,
+};
 
 /// The fixed number of seconds east of UTC used by the game-date convention.
 pub const PST_OFFSET_SECONDS: i32 = -8 * 60 * 60;
@@ -146,6 +148,11 @@ pub fn weekday_of_game_date(date: &str) -> Result<u32, GameDateError> {
         .num_days_from_monday())
 }
 
+/// Return whether a `YYYY-MM-DD` game date falls on a Wednesday.
+pub fn is_wednesday_date(date: &str) -> Result<bool, GameDateError> {
+    Ok(NaiveDate::parse_from_str(date, DATE_FORMAT)?.weekday() == Weekday::Wed)
+}
+
 /// Look up a streak bonus, selecting the largest threshold at or below the streak.
 #[must_use]
 pub fn streak_bonus_for<I, K, V>(streak_days: i64, schedule: I) -> i64
@@ -188,7 +195,7 @@ fn timestamp_to_utc(timestamp: f64) -> Option<DateTime<Utc>> {
 mod tests {
     use chrono::{TimeZone, Timelike};
 
-    use super::{fixed_pst, game_date_for, next_game_day_start_ts};
+    use super::{fixed_pst, game_date_for, is_wednesday_date, next_game_day_start_ts};
 
     #[test]
     fn test_game_date_boundary_is_dst_stable_across_march_transition() {
@@ -230,5 +237,13 @@ mod tests {
             assert_eq!(utc.minute(), 0);
             assert_eq!(utc.second(), 0);
         }
+    }
+
+    #[test]
+    fn test_is_wednesday_date() {
+        assert!(!is_wednesday_date("2026-12-08").expect("tuesday"));
+        assert!(is_wednesday_date("2026-12-09").expect("wednesday"));
+        assert!(!is_wednesday_date("2026-12-10").expect("thursday"));
+        assert!(is_wednesday_date("not-a-date").is_err());
     }
 }

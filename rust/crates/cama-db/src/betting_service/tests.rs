@@ -2315,12 +2315,12 @@ fn daily_player_pool_preview_excludes_queued_and_regular_betting_money() {
     Connection::open(file.path()).unwrap().execute("UPDATE nonprofit_fund SET total_collected=1000,next_match_pot=777,first_game_open_pool=30,first_game_lowskill_pool=20",[]).unwrap();
     let repository = DotaBetSeedRepository::new(file.path());
     let preview = repository
-        .first_game_player_pool_previews(Some(GUILD), Some("2026-09-09"), 10)
+        .first_game_player_pool_previews(Some(GUILD), Some("2026-09-08"), 10)
         .unwrap();
     assert_eq!(preview.open, 140);
     assert_eq!(preview.low_skill, 130);
     let combined = repository
-        .first_game_pool_previews(Some(GUILD), 50, Some("2026-09-09"), 10)
+        .first_game_pool_previews(Some(GUILD), 50, Some("2026-09-08"), 10)
         .unwrap();
     assert_eq!(combined.open, 917);
     assert_eq!(combined.low_skill, 907);

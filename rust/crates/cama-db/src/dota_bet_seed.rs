@@ -124,6 +124,10 @@ pub struct FirstGamePoolRefresh {
 /// Newly issued JC per lobby pool on each processed game date.
 pub(crate) const FIRST_GAME_POOL_DAILY_BONUS: i64 = 100;
 
+/// Newly issued JC per lobby on Wednesday game dates, non-compounding and
+/// redeemable only by the first match of each lobby kind on Wednesday.
+pub const WEDNESDAY_MATCH_POOL_BONUS: i64 = 1_000;
+
 const FIRST_GAME_POOL_REFRESH_KEY: &str = "first_game_pool_display_refresh";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -413,6 +417,71 @@ impl DotaBetSeedRepository {
         Ok(amount)
     }
 
+    /// Claim a lobby's non-compounding Wednesday participant bonus once for a
+    /// Wednesday game date. Idempotency is keyed by both the daily uniqueness
+    /// constraint and the pending match, including retries after the date rolls
+    /// over. Returns `0` on non-Wednesdays.
+    pub fn claim_wednesday_pool(
+        &self,
+        guild_id: Option<i64>,
+        lobby: FirstGameLobby,
+        game_date: &str,
+        pending_match_id: i64,
+    ) -> Result<i64, DotaBetSeedRepositoryError> {
+        CivilDate::parse(game_date)?;
+        let guild_id = Self::normalize_guild_id(guild_id);
+        let mut connection = open_runtime_connection(&self.path)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let same_match = transaction
+            .query_row(
+                "SELECT amount, settled FROM wednesday_pool_claims
+                  WHERE guild_id = ?1 AND pending_match_id = ?2",
+                params![guild_id, pending_match_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        if let Some((amount, settled)) = same_match {
+            transaction.commit()?;
+            return Ok(if settled { 0 } else { amount.max(0) });
+        }
+        let is_wednesday = cama_domain::game_date::is_wednesday_date(game_date)
+            .map_err(|_| DotaBetSeedRepositoryError::InvalidGameDate(game_date.to_owned()))?;
+        if !is_wednesday {
+            transaction.commit()?;
+            return Ok(0);
+        }
+        let date_claimed = transaction
+            .query_row(
+                "SELECT 1 FROM wednesday_pool_claims
+                  WHERE guild_id = ?1 AND lobby_kind = ?2 AND game_date = ?3",
+                params![guild_id, lobby.as_str(), game_date],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if date_claimed {
+            transaction.commit()?;
+            return Ok(0);
+        }
+
+        ensure_pending_match(&transaction, guild_id, pending_match_id)?;
+        transaction.execute(
+            "INSERT INTO wednesday_pool_claims
+                 (guild_id, lobby_kind, game_date, pending_match_id, amount)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                guild_id,
+                lobby.as_str(),
+                game_date,
+                pending_match_id,
+                WEDNESDAY_MATCH_POOL_BONUS
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(WEDNESDAY_MATCH_POOL_BONUS)
+    }
+
     /// Atomically reserve a queued pot (preferred) or up to `max_seed_amount`
     /// from the nonprofit reserve and persist the seed fields in the Python
     /// pending-match JSON. Repeating the call for an already-seeded match is a
@@ -645,6 +714,29 @@ impl DotaBetSeedRepository {
             }
         }
 
+        if let Some(date) = game_date {
+            CivilDate::parse(date)?;
+            let is_wednesday = cama_domain::game_date::is_wednesday_date(date)
+                .map_err(|_| DotaBetSeedRepositoryError::InvalidGameDate(date.to_owned()))?;
+            if is_wednesday {
+                let mut statement = connection.prepare(
+                    "SELECT lobby_kind FROM wednesday_pool_claims
+                      WHERE guild_id = ?1 AND game_date = ?2",
+                )?;
+                let claimed = statement
+                    .query_map(params![guild_id, date], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !claimed.iter().any(|kind| kind == "open") {
+                    previews.open = previews.open.saturating_add(WEDNESDAY_MATCH_POOL_BONUS);
+                }
+                if !claimed.iter().any(|kind| kind == "lowskill") {
+                    previews.low_skill = previews
+                        .low_skill
+                        .saturating_add(WEDNESDAY_MATCH_POOL_BONUS);
+                }
+            }
+        }
+
         let regular_seed = if !include_regular {
             0
         } else if queued > 0 {
@@ -716,7 +808,9 @@ pub(crate) fn settle_seed_with_player_pool_in_transaction(
 ) -> Result<(SeedSettlement, i64), DotaBetSeedRepositoryError> {
     let consumed = consume_seed_state(transaction, guild_id, pending_match_id)?;
     let first_game_settled = settle_first_game_claim(transaction, guild_id, pending_match_id)?;
-    let daily = consumed.first_game_reserved.max(first_game_settled);
+    let wednesday_settled = settle_wednesday_claim(transaction, guild_id, pending_match_id)?;
+    let total_settled = first_game_settled.saturating_add(wednesday_settled);
+    let daily = consumed.first_game_reserved.max(total_settled);
     let regular = consumed
         .split
         .total()
@@ -738,14 +832,18 @@ pub(crate) fn settle_seed_with_player_pool_in_transaction(
         (BettingMode::Pool, Some(BettingTeam::Dire)) => routed.dire,
         (BettingMode::House, Some(_)) => 0,
     };
-    let returned_to_fund = regular_return.saturating_add(if has_participants { 0 } else { daily });
+    let returned_to_fund = regular_return.saturating_add(if has_participants {
+        0
+    } else {
+        daily.saturating_sub(wednesday_settled)
+    });
     credit_fund(transaction, guild_id, returned_to_fund)?;
     Ok((
         SeedSettlement {
             routed,
             winner_seed: routed.total().saturating_sub(regular_return),
             returned_to_fund,
-            first_game_settled,
+            first_game_settled: total_settled,
         },
         if has_participants { daily } else { 0 },
     ))
@@ -758,7 +856,8 @@ pub(crate) fn abort_seed_in_transaction(
 ) -> Result<SeedAbort, DotaBetSeedRepositoryError> {
     let consumed = consume_seed_state(transaction, guild_id, pending_match_id)?;
     let first_game_restored = release_first_game_claim(transaction, guild_id, pending_match_id)?;
-    // Only the daily portion overlaps the restored claim. Keep the regular
+    let wednesday_released = release_wednesday_claim(transaction, guild_id, pending_match_id)?;
+    // Only the daily portion overlaps the restored claims. Keep the regular
     // seed intact even when a legacy claim and payload disagree.
     let regular = consumed
         .reserved
@@ -766,7 +865,7 @@ pub(crate) fn abort_seed_in_transaction(
         .max(0);
     let unrestored_daily = consumed
         .first_game_reserved
-        .saturating_sub(first_game_restored)
+        .saturating_sub(first_game_restored.saturating_add(wednesday_released))
         .max(0);
     let returned_to_fund = regular.saturating_add(unrestored_daily);
     credit_fund(transaction, guild_id, returned_to_fund)?;
@@ -1000,6 +1099,55 @@ fn release_first_game_claim(
         params![guild_id, pending_match_id],
     )?;
     Ok(amount)
+}
+
+fn settle_wednesday_claim(
+    transaction: &Transaction<'_>,
+    guild_id: i64,
+    pending_match_id: i64,
+) -> Result<i64, rusqlite::Error> {
+    let amount = transaction
+        .query_row(
+            "SELECT amount FROM wednesday_pool_claims
+              WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
+            params![guild_id, pending_match_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+        .max(0);
+    if amount > 0 {
+        transaction.execute(
+            "UPDATE wednesday_pool_claims SET settled = 1
+              WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
+            params![guild_id, pending_match_id],
+        )?;
+    }
+    Ok(amount)
+}
+
+fn release_wednesday_claim(
+    transaction: &Transaction<'_>,
+    guild_id: i64,
+    pending_match_id: i64,
+) -> Result<i64, rusqlite::Error> {
+    let claim = transaction
+        .query_row(
+            "SELECT amount FROM wednesday_pool_claims
+              WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
+            params![guild_id, pending_match_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let Some(amount) = claim else {
+        return Ok(0);
+    };
+    transaction.execute(
+        "DELETE FROM wednesday_pool_claims
+          WHERE guild_id = ?1 AND pending_match_id = ?2",
+        params![guild_id, pending_match_id],
+    )?;
+    Ok(amount.max(0))
 }
 
 fn credit_fund(

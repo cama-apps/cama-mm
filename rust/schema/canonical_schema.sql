@@ -1779,6 +1779,19 @@ CREATE TABLE vanity_tax_exemptions (
                 PRIMARY KEY (guild_id, discord_id)
             );
 
+-- table: wednesday_pool_claims
+CREATE TABLE wednesday_pool_claims (
+                guild_id INTEGER NOT NULL DEFAULT 0,
+                lobby_kind TEXT NOT NULL CHECK(lobby_kind IN ('open', 'lowskill')),
+                game_date TEXT NOT NULL,
+                pending_match_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL CHECK(amount >= 0),
+                settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0, 1)),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (guild_id, lobby_kind, game_date),
+                UNIQUE (guild_id, pending_match_id)
+            );
+
 -- table: wheel_spins
 CREATE TABLE wheel_spins (
                 spin_id INTEGER PRIMARY KEY AUTOINCREMENT,

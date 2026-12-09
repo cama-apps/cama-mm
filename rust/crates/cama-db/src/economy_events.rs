@@ -465,10 +465,12 @@ impl EconomyEventRepository {
                         CASE WHEN json_valid(pm.payload) THEN
                           MAX(0,CAST(COALESCE(json_extract(pm.payload,'$.first_game_pool_reserved'),0) AS INTEGER))
                         ELSE 0 END AS daily,
-                        COALESCE(c.amount,0) AS claimed
+                        COALESCE(c.amount,0) + COALESCE(w.amount,0) AS claimed
                  FROM pending_matches pm
                  LEFT JOIN first_game_pool_claims c
                    ON c.guild_id=pm.guild_id AND c.pending_match_id=pm.pending_match_id AND c.settled=0
+                 LEFT JOIN wednesday_pool_claims w
+                   ON w.guild_id=pm.guild_id AND w.pending_match_id=pm.pending_match_id AND w.settled=0
                  WHERE pm.guild_id=:gid
              ), dota_seed AS (
                  -- A claim may precede the payload or survive only in the payload.
@@ -2707,6 +2709,9 @@ mod tests {
         CREATE TABLE pending_matches (guild_id INTEGER,pending_match_id INTEGER,payload TEXT,
             PRIMARY KEY(guild_id,pending_match_id));
         CREATE TABLE first_game_pool_claims (
+            guild_id INTEGER,pending_match_id INTEGER,amount INTEGER,settled INTEGER
+        );
+        CREATE TABLE wednesday_pool_claims (
             guild_id INTEGER,pending_match_id INTEGER,amount INTEGER,settled INTEGER
         );
         CREATE TABLE predictions (guild_id INTEGER,status TEXT,lp_pnl INTEGER);

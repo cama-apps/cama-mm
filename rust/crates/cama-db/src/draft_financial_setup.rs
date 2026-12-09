@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::dota_bet_seed_repository::FIRST_GAME_POOL_DAILY_BONUS;
+use crate::dota_bet_seed_repository::{FIRST_GAME_POOL_DAILY_BONUS, WEDNESDAY_MATCH_POOL_BONUS};
 
 /// Schema nested inside Draft finalization plan v2.
 pub const DRAFT_FINANCIAL_SETUP_PLAN_VERSION: u64 = 1;
@@ -667,13 +667,36 @@ impl Planner<'_, '_> {
         } else {
             0
         };
+        let is_wednesday = cama_domain::game_date::is_wednesday_date(&self.policy.game_date)
+            .map_err(|error| DraftFinancialSetupError::InvalidPolicy(error.to_string()))?;
+        let wednesday_claimed = if pool_mode && is_wednesday {
+            self.transaction
+                .query_row(
+                    "SELECT 1 FROM wednesday_pool_claims
+                     WHERE guild_id=?1 AND lobby_kind=?2 AND game_date=?3",
+                    params![self.guild_id, self.lobby_kind, self.policy.game_date],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+        } else {
+            false
+        };
+        let wednesday_reserved = if pool_mode && is_wednesday && !wednesday_claimed {
+            WEDNESDAY_MATCH_POOL_BONUS
+        } else {
+            0
+        };
+        let total_first_game_reserved = first_game_reserved
+            .checked_add(wednesday_reserved)
+            .ok_or(DraftFinancialSetupError::Overflow)?;
         let regular_reserved = if funding.after.queued > 0 {
             funding.after.queued
         } else {
             self.policy.seed_max_amount.min(funding.after.total).max(0)
         };
         let reserved = regular_reserved
-            .checked_add(first_game_reserved)
+            .checked_add(total_first_game_reserved)
             .ok_or(DraftFinancialSetupError::Overflow)?;
         let (radiant, dire, bonus) = if self.policy.betting_mode == "pool" {
             (reserved.saturating_add(1) / 2, reserved / 2, 0)
@@ -696,8 +719,10 @@ impl Planner<'_, '_> {
                 "expected_fund_before": fund.to_json(),
                 "funding_steps": funding.steps,
                 "expected_date_claimed": date_claimed,
+                "expected_wednesday_claimed": wednesday_claimed,
                 "regular_reserved": regular_reserved,
                 "first_game_reserved": first_game_reserved,
+                "wednesday_reserved": wednesday_reserved,
                 "reserved": reserved,
                 "radiant": radiant,
                 "dire": dire,

@@ -770,6 +770,79 @@ fn apply_seed(
         ));
     }
 
+    let expected_wednesday_claimed = match intended.get("expected_wednesday_claimed") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid("seed expected_wednesday_claimed is invalid"))?,
+        None => false,
+    };
+    let wednesday_reserved = if intended.contains_key("wednesday_reserved") {
+        integer(&intended, "wednesday_reserved")?
+    } else {
+        0
+    };
+    let is_wednesday = cama_domain::game_date::is_wednesday_date(game_date)
+        .map_err(|error| invalid(&error.to_string()))?;
+    let wednesday_claimed = if pool_mode && is_wednesday {
+        transaction
+            .query_row(
+                "SELECT 1 FROM wednesday_pool_claims
+                  WHERE guild_id=?1 AND lobby_kind=?2 AND game_date=?3",
+                params![identity.guild_id, lobby_kind, game_date],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+    } else {
+        false
+    };
+    if pool_mode
+        && is_wednesday
+        && intended.contains_key("expected_wednesday_claimed")
+        && wednesday_claimed != expected_wednesday_claimed
+    {
+        return conflict(
+            identity.completion_key,
+            "wednesday pool claim changed after financial planning",
+        );
+    }
+    if !pool_mode && (expected_wednesday_claimed || wednesday_reserved != 0) {
+        return Err(invalid("house-mode seed cannot claim a wednesday pool"));
+    }
+    if transaction
+        .query_row(
+            "SELECT 1 FROM wednesday_pool_claims
+              WHERE guild_id=?1 AND pending_match_id=?2",
+            params![identity.guild_id, identity.pending_match_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+    {
+        return conflict(
+            identity.completion_key,
+            "pending match already has a wednesday claim",
+        );
+    }
+    if pool_mode && is_wednesday && !expected_wednesday_claimed && wednesday_reserved > 0 {
+        transaction.execute(
+            "INSERT INTO wednesday_pool_claims(
+                 guild_id,lobby_kind,game_date,pending_match_id,amount
+             ) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                identity.guild_id,
+                lobby_kind,
+                game_date,
+                identity.pending_match_id,
+                wednesday_reserved
+            ],
+        )?;
+    } else if wednesday_reserved != 0 {
+        return Err(invalid(
+            "seed wednesday_reserved is nonzero without a new wednesday claim",
+        ));
+    }
+
     let regular_reserved = integer(&intended, "regular_reserved")?;
     let seed_max_amount = integer(&intended, "seed_max_amount")?;
     let current = read_fund(transaction, identity.guild_id)?.unwrap_or_default();
@@ -818,13 +891,16 @@ fn apply_seed(
         }
     }
 
+    let total_first_game_reserved = first_game_reserved
+        .checked_add(wednesday_reserved)
+        .ok_or_else(|| invalid("seed first-game reservation overflowed"))?;
     let reserved = integer(&intended, "reserved")?;
     let radiant = integer(&intended, "radiant")?;
     let dire = integer(&intended, "dire")?;
     let bonus = integer(&intended, "bonus")?;
     if reserved
         != regular_reserved
-            .checked_add(first_game_reserved)
+            .checked_add(total_first_game_reserved)
             .ok_or_else(|| invalid("seed reservation overflowed"))?
         || reserved != radiant.saturating_add(dire).saturating_add(bonus)
     {
@@ -871,7 +947,7 @@ fn apply_seed(
                 radiant,
                 dire,
                 bonus,
-                first_game_reserved,
+                total_first_game_reserved,
                 identity.guild_id,
                 identity.pending_match_id
             ],
