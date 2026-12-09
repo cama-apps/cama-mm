@@ -782,7 +782,7 @@ fn apply_seed(
         0
     };
     let is_wednesday = cama_domain::game_date::is_wednesday_date(game_date)
-        .map_err(|error| invalid(&error.to_string()))?;
+        .map_err(|error| invalid(error.to_string()))?;
     let wednesday_claimed = if pool_mode && is_wednesday {
         transaction
             .query_row(
