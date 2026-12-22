@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use futures_util::StreamExt;
 
-use crate::registration::InteractionResponse;
+use crate::registration::{InteractionAllowedMentions, InteractionResponse};
 
 pub type DiscordGuildMemberRenderNames = BTreeMap<u64, String>;
 
@@ -224,6 +224,13 @@ pub trait GuildPlayerNameResolver: Send + Sync {
         player_ids: &[i64],
     ) -> Result<GuildPlayerNameDirectory, String>;
 
+    /// One player's name from the cached directory.
+    fn player_name(&self, guild_id: i64, player_id: i64) -> String {
+        self.names_for_guild(guild_id, &[player_id])
+            .unwrap_or_default()
+            .resolve(player_id)
+    }
+
     /// Names for async rendering paths. Resolvers backed by a live transport
     /// also fetch members missing from the cache; the default is the cached
     /// directory, and a failed lookup yields no names rather than an ID.
@@ -296,9 +303,7 @@ impl GuildPlayerNameResolver for DiscordGuildPlayerNameResolver {
 pub struct GuildCacheNeonNames(pub Arc<dyn GuildPlayerNameResolver>);
 
 impl cama_app::neon_degen::NeonPlayerNames for GuildCacheNeonNames {
-    fn cached_display_name(&self, guild_id: Option<u64>, discord_id: u64) -> Option<String> {
-        let guild_id = i64::try_from(guild_id?).ok()?;
-        let discord_id = i64::try_from(discord_id).ok()?;
+    fn cached_display_name(&self, guild_id: i64, discord_id: i64) -> Option<String> {
         self.0
             .names_for_guild(guild_id, &[discord_id])
             .ok()?
@@ -307,17 +312,8 @@ impl cama_app::neon_degen::NeonPlayerNames for GuildCacheNeonNames {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DiscordAllowedMentions {
-    /// Preserve Discord's normal parse policy for deliberately public copy.
-    Default,
-    None,
-    Users(BTreeSet<u64>),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscordMessage {
     pub response: InteractionResponse,
-    pub allowed_mentions: DiscordAllowedMentions,
     pub content_mode: DiscordMessageContentMode,
     /// Suppress push and desktop notifications on creation while retaining
     /// explicitly allowed mentions. Discord may still show a mention badge.
@@ -336,31 +332,31 @@ pub enum DiscordMessageContentMode {
 }
 
 impl DiscordMessage {
+    /// Send with Discord's normal mention parsing, for deliberately public copy.
     #[must_use]
     pub fn default_mentions(response: InteractionResponse) -> Self {
-        Self {
-            response,
-            allowed_mentions: DiscordAllowedMentions::Default,
-            content_mode: DiscordMessageContentMode::Replace,
-            suppress_notifications: false,
-        }
+        Self::with_mentions(response, InteractionAllowedMentions::Default)
     }
 
+    /// Send without pinging anyone.
     #[must_use]
     pub fn silent(response: InteractionResponse) -> Self {
-        Self {
-            response,
-            allowed_mentions: DiscordAllowedMentions::None,
-            content_mode: DiscordMessageContentMode::Replace,
-            suppress_notifications: false,
-        }
+        Self::with_mentions(response, InteractionAllowedMentions::None)
     }
 
+    /// Send pinging only `users`.
     #[must_use]
     pub fn mentioning(response: InteractionResponse, users: BTreeSet<u64>) -> Self {
+        Self::with_mentions(response, InteractionAllowedMentions::Users(users))
+    }
+
+    fn with_mentions(
+        mut response: InteractionResponse,
+        allowed_mentions: InteractionAllowedMentions,
+    ) -> Self {
+        response.allowed_mentions = allowed_mentions;
         Self {
             response,
-            allowed_mentions: DiscordAllowedMentions::Users(users),
             content_mode: DiscordMessageContentMode::Replace,
             suppress_notifications: false,
         }
@@ -418,14 +414,6 @@ impl DiscordEmoji {
 pub struct DiscordMessageSnapshot {
     pub receipt: DiscordMessageReceipt,
     pub reactions: Vec<DiscordEmoji>,
-}
-
-/// Identity needed to clean up only messages authored by this bot without
-/// disturbing pins owned by guild members or sibling applications.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DiscordPinnedMessage {
-    pub message_id: u64,
-    pub author_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -741,12 +729,6 @@ pub trait DiscordTransport: Send + Sync {
         name: &str,
     ) -> Result<u64, String>;
 
-    /// Add one user to an existing public or private thread without posting a
-    /// mention solely to subscribe them.
-    async fn add_thread_member(&self, _thread_id: u64, _member_id: u64) -> Result<(), String> {
-        Err("Discord transport does not support thread membership".to_owned())
-    }
-
     /// Create a private thread and add the requested users to it.
     ///
     /// The default is an explicit failure.  Private Mafia conversations must
@@ -868,13 +850,6 @@ pub trait DiscordTransport: Send + Sync {
     ) -> Result<(), String>;
 
     async fn unpin_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
-
-    /// List the messages currently pinned in a channel. Older transports that
-    /// do not expose pin enumeration remain source-compatible and behave like
-    /// a channel without a `pins` operation in the Python helper.
-    async fn pinned_messages(&self, _channel_id: u64) -> Result<Vec<DiscordPinnedMessage>, String> {
-        Ok(Vec::new())
-    }
 
     async fn send_direct_message(
         &self,

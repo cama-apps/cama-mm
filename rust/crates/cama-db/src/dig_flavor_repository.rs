@@ -13,6 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::{balances, sql};
 use cama_domain::formatting::truncate_utf8_bytes;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -181,13 +183,6 @@ pub struct DigFlavorGathered {
     pub names: BTreeMap<i64, String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DigSplashGathered {
-    pub digger_name: Option<String>,
-    pub digger_depth: i64,
-    pub names: BTreeMap<i64, String>,
-}
-
 #[derive(Clone, Debug)]
 pub struct DigFlavorRepository {
     path: PathBuf,
@@ -213,15 +208,7 @@ impl DigFlavorRepository {
     ) -> Result<DigFlavorGathered, DigFlavorRepositoryError> {
         let connection = self.connection()?;
         let tunnel = load_tunnel(&connection, discord_id, guild_id)?;
-        let balance = connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, guild_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let balance = balances::player_balance(&connection, discord_id, guild_id)?.unwrap_or(0);
         let social_rows = query_actions(
             &connection,
             discord_id,
@@ -272,36 +259,6 @@ impl DigFlavorRepository {
             social_actions: social_rows,
             recent_actions: recent_rows,
             player_rank,
-            names,
-        })
-    }
-
-    /// Minimal splash projection: one tunnel depth query and one guild-scoped
-    /// display-name query. It deliberately does not load balances,
-    /// action history, rank, or DM context.
-    pub fn gather_splash(
-        &self,
-        digger_id: i64,
-        guild_id: i64,
-        victim_ids: &[i64],
-    ) -> Result<DigSplashGathered, DigFlavorRepositoryError> {
-        let connection = self.connection()?;
-        let depth = connection
-            .query_row(
-                "SELECT COALESCE(depth, 0) FROM tunnels
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![digger_id, guild_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let mut ids = Vec::with_capacity(victim_ids.len() + 1);
-        ids.push(digger_id);
-        ids.extend(victim_ids.iter().copied());
-        let names = load_names(&connection, guild_id, &ids)?;
-        Ok(DigSplashGathered {
-            digger_name: names.get(&digger_id).cloned(),
-            digger_depth: depth,
             names,
         })
     }
@@ -449,21 +406,15 @@ impl DigFlavorRepository {
             return Ok(existing);
         }
 
-        let balance_before = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![actor_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .ok_or(DigFlavorRepositoryError::PlayerNotFound {
+        let balance_before = balances::player_balance(&transaction, actor_id, guild_id)?.ok_or(
+            DigFlavorRepositoryError::PlayerNotFound {
                 discord_id: actor_id,
                 guild_id,
-            })?;
+            },
+        )?;
         let delta = receipt.bonus_delta;
         if receipt.state == DigFlavorReceiptState::Applied && delta != 0 {
-            install_ledger_context(&transaction, actor_id, receipt.source_action_id, delta)?;
+            flavor_bonus_ledger(actor_id, receipt.source_action_id, delta).set(&transaction)?;
             let update_result = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -483,7 +434,7 @@ impl DigFlavorRepository {
                 });
             }
             if delta < 0 {
-                cama_db_core::credit_nonprofit(
+                balances::credit_nonprofit(
                     &transaction,
                     guild_id,
                     delta
@@ -491,7 +442,7 @@ impl DigFlavorRepository {
                         .ok_or(DigFlavorRepositoryError::ChargeOverflow)?,
                 )?;
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
 
         if let Some(memory_update) = receipt.memory_update.as_deref() {
@@ -608,19 +559,13 @@ impl DigFlavorRepository {
                 delta: existing_delta,
             });
         }
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .ok_or(DigFlavorRepositoryError::PlayerNotFound {
+        let balance = balances::player_balance(&transaction, discord_id, guild_id)?.ok_or(
+            DigFlavorRepositoryError::PlayerNotFound {
                 discord_id,
                 guild_id,
-            })?;
-        install_ledger_context(&transaction, discord_id, action_id, delta)?;
+            },
+        )?;
+        flavor_bonus_ledger(discord_id, action_id, delta).set(&transaction)?;
         let update_result = transaction.execute(
             "UPDATE players
              SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -640,7 +585,7 @@ impl DigFlavorRepository {
             });
         }
         if delta < 0 {
-            cama_db_core::credit_nonprofit(
+            balances::credit_nonprofit(
                 &transaction,
                 guild_id,
                 delta
@@ -648,7 +593,7 @@ impl DigFlavorRepository {
                     .ok_or(DigFlavorRepositoryError::ChargeOverflow)?,
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         let detail = serde_json::to_string(&json!({
             "source_action_id": action_id,
             "delta": delta,
@@ -877,9 +822,7 @@ fn load_names(
         return Ok(BTreeMap::new());
     }
     let ids = ids.iter().copied().collect::<BTreeSet<_>>();
-    let placeholders = std::iter::repeat_n("?", ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = sql::placeholders(ids.len());
     let sql = format!(
         "SELECT discord_id,discord_username FROM players
          WHERE guild_id=?1 AND discord_id IN ({placeholders})"
@@ -1130,32 +1073,11 @@ fn flavor_bonus_marker_delta(
     Ok(receipt.map(|receipt| receipt.bonus_delta))
 }
 
-fn install_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    source_action_id: i64,
-    delta: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context(
-           id,source,actor_id,related_type,related_id,reason,metadata
-         ) VALUES(1,?1,?2,?3,?4,?5,?6)",
-        params![
-            FLAVOR_BONUS_SOURCE,
-            actor_id,
-            "dig_flavor_bonus",
-            source_action_id.to_string(),
-            "Dig flavor bonus",
-            json!({"source_action_id": source_action_id, "delta": delta}).to_string(),
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
+fn flavor_bonus_ledger(actor_id: i64, source_action_id: i64, delta: i64) -> LedgerContext<'static> {
+    LedgerContext::new(FLAVOR_BONUS_SOURCE, "Dig flavor bonus")
+        .actor(actor_id)
+        .related("dig_flavor_bonus", source_action_id)
+        .metadata(json!({"source_action_id": source_action_id, "delta": delta}).to_string())
 }
 
 #[cfg(test)]

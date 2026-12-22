@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_db::{
     audit_database,
@@ -135,34 +136,31 @@ impl SqliteDatabaseInitializer {
         Self { migration_settings }
     }
 
-    #[must_use]
-    pub const fn migration_settings(&self) -> &MigrationSettings {
-        &self.migration_settings
-    }
-
     /// Bring the SQLite schema to the version embedded in this binary and
     /// verify the canonical runtime storage contract before services are built.
     pub async fn initialize(&self, path: &Path) -> Result<DatabaseInitializationReport, String> {
         let path = path.to_path_buf();
         let settings = self.migration_settings.clone();
-        tokio::task::spawn_blocking(move || -> Result<DatabaseInitializationReport, String> {
-            let migration = initialize_or_migrate_with_settings(&path, &settings)
-                .map_err(|error| error.to_string())?;
-            let audit = audit_database(&path).map_err(|error| error.to_string())?;
-            if !audit.is_compatible() {
-                return Err(audit.issues().join("; "));
-            }
-            Ok(DatabaseInitializationReport {
-                path: audit.path,
-                applied_migrations: audit.applied_migration_count,
-                required_migrations: audit.required_migration_count,
-                newly_applied_migrations: migration.newly_applied.len(),
-                created_tables: migration.created_tables.len(),
-                rebuilt_tables: migration.rebuilt_tables.len(),
-            })
-        })
-        .await
-        .map_err(|error| format!("database initialization task failed: {error}"))?
+        offload(
+            "database initialization",
+            move || -> Result<DatabaseInitializationReport, String> {
+                let migration = initialize_or_migrate_with_settings(&path, &settings)
+                    .map_err(|error| error.to_string())?;
+                let audit = audit_database(&path).map_err(|error| error.to_string())?;
+                if !audit.is_compatible() {
+                    return Err(audit.issues().join("; "));
+                }
+                Ok(DatabaseInitializationReport {
+                    path: audit.path,
+                    applied_migrations: audit.applied_migration_count,
+                    required_migrations: audit.required_migration_count,
+                    newly_applied_migrations: migration.newly_applied.len(),
+                    created_tables: migration.created_tables.len(),
+                    rebuilt_tables: migration.rebuilt_tables.len(),
+                })
+            },
+        )
+        .await?
     }
 }
 

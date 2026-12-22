@@ -13,9 +13,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
+    ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
 };
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -74,14 +77,6 @@ impl DotaStreakRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -97,7 +92,7 @@ impl DotaStreakRepository {
         if discord_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let unique_ids = discord_ids.iter().copied().collect::<BTreeSet<_>>();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -168,16 +163,12 @@ impl DotaStreakRepository {
         if credits.iter().any(|credit| credit.bonus < 0) {
             return Err(DotaStreakRepositoryError::NegativeBonus);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let related_id = match_id.to_string();
-        let ledger = DeductionLedgerContext {
-            source: "match_streak",
-            related_type: Some("match"),
-            related_id: Some(match_id),
-            reason: "Dota streak match bonus",
-        };
+        let streak_ledger = LedgerContext::new("match_streak", "Dota streak match bonus")
+            .related("match", match_id);
         let mut outcomes = Vec::with_capacity(credits.len());
         for credit in credits {
             let already_applied = transaction
@@ -192,18 +183,13 @@ impl DotaStreakRepository {
                 .optional()?
                 .is_some();
             if already_applied {
-                let balance_after = transaction
-                    .query_row(
-                        "SELECT COALESCE(jopacoin_balance,0) FROM players
-                         WHERE discord_id=?1 AND guild_id=?2",
-                        params![credit.discord_id, guild_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(DotaStreakRepositoryError::MissingPlayer {
-                        discord_id: credit.discord_id,
-                        guild_id,
-                    })?;
+                let balance_after =
+                    balances::player_balance(&transaction, credit.discord_id, guild_id)?.ok_or(
+                        DotaStreakRepositoryError::MissingPlayer {
+                            discord_id: credit.discord_id,
+                            guild_id,
+                        },
+                    )?;
                 // The withheld shares landed with the original credit. The
                 // bankruptcy state may have moved since (a later win in the
                 // same settlement decrements it), so report what that credit
@@ -225,7 +211,13 @@ impl DotaStreakRepository {
                 continue;
             }
 
-            set_match_ledger_context(&transaction, *credit, match_id)?;
+            streak_ledger
+                .clone()
+                .metadata(format!(
+                    "{{\"streak_days\":{},\"bonus\":{}}}",
+                    credit.streak_days, credit.bonus
+                ))
+                .set(&transaction)?;
             let balance_after = transaction
                 .query_row(
                     "UPDATE players
@@ -241,14 +233,14 @@ impl DotaStreakRepository {
                     discord_id: credit.discord_id,
                     guild_id,
                 })?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             let deductions = withhold_streak_deductions(
                 &transaction,
                 guild_id,
                 credit.discord_id,
                 credit.bonus,
                 policy,
-                &ledger,
+                &streak_ledger,
             )?;
             outcomes.push(CreditedDotaStreak {
                 discord_id: credit.discord_id,
@@ -270,7 +262,7 @@ fn withhold_streak_deductions(
     discord_id: i64,
     bonus: i64,
     policy: &ProfitDeductionPolicy<'_>,
-    ledger: &DeductionLedgerContext<'_>,
+    ledger: &LedgerContext<'_>,
 ) -> Result<ProfitDeductions, DotaStreakRepositoryError> {
     withhold_profit_deductions(transaction, guild_id, discord_id, bonus, policy, ledger)?.ok_or(
         DotaStreakRepositoryError::MissingPlayer {
@@ -305,31 +297,6 @@ fn recover_match_streak_withholding(
         params![guild_id, discord_id, related_id, bonus],
         |row| row.get(0),
     )
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
-}
-
-fn set_match_ledger_context(
-    transaction: &Transaction<'_>,
-    credit: DotaStreakCredit,
-    match_id: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    let metadata = format!(
-        "{{\"streak_days\":{},\"bonus\":{}}}",
-        credit.streak_days, credit.bonus
-    );
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,'match_streak',NULL,'match',?1,
-                 'Dota streak match bonus',?2)",
-        params![match_id.to_string(), metadata],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

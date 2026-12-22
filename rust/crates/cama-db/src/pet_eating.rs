@@ -9,12 +9,16 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::LedgerContext;
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, ProfitDeductions, compute_profit_deductions,
-    debit_profit_deductions, penalty_games_remaining,
+    ProfitDeductionPolicy, ProfitDeductions, compute_profit_deductions, debit_profit_deductions,
+    penalty_games_remaining,
 };
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{ADULT_AGE_SECONDS, Pet};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::json;
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -55,8 +59,6 @@ pub enum PetEatingRepositoryError {
     PetRepository(#[from] PetRepositoryError),
     #[error("pet-eating SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("pet-eating profit deduction roster lookup failed: {0}")]
-    DeductionRoster(String),
 }
 
 impl PetEatingRepositoryError {
@@ -67,8 +69,7 @@ impl PetEatingRepositoryError {
             Self::ArithmeticOutOfRange
             | Self::CommittedPetMissing(_)
             | Self::PetRepository(_)
-            | Self::Sqlite(_)
-            | Self::DeductionRoster(_) => None,
+            | Self::Sqlite(_) => None,
         }
     }
 }
@@ -125,14 +126,6 @@ impl PetEatingRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -147,16 +140,6 @@ impl PetEatingRepository {
             .map_err(Into::into)
     }
 
-    pub fn get_pet_by_id(
-        &self,
-        pet_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Pet>, PetEatingRepositoryError> {
-        PetRepository::new(&self.path)
-            .get_pet_by_id(pet_id, guild_id)
-            .map_err(Into::into)
-    }
-
     pub fn has_open_brawl(
         &self,
         discord_id: i64,
@@ -164,18 +147,12 @@ impl PetEatingRepository {
         now: i64,
     ) -> Result<bool, PetEatingRepositoryError> {
         let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT 1 FROM pet_brawls
-                  WHERE guild_id = ?1
-                    AND (status = 'active' OR (status = 'pending' AND expires_at > ?2))
-                    AND (challenger_id = ?3 OR recipient_id = ?3)
-                  LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), now, discord_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        Ok(open_brawl_exists(
+            &connection,
+            normalize_guild_id(guild_id),
+            discord_id,
+            now,
+        )?)
     }
 
     pub fn eat_adult_pet_atomic(
@@ -183,7 +160,7 @@ impl PetEatingRepository {
         request: EatAdultPetRequest,
         policy: &ProfitDeductionPolicy<'_>,
     ) -> Result<EatAdultPetOutcome, PetEatingRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let adult_cutoff = request
             .now
             .checked_sub(ADULT_AGE_SECONDS)
@@ -191,19 +168,7 @@ impl PetEatingRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let in_brawl = transaction
-            .query_row(
-                "SELECT 1 FROM pet_brawls
-                  WHERE guild_id = ?1
-                    AND (status = 'active' OR (status = 'pending' AND expires_at > ?2))
-                    AND (challenger_id = ?3 OR recipient_id = ?3)
-                  LIMIT 1",
-                params![guild_id, request.now, request.discord_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if in_brawl {
+        if open_brawl_exists(&transaction, guild_id, request.discord_id, request.now)? {
             return Err(PetEatingFailure::InBrawl.into());
         }
 
@@ -265,14 +230,7 @@ impl PetEatingRepository {
             params![request.pet_id, guild_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![request.discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
+        let balance = balances::player_balance(&transaction, request.discord_id, guild_id)?
             .ok_or(PetEatingFailure::PlayerNotFound)?;
         let existing_penalty = penalty_games_remaining(&transaction, guild_id, request.discord_id)?;
         // Withhold against the sentence outstanding before this meal so the
@@ -291,41 +249,32 @@ impl PetEatingRepository {
         let penalty_games_remaining = existing_penalty
             .checked_add(request.penalty_games)
             .ok_or(PetEatingRepositoryError::ArithmeticOutOfRange)?;
-        let metadata = format!(
-            "{{\"pet_id\": {}, \"species\": {}, \"reward\": {}, \
-             \"penalty_games\": {}, \"penalty_games_remaining\": {}, \
-             \"bankruptcy_penalty\": {}, \"vanity_tax\": {}, \"low_priority_tax\": {}}}",
-            request.pet_id,
-            json_string(&species),
-            request.reward,
-            request.penalty_games,
-            penalty_games_remaining,
-            deductions.bankruptcy_penalty,
-            deductions.vanity_tax,
-            deductions.low_priority_tax,
-        );
-        transaction.execute("DELETE FROM economy_ledger_context", [])?;
-        transaction.execute(
-            "INSERT INTO economy_ledger_context (
-                 id, source, actor_id, related_type, related_id, reason, metadata
-             ) VALUES (1, 'pet', ?1, 'pet_eating', ?2, ?3, ?4)",
-            params![
-                request.discord_id,
-                request.pet_id.to_string(),
-                format!("ate pet {pet_name}"),
-                metadata,
-            ],
-        )?;
-        let credited = transaction.execute(
-            "UPDATE players
+        let metadata = json!({
+            "pet_id": request.pet_id,
+            "species": species,
+            "reward": request.reward,
+            "penalty_games": request.penalty_games,
+            "penalty_games_remaining": penalty_games_remaining,
+            "bankruptcy_penalty": deductions.bankruptcy_penalty,
+            "vanity_tax": deductions.vanity_tax,
+            "low_priority_tax": deductions.low_priority_tax,
+        })
+        .to_string();
+        let meal = LedgerContext::new("pet", format!("ate pet {pet_name}"))
+            .related("pet_eating", request.pet_id);
+        let credited = meal
+            .clone()
+            .actor(request.discord_id)
+            .metadata(metadata)
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players
                 SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
                     updated_at = CURRENT_TIMESTAMP
               WHERE discord_id = ?2 AND guild_id = ?3",
-            params![request.reward, request.discord_id, guild_id],
-        );
-        let cleared = transaction.execute("DELETE FROM economy_ledger_context", []);
-        let credited = credited?;
-        cleared?;
+                    params![request.reward, request.discord_id, guild_id],
+                )
+            })?;
         if credited != 1 {
             return Err(PetEatingFailure::PlayerNotFound.into());
         }
@@ -335,12 +284,7 @@ impl PetEatingRepository {
                 guild_id,
                 request.discord_id,
                 deductions,
-                &DeductionLedgerContext {
-                    source: "pet",
-                    related_type: Some("pet_eating"),
-                    related_id: Some(request.pet_id),
-                    reason: &format!("ate pet {pet_name}"),
-                },
+                &meal,
             )?
         {
             return Err(PetEatingFailure::PlayerNotFound.into());
@@ -399,7 +343,7 @@ impl PetEatingRepository {
                     AND source = 'pet' AND related_type = 'pet_eating'
                     AND related_id = ?2 AND delta > 0
                   ORDER BY ledger_id DESC LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), pet_id.to_string()],
+                params![normalize_guild_id(guild_id), pet_id.to_string()],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -435,71 +379,27 @@ impl PetEatingRepository {
             },
         ))
     }
-
-    pub fn recent_dead_species(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<String>, PetEatingRepositoryError> {
-        if limit <= 0 {
-            return Ok(Vec::new());
-        }
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT species FROM pets
-              WHERE discord_id = ?1 AND guild_id = ?2 AND died_at IS NOT NULL
-                AND COALESCE(death_cause, '') NOT IN ('sacrifice', 'eaten')
-              ORDER BY adopted_at DESC LIMIT ?3",
-        )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id), limit],
-            |row| row.get::<_, String>(0),
-        )?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    #[cfg(test)]
-    pub fn find_unannounced_evolution_refs(
-        &self,
-        limit: i64,
-    ) -> Result<Vec<(i64, i64)>, PetEatingRepositoryError> {
-        if limit <= 0 {
-            return Ok(Vec::new());
-        }
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT pet_id, guild_id FROM pets
-              WHERE evolved_at IS NOT NULL AND evolution_announced_at IS NULL
-              ORDER BY evolved_at, pet_id LIMIT ?1",
-        )?;
-        let rows = statement.query_map([limit], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
 }
 
-fn json_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\u{08}' => escaped.push_str("\\b"),
-            '\u{0c}' => escaped.push_str("\\f"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            character if character < ' ' => {
-                escaped.push_str(&format!("\\u{:04x}", u32::from(character)));
-            }
-            character => escaped.push(character),
-        }
-    }
-    escaped.push('"');
-    escaped
+/// Whether the player is in an active brawl or an unexpired challenge.
+fn open_brawl_exists(
+    connection: &Connection,
+    guild_id: i64,
+    discord_id: i64,
+    now: i64,
+) -> Result<bool, rusqlite::Error> {
+    connection
+        .query_row(
+            "SELECT 1 FROM pet_brawls
+              WHERE guild_id = ?1
+                AND (status = 'active' OR (status = 'pending' AND expires_at > ?2))
+                AND (challenger_id = ?3 OR recipient_id = ?3)
+              LIMIT 1",
+            params![guild_id, now, discord_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
 }
 
 #[cfg(test)]

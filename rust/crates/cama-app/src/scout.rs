@@ -1,23 +1,22 @@
 //! Adapter-neutral Scout aggregation and Discord presentation policy.
 //!
 //! This module owns no gateway connection and starts no Discord client. The
-//! The native production renderer lives in [`media`] and preserves the same
-//! mobile report layout without requiring Python or Pillow at runtime.
+//! report renderer lives in [`media`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use cama_db::scout_repository::ScoutDataPort;
+use cama_db::scout_repository::{ScoutDataPort, mode_or_default};
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
-
-use crate::embeds::LobbyKind;
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
+use cama_domain::guild::unique_ids;
 
 #[path = "scout/media.rs"]
 pub mod media;
 
 pub const EMBED_FIELD_LIMIT: usize = 1_024;
-pub const AMBIGUOUS_LOBBY_MESSAGE: &str = "❓ You're queued in both 🍽️ All You Can Feed and 🧀 Whine & Cheese — add the `lobby` option to pick one.";
 pub const NO_PLAYERS_MESSAGE: &str =
     "No players found. Use `@mentions` or specify a `team` (radiant/dire) during an active match.";
+pub const NO_HERO_DATA_MESSAGE: &str = "No enriched match data found for these players. Matches need to be enriched with `/enrich match` or `/enrich discover` first.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScoutHero {
@@ -116,39 +115,11 @@ impl<P: ScoutDataPort> ScoutService<P> {
     }
 }
 
-fn mode_or_default(values: &[i64], default: i64) -> i64 {
-    let mut counts = BTreeMap::new();
-    for value in values {
-        *counts.entry(*value).or_insert(0_usize) += 1;
-    }
-    counts
-        .into_iter()
-        .max_by(|(left_value, left_count), (right_value, right_count)| {
-            left_count
-                .cmp(right_count)
-                .then_with(|| right_value.cmp(left_value))
-        })
-        .map_or(default, |(value, _)| value)
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScoutReportInput {
     pub scout_data: ScoutData,
     pub player_names: Vec<String>,
     pub title: String,
-}
-
-pub trait ScoutImageRenderer {
-    type Error;
-
-    fn render(&self, report: &ScoutReportInput) -> Result<Vec<u8>, Self::Error>;
-}
-
-pub fn draw_scout_report<R: ScoutImageRenderer>(
-    renderer: &R,
-    report: &ScoutReportInput,
-) -> Result<Vec<u8>, R::Error> {
-    renderer.render(report)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -205,23 +176,15 @@ fn split_context(teams: &Teams, label: &str, filtered_prefix: &str) -> Option<Te
 
 pub fn resolve_team_context(
     sources: &ContextSources,
-    has_invoking_user: bool,
     explicit_lobby: Option<LobbyKind>,
 ) -> Result<TeamContext, ContextError> {
-    let candidate_kinds = if let Some(kind) = explicit_lobby {
-        vec![kind]
-    } else if has_invoking_user {
-        sources.invoking_user_lobbies.clone()
-    } else {
-        Vec::new()
-    };
+    let candidate_kinds =
+        explicit_lobby.map_or_else(|| sources.invoking_user_lobbies.clone(), |kind| vec![kind]);
 
-    let first_pending = if has_invoking_user {
-        sources.invoking_pending_match.as_ref()
-    } else {
-        sources.guild_pending_match.as_ref()
-    };
-    if let Some(context) = first_pending.and_then(|teams| split_context(teams, "Active Match", ""))
+    if let Some(context) = sources
+        .invoking_pending_match
+        .as_ref()
+        .and_then(|teams| split_context(teams, "Active Match", ""))
     {
         return Ok(context);
     }
@@ -277,11 +240,10 @@ pub enum TeamFilter {
 
 pub fn resolve_player_context(
     sources: &ContextSources,
-    has_invoking_user: bool,
     team_filter: Option<TeamFilter>,
     explicit_lobby: Option<LobbyKind>,
 ) -> Result<(Vec<i64>, Option<String>), ContextError> {
-    let context = resolve_team_context(sources, has_invoking_user, explicit_lobby)?;
+    let context = resolve_team_context(sources, explicit_lobby)?;
     if context.flat.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -441,24 +403,17 @@ pub enum ReportOutcome {
 
 pub struct ReportRequest<'a> {
     pub sources: &'a ContextSources,
-    pub has_invoking_user: bool,
     pub mentions: Option<&'a str>,
     pub team_filter: Option<TeamFilter>,
     pub explicit_lobby: Option<LobbyKind>,
-    pub has_hero_data: bool,
 }
 
 #[must_use]
 pub fn plan_report(request: &ReportRequest<'_>) -> ReportOutcome {
     let mentioned = request.mentions.map(parse_mentions).unwrap_or_default();
-    let mentioned = stable_unique(&mentioned);
+    let mentioned = unique_ids(mentioned.iter().copied());
     let resolution = if mentioned.is_empty() {
-        resolve_player_context(
-            request.sources,
-            request.has_invoking_user,
-            request.team_filter,
-            request.explicit_lobby,
-        )
+        resolve_player_context(request.sources, request.team_filter, request.explicit_lobby)
     } else {
         let count = mentioned.len();
         Ok((
@@ -478,11 +433,6 @@ pub fn plan_report(request: &ReportRequest<'_>) -> ReportOutcome {
     if player_ids.is_empty() {
         return ReportOutcome::Message(NO_PLAYERS_MESSAGE.to_owned());
     }
-    if !request.has_hero_data {
-        return ReportOutcome::Message(
-            "No enriched match data found for these players. Matches need to be enriched with `/enrich match` or `/enrich discover` first.".to_owned(),
-        );
-    }
     ReportOutcome::Render(ReportPlan {
         player_ids,
         title: source_label.map_or_else(
@@ -500,7 +450,6 @@ pub enum LinksOutcome {
 
 pub struct LinksRequest<'a> {
     pub sources: &'a ContextSources,
-    pub has_invoking_user: bool,
     pub mentions: Option<&'a str>,
     pub team_filter: Option<TeamFilter>,
     pub explicit_lobby: Option<LobbyKind>,
@@ -514,7 +463,7 @@ pub struct LinksRequest<'a> {
 #[must_use]
 pub fn plan_links(request: &LinksRequest<'_>) -> LinksOutcome {
     let mentioned = request.mentions.map(parse_mentions).unwrap_or_default();
-    let mentioned = stable_unique(&mentioned);
+    let mentioned = unique_ids(mentioned.iter().copied());
 
     let mut radiant = Vec::new();
     let mut dire = Vec::new();
@@ -529,11 +478,7 @@ pub fn plan_links(request: &LinksRequest<'_>) -> LinksOutcome {
             if count == 1 { "" } else { "s" }
         ));
     } else {
-        let context = match resolve_team_context(
-            request.sources,
-            request.has_invoking_user,
-            request.explicit_lobby,
-        ) {
+        let context = match resolve_team_context(request.sources, request.explicit_lobby) {
             Ok(context) => context,
             Err(ContextError::AmbiguousLobby) => {
                 return LinksOutcome::Message(AMBIGUOUS_LOBBY_MESSAGE.to_owned());
@@ -603,17 +548,10 @@ pub fn plan_links(request: &LinksRequest<'_>) -> LinksOutcome {
     LinksOutcome::Embed(embed)
 }
 
-fn stable_unique(values: &[i64]) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    values
-        .iter()
-        .copied()
-        .filter(|value| seen.insert(*value))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use std::convert::Infallible;
 
     use cama_db::scout_repository::HeroStat;
@@ -780,57 +718,10 @@ mod tests {
         assert_eq!(result.heroes[0].bans, 1);
     }
 
-    struct PngRenderer;
-
-    impl ScoutImageRenderer for PngRenderer {
-        type Error = Infallible;
-
-        fn render(&self, _report: &ScoutReportInput) -> Result<Vec<u8>, Self::Error> {
-            Ok(b"\x89PNG\r\n\x1a\n".to_vec())
-        }
-    }
-
-    #[test]
-    fn test_draw_scout_report_empty_data() {
-        let report = ScoutReportInput {
-            scout_data: ScoutData {
-                player_count: 0,
-                total_matches: Some(0),
-                heroes: Vec::new(),
-            },
-            player_names: Vec::new(),
-            title: "Test Scout".to_owned(),
-        };
-        let result = draw_scout_report(&PngRenderer, &report).expect("render scout report");
-        assert!(result.starts_with(b"\x89PNG"));
-    }
-
-    #[test]
-    fn test_draw_scout_report_with_data() {
-        let report = ScoutReportInput {
-            scout_data: ScoutData {
-                player_count: 2,
-                total_matches: Some(15),
-                heroes: vec![ScoutHero {
-                    hero_id: 1,
-                    games: 10,
-                    wins: 7,
-                    losses: 3,
-                    bans: 2,
-                    primary_role: 1,
-                }],
-            },
-            player_names: vec!["Player1".to_owned(), "Player2".to_owned()],
-            title: "SCOUT: Radiant".to_owned(),
-        };
-        let result = draw_scout_report(&PngRenderer, &report).expect("render scout report");
-        assert!(result.starts_with(b"\x89PNG"));
-    }
-
     #[test]
     fn test_no_context_returns_empty() {
         let context =
-            resolve_team_context(&ContextSources::default(), false, None).expect("empty context");
+            resolve_team_context(&ContextSources::default(), None).expect("empty context");
         assert_eq!(context, TeamContext::default());
     }
 
@@ -840,7 +731,7 @@ mod tests {
             open_lobby: vec![5, 6, 7],
             ..ContextSources::default()
         };
-        let context = resolve_team_context(&sources, false, None).expect("lobby context");
+        let context = resolve_team_context(&sources, None).expect("lobby context");
         assert!(!context.split);
         assert_eq!(
             context.flat.into_iter().collect::<BTreeSet<_>>(),
@@ -853,26 +744,12 @@ mod tests {
     }
 
     #[test]
-    fn test_lobby_ignores_legacy_conditional_players() {
-        let sources = ContextSources {
-            open_lobby: vec![5, 6],
-            ..ContextSources::default()
-        };
-        let context = resolve_team_context(&sources, false, None).expect("lobby context");
-        assert_eq!(
-            context.flat.iter().copied().collect::<BTreeSet<_>>(),
-            BTreeSet::from([5, 6])
-        );
-        assert!(!context.flat.contains(&9));
-    }
-
-    #[test]
     fn test_pending_shuffle_splits_teams() {
         let sources = ContextSources {
-            guild_pending_match: Some(active_match(&[1, 2, 3], &[4, 5, 6])),
+            invoking_pending_match: Some(active_match(&[1, 2, 3], &[4, 5, 6])),
             ..ContextSources::default()
         };
-        let context = resolve_team_context(&sources, false, None).expect("match context");
+        let context = resolve_team_context(&sources, None).expect("match context");
         assert!(context.split);
         assert_eq!(context.radiant, [1, 2, 3]);
         assert_eq!(context.dire, [4, 5, 6]);
@@ -883,11 +760,11 @@ mod tests {
     #[test]
     fn test_pending_shuffle_takes_priority_over_lobby() {
         let sources = ContextSources {
-            guild_pending_match: Some(active_match(&[1, 2], &[3, 4])),
+            invoking_pending_match: Some(active_match(&[1, 2], &[3, 4])),
             open_lobby: vec![90, 91],
             ..ContextSources::default()
         };
-        let context = resolve_team_context(&sources, false, None).expect("match context");
+        let context = resolve_team_context(&sources, None).expect("match context");
         assert!(context.split);
         assert_eq!(context.flat, [1, 2, 3, 4]);
     }
@@ -901,7 +778,7 @@ mod tests {
             invoking_user_lobbies: vec![LobbyKind::LowSkill],
             ..ContextSources::default()
         };
-        let context = resolve_team_context(&sources, true, None).expect("invoker lobby");
+        let context = resolve_team_context(&sources, None).expect("invoker lobby");
         assert_eq!(
             context.flat.into_iter().collect::<BTreeSet<_>>(),
             BTreeSet::from([7, 8])
@@ -918,7 +795,7 @@ mod tests {
             guild_pending_match: Some(active_match(&[1, 2], &[3, 4])),
             ..ContextSources::default()
         };
-        let context = resolve_team_context(&sources, true, None).expect("guild match fallback");
+        let context = resolve_team_context(&sources, None).expect("guild match fallback");
         assert!(context.split);
         assert_eq!(context.radiant, [1, 2]);
         assert_eq!(context.dire, [3, 4]);
@@ -931,7 +808,7 @@ mod tests {
             invoking_pending_match: Some(active_match(&[7, 9], &[8, 10])),
             ..ContextSources::default()
         };
-        let context = resolve_team_context(&sources, true, None).expect("invoker match");
+        let context = resolve_team_context(&sources, None).expect("invoker match");
         assert_eq!(context.radiant, [7, 9]);
         assert_eq!(context.dire, [8, 10]);
         assert_eq!(context.source_label.as_deref(), Some("Active Match"));
@@ -940,11 +817,11 @@ mod tests {
     #[test]
     fn test_returns_flat_list_and_label() {
         let sources = ContextSources {
-            guild_pending_match: Some(active_match(&[1, 2], &[3, 4])),
+            invoking_pending_match: Some(active_match(&[1, 2], &[3, 4])),
             ..ContextSources::default()
         };
         assert_eq!(
-            resolve_player_context(&sources, false, None, None).expect("player context"),
+            resolve_player_context(&sources, None, None).expect("player context"),
             (vec![1, 2, 3, 4], Some("Active Match".to_owned()))
         );
     }
@@ -952,17 +829,16 @@ mod tests {
     #[test]
     fn test_team_filter_narrows_to_one_team() {
         let sources = ContextSources {
-            guild_pending_match: Some(active_match(&[1, 2], &[3, 4])),
+            invoking_pending_match: Some(active_match(&[1, 2], &[3, 4])),
             ..ContextSources::default()
         };
         assert_eq!(
-            resolve_player_context(&sources, false, Some(TeamFilter::Radiant), None)
+            resolve_player_context(&sources, Some(TeamFilter::Radiant), None)
                 .expect("radiant context"),
             (vec![1, 2], Some("Radiant".to_owned()))
         );
         assert_eq!(
-            resolve_player_context(&sources, false, Some(TeamFilter::Dire), None)
-                .expect("dire context"),
+            resolve_player_context(&sources, Some(TeamFilter::Dire), None).expect("dire context"),
             (vec![3, 4], Some("Dire".to_owned()))
         );
     }
@@ -978,13 +854,12 @@ mod tests {
             ..ContextSources::default()
         };
         assert_eq!(
-            resolve_player_context(&sources, false, Some(TeamFilter::Radiant), None)
+            resolve_player_context(&sources, Some(TeamFilter::Radiant), None)
                 .expect("draft radiant"),
             (vec![1, 2], Some("Draft Radiant".to_owned()))
         );
         assert_eq!(
-            resolve_player_context(&sources, false, Some(TeamFilter::Dire), None)
-                .expect("draft dire"),
+            resolve_player_context(&sources, Some(TeamFilter::Dire), None).expect("draft dire"),
             (vec![3, 4], Some("Draft Dire".to_owned()))
         );
     }
@@ -992,7 +867,7 @@ mod tests {
     #[test]
     fn test_no_context_returns_empty_tuple() {
         assert_eq!(
-            resolve_player_context(&ContextSources::default(), false, None, None)
+            resolve_player_context(&ContextSources::default(), None, None)
                 .expect("empty player context"),
             (Vec::new(), None)
         );
@@ -1008,11 +883,9 @@ mod tests {
         };
         let plan = expect_report(plan_report(&ReportRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
-            has_hero_data: true,
         }));
         assert_eq!(
             plan.player_ids.into_iter().collect::<BTreeSet<_>>(),
@@ -1035,11 +908,9 @@ mod tests {
         assert_eq!(
             plan_report(&ReportRequest {
                 sources: &sources,
-                has_invoking_user: true,
                 mentions: None,
                 team_filter: None,
                 explicit_lobby: None,
-                has_hero_data: true,
             }),
             ReportOutcome::Message(AMBIGUOUS_LOBBY_MESSAGE.to_owned())
         );
@@ -1055,11 +926,9 @@ mod tests {
         };
         let plan = expect_report(plan_report(&ReportRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: Some(LobbyKind::Open),
-            has_hero_data: true,
         }));
         assert_eq!(
             plan.player_ids.into_iter().collect::<BTreeSet<_>>(),
@@ -1079,11 +948,9 @@ mod tests {
         };
         let plan = expect_report(plan_report(&ReportRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
-            has_hero_data: true,
         }));
         assert_eq!(
             plan.player_ids.into_iter().collect::<BTreeSet<_>>(),
@@ -1193,7 +1060,6 @@ mod tests {
     fn test_no_context_reports_no_players() {
         let outcome = plan_links(&LinksRequest {
             sources: &ContextSources::default(),
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
@@ -1210,7 +1076,7 @@ mod tests {
     #[test]
     fn test_pending_shuffle_builds_two_team_embed() {
         let sources = ContextSources {
-            guild_pending_match: Some(active_match(&[1, 2], &[3, 4])),
+            invoking_pending_match: Some(active_match(&[1, 2], &[3, 4])),
             ..ContextSources::default()
         };
         let profiles = [
@@ -1223,7 +1089,6 @@ mod tests {
             BTreeMap::from([(1, vec![11]), (2, vec![22]), (3, vec![33]), (4, vec![44])]);
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: false,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
@@ -1250,7 +1115,6 @@ mod tests {
         let steam_ids = BTreeMap::from([(7, vec![77])]);
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &ContextSources::default(),
-            has_invoking_user: false,
             mentions: Some("<@7>"),
             team_filter: None,
             explicit_lobby: None,
@@ -1279,7 +1143,6 @@ mod tests {
         let steam_ids = BTreeMap::from([(5, vec![55]), (6, vec![66])]);
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
@@ -1328,7 +1191,6 @@ mod tests {
         let sources = dual_lobby_sources(vec![LobbyKind::LowSkill], None);
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
@@ -1347,7 +1209,6 @@ mod tests {
         assert_eq!(
             plan_links(&LinksRequest {
                 sources: &sources,
-                has_invoking_user: true,
                 mentions: None,
                 team_filter: None,
                 explicit_lobby: None,
@@ -1364,7 +1225,6 @@ mod tests {
         let sources = dual_lobby_sources(vec![LobbyKind::Open, LobbyKind::LowSkill], None);
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: Some(LobbyKind::Open),
@@ -1385,7 +1245,6 @@ mod tests {
         );
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: None,
             team_filter: None,
             explicit_lobby: None,
@@ -1407,7 +1266,7 @@ mod tests {
     #[test]
     fn test_team_filter_lists_only_that_team() {
         let sources = ContextSources {
-            guild_pending_match: Some(active_match(&[1, 2], &[3, 4])),
+            invoking_pending_match: Some(active_match(&[1, 2], &[3, 4])),
             ..ContextSources::default()
         };
         let profiles = [
@@ -1420,7 +1279,6 @@ mod tests {
             BTreeMap::from([(1, vec![11]), (2, vec![22]), (3, vec![33]), (4, vec![44])]);
         let embed = expect_embed(plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: false,
             mentions: None,
             team_filter: Some(TeamFilter::Radiant),
             explicit_lobby: None,

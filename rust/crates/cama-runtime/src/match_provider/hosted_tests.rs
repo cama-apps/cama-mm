@@ -5,7 +5,7 @@ use cama_domain::dota_lobby::STEAM_INDIVIDUAL_BASE;
 #[tokio::test]
 async fn hosted_match_keeps_timed_reminders_and_countdown_through_gameplay_start() {
     let fixture = MatchRuntimeFixture::new();
-    let lock_until = unix_seconds() + 900;
+    let lock_until = unix_now() + 900;
     let pending = fixture.pending(lock_until);
     fixture
         .provider
@@ -32,7 +32,7 @@ async fn hosted_match_keeps_timed_reminders_and_countdown_through_gameplay_start
             .contains_key(&key),
         "a hosted match keeps its timed betting reminders"
     );
-    assert!(started.state.betting_open(unix_seconds()));
+    assert!(started.state.betting_open(unix_now()));
     let embed = fixture
         .provider
         .handler
@@ -56,7 +56,7 @@ async fn hosted_match_keeps_timed_reminders_and_countdown_through_gameplay_start
 #[tokio::test]
 async fn admin_extension_reopens_betting_after_gameplay_start() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() - 1);
+    let pending = fixture.pending(unix_now() - 1);
     let repository = PendingMatchRepository::new(fixture.database.path());
     repository
         .close_betting_now(GUILD, pending.pending_match_id)
@@ -85,7 +85,7 @@ async fn admin_extension_reopens_betting_after_gameplay_start() {
         .pending_match(GUILD, pending.pending_match_id)
         .unwrap()
         .unwrap();
-    assert!(reopened.state.betting_open(unix_seconds()));
+    assert!(reopened.state.betting_open(unix_now()));
     assert!(!reopened.state.betting_open(extension.new_bet_lock_until));
     let embed = fixture
         .provider
@@ -125,7 +125,7 @@ fn linked_hosted_result(
     {
         let account32 = u32::try_from(700_000 + index).expect("fixture account ID");
         steam
-            .set_steam_id(discord_id, i64::from(account32), unix_seconds())
+            .set_steam_id(discord_id, i64::from(account32), unix_now())
             .expect("link fixture Steam account");
         let radiant = pending.state.radiant_team_ids.contains(&discord_id);
         expected_roster.push(HostedMatchRosterEntry {
@@ -181,7 +181,7 @@ fn hosted_finalization_guard_excludes_and_releases() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_finalization_guard_excludes_manual_abort() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let guard = fixture
         .provider
         .try_acquire_hosted_finalization_guard(GUILD, pending.pending_match_id)
@@ -218,7 +218,7 @@ async fn hosted_finalization_guard_excludes_manual_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_record_defers_to_abort_before_reading_pending_state() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let mut result = linked_hosted_result(&fixture, &pending, 8_123_456_789, "radiant");
     result.postgame_statistics = Some(json!({
         "match_id": result.valve_match_id, "radiant_win": true, "duration": 1800,
@@ -262,7 +262,7 @@ async fn hosted_record_defers_to_abort_before_reading_pending_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_record_uses_production_saga_and_is_idempotent() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let mut result = linked_hosted_result(&fixture, &pending, 8_123_456_789, "radiant");
     result.postgame_statistics = Some(json!({
         "match_id": result.valve_match_id, "radiant_win": true, "duration": 1800,
@@ -282,7 +282,7 @@ async fn hosted_record_uses_production_saga_and_is_idempotent() {
             first.discord_id,
             i64::try_from(STEAM_INDIVIDUAL_BASE + u64::from(first.steam_account_id))
                 .expect("fixture Steam64 ID"),
-            unix_seconds(),
+            unix_now(),
         )
         .expect("link Steam64 fixture account");
     let radiant = pending.state.radiant_team_ids.clone();
@@ -298,7 +298,7 @@ async fn hosted_record_uses_production_saga_and_is_idempotent() {
         .expect("read hosted match")
         .expect("hosted match exists");
     assert_eq!(summary.valve_match_id, Some(8_123_456_789));
-    let saved_stats = MatchRecordingRepository::new(fixture.database.path())
+    let saved_stats = MatchRepository::new(fixture.database.path())
         .gc_statistics(match_id, Some(GUILD))
         .unwrap()
         .unwrap();
@@ -321,7 +321,7 @@ async fn hosted_record_uses_production_saga_and_is_idempotent() {
         .insert("dota_betting_closed".into(), json!(true));
     stale_pending.state.extra.insert(
         "dota_betting_extended_until".into(),
-        json!(unix_seconds() + 600),
+        json!(unix_now() + 600),
     );
     let stale_embed = fixture
         .provider
@@ -389,7 +389,7 @@ async fn hosted_record_uses_production_saga_and_is_idempotent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_record_rejects_unlinked_or_conflicting_result() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let result = linked_hosted_result(&fixture, &pending, 8_123_456_790, "dire");
     let steam = OpenDotaPlayerRepository::new(fixture.database.path());
     steam
@@ -419,7 +419,7 @@ async fn hosted_record_rejects_unlinked_or_conflicting_result() {
         .set_steam_id(
             first.discord_id,
             i64::from(first.steam_account_id),
-            unix_seconds(),
+            unix_now(),
         )
         .expect("restore fixture Steam account link");
     let match_id = fixture
@@ -467,7 +467,7 @@ async fn hosted_record_rejects_unlinked_or_conflicting_result() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_record_rejects_account32_steam64_owner_conflict() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let result = linked_hosted_result(&fixture, &pending, 8_123_456_794, "radiant");
     let steam = OpenDotaPlayerRepository::new(fixture.database.path());
     let first = &result.expected_roster[0];
@@ -477,7 +477,7 @@ async fn hosted_record_rejects_account32_steam64_owner_conflict() {
             second.discord_id,
             i64::try_from(STEAM_INDIVIDUAL_BASE + u64::from(first.steam_account_id))
                 .expect("fixture Steam64 ID"),
-            unix_seconds(),
+            unix_now(),
         )
         .expect("install conflicting Steam64 fixture link");
 
@@ -492,7 +492,7 @@ async fn hosted_record_rejects_account32_steam64_owner_conflict() {
 #[test]
 fn hosted_statistics_validate_identity_and_preserve_missing_fields() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let mut result = linked_hosted_result(&fixture, &pending, 8_123_456_799, "radiant");
     assert!(validate_hosted_statistics(&result).is_ok());
     result.postgame_statistics = Some(json!({
@@ -530,7 +530,7 @@ async fn hosted_record_posts_result_summary_in_lobby_channel_and_thread() {
     const CHANNEL: u64 = 77_001;
     let discord = Arc::new(PublicationDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     PendingMatchRepository::new(fixture.database.path())
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.thread_shuffle_thread_id = Some(i64::try_from(THREAD).unwrap());
@@ -588,7 +588,7 @@ async fn hosted_record_finalizes_when_lobby_channel_summary_is_undeliverable() {
         ..PublicationDiscord::default()
     });
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let repository = PendingMatchRepository::new(fixture.database.path());
     repository
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
@@ -620,7 +620,7 @@ async fn hosted_record_finalizes_when_lobby_channel_summary_is_undeliverable() {
 async fn manual_record_after_failed_hosted_attempt_skips_channel_summary() {
     let discord = Arc::new(PublicationDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let pending = PendingMatchRepository::new(fixture.database.path())
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.thread_shuffle_thread_id = Some(77_002);

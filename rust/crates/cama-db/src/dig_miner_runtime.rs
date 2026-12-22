@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -360,7 +362,7 @@ impl DigMinerRuntimeRepository {
             transaction.commit()?;
             return Ok(outcome(DigMinerMutationStatus::NoAllocatedPoints, snapshot));
         }
-        let balance = player_balance(&transaction, discord_id, guild_id)?;
+        let balance = balances::player_balance(&transaction, discord_id, guild_id)?;
         if balance.is_none_or(|balance| balance < cost) {
             let snapshot = snapshot_in(&transaction, discord_id, guild_id)?;
             transaction.commit()?;
@@ -380,7 +382,11 @@ impl DigMinerRuntimeRepository {
             },
         })
         .to_string();
-        set_ledger_context(&transaction, discord_id, &detail)?;
+        LedgerContext::new("dig", "dig miner respec debit")
+            .actor(discord_id)
+            .related("miner_respec", "s_points")
+            .metadata(&detail)
+            .set(&transaction)?;
         let debited = transaction.execute(
             "UPDATE players SET jopacoin_balance=jopacoin_balance-?1,
                     updated_at=CURRENT_TIMESTAMP
@@ -394,8 +400,8 @@ impl DigMinerRuntimeRepository {
                 self.snapshot(discord_id, guild_id)?,
             ));
         }
-        cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
-        clear_ledger_context(&transaction)?;
+        balances::credit_nonprofit(&transaction, guild_id, cost)?;
+        ledger::clear(&transaction)?;
         if fail_after_debit {
             return Err(DigMinerRuntimeRepositoryError::InjectedFailure);
         }
@@ -480,7 +486,7 @@ fn snapshot_in(
         discord_id,
         guild_id,
         player_exists: player_exists(connection, discord_id, guild_id)?,
-        balance: player_balance(connection, discord_id, guild_id)?,
+        balance: balances::player_balance(connection, discord_id, guild_id)?,
         tunnel: tunnel_in(connection, discord_id, guild_id)?,
     })
 }
@@ -498,21 +504,6 @@ fn player_exists(
         )
         .optional()
         .map(|row| row.is_some())
-}
-
-fn player_balance(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
 }
 
 fn tunnel_in(
@@ -550,26 +541,6 @@ fn tunnel_in(
             },
         )
         .optional()
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    detail: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-            (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,'dig',?1,'miner_respec','s_points','dig miner respec debit',?2)",
-        params![actor_id, detail],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

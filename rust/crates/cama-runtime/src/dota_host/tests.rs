@@ -465,7 +465,7 @@ impl Fixture {
             db.path(),
             config,
             recorder.clone(),
-            Arc::new(crate::SerenityDiscordTransport::new()),
+            Arc::new(crate::SerenityDiscordTransport::default()),
             live,
         );
         let port = FakePort {
@@ -1595,7 +1595,7 @@ async fn restart_restores_live_match_from_saved_ids_without_a_lobby() {
         &f.worker.path,
         config,
         f.recorder.clone(),
-        Arc::new(crate::SerenityDiscordTransport::new()),
+        Arc::new(crate::SerenityDiscordTransport::default()),
         live.clone(),
     );
     restarted.tick(&f.port, 1000).await.unwrap();

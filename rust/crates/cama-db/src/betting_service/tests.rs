@@ -338,6 +338,72 @@ fn abort_and_wager_race_has_no_orphan_or_lost_balance() {
 }
 
 #[test]
+fn concurrent_aborts_credit_the_roster_once_and_refuse_a_recorded_match() {
+    use std::sync::Barrier;
+    let file = migrated_concurrent_fixture();
+    let connection = Connection::open(file.path()).unwrap();
+    connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for (guild, player) in [(GUILD, 1), (GUILD, 6), (GUILD, 90), (GUILD + 1, 1)] {
+        connection
+            .execute(
+                "INSERT INTO players(discord_id,guild_id,discord_username,exclusion_count)
+                 VALUES (?1,?2,'player',5)",
+                params![player, guild],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO low_priority_state(
+                 discord_id,guild_id,wins_required,wins_remaining,active,set_by
+             ) VALUES (1,?1,3,2,1,1)",
+            [GUILD],
+        )
+        .unwrap();
+    let credits = || {
+        connection
+            .prepare("SELECT exclusion_count FROM players WHERE discord_id<100 ORDER BY guild_id,discord_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, f64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let abort = || repo(file.path()).abort_pending_match_atomic(Some(GUILD), 11, &[1, 6, 90]);
+
+    connection
+        .execute(
+            "UPDATE matches SET pending_match_id=11 WHERE guild_id=?1 AND match_id=5041",
+            [GUILD],
+        )
+        .unwrap();
+    assert!(matches!(
+        abort(),
+        Err(BettingServiceRepositoryError::MatchAlreadyRecorded(11))
+    ));
+    assert_eq!(credits(), [5.0, 5.0, 5.0, 5.0]);
+
+    connection
+        .execute("UPDATE matches SET pending_match_id=NULL", [])
+        .unwrap();
+    let barrier = Barrier::new(2);
+    let mut outcomes = std::thread::scope(|scope| {
+        [(); 2]
+            .map(|()| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    abort().unwrap()
+                })
+            })
+            .map(|worker| worker.join().unwrap())
+    });
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, [false, true]);
+    // Low priority halves the credit; a player outside the roster gets none.
+    assert_eq!(credits(), [5.5, 6.0, 5.0, 5.0]);
+}
+
+#[test]
 fn abort_seed_failure_rolls_back_refund_and_preserves_match_for_retry() {
     use crate::dota_bet_seed_repository::DotaBetSeedRepository;
     use cama_db_match::match_runtime::PendingMatchRepository;
@@ -403,13 +469,14 @@ fn settlement_rejects_disagreement_with_committed_winner_before_any_money_change
         .unwrap();
     for (pending_id, winner) in [(11, BettingTeam::Dire), (12, BettingTeam::Radiant)] {
         assert!(matches!(
-            bets.settle_pending_bets_atomic(
+            bets.settle_pending_bets_with_adjustments_atomic(
                 5041,
                 Some(GUILD),
                 NOW,
                 Some(pending_id),
                 winner,
-                BettingMode::Pool
+                BettingMode::Pool,
+                &BetSettlementAdjustments::default()
             ),
             Err(BettingServiceRepositoryError::InvalidSnapshot(_))
         ));
@@ -421,13 +488,14 @@ fn settlement_rejects_disagreement_with_committed_winner_before_any_money_change
             .len(),
         1
     );
-    bets.settle_pending_bets_atomic(
+    bets.settle_pending_bets_with_adjustments_atomic(
         5041,
         Some(GUILD),
         NOW,
         Some(11),
         BettingTeam::Radiant,
         BettingMode::Pool,
+        &BetSettlementAdjustments::default(),
     )
     .unwrap();
     assert_eq!(balance(file.path(), 3_001), 200);
@@ -543,7 +611,11 @@ fn explicit_operator_suspension_overrides_even_an_admin_extension() {
     let file = migrated_concurrent_fixture();
     let pending = PendingMatchRepository::new(file.path());
     pending.extend_betting_atomic(GUILD, 11, NOW, 60).unwrap();
-    assert!(pending.set_betting_suspended(GUILD, 11, true).unwrap());
+    assert!(
+        pending
+            .set_betting_suspended_audited(GUILD, 11, true, 9, "operator check", NOW)
+            .unwrap()
+    );
     let state = pending.pending_match(GUILD, 11).unwrap().unwrap().state;
     assert!(!state.betting_open(NOW));
     let wager = request(11, 3_001, BettingTeam::Radiant, 30);
@@ -551,14 +623,19 @@ fn explicit_operator_suspension_overrides_even_an_admin_extension() {
         repo(file.path()).place_bet_atomic(wager),
         Err(BettingServiceRepositoryError::BettingClosed)
     ));
-    assert!(pending.set_betting_suspended(GUILD, 11, false).unwrap());
+    assert!(
+        pending
+            .set_betting_suspended_audited(GUILD, 11, false, 9, "operator check", NOW)
+            .unwrap()
+    );
     repo(file.path()).place_bet_atomic(wager).unwrap();
     assert_eq!(balance(file.path(), 3_001), 170);
 }
 
 #[test]
 fn failed_setup_abort_restores_unreserved_daily_claim_without_exclusion_credit() {
-    use crate::dota_bet_seed_repository::{DotaBetSeedRepository, FirstGameLobby};
+    use crate::dota_bet_seed_repository::DotaBetSeedRepository;
+    use cama_domain::dota_lobby::LobbyKind;
     let file = migrated_concurrent_fixture();
     let connection = Connection::open(file.path()).unwrap();
     connection
@@ -570,7 +647,7 @@ fn failed_setup_abort_restores_unreserved_daily_claim_without_exclusion_credit()
     connection.execute("UPDATE pending_matches SET payload=json_set(payload,'$.shuffle_setup_complete',json('false'),'$.radiant_team_ids',json('[3001]')) WHERE pending_match_id=11",[]).unwrap();
     let seed = DotaBetSeedRepository::new(file.path());
     assert_eq!(
-        seed.claim_first_game_pool(Some(GUILD), FirstGameLobby::Open, "2026-09-11", 11)
+        seed.claim_first_game_pool(Some(GUILD), LobbyKind::Open, "2026-09-11", 11)
             .unwrap(),
         100
     );
@@ -812,13 +889,14 @@ fn test_betting_totals_only_include_pending_bets() {
     );
 
     let first = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             900,
             Some(GUILD),
             NOW,
             Some(1),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settlement");
     assert_eq!(first.winners.len(), 1);
@@ -832,13 +910,14 @@ fn test_betting_totals_only_include_pending_bets() {
     );
     assert_eq!(
         repository
-            .settle_pending_bets_atomic(
+            .settle_pending_bets_with_adjustments_atomic(
                 900,
                 Some(GUILD),
                 NOW,
                 Some(1),
                 BettingTeam::Radiant,
                 BettingMode::House,
+                &BetSettlementAdjustments::default()
             )
             .expect("idempotent retry"),
         SettlementResult::default()
@@ -886,13 +965,14 @@ fn test_bet_settlement_is_guild_scoped_for_same_discord_id() {
         })
         .expect("place guild-one wager");
     repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             999,
             Some(guild_one),
             NOW,
             Some(1),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle guild-one wager");
     let guild_two_balance = Connection::open(file.path())
@@ -1063,13 +1143,14 @@ fn test_record_preserves_sibling_bet() {
         .place_bet_atomic(request(42, 3_302, BettingTeam::Dire, 30))
         .expect("sibling match bet");
     let settled = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             5_041,
             Some(GUILD),
             NOW,
             Some(41),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("record and settle first match");
     assert_eq!(settled.winners.len(), 1);
@@ -1172,13 +1253,14 @@ fn test_concurrent_match_record_settlement_preserves_sibling_on_migrated_sqlite(
         .expect("migrated sibling-match bet");
 
     let settled = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             5_041,
             Some(GUILD),
             NOW,
             Some(11),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle migrated first match");
     assert_eq!(settled.winners.len(), 1);
@@ -1207,13 +1289,14 @@ fn test_settled_match_leverage_recovery_preserves_per_bet_tier() {
         .expect("place leveraged migrated bet");
 
     let settled = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             5_041,
             Some(GUILD),
             NOW,
             Some(11),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle leveraged migrated bet");
     let bet_id = settled.winners[0].bet_id;
@@ -1425,48 +1508,71 @@ fn test_exact_basis_point_bets_round_like_python_and_persist_amounts() {
     assert_eq!(persisted, "2,2,1");
 }
 
+fn automatic(
+    discord_id: i64,
+    team: BettingTeam,
+    basis_points: i64,
+) -> AutomaticBasisPointBetRequest {
+    AutomaticBasisPointBetRequest {
+        discord_id,
+        team,
+        basis_points,
+    }
+}
+
+/// Investments sized from the live balance: no shuffle-start snapshot.
+fn investments(
+    pending_match_id: i64,
+    radiant_ids: &[i64],
+    dire_ids: &[i64],
+) -> ConfiguredInvestmentRequest {
+    ConfiguredInvestmentRequest {
+        guild_id: Some(GUILD),
+        pending_match_id: Some(pending_match_id),
+        bet_time: NOW,
+        radiant_ids: radiant_ids.to_vec(),
+        dire_ids: dire_ids.to_vec(),
+        max_debt: 500,
+        starting_balances: BTreeMap::new(),
+    }
+}
+
 #[test]
-fn test_exact_amount_bets_are_idempotent_and_reject_debt() {
+fn test_automatic_bets_are_idempotent_and_never_create_debt() {
     let file = fixture();
     add_pending(file.path(), 82, true);
-    add_player(file.path(), 20_101, 7);
+    add_player(file.path(), 20_101, 8);
     add_player(file.path(), 20_102, 1);
     add_player(file.path(), 20_103, -1);
-    let request = AutomaticAmountBetRequest {
-        discord_id: 20_101,
-        team: BettingTeam::Radiant,
-        amount: 4,
-    };
+    let request = automatic(20_101, BettingTeam::Radiant, 5_000);
     let repository = repo(file.path());
     let first = repository
-        .place_automatic_amount_bets_atomic(Some(GUILD), Some(82), NOW, &[request], 500)
-        .expect("first exact amount wager");
+        .place_automatic_basis_point_bets_atomic(Some(GUILD), Some(82), NOW, &[request], 500)
+        .expect("first automatic wager");
     assert_eq!(first.created.len(), 1);
     assert_eq!(first.created[0].amount, 4);
     let retry = repository
-        .place_automatic_amount_bets_atomic(Some(GUILD), Some(82), NOW, &[request], 500)
-        .expect("idempotent exact amount retry");
+        .place_automatic_basis_point_bets_atomic(Some(GUILD), Some(82), NOW, &[request], 500)
+        .expect("idempotent automatic retry");
     assert!(retry.created.is_empty());
     assert_eq!(retry.skipped, vec![20_101]);
-    assert_eq!(balance(file.path(), 20_101), 3);
-    let debt_request = AutomaticAmountBetRequest {
-        discord_id: 20_102,
-        team: BettingTeam::Dire,
-        amount: 2,
-    };
+    assert_eq!(balance(file.path(), 20_101), 4);
+    let debt_request = automatic(20_102, BettingTeam::Dire, 20_000);
     let debt = repository
-        .place_automatic_amount_bets_atomic(Some(GUILD), Some(82), NOW, &[debt_request], 500)
+        .place_automatic_basis_point_bets_atomic(Some(GUILD), Some(82), NOW, &[debt_request], 500)
         .expect("debt candidate is isolated");
     assert!(debt.created.is_empty());
     assert_eq!(debt.skipped, vec![20_102]);
     assert_eq!(balance(file.path(), 20_102), 1);
-    let already_in_debt = AutomaticAmountBetRequest {
-        discord_id: 20_103,
-        team: BettingTeam::Radiant,
-        amount: 1,
-    };
+    let already_in_debt = automatic(20_103, BettingTeam::Radiant, 1_000);
     let debt = repository
-        .place_automatic_amount_bets_atomic(Some(GUILD), Some(82), NOW, &[already_in_debt], 500)
+        .place_automatic_basis_point_bets_atomic(
+            Some(GUILD),
+            Some(82),
+            NOW,
+            &[already_in_debt],
+            500,
+        )
         .expect("already-debt candidate is isolated");
     assert!(debt.created.is_empty());
     assert_eq!(debt.skipped, vec![20_103]);
@@ -1508,14 +1614,11 @@ fn test_configured_investments_use_snapshot_team_policy_and_attribution() {
         )
         .expect("short investment");
     let outcome = repo(file.path())
-        .create_configured_investment_bets_atomic(
-            Some(GUILD),
-            Some(1),
-            NOW,
+        .create_configured_investment_bets_for_shuffle(investments(
+            1,
             &[1, 2, 3, 4, 5],
             &[6, 7, 8, 9, 10],
-            500,
-        )
+        ))
         .expect("configured investments");
     assert_eq!(outcome.created.len(), 2);
     assert!(outcome.skipped.is_empty());
@@ -1549,36 +1652,6 @@ fn test_configured_investments_use_snapshot_team_policy_and_attribution() {
 }
 
 #[test]
-fn configured_investment_shuffle_hook_uses_typed_request() {
-    let file = fixture();
-    add_pending(file.path(), 2, false);
-    add_player(file.path(), 22_001, 100);
-    Connection::open(file.path())
-        .expect("open fixture")
-        .execute(
-            "INSERT INTO autobet_investments
-             (guild_id, investor_id, target_id, direction, percentage)
-             VALUES (?1, ?2, ?3, 'long', 10)",
-            params![GUILD, 22_001, 1],
-        )
-        .expect("configured position");
-    let outcome = repo(file.path())
-        .create_configured_investment_bets_for_shuffle(ConfiguredInvestmentRequest {
-            guild_id: Some(GUILD),
-            pending_match_id: Some(2),
-            bet_time: NOW,
-            radiant_ids: vec![1, 2, 3, 4, 5],
-            dire_ids: vec![6, 7, 8, 9, 10],
-            max_debt: 500,
-            starting_balances: BTreeMap::new(),
-        })
-        .expect("typed configured investment hook");
-    assert_eq!(outcome.created.len(), 1);
-    assert_eq!(outcome.created[0].discord_id, 22_001);
-    assert_eq!(balance(file.path(), 22_001), 90);
-}
-
-#[test]
 fn test_configured_investment_skips_participant_opposite_team() {
     let file = fixture();
     add_pending(file.path(), 1, false);
@@ -1595,14 +1668,11 @@ fn test_configured_investment_skips_participant_opposite_team() {
         )
         .expect("opposite participant investment");
     let outcome = repo(file.path())
-        .create_configured_investment_bets_atomic(
-            Some(GUILD),
-            Some(1),
-            NOW,
+        .create_configured_investment_bets_for_shuffle(investments(
+            1,
             &[1, 2, 3, 4, 5],
             &[6, 7, 8, 9, 10],
-            500,
-        )
+        ))
         .expect("configured investment skip");
     assert!(outcome.created.is_empty());
     assert_eq!(outcome.skipped, vec![1]);
@@ -1831,7 +1901,7 @@ fn configured_investments_resolve_long_short_without_opposing_participants() {
             .expect("investment position");
     }
     let outcome = repo(file.path())
-        .create_configured_investment_bets_atomic(Some(GUILD), Some(4), NOW, &[1, 2], &[3, 4], 500)
+        .create_configured_investment_bets_for_shuffle(investments(4, &[1, 2], &[3, 4]))
         .expect("resolve configured investments");
     let created = outcome
         .created
@@ -2319,11 +2389,6 @@ fn daily_player_pool_preview_excludes_queued_and_regular_betting_money() {
         .unwrap();
     assert_eq!(preview.open, 140);
     assert_eq!(preview.low_skill, 130);
-    let combined = repository
-        .first_game_pool_previews(Some(GUILD), 50, Some("2026-09-08"), 10)
-        .unwrap();
-    assert_eq!(combined.open, 917);
-    assert_eq!(combined.low_skill, 907);
 }
 
 #[test]
@@ -2889,15 +2954,11 @@ fn test_completed_hosted_match_rejects_bets_and_keeps_sibling_guild_open() {
         BettingServiceRepositoryError::BettingClosed
     ));
     let automatic_error = repository
-        .place_automatic_amount_bets_atomic(
+        .place_automatic_basis_point_bets_atomic(
             Some(GUILD),
             Some(1),
             NOW + 10_000,
-            &[AutomaticAmountBetRequest {
-                discord_id: 1_002,
-                team: BettingTeam::Dire,
-                amount: 5,
-            }],
+            &[automatic(1_002, BettingTeam::Dire, 1_000)],
             500,
         )
         .expect_err("completed hosted match must reject automatic wager");
@@ -2984,20 +3045,16 @@ fn test_extension_after_gameplay_start_admits_until_exact_deadline() {
             ..request(1, 1001, BettingTeam::Radiant, 5)
         })
         .expect("manual wager remains open through extension deadline");
-    let automatic = repository
-        .place_automatic_amount_bets_atomic(
+    let placed = repository
+        .place_automatic_basis_point_bets_atomic(
             Some(GUILD),
             Some(1),
             NOW + 99,
-            &[AutomaticAmountBetRequest {
-                discord_id: 1002,
-                team: BettingTeam::Dire,
-                amount: 5,
-            }],
+            &[automatic(1002, BettingTeam::Dire, 1_000)],
             500,
         )
         .expect("automatic wager remains open through extension deadline");
-    assert_eq!(automatic.created.len(), 1);
+    assert_eq!(placed.created.len(), 1);
 
     let manual_at_deadline = repository
         .place_bet_atomic(PlaceBetRequest {
@@ -3010,15 +3067,11 @@ fn test_extension_after_gameplay_start_admits_until_exact_deadline() {
         BettingServiceRepositoryError::BettingClosed
     ));
     let automatic_at_deadline = repository
-        .place_automatic_amount_bets_atomic(
+        .place_automatic_basis_point_bets_atomic(
             Some(GUILD),
             Some(1),
             NOW + 100,
-            &[AutomaticAmountBetRequest {
-                discord_id: 1004,
-                team: BettingTeam::Dire,
-                amount: 5,
-            }],
+            &[automatic(1004, BettingTeam::Dire, 1_000)],
             500,
         )
         .expect_err("automatic wager at the exact extension deadline must reject");
@@ -3244,13 +3297,14 @@ fn leveraged_loss_pushes_balance_into_debt() {
     repository.place_bet_atomic(bet).expect("leveraged wager");
     assert_eq!(balance(file.path(), 12_100), -30);
     let result = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             12_101,
             Some(GUILD),
             NOW,
             Some(1),
             BettingTeam::Dire,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle losing leveraged wager");
     assert_eq!(result.losers[0].effective_amount, 50);
@@ -3419,13 +3473,14 @@ fn integration_repo_betting_flow_settles_pending_wager() {
         .place_bet_atomic(request(50_001, 50_101, BettingTeam::Radiant, 10))
         .expect("integration wager");
     let settlement = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             50_101,
             Some(GUILD),
             NOW,
             Some(50_001),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("integration settlement");
     assert_eq!(settlement.winners.len(), 1);
@@ -3524,21 +3579,13 @@ fn batch_repo_isolates_debt_candidate_and_keeps_odds_sequential() {
     add_player(file.path(), 50_107, 100);
     add_player(file.path(), 50_108, -1);
     let outcome = repo(file.path())
-        .place_automatic_amount_bets_atomic(
+        .place_automatic_basis_point_bets_atomic(
             Some(GUILD),
             Some(50_007),
             NOW,
             &[
-                AutomaticAmountBetRequest {
-                    discord_id: 50_107,
-                    team: BettingTeam::Radiant,
-                    amount: 10,
-                },
-                AutomaticAmountBetRequest {
-                    discord_id: 50_108,
-                    team: BettingTeam::Dire,
-                    amount: 10,
-                },
+                automatic(50_107, BettingTeam::Radiant, 1_000),
+                automatic(50_108, BettingTeam::Dire, 1_000),
             ],
             500,
         )
@@ -3686,15 +3733,11 @@ fn race_fix5_auto_blind_uses_atomic_balance_check() {
     add_pending(file.path(), 50_010, false);
     add_player(file.path(), 50_118, 5);
     let outcome = repo(file.path())
-        .place_automatic_amount_bets_atomic(
+        .place_automatic_basis_point_bets_atomic(
             Some(GUILD),
             Some(50_010),
             NOW,
-            &[AutomaticAmountBetRequest {
-                discord_id: 50_118,
-                team: BettingTeam::Radiant,
-                amount: 10,
-            }],
+            &[automatic(50_118, BettingTeam::Radiant, 20_000)],
             500,
         )
         .expect("atomic balance candidate");
@@ -3821,13 +3864,14 @@ fn settle_test_bets(
             .expect("place settlement test bet");
     }
     repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             match_id,
             Some(GUILD),
             NOW,
             Some(pending_match_id),
             winning_team,
             mode,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle settlement test bets")
 }
@@ -4041,13 +4085,14 @@ fn blind_bet_settlement_credits_the_stored_blind_row() {
         .unwrap();
     assert!(outcome.created[0].is_blind);
     let settled = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_109,
             Some(GUILD),
             NOW,
             Some(30_009),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     assert_eq!(settled.winners[0].payout, 20);
@@ -4102,13 +4147,14 @@ fn bomb_pot_losing_blind_is_tagged_without_a_payout() {
         )
         .unwrap();
     let result = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_112,
             Some(GUILD),
             NOW,
             Some(30_012),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     assert!(result.winners.is_empty());
@@ -4139,13 +4185,14 @@ fn house_settlement_double_retry_is_idempotent() {
         ],
     );
     let retry = repo(file.path())
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_113,
             Some(GUILD),
             NOW,
             Some(30_013),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     assert_eq!(first.winners[0].payout, 20);
@@ -4168,13 +4215,14 @@ fn pool_settlement_double_retry_is_idempotent() {
         ],
     );
     let retry = repo(file.path())
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_114,
             Some(GUILD),
             NOW,
             Some(30_014),
             BettingTeam::Radiant,
             BettingMode::Pool,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     assert_eq!(first.winners[0].payout, 30);
@@ -4186,13 +4234,14 @@ fn pool_settlement_double_retry_is_idempotent() {
 fn settlement_with_no_pending_state_is_a_noop() {
     let file = fixture();
     let result = repo(file.path())
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_116,
             Some(GUILD),
             NOW,
             Some(30_016),
             BettingTeam::Dire,
             BettingMode::Pool,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     assert_eq!(result, SettlementResult::default());
@@ -4427,13 +4476,14 @@ fn settled_legacy_bet_rows_are_tagged_once_without_double_pay() {
         .place_bet_atomic(request(30_022, 30_401, BettingTeam::Radiant, 10))
         .unwrap();
     let first = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_122,
             Some(GUILD),
             NOW,
             Some(30_022),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     let tagged: i64 = Connection::open(file.path())
@@ -4445,13 +4495,14 @@ fn settled_legacy_bet_rows_are_tagged_once_without_double_pay() {
         )
         .unwrap();
     let second = repository
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             30_122,
             Some(GUILD),
             NOW,
             Some(30_022),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .unwrap();
     assert_eq!(first.winners.len(), 1);
@@ -4597,7 +4648,15 @@ fn migrated_pool_correction_refunds_the_persisted_bankruptcy_share() {
             match_id,
             Some(GUILD),
             MatchSide::Dire,
-            BetCorrectionOptions::pool(0.0, &BTreeSet::new(), 0.0, &BTreeSet::new()),
+            BetCorrectionOptions {
+                pool_mode: true,
+                house_payout_multiplier: 1.0,
+                bankruptcy: None,
+                vanity_tax_rate: 0.0,
+                vanity_taxable_ids: &BTreeSet::new(),
+                low_priority_tax_rate: 0.0,
+                low_priority_taxable_ids: &BTreeSet::new(),
+            },
         )
         .expect("correct the settled pool");
     assert_eq!(balance(file.path(), 91_001), staked_winner);

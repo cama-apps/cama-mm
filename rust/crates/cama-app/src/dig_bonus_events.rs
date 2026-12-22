@@ -8,6 +8,7 @@
 use cama_db::dig_bonus_events_repository::{
     BalanceAdjustmentRequest, DigBonusRepository, DigBonusRepositoryError,
 };
+use cama_db::ledger::LedgerContext;
 use cama_db::package_deal_repository::{PackageDealRepository, PackageDealRepositoryError};
 use cama_domain::dig_economy::{DIG_POSITIVE_JC_MULTIPLIER, scale_positive_dig_jc};
 use cama_domain::embed_safety::EmbedModel;
@@ -176,12 +177,10 @@ impl DigBonusEconomyPort for DigBonusRepository {
                 discord_id: request.user_id,
                 guild_id: Some(request.guild_id),
                 delta: request.delta,
-                source: "dig",
-                actor_id: request.user_id,
-                related_type: "dig_bonus_trivia",
-                related_id: request.category,
-                reason: request.reason(),
-                metadata_json: &metadata,
+                ledger: LedgerContext::new("dig", request.reason())
+                    .actor(request.user_id)
+                    .related("dig_bonus_trivia", request.category)
+                    .metadata(metadata),
             },
         )
         .map(|adjustment| adjustment.balance_after)
@@ -258,11 +257,6 @@ impl PackageDealSession {
             resolved: false,
             choices_disabled: false,
         }
-    }
-
-    #[must_use]
-    pub const fn interaction_allowed(&self, user_id: i64) -> bool {
-        user_id == self.buyer_id
     }
 
     pub fn select_partner(
@@ -346,11 +340,6 @@ impl DigTriviaSession {
             correct_jc: correct_jc.max(0),
             resolved: false,
         }
-    }
-
-    #[must_use]
-    pub const fn interaction_allowed(&self, user_id: i64) -> bool {
-        user_id == self.user_id
     }
 
     pub fn answer(

@@ -28,6 +28,14 @@ impl Default for FakePort {
     }
 }
 
+struct FirstRelic;
+
+impl RelicEntropy for FirstRelic {
+    fn choose_index(&mut self, _length: usize) -> usize {
+        0
+    }
+}
+
 /// Entropy for the live Dig artifact-roll stage.
 struct StageEntropy(std::collections::VecDeque<f64>);
 
@@ -321,18 +329,12 @@ fn test_recycle_three_common_relics_into_random_uncommon() {
     let port = FakePort::default();
     let rows = common_rows(&port);
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(result.success);
     assert_eq!(result.source_rarity, Some(Rarity::Common));
     assert_eq!(result.output_rarity, Some(Rarity::Uncommon));
     assert_eq!(result.relic_id, Some("mole_claws"));
-    assert_eq!(service.port().artifact_ids(), ["mole_claws"]);
+    assert_eq!(service.port.artifact_ids(), ["mole_claws"]);
 }
 
 #[test]
@@ -341,17 +343,11 @@ fn test_recycle_allows_duplicate_random_output() {
     port.add("mole_claws");
     let rows = common_rows(&port);
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(result.success);
     assert_eq!(
         service
-            .port()
+            .port
             .artifact_ids()
             .iter()
             .filter(|artifact_id| artifact_id.as_str() == "mole_claws")
@@ -365,13 +361,7 @@ fn test_recycle_rejects_invalid_sets_artifact_ids0_exactly_three() {
     let port = FakePort::default();
     let rows = [port.add("crystal_compass"), port.add("obsidian_shield")];
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(!result.success);
     assert!(
         result
@@ -380,7 +370,7 @@ fn test_recycle_rejects_invalid_sets_artifact_ids0_exactly_three() {
             .to_ascii_lowercase()
             .contains("exactly three")
     );
-    assert_eq!(service.port().artifact_ids().len(), 2);
+    assert_eq!(service.port.artifact_ids().len(), 2);
 }
 
 #[test]
@@ -392,13 +382,7 @@ fn test_recycle_rejects_invalid_sets_artifact_ids1_same_rarity() {
         port.add("mole_claws"),
     ];
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(!result.success);
     assert!(
         result
@@ -407,7 +391,7 @@ fn test_recycle_rejects_invalid_sets_artifact_ids1_same_rarity() {
             .to_ascii_lowercase()
             .contains("same rarity")
     );
-    assert_eq!(service.port().artifact_ids().len(), 3);
+    assert_eq!(service.port.artifact_ids().len(), 3);
 }
 
 #[test]
@@ -419,16 +403,10 @@ fn test_recycle_rejects_invalid_sets_artifact_ids2_legendary() {
         port.add("bloodstone"),
     ];
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(!result.success);
     assert!(result.error.unwrap().contains("Legendary"));
-    assert_eq!(service.port().artifact_ids().len(), 3);
+    assert_eq!(service.port.artifact_ids().len(), 3);
 }
 
 #[test]
@@ -440,13 +418,7 @@ fn test_recycle_rejects_invalid_sets_artifact_ids3_progression() {
         port.add("gamblers_edge"),
     ];
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(!result.success);
     assert!(
         result
@@ -455,7 +427,7 @@ fn test_recycle_rejects_invalid_sets_artifact_ids3_progression() {
             .to_ascii_lowercase()
             .contains("progression")
     );
-    assert_eq!(service.port().artifact_ids().len(), 3);
+    assert_eq!(service.port.artifact_ids().len(), 3);
 }
 
 #[test]
@@ -467,13 +439,7 @@ fn test_recycle_rejects_equipped_input_without_consuming_anything() {
         port.add("mycelium_link"),
     ];
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(!result.success);
     assert!(
         result
@@ -482,7 +448,7 @@ fn test_recycle_rejects_equipped_input_without_consuming_anything() {
             .to_ascii_lowercase()
             .contains("unequipped")
     );
-    assert_eq!(service.port().artifact_ids().len(), 3);
+    assert_eq!(service.port.artifact_ids().len(), 3);
 }
 
 #[test]
@@ -501,14 +467,8 @@ fn stale_between_policy_read_and_atomic_commit_is_reported_without_fake_consumpt
     let rows = common_rows(&port);
     port.fail_atomic.set(true);
     let service = DigRelicRecyclingService::new(port);
-    let result = service.recycle_relics(
-        ACTOR,
-        GUILD,
-        &rows,
-        123,
-        &mut ScriptedRelicEntropy::choosing(0),
-    );
+    let result = service.recycle_relics(ACTOR, GUILD, &rows, 123, &mut FirstRelic);
     assert!(!result.success);
     assert!(result.error.unwrap().contains("eligible relic rows"));
-    assert_eq!(service.port().artifact_ids().len(), 3);
+    assert_eq!(service.port.artifact_ids().len(), 3);
 }

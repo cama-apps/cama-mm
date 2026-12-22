@@ -1,9 +1,13 @@
 //! Guild-scoped Dota settings and durable operator requests.
 
+use crate::blocking::offload;
+use crate::replies::respond_ephemeral;
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_domain::dota_hosting::{DotaHostingOptions, FirstPick, HostingMode, StartMode};
 
 use super::*;
+use crate::dota_options::{FIRST_PICKS, GAME_MODES, VISIBILITIES, has_settings, parse_settings};
+use crate::registration::MAX_INTEGER_OPTION;
 
 impl AdminHandler {
     pub(super) async fn dota_command(
@@ -50,14 +54,14 @@ impl AdminHandler {
             }
         };
         // Never persist a request whose interaction could not be acknowledged.
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let path = self.monitoring.database_path.clone();
         let guild_id = context.guild_id;
         let result = match action {
             "settings" => {
                 let patch = patch.expect("settings parsed above");
                 let updating = !context.options.is_empty();
-                tokio::task::spawn_blocking(move || {
+                offload("Dota settings", move || {
                     let repository = GuildConfigRepository::new(path, false);
                     let settings = if updating {
                         repository.update_dota_hosting_options(guild_id, &patch)
@@ -66,23 +70,19 @@ impl AdminHandler {
                     }
                     .map_err(|error| error.to_string())?;
                     Ok(format_settings(&settings, updating))
-                })
-                .await
-                .map_err(|error| format!("Dota settings task failed: {error}"))?
+                }).await?
             }
             "configure" => crate::dota_host::guild_configure_command(
                 path, guild_id, pending, context.actor_id, patch.expect("configure parsed above"),
             ).await.map(|message| format!(
                 "{message}\nChanges are queued, not yet confirmed applied. Use `/admin dota status` to check. Future-shuffle defaults are unchanged."
             )),
-            "reset" => tokio::task::spawn_blocking(move || {
+            "reset" => offload("Dota settings", move || {
                 GuildConfigRepository::new(path, false)
                     .reset_dota_hosting_options(guild_id)
                     .map_err(|error| error.to_string())?;
                 Ok("Dota settings reset to deployment defaults for future shuffles. Existing matches keep their saved settings.".to_owned())
-            })
-            .await
-            .map_err(|error| format!("Dota settings task failed: {error}"))?,
+            }).await?,
             "betting" => {
                 let action = required_string(&context.options, "action")?;
                 let reason = required_string(&context.options, "reason")?;
@@ -90,7 +90,7 @@ impl AdminHandler {
                 if !matches!(action.as_str(), "suspend" | "resume") {
                     return respond_ephemeral(&responder, "Betting action must be suspend or resume.").await;
                 }
-                tokio::task::spawn_blocking(move || {
+                offload("Betting control", move || {
                     let repo = cama_db::match_runtime::PendingMatchRepository::new(path);
                     let pending = if let Some(id) = pending { id } else {
                         let matches = repo.pending_matches(guild_id).map_err(|e| e.to_string())?;
@@ -107,7 +107,7 @@ impl AdminHandler {
                     }
                     Ok(if suspended {format!("Betting suspended for pending #{pending}, including admin extensions. Hosting continues. The operator and reason were saved.")}
                         else {format!("Betting suspension removed for pending #{pending}. Existing deadlines, gameplay closure, and observation requirements still apply. The operator and reason were saved.")})
-                }).await.map_err(|e| format!("Betting control task failed: {e}"))?
+                }).await?
             }
             "resolve" => {
                 let pending = pending.ok_or("pending_match is required")?;
@@ -132,60 +132,10 @@ fn parse_active_settings(options: &[InteractionOption]) -> Result<DotaHostingOpt
     if options.iter().any(|option| option.name == "hosting") {
         return Err("Use `/admin dota manual` to hand hosting to a human.".to_owned());
     }
-    let settings: Vec<_> = options
-        .iter()
-        .filter(|option| option.name != "pending_match")
-        .cloned()
-        .collect();
-    if settings.is_empty() {
+    if !has_settings(options) {
         return Err("Choose at least one setting to change in the active lobby.".to_owned());
     }
-    parse_settings(&settings)
-}
-
-fn parse_settings(options: &[InteractionOption]) -> Result<DotaHostingOptions, String> {
-    let mut settings = DotaHostingOptions::default();
-    for option in options {
-        match (option.name.as_str(), &option.value) {
-            ("hosting", InteractionValue::String(value)) => {
-                settings.hosting = Some(match value.as_str() {
-                    "bot" => HostingMode::Bot,
-                    "manual" => HostingMode::Manual,
-                    _ => return Err("Hosting must be bot or manual.".to_owned()),
-                });
-            }
-            ("first_pick", InteractionValue::String(value)) => {
-                settings.first_pick = Some(match value.as_str() {
-                    "radiant" => FirstPick::Radiant,
-                    "dire" => FirstPick::Dire,
-                    "random" => FirstPick::Random,
-                    _ => return Err("First pick must be radiant, dire, or random.".to_owned()),
-                });
-            }
-            ("start", InteractionValue::String(value)) => {
-                settings.start = Some(match value.as_str() {
-                    "automatic" => StartMode::Automatic,
-                    "manual" => StartMode::Manual,
-                    _ => return Err("Start must be automatic or manual.".to_owned()),
-                });
-            }
-            (name, InteractionValue::Integer(value)) => {
-                let value = u32::try_from(*value)
-                    .map_err(|_| format!("{name} must be a nonnegative 32-bit integer."))?;
-                match name {
-                    "server_region" => settings.region = Some(value),
-                    "game_mode" => settings.game_mode = Some(value),
-                    "tv_delay" => settings.tv_delay = Some(value),
-                    "league_id" => settings.league_id = Some(value),
-                    "visibility" => settings.visibility = Some(value),
-                    _ => return Err(format!("Unknown Dota setting: {name}.")),
-                }
-            }
-            _ => return Err(format!("Invalid value for Dota setting {}.", option.name)),
-        }
-    }
-    settings.validate()?;
-    Ok(settings)
+    parse_settings(options)
 }
 
 fn format_settings(settings: &DotaHostingOptions, updated: bool) -> String {
@@ -224,22 +174,7 @@ fn format_settings(settings: &DotaHostingOptions, updated: bool) -> String {
 }
 
 fn bounded_integer(name: &str, description: &str, min: i64, max: i64) -> CommandOptionSpec {
-    let mut result = option(name, description, CommandOptionKind::Integer);
-    result.min_integer = Some(min);
-    result.max_integer = Some(max);
-    result
-}
-
-fn integer_choices(name: &str, description: &str, values: &[(&str, i64)]) -> CommandOptionSpec {
-    let mut result = option(name, description, CommandOptionKind::Integer);
-    result.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::Integer {
-            name: (*name).to_owned(),
-            value: *value,
-        })
-        .collect();
-    result
+    option(name, description, CommandOptionKind::Integer).integer_range(min, max)
 }
 
 pub(super) fn options() -> Vec<CommandOptionSpec> {
@@ -248,55 +183,30 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
             "settings",
             "Show or update defaults for future shuffles in this server",
             vec![
-                choices(
-                    option(
-                        "hosting",
-                        "Who creates the Dota lobby",
-                        CommandOptionKind::String,
-                    ),
-                    &[("Bot", "bot"), ("Manual (human host)", "manual")],
-                ),
+                option(
+                    "hosting",
+                    "Who creates the Dota lobby",
+                    CommandOptionKind::String,
+                )
+                .string_choices([("Bot", "bot"), ("Manual (human host)", "manual")]),
                 bounded_integer("server_region", "Dota server region ID (1-100)", 1, 100),
-                integer_choices(
-                    "game_mode",
-                    "Dota game mode",
-                    &[
-                        ("All Pick", 1),
-                        ("Captains Mode", 2),
-                        ("Random Draft", 3),
-                        ("Single Draft", 4),
-                        ("All Random", 5),
-                        ("Least Played", 12),
-                        ("Captains Draft", 16),
-                        ("Ability Draft", 18),
-                        ("All Random Deathmatch", 20),
-                        ("Ranked All Pick", 22),
-                        ("Turbo", 23),
-                    ],
-                ),
-                choices(
-                    option(
-                        "first_pick",
-                        "Team with first pick in the Dota draft",
-                        CommandOptionKind::String,
-                    ),
-                    &[
-                        ("Radiant", "radiant"),
-                        ("Dire", "dire"),
-                        ("Random", "random"),
-                    ],
-                ),
-                choices(
-                    option(
-                        "start",
-                        "Start automatically when ready or wait for an admin",
-                        CommandOptionKind::String,
-                    ),
-                    &[
-                        ("Automatic", "automatic"),
-                        ("Manual (/admin dota start)", "manual"),
-                    ],
-                ),
+                option("game_mode", "Dota game mode", CommandOptionKind::Integer)
+                    .integer_choices(GAME_MODES),
+                option(
+                    "first_pick",
+                    "Team with first pick in the Dota draft",
+                    CommandOptionKind::String,
+                )
+                .string_choices(FIRST_PICKS),
+                option(
+                    "start",
+                    "Start automatically when ready or wait for an admin",
+                    CommandOptionKind::String,
+                )
+                .string_choices([
+                    ("Automatic", "automatic"),
+                    ("Manual (/admin dota start)", "manual"),
+                ]),
                 bounded_integer(
                     "tv_delay",
                     "Dota TV delay enum: 0, 1 (1m), 2 (2m), 3 (5m), 4 (15m)",
@@ -304,11 +214,12 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
                     4,
                 ),
                 bounded_integer("league_id", "Dota league ID", 1, i64::from(u32::MAX)),
-                integer_choices(
+                option(
                     "visibility",
                     "Lobby visibility (joining still requires its password)",
-                    &[("Public", 0), ("Unlisted", 2)],
-                ),
+                    CommandOptionKind::Integer,
+                )
+                .integer_choices(VISIBILITIES),
             ],
         ),
         CommandOptionSpec::subcommand(
@@ -327,7 +238,7 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
         "pending_match",
         "Pending ID; omit when this server has exactly one active bot lobby",
         1,
-        9_007_199_254_740_991,
+        MAX_INTEGER_OPTION,
     ));
     result.push(CommandOptionSpec::subcommand(
         "configure",
@@ -338,14 +249,12 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
         "betting",
         "Suspend or resume wager admission with an audit reason",
         vec![
-            choices(
-                required(
-                    "action",
-                    "Suspend all wagers or remove the suspension",
-                    CommandOptionKind::String,
-                ),
-                &[("Suspend", "suspend"), ("Resume", "resume")],
-            ),
+            required(
+                "action",
+                "Suspend all wagers or remove the suspension",
+                CommandOptionKind::String,
+            )
+            .string_choices([("Suspend", "suspend"), ("Resume", "resume")]),
             required(
                 "reason",
                 "Audit reason (1-300 characters)",
@@ -355,7 +264,7 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
                 "pending_match",
                 "Pending ID; omit if exactly one match is pending",
                 1,
-                9_007_199_254_740_991,
+                MAX_INTEGER_OPTION,
             ),
         ],
     ));
@@ -368,17 +277,15 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
                 "Pending match ID shown by status",
                 CommandOptionKind::Integer,
             ),
-            choices(
-                required(
-                    "outcome",
-                    "Recorded result or void with refunds",
-                    CommandOptionKind::String,
-                ),
-                &[
-                    ("Recorded and settled", "recorded"),
-                    ("Void and refund", "void"),
-                ],
-            ),
+            required(
+                "outcome",
+                "Recorded result or void with refunds",
+                CommandOptionKind::String,
+            )
+            .string_choices([
+                ("Recorded and settled", "recorded"),
+                ("Void and refund", "void"),
+            ]),
             required(
                 "dota_match",
                 "Exact Dota match ID from status; 0 only if unassigned",
@@ -408,7 +315,7 @@ pub(super) fn options() -> Vec<CommandOptionSpec> {
                 "pending_match",
                 "Pending match ID; omit when this server has exactly one active match",
                 1,
-                9_007_199_254_740_991,
+                MAX_INTEGER_OPTION,
             )],
         ));
     }

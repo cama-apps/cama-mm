@@ -49,15 +49,6 @@ pub struct DeadlockTeams {
     pub team2: Vec<DeadlockPlayer>,
 }
 
-/// Exhaustively evaluate unique partitions of an already selected FIFO roster.
-/// At most 462 partitions for 6v6; deterministic ties preserve queue order.
-pub fn balance(
-    format: DeadlockFormat,
-    players: &[DeadlockPlayer],
-) -> Result<DeadlockTeams, &'static str> {
-    balance_with_seed(format, players, 0)
-}
-
 /// Seeded reservoir sampling avoids a fixed first-player side or deterministic tied partition.
 pub fn balance_with_seed(
     format: DeadlockFormat,
@@ -137,14 +128,14 @@ mod tests {
                     sigma: 8.0,
                 })
                 .collect();
-            let teams = balance(format, &players).unwrap();
+            let teams = balance_with_seed(format, &players, 0).unwrap();
             assert_eq!(teams.team1.len(), format.team_size());
             assert_eq!(
                 teams.team1.iter().map(|p| p.mu).sum::<f64>(),
                 teams.team2.iter().map(|p| p.mu).sum::<f64>()
             );
             players[1].steam_id = players[0].steam_id;
-            assert!(balance(format, &players).is_err());
+            assert!(balance_with_seed(format, &players, 0).is_err());
         }
     }
 }

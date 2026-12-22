@@ -1,5 +1,21 @@
 use super::*;
 
+impl Embed {
+    fn discord_safe(&self) -> bool {
+        self.title.len() <= 256
+            && self.description.len() <= 4_096
+            && self.fields.len() <= 25
+            && self.fields.iter().all(|field| {
+                field.name.len() <= 256 && !field.name.is_empty() && field.value.len() <= 1_024
+            })
+            && self
+                .footer
+                .as_ref()
+                .is_none_or(|footer| footer.len() <= 2_048)
+            && self.content_len() <= 6_000
+    }
+}
+
 fn survey(status: SurveyStatus, target_type: Option<SurveyTargetType>) -> Survey {
     Survey {
         survey_id: 11,
@@ -339,22 +355,6 @@ fn test_review_question_picker_escapes_stored_prompts() {
     assert!(!options[0].description.contains("@everyone"));
     assert!(options[0].description.contains("@\u{200b}everyone"));
     assert!(options[0].description.contains("\\*why\\*"));
-}
-
-#[test]
-fn test_response_views_reject_a_different_discord_user_survey_question_view() {
-    let current = session();
-    let view = question_view(&current, &current.questions[0]);
-    assert!(!view.interaction_check(999));
-    assert!(view.interaction_check(42));
-}
-
-#[test]
-fn test_response_views_reject_a_different_discord_user_survey_review_view() {
-    let current = session();
-    let view = review_view(&current);
-    assert!(!view.interaction_check(999));
-    assert!(view.interaction_check(42));
 }
 
 #[test]

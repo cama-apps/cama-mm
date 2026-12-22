@@ -5,7 +5,8 @@
 //! and uses `BEGIN IMMEDIATE` for suspension/audit transitions. Schema helpers
 //! below are read-only contract checks; production Rust performs no DDL.
 
-use std::collections::BTreeSet;
+use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::normalize_guild_id;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -37,6 +38,20 @@ impl SuspensionScope {
             "open" => Some(Self::Open),
             "lowskill" => Some(Self::Lowskill),
             _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn covers(self, lobby: LobbyKind) -> bool {
+        self == Self::All || self == Self::from(lobby)
+    }
+}
+
+impl From<LobbyKind> for SuspensionScope {
+    fn from(kind: LobbyKind) -> Self {
+        match kind {
+            LobbyKind::Open => Self::Open,
+            LobbyKind::LowSkill => Self::Lowskill,
         }
     }
 }
@@ -170,8 +185,8 @@ pub struct LobbySuspension {
 
 impl LobbySuspension {
     #[must_use]
-    pub fn applies_to(&self, lobby_kind: Option<SuspensionScope>) -> bool {
-        lobby_kind.is_none() || self.scope == SuspensionScope::All || lobby_kind == Some(self.scope)
+    pub fn applies_to(&self, lobby: Option<LobbyKind>) -> bool {
+        lobby.is_none_or(|lobby| self.scope.covers(lobby))
     }
 
     #[must_use]
@@ -261,15 +276,6 @@ pub struct RecordModerationEventRequest<'a> {
     pub now: i64,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct CompletedMatch<'a> {
-    pub guild_id: Option<i64>,
-    pub pending_match_id: i64,
-    pub lobby_kind: &'a str,
-    pub match_id: i64,
-    pub recorded_at: i64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveSuspensionOutcome {
     Saved(LobbySuspension),
@@ -282,36 +288,8 @@ pub enum CloseSuspensionOutcome {
     ConflictOrMissing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProgressMatchOutcome {
-    pub progressed_discord_ids: Vec<i64>,
-    pub completed_events: Vec<ModerationEvent>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModerationSchemaContract {
-    pub has_lobby_suspensions: bool,
-    pub has_moderation_events: bool,
-    pub matches_has_lobby_kind: bool,
-    pub suspension_columns: BTreeSet<String>,
-    pub event_columns: BTreeSet<String>,
-    pub low_priority_columns: BTreeSet<String>,
-    pub append_only_update_trigger: bool,
-    pub append_only_delete_trigger: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LowPriorityMigrationState {
-    pub wins_required: i64,
-    pub wins_remaining: i64,
-    pub start_pending_match_id: Option<i64>,
-    pub reason: Option<String>,
-}
-
 #[derive(Debug, Error)]
 pub enum ModerationRepositoryError {
-    #[error("invalid persisted moderation value in {field}: {value}")]
-    InvalidPersistedValue { field: &'static str, value: String },
     #[error("moderation SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -329,62 +307,8 @@ impl ModerationRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
-    }
-
-    pub fn schema_contract(&self) -> Result<ModerationSchemaContract, ModerationRepositoryError> {
-        let connection = self.connection()?;
-        Ok(ModerationSchemaContract {
-            has_lobby_suspensions: table_exists(&connection, "lobby_suspensions")?,
-            has_moderation_events: table_exists(&connection, "moderation_events")?,
-            matches_has_lobby_kind: table_columns(&connection, "matches")?.contains("lobby_kind"),
-            suspension_columns: table_columns(&connection, "lobby_suspensions")?,
-            event_columns: table_columns(&connection, "moderation_events")?,
-            low_priority_columns: table_columns(&connection, "low_priority_state")?,
-            append_only_update_trigger: trigger_exists(&connection, "moderation_events_no_update")?,
-            append_only_delete_trigger: trigger_exists(&connection, "moderation_events_no_delete")?,
-        })
-    }
-
-    pub fn low_priority_migration_state(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<LowPriorityMigrationState>, ModerationRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT wins_required,wins_remaining,start_pending_match_id,reason
-                 FROM low_priority_state WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| {
-                    Ok(LowPriorityMigrationState {
-                        wins_required: row.get(0)?,
-                        wins_remaining: row.get(1)?,
-                        start_pending_match_id: row.get(2)?,
-                        reason: row.get(3)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn pending_match_watermark(
-        &self,
-        guild_id: Option<i64>,
-    ) -> Result<i64, ModerationRepositoryError> {
-        let connection = self.connection()?;
-        query_watermark(&connection, Self::normalize_guild_id(guild_id)).map_err(Into::into)
     }
 
     pub fn suspension(
@@ -393,14 +317,14 @@ impl ModerationRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<LobbySuspension>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        query_suspension(&connection, discord_id, Self::normalize_guild_id(guild_id))
+        query_suspension(&connection, discord_id, normalize_guild_id(guild_id))
     }
 
     pub fn save_suspension(
         &self,
         request: SaveSuspensionRequest<'_>,
     ) -> Result<SaveSuspensionOutcome, ModerationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = query_suspension(&transaction, request.discord_id, guild_id)?;
@@ -479,7 +403,7 @@ impl ModerationRepository {
         &self,
         request: CloseSuspensionRequest<'_>,
     ) -> Result<CloseSuspensionOutcome, ModerationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(current) = query_suspension(&transaction, request.discord_id, guild_id)? else {
@@ -538,7 +462,7 @@ impl ModerationRepository {
         active_only: bool,
     ) -> Result<Vec<LobbySuspension>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let sql = if active_only {
             format!(
                 "{SUSPENSION_SELECT} WHERE s.guild_id=?1 AND s.active=1 ORDER BY s.created_at,s.discord_id"
@@ -572,7 +496,7 @@ impl ModerationRepository {
         offset: i64,
     ) -> Result<Vec<ModerationEvent>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let (sql, values): (String, Vec<i64>) = if let Some(discord_id) = discord_id {
             (
                 format!(
@@ -601,7 +525,7 @@ impl ModerationRepository {
         match_id: i64,
     ) -> Result<Vec<ModerationEvent>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut statement = connection.prepare(&format!(
             "{EVENT_SELECT} WHERE guild_id=?1 AND match_id=?2
              AND event_type IN ('complete','lowprio_complete') ORDER BY event_id"
@@ -610,93 +534,6 @@ impl ModerationRepository {
             .query_map(params![guild_id, match_id], event_from_row)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-
-    pub fn progress_completed_match(
-        &self,
-        completed: CompletedMatch<'_>,
-    ) -> Result<ProgressMatchOutcome, ModerationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(completed.guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut statement = transaction.prepare(&format!(
-            "{SUSPENSION_SELECT} WHERE s.guild_id=?1 AND s.active=1
-             AND s.matches_remaining>0 AND ?2>s.pending_match_watermark
-             AND (s.scope='all' OR s.scope=?3)
-             AND (s.completion!='either' OR s.expires_at IS NULL OR s.expires_at>?4)
-             ORDER BY s.discord_id"
-        ))?;
-        let candidates = statement
-            .query_map(
-                params![
-                    guild_id,
-                    completed.pending_match_id,
-                    completed.lobby_kind,
-                    completed.recorded_at
-                ],
-                suspension_from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        let mut progressed_discord_ids = Vec::new();
-        let mut completed_events = Vec::new();
-        for state in candidates {
-            let remaining = state.matches_remaining.unwrap_or(0).saturating_sub(1);
-            let completes = remaining == 0
-                && (matches!(
-                    state.completion,
-                    SuspensionCompletion::Matches | SuspensionCompletion::Either
-                ) || (state.completion == SuspensionCompletion::Both
-                    && state
-                        .expires_at
-                        .is_some_and(|expires| expires <= completed.recorded_at)));
-            let changed = transaction.execute(
-                "UPDATE lobby_suspensions
-                 SET matches_remaining=?1,active=CASE WHEN ?2 THEN 0 ELSE active END,
-                     revision=revision+1,updated_at=?3
-                 WHERE guild_id=?4 AND discord_id=?5 AND active=1 AND revision=?6",
-                params![
-                    remaining,
-                    completes,
-                    completed.recorded_at,
-                    guild_id,
-                    state.discord_id,
-                    state.revision
-                ],
-            )?;
-            if changed != 1 {
-                continue;
-            }
-            progressed_discord_ids.push(state.discord_id);
-            if completes {
-                completed_events.push(insert_event(
-                    &transaction,
-                    RecordModerationEventRequest {
-                        discord_id: state.discord_id,
-                        guild_id: Some(guild_id),
-                        event_type: ModerationEventType::Complete,
-                        source: ModerationSource::System,
-                        actor_id: None,
-                        reason: Some("Suspension requirements completed"),
-                        scope: Some(state.scope),
-                        completion: Some(state.completion),
-                        expires_at: state.expires_at,
-                        matches_required: state.matches_required,
-                        matches_remaining: Some(0),
-                        pending_match_watermark: Some(state.pending_match_watermark),
-                        wins_required: None,
-                        wins_remaining: None,
-                        match_id: Some(completed.match_id),
-                        now: completed.recorded_at,
-                    },
-                )?);
-            }
-        }
-        transaction.commit()?;
-        Ok(ProgressMatchOutcome {
-            progressed_discord_ids,
-            completed_events,
-        })
     }
 }
 
@@ -758,7 +595,7 @@ pub(crate) fn insert_event_row(
     transaction: &Transaction<'_>,
     request: RecordModerationEventRequest<'_>,
 ) -> Result<i64, rusqlite::Error> {
-    let guild_id = ModerationRepository::normalize_guild_id(request.guild_id);
+    let guild_id = normalize_guild_id(request.guild_id);
     transaction.execute(
         "INSERT INTO moderation_events (
              guild_id,discord_id,event_type,source,actor_id,reason,scope,completion,
@@ -876,38 +713,6 @@ pub(crate) fn query_watermark(
         params![guild_id],
         |row| row.get(0),
     )
-}
-
-fn table_exists(connection: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-            params![table],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|row| row.is_some())
-}
-
-fn trigger_exists(connection: &Connection, trigger: &str) -> Result<bool, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1",
-            params![trigger],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|row| row.is_some())
-}
-
-fn table_columns(
-    connection: &Connection,
-    table: &str,
-) -> Result<BTreeSet<String>, rusqlite::Error> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect()
 }
 
 #[cfg(test)]

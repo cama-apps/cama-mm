@@ -118,11 +118,6 @@ impl GlobalInteractionHooks {
         Self { usage }
     }
 
-    #[must_use]
-    pub const fn usage_monitor(&self) -> &UsageMonitor {
-        &self.usage
-    }
-
     /// Observe an application command before route lookup/handler execution.
     /// Components never reach this method in production.
     pub fn observe_command(&self, qualified_name: Option<&str>) {

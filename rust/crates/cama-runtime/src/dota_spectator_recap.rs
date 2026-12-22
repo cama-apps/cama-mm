@@ -2,6 +2,7 @@
 //! Recaps never participate in settlement and never publish into a live channel.
 mod encoder;
 
+use crate::blocking::offload;
 use crate::{
     InteractionAttachment, InteractionEmbed, InteractionResponse,
     discord_transport::{DiscordMessage, DiscordTransport},
@@ -124,7 +125,7 @@ pub(crate) async fn capture_map(
     frame: crate::dota_live::LiveMapFrame,
     now: i64,
 ) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || {
+    offload("capture map", move || {
         {
             let _lock = FILES.lock().map_err(|e| e.to_string())?;
             if let Some(archive) = load(&directory(&database, guild, pending)?)? {
@@ -152,8 +153,7 @@ pub(crate) async fn capture_map(
         )?;
         Ok(true)
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }
 
 /// Store fresh, policy-qualified PNGs for postgame publication.
@@ -168,11 +168,10 @@ pub(crate) async fn capture(
     png: Vec<u8>,
     now: i64,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    offload("capture", move || {
         capture_sync(&database, guild, pending, valve, clock, &png, now)
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }
 #[allow(clippy::too_many_arguments)]
 fn capture_sync(
@@ -255,7 +254,7 @@ pub(crate) async fn queue_after_summary(
     channel_id: u64,
     summary_message_id: u64,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    offload("queue after summary", move || {
         let _lock = FILES.lock().map_err(|e| e.to_string())?;
         let dir = directory(&database, guild, pending)?;
         let Some(mut archive) = load(&dir)? else {
@@ -312,8 +311,7 @@ pub(crate) async fn queue_after_summary(
         );
         Ok(())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }
 fn delivery_key(archive: &Archive, job: &Job) -> String {
     let hash = Sha256::digest(format!(
@@ -454,16 +452,12 @@ pub(crate) async fn tick(
 ) -> Result<(), String> {
     let db = database.to_owned();
     let allowed = guilds.to_vec();
-    let jobs = tokio::task::spawn_blocking(move || ready_jobs(&db, &allowed, now))
-        .await
-        .map_err(|e| e.to_string())??;
+    let jobs = offload("tick", move || ready_jobs(&db, &allowed, now)).await??;
     for (dir, archive) in jobs {
         // Persist retry backoff before any external action, including lost replies.
         let path = dir.clone();
         let expected = archive.clone();
-        tokio::task::spawn_blocking(move || checkpoint(&path, &expected, now, None))
-            .await
-            .map_err(|e| e.to_string())??;
+        offload("tick", move || checkpoint(&path, &expected, now, None)).await??;
         if let Err(error) = deliver(database, &dir, &archive, discord, now).await {
             tracing::warn!(%error, guild_id=archive.guild_id, pending_match_id=archive.pending_id, "optional map recap will retry");
         }
@@ -481,10 +475,7 @@ async fn deliver(
     let db = database.to_owned();
     let saved = archive.clone();
     let queued = job.clone();
-    if !tokio::task::spawn_blocking(move || canonical_ready(&db, &saved, &queued))
-        .await
-        .map_err(|e| e.to_string())??
-    {
+    if !offload("deliver", move || canonical_ready(&db, &saved, &queued)).await?? {
         return Ok(());
     }
     if discord
@@ -507,7 +498,7 @@ async fn deliver(
             .map(|f| dir.join(&f.file))
             .collect::<Vec<_>>();
         let output = dir.join("recap.gif");
-        let (bytes, info) = tokio::task::spawn_blocking(move || {
+        let (bytes, info) = offload("deliver", move || {
             if output.exists() {
                 fs::remove_file(&output).map_err(|e| e.to_string())?;
             }
@@ -521,8 +512,7 @@ async fn deliver(
             let bytes = fs::read(&output).map_err(|e| e.to_string())?;
             Ok::<_, String>((bytes, info))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let first = archive.frames.first().ok_or("empty recap")?.clock;
         let last = archive.frames.last().ok_or("empty recap")?.clock;
         let filename = format!("match-{}-recap.gif", job.match_id);
@@ -541,10 +531,7 @@ async fn deliver(
         let db = database.to_owned();
         let saved = archive.clone();
         let queued = job.clone();
-        if !tokio::task::spawn_blocking(move || canonical_ready(&db, &saved, &queued))
-            .await
-            .map_err(|e| e.to_string())??
-        {
+        if !offload("deliver", move || canonical_ready(&db, &saved, &queued)).await?? {
             return Ok(());
         }
         if discord
@@ -569,9 +556,10 @@ async fn deliver(
     };
     let path = dir.to_owned();
     let expected = archive.clone();
-    tokio::task::spawn_blocking(move || checkpoint(&path, &expected, now, Some(message_id)))
-        .await
-        .map_err(|e| e.to_string())??;
+    offload("deliver", move || {
+        checkpoint(&path, &expected, now, Some(message_id))
+    })
+    .await??;
     tracing::info!(
         guild_id = archive.guild_id,
         pending_match_id = archive.pending_id,

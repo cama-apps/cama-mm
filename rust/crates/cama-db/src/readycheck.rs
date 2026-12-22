@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, params};
+use cama_domain::guild::normalize_guild_id;
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -33,44 +34,6 @@ pub struct PersistedLobbyState {
     pub embed_message_id: Option<i64>,
     pub origin_channel_id: Option<i64>,
     pub player_join_times: BTreeMap<i64, f64>,
-}
-
-impl PersistedLobbyState {
-    #[must_use]
-    pub fn open(
-        lobby_id: i64,
-        guild_id: Option<i64>,
-        created_by: i64,
-        created_at: impl Into<String>,
-    ) -> Self {
-        Self {
-            lobby_id,
-            guild_id: ReadycheckRepository::normalize_guild_id(guild_id),
-            players: Vec::new(),
-            conditional_players: Vec::new(),
-            status: "open".to_owned(),
-            created_by,
-            created_at: created_at.into(),
-            message_id: None,
-            channel_id: None,
-            thread_id: None,
-            embed_message_id: None,
-            origin_channel_id: None,
-            player_join_times: BTreeMap::new(),
-        }
-    }
-
-    /// Drop the retired conditional queue and any join timestamps that do not
-    /// belong to an active regular player. Returns whether the persisted row
-    /// changed and should be written back during startup hydration.
-    pub fn sanitize_legacy_conditionals(&mut self) -> bool {
-        let original_conditionals = self.conditional_players.len();
-        let original_join_times = self.player_join_times.len();
-        self.conditional_players.clear();
-        self.player_join_times
-            .retain(|player_id, _| self.players.contains(player_id));
-        original_conditionals != 0 || original_join_times != self.player_join_times.len()
-    }
 }
 
 #[derive(Debug, Error)]
@@ -124,22 +87,6 @@ pub struct PendingPrunedNotices {
     pub skipped_keys: Vec<String>,
 }
 
-/// Narrow port used by the ready-check application model.
-pub trait ReadycheckLobbyStore {
-    type Error;
-
-    fn save_lobby_state(&self, state: &PersistedLobbyState) -> Result<(), Self::Error>;
-    fn load_lobby_state(
-        &self,
-        lobby_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<PersistedLobbyState>, Self::Error>;
-
-    fn load_all_lobby_states(&self) -> Result<Vec<PersistedLobbyState>, Self::Error>;
-
-    fn clear_lobby_state(&self, lobby_id: i64, guild_id: Option<i64>) -> Result<bool, Self::Error>;
-}
-
 #[derive(Clone, Debug)]
 pub struct ReadycheckRepository {
     path: PathBuf,
@@ -150,14 +97,6 @@ impl ReadycheckRepository {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-        }
-    }
-
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
         }
     }
 
@@ -242,12 +181,15 @@ impl ReadycheckRepository {
         )? == 1)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load(
         &self,
         lobby_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<PersistedLobbyState>, ReadycheckRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        use rusqlite::OptionalExtension as _;
+
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         connection
             .query_row(
@@ -285,7 +227,7 @@ impl ReadycheckRepository {
         lobby_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, ReadycheckRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         Ok(connection.execute(
             "DELETE FROM lobby_state WHERE lobby_id = ?1 AND guild_id = ?2",
@@ -406,30 +348,6 @@ fn save_lobby_state(
     Ok(())
 }
 
-impl ReadycheckLobbyStore for ReadycheckRepository {
-    type Error = ReadycheckRepositoryError;
-
-    fn save_lobby_state(&self, state: &PersistedLobbyState) -> Result<(), Self::Error> {
-        self.save(state)
-    }
-
-    fn load_lobby_state(
-        &self,
-        lobby_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<PersistedLobbyState>, Self::Error> {
-        self.load(lobby_id, guild_id)
-    }
-
-    fn load_all_lobby_states(&self) -> Result<Vec<PersistedLobbyState>, Self::Error> {
-        self.load_all()
-    }
-
-    fn clear_lobby_state(&self, lobby_id: i64, guild_id: Option<i64>) -> Result<bool, Self::Error> {
-        self.clear(lobby_id, guild_id)
-    }
-}
-
 fn persisted_lobby_from_row(
     row: &rusqlite::Row<'_>,
 ) -> Result<PersistedLobbyState, rusqlite::Error> {
@@ -531,6 +449,31 @@ mod tests {
     use tempfile::{NamedTempFile, TempDir};
 
     use super::*;
+
+    impl PersistedLobbyState {
+        fn open(
+            lobby_id: i64,
+            guild_id: Option<i64>,
+            created_by: i64,
+            created_at: impl Into<String>,
+        ) -> Self {
+            Self {
+                lobby_id,
+                guild_id: normalize_guild_id(guild_id),
+                players: Vec::new(),
+                conditional_players: Vec::new(),
+                status: "open".to_owned(),
+                created_by,
+                created_at: created_at.into(),
+                message_id: None,
+                channel_id: None,
+                thread_id: None,
+                embed_message_id: None,
+                origin_channel_id: None,
+                player_join_times: BTreeMap::new(),
+            }
+        }
+    }
 
     fn repository() -> (NamedTempFile, ReadycheckRepository) {
         let file = NamedTempFile::new().expect("create disposable readycheck database");
@@ -883,36 +826,6 @@ mod tests {
         // Keep `fs` exercised so this invariant also checks the fixture is a
         // real seekable SQLite file rather than an in-memory stand-in.
         assert!(fs::metadata(file.path()).expect("fixture metadata").len() > 0);
-    }
-
-    #[test]
-    fn test_startup_persists_sanitized_legacy_conditional_state() {
-        let (_file, repository) = repository();
-        let mut legacy = guild_state(42, 1, &[1]);
-        legacy.conditional_players = vec![99];
-        legacy.player_join_times = BTreeMap::from([(1, 1_000.0), (99, 2_000.0)]);
-        legacy.message_id = Some(100);
-        legacy.channel_id = Some(200);
-        repository.save(&legacy).expect("save legacy lobby row");
-
-        let mut restored = repository
-            .load_all()
-            .expect("bulk hydrate lobby rows")
-            .pop()
-            .expect("legacy row");
-        assert!(restored.sanitize_legacy_conditionals());
-        repository
-            .save(&restored)
-            .expect("persist sanitized startup state");
-
-        let stored = repository
-            .load(1, Some(42))
-            .expect("reload sanitized row")
-            .expect("row remains open");
-        assert!(stored.conditional_players.is_empty());
-        assert_eq!(stored.player_join_times, BTreeMap::from([(1, 1_000.0)]));
-        assert_eq!(stored.message_id, Some(100));
-        assert_eq!(stored.channel_id, Some(200));
     }
 
     #[test]

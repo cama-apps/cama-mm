@@ -276,16 +276,6 @@ impl SqliteAIQueryRepository {
 }
 
 impl AIQueryRepository for SqliteAIQueryRepository {
-    fn execute_readonly(
-        &self,
-        sql: &str,
-        params: &[Value],
-        max_rows: usize,
-    ) -> Result<Vec<QueryRow>, QueryRepositoryError> {
-        let connection = self.readonly_connection()?;
-        self.execute_on(&connection, sql, params, max_rows)
-    }
-
     fn execute_readonly_guild_scoped(
         &self,
         sql: &str,
@@ -298,11 +288,6 @@ impl AIQueryRepository for SqliteAIQueryRepository {
         }
         let connection = self.scoped_connection(guild_id.unwrap_or_default())?;
         self.execute_on(&connection, sql, params, max_rows)
-    }
-
-    fn get_all_tables(&self) -> Result<Vec<String>, QueryRepositoryError> {
-        let connection = self.readonly_connection()?;
-        self.table_names(&connection)
     }
 
     fn get_guild_scoped_tables(&self) -> Result<BTreeSet<String>, QueryRepositoryError> {
@@ -331,16 +316,6 @@ impl AIQueryRepository for SqliteAIQueryRepository {
             .map_err(|_| QueryRepositoryError::Storage("schema cache poisoned".to_owned()))? =
             Some(scoped.clone());
         Ok(scoped)
-    }
-
-    fn get_table_schema(&self, table: &str) -> Result<Vec<ColumnSchema>, QueryRepositoryError> {
-        let connection = self.readonly_connection()?;
-        self.table_schema_on(&connection, table)
-    }
-
-    fn get_foreign_keys(&self, table: &str) -> Result<Vec<ForeignKey>, QueryRepositoryError> {
-        let connection = self.readonly_connection()?;
-        self.foreign_keys_on(&connection, table)
     }
 
     fn get_schema_metadata(&self) -> Result<SchemaSnapshot, QueryRepositoryError> {

@@ -13,6 +13,7 @@ use cama_app::hero_lookup::{HeroImageSize, HeroLookup, hero_name, hero_short_nam
 use cama_app::pet_assets::{RasterImage, Rgba, decode_png_raster};
 use cama_app::trivia_data::{TriviaDataSource, item_icon_url};
 use cama_app::trivia_image_cache::{TriviaImageCache, production_steam_image_cache_root};
+use cama_domain::pixel_font;
 use fontdue::Font;
 
 use crate::dota_live::{LiveMapFrame, LiveMapHero};
@@ -537,7 +538,8 @@ fn team_color(radiant: bool) -> Rgba {
 fn truncate(text: &str, length: usize) -> String {
     text.chars().take(length).collect()
 }
-fn clock(seconds: i64) -> String {
+/// Game time as `m:ss`, negative before the horn.
+pub(crate) fn clock(seconds: i64) -> String {
     let value = seconds.unsigned_abs();
     format!(
         "{}{}:{:02}",
@@ -859,20 +861,8 @@ impl Canvas {
         } else {
             // Deterministic readable fallback when the fixed font is absent.
             let scale = if size >= 19.0 { 2 } else { 1 };
-            for (index, character) in text.to_ascii_uppercase().chars().enumerate() {
-                for (row, bits) in glyph(character).into_iter().enumerate() {
-                    for col in 0..5 {
-                        if bits & (1 << (4 - col)) != 0 {
-                            self.rect(
-                                x + index as i32 * 6 * scale + col * scale,
-                                y + row as i32 * scale,
-                                scale,
-                                scale,
-                                color,
-                            );
-                        }
-                    }
-                }
+            for (left, top) in pixel_font::cells(text, x, y, scale) {
+                self.rect(left, top, scale, scale, color);
             }
         }
     }
@@ -880,54 +870,6 @@ impl Canvas {
 
 fn font() -> Option<&'static Font> {
     dejavu_font(DejaVuFace::Sans)
-}
-
-fn glyph(c: char) -> [u8; 7] {
-    match c {
-        'A' => [14, 17, 17, 31, 17, 17, 17],
-        'B' => [30, 17, 17, 30, 17, 17, 30],
-        'C' => [14, 17, 16, 16, 16, 17, 14],
-        'D' => [30, 17, 17, 17, 17, 17, 30],
-        'E' => [31, 16, 16, 30, 16, 16, 31],
-        'F' => [31, 16, 16, 30, 16, 16, 16],
-        'G' => [14, 17, 16, 23, 17, 17, 15],
-        'H' => [17, 17, 17, 31, 17, 17, 17],
-        'I' => [14, 4, 4, 4, 4, 4, 14],
-        'J' => [7, 2, 2, 2, 18, 18, 12],
-        'K' => [17, 18, 20, 24, 20, 18, 17],
-        'L' => [16, 16, 16, 16, 16, 16, 31],
-        'M' => [17, 27, 21, 21, 17, 17, 17],
-        'N' => [17, 25, 21, 19, 17, 17, 17],
-        'O' => [14, 17, 17, 17, 17, 17, 14],
-        'P' => [30, 17, 17, 30, 16, 16, 16],
-        'Q' => [14, 17, 17, 17, 21, 18, 13],
-        'R' => [30, 17, 17, 30, 20, 18, 17],
-        'S' => [15, 16, 16, 14, 1, 1, 30],
-        'T' => [31, 4, 4, 4, 4, 4, 4],
-        'U' => [17, 17, 17, 17, 17, 17, 14],
-        'V' => [17, 17, 17, 17, 17, 10, 4],
-        'W' => [17, 17, 17, 21, 21, 21, 10],
-        'X' => [17, 17, 10, 4, 10, 17, 17],
-        'Y' => [17, 17, 10, 4, 4, 4, 4],
-        'Z' => [31, 1, 2, 4, 8, 16, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14],
-        '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31],
-        '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2],
-        '5' => [31, 16, 16, 30, 1, 1, 30],
-        '6' => [14, 16, 16, 30, 17, 17, 14],
-        '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14],
-        '9' => [14, 17, 17, 15, 1, 1, 14],
-        ':' => [0, 4, 4, 0, 4, 4, 0],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
-        '/' => [1, 2, 2, 4, 8, 8, 16],
-        '?' => [14, 17, 1, 2, 4, 0, 4],
-        '.' => [0, 0, 0, 0, 0, 4, 4],
-        ' ' => [0; 7],
-        _ => [0, 0, 0, 0, 0, 0, 0],
-    }
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, params};
 use thiserror::Error;
 
@@ -20,16 +21,6 @@ pub enum EncounterVictimStrategy {
 }
 
 impl EncounterVictimStrategy {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RichestN => "richest_n",
-            Self::ActiveDiggers => "active_diggers",
-            Self::RandomActive => "random_active",
-            Self::DeepestN => "deepest_n",
-        }
-    }
-
     #[must_use]
     pub const fn uses_random_sample(self) -> bool {
         matches!(self, Self::ActiveDiggers | Self::RandomActive)
@@ -66,14 +57,6 @@ impl DigTunnelEncounterRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -93,7 +76,7 @@ fn candidate_ids_on(
     connection: &Connection,
     query: EncounterCandidateQuery,
 ) -> Result<Vec<i64>, DigTunnelEncounterRepositoryError> {
-    let guild_id = DigTunnelEncounterRepository::normalize_guild_id(query.guild_id);
+    let guild_id = normalize_guild_id(query.guild_id);
     let limit = match query.limit {
         Some(limit) => i64::try_from(limit)
             .map_err(|_| DigTunnelEncounterRepositoryError::ArithmeticOverflow)?,

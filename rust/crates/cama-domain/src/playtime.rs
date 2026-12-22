@@ -9,12 +9,11 @@
 //! `utils/playtime.py`.
 
 use std::collections::BTreeSet;
-use std::str::FromStr;
 
 use chrono::{NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 
-use crate::timezone::DEFAULT_TIMEZONE;
+use crate::timezone::{DEFAULT_TIMEZONE, resolve_timezone};
 
 /// Minimal view of a player needed to place them in the aggregate: their
 /// informational play hours (in their own local time) and their general
@@ -115,10 +114,6 @@ pub fn effective_timezone(player: &PlayHoursPlayer) -> &str {
     player.timezone.as_deref().unwrap_or(DEFAULT_TIMEZONE)
 }
 
-fn resolve_tz(name: &str) -> Tz {
-    Tz::from_str(name).unwrap_or(chrono_tz::America::New_York)
-}
-
 fn resolve_local(tz: Tz, naive: chrono::NaiveDateTime) -> chrono::DateTime<Tz> {
     match tz.from_local_datetime(&naive) {
         chrono::LocalResult::Single(dt) => dt,
@@ -135,7 +130,7 @@ pub fn aggregate_popular_hours(
     reporting_timezone: &str,
     today: Option<NaiveDate>,
 ) -> [u32; 24] {
-    let report_tz = resolve_tz(reporting_timezone);
+    let report_tz = resolve_timezone(reporting_timezone);
     let reference_date = today.unwrap_or_else(|| Utc::now().with_timezone(&report_tz).date_naive());
 
     let mut counts = [0u32; 24];
@@ -146,7 +141,7 @@ pub fn aggregate_popular_hours(
         if hours.is_empty() {
             continue;
         }
-        let player_tz = resolve_tz(effective_timezone(player));
+        let player_tz = resolve_timezone(effective_timezone(player));
         for &hour in hours {
             let naive = reference_date.and_hms_opt(hour, 0, 0).unwrap_or_else(|| {
                 reference_date

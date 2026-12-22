@@ -50,7 +50,7 @@ impl Fixture {
                  ) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
                 params![
                     owner.discord_id,
-                    DigRelicRecyclingRepository::normalize_guild_id(owner.guild_id),
+                    normalize_guild_id(owner.guild_id),
                     artifact_id,
                     is_relic,
                     equipped

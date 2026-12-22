@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use cama_domain::digest::sha256_hex;
 use fontdue::{Font, FontSettings};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Runtime location populated by `Dockerfile.rust`.
@@ -121,13 +121,6 @@ pub fn load_dejavu_font_from(
         });
     }
     Ok(bytes)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

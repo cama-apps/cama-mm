@@ -108,10 +108,9 @@ fn player_balance_helpers_apply_the_exact_cas_semantics() {
     let mut db = open(&database);
     let connection = db.transaction().unwrap();
     assert_eq!(
-        player_balance(&connection, USER, GUILD).expect("balance"),
+        balances::player_balance(&connection, USER, GUILD).expect("balance"),
         Some(100)
     );
-    assert!(player_exists(&connection, USER, GUILD).expect("exists"));
     assert_eq!(
         update_player_balance_coalesce_cas(&connection, 90, USER, GUILD, 99).expect("stale cas"),
         0
@@ -125,7 +124,7 @@ fn player_balance_helpers_apply_the_exact_cas_semantics() {
         1
     );
     assert_eq!(
-        player_balance(&connection, USER, GUILD).expect("balance"),
+        balances::player_balance(&connection, USER, GUILD).expect("balance"),
         Some(50)
     );
     let collected = connection
@@ -269,37 +268,6 @@ fn delivery_scan_window_covers_pending_rows_not_the_oldest_actions() {
             .expect("other actor")
             .is_empty()
     );
-}
-
-#[test]
-fn ledger_context_is_installed_and_cleared() {
-    let database = fixture();
-    let connection = open(&database);
-    set_ledger_context(
-        &connection,
-        "dig",
-        USER,
-        "event",
-        "test",
-        "dig paid cost",
-        "{}",
-    )
-    .expect("set");
-    let row: (String, i64) = connection
-        .query_row(
-            "SELECT source, actor_id FROM economy_ledger_context WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("context row");
-    assert_eq!(row, ("dig".to_owned(), USER));
-    clear_ledger_context(&connection).expect("clear");
-    let count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM economy_ledger_context", [], |row| {
-            row.get(0)
-        })
-        .expect("count");
-    assert_eq!(count, 0);
 }
 
 #[test]

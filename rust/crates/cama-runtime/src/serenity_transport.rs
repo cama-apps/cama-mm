@@ -5,6 +5,7 @@
 //! restarts a fully failed client session with bounded backoff.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -23,19 +24,21 @@ use serenity::all::{
     CreateModal, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, CreateThread,
     EditAttachments, EditInteractionResponse, EditMessage, EditThread, EventHandler,
     GatewayIntents, GetMessages, Guild, GuildChannel, GuildId, GuildMemberUpdateEvent,
-    InputTextStyle, Interaction, Member, MessageId, MessageInteractionMetadata, ModalInteraction,
-    Nonce, OnlineStatus, Permissions, Reaction, ReactionType, Ready, UnavailableGuild, User,
-    UserId,
+    InputTextStyle, Interaction, InteractionId, Member, Message, MessageId,
+    MessageInteractionMetadata, ModalInteraction, Nonce, OnlineStatus, Permissions, Reaction,
+    ReactionType, Ready, Role, RoleId, UnavailableGuild, User, UserId,
 };
 use serenity::all::{ChunkGuildFilter, GuildMembersChunkEvent, ShardStageUpdateEvent};
+use serenity::builder::Builder as _;
 use serenity::cache::Cache;
+use serenity::futures::StreamExt as _;
 use serenity::gateway::{ConnectionStage, ShardManager};
-use serenity::http::Http;
+use serenity::http::{CacheHttp, Http};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use crate::admin_provider::{AdminCommandSyncResult, AdminDiscordControl, AdminDiscordHealth};
-use crate::dig_bonus_runtime::{DigBonusDiscordPort, DigBonusSendFailure};
+use crate::dig_bonus_runtime::DigBonusDiscordPort;
 use crate::dig_provider::{
     DigChannelSnapshot, DigDiscordPort, DigPublicHistory, DigPublicHistoryMessage,
     DigPublicSendFailure, DigPublicSendFailureKind,
@@ -58,6 +61,7 @@ use crate::gateway_events::{
     GatewayEventObservers, GatewayMember, GuildMemberPageSource, ReadyRecoveryContext,
 };
 use crate::global_hooks::GlobalInteractionHooks;
+use crate::ids::{signed_id, unsigned_id};
 use crate::mana_provider::{ManaDiscordPort, ManaGuildMember};
 use crate::pet_sweep_worker::{PetSweepDeliveryError, PetSweepDiscordPort};
 use crate::player_name_archive::PlayerNameArchive;
@@ -70,11 +74,11 @@ use crate::raw_reactions::{
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionAllowedMentions,
-    InteractionAttachment, InteractionAttachmentPolicy, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionInitialResponseState,
-    InteractionMessageDelivery, InteractionMessageReceipt, InteractionModal, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionResponseError,
-    InteractionTextInputStyle, InteractionValue, Registry,
+    InteractionAttachment, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionInitialResponseState, InteractionMessageDelivery,
+    InteractionMessageReceipt, InteractionModal, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, InteractionResponseError, InteractionTextInputStyle,
+    InteractionValue, Registry,
 };
 use crate::shop_provider::ShopDiscordPort;
 use crate::survey_provider::{
@@ -142,7 +146,7 @@ fn named_text_channel(
     }
 }
 
-fn is_deadlock_queue_panel(message: &serenity::all::Message, bot: UserId) -> bool {
+fn is_deadlock_queue_panel(message: &Message, bot: UserId) -> bool {
     let queue_title = message.content.starts_with("**Deadlock · ")
         || message.embeds.iter().any(|embed| {
             embed
@@ -175,7 +179,7 @@ pub struct SerenityDiscordTransport {
     context: Arc<RwLock<Option<SerenityContext>>>,
     admin_registry: Arc<RwLock<Option<Arc<Registry>>>>,
     shard_manager: Arc<RwLock<Option<Arc<ShardManager>>>>,
-    gamba_channel_id: Option<i64>,
+    gamba_channel_id: Option<u64>,
     player_names: Arc<PlayerNameArchive>,
 }
 
@@ -185,16 +189,139 @@ struct SerenityContext {
     cache: Arc<Cache>,
 }
 
-impl SerenityDiscordTransport {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+impl SerenityContext {
+    /// The guild channel or thread with this ID, if the gateway has sent it.
+    fn cached_channel(&self, channel_id: ChannelId) -> Option<GuildChannel> {
+        self.cache.guilds().into_iter().find_map(|guild_id| {
+            let guild = self.cache.guild(guild_id)?;
+            guild
+                .channels
+                .get(&channel_id)
+                .or_else(|| guild.threads.iter().find(|thread| thread.id == channel_id))
+                .cloned()
+        })
     }
 
+    /// Ask Discord for a guild channel or thread. `None` when it is gone or
+    /// is a direct-message channel.
+    async fn fetch_channel(&self, channel_id: ChannelId) -> Result<Option<GuildChannel>, String> {
+        let channel = found(self.http.get_channel(channel_id).await)?;
+        Ok(channel.and_then(Channel::guild))
+    }
+
+    async fn channel(&self, channel_id: ChannelId) -> Result<Option<GuildChannel>, String> {
+        match self.cached_channel(channel_id) {
+            Some(channel) => Ok(Some(channel)),
+            None => self.fetch_channel(channel_id).await,
+        }
+    }
+
+    /// The channel's newest `limit` messages, newest first, leaving out those
+    /// sent before `after_unix_seconds`.
+    async fn recent_messages(
+        &self,
+        channel_id: ChannelId,
+        after_unix_seconds: i64,
+        limit: usize,
+    ) -> Result<Vec<Message>, String> {
+        let mut messages: Vec<Message> = Vec::new();
+        let mut before = None;
+        while messages.len() < limit {
+            let page_limit = (limit - messages.len()).min(100) as u8;
+            let mut request = GetMessages::new().limit(page_limit);
+            if let Some(message_id) = before {
+                request = request.before(message_id);
+            }
+            let page = channel_id
+                .messages(self, request)
+                .await
+                .map_err(|error| error.to_string())?;
+            before = page.last().map(|message| message.id);
+            let fetched = page.len();
+            let kept = messages.len();
+            messages
+                .extend(page.into_iter().take_while(|message| {
+                    message.timestamp.unix_timestamp() >= after_unix_seconds
+                }));
+            if fetched < usize::from(page_limit) || messages.len() - kept < fetched {
+                break;
+            }
+        }
+        Ok(messages)
+    }
+
+    async fn edit_message(
+        &self,
+        channel_id: ChannelId,
+        message_id: MessageId,
+        message: DiscordMessage,
+    ) -> serenity::Result<()> {
+        channel_id
+            .edit_message(self, message_id, edit_channel_response(message))
+            .await
+            .map(drop)
+    }
+}
+
+impl CacheHttp for SerenityContext {
+    fn http(&self) -> &Http {
+        &self.http
+    }
+
+    fn cache(&self) -> Option<&Arc<Cache>> {
+        Some(&self.cache)
+    }
+}
+
+/// The status Discord refused a request with, if it answered at all.
+fn refusal_status(error: &serenity::Error) -> Option<u16> {
+    match error {
+        serenity::Error::Http(error) => error.status_code().map(|status| status.as_u16()),
+        _ => None,
+    }
+}
+
+/// `None` when Discord answers that what was asked for does not exist.
+fn found<T>(result: serenity::Result<T>) -> Result<Option<T>, String> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if refusal_status(&error) == Some(404) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A Discord ID that is kept as a signed database integer. Zero and negative
+/// numbers are never Discord IDs.
+fn typed_id<T: From<NonZeroU64>>(id: i64) -> Result<T, String> {
+    u64::try_from(id)
+        .ok()
+        .and_then(NonZeroU64::new)
+        .map(T::from)
+        .ok_or_else(|| format!("{id} is not a Discord ID"))
+}
+
+fn message_receipt(message: &Message) -> DiscordMessageReceipt {
+    DiscordMessageReceipt {
+        channel_id: message.channel_id.get(),
+        message_id: message.id.get(),
+        jump_url: message.link(),
+    }
+}
+
+fn user_snapshot(user: &User) -> DiscordUserSnapshot {
+    DiscordUserSnapshot {
+        user_id: user.id.get(),
+        display_name: user.display_name().to_owned(),
+        account_username: user.name.clone(),
+        is_bot: user.bot,
+    }
+}
+
+impl SerenityDiscordTransport {
     #[must_use]
     pub fn with_gamba_channel_id(gamba_channel_id: Option<i64>) -> Self {
         Self {
-            gamba_channel_id,
+            gamba_channel_id: gamba_channel_id.and_then(|id| u64::try_from(id).ok()),
             ..Self::default()
         }
     }
@@ -313,12 +440,6 @@ impl AdminDiscordControl for SerenityDiscordTransport {
     async fn sync_commands(&self) -> Result<AdminCommandSyncResult, String> {
         let context = self.context()?;
         let registry = self.admin_registry()?;
-        if !registry.global_command_sync_enabled() {
-            return Err(
-                "global command synchronization is disabled until the complete Rust tree is wired"
-                    .to_owned(),
-            );
-        }
         if registry.commands().len() == 0 {
             return Err("refusing to replace Discord commands with an empty tree".to_owned());
         }
@@ -372,12 +493,8 @@ impl ShopDiscordPort for SerenityDiscordTransport {
         user_id: i64,
     ) -> Result<Option<String>, String> {
         let context = self.context()?;
-        let guild_id = u64::try_from(guild_id)
-            .map(GuildId::new)
-            .map_err(|_| "shop guild id is negative".to_owned())?;
-        let user_id = u64::try_from(user_id)
-            .map(UserId::new)
-            .map_err(|_| "shop user id is negative".to_owned())?;
+        let guild_id: GuildId = typed_id(guild_id)?;
+        let user_id: UserId = typed_id(user_id)?;
         if let Some(avatar) = context.cache.guild(guild_id).and_then(|guild| {
             guild
                 .members
@@ -386,44 +503,8 @@ impl ShopDiscordPort for SerenityDiscordTransport {
         }) {
             return Ok(Some(avatar));
         }
-        match guild_id
-            .member((&context.cache, context.http.as_ref()), user_id)
-            .await
-        {
-            Ok(member) => Ok(member.user.avatar_url()),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    async fn shop_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String> {
-        let context = self.context()?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| "shop channel id is negative".to_owned())?;
-        let message = channel_id
-            .send_message(&context.http, channel_response(response))
-            .await
-            .map_err(|error| error.to_string())?;
-        let http = Arc::clone(&context.http);
-        tokio::spawn(async move {
-            tokio::time::sleep(delete_after).await;
-            if let Err(error) = channel_id.delete_message(&http, message.id).await {
-                warn!(%error, "failed to delete temporary shop message");
-            }
-        });
-        Ok(())
+        let member = found(guild_id.member(&context, user_id).await)?;
+        Ok(member.and_then(|member| member.user.avatar_url()))
     }
 }
 
@@ -431,38 +512,8 @@ impl ShopDiscordPort for SerenityDiscordTransport {
 impl DigDiscordPort for SerenityDiscordTransport {
     async fn dig_channel(&self, channel_id: i64) -> Result<Option<DigChannelSnapshot>, String> {
         let context = self.context()?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| "Dig channel id is negative".to_owned())?;
-        let cached = context.cache.guilds().into_iter().find_map(|guild_id| {
-            context.cache.guild(guild_id).and_then(|guild| {
-                guild.channels.get(&channel_id).cloned().or_else(|| {
-                    guild
-                        .threads
-                        .iter()
-                        .find(|thread| thread.id == channel_id)
-                        .cloned()
-                })
-            })
-        });
-        let channel = if let Some(channel) = cached {
-            Some(channel)
-        } else {
-            match context.http.get_channel(channel_id).await {
-                Ok(Channel::Guild(channel)) => Some(channel),
-                Ok(Channel::Private(_)) => None,
-                Err(serenity::Error::Http(error))
-                    if error
-                        .status_code()
-                        .is_some_and(|status| status.as_u16() == 404) =>
-                {
-                    None
-                }
-                Err(error) => return Err(error.to_string()),
-                #[allow(unreachable_patterns)]
-                Ok(_) => None,
-            }
-        };
+        let channel_id: ChannelId = typed_id(channel_id)?;
+        let channel = context.channel(channel_id).await?;
         Ok(channel.and_then(|channel| dig_channel_snapshot(&context, &channel)))
     }
 
@@ -484,9 +535,7 @@ impl DigDiscordPort for SerenityDiscordTransport {
         response: InteractionResponse,
     ) -> Result<(), String> {
         let context = self.context()?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| "Dig channel id is negative".to_owned())?;
+        let channel_id: ChannelId = typed_id(channel_id)?;
         channel_id
             .send_message(&context.http, channel_response(response))
             .await
@@ -501,9 +550,7 @@ impl DigDiscordPort for SerenityDiscordTransport {
         nonce: &str,
     ) -> Result<InteractionMessageReceipt, DigPublicSendFailure> {
         let context = self.context().map_err(DigPublicSendFailure::ambiguous)?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| DigPublicSendFailure::rejected("Dig channel id is negative"))?;
+        let channel_id: ChannelId = typed_id(channel_id).map_err(DigPublicSendFailure::rejected)?;
         channel_id
             .send_message(
                 &context.http,
@@ -532,7 +579,7 @@ impl DigDiscordPort for SerenityDiscordTransport {
         user_id: i64,
         response: InteractionResponse,
     ) -> Result<(), String> {
-        let user_id = u64::try_from(user_id).map_err(|_| "Dig user id is negative".to_owned())?;
+        let user_id = unsigned_id(user_id, "user")?;
         DiscordTransport::send_direct_message(self, user_id, DiscordMessage::silent(response)).await
     }
 
@@ -542,8 +589,7 @@ impl DigDiscordPort for SerenityDiscordTransport {
         message_id: u64,
         emoji: &str,
     ) -> Result<(), String> {
-        let channel_id = u64::try_from(channel_id)
-            .map_err(|_| "Dig reaction channel id is negative".to_owned())?;
+        let channel_id = unsigned_id(channel_id, "channel")?;
         DiscordTransport::add_reaction(self, channel_id, message_id, &DiscordEmoji::unicode(emoji))
             .await
     }
@@ -555,9 +601,7 @@ impl DigDiscordPort for SerenityDiscordTransport {
         limit: usize,
     ) -> Result<DigPublicHistory, String> {
         let context = self.context()?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| "Dig channel id is negative".to_owned())?;
+        let channel_id: ChannelId = typed_id(channel_id)?;
         let bot_user_id = context
             .http
             .get_current_user()
@@ -565,83 +609,46 @@ impl DigDiscordPort for SerenityDiscordTransport {
             .map_err(|error| error.to_string())?
             .id
             .get();
-        let mut before = None;
-        let mut messages = Vec::new();
-        while messages.len() < limit {
-            let page_limit = (limit - messages.len()).min(100) as u8;
-            let mut request = GetMessages::new().limit(page_limit);
-            if let Some(message_id) = before {
-                request = request.before(message_id);
-            }
-            let page = channel_id
-                .messages(&context.http, request)
-                .await
-                .map_err(|error| error.to_string())?;
-            if page.is_empty() {
-                break;
-            }
-            let page_len = page.len();
-            let oldest_before_cutoff = page
-                .last()
-                .is_some_and(|message| message.timestamp.unix_timestamp() < after_unix_seconds);
-            before = page.last().map(|message| message.id);
-            for message in page {
-                if message.timestamp.unix_timestamp() < after_unix_seconds {
-                    continue;
-                }
-                messages.push(DigPublicHistoryMessage {
-                    message_id: message.id.get(),
-                    author_id: message.author.id.get(),
-                    nonce: message.nonce.map(|nonce| match nonce {
-                        Nonce::String(value) => value,
-                        Nonce::Number(value) => value.to_string(),
+        let messages = context
+            .recent_messages(channel_id, after_unix_seconds, limit)
+            .await?
+            .into_iter()
+            .map(|message| DigPublicHistoryMessage {
+                message_id: message.id.get(),
+                author_id: message.author.id.get(),
+                nonce: message.nonce.map(|nonce| match nonce {
+                    Nonce::String(value) => value,
+                    Nonce::Number(value) => value.to_string(),
+                }),
+                interaction_id: message
+                    .interaction_metadata
+                    .as_deref()
+                    .and_then(|metadata| match metadata {
+                        MessageInteractionMetadata::Command(metadata) => Some(metadata.id.get()),
+                        MessageInteractionMetadata::Component(metadata) => Some(metadata.id.get()),
+                        MessageInteractionMetadata::ModalSubmit(metadata) => {
+                            Some(metadata.id.get())
+                        }
+                        MessageInteractionMetadata::Unknown(_) => None,
+                        _ => None,
                     }),
-                    interaction_id: message
-                        .interaction_metadata
-                        .as_deref()
-                        .and_then(|metadata| match metadata {
-                            MessageInteractionMetadata::Command(metadata) => {
-                                Some(metadata.id.get())
-                            }
-                            MessageInteractionMetadata::Component(metadata) => {
-                                Some(metadata.id.get())
-                            }
-                            MessageInteractionMetadata::ModalSubmit(metadata) => {
-                                Some(metadata.id.get())
-                            }
-                            MessageInteractionMetadata::Unknown(_) => None,
-                            _ => None,
-                        }),
-                    content: message.content,
-                    embed_titles: message
-                        .embeds
-                        .iter()
-                        .map(|embed| embed.title.clone())
-                        .collect(),
-                    embed_descriptions: message
-                        .embeds
-                        .iter()
-                        .map(|embed| embed.description.clone())
-                        .collect(),
-                });
-            }
-            if page_len < usize::from(page_limit) || oldest_before_cutoff {
-                break;
-            }
-        }
+                content: message.content,
+                embed_titles: message
+                    .embeds
+                    .iter()
+                    .map(|embed| embed.title.clone())
+                    .collect(),
+                embed_descriptions: message
+                    .embeds
+                    .iter()
+                    .map(|embed| embed.description.clone())
+                    .collect(),
+            })
+            .collect();
         Ok(DigPublicHistory {
             bot_user_id,
             messages,
         })
-    }
-
-    async fn dig_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String> {
-        ShopDiscordPort::shop_send_temporary(self, channel_id, response, delete_after).await
     }
 }
 
@@ -649,9 +656,7 @@ impl DigDiscordPort for SerenityDiscordTransport {
 impl DigBonusDiscordPort for SerenityDiscordTransport {
     async fn guild_members(&self, guild_id: i64) -> Result<Vec<DigBonusGuildMember>, String> {
         let context = self.context()?;
-        let guild_id = u64::try_from(guild_id)
-            .map(GuildId::new)
-            .map_err(|_| "Dig bonus guild id is negative".to_owned())?;
+        let guild_id: GuildId = typed_id(guild_id)?;
         let guild = context.cache.guild(guild_id).ok_or_else(|| {
             "Dig bonus guild is unavailable from Discord's authoritative member cache".to_owned()
         })?;
@@ -660,8 +665,7 @@ impl DigBonusDiscordPort for SerenityDiscordTransport {
             .values()
             .map(|member| {
                 Ok(DigBonusGuildMember {
-                    id: i64::try_from(member.user.id.get())
-                        .map_err(|_| "Dig bonus member id exceeds SQLite INTEGER".to_owned())?,
+                    id: signed_id(member.user.id.get(), "Dig bonus member")?,
                     display_name: member.user.name.clone(),
                     bot: member.user.bot,
                 })
@@ -673,16 +677,12 @@ impl DigBonusDiscordPort for SerenityDiscordTransport {
         &self,
         responder: Arc<dyn InteractionResponder>,
         response: InteractionResponse,
-    ) -> Result<InteractionMessageReceipt, DigBonusSendFailure> {
+    ) -> Result<InteractionMessageReceipt, String> {
         responder
             .followup_with_receipt(response)
             .await
-            .map_err(|error| DigBonusSendFailure::Ambiguous(error.to_string()))?
-            .ok_or_else(|| {
-                DigBonusSendFailure::Ambiguous(
-                    "Dig bonus follow-up did not return a message receipt".to_owned(),
-                )
-            })
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Dig bonus follow-up did not return a message receipt".to_owned())
     }
 
     async fn edit_bonus_message(
@@ -690,17 +690,30 @@ impl DigBonusDiscordPort for SerenityDiscordTransport {
         receipt: InteractionMessageReceipt,
         response: InteractionResponse,
     ) -> Result<(), String> {
-        let context = self.context()?;
-        ChannelId::new(receipt.channel_id)
-            .edit_message(
-                (&context.cache, context.http.as_ref()),
-                MessageId::new(receipt.message_id),
-                edit_channel_response(DiscordMessage::default_mentions(response)),
-            )
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let message = DiscordMessage::default_mentions(response);
+        DiscordTransport::edit_message(self, receipt.channel_id, receipt.message_id, message).await
     }
+}
+
+fn survey_members(
+    guild: &Guild,
+    guild_id: i64,
+    included: impl Fn(&Member) -> bool,
+) -> Result<Vec<cama_app::survey_commands::MemberSnapshot>, String> {
+    let mut members = guild
+        .members
+        .values()
+        .filter(|member| included(member))
+        .map(|member| {
+            Ok(cama_app::survey_commands::MemberSnapshot {
+                discord_id: signed_id(member.user.id.get(), "survey member")?,
+                guild_id,
+                bot: member.user.bot,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    members.sort_unstable_by_key(|member| member.discord_id);
+    Ok(members)
 }
 
 #[async_trait]
@@ -710,30 +723,13 @@ impl SurveyDiscordPort for SerenityDiscordTransport {
         guild_id: i64,
     ) -> Result<cama_app::survey_commands::GuildSnapshot, String> {
         let context = self.context()?;
-        let guild_id = u64::try_from(guild_id)
-            .map(GuildId::new)
-            .map_err(|_| "survey guild id is negative".to_owned())?;
-        let guild = context.cache.guild(guild_id).ok_or_else(|| {
+        let discord_guild: GuildId = typed_id(guild_id)?;
+        let guild = context.cache.guild(discord_guild).ok_or_else(|| {
             "survey guild is unavailable from Discord's authoritative member cache".to_owned()
         })?;
-        let signed_guild = i64::try_from(guild_id.get())
-            .map_err(|_| "survey guild id exceeds SQLite INTEGER".to_owned())?;
-        let mut members = guild
-            .members
-            .values()
-            .map(|member| {
-                Ok(cama_app::survey_commands::MemberSnapshot {
-                    discord_id: i64::try_from(member.user.id.get())
-                        .map_err(|_| "survey member id exceeds SQLite INTEGER".to_owned())?,
-                    guild_id: signed_guild,
-                    bot: member.user.bot,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        members.sort_unstable_by_key(|member| member.discord_id);
         Ok(cama_app::survey_commands::GuildSnapshot {
-            guild_id: signed_guild,
-            members,
+            guild_id,
+            members: survey_members(&guild, guild_id, |_| true)?,
         })
     }
 
@@ -743,40 +739,20 @@ impl SurveyDiscordPort for SerenityDiscordTransport {
         role_id: i64,
     ) -> Result<Option<cama_app::survey_commands::RoleSnapshot>, String> {
         let context = self.context()?;
-        let guild_id = u64::try_from(guild_id)
-            .map(GuildId::new)
-            .map_err(|_| "survey guild id is negative".to_owned())?;
-        let role_id = u64::try_from(role_id)
-            .map(serenity::all::RoleId::new)
-            .map_err(|_| "survey role id is negative".to_owned())?;
-        let guild = context.cache.guild(guild_id).ok_or_else(|| {
+        let discord_guild: GuildId = typed_id(guild_id)?;
+        let role_id: RoleId = typed_id(role_id)?;
+        let guild = context.cache.guild(discord_guild).ok_or_else(|| {
             "survey guild is unavailable from Discord's authoritative member cache".to_owned()
         })?;
         let Some(role) = guild.roles.get(&role_id) else {
             return Ok(None);
         };
-        if role.guild_id != guild_id {
+        if role.guild_id != discord_guild {
             return Ok(None);
         }
-        let signed_guild = i64::try_from(guild_id.get())
-            .map_err(|_| "survey guild id exceeds SQLite INTEGER".to_owned())?;
-        let mut members = guild
-            .members
-            .values()
-            .filter(|member| member.roles.contains(&role_id))
-            .map(|member| {
-                Ok(cama_app::survey_commands::MemberSnapshot {
-                    discord_id: i64::try_from(member.user.id.get())
-                        .map_err(|_| "survey member id exceeds SQLite INTEGER".to_owned())?,
-                    guild_id: signed_guild,
-                    bot: member.user.bot,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        members.sort_unstable_by_key(|member| member.discord_id);
         Ok(Some(cama_app::survey_commands::RoleSnapshot {
-            guild_id: signed_guild,
-            members,
+            guild_id,
+            members: survey_members(&guild, guild_id, |member| member.roles.contains(&role_id))?,
         }))
     }
 
@@ -786,38 +762,24 @@ impl SurveyDiscordPort for SerenityDiscordTransport {
         message: DiscordMessage,
         nonce: &str,
     ) -> Result<DiscordMessageReceipt, SurveyDmError> {
-        let context = self.context().map_err(|message| SurveyDmError {
+        let unavailable = |message| SurveyDmError {
             kind: SurveyDmErrorKind::Unavailable,
             message,
-        })?;
-        let discord_id = u64::try_from(discord_id)
-            .map(UserId::new)
-            .map_err(|_| SurveyDmError {
-                kind: SurveyDmErrorKind::Unavailable,
-                message: "survey recipient id is negative".to_owned(),
-            })?;
-        discord_id
+        };
+        let context = self.context().map_err(unavailable)?;
+        let user_id: UserId = typed_id(discord_id).map_err(unavailable)?;
+        user_id
             .direct_message(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 discord_message(&message)
                     .nonce(Nonce::String(nonce.to_owned()))
                     .enforce_nonce(true),
             )
             .await
-            .map(|sent| DiscordMessageReceipt {
-                channel_id: sent.channel_id.get(),
-                message_id: sent.id.get(),
-                jump_url: sent.link(),
-            })
+            .map(|sent| message_receipt(&sent))
             .map_err(|error| SurveyDmError {
-                kind: match &error {
-                    serenity::Error::Http(http)
-                        if http
-                            .status_code()
-                            .is_some_and(|status| status.as_u16() == 403) =>
-                    {
-                        SurveyDmErrorKind::Forbidden
-                    }
+                kind: match refusal_status(&error) {
+                    Some(403) => SurveyDmErrorKind::Forbidden,
                     _ => SurveyDmErrorKind::Unavailable,
                 },
                 message: error.to_string(),
@@ -831,15 +793,13 @@ impl SurveyDiscordPort for SerenityDiscordTransport {
         limit: usize,
     ) -> Result<SurveyDmHistory, String> {
         let context = self.context()?;
-        let user_id = u64::try_from(discord_id)
-            .map(UserId::new)
-            .map_err(|_| "survey recipient id is negative".to_owned())?;
+        let user_id: UserId = typed_id(discord_id)?;
         let user = user_id
-            .to_user((&context.cache, context.http.as_ref()))
+            .to_user(&context)
             .await
             .map_err(|error| error.to_string())?;
         let channel = user
-            .create_dm_channel((&context.cache, context.http.as_ref()))
+            .create_dm_channel(&context)
             .await
             .map_err(|error| error.to_string())?;
         let bot_user_id = context
@@ -847,68 +807,40 @@ impl SurveyDiscordPort for SerenityDiscordTransport {
             .get_current_user()
             .await
             .map_err(|error| error.to_string())?;
-        let mut before = None;
         let mut messages = Vec::new();
-        while messages.len() < limit {
-            let page_limit = (limit - messages.len()).min(100) as u8;
-            let mut request = GetMessages::new().limit(page_limit);
-            if let Some(message_id) = before {
-                request = request.before(message_id);
-            }
-            let page = channel
-                .id
-                .messages((&context.cache, context.http.as_ref()), request)
-                .await
-                .map_err(|error| error.to_string())?;
-            if page.is_empty() {
-                break;
-            }
-            let page_len = page.len();
-            let oldest_before_cutoff = page
-                .last()
-                .is_some_and(|message| message.timestamp.unix_timestamp() < after_unix_seconds);
-            before = page.last().map(|message| message.id);
-            for message in page {
-                if message.timestamp.unix_timestamp() < after_unix_seconds {
-                    continue;
-                }
-                let components = message
-                    .components
-                    .iter()
-                    .flat_map(|row| row.components.iter())
-                    .filter_map(|component| match component {
-                        ActionRowComponent::Button(button) => match &button.data {
-                            serenity::all::ButtonKind::NonLink { custom_id, .. } => {
-                                Some(custom_id.clone())
-                            }
-                            _ => None,
-                        },
-                        ActionRowComponent::SelectMenu(select) => select.custom_id.clone(),
-                        ActionRowComponent::InputText(_) => None,
+        for message in context
+            .recent_messages(channel.id, after_unix_seconds, limit)
+            .await?
+        {
+            let components = message
+                .components
+                .iter()
+                .flat_map(|row| row.components.iter())
+                .filter_map(|component| match component {
+                    ActionRowComponent::Button(button) => match &button.data {
+                        serenity::all::ButtonKind::NonLink { custom_id, .. } => {
+                            Some(custom_id.clone())
+                        }
                         _ => None,
-                    })
-                    .map(|custom_id| cama_app::survey_commands::MessageComponent {
-                        custom_id: Some(custom_id),
-                    })
-                    .collect();
-                messages.push(cama_app::survey_commands::HistoryMessage {
-                    message_id: i64::try_from(message.id.get())
-                        .map_err(|_| "survey DM id exceeds SQLite INTEGER".to_owned())?,
-                    author_id: i64::try_from(message.author.id.get())
-                        .map_err(|_| "survey DM author id exceeds SQLite INTEGER".to_owned())?,
-                    nonce: None,
-                    components,
-                });
-            }
-            if page_len < usize::from(page_limit) || oldest_before_cutoff {
-                break;
-            }
+                    },
+                    ActionRowComponent::SelectMenu(select) => select.custom_id.clone(),
+                    ActionRowComponent::InputText(_) => None,
+                    _ => None,
+                })
+                .map(|custom_id| cama_app::survey_commands::MessageComponent {
+                    custom_id: Some(custom_id),
+                })
+                .collect();
+            messages.push(cama_app::survey_commands::HistoryMessage {
+                message_id: signed_id(message.id.get(), "survey DM")?,
+                author_id: signed_id(message.author.id.get(), "survey DM author")?,
+                nonce: None,
+                components,
+            });
         }
         Ok(SurveyDmHistory {
-            channel_id: i64::try_from(channel.id.get())
-                .map_err(|_| "survey DM channel id exceeds SQLite INTEGER".to_owned())?,
-            bot_user_id: i64::try_from(bot_user_id.id.get())
-                .map_err(|_| "survey bot id exceeds SQLite INTEGER".to_owned())?,
+            channel_id: signed_id(channel.id.get(), "survey DM channel")?,
+            bot_user_id: signed_id(bot_user_id.id.get(), "survey bot")?,
             messages,
         })
     }
@@ -924,36 +856,15 @@ impl SurveyDiscordPort for SerenityDiscordTransport {
             message,
         };
         let context = self.context().map_err(unavailable)?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| unavailable("survey DM channel id is negative".to_owned()))?;
-        let message_id = u64::try_from(message_id)
-            .map(MessageId::new)
-            .map_err(|_| unavailable("survey DM message id is negative".to_owned()))?;
-        channel_id
-            .edit_message(
-                (&context.cache, context.http.as_ref()),
-                message_id,
-                edit_channel_response(message),
-            )
+        let channel_id = typed_id(channel_id).map_err(unavailable)?;
+        let message_id = typed_id(message_id).map_err(unavailable)?;
+        context
+            .edit_message(channel_id, message_id, message)
             .await
-            .map(drop)
             .map_err(|error| SurveyEditError {
-                kind: match &error {
-                    serenity::Error::Http(http)
-                        if http
-                            .status_code()
-                            .is_some_and(|status| status.as_u16() == 403) =>
-                    {
-                        SurveyEditErrorKind::Forbidden
-                    }
-                    serenity::Error::Http(http)
-                        if http
-                            .status_code()
-                            .is_some_and(|status| status.as_u16() == 404) =>
-                    {
-                        SurveyEditErrorKind::NotFound
-                    }
+                kind: match refusal_status(&error) {
+                    Some(403) => SurveyEditErrorKind::Forbidden,
+                    Some(404) => SurveyEditErrorKind::NotFound,
                     _ => SurveyEditErrorKind::Unavailable,
                 },
                 message: error.to_string(),
@@ -977,13 +888,10 @@ impl GambaGuildSource for SerenityDiscordTransport {
                 continue;
             };
             channels.sort_unstable_by_key(|channel| (channel.position, channel.id.get()));
-            let configured_id = self
-                .gamba_channel_id
-                .and_then(|channel_id| u64::try_from(channel_id).ok());
             let Some(channel) = channels
                 .iter()
                 .find(|channel| {
-                    configured_id == Some(channel.id.get())
+                    self.gamba_channel_id == Some(channel.id.get())
                         && matches!(channel.kind, ChannelType::Text | ChannelType::News)
                 })
                 .or_else(|| {
@@ -998,8 +906,7 @@ impl GambaGuildSource for SerenityDiscordTransport {
             destinations.push(GambaDestination {
                 guild_id: i64::try_from(raw_guild_id)
                     .map_err(|_| "Discord guild ID exceeds SQLite integer range".to_owned())?,
-                channel_id: i64::try_from(channel.id.get())
-                    .map_err(|_| "Discord channel ID exceeds SQLite integer range".to_owned())?,
+                channel_id: signed_id(channel.id.get(), "channel")?,
             });
         }
         Ok(destinations)
@@ -1156,10 +1063,9 @@ impl GlobalCommandSyncOutcome {
 }
 
 impl SerenityHandler {
-    /// Apply the complete composed command tree only after the cutover gate
-    /// has been enabled.  Keeping the HTTP operation and its lifecycle result
-    /// together prevents a failed Discord REST request from being reported as
-    /// a synchronized command tree.
+    /// Replace Discord's global commands with the registered ones. Keeping the
+    /// request and its lifecycle result together prevents a failed one from
+    /// being reported as a synchronized command tree.
     async fn synchronize_global_commands(&self, http: &Http) -> GlobalCommandSyncOutcome {
         let commands = self
             .registry
@@ -1167,13 +1073,7 @@ impl SerenityHandler {
             .map(create_command)
             .collect::<Vec<_>>();
         let command_count = commands.len();
-        let (synchronized, error) = if !self.registry.global_command_sync_enabled() {
-            info!(
-                command_count,
-                "global command synchronization disabled until the complete command tree is wired"
-            );
-            (false, None)
-        } else if commands.is_empty() {
+        let (synchronized, error) = if commands.is_empty() {
             error!(
                 "no Rust command providers registered; preserving Discord's existing global command tree"
             );
@@ -1513,11 +1413,7 @@ impl SerenityHandler {
             ),
             guild_id: command.guild_id.map(|id| id.get()),
             channel_id: Some(command.channel_id.get()),
-            member_permissions: command
-                .member
-                .as_deref()
-                .and_then(|member| member.permissions)
-                .map(|permissions| permissions.bits()),
+            member_permissions: member_permission_bits(command.member.as_deref()),
             options: command
                 .data
                 .options
@@ -1534,12 +1430,13 @@ impl SerenityHandler {
             warn!(command = %command.data.name, "unregistered Discord command received");
             return;
         };
-        let responder = coordinated_responder(Arc::new(CommandResponder {
-            interaction: command,
-            http: context.http,
-            acknowledged: AtomicBool::new(false),
-            deferral: PublicDeferral::default(),
-        }));
+        let responder = coordinated_responder(Arc::new(DiscordResponder::new(
+            context.http,
+            command.id,
+            command.token,
+            command.channel_id,
+            InteractionOrigin::Command,
+        )));
         run_command_handler(
             handler,
             request,
@@ -1574,12 +1471,13 @@ impl SerenityHandler {
             warn!(command = %command.data.name, "unregistered Discord autocomplete received");
             return;
         };
-        let responder = coordinated_responder(Arc::new(CommandResponder {
-            interaction: command,
-            http: context.http,
-            acknowledged: AtomicBool::new(false),
-            deferral: PublicDeferral::default(),
-        }));
+        let responder = coordinated_responder(Arc::new(DiscordResponder::new(
+            context.http,
+            command.id,
+            command.token,
+            command.channel_id,
+            InteractionOrigin::Command,
+        )));
         if let Err(error) = handler.handle(request, Arc::clone(&responder)).await {
             warn!(%error, "autocomplete handler failed");
             if !responder.response_is_done() {
@@ -1600,19 +1498,16 @@ impl SerenityHandler {
             ),
             guild_id: component.guild_id.map(|id| id.get()),
             channel_id: Some(component.channel_id.get()),
-            member_permissions: component
-                .member
-                .as_ref()
-                .and_then(|member| member.permissions)
-                .map(|permissions| permissions.bits()),
+            member_permissions: member_permission_bits(component.member.as_ref()),
             values: component_values(&component.data.kind),
         };
-        let responder = coordinated_responder(Arc::new(ComponentResponder {
-            interaction: component,
-            http: context.http,
-            acknowledged: AtomicBool::new(false),
-            deferral: PublicDeferral::default(),
-        }));
+        let responder = coordinated_responder(Arc::new(DiscordResponder::new(
+            context.http,
+            component.id,
+            component.token,
+            component.channel_id,
+            InteractionOrigin::Component(component.message.id),
+        )));
         let Some(handler) = self.registry.component_handler(&custom_id) else {
             warn!(%custom_id, "unregistered component received");
             let _ = responder
@@ -1647,18 +1542,16 @@ impl SerenityHandler {
             user_display_name: interaction_user_display_name(modal.member.as_ref(), &modal.user),
             guild_id: modal.guild_id.map(|id| id.get()),
             channel_id: Some(modal.channel_id.get()),
-            member_permissions: modal
-                .member
-                .as_ref()
-                .and_then(|member| member.permissions)
-                .map(|permissions| permissions.bits()),
+            member_permissions: member_permission_bits(modal.member.as_ref()),
             fields,
         };
-        let responder = coordinated_responder(Arc::new(ModalResponder {
-            interaction: modal,
-            http: context.http,
-            acknowledged: AtomicBool::new(false),
-        }));
+        let responder = coordinated_responder(Arc::new(DiscordResponder::new(
+            context.http,
+            modal.id,
+            modal.token,
+            modal.channel_id,
+            InteractionOrigin::Modal,
+        )));
         let Some(handler) = self.registry.component_handler(&custom_id) else {
             warn!(%custom_id, "unregistered modal received");
             let _ = responder
@@ -1690,6 +1583,12 @@ fn member_server_nickname(member: &Member) -> Option<String> {
 fn interaction_user_display_name(member: Option<&Member>, user: &User) -> String {
     readable_member_name(member.and_then(|member| member.nick.as_deref()), user)
         .unwrap_or_else(|| cama_domain::discord_content::UNKNOWN_PLAYER.to_owned())
+}
+
+fn member_permission_bits(member: Option<&Member>) -> Option<u64> {
+    member
+        .and_then(|member| member.permissions)
+        .map(|permissions| permissions.bits())
 }
 
 fn member_render_name(member: &Member) -> String {
@@ -1933,7 +1832,6 @@ fn create_option(spec: &CommandOptionSpec) -> CreateCommandOption {
             CommandOptionChoice::Integer { name, value } => {
                 option.add_int_choice(name, i32::try_from(*value).unwrap_or_default())
             }
-            CommandOptionChoice::Number { name, value } => option.add_number_choice(name, *value),
         };
     }
     if let Some(value) = spec.min_integer.and_then(|value| u64::try_from(value).ok()) {
@@ -1966,11 +1864,8 @@ const fn option_kind(kind: CommandOptionKind) -> CommandOptionType {
         CommandOptionKind::Integer => CommandOptionType::Integer,
         CommandOptionKind::Boolean => CommandOptionType::Boolean,
         CommandOptionKind::User => CommandOptionType::User,
-        CommandOptionKind::Channel => CommandOptionType::Channel,
         CommandOptionKind::Role => CommandOptionType::Role,
-        CommandOptionKind::Mentionable => CommandOptionType::Mentionable,
         CommandOptionKind::Number => CommandOptionType::Number,
-        CommandOptionKind::Attachment => CommandOptionType::Attachment,
     }
 }
 
@@ -2057,10 +1952,23 @@ fn component_values(kind: &ComponentInteractionDataKind) -> Vec<String> {
     }
 }
 
-struct CommandResponder {
-    interaction: CommandInteraction,
+/// What a Discord interaction came from, which decides how deferring looks.
+#[derive(Clone, Copy)]
+enum InteractionOrigin {
+    Command,
+    /// A control on the message with this ID.
+    Component(MessageId),
+    Modal,
+}
+
+/// Answers one Discord interaction. [`CoordinatedResponder`] wraps it and
+/// keeps to the single initial response Discord allows.
+struct DiscordResponder {
     http: Arc<Http>,
-    acknowledged: AtomicBool,
+    interaction_id: InteractionId,
+    token: String,
+    channel_id: ChannelId,
+    origin: InteractionOrigin,
     deferral: PublicDeferral,
 }
 
@@ -2074,123 +1982,139 @@ struct CommandResponder {
 #[derive(Default)]
 struct PublicDeferral(tokio::sync::Mutex<bool>);
 
-impl PublicDeferral {
-    async fn deferred(&self, ephemeral: bool) {
-        *self.0.lock().await = !ephemeral;
+impl DiscordResponder {
+    fn new(
+        http: Arc<Http>,
+        interaction_id: InteractionId,
+        token: String,
+        channel_id: ChannelId,
+        origin: InteractionOrigin,
+    ) -> Self {
+        Self {
+            http,
+            interaction_id,
+            token,
+            channel_id,
+            origin,
+            deferral: PublicDeferral::default(),
+        }
     }
 
-    async fn edit_original(
+    async fn initial(
         &self,
-        http: &Http,
-        token: &str,
-        response: InteractionResponse,
-    ) -> serenity::Result<()> {
-        let mut pending = self.0.lock().await;
-        if is_component_only_edit(&response) {
-            edit_component_only_original(http, token, response).await?;
-        } else {
-            serenity::builder::Builder::execute(edit_response(response), http, token).await?;
-        }
-        *pending = false;
-        Ok(())
+        response: CreateInteractionResponse,
+    ) -> Result<(), InteractionResponseError> {
+        response
+            .execute(&self.http, (self.interaction_id, self.token.as_str()))
+            .await
+            .map_err(response_error)
     }
-}
 
-async fn create_interaction_followup(
-    http: &Http,
-    token: &str,
-    deferral: &PublicDeferral,
-    response: InteractionResponse,
-) -> serenity::Result<serenity::all::Message> {
-    // A concurrent follow-up must wait for Discord to confirm what happened
-    // to the public placeholder before sending any private content.
-    let mut pending = deferral.0.lock().await;
-    if *pending && response.ephemeral {
-        // An earlier DELETE can reach Discord while its response is lost.
-        // Unknown Message on this exact endpoint confirms the original is gone.
-        match http.delete_original_interaction_response(token).await {
-            Ok(()) => {}
-            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(
-                ref response,
-            ))) if response.status_code.as_u16() == 404 && response.error.code == 10_008 => {}
-            Err(error) => return Err(error),
+    async fn create_followup(&self, response: InteractionResponse) -> serenity::Result<Message> {
+        // A concurrent follow-up must wait for Discord to confirm what happened
+        // to the public placeholder before sending any private content.
+        let mut pending = self.deferral.0.lock().await;
+        if *pending && response.ephemeral {
+            // An earlier DELETE can reach Discord while its response is lost.
+            // Unknown Message on this exact endpoint confirms the original is gone.
+            match self
+                .http
+                .delete_original_interaction_response(&self.token)
+                .await
+            {
+                Ok(()) => {}
+                Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(
+                    ref response,
+                ))) if response.status_code.as_u16() == 404 && response.error.code == 10_008 => {}
+                Err(error) => return Err(error),
+            }
+            *pending = false;
         }
-        *pending = false;
-    }
-    let message =
-        serenity::builder::Builder::execute(followup_response(response), http, (None, token))
+        let message = followup_response(response)
+            .execute(&self.http, (None, self.token.as_str()))
             .await?;
-    *pending = false;
-    Ok(message)
-}
+        *pending = false;
+        Ok(message)
+    }
 
-impl CommandResponder {
+    /// Send a follow-up, or post a public one straight to the channel when
+    /// the interaction can no longer take it.
     async fn send_followup(
         &self,
         response: InteractionResponse,
     ) -> Result<InteractionMessageReceipt, InteractionResponseError> {
         let fallback = response.clone();
-        match create_interaction_followup(
-            &self.http,
-            &self.interaction.token,
-            &self.deferral,
-            response,
-        )
-        .await
-        {
-            Ok(message) => Ok(InteractionMessageReceipt {
-                message_id: message.id.get(),
-                channel_id: message.channel_id.get(),
-                delivery: InteractionMessageDelivery::InteractionFollowup,
-            }),
-            Err(error) if fallback.ephemeral => Err(response_error(error)),
+        let (message, delivery) = match self.create_followup(response).await {
+            Ok(message) => (message, InteractionMessageDelivery::InteractionFollowup),
+            Err(error) if fallback.ephemeral => return Err(response_error(error)),
             Err(error) => {
                 warn!(%error, "interaction follow-up failed; sending directly to the channel");
-                self.interaction
+                let message = self
                     .channel_id
                     .send_message(&self.http, channel_response(fallback))
                     .await
-                    .map(|message| InteractionMessageReceipt {
-                        message_id: message.id.get(),
-                        channel_id: message.channel_id.get(),
-                        delivery: InteractionMessageDelivery::ChannelFallback,
-                    })
-                    .map_err(response_error)
+                    .map_err(response_error)?;
+                (message, InteractionMessageDelivery::ChannelFallback)
             }
-        }
+        };
+        Ok(InteractionMessageReceipt {
+            message_id: message.id.get(),
+            channel_id: message.channel_id.get(),
+            delivery,
+        })
     }
 }
 
 #[async_trait]
-impl InteractionResponder for CommandResponder {
-    async fn respond(&self, response: InteractionResponse) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(&self.http, initial_response(response))
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
+impl InteractionResponder for DiscordResponder {
+    fn component_message_id(&self) -> Option<u64> {
+        match self.origin {
+            InteractionOrigin::Component(message_id) => Some(message_id.get()),
+            InteractionOrigin::Command | InteractionOrigin::Modal => None,
         }
-        result
     }
 
+    async fn respond(&self, response: InteractionResponse) -> Result<(), InteractionResponseError> {
+        self.initial(CreateInteractionResponse::Message(response_message(
+            response,
+        )))
+        .await
+    }
+
+    /// A slash command shows "thinking". A control or form instead leaves its
+    /// message as it is, unless a form's answer is private.
     async fn defer(&self, ephemeral: bool) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(
-                &self.http,
-                CreateInteractionResponse::Defer(
-                    CreateInteractionResponseMessage::new().ephemeral(ephemeral),
-                ),
-            )
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-            self.deferral.deferred(ephemeral).await;
+        match self.origin {
+            InteractionOrigin::Component(_) => {
+                self.initial(CreateInteractionResponse::Acknowledge).await
+            }
+            InteractionOrigin::Modal if !ephemeral => {
+                self.initial(CreateInteractionResponse::Acknowledge).await
+            }
+            InteractionOrigin::Command | InteractionOrigin::Modal => {
+                self.defer_thinking(ephemeral).await
+            }
         }
-        result
+    }
+
+    async fn defer_thinking(&self, ephemeral: bool) -> Result<(), InteractionResponseError> {
+        self.initial(CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new().ephemeral(ephemeral),
+        ))
+        .await?;
+        *self.deferral.0.lock().await = !ephemeral;
+        Ok(())
+    }
+
+    async fn followup(
+        &self,
+        response: InteractionResponse,
+    ) -> Result<(), InteractionResponseError> {
+        self.send_followup(response).await.map(drop)
+    }
+
+    async fn show_modal(&self, modal: InteractionModal) -> Result<(), InteractionResponseError> {
+        self.initial(serenity_modal(modal)).await
     }
 
     async fn autocomplete(
@@ -2206,34 +2130,10 @@ impl InteractionResponder for CommandResponder {
                 CommandOptionChoice::Integer { name, value } => {
                     response.add_int_choice(name, value)
                 }
-                CommandOptionChoice::Number { name, value } => {
-                    response.add_number_choice(name, value)
-                }
             },
         );
-        let result = self
-            .interaction
-            .create_response(
-                &self.http,
-                CreateInteractionResponse::Autocomplete(response),
-            )
+        self.initial(CreateInteractionResponse::Autocomplete(response))
             .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    async fn followup(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError> {
-        self.send_followup(response).await.map(drop)
-    }
-
-    fn response_is_done(&self) -> bool {
-        self.acknowledged.load(Ordering::Acquire)
     }
 
     async fn followup_with_receipt(
@@ -2243,14 +2143,43 @@ impl InteractionResponder for CommandResponder {
         self.send_followup(response).await.map(Some)
     }
 
+    async fn update(&self, response: InteractionResponse) -> Result<(), InteractionResponseError> {
+        if keeps_existing_media(&response) {
+            self.http
+                .create_interaction_response(
+                    self.interaction_id,
+                    &self.token,
+                    &MediaPreservingCallback::new(response),
+                    Vec::new(),
+                )
+                .await
+                .map_err(response_error)
+        } else {
+            self.initial(CreateInteractionResponse::UpdateMessage(response_message(
+                response,
+            )))
+            .await
+        }
+    }
+
     async fn edit_original(
         &self,
         response: InteractionResponse,
     ) -> Result<(), InteractionResponseError> {
-        self.deferral
-            .edit_original(&self.http, &self.interaction.token, response)
-            .await
-            .map_err(response_error)
+        let mut pending = self.deferral.0.lock().await;
+        if is_component_only_edit(&response) {
+            let edit = MediaPreservingEdit::new(response);
+            self.http
+                .edit_original_interaction_response(&self.token, &edit, Vec::new())
+                .await
+        } else {
+            edit_response(response)
+                .execute(&self.http, self.token.as_str())
+                .await
+        }
+        .map_err(response_error)?;
+        *pending = false;
+        Ok(())
     }
 
     async fn edit_message(
@@ -2258,66 +2187,51 @@ impl InteractionResponder for CommandResponder {
         receipt: InteractionMessageReceipt,
         response: InteractionResponse,
     ) -> Result<(), InteractionResponseError> {
+        let message_id = MessageId::new(receipt.message_id);
         match receipt.delivery {
+            InteractionMessageDelivery::InteractionFollowup if keeps_existing_media(&response) => {
+                let edit = MediaPreservingEdit::new(response);
+                self.http
+                    .edit_followup_message(&self.token, message_id, &edit, Vec::new())
+                    .await
+            }
             InteractionMessageDelivery::InteractionFollowup => {
-                let message_id = MessageId::new(receipt.message_id);
-                if is_component_only_edit(&response) {
-                    edit_component_only_followup(
+                followup_response(response)
+                    .execute(&self.http, (Some(message_id), self.token.as_str()))
+                    .await
+            }
+            InteractionMessageDelivery::ChannelFallback => {
+                ChannelId::new(receipt.channel_id)
+                    .edit_message(
                         &self.http,
-                        &self.interaction.token,
                         message_id,
-                        response,
+                        edit_receipt_channel_message(response),
                     )
                     .await
-                    .map(drop)
-                    .map_err(response_error)
-                } else if preserve_empty_attachments(&response) {
-                    let payload = attachment_preserving_message(response);
-                    self.http
-                        .edit_followup_message(
-                            &self.interaction.token,
-                            message_id,
-                            &payload,
-                            Vec::new(),
-                        )
-                        .await
-                        .map(drop)
-                        .map_err(response_error)
-                } else {
-                    self.interaction
-                        .edit_followup(&self.http, message_id, edit_followup_message(response))
-                        .await
-                        .map(drop)
-                        .map_err(response_error)
-                }
             }
-            InteractionMessageDelivery::ChannelFallback => ChannelId::new(receipt.channel_id)
-                .edit_message(
-                    &self.http,
-                    MessageId::new(receipt.message_id),
-                    edit_receipt_channel_message(response),
-                )
-                .await
-                .map(drop)
-                .map_err(response_error),
         }
+        .map(drop)
+        .map_err(response_error)
     }
 
     async fn delete_message(
         &self,
         receipt: InteractionMessageReceipt,
     ) -> Result<(), InteractionResponseError> {
+        let message_id = MessageId::new(receipt.message_id);
         match receipt.delivery {
-            InteractionMessageDelivery::InteractionFollowup => self
-                .interaction
-                .delete_followup(&self.http, MessageId::new(receipt.message_id))
-                .await
-                .map_err(response_error),
-            InteractionMessageDelivery::ChannelFallback => ChannelId::new(receipt.channel_id)
-                .delete_message(&self.http, MessageId::new(receipt.message_id))
-                .await
-                .map_err(response_error),
+            InteractionMessageDelivery::InteractionFollowup => {
+                self.http
+                    .delete_followup_message(&self.token, message_id)
+                    .await
+            }
+            InteractionMessageDelivery::ChannelFallback => {
+                ChannelId::new(receipt.channel_id)
+                    .delete_message(&self.http, message_id)
+                    .await
+            }
         }
+        .map_err(response_error)
     }
 }
 
@@ -2530,309 +2444,6 @@ impl InteractionResponder for CoordinatedResponder {
     }
 }
 
-struct ComponentResponder {
-    interaction: ComponentInteraction,
-    http: Arc<Http>,
-    acknowledged: AtomicBool,
-    deferral: PublicDeferral,
-}
-
-impl ComponentResponder {
-    async fn send_followup(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<InteractionMessageReceipt, InteractionResponseError> {
-        let fallback = response.clone();
-        match create_interaction_followup(
-            &self.http,
-            &self.interaction.token,
-            &self.deferral,
-            response,
-        )
-        .await
-        {
-            Ok(message) => Ok(InteractionMessageReceipt {
-                message_id: message.id.get(),
-                channel_id: message.channel_id.get(),
-                delivery: InteractionMessageDelivery::InteractionFollowup,
-            }),
-            Err(error) if fallback.ephemeral => Err(response_error(error)),
-            Err(error) => {
-                warn!(%error, "component follow-up failed; sending directly to the channel");
-                self.interaction
-                    .channel_id
-                    .send_message(&self.http, channel_response(fallback))
-                    .await
-                    .map(|message| InteractionMessageReceipt {
-                        message_id: message.id.get(),
-                        channel_id: message.channel_id.get(),
-                        delivery: InteractionMessageDelivery::ChannelFallback,
-                    })
-                    .map_err(response_error)
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl InteractionResponder for ComponentResponder {
-    fn component_message_id(&self) -> Option<u64> {
-        Some(self.interaction.message.id.get())
-    }
-
-    async fn respond(&self, response: InteractionResponse) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(&self.http, initial_response(response))
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    async fn defer(&self, _ephemeral: bool) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(&self.http, component_defer_response(false, false))
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    async fn defer_thinking(&self, ephemeral: bool) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(&self.http, component_defer_response(true, ephemeral))
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-            self.deferral.deferred(ephemeral).await;
-        }
-        result
-    }
-
-    async fn followup(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError> {
-        self.send_followup(response).await.map(drop)
-    }
-
-    async fn show_modal(&self, modal: InteractionModal) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(&self.http, serenity_modal(modal))
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    fn response_is_done(&self) -> bool {
-        self.acknowledged.load(Ordering::Acquire)
-    }
-
-    async fn followup_with_receipt(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<Option<InteractionMessageReceipt>, InteractionResponseError> {
-        self.send_followup(response).await.map(Some)
-    }
-
-    async fn update(&self, response: InteractionResponse) -> Result<(), InteractionResponseError> {
-        let result =
-            if preserve_empty_attachments(&response) || is_component_only_edit(&response) {
-                let payload = attachment_preserving_interaction_callback(response);
-                self.http
-                    .create_interaction_response(
-                        self.interaction.id,
-                        &self.interaction.token,
-                        &payload,
-                        Vec::new(),
-                    )
-                    .await
-            } else {
-                self.interaction
-                    .create_response(
-                        &self.http,
-                        CreateInteractionResponse::UpdateMessage(response_message(response)),
-                    )
-                    .await
-            }
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    async fn edit_original(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError> {
-        self.deferral
-            .edit_original(&self.http, &self.interaction.token, response)
-            .await
-            .map_err(response_error)
-    }
-
-    async fn edit_message(
-        &self,
-        receipt: InteractionMessageReceipt,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError> {
-        match receipt.delivery {
-            InteractionMessageDelivery::InteractionFollowup => {
-                let message_id = MessageId::new(receipt.message_id);
-                if is_component_only_edit(&response) {
-                    edit_component_only_followup(
-                        &self.http,
-                        &self.interaction.token,
-                        message_id,
-                        response,
-                    )
-                    .await
-                    .map(drop)
-                    .map_err(response_error)
-                } else if preserve_empty_attachments(&response) {
-                    let payload = attachment_preserving_message(response);
-                    self.http
-                        .edit_followup_message(
-                            &self.interaction.token,
-                            message_id,
-                            &payload,
-                            Vec::new(),
-                        )
-                        .await
-                        .map(drop)
-                        .map_err(response_error)
-                } else {
-                    self.interaction
-                        .edit_followup(&self.http, message_id, edit_followup_message(response))
-                        .await
-                        .map(drop)
-                        .map_err(response_error)
-                }
-            }
-            InteractionMessageDelivery::ChannelFallback => ChannelId::new(receipt.channel_id)
-                .edit_message(
-                    &self.http,
-                    MessageId::new(receipt.message_id),
-                    edit_receipt_channel_message(response),
-                )
-                .await
-                .map(drop)
-                .map_err(response_error),
-        }
-    }
-
-    async fn delete_message(
-        &self,
-        receipt: InteractionMessageReceipt,
-    ) -> Result<(), InteractionResponseError> {
-        match receipt.delivery {
-            InteractionMessageDelivery::InteractionFollowup => self
-                .interaction
-                .delete_followup(&self.http, MessageId::new(receipt.message_id))
-                .await
-                .map_err(response_error),
-            InteractionMessageDelivery::ChannelFallback => ChannelId::new(receipt.channel_id)
-                .delete_message(&self.http, MessageId::new(receipt.message_id))
-                .await
-                .map_err(response_error),
-        }
-    }
-}
-
-fn component_defer_response(thinking: bool, ephemeral: bool) -> CreateInteractionResponse {
-    if thinking {
-        CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new().ephemeral(ephemeral),
-        )
-    } else {
-        CreateInteractionResponse::Acknowledge
-    }
-}
-
-struct ModalResponder {
-    interaction: ModalInteraction,
-    http: Arc<Http>,
-    acknowledged: AtomicBool,
-}
-
-#[async_trait]
-impl InteractionResponder for ModalResponder {
-    async fn respond(&self, response: InteractionResponse) -> Result<(), InteractionResponseError> {
-        let result = self
-            .interaction
-            .create_response(&self.http, initial_response(response))
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    async fn defer(&self, ephemeral: bool) -> Result<(), InteractionResponseError> {
-        let response = if ephemeral {
-            CreateInteractionResponse::Defer(
-                CreateInteractionResponseMessage::new().ephemeral(true),
-            )
-        } else {
-            // A modal opened from a persistent message uses a deferred message
-            // update without a "thinking" indicator.
-            CreateInteractionResponse::Acknowledge
-        };
-        let result = self
-            .interaction
-            .create_response(&self.http, response)
-            .await
-            .map_err(response_error);
-        if result.is_ok() {
-            self.acknowledged.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    async fn followup(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError> {
-        self.interaction
-            .create_followup(&self.http, followup_response(response))
-            .await
-            .map(drop)
-            .map_err(response_error)
-    }
-
-    fn response_is_done(&self) -> bool {
-        self.acknowledged.load(Ordering::Acquire)
-    }
-
-    async fn edit_original(
-        &self,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError> {
-        let result = if is_component_only_edit(&response) {
-            edit_component_only_original(&self.http, &self.interaction.token, response).await
-        } else {
-            self.interaction
-                .edit_response(&self.http, edit_response(response))
-                .await
-        };
-        result.map(drop).map_err(response_error)
-    }
-}
-
 fn serenity_modal(modal: InteractionModal) -> CreateInteractionResponse {
     let rows = modal
         .inputs
@@ -2862,10 +2473,6 @@ fn serenity_modal(modal: InteractionModal) -> CreateInteractionResponse {
     CreateInteractionResponse::Modal(
         CreateModal::new(modal.custom_id, modal.title).components(rows),
     )
-}
-
-fn initial_response(response: InteractionResponse) -> CreateInteractionResponse {
-    CreateInteractionResponse::Message(response_message(response))
 }
 
 fn response_message(response: InteractionResponse) -> CreateInteractionResponseMessage {
@@ -2903,86 +2510,55 @@ fn followup_response(response: InteractionResponse) -> CreateInteractionResponse
     message.components(serenity_components(&response.components))
 }
 
+/// Serenity 0.12.5's own edit builders always serialize `attachments`, even
+/// when no files were supplied, and Discord treats that empty list as an
+/// instruction to remove existing uploads. Edits that keep a message's media
+/// therefore go through the lower-level HTTP adapter with this payload, which
+/// leaves out every field that is not changing.
 #[derive(serde::Serialize)]
-struct AttachmentPreservingInteractionMessage {
+struct MediaPreservingEdit {
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     embeds: Option<Vec<CreateEmbed>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowed_mentions: Option<CreateAllowedMentions>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    components: Option<Vec<CreateActionRow>>,
+    components: Vec<CreateActionRow>,
 }
 
+impl MediaPreservingEdit {
+    fn new(response: InteractionResponse) -> Self {
+        let embeds = (!is_component_only_edit(&response))
+            .then(|| response.embeds.iter().map(serenity_embed).collect());
+        Self {
+            content: (!response.content.is_empty()).then_some(response.content),
+            embeds,
+            allowed_mentions: serenity_allowed_mentions(&response.allowed_mentions),
+            components: serenity_components(&response.components),
+        }
+    }
+}
+
+/// The same edit as the initial response to a control on that message.
 #[derive(serde::Serialize)]
-struct AttachmentPreservingInteractionCallback {
+struct MediaPreservingCallback {
     #[serde(rename = "type")]
     response_type: u8,
-    data: AttachmentPreservingInteractionMessage,
+    data: MediaPreservingEdit,
 }
 
-fn attachment_preserving_message(
-    response: InteractionResponse,
-) -> AttachmentPreservingInteractionMessage {
-    let component_only = is_component_only_edit(&response);
-    AttachmentPreservingInteractionMessage {
-        content: (!response.content.is_empty()).then_some(response.content),
-        embeds: (!component_only).then_some(response.embeds.iter().map(serenity_embed).collect()),
-        allowed_mentions: serenity_allowed_mentions(&response.allowed_mentions),
-        components: Some(serenity_components(&response.components)),
-    }
-}
-
-fn attachment_preserving_interaction_callback(
-    response: InteractionResponse,
-) -> AttachmentPreservingInteractionCallback {
-    AttachmentPreservingInteractionCallback {
-        response_type: 7,
-        data: attachment_preserving_message(response),
-    }
-}
-
-fn edit_followup_message(response: InteractionResponse) -> CreateInteractionResponseFollowup {
-    if is_component_only_edit(&response) {
-        let mut message = CreateInteractionResponseFollowup::new()
-            .components(serenity_components(&response.components));
-        if let Some(allowed_mentions) = serenity_allowed_mentions(&response.allowed_mentions) {
-            message = message.allowed_mentions(allowed_mentions);
+impl MediaPreservingCallback {
+    fn new(response: InteractionResponse) -> Self {
+        Self {
+            response_type: 7,
+            data: MediaPreservingEdit::new(response),
         }
-        message
-    } else {
-        followup_response(response)
     }
 }
 
-/// Serenity 0.12.5's `CreateInteractionResponseFollowup` always serializes
-/// its `attachments` field, even when no files were supplied. Discord treats
-/// that empty list as an instruction to remove existing uploads on an edit.
-/// Component-only edits must therefore use the lower-level HTTP adapter with
-/// a payload that omits the field entirely, so only the view changes.
-#[derive(serde::Serialize)]
-struct ComponentOnlyInteractionEdit {
-    components: Vec<CreateActionRow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    allowed_mentions: Option<CreateAllowedMentions>,
-}
-
-fn component_only_interaction_edit(response: InteractionResponse) -> ComponentOnlyInteractionEdit {
-    ComponentOnlyInteractionEdit {
-        components: serenity_components(&response.components),
-        allowed_mentions: serenity_allowed_mentions(&response.allowed_mentions),
-    }
-}
-
-async fn edit_component_only_original(
-    http: &Http,
-    interaction_token: &str,
-    response: InteractionResponse,
-) -> serenity::Result<serenity::all::Message> {
-    let edit = component_only_interaction_edit(response);
-    http.edit_original_interaction_response(interaction_token, &edit, Vec::new())
-        .await
+/// Whether editing a message to `response` leaves its uploads in place.
+fn keeps_existing_media(response: &InteractionResponse) -> bool {
+    preserve_empty_attachments(response) || is_component_only_edit(response)
 }
 
 /// Resolve a guild's name over HTTP when the gateway cache cannot answer.
@@ -2991,28 +2567,8 @@ async fn edit_component_only_original(
 /// reachable in tests: the method itself needs a live gateway context first,
 /// which is why its siblings have no coverage.
 async fn fetch_guild_name(http: &Http, guild_id: GuildId) -> Result<Option<String>, String> {
-    match guild_id.to_partial_guild(http).await {
-        Ok(guild) => Ok(Some(guild.name)),
-        Err(serenity::Error::Http(error))
-            if error
-                .status_code()
-                .is_some_and(|status| status.as_u16() == 404) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-async fn edit_component_only_followup(
-    http: &Http,
-    interaction_token: &str,
-    message_id: MessageId,
-    response: InteractionResponse,
-) -> serenity::Result<serenity::all::Message> {
-    let edit = component_only_interaction_edit(response);
-    http.edit_followup_message(interaction_token, message_id, &edit, Vec::new())
-        .await
+    let guild = found(guild_id.to_partial_guild(http).await)?;
+    Ok(guild.map(|guild| guild.name))
 }
 
 fn edit_receipt_channel_message(response: InteractionResponse) -> EditMessage {
@@ -3029,8 +2585,7 @@ fn edit_receipt_channel_message(response: InteractionResponse) -> EditMessage {
 }
 
 fn is_component_only_edit(response: &InteractionResponse) -> bool {
-    response.attachment_policy != InteractionAttachmentPolicy::Clear
-        && response.content.is_empty()
+    response.content.is_empty()
         && response.embeds.is_empty()
         && response.attachments.is_empty()
         && !response.components.is_empty()
@@ -3074,15 +2629,14 @@ fn channel_response_with_delivery_key(
 }
 
 fn discord_message(message: &DiscordMessage) -> CreateMessage {
-    let response = apply_discord_mentions(message.response.clone(), message);
-    suppress_message_notifications(channel_response(response), message)
+    suppress_message_notifications(channel_response(message.response.clone()), message)
 }
 
 fn discord_message_with_delivery_key(
     message: &DiscordMessage,
     delivery_key: &str,
 ) -> CreateMessage {
-    let response = apply_discord_mentions(message.response.clone(), message);
+    let response = message.response.clone();
     suppress_message_notifications(
         channel_response_with_delivery_key(response, delivery_key),
         message,
@@ -3147,13 +2701,11 @@ fn serenity_allowed_mentions(policy: &InteractionAllowedMentions) -> Option<Crea
 }
 
 fn include_response_attachments(response: &InteractionResponse) -> bool {
-    !response.attachments.is_empty()
-        || response.attachment_policy != InteractionAttachmentPolicy::Preserve
+    !response.attachments.is_empty() || !response.keep_attachments
 }
 
 fn preserve_empty_attachments(response: &InteractionResponse) -> bool {
-    response.attachments.is_empty()
-        && response.attachment_policy == InteractionAttachmentPolicy::Preserve
+    response.attachments.is_empty() && response.keep_attachments
 }
 
 fn serenity_embed(embed: &InteractionEmbed) -> CreateEmbed {
@@ -3258,9 +2810,16 @@ fn discord_reaction_type(emoji: &DiscordEmoji) -> ReactionType {
 }
 
 fn edit_channel_response(message: DiscordMessage) -> EditMessage {
+    let components = serenity_components(&message.response.components);
+    edit_message_body(message).components(components)
+}
+
+/// An edit that leaves out the components, so Discord keeps the controls the
+/// message already has.
+fn edit_message_body(message: DiscordMessage) -> EditMessage {
     let include_attachments = include_response_attachments(&message.response);
     let response = message.response;
-    let mut edit = EditMessage::new().components(serenity_components(&response.components));
+    let mut edit = EditMessage::new();
     if message.content_mode != crate::discord_transport::DiscordMessageContentMode::PreserveBody {
         edit = edit.embeds(response.embeds.iter().map(serenity_embed).collect());
         if include_attachments {
@@ -3275,35 +2834,10 @@ fn edit_channel_response(message: DiscordMessage) -> EditMessage {
     if message.content_mode == crate::discord_transport::DiscordMessageContentMode::Replace {
         edit = edit.content(response.content);
     }
-    let mentions = match message.allowed_mentions {
-        crate::discord_transport::DiscordAllowedMentions::Default => None,
-        crate::discord_transport::DiscordAllowedMentions::None => {
-            Some(CreateAllowedMentions::new())
-        }
-        crate::discord_transport::DiscordAllowedMentions::Users(users) => {
-            Some(CreateAllowedMentions::new().users(users))
-        }
-    };
-    if let Some(mentions) = mentions {
+    if let Some(mentions) = serenity_allowed_mentions(&response.allowed_mentions) {
         edit = edit.allowed_mentions(mentions);
     }
     edit
-}
-
-fn apply_discord_mentions(
-    mut response: InteractionResponse,
-    message: &DiscordMessage,
-) -> InteractionResponse {
-    response.allowed_mentions = match &message.allowed_mentions {
-        crate::discord_transport::DiscordAllowedMentions::Default => {
-            InteractionAllowedMentions::Default
-        }
-        crate::discord_transport::DiscordAllowedMentions::None => InteractionAllowedMentions::None,
-        crate::discord_transport::DiscordAllowedMentions::Users(users) => {
-            InteractionAllowedMentions::Users(users.iter().copied().collect())
-        }
-    };
-    response
 }
 
 fn serenity_duel_channel_snapshot(
@@ -3377,16 +2911,14 @@ fn dig_channel_snapshot(
 impl DuelDiscordPort for SerenityDiscordTransport {
     async fn guild_snapshot(&self, guild_id: i64) -> Result<Option<DuelGuildSnapshot>, String> {
         let context = self.context()?;
-        let Ok(guild_id) = u64::try_from(guild_id) else {
+        let Ok(discord_guild) = typed_id::<GuildId>(guild_id) else {
             return Ok(None);
         };
-        let guild_id = GuildId::new(guild_id);
-        let Some((snapshot_guild_id, channels)) = context.cache.guild(guild_id).map(|guild| {
-            (
-                guild.id,
-                guild.channels.values().cloned().collect::<Vec<_>>(),
-            )
-        }) else {
+        let Some(channels) = context
+            .cache
+            .guild(discord_guild)
+            .map(|guild| guild.channels.values().cloned().collect::<Vec<_>>())
+        else {
             return Ok(None);
         };
         let text_channels = channels
@@ -3395,61 +2927,35 @@ impl DuelDiscordPort for SerenityDiscordTransport {
             .filter(|channel| channel.kind == DuelChannelKind::Text)
             .collect();
         Ok(Some(DuelGuildSnapshot {
-            id: i64::try_from(snapshot_guild_id.get())
-                .map_err(|_| "Discord guild ID exceeds SQLite integer range".to_owned())?,
+            id: guild_id,
             text_channels,
         }))
     }
 
     async fn cached_channel(&self, channel_id: i64) -> Result<Option<DuelChannelSnapshot>, String> {
         let context = self.context()?;
-        let Ok(channel_id) = u64::try_from(channel_id) else {
+        let Ok(channel_id) = typed_id(channel_id) else {
             return Ok(None);
         };
-        let channel_id = ChannelId::new(channel_id);
-        let channel = context.cache.guilds().into_iter().find_map(|guild_id| {
-            context.cache.guild(guild_id).and_then(|guild| {
-                guild.channels.get(&channel_id).cloned().or_else(|| {
-                    guild
-                        .threads
-                        .iter()
-                        .find(|channel| channel.id == channel_id)
-                        .cloned()
-                })
-            })
-        });
-        Ok(channel
-            .as_ref()
-            .and_then(|channel| serenity_duel_channel_snapshot(&context, channel)))
+        Ok(context
+            .cached_channel(channel_id)
+            .and_then(|channel| serenity_duel_channel_snapshot(&context, &channel)))
     }
 
     async fn fetch_channel(&self, channel_id: i64) -> Result<Option<DuelChannelSnapshot>, String> {
         let context = self.context()?;
-        let Ok(channel_id) = u64::try_from(channel_id) else {
+        let Ok(channel_id) = typed_id(channel_id) else {
             return Ok(None);
         };
-        match context.http.get_channel(ChannelId::new(channel_id)).await {
-            Ok(Channel::Guild(channel)) => Ok(serenity_duel_channel_snapshot(&context, &channel)),
-            Ok(Channel::Private(_)) => Ok(None),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.to_string()),
-            #[allow(unreachable_patterns)]
-            Ok(_) => Ok(None),
-        }
+        let channel = context.fetch_channel(channel_id).await?;
+        Ok(channel.and_then(|channel| serenity_duel_channel_snapshot(&context, &channel)))
     }
 
     async fn send_message(&self, channel_id: i64, message: DiscordMessage) -> Result<(), String> {
-        let channel_id = u64::try_from(channel_id)
-            .map_err(|_| "Discord channel ID is outside the supported range".to_owned())?;
+        let channel_id = unsigned_id(channel_id, "channel")?;
         DiscordTransport::send_message(self, channel_id, message)
             .await
-            .map(|_| ())
+            .map(drop)
     }
 
     async fn edit_message(
@@ -3458,10 +2964,8 @@ impl DuelDiscordPort for SerenityDiscordTransport {
         message_id: i64,
         message: DiscordMessage,
     ) -> Result<(), String> {
-        let channel_id = u64::try_from(channel_id)
-            .map_err(|_| "Discord channel ID is outside the supported range".to_owned())?;
-        let message_id = u64::try_from(message_id)
-            .map_err(|_| "Discord message ID is outside the supported range".to_owned())?;
+        let channel_id = unsigned_id(channel_id, "channel")?;
+        let message_id = unsigned_id(message_id, "message")?;
         DiscordTransport::edit_message(self, channel_id, message_id, message).await
     }
 
@@ -3488,15 +2992,14 @@ impl PetSweepDiscordPort for SerenityDiscordTransport {
     ) -> Result<Option<i64>, String> {
         let context = self.context()?;
         let (Ok(guild_id), Ok(channel_id)) = (
-            u64::try_from(guild_id),
-            u64::try_from(configured_channel_id),
+            typed_id::<GuildId>(guild_id),
+            typed_id::<ChannelId>(configured_channel_id),
         ) else {
             return Ok(None);
         };
-        let channel_id = ChannelId::new(channel_id);
         Ok(context
             .cache
-            .guild(GuildId::new(guild_id))
+            .guild(guild_id)
             .and_then(|guild| guild.channels.get(&channel_id).cloned())
             .filter(|channel| channel.kind == ChannelType::Text)
             .and_then(|channel| i64::try_from(channel.id.get()).ok()))
@@ -3508,33 +3011,20 @@ impl PetSweepDiscordPort for SerenityDiscordTransport {
         message: DiscordMessage,
     ) -> Result<(), PetSweepDeliveryError> {
         let context = self.context().map_err(PetSweepDeliveryError::Transient)?;
-        let channel_id = u64::try_from(channel_id).map_err(|_| {
-            PetSweepDeliveryError::Transient(
-                "Discord pet channel ID is outside the supported range".to_owned(),
-            )
-        })?;
-        match ChannelId::new(channel_id)
-            .send_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&message),
-            )
+        let channel_id: ChannelId =
+            typed_id(channel_id).map_err(PetSweepDeliveryError::Transient)?;
+        channel_id
+            .send_message(&context, discord_message(&message))
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 403) =>
-            {
-                Err(PetSweepDeliveryError::Forbidden)
-            }
-            Err(error) => Err(PetSweepDeliveryError::Transient(error.to_string())),
-        }
+            .map(drop)
+            .map_err(|error| match refusal_status(&error) {
+                Some(403) => PetSweepDeliveryError::Forbidden,
+                _ => PetSweepDeliveryError::Transient(error.to_string()),
+            })
     }
 
     async fn send_dm(&self, user_id: i64, message: DiscordMessage) -> Result<(), String> {
-        let user_id = u64::try_from(user_id)
-            .map_err(|_| "Discord pet owner ID is outside the supported range".to_owned())?;
+        let user_id = unsigned_id(user_id, "pet owner")?;
         DiscordTransport::send_direct_message(self, user_id, message).await
     }
 
@@ -3549,6 +3039,31 @@ impl PetSweepDiscordPort for SerenityDiscordTransport {
     }
 }
 
+impl SerenityDiscordTransport {
+    /// Edit a message in a market's thread, reopening the thread if needed.
+    /// Does nothing when the message is gone.
+    async fn edit_prediction_message(
+        &self,
+        thread_id: i64,
+        message_id: i64,
+        edit: EditMessage,
+    ) -> Result<(), String> {
+        let context = self.context()?;
+        let channel_id: ChannelId = typed_id(thread_id)?;
+        let message_id: MessageId = typed_id(message_id)?;
+        // Fetch before unarchiving: a vanished message must not revive an
+        // archived market thread for nothing.
+        let Some(mut message) = found(channel_id.message(&context, message_id).await)? else {
+            return Ok(());
+        };
+        ensure_prediction_thread_writable(&context, channel_id).await?;
+        message
+            .edit(&context, edit)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[async_trait]
 impl PredictionDiscordPort for SerenityDiscordTransport {
     async fn edit_prediction_market_message(
@@ -3557,58 +3072,8 @@ impl PredictionDiscordPort for SerenityDiscordTransport {
         message_id: i64,
         message: DiscordMessage,
     ) -> Result<(), String> {
-        let context = self.context()?;
-        let thread_id = u64::try_from(thread_id).map_err(|_| {
-            "Discord prediction thread ID is outside the supported range".to_owned()
-        })?;
-        let message_id = u64::try_from(message_id).map_err(|_| {
-            "Discord prediction message ID is outside the supported range".to_owned()
-        })?;
-        let channel_id = ChannelId::new(thread_id);
-
-        // Fetch before unarchiving: a vanished message must not revive an
-        // archived market thread for nothing.
-        let mut fetched = match channel_id
-            .message(
-                (&context.cache, context.http.as_ref()),
-                MessageId::new(message_id),
-            )
+        self.edit_prediction_message(thread_id, message_id, edit_message_body(message))
             .await
-        {
-            Ok(message) => message,
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        ensure_prediction_thread_writable(&context, channel_id).await?;
-
-        let response = apply_discord_mentions(message.response.clone(), &message);
-        let attachments = response
-            .attachments
-            .iter()
-            .map(serenity_attachment)
-            .fold(EditAttachments::new(), EditAttachments::add);
-        let mut edit = EditMessage::new()
-            .embeds(response.embeds.iter().map(serenity_embed).collect())
-            .attachments(attachments);
-        if message.content_mode == crate::discord_transport::DiscordMessageContentMode::Replace {
-            edit = edit.content(response.content);
-        }
-        if let Some(mentions) = serenity_allowed_mentions(&response.allowed_mentions) {
-            edit = edit.allowed_mentions(mentions);
-        }
-        // Omit components entirely: Serenity then retains the live persistent
-        // market buttons already present on the message.
-        fetched
-            .edit((&context.cache, context.http.as_ref()), edit)
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
     }
 
     async fn send_prediction_thread_message(
@@ -3617,16 +3082,10 @@ impl PredictionDiscordPort for SerenityDiscordTransport {
         message: DiscordMessage,
     ) -> Result<(), String> {
         let context = self.context()?;
-        let thread_id = u64::try_from(thread_id).map_err(|_| {
-            "Discord prediction thread ID is outside the supported range".to_owned()
-        })?;
-        let channel_id = ChannelId::new(thread_id);
+        let channel_id: ChannelId = typed_id(thread_id)?;
         ensure_prediction_thread_writable(&context, channel_id).await?;
         channel_id
-            .send_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&message),
-            )
+            .send_message(&context, discord_message(&message))
             .await
             .map(drop)
             .map_err(|error| error.to_string())
@@ -3678,15 +3137,9 @@ impl ScoutChannelPort for SerenityDiscordTransport {
         channel_id: i64,
     ) -> Result<bool, String> {
         let context = self.context()?;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .map_err(|_| "Discord scout guild ID is outside the supported range")?,
-        );
-        let channel_id = ChannelId::new(
-            u64::try_from(channel_id)
-                .map_err(|_| "Discord scout channel ID is outside the supported range")?,
-        );
-        let Some(mut channel) = prediction_channel(&context, guild_id, channel_id).await? else {
+        let guild_id: GuildId = typed_id(guild_id)?;
+        let channel_id: ChannelId = typed_id(channel_id)?;
+        let Some(mut channel) = context.channel(channel_id).await? else {
             return Ok(false);
         };
         if channel.guild_id != guild_id {
@@ -3699,7 +3152,7 @@ impl ScoutChannelPort for SerenityDiscordTransport {
             let Some(parent_id) = channel.parent_id else {
                 return Ok(false);
             };
-            let Some(parent) = prediction_channel(&context, guild_id, parent_id).await? else {
+            let Some(parent) = context.channel(parent_id).await? else {
                 return Ok(false);
             };
             channel = parent;
@@ -3718,21 +3171,12 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
         channel_id: i64,
     ) -> Result<bool, String> {
         let context = self.context()?;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .map_err(|_| "Discord prediction guild ID is outside the supported range")?,
-        );
-        let channel_id = ChannelId::new(
-            u64::try_from(channel_id)
-                .map_err(|_| "Discord prediction channel ID is outside the supported range")?,
-        );
-        let configured_id = self
-            .gamba_channel_id
-            .and_then(|channel_id| u64::try_from(channel_id).ok());
-        if configured_gamba_location_matches(configured_id, channel_id.get(), None) {
+        let guild_id: GuildId = typed_id(guild_id)?;
+        let channel_id: ChannelId = typed_id(channel_id)?;
+        if configured_gamba_location_matches(self.gamba_channel_id, channel_id.get(), None) {
             return Ok(true);
         }
-        let Some(channel) = prediction_channel(&context, guild_id, channel_id).await? else {
+        let Some(channel) = context.channel(channel_id).await? else {
             return Ok(false);
         };
         if channel.guild_id != guild_id {
@@ -3744,41 +3188,33 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
         let Some(parent_id) = channel.parent_id else {
             return Ok(false);
         };
-        if configured_gamba_location_matches(configured_id, channel_id.get(), Some(parent_id.get()))
-        {
+        if configured_gamba_location_matches(
+            self.gamba_channel_id,
+            channel_id.get(),
+            Some(parent_id.get()),
+        ) {
             return Ok(true);
         }
-        Ok(prediction_channel(&context, guild_id, parent_id)
+        Ok(context
+            .channel(parent_id)
             .await?
             .is_some_and(|parent| parent.name.to_ascii_lowercase().contains("gamba")))
     }
 
     async fn prediction_display_text(&self, guild_id: i64, text: &str) -> Result<String, String> {
         let context = self.context()?;
-        let signed_guild_id = guild_id;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .ok()
-                .filter(|guild_id| *guild_id != 0)
-                .ok_or("Discord prediction guild ID is outside the supported range")?,
-        );
-        Ok(crate::prediction_workers::resolve_prediction_text(
-            self,
-            signed_guild_id,
-            text,
-            |role_id| {
-                let role_id = u64::try_from(role_id)
-                    .ok()
-                    .filter(|role_id| *role_id != 0)
-                    .map(serenity::all::RoleId::new)?;
+        let discord_guild: GuildId = typed_id(guild_id)?;
+        Ok(
+            crate::prediction_workers::resolve_prediction_text(self, guild_id, text, |role_id| {
+                let role_id: RoleId = typed_id(role_id).ok()?;
                 context
                     .cache
-                    .guild(guild_id)
+                    .guild(discord_guild)
                     .and_then(|guild| guild.roles.get(&role_id).map(|role| role.name.clone()))
                     .or_else(|| Some("unknown-role".to_owned()))
-            },
+            })
+            .await,
         )
-        .await)
     }
 
     async fn create_prediction_market_surface(
@@ -3789,20 +3225,14 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
         market_message: DiscordMessage,
     ) -> Result<PredictionMarketSurface, String> {
         let context = self.context()?;
-        let channel_id = ChannelId::new(
-            u64::try_from(channel_id)
-                .map_err(|_| "Discord prediction channel ID is outside the supported range")?,
-        );
+        let channel_id: ChannelId = typed_id(channel_id)?;
         let channel_message = channel_id
-            .send_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&announcement),
-            )
+            .send_message(&context, discord_message(&announcement))
             .await
             .map_err(|error| error.to_string())?;
         let thread = channel_id
             .create_thread_from_message(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 channel_message.id,
                 CreateThread::new(thread_name).auto_archive_duration(AutoArchiveDuration::OneWeek),
             )
@@ -3810,27 +3240,18 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
             .map_err(|error| error.to_string())?;
         let market_message = thread
             .id
-            .send_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&market_message),
-            )
+            .send_message(&context, discord_message(&market_message))
             .await
             .map_err(|error| error.to_string())?;
-        match thread.id.pin(&context.http, market_message.id).await {
-            Ok(()) => {}
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 403) => {}
-            Err(error) => return Err(error.to_string()),
+        if let Err(error) = thread.id.pin(&context.http, market_message.id).await
+            && refusal_status(&error) != Some(403)
+        {
+            return Err(error.to_string());
         }
         Ok(PredictionMarketSurface {
-            channel_message_id: i64::try_from(channel_message.id.get())
-                .map_err(|_| "Discord prediction announcement ID exceeds SQLite INTEGER")?,
-            thread_id: i64::try_from(thread.id.get())
-                .map_err(|_| "Discord prediction thread ID exceeds SQLite INTEGER")?,
-            embed_message_id: i64::try_from(market_message.id.get())
-                .map_err(|_| "Discord prediction message ID exceeds SQLite INTEGER")?,
+            channel_message_id: signed_id(channel_message.id.get(), "prediction announcement")?,
+            thread_id: signed_id(thread.id.get(), "prediction thread")?,
+            embed_message_id: signed_id(market_message.id.get(), "prediction message")?,
         })
     }
 
@@ -3840,62 +3261,16 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
         message_id: i64,
         message: DiscordMessage,
     ) -> Result<(), String> {
-        let context = self.context()?;
-        let channel_id = ChannelId::new(
-            u64::try_from(thread_id)
-                .map_err(|_| "Discord prediction thread ID is outside the supported range")?,
-        );
-        let message_id = MessageId::new(
-            u64::try_from(message_id)
-                .map_err(|_| "Discord prediction message ID is outside the supported range")?,
-        );
-        let mut fetched = match channel_id
-            .message((&context.cache, context.http.as_ref()), message_id)
+        self.edit_prediction_message(thread_id, message_id, edit_channel_response(message))
             .await
-        {
-            Ok(message) => message,
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        ensure_prediction_thread_writable(&context, channel_id).await?;
-        let response = apply_discord_mentions(message.response.clone(), &message);
-        let attachments = response
-            .attachments
-            .iter()
-            .map(serenity_attachment)
-            .fold(EditAttachments::new(), EditAttachments::add);
-        let mut edit = EditMessage::new()
-            .embeds(response.embeds.iter().map(serenity_embed).collect())
-            .attachments(attachments)
-            .components(serenity_components(&response.components));
-        if message.content_mode == crate::discord_transport::DiscordMessageContentMode::Replace {
-            edit = edit.content(response.content);
-        }
-        if let Some(mentions) = serenity_allowed_mentions(&response.allowed_mentions) {
-            edit = edit.allowed_mentions(mentions);
-        }
-        fetched
-            .edit((&context.cache, context.http.as_ref()), edit)
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string())
     }
 
     async fn reopen_prediction_thread(&self, thread_id: i64) -> Result<(), String> {
         let context = self.context()?;
-        let channel_id = ChannelId::new(
-            u64::try_from(thread_id)
-                .map_err(|_| "Discord prediction thread ID is outside the supported range")?,
-        );
+        let channel_id: ChannelId = typed_id(thread_id)?;
         channel_id
             .edit_thread(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 EditThread::new()
                     .locked(false)
                     .archived(false)
@@ -3908,34 +3283,17 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
 
     async fn archive_prediction_thread(&self, thread_id: i64) -> Result<(), String> {
         let context = self.context()?;
-        let channel_id = ChannelId::new(
-            u64::try_from(thread_id)
-                .map_err(|_| "Discord prediction thread ID is outside the supported range")?,
-        );
-        match channel_id
-            .edit_thread(
-                (&context.cache, context.http.as_ref()),
-                EditThread::new().locked(true).archived(true),
-            )
-            .await
+        let channel_id: ChannelId = typed_id(thread_id)?;
+        let lock_and_archive = EditThread::new().locked(true).archived(true);
+        let mut archived = channel_id.edit_thread(&context, lock_and_archive).await;
+        if let Err(error) = &archived
+            && refusal_status(error) == Some(403)
         {
-            Ok(_) => Ok(()),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 403) =>
-            {
-                channel_id
-                    .edit_thread(
-                        (&context.cache, context.http.as_ref()),
-                        EditThread::new().archived(true),
-                    )
-                    .await
-                    .map(drop)
-                    .map_err(|error| error.to_string())
-            }
-            Err(error) => Err(error.to_string()),
+            // Without permission to lock, archiving alone still closes it.
+            let archive = EditThread::new().archived(true);
+            archived = channel_id.edit_thread(&context, archive).await;
         }
+        archived.map(drop).map_err(|error| error.to_string())
     }
 }
 
@@ -3955,19 +3313,10 @@ impl TriviaDiscordPort for SerenityDiscordTransport {
         guild_id: i64,
     ) -> Result<Option<String>, String> {
         let context = self.context()?;
-        let user_id = UserId::new(
-            u64::try_from(user_id)
-                .map_err(|_| "Discord trivia user ID is outside the supported range")?,
-        );
+        let user_id: UserId = typed_id(user_id)?;
         if guild_id != 0 {
-            let guild_id = GuildId::new(
-                u64::try_from(guild_id)
-                    .map_err(|_| "Discord trivia guild ID is outside the supported range")?,
-            );
-            if let Ok(member) = guild_id
-                .member((&context.cache, context.http.as_ref()), user_id)
-                .await
-            {
+            let guild_id: GuildId = typed_id(guild_id)?;
+            if let Ok(member) = guild_id.member(&context, user_id).await {
                 return Ok(Some(member.face()));
             }
         }
@@ -3985,14 +3334,13 @@ impl TriviaDiscordPort for SerenityDiscordTransport {
         response: InteractionResponse,
     ) -> Result<(), InteractionResponseError> {
         let context = self.context().map_err(InteractionResponseError::new)?;
-        ChannelId::new(channel_id)
+        context
             .edit_message(
-                (&context.cache, context.http.as_ref()),
+                ChannelId::new(channel_id),
                 MessageId::new(message_id),
-                edit_channel_response(DiscordMessage::default_mentions(response)),
+                DiscordMessage::default_mentions(response),
             )
             .await
-            .map(drop)
             .map_err(response_error)
     }
 
@@ -4016,10 +3364,7 @@ impl PlayerTriviaDiscordPort for SerenityDiscordTransport {
         guild_id: i64,
     ) -> Result<Option<BTreeSet<i64>>, String> {
         let context = self.context()?;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .map_err(|_| "Discord player-trivia guild ID is outside the supported range")?,
-        );
+        let guild_id: GuildId = typed_id(guild_id)?;
         let Some(guild) = context.cache.guild(guild_id) else {
             return Ok(None);
         };
@@ -4052,16 +3397,13 @@ impl PlayerTriviaDiscordPort for SerenityDiscordTransport {
         receipt: InteractionMessageReceipt,
         response: InteractionResponse,
     ) -> Result<(), InteractionResponseError> {
-        let context = self.context().map_err(InteractionResponseError::new)?;
-        ChannelId::new(receipt.channel_id)
-            .edit_message(
-                (&context.cache, context.http.as_ref()),
-                MessageId::new(receipt.message_id),
-                edit_channel_response(DiscordMessage::default_mentions(response)),
-            )
-            .await
-            .map(drop)
-            .map_err(response_error)
+        TriviaDiscordPort::edit_trivia_message(
+            self,
+            receipt.channel_id,
+            receipt.message_id,
+            response,
+        )
+        .await
     }
 }
 
@@ -4073,17 +3415,14 @@ impl ManaDiscordPort for SerenityDiscordTransport {
 
     fn mana_guild_members(&self, guild_id: i64) -> Result<Vec<ManaGuildMember>, String> {
         let context = self.context()?;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .map_err(|_| "Discord mana guild ID is outside the supported range")?,
-        );
+        let guild_id: GuildId = typed_id(guild_id)?;
         let Some(guild) = context.cache.guild(guild_id) else {
             return Ok(Vec::new());
         };
         guild
             .members
             .values()
-            .map(|member| serenity_mana_member(&guild, member))
+            .map(|member| mana_member(&guild.roles, member))
             .collect()
     }
 
@@ -4092,10 +3431,7 @@ impl ManaDiscordPort for SerenityDiscordTransport {
         guild_id: i64,
     ) -> Result<Option<Vec<ManaGuildMember>>, String> {
         let context = self.context()?;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .map_err(|_| "Discord mana guild ID is outside the supported range")?,
-        );
+        let guild_id: GuildId = typed_id(guild_id)?;
         let Some(guild) = context.cache.guild(guild_id) else {
             return Ok(None);
         };
@@ -4105,7 +3441,7 @@ impl ManaDiscordPort for SerenityDiscordTransport {
         guild
             .members
             .values()
-            .map(|member| serenity_mana_member(&guild, member))
+            .map(|member| mana_member(&guild.roles, member))
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
@@ -4116,44 +3452,27 @@ impl ManaDiscordPort for SerenityDiscordTransport {
         user_id: i64,
     ) -> Result<Option<ManaGuildMember>, String> {
         let context = self.context()?;
-        let guild_id = GuildId::new(
-            u64::try_from(guild_id)
-                .map_err(|_| "Discord mana guild ID is outside the supported range")?,
-        );
-        let user_id = UserId::new(
-            u64::try_from(user_id)
-                .map_err(|_| "Discord mana user ID is outside the supported range")?,
-        );
+        let guild_id: GuildId = typed_id(guild_id)?;
+        let user_id: UserId = typed_id(user_id)?;
 
         if let Some(member) = context.cache.guild(guild_id).and_then(|guild| {
             guild
                 .members
                 .get(&user_id)
-                .map(|member| serenity_mana_member(&guild, member))
+                .map(|member| mana_member(&guild.roles, member))
         }) {
             return member.map(Some);
         }
 
-        let member = match guild_id
-            .member((&context.cache, context.http.as_ref()), user_id)
-            .await
-        {
-            Ok(member) => member,
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.to_string()),
+        let Some(member) = found(guild_id.member(&context, user_id).await)? else {
+            return Ok(None);
         };
         let cached = context.cache.guild(guild_id).map(|guild| {
             let all_roles_resolved = member
                 .roles
                 .iter()
                 .all(|role_id| guild.roles.contains_key(role_id));
-            (serenity_mana_member(&guild, &member), all_roles_resolved)
+            (mana_member(&guild.roles, &member), all_roles_resolved)
         });
         if let Some((snapshot, true)) = cached {
             return snapshot.map(Some);
@@ -4163,89 +3482,28 @@ impl ManaDiscordPort for SerenityDiscordTransport {
             .roles(context.http.as_ref())
             .await
             .map_err(|error| error.to_string())?;
-        Ok(Some(ManaGuildMember {
-            user_id: i64::try_from(member.user.id.get())
-                .map_err(|_| "Discord mana user ID exceeds SQLite INTEGER")?,
-            display_name: member_render_name(&member),
-            avatar_url: Some(member.face()),
-            role_names: member
-                .roles
-                .iter()
-                .filter_map(|role_id| roles.get(role_id).map(|role| role.name.clone()))
-                .collect(),
-        }))
+        mana_member(&roles, &member).map(Some)
     }
 }
 
-fn serenity_mana_member(guild: &Guild, member: &Member) -> Result<ManaGuildMember, String> {
+fn mana_member(roles: &HashMap<RoleId, Role>, member: &Member) -> Result<ManaGuildMember, String> {
     Ok(ManaGuildMember {
-        user_id: i64::try_from(member.user.id.get())
-            .map_err(|_| "Discord mana user ID exceeds SQLite INTEGER")?,
+        user_id: signed_id(member.user.id.get(), "mana user")?,
         display_name: member_render_name(member),
         avatar_url: Some(member.face()),
         role_names: member
             .roles
             .iter()
-            .filter_map(|role_id| guild.roles.get(role_id).map(|role| role.name.clone()))
+            .filter_map(|role_id| roles.get(role_id).map(|role| role.name.clone()))
             .collect(),
     })
-}
-
-async fn prediction_channel(
-    context: &SerenityContext,
-    guild_id: GuildId,
-    channel_id: ChannelId,
-) -> Result<Option<GuildChannel>, String> {
-    if let Some(channel) = context.cache.guild(guild_id).and_then(|guild| {
-        guild.channels.get(&channel_id).cloned().or_else(|| {
-            guild
-                .threads
-                .iter()
-                .find(|thread| thread.id == channel_id)
-                .cloned()
-        })
-    }) {
-        return Ok(Some(channel));
-    }
-    match context.http.get_channel(channel_id).await {
-        Ok(Channel::Guild(channel)) => Ok(Some(channel)),
-        Ok(Channel::Private(_)) => Ok(None),
-        Err(serenity::Error::Http(error))
-            if error
-                .status_code()
-                .is_some_and(|status| status.as_u16() == 404) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.to_string()),
-        #[allow(unreachable_patterns)]
-        Ok(_) => Ok(None),
-    }
 }
 
 async fn ensure_prediction_thread_writable(
     context: &SerenityContext,
     channel_id: ChannelId,
 ) -> Result<(), String> {
-    let channel = context.cache.guilds().into_iter().find_map(|guild_id| {
-        context.cache.guild(guild_id).and_then(|guild| {
-            guild
-                .threads
-                .iter()
-                .find(|thread| thread.id == channel_id)
-                .cloned()
-        })
-    });
-    let channel = match channel {
-        Some(channel) => Some(channel),
-        None => match context.http.get_channel(channel_id).await {
-            Ok(Channel::Guild(channel)) => Some(channel),
-            Ok(Channel::Private(_)) => None,
-            Err(error) => return Err(error.to_string()),
-            #[allow(unreachable_patterns)]
-            Ok(_) => None,
-        },
-    };
+    let channel = context.channel(channel_id).await?;
     if channel
         .as_ref()
         .and_then(|channel| channel.thread_metadata)
@@ -4253,7 +3511,7 @@ async fn ensure_prediction_thread_writable(
     {
         channel_id
             .edit_thread(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 EditThread::new()
                     .archived(false)
                     .auto_archive_duration(AutoArchiveDuration::OneWeek),
@@ -4442,38 +3700,22 @@ impl DiscordTransport for SerenityDiscordTransport {
         let context = self.context()?;
         let channel_id = ChannelId::new(channel_id);
         let message_id = MessageId::new(message_id);
-        match channel_id
-            .message((&context.cache, context.http.as_ref()), message_id)
-            .await
-        {
-            Ok(message) => Ok(Some(DiscordMessageSnapshot {
-                receipt: DiscordMessageReceipt {
-                    channel_id: channel_id.get(),
-                    message_id: message_id.get(),
-                    jump_url: message.link(),
-                },
-                reactions: message
-                    .reactions
-                    .iter()
-                    .map(|reaction| match &reaction.reaction_type {
-                        ReactionType::Custom { id, name, .. } => DiscordEmoji {
-                            name: name.clone().unwrap_or_default(),
-                            id: Some(id.get()),
-                        },
-                        ReactionType::Unicode(name) => DiscordEmoji::unicode(name),
-                        other => DiscordEmoji::unicode(other.to_string()),
-                    })
-                    .collect(),
-            })),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        let message = found(channel_id.message(&context, message_id).await)?;
+        Ok(message.map(|message| DiscordMessageSnapshot {
+            receipt: message_receipt(&message),
+            reactions: message
+                .reactions
+                .iter()
+                .map(|reaction| match &reaction.reaction_type {
+                    ReactionType::Custom { id, name, .. } => DiscordEmoji {
+                        name: name.clone().unwrap_or_default(),
+                        id: Some(id.get()),
+                    },
+                    ReactionType::Unicode(name) => DiscordEmoji::unicode(name),
+                    other => DiscordEmoji::unicode(other.to_string()),
+                })
+                .collect(),
+        }))
     }
 
     async fn send_message(
@@ -4484,17 +3726,10 @@ impl DiscordTransport for SerenityDiscordTransport {
         let context = self.context()?;
         let channel_id = ChannelId::new(channel_id);
         let sent = channel_id
-            .send_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&message),
-            )
+            .send_message(&context, discord_message(&message))
             .await
             .map_err(|error| error.to_string())?;
-        Ok(DiscordMessageReceipt {
-            channel_id: channel_id.get(),
-            message_id: sent.id.get(),
-            jump_url: sent.link(),
-        })
+        Ok(message_receipt(&sent))
     }
 
     async fn send_message_with_delivery_key(
@@ -4533,11 +3768,7 @@ impl DiscordTransport for SerenityDiscordTransport {
                 }
                 _ => DiscordDeliveryError::Retryable(error.to_string()),
             })?;
-        Ok(DiscordMessageReceipt {
-            channel_id: channel_id.get(),
-            message_id: sent.id.get(),
-            jump_url: sent.link(),
-        })
+        Ok(message_receipt(&sent))
     }
 
     async fn find_message_by_delivery_key(
@@ -4616,11 +3847,7 @@ impl DiscordTransport for SerenityDiscordTransport {
                     .as_ref()
                     .is_some_and(|nonce| message_nonce_matches(nonce, delivery_key));
                 if nonce_matches {
-                    return Ok(DeliveryHistoryPage::Found(DiscordMessageReceipt {
-                        channel_id: message.channel_id.get(),
-                        message_id: message.id.get(),
-                        jump_url: message.link(),
-                    }));
+                    return Ok(DeliveryHistoryPage::Found(message_receipt(message)));
                 }
             }
             if oldest_before_cutoff {
@@ -4652,17 +3879,13 @@ impl DiscordTransport for SerenityDiscordTransport {
         let channel_id = ChannelId::new(thread_id);
         let sent = channel_id
             .send_message(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 discord_message(&message)
                     .reference_message((channel_id, MessageId::new(parent_message_id))),
             )
             .await
             .map_err(|error| error.to_string())?;
-        Ok(DiscordMessageReceipt {
-            channel_id: channel_id.get(),
-            message_id: sent.id.get(),
-            jump_url: sent.link(),
-        })
+        Ok(message_receipt(&sent))
     }
 
     async fn edit_message(
@@ -4671,15 +3894,13 @@ impl DiscordTransport for SerenityDiscordTransport {
         message_id: u64,
         message: DiscordMessage,
     ) -> Result<(), String> {
-        let context = self.context()?;
-        ChannelId::new(channel_id)
+        self.context()?
             .edit_message(
-                (&context.cache, context.http.as_ref()),
+                ChannelId::new(channel_id),
                 MessageId::new(message_id),
-                edit_channel_response(message),
+                message,
             )
             .await
-            .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
@@ -4700,7 +3921,7 @@ impl DiscordTransport for SerenityDiscordTransport {
         let context = self.context()?;
         ChannelId::new(channel_id)
             .create_thread_from_message(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 MessageId::new(message_id),
                 CreateThread::new(name),
             )
@@ -4718,7 +3939,7 @@ impl DiscordTransport for SerenityDiscordTransport {
         let context = self.context()?;
         let thread = ChannelId::new(channel_id)
             .create_thread(
-                (&context.cache, context.http.as_ref()),
+                &context,
                 CreateThread::new(name)
                     .kind(ChannelType::PrivateThread)
                     .invitable(false)
@@ -4727,39 +3948,10 @@ impl DiscordTransport for SerenityDiscordTransport {
             .await
             .map_err(|error| error.to_string())?;
 
-        // Discord's REST endpoint is per member.  Keep at most four requests
-        // in flight;
-        // a single inaccessible member must not make the private thread
-        // public or discard the other successful additions.
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-        let mut tasks = Vec::new();
-        let mut unique_members = BTreeSet::new();
-        for member_id in member_ids.iter().copied() {
-            if !unique_members.insert(member_id) {
-                continue;
-            }
-            let permit = std::sync::Arc::clone(&semaphore);
-            let http = Arc::clone(&context.http);
-            let thread_id = thread.id;
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit
-                    .acquire_owned()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                thread_id
-                    .add_thread_member(http.as_ref(), UserId::new(member_id))
-                    .await
-                    .map_err(|error| error.to_string())
-            }));
-        }
-        for task in tasks {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(%error, "could not add Mafia member to private thread"),
-                Err(error) => warn!(%error, "Mafia private-thread member task panicked"),
-            }
-        }
-        Ok(thread.id.get())
+        let thread_id = thread.id.get();
+        self.add_private_thread_members(thread_id, member_ids)
+            .await?;
+        Ok(thread_id)
     }
 
     async fn add_private_thread_members(
@@ -4767,44 +3959,23 @@ impl DiscordTransport for SerenityDiscordTransport {
         thread_id: u64,
         member_ids: &[u64],
     ) -> Result<(), String> {
-        let context = self.context()?;
-        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-        let mut tasks = Vec::new();
-        let mut unique_members = BTreeSet::new();
-        for member_id in member_ids.iter().copied() {
-            if !unique_members.insert(member_id) {
-                continue;
-            }
-            let permit = std::sync::Arc::clone(&semaphore);
-            let http = Arc::clone(&context.http);
-            let thread_id = ChannelId::new(thread_id);
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit
-                    .acquire_owned()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                thread_id
+        // Discord's REST endpoint is per member. Keep at most four requests in
+        // flight; a single inaccessible member must not make the private
+        // thread public or discard the other successful additions.
+        let http = &self.context()?.http;
+        let thread_id = ChannelId::new(thread_id);
+        let unique_members: BTreeSet<u64> = member_ids.iter().copied().collect();
+        serenity::futures::stream::iter(unique_members)
+            .for_each_concurrent(4, |member_id| async move {
+                if let Err(error) = thread_id
                     .add_thread_member(http.as_ref(), UserId::new(member_id))
                     .await
-                    .map_err(|error| error.to_string())
-            }));
-        }
-        for task in tasks {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(%error, "could not add Mafia member to private thread"),
-                Err(error) => warn!(%error, "Mafia private-thread member task panicked"),
-            }
-        }
+                {
+                    warn!(%error, "could not add Mafia member to private thread");
+                }
+            })
+            .await;
         Ok(())
-    }
-
-    async fn add_thread_member(&self, thread_id: u64, member_id: u64) -> Result<(), String> {
-        let context = self.context()?;
-        ChannelId::new(thread_id)
-            .add_thread_member(context.http.as_ref(), UserId::new(member_id))
-            .await
-            .map_err(|error| error.to_string())
     }
 
     async fn mafia_channel_available(
@@ -4864,14 +4035,11 @@ impl DiscordTransport for SerenityDiscordTransport {
         let bot_member = guild.members.get(&context.cache.current_user().id);
         let mut channels = guild.channels.values().cloned().collect::<Vec<_>>();
         channels.sort_unstable_by_key(|channel| (channel.position, channel.id.get()));
-        let configured_id = self
-            .gamba_channel_id
-            .and_then(|channel_id| u64::try_from(channel_id).ok());
         Ok(channels
             .into_iter()
             .filter(|channel| {
                 matches!(channel.kind, ChannelType::Text | ChannelType::News)
-                    && (configured_id == Some(channel.id.get())
+                    && (self.gamba_channel_id == Some(channel.id.get())
                         || channel.name.to_ascii_lowercase().contains("gamba"))
             })
             .find(|channel| {
@@ -4903,24 +4071,13 @@ impl DiscordTransport for SerenityDiscordTransport {
     }
 
     async fn archive_thread(&self, thread_id: u64, name: &str, locked: bool) -> Result<(), String> {
-        let context = self.context()?;
-        ChannelId::new(thread_id)
-            .edit_thread(
-                (&context.cache, context.http.as_ref()),
-                EditThread::new().name(name).archived(true).locked(locked),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        self.edit_thread(thread_id, name, true, locked).await
     }
 
     async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
         let context = self.context()?;
         ChannelId::new(thread_id)
-            .edit_thread(
-                (&context.cache, context.http.as_ref()),
-                thread_unarchive_edit(),
-            )
+            .edit_thread(&context, thread_unarchive_edit())
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -4935,10 +4092,7 @@ impl DiscordTransport for SerenityDiscordTransport {
     ) -> Result<(), String> {
         let context = self.context()?;
         ChannelId::new(thread_id)
-            .edit_thread(
-                (&context.cache, context.http.as_ref()),
-                thread_lifecycle_edit(name, archived, locked),
-            )
+            .edit_thread(&context, thread_lifecycle_edit(name, archived, locked))
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -5005,40 +4159,15 @@ impl DiscordTransport for SerenityDiscordTransport {
             .map_err(|error| error.to_string())
     }
 
-    async fn pinned_messages(
-        &self,
-        channel_id: u64,
-    ) -> Result<Vec<crate::discord_transport::DiscordPinnedMessage>, String> {
-        let context = self.context()?;
-        ChannelId::new(channel_id)
-            .pins(&context.http)
-            .await
-            .map(|messages| {
-                messages
-                    .into_iter()
-                    .map(|message| crate::discord_transport::DiscordPinnedMessage {
-                        message_id: message.id.get(),
-                        author_id: message.author.id.get(),
-                    })
-                    .collect()
-            })
-            .map_err(|error| error.to_string())
-    }
-
     async fn send_direct_message(
         &self,
         user_id: u64,
         message: DiscordMessage,
     ) -> Result<(), String> {
-        let context = self.context()?;
-        UserId::new(user_id)
-            .direct_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&message),
-            )
+        self.send_direct_message_with_receipt(user_id, message)
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map(drop)
+            .map_err(|error| error.message)
     }
 
     async fn send_direct_message_with_receipt(
@@ -5050,25 +4179,12 @@ impl DiscordTransport for SerenityDiscordTransport {
             .context()
             .map_err(DiscordDirectMessageError::from_message)?;
         UserId::new(user_id)
-            .direct_message(
-                (&context.cache, context.http.as_ref()),
-                discord_message(&message),
-            )
+            .direct_message(&context, discord_message(&message))
             .await
-            .map(|sent| DiscordMessageReceipt {
-                channel_id: sent.channel_id.get(),
-                message_id: sent.id.get(),
-                jump_url: sent.link(),
-            })
+            .map(|sent| message_receipt(&sent))
             .map_err(|error| {
-                let kind = match &error {
-                    serenity::Error::Http(http)
-                        if http
-                            .status_code()
-                            .is_some_and(|status| status.as_u16() == 403) =>
-                    {
-                        DiscordDirectMessageErrorKind::Forbidden
-                    }
+                let kind = match refusal_status(&error) {
+                    Some(403) => DiscordDirectMessageErrorKind::Forbidden,
                     _ => DiscordDirectMessageErrorKind::Unavailable,
                 };
                 DiscordDirectMessageError {
@@ -5083,16 +4199,7 @@ impl DiscordTransport for SerenityDiscordTransport {
         receipt: &DiscordMessageReceipt,
         message: DiscordMessage,
     ) -> Result<(), String> {
-        let context = self.context()?;
-        ChannelId::new(receipt.channel_id)
-            .edit_message(
-                (&context.cache, context.http.as_ref()),
-                MessageId::new(receipt.message_id),
-                edit_channel_response(message),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        DiscordTransport::edit_message(self, receipt.channel_id, receipt.message_id, message).await
     }
 
     async fn reaction_users(
@@ -5111,17 +4218,7 @@ impl DiscordTransport for SerenityDiscordTransport {
                 None,
             )
             .await
-            .map(|users| {
-                users
-                    .into_iter()
-                    .map(|user| DiscordUserSnapshot {
-                        user_id: user.id.get(),
-                        display_name: user.display_name().to_owned(),
-                        account_username: user.name.clone(),
-                        is_bot: user.bot,
-                    })
-                    .collect()
-            })
+            .map(|users| users.iter().map(user_snapshot).collect())
             .map_err(|error| error.to_string())
     }
 
@@ -5150,29 +4247,10 @@ impl DiscordTransport for SerenityDiscordTransport {
         let context = self.context()?;
         let user_id = UserId::new(user_id);
         if let Some(user) = context.cache.user(user_id) {
-            return Ok(Some(DiscordUserSnapshot {
-                user_id: user.id.get(),
-                display_name: user.display_name().to_owned(),
-                account_username: user.name.clone(),
-                is_bot: user.bot,
-            }));
+            return Ok(Some(user_snapshot(&user)));
         }
-        match user_id.to_user(&context.http).await {
-            Ok(user) => Ok(Some(DiscordUserSnapshot {
-                user_id: user.id.get(),
-                display_name: user.display_name().to_owned(),
-                account_username: user.name.clone(),
-                is_bot: user.bot,
-            })),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        let user = found(user_id.to_user(&context.http).await)?;
+        Ok(user.as_ref().map(user_snapshot))
     }
 
     async fn guild_member(
@@ -5183,19 +4261,8 @@ impl DiscordTransport for SerenityDiscordTransport {
         let context = self.context()?;
         let guild_id = GuildId::new(guild_id);
         let user_id = UserId::new(user_id);
-        let member = match guild_id
-            .member((&context.cache, context.http.as_ref()), user_id)
-            .await
-        {
-            Ok(member) => member,
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.to_string()),
+        let Some(member) = found(guild_id.member(&context, user_id).await)? else {
+            return Ok(None);
         };
         self.record_player_names(
             guild_id.get(),
@@ -5272,35 +4339,11 @@ impl DiscordTransport for SerenityDiscordTransport {
         guild_id: u64,
         channel_id: u64,
     ) -> Result<Option<u64>, String> {
-        let context = self.context()?;
-        let channel_id = ChannelId::new(channel_id);
-        if let Some(parent_id) = context
-            .cache
-            .guild(GuildId::new(guild_id))
-            .and_then(|guild| {
-                guild
-                    .threads
-                    .iter()
-                    .find(|channel| channel.id == channel_id)
-                    .and_then(|channel| channel.parent_id)
-            })
-        {
-            return Ok(Some(parent_id.get()));
-        }
-        match context.http.get_channel(channel_id).await {
-            Ok(Channel::Guild(channel)) => Ok(channel.parent_id.map(|parent| parent.get())),
-            Ok(Channel::Private(_)) => Ok(None),
-            Err(serenity::Error::Http(error))
-                if error
-                    .status_code()
-                    .is_some_and(|status| status.as_u16() == 404) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.to_string()),
-            #[allow(unreachable_patterns)]
-            Ok(_) => Ok(None),
-        }
+        let channel = self.context()?.channel(ChannelId::new(channel_id)).await?;
+        Ok(channel
+            .filter(|channel| channel.guild_id.get() == guild_id)
+            .and_then(|channel| channel.parent_id)
+            .map(ChannelId::get))
     }
 
     async fn streaming_member_ids(
@@ -5335,7 +4378,7 @@ impl WrappedDiscordPort for SerenityDiscordTransport {
         guild_id: u64,
         user_id: u64,
     ) -> Result<Option<WrappedDiscordProfile>, String> {
-        let signed_user = crate::ids::signed_id(user_id, "user")?;
+        let signed_user = signed_id(user_id, "user")?;
         let display_name = crate::discord_transport::resolve_guild_player_names(
             self,
             Some(guild_id),
@@ -5402,19 +4445,12 @@ fn go_live_member_ids(
 }
 
 fn response_error(error: serenity::Error) -> InteractionResponseError {
-    let status_code = match &error {
-        serenity::Error::Http(error) => error.status_code().map(|status| status.as_u16()),
-        _ => None,
-    };
+    let status_code = refusal_status(&error);
     InteractionResponseError::with_status_code(error.to_string(), status_code)
 }
 
 fn dig_public_send_failure(error: serenity::Error) -> DigPublicSendFailure {
-    let status = match &error {
-        serenity::Error::Http(error) => error.status_code().map(|status| status.as_u16()),
-        _ => None,
-    };
-    let kind = dig_public_send_failure_kind(status);
+    let kind = dig_public_send_failure_kind(refusal_status(&error));
     DigPublicSendFailure {
         kind,
         message: error.to_string(),
@@ -5440,11 +4476,7 @@ const fn channel_rejects_message(status: u16, discord_code: isize) -> bool {
 }
 
 fn discord_destination_status(error: &serenity::Error) -> DiscordDestinationStatus {
-    let status = match error {
-        serenity::Error::Http(error) => error.status_code().map(|status| status.as_u16()),
-        _ => None,
-    };
-    discord_destination_status_kind(status)
+    discord_destination_status_kind(refusal_status(error))
 }
 
 /// Only a destination-scoped response proves permanence. 404 is Unknown

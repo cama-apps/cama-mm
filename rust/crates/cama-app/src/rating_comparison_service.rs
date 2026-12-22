@@ -100,21 +100,11 @@ pub struct RatingComparisonService<Matches> {
 }
 
 impl<Matches: RatingComparisonMatchPort> RatingComparisonService<Matches> {
-    #[must_use]
-    pub fn new(matches: Matches) -> Self {
-        Self::with_openskill(matches, CamaOpenSkillSystem::default())
-    }
-
     /// Construct the comparison service with the deployment-configured
     /// OpenSkill model used for legacy pre-match snapshot fallback.
     #[must_use]
-    pub const fn with_openskill(matches: Matches, openskill: CamaOpenSkillSystem) -> Self {
+    pub const fn new(matches: Matches, openskill: CamaOpenSkillSystem) -> Self {
         Self { matches, openskill }
-    }
-
-    #[must_use]
-    pub const fn match_port(&self) -> &Matches {
-        &self.matches
     }
 
     /// Compare Glicko and immutable historical OpenSkill predictions. Fewer

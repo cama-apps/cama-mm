@@ -4,7 +4,7 @@
 //! SQLite recycling adapter revalidates inventory after application-level checks so stale
 //! selections cannot partially consume relics.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 use cama_db::dig_relic_recycling::{
@@ -78,54 +78,7 @@ impl RecycleRelicsOutcome {
 }
 
 pub trait RelicEntropy {
-    fn unit(&mut self) -> f64;
     fn choose_index(&mut self, length: usize) -> usize;
-}
-
-#[derive(Clone, Debug)]
-pub struct ScriptedRelicEntropy {
-    units: VecDeque<f64>,
-    indexes: VecDeque<usize>,
-    fallback_unit: f64,
-    fallback_index: usize,
-}
-
-impl ScriptedRelicEntropy {
-    #[must_use]
-    pub fn new(
-        units: impl IntoIterator<Item = f64>,
-        indexes: impl IntoIterator<Item = usize>,
-    ) -> Self {
-        Self {
-            units: units.into_iter().collect(),
-            indexes: indexes.into_iter().collect(),
-            fallback_unit: 1.0,
-            fallback_index: 0,
-        }
-    }
-
-    #[must_use]
-    pub fn choosing(index: usize) -> Self {
-        Self {
-            units: VecDeque::new(),
-            indexes: VecDeque::new(),
-            fallback_unit: 1.0,
-            fallback_index: index,
-        }
-    }
-}
-
-impl RelicEntropy for ScriptedRelicEntropy {
-    fn unit(&mut self) -> f64 {
-        self.units.pop_front().unwrap_or(self.fallback_unit)
-    }
-
-    fn choose_index(&mut self, length: usize) -> usize {
-        self.indexes
-            .pop_front()
-            .unwrap_or(self.fallback_index)
-            .min(length.saturating_sub(1))
-    }
 }
 
 pub trait RelicRecyclePort {
@@ -191,11 +144,6 @@ impl<P> DigRelicRecyclingService<P> {
     #[must_use]
     pub const fn new(port: P) -> Self {
         Self { port }
-    }
-
-    #[must_use]
-    pub const fn port(&self) -> &P {
-        &self.port
     }
 }
 

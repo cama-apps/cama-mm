@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cama_db::dota_bet_seed_repository::{DotaBetSeedRepository, FirstGamePoolBalances};
+use cama_db::loan_repository::LoanRepository;
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -119,6 +120,13 @@ impl Fixture {
     fn repository(&self) -> DotaBetSeedRepository {
         DotaBetSeedRepository::new(&self.path)
     }
+
+    /// What each lobby's first game would pay out now.
+    fn player_pools(&self) -> FirstGamePoolBalances {
+        self.repository()
+            .first_game_player_pool_previews(Some(GUILD), None, 0)
+            .expect("first-game pools")
+    }
 }
 
 fn worker(
@@ -179,14 +187,16 @@ async fn migrated_database_wake_catches_up_missed_dates_immediately() {
         .expect("startup catch-up wake");
 
     assert_eq!(
-        fixture.repository().pool_balances(Some(GUILD)).unwrap(),
+        fixture.player_pools(),
         FirstGamePoolBalances {
             open: 600,
             low_skill: 600
         }
     );
     assert_eq!(
-        fixture.repository().nonprofit_balance(Some(GUILD)).unwrap(),
+        LoanRepository::new(&fixture.path)
+            .get_nonprofit_fund(Some(GUILD))
+            .unwrap(),
         0
     );
     assert_eq!(display.calls(), [GUILD]);
@@ -216,7 +226,7 @@ async fn discord_failure_after_commit_is_recovered_without_double_funding() {
         .expect_err("display failure reaches supervisor");
     assert!(error.contains("display generation 2026-08-05"));
     assert_eq!(
-        fixture.repository().pool_balances(Some(GUILD)).unwrap(),
+        fixture.player_pools(),
         FirstGamePoolBalances {
             open: 200,
             low_skill: 200
@@ -246,7 +256,7 @@ async fn discord_failure_after_commit_is_recovered_without_double_funding() {
 
     assert_eq!(recovered_display.calls(), [GUILD]);
     assert_eq!(
-        fixture.repository().pool_balances(Some(GUILD)).unwrap(),
+        fixture.player_pools(),
         FirstGamePoolBalances {
             open: 200,
             low_skill: 200
@@ -358,7 +368,7 @@ async fn cancellation_during_display_refresh_preserves_outbox_for_restart() {
         .expect("cancellation is a clean wake");
 
     assert_eq!(
-        fixture.repository().pool_balances(Some(GUILD)).unwrap(),
+        fixture.player_pools(),
         FirstGamePoolBalances {
             open: 200,
             low_skill: 200,
@@ -396,7 +406,7 @@ async fn cancellation_during_display_refresh_preserves_outbox_for_restart() {
             .is_empty()
     );
     assert_eq!(
-        fixture.repository().pool_balances(Some(GUILD)).unwrap(),
+        fixture.player_pools(),
         FirstGamePoolBalances {
             open: 200,
             low_skill: 200,

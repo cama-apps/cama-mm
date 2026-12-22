@@ -7,10 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
-use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, withhold_profit_deductions,
-};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use cama_db_core::balances;
+use cama_db_core::ledger::LedgerContext;
+use cama_db_core::profit_deductions::{ProfitDeductionPolicy, withhold_profit_deductions};
+use cama_domain::guild::normalize_guild_id;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -57,14 +58,6 @@ impl TriviaCommandsRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -79,7 +72,7 @@ impl TriviaCommandsRepository {
             .query_row(
                 "SELECT last_trivia_session
                  FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()
@@ -107,7 +100,7 @@ impl TriviaCommandsRepository {
             params![
                 now,
                 discord_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 now - cooldown_seconds
             ],
         )?;
@@ -127,7 +120,7 @@ impl TriviaCommandsRepository {
                     updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?1 AND guild_id = ?2
                AND last_trivia_session IS NOT NULL",
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
         )?;
         transaction.commit()?;
         Ok(changed > 0)
@@ -139,51 +132,8 @@ impl TriviaCommandsRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<i64>, TriviaCommandsRepositoryError> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| row.get(0),
-            )
-            .optional()
+        balances::player_balance(&connection, discord_id, normalize_guild_id(guild_id))
             .map_err(Into::into)
-    }
-
-    pub fn adjust_balance(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        amount: i64,
-    ) -> Result<i64, TriviaCommandsRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE players SET
-                 jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
-                 lowest_balance_ever = MIN(
-                     COALESCE(lowest_balance_ever, COALESCE(jopacoin_balance, 0) + ?1),
-                     COALESCE(jopacoin_balance, 0) + ?1
-                 ),
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![amount, discord_id, guild_id],
-        )?;
-        if changed == 0 {
-            return Err(TriviaCommandsRepositoryError::MissingPlayer {
-                discord_id,
-                guild_id,
-            });
-        }
-        let balance = transaction.query_row(
-            "SELECT COALESCE(jopacoin_balance, 0)
-             FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )?;
-        transaction.commit()?;
-        Ok(balance)
     }
 
     /// Settle one correct answer in a single `BEGIN IMMEDIATE` transaction:
@@ -204,21 +154,18 @@ impl TriviaCommandsRepository {
         if gross <= 0 {
             return Ok(TriviaRewardSettlement::default());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let missing = || TriviaCommandsRepositoryError::MissingPlayer {
             discord_id,
             guild_id,
         };
-        let changed = with_trivia_context(
-            &transaction,
-            discord_id,
-            "trivia_answer",
-            &question_number.to_string(),
-            "scaled trivia reward",
-            &format!(r#"{{"adjusted_reward": {gross}}}"#),
-            || {
+        let changed = LedgerContext::new("trivia", "scaled trivia reward")
+            .actor(discord_id)
+            .related("trivia_answer", question_number)
+            .metadata(format!(r#"{{"adjusted_reward": {gross}}}"#))
+            .during(&transaction, || {
                 transaction.execute(
                     "UPDATE players
                      SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -226,8 +173,7 @@ impl TriviaCommandsRepository {
                      WHERE discord_id=?2 AND guild_id=?3",
                     params![gross, discord_id, guild_id],
                 )
-            },
-        )?;
+            })?;
         if changed == 0 {
             return Err(missing());
         }
@@ -237,12 +183,8 @@ impl TriviaCommandsRepository {
             discord_id,
             gross,
             deduction_policy,
-            &DeductionLedgerContext {
-                source: "trivia",
-                related_type: Some("trivia_answer"),
-                related_id: Some(question_number),
-                reason: "trivia reward",
-            },
+            &LedgerContext::new("trivia", "trivia reward")
+                .related("trivia_answer", question_number),
         )?
         .ok_or_else(missing)?;
         let kept = deductions.net();
@@ -254,14 +196,11 @@ impl TriviaCommandsRepository {
         };
         if tithe > 0 {
             let metadata = format!(r#"{{"tithe": {tithe}, "net_jc_before_tithe": {kept}}}"#);
-            with_trivia_context(
-                &transaction,
-                discord_id,
-                "plains_tithe",
-                &question_number.to_string(),
-                "trivia plains tithe reserve credit",
-                &metadata,
-                || {
+            LedgerContext::new("trivia", "trivia plains tithe reserve credit")
+                .actor(discord_id)
+                .related("plains_tithe", question_number)
+                .metadata(&metadata)
+                .during(&transaction, || {
                     transaction.execute(
                         "UPDATE players
                          SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
@@ -269,17 +208,8 @@ impl TriviaCommandsRepository {
                          WHERE discord_id=?2 AND guild_id=?3",
                         params![tithe, discord_id, guild_id],
                     )?;
-                    transaction.execute(
-                        "INSERT INTO nonprofit_fund (guild_id, total_collected, updated_at)
-                         VALUES (?1, ?2, CURRENT_TIMESTAMP)
-                         ON CONFLICT(guild_id) DO UPDATE SET
-                             total_collected = COALESCE(nonprofit_fund.total_collected, 0)
-                                 + excluded.total_collected,
-                             updated_at = CURRENT_TIMESTAMP",
-                        params![guild_id, tithe],
-                    )
-                },
-            )?;
+                    balances::credit_nonprofit(&transaction, guild_id, tithe)
+                })?;
         }
         let balance = transaction.query_row(
             "SELECT COALESCE(jopacoin_balance,0)
@@ -312,7 +242,7 @@ impl TriviaCommandsRepository {
              ) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 discord_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 streak,
                 jc_earned,
                 played_at
@@ -344,7 +274,7 @@ impl TriviaCommandsRepository {
         statement
             .query_map(
                 params![
-                    Self::normalize_guild_id(guild_id),
+                    normalize_guild_id(guild_id),
                     since_timestamp,
                     i64::try_from(limit).unwrap_or(i64::MAX)
                 ],
@@ -362,29 +292,6 @@ impl TriviaCommandsRepository {
 
 /// Run `operation` under a `trivia` ledger context, clearing it afterwards
 /// even when the operation fails.
-fn with_trivia_context<T>(
-    connection: &Connection,
-    actor_id: i64,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: &str,
-    operation: impl FnOnce() -> rusqlite::Result<T>,
-) -> rusqlite::Result<T> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context (
-             id,source,actor_id,related_type,related_id,reason,metadata
-         ) VALUES (1,'trivia',?1,?2,?3,?4,?5)",
-        params![actor_id, related_type, related_id, reason, metadata],
-    )?;
-    let outcome = operation();
-    let cleared = connection.execute("DELETE FROM economy_ledger_context", []);
-    let value = outcome?;
-    cleared?;
-    Ok(value)
-}
-
 #[cfg(test)]
 #[path = "trivia_commands/tests.rs"]
 mod tests;

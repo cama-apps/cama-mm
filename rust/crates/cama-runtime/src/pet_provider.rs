@@ -12,57 +12,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral, respond};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
-use cama_app::pet::{SeededPetRandom, SystemPetClock};
+use cama_app::pet::{PetService, SeededPetRandom};
 use cama_app::pet_assets::{
     FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetRenderRequest,
 };
 use cama_app::pet_brawl::{
-    Clock as BrawlClock, PetBrawlPort, PetBrawlService, PetEvolutionPort, PetPort, PortError,
-    PortResult, ServiceRng, SoloTrainingPortOutcome,
+    PetBrawlPort, PetBrawlService, PetEvolutionPort, PetPort, PortError, PortResult, ServiceRng,
+    SoloTrainingPortOutcome,
 };
 use cama_app::pet_brawl_commands::{
     BattleHandle, BattleViewModel, ButtonStyle, ChallengeHandle, DiscordEvent, InMemoryDiscord,
     InteractionModel, PetBrawlCommands, TargetMember, ViewModel,
 };
 use cama_app::pet_commands::{
-    Embed, EmbedColor, PetCommandService, StatusAction, StatusEmbedRequest, StatusView,
-    build_adoption_embed, build_altar_cancel_embed, build_altar_preview_embed,
-    build_altar_success_embed, build_aspca_embed, build_eating_outcome_embed,
-    build_graveyard_embed_with_dex, build_leaderboard_embed_with_records, build_shop_embed,
-    build_status_embed_with_details,
+    Embed, EmbedColor, StatusAction, StatusEmbedRequest, StatusView, build_adoption_embed,
+    build_altar_cancel_embed, build_altar_preview_embed, build_altar_success_embed,
+    build_aspca_embed, build_eating_outcome_embed, build_graveyard_embed_with_dex,
+    build_leaderboard_embed_with_records, build_shop_embed, build_status_embed_with_details,
 };
-use cama_app::pet_eating::{
-    EatAdultPetCommit, EatAdultPetRequest as AppEatAdultPetRequest, PetEatingApplicationPort,
-    PetEatingClock, PetEatingRandomPort, PetEatingRepositoryFailure, PetEatingRepositoryPort,
-    PetEatingService,
-};
-use cama_app::pet_evolution_app::{PetEvolutionService, SystemEvolutionClock};
+use cama_app::pet_eating::{eat_pet, edible_pet};
+use cama_app::pet_evolution_app::PetEvolutionService;
 use cama_app::pet_flavor::{PetFlavorEvent, PetFlavorService};
 use cama_app::pet_keepsake_commands::{
     DIARY_PAGE_SIZE, build_album_embed, build_diary_embed, gift_text,
 };
-use cama_app::pet_sqlite::SqlitePetCommandService;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::reminders::ReminderKind;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::pet_brawl_repository::{
-    BrawlSettlement, BrawlSettlementResult, DrawSettlementResult, PetBrawlRepository, SweepResult,
+    BrawlSettlement, BrawlSettlementResult, DrawSettlementResult, PetBrawlRepository,
 };
-use cama_db::pet_eating_repository::{
-    EatAdultPetRequest as DbEatAdultPetRequest, PetEatingRepository, PetEatingRepositoryError,
-};
+use cama_db::pet_eating_repository::DurableEatingOutcome;
+use cama_db::pet_eating_repository::PetEatingRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::pet_repository::{PetRepository, PetTrainingError};
+use cama_domain::clock::SystemClock;
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{
     FOOD_ITEMS, GILDED_EGG_PREMIUM, MAX_BUY_QTY, MAX_LIVING_PETS, PET_SWITCH_COST, Pet, PetMood,
     PetStage, SALT_LICK, TRINKET_COST, UNHATCHED_SPECIES, get_species,
 };
 use cama_domain::pet_brawl::{PetBrawl, PetBrawlMove};
 use cama_domain::pet_evolution::PetActivity;
-use cama_domain::service_result::ServiceResult;
 use chrono::Utc;
-use tokio::task::JoinError;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -79,7 +75,6 @@ use crate::option_ext::{
 use crate::pet_death_delivery::DirectDeathDeliveryGuard;
 #[cfg(all(test, feature = "runtime-test-dig"))]
 use crate::pet_death_delivery::is_active as shared_direct_death_delivery_active;
-pub use crate::pet_flavor_runtime::read_production_pet_flavor_context;
 use crate::pet_flavor_runtime::{evolution_visual, production_pet_flavor_service};
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
@@ -102,20 +97,16 @@ const PET_FLAVOR_AI_DEFAULT: bool = false;
 /// ended, or a restart dropped the process-local battle view.
 const BATTLE_INACTIVE_MESSAGE: &str = "This brawl is no longer active.";
 
-type ProductionPetService = SqlitePetCommandService<SeededPetRandom, SystemPetClock>;
+type ProductionPetService = PetService<SeededPetRandom, SystemClock>;
 type ProductionPetAssets = PetAssetLoader<FilesystemPetAssets, HybridPetRenderer>;
 type ProductionBrawlService = PetBrawlService<
     RuntimeBrawlPetPort,
     RuntimeBrawlPort,
-    RuntimeBrawlClock,
+    SystemClock,
     RuntimeBrawlRng,
     RuntimeEvolutionPort,
 >;
 type ProductionBrawlCommands = PetBrawlCommands<ProductionBrawlService>;
-type ProductionEvolutionService =
-    PetEvolutionService<PetEvolutionRepository, PetRepository, SystemEvolutionClock>;
-type ProductionEatingService =
-    PetEatingService<RuntimeEatingRepository, RuntimeEatingClock, RuntimeEatingRng>;
 
 /// Production `/pet` provider.  Durable pet/brawl/eating state is always
 /// reloaded from SQLite; only Discord views and confirmations are process
@@ -138,7 +129,7 @@ impl PetRegistrationProvider {
         discord: Arc<dyn DiscordTransport>,
         reminders: ReminderHooks,
         ai_service: Option<Arc<AIService>>,
-        vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+        vanity_tax: Option<Arc<VanityTaxService>>,
     ) -> Self {
         let database_path = database_path.as_ref().to_path_buf();
         let flavor = Arc::new(ProductionPetFlavorRuntime::new(
@@ -152,7 +143,7 @@ impl PetRegistrationProvider {
             ProductionBrawlService::new(
                 RuntimeBrawlPetPort::new(&database_path, config.values.pet_hunger_decay_per_day),
                 RuntimeBrawlPort::new(&database_path, profit_deductions.clone()),
-                RuntimeBrawlClock,
+                SystemClock,
                 RuntimeBrawlRng::new(entropy_seed()),
                 Some(RuntimeEvolutionPort::new(&database_path)),
                 config.values.tip_fee_rate,
@@ -369,18 +360,18 @@ fn pet_options() -> Vec<CommandOptionSpec> {
                     "Your pet's name (you're naming an egg, brave)",
                     true,
                 ),
-                choices_string_option(
+                string_option(
                     "egg",
                     &format!("Gilded Egg: +{GILDED_EGG_PREMIUM} JC, no commons in the pool"),
                     false,
-                    [
-                        ("Standard Egg".to_owned(), "standard".to_owned()),
-                        (
-                            format!("Gilded Egg (+{GILDED_EGG_PREMIUM} JC, uncommon or better)"),
-                            "gilded".to_owned(),
-                        ),
-                    ],
-                ),
+                )
+                .string_choices([
+                    ("Standard Egg".to_owned(), "standard".to_owned()),
+                    (
+                        format!("Gilded Egg (+{GILDED_EGG_PREMIUM} JC, uncommon or better)"),
+                        "gilded".to_owned(),
+                    ),
+                ]),
             ],
         ),
         CommandOptionSpec::subcommand(
@@ -441,30 +432,26 @@ fn pet_options() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "feed",
             "Feed your cama from your supplies",
-            vec![choices_string_option(
-                "item",
-                "Which food to serve",
-                true,
-                FOOD_ITEMS.iter().map(|food| {
-                    (
-                        format!(
-                            "{} ({} JC, +{} fullness)",
-                            food.display_name, food.cost, food.restore
-                        ),
-                        food.item_id.to_owned(),
-                    )
-                }),
-            )],
+            vec![
+                string_option("item", "Which food to serve", true).string_choices(
+                    FOOD_ITEMS.iter().map(|food| {
+                        (
+                            format!(
+                                "{} ({} JC, +{} fullness)",
+                                food.display_name, food.cost, food.restore
+                            ),
+                            food.item_id.to_owned(),
+                        )
+                    }),
+                ),
+            ],
         ),
         CommandOptionSpec::subcommand("shop", "Browse cama food and treats", Vec::new()),
         CommandOptionSpec::subcommand(
             "buy",
             "Buy cama supplies",
             vec![
-                choices_string_option(
-                    "item",
-                    "What to buy",
-                    true,
+                string_option("item", "What to buy", true).string_choices(
                     FOOD_ITEMS
                         .iter()
                         .map(|food| {
@@ -489,8 +476,7 @@ fn pet_options() -> Vec<CommandOptionSpec> {
                     "How many (salt lick: 1)",
                     CommandOptionKind::Integer,
                 )
-                .required(false)
-                .with_integer_range(1, MAX_BUY_QTY),
+                .integer_range(1, MAX_BUY_QTY),
             ],
         ),
         CommandOptionSpec::subcommand(
@@ -521,7 +507,7 @@ fn pet_options() -> Vec<CommandOptionSpec> {
                     "Optional matching wager (0 or omitted is free; max 100 JC)",
                     CommandOptionKind::Integer,
                 )
-                .with_integer_range(0, 100),
+                .integer_range(0, 100),
             ],
         ),
         CommandOptionSpec::subcommand(
@@ -563,7 +549,7 @@ fn pet_options() -> Vec<CommandOptionSpec> {
                     "Page of memories (newest first)",
                     CommandOptionKind::Integer,
                 )
-                .with_integer_range(1, 1_000_000),
+                .integer_range(1, 1_000_000),
             ],
         ),
     ]
@@ -571,40 +557,6 @@ fn pet_options() -> Vec<CommandOptionSpec> {
 
 fn string_option(name: &str, description: &str, required: bool) -> CommandOptionSpec {
     CommandOptionSpec::new(name, description, CommandOptionKind::String).required(required)
-}
-
-fn choices_string_option<I, S, V>(
-    name: &str,
-    description: &str,
-    required: bool,
-    choices: I,
-) -> CommandOptionSpec
-where
-    I: IntoIterator<Item = (S, V)>,
-    S: Into<String>,
-    V: Into<String>,
-{
-    let mut option = string_option(name, description, required);
-    option.choices = choices
-        .into_iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: name.into(),
-            value: value.into(),
-        })
-        .collect();
-    option
-}
-
-trait IntegerRangeOption {
-    fn with_integer_range(self, minimum: i64, maximum: i64) -> Self;
-}
-
-impl IntegerRangeOption for CommandOptionSpec {
-    fn with_integer_range(mut self, minimum: i64, maximum: i64) -> Self {
-        self.min_integer = Some(minimum);
-        self.max_integer = Some(maximum);
-        self
-    }
 }
 
 impl PetInteractionHandler {
@@ -619,14 +571,6 @@ impl PetInteractionHandler {
             .player_names
             .resolve_names(guild_id, &owners)
             .await
-    }
-
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.state
-            .player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
     }
 
     async fn handle_command(
@@ -680,14 +624,8 @@ impl PetInteractionHandler {
 
         match subcommand {
             "adopt" => {
-                self.command_adopt(
-                    user_id,
-                    guild_id,
-                    &user_display_name,
-                    sub_options,
-                    responder,
-                )
-                .await
+                self.command_adopt(user_id, guild_id, sub_options, responder)
+                    .await
             }
             "status" => {
                 self.command_status(
@@ -780,17 +718,11 @@ impl PetInteractionHandler {
             return Err("invalid pet autocomplete payload".to_owned());
         };
         if name != "pet" || !matches!(focused_option.as_str(), "wear" | "pet") {
-            return responder
-                .autocomplete(Vec::new())
-                .await
-                .map_err(|error| error.to_string());
+            return responder.autocomplete(Vec::new()).await.map_err(Into::into);
         }
         let user_id = signed_id(user_id, "user")?;
         let Some(guild_id) = guild_id else {
-            return responder
-                .autocomplete(Vec::new())
-                .await
-                .map_err(|error| error.to_string());
+            return responder.autocomplete(Vec::new()).await.map_err(Into::into);
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let subcommand = command_path(&options).map(|(name, _)| name.to_owned()).ok();
@@ -798,10 +730,7 @@ impl PetInteractionHandler {
         let choices = self
             .run_service(move |service| {
                 if focused_option == "pet" {
-                    let pets = match service.stable(user_id, Some(guild_id)) {
-                        ServiceResult::Success(pets) => pets,
-                        ServiceResult::Failure { .. } => Vec::new(),
-                    };
+                    let pets = service.stable(user_id, Some(guild_id)).unwrap_or_default();
                     let choices = pets
                         .into_iter()
                         .filter(|pet| match subcommand.as_deref() {
@@ -851,10 +780,7 @@ impl PetInteractionHandler {
                     .collect::<Vec<_>>())
             })
             .await?;
-        responder
-            .autocomplete(choices)
-            .await
-            .map_err(|error| error.to_string())
+        responder.autocomplete(choices).await.map_err(Into::into)
     }
 
     async fn handle_component(
@@ -1003,7 +929,6 @@ impl PetInteractionHandler {
         &self,
         user_id: i64,
         guild_id: i64,
-        _display_name: &str,
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
@@ -1011,27 +936,17 @@ impl PetInteractionHandler {
         let egg = optional_string(options, "egg")
             .map(str::to_owned)
             .unwrap_or_else(|| "standard".to_owned());
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        responder.defer(false).await?;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let flavor = Arc::clone(&self.state.flavor);
         let result = self
             .run_service(move |service| {
-                let result = service.adopt(user_id, Some(guild_id), &name, &egg);
-                match result {
-                    ServiceResult::Success(outcome) => {
-                        let mut embed = build_adoption_embed(&outcome, &display_name);
-                        if let Some(line) =
-                            flavor.generate(PetFlavorEvent::Adopted, &outcome.pet, None)
-                        {
-                            embed.field("💬 Cama chatter", line, false);
-                        }
-                        Ok((outcome, embed))
-                    }
-                    ServiceResult::Failure { error, .. } => Err(error),
+                let outcome = service.adopt(user_id, Some(guild_id), &name, &egg)?;
+                let mut embed = build_adoption_embed(&outcome, &display_name);
+                if let Some(line) = flavor.generate(PetFlavorEvent::Adopted, &outcome.pet, None) {
+                    embed.field("💬 Cama chatter", line, false);
                 }
+                Ok((outcome, embed))
             })
             .await;
         let (outcome, embed) = match result {
@@ -1039,10 +954,11 @@ impl PetInteractionHandler {
             Err(error) => return followup_error(&responder, error).await,
         };
         let attachment = self.render_egg(outcome.pet.pet_id).await?;
-        responder
-            .followup(response_embed(embed, Some(attachment), Vec::new(), false))
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            response_embed(embed, Some(attachment), Vec::new(), false),
+        )
+        .await
     }
 
     async fn command_status(
@@ -1056,11 +972,8 @@ impl PetInteractionHandler {
         let target =
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
         let public = optional_bool(options, "public").unwrap_or(false);
-        responder
-            .defer(!public)
-            .await
-            .map_err(|error| error.to_string())?;
-        let target_name = self.render_player_name(target.0, guild_id).await;
+        responder.defer(!public).await?;
+        let target_name = self.state.player_names.player_name(guild_id, target.0);
         let built = self
             .build_status(target.0, guild_id, &target_name, target.0 == user_id)
             .await?;
@@ -1070,10 +983,7 @@ impl PetInteractionHandler {
             None
         };
         let response = status_response(built, token.as_deref(), public);
-        let receipt = responder
-            .followup_with_receipt(response.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response.clone()).await?;
         if let Some(token) = token {
             let mut views = self
                 .state
@@ -1104,22 +1014,15 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let entries = self
-            .run_service(move |service| service.keepsake_album(user_id, guild_id))
+            .run_service(move |service| Ok(service.keepsake_album(user_id, guild_id)?))
             .await?;
-        responder
-            .followup(response_embed(
-                build_album_embed(&entries),
-                None,
-                Vec::new(),
-                true,
-            ))
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            response_embed(build_album_embed(&entries), None, Vec::new(), true),
+        )
+        .await
     }
 
     async fn command_diary(
@@ -1129,25 +1032,23 @@ impl PetInteractionHandler {
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let page = optional_integer(options, "page").unwrap_or(1);
         let mut entries = self
-            .run_service(move |service| service.keepsake_diary(user_id, guild_id, page))
+            .run_service(move |service| Ok(service.keepsake_diary(user_id, guild_id, page)?))
             .await?;
         let has_more = entries.len() > DIARY_PAGE_SIZE as usize;
         entries.truncate(DIARY_PAGE_SIZE as usize);
-        responder
-            .followup(response_embed(
+        followup(
+            &responder,
+            response_embed(
                 build_diary_embed(&entries, page, has_more),
                 None,
                 Vec::new(),
                 true,
-            ))
-            .await
-            .map_err(|error| error.to_string())
+            ),
+        )
+        .await
     }
 
     async fn command_stable(
@@ -1156,17 +1057,9 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
-            .run_service(
-                move |service| match service.stable(user_id, Some(guild_id)) {
-                    ServiceResult::Success(pets) => Ok(pets),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
+            .run_service(move |service| Ok(service.stable(user_id, Some(guild_id))?))
             .await;
         let pets = match result {
             Ok(pets) => pets,
@@ -1201,10 +1094,7 @@ impl PetInteractionHandler {
                 entries
             )
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_activate(
@@ -1217,32 +1107,22 @@ impl PetInteractionHandler {
         let pet_id = required_string(options, "pet")?
             .parse::<i64>()
             .map_err(|_| "invalid pet selection".to_owned())?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
-            .run_service(
-                move |service| match service.activate(user_id, Some(guild_id), pet_id) {
-                    ServiceResult::Success(outcome) => Ok(outcome),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
+            .run_service(move |service| Ok(service.activate(user_id, Some(guild_id), pet_id)?))
             .await;
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "🏡 **{}** settles into the stable. **{}** is now active! (-{} {JOPACOIN_EMOTE})",
-                    outcome.previous_pet.name, outcome.active_pet.name, outcome.cost
-                ))
-                .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(
+            &responder,
+            format!(
+                "🏡 **{}** settles into the stable. **{}** is now active! (-{} {JOPACOIN_EMOTE})",
+                outcome.previous_pet.name, outcome.active_pet.name, outcome.cost
+            ),
+        )
+        .await
     }
 
     async fn command_upgrade(
@@ -1255,32 +1135,22 @@ impl PetInteractionHandler {
         let pet_id = required_string(options, "pet")?
             .parse::<i64>()
             .map_err(|_| "invalid pet selection".to_owned())?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
-            .run_service(
-                move |service| match service.upgrade(user_id, Some(guild_id), pet_id) {
-                    ServiceResult::Success(pet) => Ok(pet),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
+            .run_service(move |service| Ok(service.upgrade(user_id, Some(guild_id), pet_id)?))
             .await;
         let pet = match result {
             Ok(pet) => pet,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "✨ **{}** is now a gilded egg! (-{GILDED_EGG_PREMIUM} {JOPACOIN_EMOTE})",
-                    pet.name
-                ))
-                .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(
+            &responder,
+            format!(
+                "✨ **{}** is now a gilded egg! (-{GILDED_EGG_PREMIUM} {JOPACOIN_EMOTE})",
+                pet.name
+            ),
+        )
+        .await
     }
 
     async fn command_train(
@@ -1289,11 +1159,8 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        responder.defer(true).await?;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let response = self
             .run_brawl(move |commands| {
                 let interaction = brawl_interaction(user_id, guild_id, 0, display_name, true);
@@ -1304,10 +1171,7 @@ impl PetInteractionHandler {
                 Ok(outbound_response(message, true))
             })
             .await?;
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response).await
     }
 
     async fn command_feed(
@@ -1318,38 +1182,31 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let item = required_string(options, "item")?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let flavor = Arc::clone(&self.state.flavor);
         let result = self
             .run_service(move |service| {
-                let result = service.feed(user_id, Some(guild_id), &item);
-                match result {
-                    ServiceResult::Success(outcome) => {
-                        let status = service.status(user_id, Some(guild_id)).value().cloned();
-                        let event = if outcome.spat {
-                            PetFlavorEvent::Spat
-                        } else {
-                            PetFlavorEvent::Fed
-                        };
-                        let line = flavor.generate(event, &outcome.pet, status.as_ref());
-                        Ok(feed_copy(&item, &outcome, line.as_deref()))
-                    }
-                    ServiceResult::Failure { error, .. } => Err(error),
-                }
+                let outcome = service.feed(user_id, Some(guild_id), &item)?;
+                let status = service.status(user_id, Some(guild_id)).ok();
+                let event = if outcome.spat {
+                    PetFlavorEvent::Spat
+                } else {
+                    PetFlavorEvent::Fed
+                };
+                let line = flavor.generate(event, &outcome.pet, status.as_ref());
+                Ok(feed_copy(&item, &outcome, line.as_deref()))
             })
             .await;
         let content = match result {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        let _ = self.state.reminders.rearm_pet(user_id, guild_id).await;
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        let _ = self
+            .state
+            .reminders
+            .rearm(user_id, guild_id, ReminderKind::Pet)
+            .await;
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_shop(
@@ -1358,16 +1215,12 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| {
-                let status = match service.status(user_id, Some(guild_id)) {
-                    ServiceResult::Success(status) => status,
-                    ServiceResult::Failure { .. } => empty_status(),
-                };
+                let status = service
+                    .status(user_id, Some(guild_id))
+                    .unwrap_or_else(|_| empty_status());
                 let species = status
                     .pet
                     .as_ref()
@@ -1380,10 +1233,7 @@ impl PetInteractionHandler {
                 ))
             })
             .await?;
-        responder
-            .followup(response_embed(result, None, Vec::new(), true))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response_embed(result, None, Vec::new(), true)).await
     }
 
     async fn command_buy(
@@ -1395,26 +1245,18 @@ impl PetInteractionHandler {
     ) -> Result<(), String> {
         let item = required_string(options, "item")?;
         let qty = optional_integer(options, "qty").unwrap_or(1);
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
-            .run_service(
-                move |service| match service.buy(user_id, Some(guild_id), &item, qty) {
-                    ServiceResult::Success(outcome) => Ok(buy_copy(&item, &outcome)),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
+            .run_service(move |service| {
+                let outcome = service.buy(user_id, Some(guild_id), &item, qty)?;
+                Ok(buy_copy(&item, &outcome))
+            })
             .await;
         let content = match result {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_rename(
@@ -1425,29 +1267,21 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let name = required_string(options, "name")?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
-            .run_service(
-                move |service| match service.rename(user_id, Some(guild_id), &name) {
-                    ServiceResult::Success(pet) => Ok(format!(
-                        "✏️ Henceforth known as **{}** (-10 {JOPACOIN_EMOTE})",
-                        pet.name
-                    )),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
+            .run_service(move |service| {
+                let pet = service.rename(user_id, Some(guild_id), &name)?;
+                Ok(format!(
+                    "✏️ Henceforth known as **{}** (-10 {JOPACOIN_EMOTE})",
+                    pet.name
+                ))
+            })
             .await;
         let content = match result {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_trinket(
@@ -1458,56 +1292,46 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let wear = optional_string(options, "wear").map(str::to_owned);
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| {
                 if let Some(accessory_id) = wear {
-                    return match service.wear_trinket(user_id, Some(guild_id), &accessory_id) {
-                        ServiceResult::Success(equipped) => {
-                            let accessory = cama_domain::pet::get_accessory(&equipped);
-                            Ok(format!(
-                                "{} Now wearing the **{}**.",
-                                accessory.emoji, accessory.display_name
-                            ))
-                        }
-                        ServiceResult::Failure { error, .. } => Err(error),
-                    };
+                    let equipped =
+                        service.wear_trinket(user_id, Some(guild_id), &accessory_id)?;
+                    let accessory = cama_domain::pet::get_accessory(&equipped);
+                    return Ok(format!(
+                        "{} Now wearing the **{}**.",
+                        accessory.emoji, accessory.display_name
+                    ));
                 }
-                match service.roll_trinket(user_id, Some(guild_id)) {
-                    ServiceResult::Success(outcome) => {
-                        let accessory = cama_domain::pet::get_accessory(&outcome.accessory_id);
-                        if outcome.duplicate {
-                            Ok(format!(
-                                "{} A duplicate **{}** — it dissolves into a partial refund (net -{} {JOPACOIN_EMOTE}). Collection: {}/{}",
-                                accessory.emoji,
-                                accessory.display_name,
-                                outcome.net_cost,
-                                outcome.owned_count,
-                                cama_domain::pet::ACCESSORIES.len()
-                            ))
-                        } else {
-                            let tier_flair = match accessory.tier.as_str() {
-                                "uncommon" => "🔹 Uncommon! ",
-                                "rare" => "🔮 RARE! ",
-                                "legendary" => "⚡ LEGENDARY!!! ",
-                                _ => "",
-                            };
-                            Ok(format!(
-                                "🎁 {}**{}** {} — _{}_ (-{} {JOPACOIN_EMOTE})\nEquipped! Collection: {}/{}",
-                                tier_flair,
-                                accessory.display_name,
-                                accessory.emoji,
-                                accessory.blurb,
-                                outcome.net_cost,
-                                outcome.owned_count,
-                                cama_domain::pet::ACCESSORIES.len()
-                            ))
-                        }
-                    }
-                    ServiceResult::Failure { error, .. } => Err(error),
+                let outcome = service.roll_trinket(user_id, Some(guild_id))?;
+                let accessory = cama_domain::pet::get_accessory(&outcome.accessory_id);
+                if outcome.duplicate {
+                    Ok(format!(
+                        "{} A duplicate **{}** — it dissolves into a partial refund (net -{} {JOPACOIN_EMOTE}). Collection: {}/{}",
+                        accessory.emoji,
+                        accessory.display_name,
+                        outcome.net_cost,
+                        outcome.owned_count,
+                        cama_domain::pet::ACCESSORIES.len()
+                    ))
+                } else {
+                    let tier_flair = match accessory.tier.as_str() {
+                        "uncommon" => "🔹 Uncommon! ",
+                        "rare" => "🔮 RARE! ",
+                        "legendary" => "⚡ LEGENDARY!!! ",
+                        _ => "",
+                    };
+                    Ok(format!(
+                        "🎁 {}**{}** {} — _{}_ (-{} {JOPACOIN_EMOTE})\nEquipped! Collection: {}/{}",
+                        tier_flair,
+                        accessory.display_name,
+                        accessory.emoji,
+                        accessory.blurb,
+                        outcome.net_cost,
+                        outcome.owned_count,
+                        cama_domain::pet::ACCESSORIES.len()
+                    ))
                 }
             })
             .await;
@@ -1515,10 +1339,7 @@ impl PetInteractionHandler {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_graveyard(
@@ -1531,29 +1352,21 @@ impl PetInteractionHandler {
     ) -> Result<(), String> {
         let target =
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
-        let name = self.render_player_name(target.0, guild_id).await;
+        responder.defer(false).await?;
+        let name = self.state.player_names.player_name(guild_id, target.0);
         let database_path = self.state.database_path.clone();
         let now = Utc::now().timestamp();
-        let (pets, camadex) = self
+        let (pets, camadex, callingdex) = self
             .run_service(move |service| {
                 let pets = service.graveyard(target.0, Some(guild_id));
-                if let ServiceResult::Failure { error, .. } =
-                    service.status(target.0, Some(guild_id))
-                {
-                    return Err(error);
-                }
-                let camadex = PetRepository::new(database_path)
+                service.status(target.0, Some(guild_id))?;
+                let camadex = PetRepository::new(&database_path)
                     .species_raised(target.0, Some(guild_id), now)
                     .map_err(|error| error.to_string())?;
-                Ok((pets, camadex))
+                let callingdex =
+                    PetEvolutionService::new(database_path).callingdex(target.0, Some(guild_id))?;
+                Ok((pets, camadex, callingdex))
             })
-            .await?;
-        let callingdex = self
-            .run_evolution(move |service| service.callingdex(target.0, Some(guild_id)))
             .await?;
         let embed = build_graveyard_embed_with_dex(
             &pets,
@@ -1561,10 +1374,7 @@ impl PetInteractionHandler {
             Some((&camadex, cama_domain::pet::SPECIES.len())),
             Some((&callingdex.0, callingdex.1)),
         );
-        responder
-            .followup(response_embed(embed, None, Vec::new(), false))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response_embed(embed, None, Vec::new(), false)).await
     }
 
     async fn command_aspca(
@@ -1572,10 +1382,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let database_path = self.state.database_path.clone();
         let decay = self.state.decay_per_day;
         let now = Utc::now().timestamp();
@@ -1590,10 +1397,11 @@ impl PetInteractionHandler {
         let embed = build_aspca_embed(&pets, decay, now, &|id| {
             escape_discord_text(&names.resolve(id))
         });
-        responder
-            .followup(response_embed(embed, None, Vec::new(), false).without_mentions())
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            response_embed(embed, None, Vec::new(), false).without_mentions(),
+        )
+        .await
     }
 
     async fn command_leaderboard(
@@ -1601,10 +1409,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let now = Utc::now().timestamp();
         let decay = self.state.decay_per_day;
         let pets = self
@@ -1627,10 +1432,7 @@ impl PetInteractionHandler {
             build_leaderboard_embed_with_records(&pets, decay, now, Some(&records), &|id| {
                 escape_discord_text(&names.resolve(id))
             });
-        responder
-            .followup(response_embed(embed, None, Vec::new(), false))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response_embed(embed, None, Vec::new(), false)).await
     }
 
     async fn command_brawl(
@@ -1652,23 +1454,18 @@ impl PetInteractionHandler {
         }
         // Defer before the channel check: it may fetch the thread parent from
         // Discord, and slash commands get no automatic acknowledgement.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         if !self.brawl_channel_allowed(guild_id, channel_id).await {
-            return responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "🐫 Pet brawls happen in <#{}> — take it to the arena.",
-                        self.state.pet_channel_id.unwrap_or_default()
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(
+                &responder,
+                format!(
+                    "🐫 Pet brawls happen in <#{}> — take it to the arena.",
+                    self.state.pet_channel_id.unwrap_or_default()
+                ),
+            )
+            .await;
         }
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let mut interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
         if channel_id != self.state.pet_channel_id.unwrap_or(channel_id) {
             interaction.parent_channel_id = self.state.pet_channel_id;
@@ -1693,10 +1490,7 @@ impl PetInteractionHandler {
             .await?;
         let Some(handle) = handle else {
             if let Some(message) = last_message(&recorder) {
-                return responder
-                    .followup(outbound_response(message, true))
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup(&responder, outbound_response(message, true)).await;
             }
             return Ok(());
         };
@@ -1714,16 +1508,13 @@ impl PetInteractionHandler {
             response = response.attachment(attachment);
         }
         response.components = challenge_components(brawl_id);
-        response = response.with_user_mentions(vec![u64::try_from(target.0).unwrap_or_default()]);
+        response = response.with_user_mentions([u64::try_from(target.0).unwrap_or_default()]);
         let receipt = match responder.followup_with_receipt(response).await {
             Ok(receipt) => receipt,
             Err(error) => {
                 let void_result = self
                     .run_brawl(move |commands| {
-                        match commands.service_mut().void(brawl_id, Some(guild_id)) {
-                            ServiceResult::Success(()) => Ok(()),
-                            ServiceResult::Failure { error, .. } => Err(error),
-                        }
+                        Ok(commands.service_mut().void(brawl_id, Some(guild_id))?)
                     })
                     .await;
                 if let Err(void_error) = void_result {
@@ -1774,17 +1565,9 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let name = required_string(options, "name")?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let preview = self
-            .run_service(
-                move |service| match service.sacrifice_preview(user_id, Some(guild_id)) {
-                    ServiceResult::Success(preview) => Ok(preview),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
+            .run_service(move |service| Ok(service.sacrifice_preview(user_id, Some(guild_id))?))
             .await;
         let preview = match preview {
             Ok(preview) => preview,
@@ -1803,10 +1586,7 @@ impl PetInteractionHandler {
             ],
             false,
         );
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.state
             .confirmations
             .lock()
@@ -1839,18 +1619,12 @@ impl PetInteractionHandler {
         // busy timeout, which can outlast Discord's three-second window, so the
         // interaction is acknowledged first -- the same order command_altar
         // uses for its preview.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
-        let preview = self
-            .run_eating(
-                move |service| match service.eat_preview(user_id, Some(guild_id)) {
-                    ServiceResult::Success(pet) => Ok(pet),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-            )
-            .await;
+        responder.defer(false).await?;
+        let repository = PetEatingRepository::new(&self.state.database_path);
+        let preview = blocking("pet eating preview", move || {
+            edible_pet(&repository, user_id, guild_id, Utc::now().timestamp())
+        })
+        .await;
         let pet = match preview {
             Ok(pet) => pet,
             // The deferred response is public, so the failure resolves it
@@ -1860,7 +1634,7 @@ impl PetInteractionHandler {
                 return responder
                     .edit_original(InteractionResponse::message(format!("❌ {error}")))
                     .await
-                    .map_err(|response_error| response_error.to_string());
+                    .map_err(Into::into);
             }
         };
         let token = self.next_token("eat");
@@ -1876,10 +1650,7 @@ impl PetInteractionHandler {
             ],
             false,
         );
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.state
             .confirmations
             .lock()
@@ -1915,10 +1686,7 @@ impl PetInteractionHandler {
         let now = Utc::now().timestamp();
         let data = self
             .run_service(move |service| {
-                let status = match service.status(user_id, Some(guild_id)) {
-                    ServiceResult::Success(status) => status,
-                    ServiceResult::Failure { error, .. } => return Err(error),
-                };
+                let status = service.status(user_id, Some(guild_id))?;
                 let next_fee = service.next_adoption_fee(user_id, Some(guild_id));
                 let mut view = None;
                 if with_view && let Some(pet) = status.pet.as_ref() {
@@ -1950,7 +1718,7 @@ impl PetInteractionHandler {
                     let career = cama_app::pet_brawl::PetBrawlService::<
                         RuntimeBrawlPetPort,
                         RuntimeBrawlPort,
-                        RuntimeBrawlClock,
+                        SystemClock,
                         RuntimeBrawlRng,
                         RuntimeEvolutionPort,
                     >::career_summary(pet, wins, losses);
@@ -1993,7 +1761,7 @@ impl PetInteractionHandler {
                 Some(self.render_pet(pet).await?)
             }
         } else if let Some(dead) = data.0.last_dead.as_ref() {
-            Some(self.render_tombstone(&dead.name, dead.pet_id).await?)
+            Some(self.render_tombstone(&dead.name).await?)
         } else {
             None
         };
@@ -2051,35 +1819,36 @@ impl PetInteractionHandler {
                         .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        responder.defer(false).await?;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let owner = state.owner_id;
         let result = self
             .run_service(move |service| match operation.as_str() {
-                "feed" => match service.feed(owner, Some(guild_id), &item) {
-                    ServiceResult::Success(_) => Ok(()),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-                "buy" => match service.buy(owner, Some(guild_id), &item, 1) {
-                    ServiceResult::Success(_) => Ok(()),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
-                "salt" => match service.buy(owner, Some(guild_id), SALT_LICK.item_id, 1) {
-                    ServiceResult::Success(_) => Ok(()),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
+                "feed" => service
+                    .feed(owner, Some(guild_id), &item)
+                    .map(|_| ())
+                    .map_err(String::from),
+                "buy" => service
+                    .buy(owner, Some(guild_id), &item, 1)
+                    .map(|_| ())
+                    .map_err(String::from),
+                "salt" => service
+                    .buy(owner, Some(guild_id), SALT_LICK.item_id, 1)
+                    .map(|_| ())
+                    .map_err(String::from),
                 _ => Err("Unknown status action.".to_owned()),
             })
             .await;
         if let Err(error) = result {
             return followup_error(&responder, error).await;
         }
-        let _ = self.state.reminders.rearm_pet(owner, guild_id).await;
+        let _ = self
+            .state
+            .reminders
+            .rearm(owner, guild_id, ReminderKind::Pet)
+            .await;
         let built = self
             .build_status(owner, guild_id, &display_name, true)
             .await?;
@@ -2171,7 +1940,7 @@ impl PetInteractionHandler {
                     false,
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if decision != "confirm" {
             return respond(
@@ -2192,7 +1961,7 @@ impl PetInteractionHandler {
                         .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         self.state
             .confirmations
@@ -2201,10 +1970,7 @@ impl PetInteractionHandler {
             .remove(&token);
         let result = self
             .run_service(move |service| {
-                match service.sacrifice(owner_id, Some(expected_guild), &name) {
-                    ServiceResult::Success(outcome) => Ok(outcome),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                }
+                Ok(service.sacrifice(owner_id, Some(expected_guild), &name)?)
             })
             .await;
         let outcome = match result {
@@ -2223,10 +1989,7 @@ impl PetInteractionHandler {
                 return followup_error(&responder, error).await;
             }
         };
-        let attachment = self
-            .render_altar(&outcome.dead_pet.name, outcome.dead_pet.pet_id)
-            .await
-            .ok();
+        let attachment = self.render_altar(&outcome.dead_pet.name).await.ok();
         let response = response_embed(
             build_altar_success_embed(&outcome),
             attachment,
@@ -2241,7 +2004,7 @@ impl PetInteractionHandler {
         };
         if posted {
             let dead = outcome.dead_pet.clone();
-            self.run_service(move |service| service.mark_death_announced(&dead))
+            self.run_service(move |service| Ok(service.mark_death_announced(&dead)?))
                 .await?;
         }
         // The replacement egg is durable even when Discord temporarily
@@ -2250,7 +2013,7 @@ impl PetInteractionHandler {
         let _ = self
             .state
             .reminders
-            .rearm_pet(owner_id, expected_guild)
+            .rearm(owner_id, expected_guild, ReminderKind::Pet)
             .await;
         if posted {
             Ok(())
@@ -2320,7 +2083,7 @@ impl PetInteractionHandler {
                     false,
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if decision != "confirm" {
             return respond(
@@ -2341,7 +2104,7 @@ impl PetInteractionHandler {
                         .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         self.state
             .confirmations
@@ -2350,16 +2113,23 @@ impl PetInteractionHandler {
             .remove(&token);
         let _direct_delivery_guard =
             DirectDeathDeliveryGuard::new(&self.state.database_path, pet.pet_id);
-        let result = self
-            .run_eating(
-                move |service| match service.eat(owner_id, Some(expected_guild)) {
-                    ServiceResult::Success(outcome) => Ok(outcome),
-                    ServiceResult::Failure { error, .. } => Err(error),
-                },
+        let repository = PetEatingRepository::new(&self.state.database_path);
+        let profit_deductions = self.state.profit_deductions.clone();
+        let result = blocking("pet eating", move || {
+            let deductions = profit_deductions.resolve(expected_guild)?;
+            eat_pet(
+                &repository,
+                owner_id,
+                expected_guild,
+                Utc::now().timestamp(),
+                &deductions.as_policy(),
+                |minimum, maximum| fastrand::i64(minimum..=maximum),
             )
-            .await;
-        let outcome = match result {
-            Ok(outcome) => outcome,
+            .map_err(|error| error.to_string())
+        })
+        .await;
+        let meal = match result {
+            Ok(meal) => meal,
             Err(error) => {
                 let _ = responder
                     .update(response_embed(
@@ -2372,36 +2142,22 @@ impl PetInteractionHandler {
                 return followup_error(&responder, error).await;
             }
         };
-        // Python cancels the old reminder before trying to deliver the direct
-        // outcome. A failed post remains unannounced and is retried by the
-        // durable sweep, without a stale reminder racing that retry.
+        // The eaten pet no longer needs a reminder, but one promoted from the
+        // stable does. A failed post stays unannounced for the sweep to retry.
         let _ = self
             .state
             .reminders
-            .cancel_pet_async(owner_id, expected_guild)
+            .rearm(owner_id, expected_guild, ReminderKind::Pet)
             .await;
-        let map = BTreeMap::from([
-            ("reward".to_owned(), outcome.reward),
-            (
-                "penalty_games_added".to_owned(),
-                outcome.penalty_games_added,
-            ),
-            (
-                "penalty_games_remaining".to_owned(),
-                outcome.penalty_games_remaining,
-            ),
-            ("new_balance".to_owned(), outcome.new_balance),
-            (
-                "bankruptcy_penalty".to_owned(),
-                outcome.deductions.bankruptcy_penalty,
-            ),
-            ("vanity_tax".to_owned(), outcome.deductions.vanity_tax),
-            (
-                "low_priority_tax".to_owned(),
-                outcome.deductions.low_priority_tax,
-            ),
-        ]);
-        let mut embed = build_eating_outcome_embed(&outcome.pet, &map);
+        let outcome = &meal.outcome;
+        let result = DurableEatingOutcome {
+            reward: meal.reward,
+            penalty_games_added: meal.penalty_games_added,
+            penalty_games_remaining: outcome.penalty_games_remaining,
+            new_balance: outcome.new_balance,
+            deductions: outcome.deductions,
+        };
+        let mut embed = build_eating_outcome_embed(&outcome.pet, &result);
         if let Some(activated_pet) = outcome.activated_pet.as_ref() {
             embed.field(
                 "🏡 New active cama",
@@ -2422,11 +2178,7 @@ impl PetInteractionHandler {
         if posted {
             let announced_pet = outcome.pet.clone();
             let marked = self
-                .run_eating(move |service| {
-                    service
-                        .mark_death_announced(&announced_pet)
-                        .map_err(|error| error.to_string())
-                })
+                .run_service(move |service| Ok(service.mark_death_announced(&announced_pet)?))
                 .await;
             if let Err(error) = marked {
                 return Err(format!(
@@ -2456,7 +2208,7 @@ impl PetInteractionHandler {
             .parse::<i64>()
             .map_err(|_| "invalid brawl id".to_owned())?;
         let verb = parts.next().unwrap_or_default().to_owned();
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
         let mut challenge = self
             .state
@@ -2617,15 +2369,9 @@ impl PetInteractionHandler {
                 .iter()
                 .any(|event| matches!(event, DiscordEvent::Deferred { .. }));
             return if deferred {
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             } else {
-                responder
-                    .respond(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                respond(&responder, response).await
             };
         }
         Ok(())
@@ -2659,7 +2405,7 @@ impl PetInteractionHandler {
         let Some(battle_lock) = self.state.battle_lock(brawl_id)? else {
             return respond_battle_inactive(&responder).await;
         };
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         // Serialize with the other duelist's click and the round timer, from
         // reading the handle through the board edit, so edits land in order.
         let _battle_guard = battle_lock.lock().await;
@@ -2810,15 +2556,9 @@ impl PetInteractionHandler {
                 .iter()
                 .any(|event| matches!(event, DiscordEvent::Deferred { .. }));
             return if deferred {
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             } else {
-                responder
-                    .respond(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                respond(&responder, response).await
             };
         }
         Ok(())
@@ -2863,7 +2603,7 @@ impl PetInteractionHandler {
             return Ok(true);
         };
         let worker_state = Arc::clone(&state);
-        let (challenge, recorder) = tokio::task::spawn_blocking(move || {
+        let (challenge, recorder) = offload("expire challenge once", move || {
             let mut commands = worker_state
                 .brawl
                 .lock()
@@ -2872,8 +2612,7 @@ impl PetInteractionHandler {
             commands.challenge_timeout(&mut challenge, &mut recorder);
             Ok::<_, String>((challenge, recorder))
         })
-        .await
-        .map_err(join_error)??;
+        .await??;
         let delivery = state
             .challenge_receipts
             .lock()
@@ -2931,7 +2670,7 @@ impl PetInteractionHandler {
             return Ok(false);
         }
         let worker_state = Arc::clone(&state);
-        let (outcome, mut view, recorder) = tokio::task::spawn_blocking(move || {
+        let (outcome, mut view, recorder) = offload("advance battle timeout once", move || {
             let mut commands = worker_state
                 .brawl
                 .lock()
@@ -2940,8 +2679,7 @@ impl PetInteractionHandler {
             let outcome = commands.battle_timeout(&mut view, &mut recorder);
             Ok::<_, String>((outcome, view, recorder))
         })
-        .await
-        .map_err(join_error)??;
+        .await??;
         let finished = matches!(
             outcome,
             cama_app::pet_brawl_commands::PickOutcome::BattleFinished
@@ -3126,18 +2864,16 @@ impl PetInteractionHandler {
     {
         let database_path = self.state.database_path.clone();
         let decay_per_day = self.state.decay_per_day;
-        tokio::task::spawn_blocking(move || {
-            let mut service = SqlitePetCommandService::new(
+        blocking("run service", move || {
+            let mut service = PetService::new(
                 database_path,
                 SeededPetRandom::new(entropy_seed()),
-                SystemPetClock,
+                SystemClock,
                 decay_per_day,
             );
             operation(&mut service)
         })
         .await
-        .map_err(join_error)
-        .and_then(|result| result)
     }
 
     async fn run_brawl<T, F>(&self, operation: F) -> Result<T, String>
@@ -3146,7 +2882,7 @@ impl PetInteractionHandler {
         F: FnOnce(&mut ProductionBrawlCommands) -> Result<T, String> + Send + 'static,
     {
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || {
+        blocking("run brawl", move || {
             let mut commands = state
                 .brawl
                 .lock()
@@ -3154,46 +2890,6 @@ impl PetInteractionHandler {
             operation(&mut commands)
         })
         .await
-        .map_err(join_error)
-        .and_then(|result| result)
-    }
-
-    async fn run_evolution<T, F>(&self, operation: F) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut ProductionEvolutionService) -> Result<T, String> + Send + 'static,
-    {
-        let database_path = self.state.database_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut service = PetEvolutionService::new(
-                PetEvolutionRepository::new(&database_path),
-                PetRepository::new(&database_path),
-                SystemEvolutionClock,
-            );
-            operation(&mut service)
-        })
-        .await
-        .map_err(join_error)
-        .and_then(|result| result)
-    }
-
-    async fn run_eating<T, F>(&self, operation: F) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut ProductionEatingService) -> Result<T, String> + Send + 'static,
-    {
-        let database_path = self.state.database_path.clone();
-        let profit_deductions = self.state.profit_deductions.clone();
-        tokio::task::spawn_blocking(move || {
-            operation(&mut PetEatingService::new(
-                RuntimeEatingRepository::new(database_path, profit_deductions),
-                RuntimeEatingClock,
-                RuntimeEatingRng::new(entropy_seed()),
-            ))
-        })
-        .await
-        .map_err(join_error)
-        .and_then(|result| result)
     }
 
     async fn render_pet(&self, pet: &Pet) -> Result<InteractionAttachment, String> {
@@ -3204,7 +2900,7 @@ impl PetInteractionHandler {
         // for about a month, so the hungry and starving art never appeared
         // beside a status embed already reporting them.
         let decay_per_day = self.state.decay_per_day;
-        tokio::task::spawn_blocking(move || {
+        offload("render pet", move || {
             let now = Utc::now().timestamp();
             let mut assets = assets
                 .lock()
@@ -3221,13 +2917,12 @@ impl PetInteractionHandler {
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_egg(&self, pet_id: i64) -> Result<InteractionAttachment, String> {
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render egg", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
@@ -3236,44 +2931,37 @@ impl PetInteractionHandler {
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
-    async fn render_altar(&self, name: &str, seed: i64) -> Result<InteractionAttachment, String> {
+    async fn render_altar(&self, name: &str) -> Result<InteractionAttachment, String> {
         let name = name.to_owned();
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render altar", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
-            let file = assets.get_altar_card(&name, seed);
+            let file = assets.get_altar_card(&name);
             let filename = file.filename.clone();
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
-    async fn render_tombstone(
-        &self,
-        name: &str,
-        seed: i64,
-    ) -> Result<InteractionAttachment, String> {
+    async fn render_tombstone(&self, name: &str) -> Result<InteractionAttachment, String> {
         let name = name.to_owned();
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render tombstone", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
-            let file = assets.get_tombstone_card(&name, seed);
+            let file = assets.get_tombstone_card(&name);
             let filename = file.filename.clone();
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_brawl_versus(&self, brawl: &PetBrawl) -> Result<InteractionAttachment, String> {
@@ -3281,7 +2969,7 @@ impl PetInteractionHandler {
         let database_path = self.state.database_path.clone();
         let decay_per_day = self.state.decay_per_day;
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render brawl versus", move || {
             let repository = PetRepository::new(&database_path);
             let left = repository
                 .get_pet_by_id(brawl.challenger_pet_id, Some(brawl.guild_id))
@@ -3319,8 +3007,7 @@ impl PetInteractionHandler {
                 file.bytes().to_vec(),
             ))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_brawl_winner(
@@ -3330,7 +3017,7 @@ impl PetInteractionHandler {
     ) -> Result<Option<InteractionAttachment>, String> {
         let database_path = self.state.database_path.clone();
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render brawl winner", move || {
             let brawl = PetBrawlRepository::new(&database_path)
                 .get_brawl(brawl_id, Some(guild_id))
                 .map_err(|error| error.to_string())?;
@@ -3359,8 +3046,7 @@ impl PetInteractionHandler {
                 file.bytes().to_vec(),
             )))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 }
 
@@ -3426,16 +3112,6 @@ fn required_user(options: &[InteractionOption], name: &str) -> Result<(i64, Stri
     optional_user(options, name)?.ok_or_else(|| format!("missing /pet option {name}"))
 }
 
-async fn respond(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .respond(response)
-        .await
-        .map_err(|error| error.to_string())
-}
-
 async fn respond_battle_inactive(responder: &Arc<dyn InteractionResponder>) -> Result<(), String> {
     respond(
         responder,
@@ -3448,10 +3124,7 @@ async fn followup_error(
     responder: &Arc<dyn InteractionResponder>,
     error: String,
 ) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(format!("❌ {error}")).ephemeral())
-        .await
-        .map_err(|response_error| response_error.to_string())
+    followup_ephemeral(responder, format!("❌ {error}")).await
 }
 
 fn color(color: EmbedColor) -> u32 {
@@ -3702,8 +3375,7 @@ fn outbound_response(
             message
                 .allowed_user_mentions
                 .iter()
-                .filter_map(|id| u64::try_from(*id).ok())
-                .collect(),
+                .filter_map(|id| u64::try_from(*id).ok()),
         );
     }
     if let Some(view) = &message.view {
@@ -3788,10 +3460,6 @@ fn eating_warning_embed(pet: &Pet) -> Embed {
     )
 }
 
-fn join_error(error: JoinError) -> String {
-    format!("pet blocking task failed: {error}")
-}
-
 fn entropy_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3840,10 +3508,10 @@ impl RuntimeBrawlPetPort {
     }
 
     fn with_service<T>(&self, operation: impl FnOnce(&mut ProductionPetService) -> T) -> T {
-        let mut service = SqlitePetCommandService::new(
+        let mut service = PetService::new(
             &self.database_path,
             SeededPetRandom::new(entropy_seed()),
-            SystemPetClock,
+            SystemClock,
             self.decay_per_day,
         );
         operation(&mut service)
@@ -3856,13 +3524,7 @@ impl PetPort for RuntimeBrawlPetPort {
     }
 
     fn living_pet(&mut self, discord_id: i64, guild_id: Option<i64>, now: i64) -> Option<Pet> {
-        self.with_service(|service| {
-            service
-                .service_mut()
-                .living_pet(discord_id, guild_id, now)
-                .ok()
-                .flatten()
-        })
+        self.with_service(|service| service.living_pet(discord_id, guild_id, now).ok().flatten())
     }
 
     fn living_pet_by_id(&mut self, pet_id: i64, guild_id: Option<i64>, now: i64) -> Option<Pet> {
@@ -4021,7 +3683,7 @@ impl PetBrawlPort for RuntimeBrawlPort {
         // thread.
         let policy = self
             .profit_deductions
-            .resolve(PetBrawlRepository::normalize_guild_id(guild_id))
+            .resolve(normalize_guild_id(guild_id))
             .map_err(PortError::new)?;
         self.repository
             .settle_brawl_atomic(brawl_id, guild_id, settlement, &policy.as_policy())
@@ -4042,21 +3704,6 @@ impl PetBrawlPort for RuntimeBrawlPort {
         self.repository
             .get_records_for(pet_ids, guild_id)
             .map_err(|error| PortError::new(error.to_string()))
-    }
-
-    fn sweep_stale(&mut self, now: i64, active_ttl_seconds: i64) -> PortResult<SweepResult> {
-        self.repository
-            .sweep_stale(now, active_ttl_seconds)
-            .map_err(|error| PortError::new(error.to_string()))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RuntimeBrawlClock;
-
-impl BrawlClock for RuntimeBrawlClock {
-    fn now(&self) -> i64 {
-        Utc::now().timestamp()
     }
 }
 
@@ -4141,142 +3788,6 @@ fn error_code(error: &PetTrainingError) -> String {
         PetTrainingError::PetRow(_) | PetTrainingError::Sqlite(_) => "validation_error",
     }
     .to_owned()
-}
-
-#[derive(Clone)]
-struct RuntimeEatingRepository {
-    repository: PetEatingRepository,
-    database_path: PathBuf,
-    profit_deductions: ProfitDeductionSource,
-}
-
-impl RuntimeEatingRepository {
-    fn new(database_path: impl AsRef<Path>, profit_deductions: ProfitDeductionSource) -> Self {
-        let database_path = database_path.as_ref().to_path_buf();
-        Self {
-            repository: PetEatingRepository::new(&database_path),
-            database_path,
-            profit_deductions,
-        }
-    }
-}
-
-impl PetEatingRepositoryPort for RuntimeEatingRepository {
-    type Error = PetEatingRepositoryError;
-
-    fn living_pet(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        _now: i64,
-    ) -> Result<Option<Pet>, Self::Error> {
-        self.repository.get_active_pet(discord_id, guild_id)
-    }
-
-    fn has_open_brawl(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        now: i64,
-    ) -> Result<bool, Self::Error> {
-        self.repository.has_open_brawl(discord_id, guild_id, now)
-    }
-
-    fn eat_adult_pet_atomic(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        request: &AppEatAdultPetRequest,
-    ) -> Result<EatAdultPetCommit, Self::Error> {
-        let policy = self
-            .profit_deductions
-            .resolve(PetBrawlRepository::normalize_guild_id(guild_id))
-            .map_err(PetEatingRepositoryError::DeductionRoster)?;
-        let outcome = self.repository.eat_adult_pet_atomic(
-            DbEatAdultPetRequest {
-                discord_id,
-                guild_id,
-                pet_id: request.pet_id,
-                expected_last_fed_at: request.expected_last_fed_at,
-                expected_hunger: request.expected_hunger,
-                reward: request.reward,
-                penalty_games: request.penalty_games,
-                now: request.now,
-            },
-            &policy.as_policy(),
-        )?;
-        Ok(EatAdultPetCommit {
-            pet: outcome.pet,
-            activated_pet: outcome.activated_pet,
-            new_balance: outcome.new_balance,
-            penalty_games_remaining: outcome.penalty_games_remaining,
-            deductions: outcome.deductions,
-        })
-    }
-
-    fn mark_death_announced(&mut self, pet: &Pet) -> Result<(), Self::Error> {
-        PetRepository::new(&self.database_path)
-            .mark_death_announced(pet.pet_id, Some(pet.guild_id), Utc::now().timestamp())
-            .map_err(PetEatingRepositoryError::PetRepository)
-    }
-
-    fn classify_error(error: &Self::Error) -> PetEatingRepositoryFailure {
-        match error.failure() {
-            Some(cama_db::pet_eating_repository::PetEatingFailure::InBrawl) => {
-                PetEatingRepositoryFailure::InBrawl
-            }
-            Some(cama_db::pet_eating_repository::PetEatingFailure::NoPet)
-            | Some(cama_db::pet_eating_repository::PetEatingFailure::PetDead) => {
-                PetEatingRepositoryFailure::NoPet
-            }
-            Some(cama_db::pet_eating_repository::PetEatingFailure::NotAdult) => {
-                PetEatingRepositoryFailure::PetNotAdult
-            }
-            Some(cama_db::pet_eating_repository::PetEatingFailure::StalePet) => {
-                PetEatingRepositoryFailure::StalePet
-            }
-            Some(cama_db::pet_eating_repository::PetEatingFailure::PlayerNotFound) | None => {
-                PetEatingRepositoryFailure::Unavailable
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RuntimeEatingClock;
-
-impl PetEatingClock for RuntimeEatingClock {
-    fn now_seconds(&mut self) -> i64 {
-        Utc::now().timestamp()
-    }
-}
-
-#[derive(Clone)]
-struct RuntimeEatingRng {
-    state: u64,
-}
-
-impl RuntimeEatingRng {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state = self
-            .state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.state
-    }
-}
-
-impl PetEatingRandomPort for RuntimeEatingRng {
-    fn inclusive_i64(&mut self, minimum: i64, maximum: i64) -> i64 {
-        if maximum <= minimum {
-            return minimum;
-        }
-        minimum + (self.next() % u64::try_from(maximum - minimum + 1).unwrap_or(1)) as i64
-    }
 }
 
 #[cfg(all(test, feature = "runtime-test-dig"))]

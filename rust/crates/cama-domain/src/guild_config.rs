@@ -18,8 +18,6 @@ pub trait GuildConfigStore {
     fn get_config(&self, guild_id: i64) -> Result<Option<GuildConfig>, Self::Error>;
     fn set_league_id(&self, guild_id: i64, league_id: i64) -> Result<(), Self::Error>;
     fn get_league_id(&self, guild_id: i64) -> Result<Option<i64>, Self::Error>;
-    fn set_auto_enrich(&self, guild_id: i64, enabled: bool) -> Result<(), Self::Error>;
     fn get_auto_enrich(&self, guild_id: i64) -> Result<bool, Self::Error>;
-    fn set_ai_enabled(&self, guild_id: i64, enabled: bool) -> Result<(), Self::Error>;
     fn get_ai_enabled(&self, guild_id: i64) -> Result<bool, Self::Error>;
 }

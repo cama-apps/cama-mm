@@ -1,6 +1,5 @@
 use super::*;
 use cama_app::economy_actions::apply_gamba_event_multiplier;
-use cama_app::manashop_rework::BuffService;
 use cama_app::match_recording::GamesMilestone;
 use cama_app::wheel::{
     CooldownOutcome, WheelEconomyPolicy, cooldown_after_resolution, get_wheel_wedges,
@@ -9,17 +8,43 @@ use cama_app::wheel::{
 use cama_app::wheel_settlement::{
     apply_wheel_blood_pact_skim, credit_wheel_income, event_related_id, resolve_wheel_value,
 };
+use cama_db::betting_service_repository::BetSettlementAdjustments;
 use cama_db::core_repositories::NewPlayer;
 use cama_db::economy_event_repository::EconomyEventRepository;
 use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
-use cama_db::manashop_rework_repository::ManashopRepository;
+use cama_db::manashop_rework_repository::{BuffData, GrantBuffRequest, ManashopRepository};
 use cama_db::match_runtime::{PendingMatchRepository, PendingMatchState};
 use cama_db::wheel_spin_repository::{NewWheelSpin, WheelSpinRepository};
+use cama_domain::permissions::{ADMINISTRATOR_PERMISSION, MANAGE_GUILD_PERMISSION};
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
+use crate::neon::test_desk::{neon_chances, queue_neon_rolls, quiet_neon};
 use crate::registration::InteractionAllowedMentions;
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{RecordingDiscord, initialize_test_database as initialize_or_migrate};
+
+/// A provider without vanity-taxed players or Neon lines.
+fn betting_provider(
+    database_path: impl AsRef<Path>,
+    config: &ApplicationConfig,
+    discord: Arc<dyn DiscordTransport>,
+) -> BettingRegistrationProvider {
+    let neon = quiet_neon(&database_path);
+    betting_provider_with_neon(database_path, config, discord, neon)
+}
+
+fn betting_provider_with_neon(
+    database_path: impl AsRef<Path>,
+    config: &ApplicationConfig,
+    discord: Arc<dyn DiscordTransport>,
+    neon: Arc<NeonDesk>,
+) -> BettingRegistrationProvider {
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        &database_path,
+        config.values.vanity_tax_rate,
+    ));
+    BettingRegistrationProvider::new(database_path, config, discord, vanity_tax, neon)
+}
 
 #[derive(Default)]
 struct CompositionResponder;
@@ -167,10 +192,10 @@ async fn economy_invest_command_sets_lists_and_removes_positions() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("investment command configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -283,10 +308,10 @@ async fn economy_invest_position_removal_survives_departed_target() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("departed configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -327,10 +352,10 @@ fn economy_invest_rate_limit_is_five_calls_per_ten_seconds() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("investment rate configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     for _ in 0..5 {
         assert!(
@@ -362,10 +387,10 @@ async fn economy_invest_rate_limit_returns_ephemeral_retry_copy() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("investment retry configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -421,10 +446,10 @@ async fn economy_loan_defers_before_the_registration_lookup() {
     // An unmigrated database makes the registration lookup fail, so only an
     // acknowledgement sent before that SQLite work can appear here.
     let unmigrated = NamedTempFile::new().expect("unmigrated loan database");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         unmigrated.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -439,10 +464,10 @@ async fn economy_loan_defers_before_the_registration_lookup() {
     // Unregistered players get the private rejection as a follow-up.
     let database = NamedTempFile::new().expect("loan database");
     initialize_or_migrate(database.path()).expect("loan schema");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -578,58 +603,6 @@ async fn wheel_member_snapshot_failure_cancels_pending_requests() {
 }
 
 #[test]
-fn generic_neon_claim_is_restart_safe_and_releasable() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("migrate Neon database");
-    let repository = NeonEventRepository::new(database.path());
-    assert!(
-        repository
-            .claim_one_time_event(0, 42, "generic_neon:7", 2, 100)
-            .expect("first claim")
-    );
-    assert!(
-        !repository
-            .claim_one_time_event(0, 42, "generic_neon:7", 2, 101)
-            .expect("duplicate claim")
-    );
-    repository
-        .release_one_time_event(0, 42, "generic_neon:7")
-        .expect("release failed delivery");
-    assert!(
-        repository
-            .claim_one_time_event(0, 42, "generic_neon:7", 2, 102)
-            .expect("retry claim")
-    );
-}
-
-#[test]
-fn match_hook_decision_markers_are_terminal_after_decline_and_attempt() {
-    let database = NamedTempFile::new().expect("terminal match Neon database");
-    initialize_or_migrate(database.path()).expect("migrate terminal Neon database");
-    let repository = NeonEventRepository::new(database.path());
-
-    for event_type in [
-        "match_settlement:declined",
-        "match_easter_eggs:declined",
-        "match_debrief:declined",
-        "match_settlement:attempted",
-        "match_easter_eggs:attempted",
-        "match_debrief:attempted",
-    ] {
-        assert!(
-            repository
-                .claim_one_time_event(0, 42, event_type, 2, 100)
-                .expect("terminal first decision claim")
-        );
-        assert!(
-            !repository
-                .claim_one_time_event(0, 42, event_type, 2, 101)
-                .expect("terminal replay decision claim")
-        );
-    }
-}
-
-#[test]
 fn match_big_win_selection_matches_python_stake_flavor_and_top_choice() {
     let participant = |discord_id, amount, payout, won, refunded| MatchBetSettlementParticipant {
         discord_id,
@@ -682,181 +655,42 @@ fn settlement_degen_candidates_are_only_active_betting_losers() {
     assert!(!active_settlement_loser_ids(&participants).contains(&match_loser_ids[1]));
 }
 
-#[tokio::test]
-async fn match_hook_replays_do_not_reroll_declined_or_failed_attempts() {
-    let database = NamedTempFile::new().expect("terminal replay database");
-    initialize_or_migrate(database.path()).expect("migrate terminal replay database");
+/// The match hooks of a provider whose Neon lines go to `discord`.
+fn match_neon(
+    database: &NamedTempFile,
+    discord: Arc<dyn DiscordTransport>,
+) -> (Arc<dyn MatchPostMatchDebriefPort>, Arc<NeonDesk>) {
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
-    .expect("terminal replay configuration");
-    let provider = BettingRegistrationProvider::new(
+    .expect("match Neon configuration");
+    let neon = Arc::new(NeonDesk::new(
         database.path(),
-        &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
-    );
-    let port = MatchBettingPostMatchDebriefPort {
-        handler: Arc::clone(&provider.handler),
-    };
+        config.neon(),
+        Arc::clone(&discord),
+        None,
+    ));
+    let provider = betting_provider_with_neon(database.path(), &config, discord, neon.clone());
+    (match_post_match_debrief_port(provider), neon)
+}
 
-    let declined_easter = MatchEasterEggRequest {
+fn milestone_request(match_id: i64) -> MatchEasterEggRequest {
+    MatchEasterEggRequest {
         guild_id: 42,
-        match_id: 100,
+        match_id,
         channel_id: Some(7),
         games_milestones: vec![GamesMilestone {
             discord_id: 1,
             games_played: 10,
         }],
         ..MatchEasterEggRequest::default()
-    };
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("declined Neon lock")
-        .queue_rolls([1.0]);
-    port.on_match_easter_eggs(declined_easter.clone())
-        .await
-        .expect("declined Easter-egg attempt");
-    let declined_rolls = provider
-        .handler
-        .neon
-        .lock()
-        .expect("declined Neon replay lock")
-        .rolls
-        .observed_chances()
-        .len();
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("queued declined replay lock")
-        .queue_rolls([0.0]);
-    port.on_match_easter_eggs(declined_easter)
-        .await
-        .expect("declined Easter-egg replay");
-    assert_eq!(
-        provider
-            .handler
-            .neon
-            .lock()
-            .expect("declined Neon final lock")
-            .rolls
-            .observed_chances()
-            .len(),
-        declined_rolls,
-        "a declined Easter-egg decision is terminal and must not reroll"
-    );
+    }
+}
 
-    let failed_easter = MatchEasterEggRequest {
+fn debrief_request(match_id: i64) -> MatchPostMatchDebriefRequest {
+    MatchPostMatchDebriefRequest {
         guild_id: 42,
-        match_id: 101,
-        channel_id: Some(7),
-        games_milestones: vec![GamesMilestone {
-            discord_id: 2,
-            games_played: 10,
-        }],
-        ..MatchEasterEggRequest::default()
-    };
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("failed Easter-egg Neon lock")
-        .queue_rolls([0.0]);
-    port.on_match_easter_eggs(failed_easter.clone())
-        .await
-        .expect("failed Easter-egg delivery attempt");
-    let repository = NeonEventRepository::new(database.path());
-    assert!(
-        repository
-            .check_one_time_event(0, 42, "match_easter_eggs:fired:101")
-            .expect("failed Easter-egg fired marker")
-    );
-    let failed_easter_rolls = provider
-        .handler
-        .neon
-        .lock()
-        .expect("failed Easter-egg replay lock")
-        .rolls
-        .observed_chances()
-        .len();
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("queued failed Easter-egg replay lock")
-        .queue_rolls([0.0]);
-    port.on_match_easter_eggs(failed_easter)
-        .await
-        .expect("failed Easter-egg replay");
-    assert_eq!(
-        provider
-            .handler
-            .neon
-            .lock()
-            .expect("failed Easter-egg final lock")
-            .rolls
-            .observed_chances()
-            .len(),
-        failed_easter_rolls,
-        "an attempted Easter-egg delivery must not duplicate after transport failure"
-    );
-
-    let declined_debrief = MatchPostMatchDebriefRequest {
-        guild_id: 42,
-        match_id: 102,
-        channel_id: Some(7),
-        winner_id: None,
-        loser_id: None,
-        payout: 0,
-        loss: 0,
-        leverage: 1,
-        rating_change: None,
-        expected_win_prob: None,
-    };
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("declined debrief Neon lock")
-        .queue_rolls([1.0]);
-    port.on_post_match_debrief(declined_debrief.clone())
-        .await
-        .expect("declined debrief attempt");
-    let declined_debrief_rolls = provider
-        .handler
-        .neon
-        .lock()
-        .expect("declined debrief replay lock")
-        .rolls
-        .observed_chances()
-        .len();
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("queued declined debrief replay lock")
-        .queue_rolls([0.0]);
-    port.on_post_match_debrief(declined_debrief)
-        .await
-        .expect("declined debrief replay");
-    assert_eq!(
-        provider
-            .handler
-            .neon
-            .lock()
-            .expect("declined debrief final lock")
-            .rolls
-            .observed_chances()
-            .len(),
-        declined_debrief_rolls,
-        "a declined debrief decision is terminal and must not reroll"
-    );
-
-    let failed_debrief = MatchPostMatchDebriefRequest {
-        guild_id: 42,
-        match_id: 103,
+        match_id,
         channel_id: Some(7),
         winner_id: None,
         loser_id: None,
@@ -865,50 +699,86 @@ async fn match_hook_replays_do_not_reroll_declined_or_failed_attempts() {
         leverage: 1,
         rating_change: None,
         expected_win_prob: None,
+    }
+}
+
+#[tokio::test]
+async fn replaying_a_match_never_rolls_its_neon_lines_again() {
+    let database = NamedTempFile::new().expect("replay database");
+    initialize_or_migrate(database.path()).expect("migrate replay database");
+    // Nothing is connected, so a line that fires cannot be delivered.
+    let (port, neon) = match_neon(
+        &database,
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+    );
+
+    for (match_id, roll, fires) in [(100, 1.0, false), (101, 0.0, true)] {
+        queue_neon_rolls(&neon, vec![roll]).await;
+        port.on_match_easter_eggs(milestone_request(match_id))
+            .await
+            .expect("milestone line");
+        let rolled = neon_chances(&neon).await;
+        port.on_match_easter_eggs(milestone_request(match_id))
+            .await
+            .expect("replayed milestone line");
+        assert_eq!(neon_chances(&neon).await, rolled);
+        assert_eq!(
+            neon.is_claimed(0, 42, format!("match_easter_eggs:fired:{match_id}"))
+                .await,
+            Ok(fires)
+        );
+    }
+    for (match_id, roll) in [(102, 1.0), (103, 0.0)] {
+        queue_neon_rolls(&neon, vec![roll]).await;
+        port.on_post_match_debrief(debrief_request(match_id))
+            .await
+            .expect("debrief line");
+        let rolled = neon_chances(&neon).await;
+        port.on_post_match_debrief(debrief_request(match_id))
+            .await
+            .expect("replayed debrief line");
+        assert_eq!(neon_chances(&neon).await, rolled);
+    }
+}
+
+#[tokio::test]
+async fn a_match_posts_at_most_one_neon_line() {
+    let database = NamedTempFile::new().expect("match Neon database");
+    initialize_or_migrate(database.path()).expect("migrate match Neon database");
+    let discord = Arc::new(RecordingDiscord::default());
+    let (port, neon) = match_neon(&database, discord.clone());
+    let bettor = |discord_id, payout, won, balance_after| MatchBetSettlementParticipant {
+        discord_id,
+        amount: 100,
+        leverage: 1,
+        balance_after,
+        payout,
+        won,
+        refunded: false,
     };
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("failed debrief Neon lock")
-        .queue_rolls([0.0]);
-    port.on_post_match_debrief(failed_debrief.clone())
+
+    // The big win is declined, so the broke loser gets the line.
+    queue_neon_rolls(&neon, vec![1.0, 0.0]).await;
+    port.on_bet_settlement(MatchBetSettlementRequest {
+        guild_id: 42,
+        match_id: 7,
+        channel_id: Some(9),
+        participants: vec![bettor(1, 5_000, true, 6_000), bettor(2, 0, false, 0)],
+    })
+    .await
+    .expect("settlement line");
+    let rolled = neon_chances(&neon).await;
+    port.on_match_easter_eggs(milestone_request(7))
         .await
-        .expect("failed debrief delivery attempt");
-    assert!(
-        repository
-            .check_one_time_event(0, 42, "match_debrief:103")
-            .expect("failed debrief terminal marker")
-    );
-    let failed_debrief_rolls = provider
-        .handler
-        .neon
-        .lock()
-        .expect("failed debrief replay lock")
-        .rolls
-        .observed_chances()
-        .len();
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("queued failed debrief replay lock")
-        .queue_rolls([0.0]);
-    port.on_post_match_debrief(failed_debrief)
+        .expect("milestone after settlement");
+    port.on_post_match_debrief(debrief_request(7))
         .await
-        .expect("failed debrief replay");
-    assert_eq!(
-        provider
-            .handler
-            .neon
-            .lock()
-            .expect("failed debrief final lock")
-            .rolls
-            .observed_chances()
-            .len(),
-        failed_debrief_rolls,
-        "an attempted debrief delivery must not duplicate after transport failure"
-    );
+        .expect("debrief after settlement");
+
+    let sent = discord.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 9);
+    assert_eq!(neon_chances(&neon).await, rolled);
 }
 
 #[async_trait]
@@ -1203,10 +1073,10 @@ async fn provider_composes_live_surface_and_dispatches_a_command() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("betting composition configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         "/tmp/cama-mm-betting-provider-test.sqlite",
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let mut builder = RegistryBuilder::default();
     builder
@@ -1252,14 +1122,18 @@ async fn provider_composes_live_surface_and_dispatches_a_command() {
         .await
         .expect("dispatch betting command");
     assert_eq!(
-        provider.expire_pending_views().await.expect("view sweep"),
+        provider
+            .handler
+            .expire_pending_views()
+            .await
+            .expect("view sweep"),
         0
     );
 }
 
 #[test]
 fn black_mana_caps_bankruptcy_penalty_games_before_declaration() {
-    let black = ManaEffects::for_color(Some("Black"), Some("Swamp"));
+    let black = ManaEffects::for_land(Land::Swamp);
     assert!(black.swamp_bankruptcy_games < 10);
     assert_eq!(
         bankruptcy_penalty_games(10, &black),
@@ -1287,10 +1161,10 @@ async fn bankruptcy_announcement_reports_the_fresh_start_balance() {
         _ => None,
     })
     .expect("bankruptcy configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -1363,10 +1237,10 @@ async fn balance_is_a_private_paginated_portfolio_with_tax_ledger_exposure() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("balance portfolio configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     provider
@@ -1493,10 +1367,10 @@ async fn gateway_ready_recovery_preserves_process_local_betting_views() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("betting composition configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         "/tmp/cama-mm-betting-provider-recovery-test.sqlite",
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let observer = provider.gateway_observer();
     assert_eq!(observer.name(), "betting-view-recovery");
@@ -1518,10 +1392,10 @@ async fn timeout_worker_is_supervised_and_stops_on_runtime_shutdown() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("betting composition configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         "/tmp/cama-mm-betting-provider-timeout-worker.sqlite",
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let _spec = provider.timeout_worker();
     let (_sender, receiver) = tokio::sync::watch::channel(true);
@@ -1546,10 +1420,10 @@ async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("retry configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     provider
         .handler
@@ -1595,7 +1469,7 @@ async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
         )
         .expect("install transient wheel failure");
 
-    let first = provider.expire_pending_views().await;
+    let first = provider.handler.expire_pending_views().await;
     assert!(first.is_err(), "first timeout attempt should fail");
     assert!(
         provider
@@ -1620,6 +1494,7 @@ async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
         .expect("remove transient failure");
     assert_eq!(
         provider
+            .handler
             .expire_pending_views()
             .await
             .expect("retry timeout attempt"),
@@ -1634,26 +1509,6 @@ async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
         )
         .expect("retry spin count");
     assert_eq!(spin_count, 1);
-}
-
-#[tokio::test]
-async fn neon_hooks_run_on_the_blocking_pool() {
-    let config = ApplicationConfig::from_lookup(|name| {
-        (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
-    })
-    .expect("Neon configuration");
-    let provider = BettingRegistrationProvider::new(
-        "/tmp/cama-mm-betting-neon-blocking.sqlite",
-        &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
-    );
-    let async_thread = std::thread::current().id();
-    let hook_thread = provider
-        .handler
-        .run_neon(|_| std::thread::current().id())
-        .await
-        .expect("Neon hook");
-    assert_ne!(hook_thread, async_thread);
 }
 
 /// Balances of the spinner (7), two other players (8, 9), and the reserve.
@@ -1699,10 +1554,10 @@ async fn retry_wheel_after_failed_history_write(
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("retry configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     provider
         .handler
@@ -1744,7 +1599,7 @@ async fn retry_wheel_after_failed_history_write(
         )
         .expect("install transient wheel failure");
     assert!(
-        provider.expire_pending_views().await.is_err(),
+        provider.handler.expire_pending_views().await.is_err(),
         "the first settlement attempt fails at the history write"
     );
     let after_failure = retry_economy_snapshot(database.path());
@@ -1754,6 +1609,7 @@ async fn retry_wheel_after_failed_history_write(
         .expect("remove transient failure");
     assert_eq!(
         provider
+            .handler
             .expire_pending_views()
             .await
             .expect("the retried settlement completes"),
@@ -1796,8 +1652,16 @@ async fn retried_chain_reaction_copies_a_loss_exactly_once() {
         |path| {
             WheelSpinRepository::new(path)
                 .log_wheel_spin(&NewWheelSpin {
+                    discord_id: 8,
+                    guild_id: Some(42),
+                    result: -30,
+                    spin_time: 1_000,
+                    is_bankrupt: false,
+                    is_golden: false,
+                    outcome_code: None,
+                    is_bonus: false,
                     event_id: Some("copied-spin".to_owned()),
-                    ..NewWheelSpin::legacy(8, Some(42), -30, 1_000)
+                    outcome_metadata: None,
                 })
                 .expect("seed copied losing spin");
         },
@@ -1960,10 +1824,10 @@ async fn wheel_click_and_timeout_race_settles_exactly_once() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("race configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     provider
         .handler
@@ -2012,7 +1876,7 @@ async fn wheel_click_and_timeout_race_settles_exactly_once() {
         values: Vec::new(),
     };
     let (timeout, click) = tokio::join!(
-        provider.expire_pending_views(),
+        provider.handler.expire_pending_views(),
         provider.handler.handle(component, responder),
     );
     assert!(timeout.is_ok() || click.is_ok());
@@ -2052,7 +1916,7 @@ async fn bet_command_uses_existing_schema_and_red_green_policy() {
         .add(&NewPlayer::new(7, "bettor", Some(42)))
         .expect("player");
     players.update_balance(7, Some(42), 100).expect("balance");
-    let now = unix_seconds().expect("timestamp");
+    let now = unix_now();
     let pending = PendingMatchRepository::new(database.path())
         .create_pending_match(
             42,
@@ -2067,10 +1931,10 @@ async fn bet_command_uses_existing_schema_and_red_green_policy() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("betting composition configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let wager_refresh = WagerRefreshProbe::default();
     provider.set_wager_refresh_port(Arc::new(wager_refresh.clone()));
@@ -2140,7 +2004,7 @@ async fn lobby_bonus_does_not_inflate_bettor_previews() {
     for mode in ["pool", "house"] {
         let database = NamedTempFile::new().expect("temporary database");
         initialize_or_migrate(database.path()).expect("schema");
-        let now = unix_seconds().expect("timestamp");
+        let now = unix_now();
         let pending = PendingMatchRepository::new(database.path())
             .create_pending_match(
                 42,
@@ -2184,10 +2048,10 @@ async fn lobby_bonus_does_not_inflate_bettor_previews() {
             (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
         })
         .expect("configuration");
-        let provider = BettingRegistrationProvider::new(
+        let provider = betting_provider(
             database.path(),
             &config,
-            Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+            Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
         );
         for command in ["mybets", "bets"] {
             let responder = RecordingResponder::default();
@@ -2261,7 +2125,7 @@ async fn lobby_bonus_does_not_inflate_bettor_previews() {
 async fn bets_command_returns_more_than_fifteen_bets_without_omission() {
     let database = NamedTempFile::new().expect("temporary database");
     initialize_or_migrate(database.path()).expect("schema");
-    let now = unix_seconds().expect("timestamp");
+    let now = unix_now();
     let pending = PendingMatchRepository::new(database.path())
         .create_pending_match(
             42,
@@ -2306,10 +2170,10 @@ async fn bets_command_returns_more_than_fifteen_bets_without_omission() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("betting composition configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let responder = RecordingResponder::default();
 
@@ -2352,7 +2216,7 @@ async fn bets_command_returns_more_than_fifteen_bets_without_omission() {
 async fn admin_bets_list_names_bettors_without_mentions_or_registration_names() {
     let database = NamedTempFile::new().expect("temporary database");
     initialize_or_migrate(database.path()).expect("schema");
-    let now = unix_seconds().expect("timestamp");
+    let now = unix_now();
     let pending = PendingMatchRepository::new(database.path())
         .create_pending_match(
             42,
@@ -2392,9 +2256,9 @@ async fn admin_bets_list_names_bettors_without_mentions_or_registration_names() 
             })
             .expect("place bet");
     }
-    let discord = Arc::new(PartialMemberCacheDiscord {
+    let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(1_001, "Cached Bettor".to_owned())]),
-        ..PartialMemberCacheDiscord::default()
+        ..RecordingDiscord::default()
     });
     let provider = partial_member_cache_provider(&database, discord);
     let responder = RecordingResponder::default();
@@ -2450,7 +2314,7 @@ fn golden_wheel_announcement_matches_public_python_copy_and_mentions_top_players
     assert!(!announcement.ephemeral);
     assert_eq!(
         announcement.allowed_mentions,
-        crate::registration::InteractionAllowedMentions::Users(vec![7, 8])
+        crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([7, 8]))
     );
     assert_eq!(
         announcement.embeds[0].title.as_deref(),
@@ -2479,10 +2343,7 @@ fn wheel_animation_message_contract_matches_python_attachment_then_embed_edit() 
     assert_eq!(reveal.content, "");
     assert_eq!(reveal.embeds.len(), 1);
     assert!(reveal.attachments.is_empty());
-    assert_eq!(
-        reveal.attachment_policy,
-        crate::registration::InteractionAttachmentPolicy::Preserve
-    );
+    assert!(reveal.keep_attachments);
 }
 
 #[test]
@@ -2582,13 +2443,14 @@ fn restart_resilience_bets_survive_and_settle_after_repository_recreation() {
         1
     );
     restarted
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             7_001,
             Some(42),
             1_700_000_000,
             Some(pending.pending_match_id),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle after restart");
     assert_eq!(
@@ -2653,13 +2515,14 @@ fn restart_resilience_full_betting_workflow_settles_both_sides_after_recreation(
     assert_eq!(restarted_pending.pending_match_id, pending.pending_match_id);
     let restarted = BettingServiceRepository::new(database.path());
     restarted
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             7_002,
             Some(42),
             1_700_000_000,
             Some(restarted_pending.pending_match_id),
             BettingTeam::Dire,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle full workflow after restart");
     assert_eq!(
@@ -2720,35 +2583,6 @@ fn wheel_and_explosion_attachments_keep_python_filenames() {
 }
 
 #[test]
-fn neon_one_time_events_survive_provider_reconstruction() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
-    let port = BettingSqliteNeonEventPort {
-        repository: NeonEventRepository::new(database.path()),
-    };
-    let key = EventKey::new(7, Some(42), "degen_90");
-    assert!(
-        !port
-            .check_one_time_event(&key)
-            .expect("initial Neon lookup")
-    );
-    port.persist_one_time_event(key.clone(), 3)
-        .expect("persist Neon event");
-    let rebuilt = BettingSqliteNeonEventPort {
-        repository: NeonEventRepository::new(database.path()),
-    };
-    assert!(
-        rebuilt
-            .check_one_time_event(&key)
-            .expect("rebuilt Neon lookup")
-    );
-    assert_eq!(
-        rebuilt.load_one_time_events().expect("load Neon events"),
-        vec![key]
-    );
-}
-
-#[test]
 fn nested_option_parser_reads_discord_subcommand_payload() {
     let options = vec![InteractionOption {
         name: "tip".to_owned(),
@@ -2792,7 +2626,6 @@ fn extend_wedge_only_changes_an_existing_bankruptcy_penalty() {
         database.path(),
         42,
         7,
-        0,
         &wedge,
         WheelKind::Bankrupt,
         &effects,
@@ -2824,7 +2657,6 @@ fn extend_wedge_only_changes_an_existing_bankruptcy_penalty() {
         database.path(),
         42,
         7,
-        0,
         &wedge,
         WheelKind::Bankrupt,
         &effects,
@@ -2892,7 +2724,6 @@ fn bankrupt_wheel_losses_apply_self_protection_and_log_only_the_applied_debit() 
             database.path(),
             42,
             7,
-            100,
             &wedge,
             WheelKind::Bankrupt,
             &ManaEffects::default(),
@@ -2944,7 +2775,6 @@ fn bankrupt_wheel_losses_apply_self_protection_and_log_only_the_applied_debit() 
             database.path(),
             42,
             7,
-            100,
             &wedge,
             WheelKind::Bankrupt,
             &ManaEffects::default(),
@@ -3095,6 +2925,10 @@ fn wheel_interaction_timeout_policy_matches_python_views() {
         wheel_interaction_ttl(WheelInteractionKind::Reroll),
         Duration::from_secs(30)
     );
+    let config = ApplicationConfig::from_lookup(|name| {
+        (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
+    })
+    .expect("configuration");
     let options = vec![
         WheelOption {
             label: "GOOD".to_owned(),
@@ -3122,41 +2956,7 @@ fn wheel_interaction_timeout_policy_matches_python_views() {
         balance_before: -100,
         effects: ManaEffects::default(),
         event_id: "timeout".to_owned(),
-        config: BettingRuntimeConfig {
-            min_bet: 1,
-            max_debt: 500,
-            bankruptcy_cooldown_seconds: 0,
-            bankruptcy_fresh_start_balance: 0,
-            bankruptcy_penalty_games: 0,
-            bankruptcy_penalty_rate_per_game: 0.0,
-            garnishment_rate: 0.0,
-            vanity_tax_rate: 0.0,
-            low_priority_tax_rate: 0.0,
-            wheel_target_ev: 0.0,
-            wheel_bankrupt_target_ev: 0.0,
-            wheel_golden_target_ev: 0.0,
-            loan_cooldown_seconds: 0,
-            loan_fee_rate: 0.0,
-            loan_max_amount: 0,
-            tip_fee_rate: 0.0,
-            minigame_jc_delta_scale: 1.0,
-            prediction_contract_value: 10,
-            prediction_initial_fair_default: 50,
-            disburse_min_fund: 0,
-            lottery_activity_days: 14,
-            economy_events_enabled: false,
-            economy_normal_annual_rate: 0.0,
-            economy_event_lookback_days: 0,
-            economy_event_max_wallet_burn_pct: 0.0,
-            economy_event_trigger_hour_local: 0,
-            neon_degen_enabled: false,
-            neon_cooldown_seconds: 0,
-            neon_bigwin_floor: 0.05,
-            neon_bigwin_full_payout: 5_000,
-            neon_bigwin_min_payout: 500,
-            admin_user_ids: BTreeSet::new(),
-            tax_man_user_ids: BTreeSet::new(),
-        },
+        config: BettingRuntimeConfig::from_application_config(&config),
         event_win_multiplier: 1.0,
         event_loss_multiplier: 1.0,
         bonus_spin: false,
@@ -3271,10 +3071,7 @@ fn wheel_choice_and_blue_preview_embeds_match_python_presentation() {
     let resolution = PendingWheelResolution {
         message: "Result settled.".to_owned(),
         completion_embed: InteractionEmbed::titled("Wheel Result"),
-        neon_wheel_result: None,
-        neon_wheel_balance_before: None,
-        neon_wheel_balance: None,
-        neon_lightning: None,
+        neon: SpinNeon::default(),
     };
     let option = pending.options[0].clone();
     let mut trial = pending.clone();
@@ -3475,10 +3272,10 @@ async fn disbursement_worker_settles_a_legacy_ballot_without_another_vote() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .unwrap();
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let repository = DisbursementRepository::new(database.path());
     // Starting the worker between daily checks must leave the existing ballot open.
@@ -3538,11 +3335,11 @@ async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
     })
     .unwrap();
     let edit_gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-    let discord = Arc::new(PartialMemberCacheDiscord {
+    let discord = Arc::new(RecordingDiscord {
         first_edit_gate: Mutex::new(Some(edit_gate.clone())),
         ..Default::default()
     });
-    let provider = BettingRegistrationProvider::new(database.path(), &config, discord.clone());
+    let provider = betting_provider(database.path(), &config, discord.clone());
     let responder: Arc<dyn InteractionResponder> = Arc::new(RecordingResponder::default());
     let action = InteractionOption {
         name: "action".to_owned(),
@@ -3704,7 +3501,7 @@ async fn disbursement_propose_reposts_the_active_ballot_with_existing_votes() {
         .unwrap();
     assert!(repository.set_proposal_message(&proposal, 55, 9).unwrap());
     let mut expected = repository.add_vote(Some(42), 123, 1, "cancel").unwrap();
-    let discord = Arc::new(PartialMemberCacheDiscord::default());
+    let discord = Arc::new(RecordingDiscord::default());
     let provider = partial_member_cache_provider(&database, discord.clone());
     let recording = ReceiptResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -3768,10 +3565,10 @@ async fn disbursement_status_links_to_the_original_ballot() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .unwrap();
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -3813,10 +3610,10 @@ async fn disbursement_old_buttons_cannot_vote_on_a_replacement() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .unwrap();
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     for custom_id in [
         "disburse:cancel",
@@ -3902,7 +3699,6 @@ fn wheel_income_applies_vanity_tax_snapshot_and_stable_exact_once_key() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "123:7:abc",
@@ -3944,7 +3740,6 @@ fn wheel_income_stacks_low_priority_tax_beside_the_vanity_tax() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "321:7:abc",
@@ -3998,7 +3793,6 @@ fn wheel_income_leaves_players_outside_the_low_priority_set_untaxed() {
         database.path(),
         42,
         8,
-        0,
         100,
         &runtime.wheel_settlement(),
         "322:8:abc",
@@ -4028,10 +3822,7 @@ fn wheel_positive_delta_applies_blood_pact_once_through_protection_gateway() {
         .expect("skimmer lookup")
         .expect("skimmer")
         .jopacoin_balance;
-    let blood_pact = BuffService::new(ManashopRepository::new(database.path()), 1_700_000_000);
-    blood_pact
-        .grant_blood_pact(9, 42, 7)
-        .expect("grant Blood Pact");
+    grant_blood_pact(database.path());
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
@@ -4041,7 +3832,6 @@ fn wheel_positive_delta_applies_blood_pact_once_through_protection_gateway() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "wheel-blood-pact",
@@ -4087,14 +3877,36 @@ fn wheel_positive_delta_applies_blood_pact_once_through_protection_gateway() {
     .expect("retry Blood Pact skim");
     assert_eq!(retry, first);
     assert_eq!(
-        blood_pact
-            .blood_pact_skimmer(7, 42)
-            .expect("Blood Pact lookup")
-            .expect("active Blood Pact")
-            .data
-            .skimmed_total,
-        Some(expected_skim)
+        Connection::open(database.path())
+            .expect("open Blood Pact")
+            .query_row(
+                "SELECT json_extract(data, '$.skimmed_total') FROM manashop_buffs
+                 WHERE buff_type='blood_pact' AND target_id=7 AND guild_id=42",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("Blood Pact total"),
+        expected_skim
     );
+}
+
+/// Player 9 skims a quarter of player 7's winnings in guild 42.
+fn grant_blood_pact(database_path: &Path) {
+    ManashopRepository::new(database_path)
+        .grant_buff(GrantBuffRequest {
+            discord_id: 9,
+            guild_id: Some(42),
+            buff_type: "blood_pact",
+            target_id: Some(7),
+            granted_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            data: Some(&BuffData {
+                skimmed_total: Some(0),
+                skim_rate: Some(0.25),
+                ..BuffData::default()
+            }),
+        })
+        .expect("grant Blood Pact");
 }
 
 #[test]
@@ -4108,9 +3920,7 @@ fn wheel_blood_pact_skims_only_the_wheel_receipts_not_a_concurrent_credit() {
     players
         .add(&NewPlayer::new(9, "skimmer", Some(42)))
         .expect("skimmer");
-    BuffService::new(ManashopRepository::new(database.path()), 1_700_000_000)
-        .grant_blood_pact(9, 42, 7)
-        .expect("grant Blood Pact");
+    grant_blood_pact(database.path());
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
@@ -4120,7 +3930,6 @@ fn wheel_blood_pact_skims_only_the_wheel_receipts_not_a_concurrent_credit() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "wheel-concurrent-credit",
@@ -4166,10 +3975,10 @@ async fn wheel_component_after_restart_returns_expiry_copy() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let responder = RecordingResponder::default();
     provider
@@ -4204,10 +4013,10 @@ async fn wheel_choice_rejects_non_owner_but_town_vote_is_public() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let pending = PendingWheelInteraction {
         kind: WheelInteractionKind::Discover,
@@ -4276,10 +4085,10 @@ async fn wheel_component_edits_public_prompt_after_resolution() {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("configuration");
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let responder = RecordingResponder::default();
     let initial_attachment = InteractionAttachment::bytes("wheel.gif", vec![1, 2, 3, 4]);
@@ -4352,10 +4161,7 @@ async fn wheel_component_edits_public_prompt_after_resolution() {
     );
     assert_eq!(edits[1].embeds.len(), 1);
     assert!(edits[1].attachments.is_empty());
-    assert_eq!(
-        edits[1].attachment_policy,
-        crate::registration::InteractionAttachmentPolicy::Preserve
-    );
+    assert!(edits[1].keep_attachments);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4399,7 +4205,7 @@ async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_
         spin_kind: WheelKind::Regular,
         balance_before: 0,
         effects: ManaEffects {
-            color: Some("Blue".to_owned()),
+            land: Some(Land::Island),
             blue_gamba_reduction: 0.25,
             ..Default::default()
         },
@@ -4412,10 +4218,10 @@ async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_
         original_responder: Some(Arc::new(responder.clone())),
         attempt: Arc::default(),
     };
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     provider
         .handler
@@ -4469,10 +4275,7 @@ async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_
             .is_some_and(|description| description.contains("**+45 JC**"))
     );
     assert!(edits[1].attachments.is_empty());
-    assert_eq!(
-        edits[1].attachment_policy,
-        crate::registration::InteractionAttachmentPolicy::Preserve
-    );
+    assert!(edits[1].keep_attachments);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4490,7 +4293,7 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
     })
     .expect("configuration");
     let effects = ManaEffects {
-        color: Some("Red".to_owned()),
+        land: Some(Land::Mountain),
         ..Default::default()
     };
     let wedges = vec![
@@ -4531,10 +4334,10 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
         original_responder: Some(Arc::new(responder.clone())),
         attempt: Arc::default(),
     };
-    let provider = BettingRegistrationProvider::new(
+    let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     provider
         .handler
@@ -4573,10 +4376,7 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
     assert!(edits[1].content.is_empty());
     assert_eq!(edits[1].embeds.len(), 1);
     assert!(edits[1].attachments.is_empty());
-    assert_eq!(
-        edits[1].attachment_policy,
-        crate::registration::InteractionAttachmentPolicy::Preserve
-    );
+    assert!(edits[1].keep_attachments);
     assert!(
         ManaRepository::new(database.path())
             .is_bankrupt_buff_used(7, Some(42), BankruptBuff::Reroll)
@@ -4584,191 +4384,29 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
     );
 }
 
-/// Discord stub with a partial member cache: cached members render from the
-/// gateway cache, everyone else needs a member fetch.
-#[derive(Default)]
-struct PartialMemberCacheDiscord {
-    cached: BTreeMap<u64, String>,
-    fetchable: BTreeMap<u64, String>,
-    last_seen: BTreeMap<u64, String>,
-    member_lookups: Mutex<Vec<u64>>,
-    /// When set, channel sends are recorded in `sent` instead of refused.
-    accept_sends: bool,
-    sent: Mutex<Vec<(u64, DiscordMessage)>>,
-    edits: Mutex<Vec<DiscordMessage>>,
-    first_edit_gate: Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
-}
-
-#[async_trait]
-impl DiscordTransport for PartialMemberCacheDiscord {
-    async fn fetch_message(
-        &self,
-        _channel_id: u64,
-        _message_id: u64,
-    ) -> Result<Option<crate::discord_transport::DiscordMessageSnapshot>, String> {
-        Ok(None)
-    }
-
-    async fn send_message(
-        &self,
-        channel_id: u64,
-        message: DiscordMessage,
-    ) -> Result<crate::discord_transport::DiscordMessageReceipt, String> {
-        if !self.accept_sends {
-            return Err("unused transport".to_owned());
-        }
-        let mut sent = self.sent.lock().unwrap();
-        sent.push((channel_id, message));
-        Ok(crate::discord_transport::DiscordMessageReceipt {
-            channel_id,
-            message_id: sent.len() as u64,
-            jump_url: String::new(),
-        })
-    }
-
-    async fn edit_message(
-        &self,
-        _channel_id: u64,
-        _message_id: u64,
-        message: DiscordMessage,
-    ) -> Result<(), String> {
-        let gate = self.first_edit_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.0.notify_one();
-            gate.1.notified().await;
-        }
-        self.edits.lock().unwrap().push(message);
-        Ok(())
-    }
-
-    async fn delete_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn create_public_thread(
-        &self,
-        _channel_id: u64,
-        _message_id: u64,
-        _name: &str,
-    ) -> Result<u64, String> {
-        Err("unused transport".to_owned())
-    }
-
-    async fn pin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn archive_thread(
-        &self,
-        _thread_id: u64,
-        _name: &str,
-        _locked: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn add_reaction(
-        &self,
-        _channel_id: u64,
-        _message_id: u64,
-        _emoji: &crate::discord_transport::DiscordEmoji,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn remove_reaction(
-        &self,
-        _channel_id: u64,
-        _message_id: u64,
-        _emoji: &crate::discord_transport::DiscordEmoji,
-        _user_id: u64,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn clear_reaction(
-        &self,
-        _channel_id: u64,
-        _message_id: u64,
-        _emoji: &crate::discord_transport::DiscordEmoji,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn unpin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn send_direct_message(
-        &self,
-        _user_id: u64,
-        _message: DiscordMessage,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn guild_member(
-        &self,
-        _guild_id: u64,
-        user_id: u64,
-    ) -> Result<Option<crate::discord_transport::DiscordGuildMemberSnapshot>, String> {
-        self.member_lookups.lock().unwrap().push(user_id);
-        Ok(self.fetchable.get(&user_id).map(|display_name| {
-            crate::discord_transport::DiscordGuildMemberSnapshot {
-                user_id,
-                display_name: display_name.clone(),
-                presence: crate::discord_transport::DiscordPresence::Unknown,
-                in_voice: false,
-                deafened: false,
-                activities: Vec::new(),
-            }
-        }))
-    }
-
-    fn cached_guild_member_render_names(
-        &self,
-        _guild_id: u64,
-        user_ids: &[u64],
-    ) -> Result<Option<BTreeMap<u64, String>>, String> {
-        Ok(Some(
-            user_ids
-                .iter()
-                .filter_map(|id| self.cached.get(id).map(|name| (*id, name.clone())))
-                .collect(),
-        ))
-    }
-
-    fn last_seen_player_names(&self, _guild_id: u64, user_ids: &[u64]) -> BTreeMap<u64, String> {
-        user_ids
-            .iter()
-            .filter_map(|id| self.last_seen.get(id).map(|name| (*id, name.clone())))
-            .collect()
-    }
-}
-
 fn partial_member_cache_provider(
     database: &NamedTempFile,
-    discord: Arc<PartialMemberCacheDiscord>,
+    discord: Arc<RecordingDiscord>,
 ) -> BettingRegistrationProvider {
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
     .expect("partial member cache configuration");
-    BettingRegistrationProvider::new(database.path(), &config, discord)
+    betting_provider(database.path(), &config, discord)
 }
 
 #[tokio::test]
 async fn betting_names_fall_back_from_cache_to_fetch_to_last_seen_name() {
     let database = NamedTempFile::new().expect("player name database");
     initialize_or_migrate(database.path()).expect("player name schema");
-    let discord = Arc::new(PartialMemberCacheDiscord {
+    let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(7, "Cached Seven".to_owned())]),
         fetchable: BTreeMap::from([(697_288_295_876_526_160, "Fetched Player".to_owned())]),
         last_seen: BTreeMap::from([
             (9, "Departed Nine".to_owned()),
             (697_288_295_876_526_160, "Stale Name".to_owned()),
         ]),
-        ..PartialMemberCacheDiscord::default()
+        ..RecordingDiscord::default()
     });
     let provider = partial_member_cache_provider(&database, Arc::clone(&discord));
 
@@ -4797,13 +4435,13 @@ async fn betting_names_fall_back_from_cache_to_fetch_to_last_seen_name() {
 async fn wheel_victim_names_use_last_seen_names_beneath_the_cache() {
     let database = NamedTempFile::new().expect("wheel name database");
     initialize_or_migrate(database.path()).expect("wheel name schema");
-    let discord = Arc::new(PartialMemberCacheDiscord {
+    let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(7, "Cached Seven".to_owned())]),
         last_seen: BTreeMap::from([
             (7, "Old Seven".to_owned()),
             (8, "Departed Eight".to_owned()),
         ]),
-        ..PartialMemberCacheDiscord::default()
+        ..RecordingDiscord::default()
     });
 
     let names = CachedDiscordWheelPlayerNames::new(discord, 42).names_for(&[7, 8, 9]);
@@ -4868,10 +4506,10 @@ async fn economy_tip_debt_and_bankruptcy_messages_name_players_without_mentions(
     players
         .update_balance(NAMED_TARGET, Some(42), -100)
         .expect("target debt");
-    let discord = Arc::new(PartialMemberCacheDiscord {
+    let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(NAMED_PAYER as u64, "Generous Payer".to_owned())]),
         last_seen: BTreeMap::from([(NAMED_TARGET as u64, "Indebted Target".to_owned())]),
-        ..PartialMemberCacheDiscord::default()
+        ..RecordingDiscord::default()
     });
     let provider = partial_member_cache_provider(&database, discord);
     let recording = RecordingResponder::default();
@@ -4961,7 +4599,7 @@ async fn economy_tip_debt_and_bankruptcy_messages_name_players_without_mentions(
         }));
         assert_eq!(
             notified.allowed_mentions,
-            InteractionAllowedMentions::Users(vec![NAMED_TARGET as u64])
+            InteractionAllowedMentions::Users(BTreeSet::from([NAMED_TARGET as u64]))
         );
     }
     // Declaring bankruptcy would only ping the filer, so it stays silent.
@@ -5097,27 +4735,25 @@ fn roast_database(balance: i64) -> NamedTempFile {
 fn roast_provider(
     database: &NamedTempFile,
     ai: Option<&Arc<crate::test_support::ScriptedAi>>,
-) -> (BettingRegistrationProvider, Arc<PartialMemberCacheDiscord>) {
-    let discord = Arc::new(PartialMemberCacheDiscord {
+) -> (BettingRegistrationProvider, Arc<RecordingDiscord>) {
+    let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(ROAST_PLAYER as u64, "Broke Bob".to_owned())]),
-        accept_sends: true,
-        ..PartialMemberCacheDiscord::default()
+        ..RecordingDiscord::default()
     });
-    let provider = partial_member_cache_provider(database, discord.clone());
-    if let Some(ai) = ai {
-        let names = Arc::new(
-            crate::discord_transport::DiscordGuildPlayerNameResolver::new(discord.clone()),
-        );
-        provider
-            .attach_neon_llm(NeonLlm::new(
-                ai.service(),
-                Arc::new(crate::player_context::ProductionPlayerContext::new(
-                    database.path(),
-                    names,
-                )),
-            ))
-            .expect("attach Neon model");
-    }
+    let config = ApplicationConfig::from_lookup(|name| {
+        (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
+    })
+    .expect("roast configuration");
+    let neon = Arc::new(NeonDesk::new(
+        database.path(),
+        cama_app::neon_degen::NeonConfig {
+            enabled: false,
+            ..config.neon()
+        },
+        discord.clone(),
+        ai.map(|ai| ai.service()),
+    ));
+    let provider = betting_provider_with_neon(database.path(), &config, discord.clone(), neon);
     (provider, discord)
 }
 
@@ -5166,8 +4802,7 @@ async fn bankruptcy_reply_carries_a_prewritten_roast_without_a_model() {
 #[tokio::test]
 async fn a_prewritten_roast_never_names_an_unknown_player() {
     let database = roast_database(-100);
-    let provider =
-        partial_member_cache_provider(&database, Arc::new(PartialMemberCacheDiscord::default()));
+    let provider = partial_member_cache_provider(&database, Arc::new(RecordingDiscord::default()));
     let recording = ReceiptResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
 
@@ -5287,120 +4922,5 @@ async fn loan_roast_is_appended_to_the_embed_description() {
         ai.requests()[0].messages[1]
             .content
             .starts_with("Event: loan_taken\nEvent details: amount=50,")
-    );
-}
-
-async fn wait_for_neon(discord: &PartialMemberCacheDiscord) -> Vec<(u64, DiscordMessage)> {
-    for _ in 0..1_000 {
-        let sent = discord.sent.lock().unwrap().clone();
-        if !sent.is_empty() {
-            return sent;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!("the Neon message was never sent");
-}
-
-fn neon_template() -> NeonResult {
-    NeonResult::text(
-        1,
-        cama_app::neon_degen::ansi_block("[LEDGER] Client: Broke Bob\nBalance: -100 JC"),
-    )
-}
-
-#[tokio::test]
-async fn neon_text_is_model_written_off_the_callers_path() {
-    let database = roast_database(-100);
-    let ai = crate::test_support::ScriptedAi::held("[09:00:00.001] STATUS: INSOLVENT");
-    let (provider, discord) = roast_provider(&database, Some(&ai));
-
-    provider
-        .handler
-        .emit_neon_result(9, neon_template(), 42, Some(ROAST_PLAYER))
-        .await;
-    assert!(
-        discord.sent.lock().unwrap().is_empty(),
-        "the caller returned while the model was still held"
-    );
-
-    ai.release();
-    let sent = wait_for_neon(&discord).await;
-    assert_eq!(sent[0].0, 9);
-    assert_eq!(
-        sent[0].1.response.content,
-        cama_app::neon_degen::ansi_block("[09:00:00.001] STATUS: INSOLVENT")
-    );
-    assert_eq!(
-        sent[0].1.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::None
-    );
-    let requests = ai.requests();
-    let prompt = &requests[0].messages[1].content;
-    assert!(prompt.contains("Balance: -100 JC") && prompt.contains("username: Broke Bob"));
-}
-
-#[tokio::test]
-async fn neon_keeps_its_template_when_the_model_fails_or_is_absent() {
-    let database = roast_database(-100);
-    let ai = crate::test_support::ScriptedAi::failing();
-    let (provider, discord) = roast_provider(&database, Some(&ai));
-    provider
-        .handler
-        .emit_neon_result(9, neon_template(), 42, Some(ROAST_PLAYER))
-        .await;
-    let sent = wait_for_neon(&discord).await;
-    assert_eq!(
-        sent[0].1.response.content,
-        neon_template().text_block.unwrap()
-    );
-
-    let (provider, discord) = roast_provider(&database, None);
-    provider
-        .handler
-        .emit_neon_result(9, neon_template(), 42, Some(ROAST_PLAYER))
-        .await;
-    let sent = discord.sent.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1, "without a model the send is inline");
-    assert_eq!(
-        sent[0].1.response.content,
-        neon_template().text_block.unwrap()
-    );
-}
-
-#[tokio::test]
-async fn post_match_neon_without_a_subject_is_sent_as_rendered() {
-    let database = roast_database(-100);
-    let ai = crate::test_support::ScriptedAi::replying("[09:00:00.001] STATUS: REWRITTEN");
-    let (provider, discord) = roast_provider(&database, Some(&ai));
-
-    assert!(
-        provider
-            .handler
-            .emit_match_neon(9, neon_template(), 42, None)
-            .await
-    );
-    let sent = discord.sent.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0].1.response.content,
-        neon_template().text_block.unwrap()
-    );
-    assert!(ai.requests().is_empty());
-
-    assert!(
-        provider
-            .handler
-            .emit_match_neon(9, neon_template(), 42, Some(ROAST_PLAYER))
-            .await
-    );
-    for _ in 0..1_000 {
-        if discord.sent.lock().unwrap().len() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(
-        discord.sent.lock().unwrap()[1].1.response.content,
-        cama_app::neon_degen::ansi_block("[09:00:00.001] STATUS: REWRITTEN")
     );
 }

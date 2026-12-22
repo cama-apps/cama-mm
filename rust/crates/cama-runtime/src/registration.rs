@@ -16,19 +16,18 @@ pub enum CommandOptionKind {
     Integer,
     Boolean,
     User,
-    Channel,
     Role,
-    Mentionable,
     Number,
-    Attachment,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandOptionChoice {
     String { name: String, value: String },
     Integer { name: String, value: i64 },
-    Number { name: String, value: f64 },
 }
+
+/// Discord limits integer options to the range JavaScript represents exactly.
+pub const MAX_INTEGER_OPTION: i64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandOptionSpec {
@@ -106,6 +105,53 @@ impl CommandOptionSpec {
     #[must_use]
     pub const fn autocomplete(mut self) -> Self {
         self.autocomplete = true;
+        self
+    }
+
+    /// Offer these `(label, value)` text choices.
+    #[must_use]
+    pub fn string_choices<L, V>(mut self, choices: impl IntoIterator<Item = (L, V)>) -> Self
+    where
+        L: Into<String>,
+        V: Into<String>,
+    {
+        self.choices = choices
+            .into_iter()
+            .map(|(name, value)| CommandOptionChoice::String {
+                name: name.into(),
+                value: value.into(),
+            })
+            .collect();
+        self
+    }
+
+    /// Offer these `(label, value)` whole-number choices.
+    #[must_use]
+    pub fn integer_choices<L: Into<String>>(
+        mut self,
+        choices: impl IntoIterator<Item = (L, i64)>,
+    ) -> Self {
+        self.choices = choices
+            .into_iter()
+            .map(|(name, value)| CommandOptionChoice::Integer {
+                name: name.into(),
+                value,
+            })
+            .collect();
+        self
+    }
+
+    #[must_use]
+    pub const fn integer_range(mut self, minimum: i64, maximum: i64) -> Self {
+        self.min_integer = Some(minimum);
+        self.max_integer = Some(maximum);
+        self
+    }
+
+    #[must_use]
+    pub const fn length(mut self, minimum: u16, maximum: u16) -> Self {
+        self.min_length = Some(minimum);
+        self.max_length = Some(maximum);
         self
     }
 }
@@ -260,26 +306,10 @@ pub struct InteractionResponse {
     pub allowed_mentions: InteractionAllowedMentions,
     pub embeds: Vec<InteractionEmbed>,
     pub attachments: Vec<InteractionAttachment>,
-    /// Controls what an edit means when `attachments` is empty.
-    ///
-    /// [`InteractionAttachmentPolicy::Auto`] retains the historical transport
-    /// behavior: component-only edits omit the attachment field, while other
-    /// edits with no attachments serialize an empty list and clear uploads.
-    /// Callers can override either side explicitly with `Clear` or `Preserve`.
-    pub attachment_policy: InteractionAttachmentPolicy,
+    /// Whether an edit without new files leaves the message's uploads alone.
+    /// Edits that only change components always do.
+    pub keep_attachments: bool,
     pub components: Vec<InteractionActionRow>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum InteractionAttachmentPolicy {
-    /// Preserve uploads for component-only edits and clear them for other
-    /// empty-attachment edits, matching the transport's historical behavior.
-    #[default]
-    Auto,
-    /// Serialize an empty attachment list on edits, clearing existing files.
-    Clear,
-    /// Omit the attachment field when no replacement files are supplied.
-    Preserve,
 }
 
 impl InteractionResponse {
@@ -291,7 +321,7 @@ impl InteractionResponse {
             allowed_mentions: InteractionAllowedMentions::Default,
             embeds: Vec::new(),
             attachments: Vec::new(),
-            attachment_policy: InteractionAttachmentPolicy::Auto,
+            keep_attachments: false,
             components: Vec::new(),
         }
     }
@@ -311,8 +341,8 @@ impl InteractionResponse {
 
     /// Permit mentions only for the explicitly supplied Discord users.
     #[must_use]
-    pub fn with_user_mentions(mut self, user_ids: Vec<u64>) -> Self {
-        self.allowed_mentions = InteractionAllowedMentions::Users(user_ids);
+    pub fn with_user_mentions(mut self, user_ids: impl IntoIterator<Item = u64>) -> Self {
+        self.allowed_mentions = InteractionAllowedMentions::Users(user_ids.into_iter().collect());
         self
     }
 
@@ -332,16 +362,7 @@ impl InteractionResponse {
     /// edit and no replacement attachments are supplied.
     #[must_use]
     pub const fn preserve_attachments(mut self) -> Self {
-        self.attachment_policy = InteractionAttachmentPolicy::Preserve;
-        self
-    }
-
-    /// Explicitly clear existing Discord uploads when this response is used
-    /// as an edit.
-    #[must_use]
-    pub fn clear_attachments(mut self) -> Self {
-        self.attachment_policy = InteractionAttachmentPolicy::Clear;
-        self.attachments.clear();
+        self.keep_attachments = true;
         self
     }
 
@@ -363,7 +384,7 @@ pub enum InteractionAllowedMentions {
     #[default]
     Default,
     None,
-    Users(Vec<u64>),
+    Users(BTreeSet<u64>),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -724,6 +745,12 @@ impl InteractionResponseError {
     }
 }
 
+impl From<InteractionResponseError> for String {
+    fn from(error: InteractionResponseError) -> Self {
+        error.to_string()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InteractionMessageDelivery {
     InteractionFollowup,
@@ -864,6 +891,12 @@ impl From<String> for InteractionHandlerError {
     }
 }
 
+impl From<InteractionResponseError> for InteractionHandlerError {
+    fn from(error: InteractionResponseError) -> Self {
+        Self::Handler(error.to_string())
+    }
+}
+
 impl From<&str> for InteractionHandlerError {
     fn from(message: &str) -> Self {
         Self::Handler(message.to_owned())
@@ -935,7 +968,6 @@ pub trait RegistrationProvider: Send + Sync {
 pub struct Registry {
     commands: Arc<BTreeMap<String, CommandSpec>>,
     components: Arc<Vec<ComponentRoute>>,
-    global_command_sync_enabled: bool,
 }
 
 impl Registry {
@@ -947,14 +979,6 @@ impl Registry {
     #[must_use]
     pub fn component_routes(&self) -> &[ComponentRoute] {
         &self.components
-    }
-
-    /// Global command replacement is destructive: Discord removes commands
-    /// absent from the submitted tree. Partial builds leave this off so they
-    /// never erase commands they do not provide.
-    #[must_use]
-    pub const fn global_command_sync_enabled(&self) -> bool {
-        self.global_command_sync_enabled
     }
 
     #[must_use]
@@ -977,7 +1001,6 @@ impl Registry {
 pub struct RegistryBuilder {
     commands: BTreeMap<String, CommandSpec>,
     components: Vec<ComponentRoute>,
-    global_command_sync_enabled: bool,
 }
 
 impl RegistryBuilder {
@@ -1028,19 +1051,11 @@ impl RegistryBuilder {
         provider.register(self)
     }
 
-    /// Permit READY handling to replace Discord's global command tree. The
-    /// final cutover composition root calls this only after all extensions in
-    /// the mechanical inventory are wired.
-    pub const fn enable_global_command_sync(&mut self) {
-        self.global_command_sync_enabled = true;
-    }
-
     #[must_use]
     pub fn build(self) -> Registry {
         Registry {
             commands: Arc::new(self.commands),
             components: Arc::new(self.components),
-            global_command_sync_enabled: self.global_command_sync_enabled,
         }
     }
 }
@@ -1246,18 +1261,6 @@ mod tests {
             }),
             Err(RegistrationError::AmbiguousComponentPrefix(_))
         ));
-    }
-
-    #[test]
-    fn global_sync_requires_an_explicit_cutover_decision() {
-        let mut builder = RegistryBuilder::default();
-        builder.command(command("lobby")).expect("command");
-        assert!(!builder.build().global_command_sync_enabled());
-
-        let mut builder = RegistryBuilder::default();
-        builder.command(command("lobby")).expect("command");
-        builder.enable_global_command_sync();
-        assert!(builder.build().global_command_sync_enabled());
     }
 
     #[test]

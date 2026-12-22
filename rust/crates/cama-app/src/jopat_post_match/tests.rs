@@ -18,10 +18,23 @@ fn render_with_seed(protocol: JopatProtocol, context: &JopatPostMatchContext, se
 
 #[test]
 fn test_protocol_catalog_is_complete_and_varied() {
-    assert_eq!(JOPAT_PROTOCOLS.len(), 7);
-    for protocol in JOPAT_PROTOCOLS {
+    for protocol in [
+        JopatProtocol::CombatTelemetry,
+        JopatProtocol::MarketSettlement,
+        JopatProtocol::ClientAscension,
+        JopatProtocol::PerformanceReview,
+        JopatProtocol::PatchDeployment,
+        JopatProtocol::ComplianceIncident,
+        JopatProtocol::ChatIngest,
+    ] {
         let spec = protocol_spec(protocol);
-        let fallbacks = spec.fallbacks();
+        let fallbacks = spec
+            .hype_fallbacks
+            .iter()
+            .chain(spec.roast_fallbacks)
+            .chain(spec.neutral_fallbacks)
+            .map(|fallback| fallback.text)
+            .collect::<Vec<_>>();
         assert!(!spec.heading.is_empty());
         assert!(fallbacks.len() >= 6);
         assert_eq!(
@@ -339,7 +352,7 @@ fn test_loser_fallbacks_do_not_select_winner_hype_copy() {
 
 #[test]
 fn test_fallback_enforces_discord_budget_for_pathological_numbers() {
-    let huge = NumericFact::arbitrary_integer(&"9".repeat(700)).expect("valid huge integer");
+    let huge = NumericFact("9".repeat(700));
     let context = JopatPostMatchContext {
         hero: Some("Axe".into()),
         kills: Some(huge.clone()),

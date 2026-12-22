@@ -3,34 +3,35 @@ use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use cama_db::player_trivia::*;
+
 use super::*;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SessionCall {
-    Start {
-        discord_id: DiscordId,
+fn correct_answer(question: &PlayerTriviaQuestion) -> &str {
+    &question.options[question.correct_index]
+}
+
+impl<R, G, C> PlayerTriviaService<R, G, C>
+where
+    R: PlayerTriviaSnapshotRepository,
+    G: PlayerTriviaRandom,
+    C: MonotonicClock,
+{
+    fn snapshot_for_generation(
+        &self,
         guild_id: GuildId,
-        questions: Vec<PlayerTriviaQuestionRecord>,
-        now: i64,
-        cooldown_seconds: i64,
-        bypass: bool,
-    },
-    Answer {
-        guild_id: GuildId,
-        session_id: i64,
-        question_number: i64,
-        selected_index: usize,
-        reward: i64,
-        answered_at: i64,
-    },
-    Finish {
-        session_id: i64,
-        status: String,
-        completed_at: i64,
-    },
-    Cancel {
-        session_id: i64,
-    },
+    ) -> Result<PlayerTriviaSnapshot, PlayerTriviaServiceError> {
+        self.raw_snapshot(guild_id)
+            .map(|snapshot| snapshot.as_ref().clone())
+    }
+
+    fn cached_guild_ids(&self) -> Result<BTreeSet<GuildId>, PlayerTriviaServiceError> {
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| PlayerTriviaServiceError::CachePoisoned)?;
+        Ok(cache.snapshots.keys().copied().collect())
+    }
 }
 
 #[derive(Default)]
@@ -40,7 +41,6 @@ struct FakeRepository {
     recent: Mutex<Vec<String>>,
     load_calls: Mutex<Vec<GuildId>>,
     recent_calls: Mutex<Vec<(DiscordId, GuildId, i64)>>,
-    session_calls: Mutex<Vec<SessionCall>>,
 }
 
 impl FakeRepository {
@@ -70,10 +70,6 @@ impl FakeRepository {
     fn recent_calls(&self) -> Vec<(DiscordId, GuildId, i64)> {
         self.recent_calls.lock().unwrap().clone()
     }
-
-    fn session_calls(&self) -> Vec<SessionCall> {
-        self.session_calls.lock().unwrap().clone()
-    }
 }
 
 impl PlayerTriviaSnapshotRepository for FakeRepository {
@@ -101,81 +97,6 @@ impl PlayerTriviaSnapshotRepository for FakeRepository {
             .unwrap()
             .push((discord_id, guild_id, since));
         Ok(self.recent.lock().unwrap().clone())
-    }
-}
-
-impl PlayerTriviaSessionRepository for FakeRepository {
-    type StartResult = i64;
-    type AnswerResult = bool;
-    type FinishResult = ();
-    type CancelResult = bool;
-
-    fn try_start_session(
-        &self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        questions: &[PlayerTriviaQuestionRecord],
-        now: i64,
-        cooldown_seconds: i64,
-        bypass: bool,
-    ) -> Result<Self::StartResult, String> {
-        self.session_calls.lock().unwrap().push(SessionCall::Start {
-            discord_id,
-            guild_id,
-            questions: questions.to_vec(),
-            now,
-            cooldown_seconds,
-            bypass,
-        });
-        Ok(4)
-    }
-
-    fn settle_answer(
-        &self,
-        guild_id: GuildId,
-        session_id: i64,
-        question_number: i64,
-        selected_index: usize,
-        reward: i64,
-        answered_at: i64,
-    ) -> Result<Self::AnswerResult, String> {
-        self.session_calls
-            .lock()
-            .unwrap()
-            .push(SessionCall::Answer {
-                guild_id,
-                session_id,
-                question_number,
-                selected_index,
-                reward,
-                answered_at,
-            });
-        Ok(true)
-    }
-
-    fn finish_session(
-        &self,
-        session_id: i64,
-        status: &str,
-        completed_at: i64,
-    ) -> Result<Self::FinishResult, String> {
-        self.session_calls
-            .lock()
-            .unwrap()
-            .push(SessionCall::Finish {
-                session_id,
-                status: status.to_owned(),
-                completed_at,
-            });
-        Ok(())
-    }
-
-    fn cancel_session_if_unanswered(&self, session_id: i64) -> Result<Self::CancelResult, String> {
-        self.session_calls
-            .lock()
-            .unwrap()
-            .push(SessionCall::Cancel { session_id });
-        Ok(true)
     }
 }
 
@@ -300,7 +221,6 @@ fn players(count: i64) -> Vec<PlayerTriviaPlayer> {
     (1..=count)
         .map(|discord_id| PlayerTriviaPlayer {
             discord_id,
-            username: format!("P{discord_id:02}"),
             ..PlayerTriviaPlayer::default()
         })
         .collect()
@@ -479,9 +399,9 @@ fn test_snapshot_cache_prunes_expired_inactive_guilds() {
 #[test]
 fn test_snapshot_cache_is_isolated_by_guild() {
     let mut guild_seven_players = players(4);
-    guild_seven_players[0].username = "Guild 7".to_owned();
+    guild_seven_players[0].balance = 7;
     let mut guild_eight_players = players(4);
-    guild_eight_players[0].username = "Guild 8".to_owned();
+    guild_eight_players[0].balance = 8;
     let repository = FakeRepository::with_snapshot(
         7,
         PlayerTriviaSnapshot {
@@ -502,9 +422,9 @@ fn test_snapshot_cache_is_isolated_by_guild() {
     let eight = service.snapshot_for_generation(8).unwrap();
     let seven_again = service.snapshot_for_generation(7).unwrap();
 
-    assert_eq!(seven.players[0].username, "Guild 7");
-    assert_eq!(eight.players[0].username, "Guild 8");
-    assert_eq!(seven_again.players[0].username, "Guild 7");
+    assert_eq!(seven.players[0].balance, 7);
+    assert_eq!(eight.players[0].balance, 8);
+    assert_eq!(seven_again.players[0].balance, 7);
     assert_eq!(repository.load_calls(), vec![7, 8]);
 }
 
@@ -548,11 +468,7 @@ fn test_snapshot_cache_collapses_concurrent_same_guild_misses() {
         .collect::<Vec<_>>();
 
     assert_eq!(*repository.load_calls.lock().unwrap(), vec![7]);
-    assert!(
-        snapshots
-            .iter()
-            .all(|snapshot| snapshot.players[0].username == "P01")
-    );
+    assert!(snapshots.iter().all(|snapshot| snapshot.players.len() == 4));
     let addresses = snapshots
         .iter()
         .map(|snapshot| snapshot.players.as_ptr())
@@ -577,26 +493,18 @@ fn test_snapshot_cache_returns_isolated_per_call_copies() {
     let service = stable_service(Arc::clone(&repository));
 
     let mut first = service.snapshot_for_generation(7).unwrap();
-    first.players[0].username = "Changed".to_owned();
+    first.players[0].balance = 99;
     first.players.push(PlayerTriviaPlayer {
         discord_id: 99,
-        username: "Added".to_owned(),
         ..PlayerTriviaPlayer::default()
     });
     first.tips.clear();
     let second = service.snapshot_for_generation(7).unwrap();
     let cached = service.raw_snapshot(7).unwrap();
 
-    assert_eq!(
-        second
-            .players
-            .iter()
-            .map(|player| player.username.as_str())
-            .collect::<Vec<_>>(),
-        vec!["P01", "P02", "P03", "P04"]
-    );
+    assert_eq!(second.players, players(4));
     assert_eq!(second.tips.len(), 1);
-    assert_eq!(cached.players[0].username, "P01");
+    assert_eq!(cached.players, players(4));
     assert_eq!(repository.load_calls(), vec![7]);
 }
 
@@ -622,85 +530,6 @@ fn test_snapshot_cache_does_not_cache_failed_loads() {
     );
     assert_eq!(service.snapshot_for_generation(7).unwrap().players.len(), 4);
     assert_eq!(repository.load_calls(), vec![7, 7]);
-}
-
-#[test]
-fn test_question_record_and_persistence_delegates_use_immutable_snapshot_shape() {
-    let question = PlayerTriviaQuestion::new(
-        "matches:most_wins",
-        "matches",
-        "Who?",
-        ["A", "B", "C", "D"].map(str::to_owned),
-        2,
-        "C had 12 wins.",
-        true,
-    )
-    .unwrap();
-    assert_eq!(
-        question.to_record(),
-        PlayerTriviaQuestionRecord {
-            question_key: "matches:most_wins".to_owned(),
-            category: "matches".to_owned(),
-            question_text: "Who?".to_owned(),
-            options: ["A", "B", "C", "D"].map(str::to_owned),
-            correct_index: 2,
-            explanation: "C had 12 wins.".to_owned(),
-            spicy: true,
-        }
-    );
-    assert_eq!(
-        PlayerTriviaQuestion::new(
-            "k",
-            "c",
-            "t",
-            ["A", "A", "B", "C"].map(str::to_owned),
-            0,
-            "e",
-            false,
-        )
-        .unwrap_err(),
-        PlayerTriviaQuestionError::DuplicateOptions
-    );
-
-    let repository = FakeRepository::with_snapshot(7, PlayerTriviaSnapshot::default());
-    let service = stable_service(Arc::clone(&repository));
-    assert_eq!(
-        service
-            .try_start_session(1, 2, std::slice::from_ref(&question), 100, 300, true)
-            .unwrap(),
-        4
-    );
-    assert!(service.settle_answer(2, 4, 2, 1, 25, 101).unwrap());
-    service.finish_session(4, "completed", 102).unwrap();
-    assert!(service.cancel_session_if_unanswered(4).unwrap());
-
-    assert_eq!(
-        repository.session_calls(),
-        vec![
-            SessionCall::Start {
-                discord_id: 1,
-                guild_id: 2,
-                questions: vec![question.to_record()],
-                now: 100,
-                cooldown_seconds: 300,
-                bypass: true,
-            },
-            SessionCall::Answer {
-                guild_id: 2,
-                session_id: 4,
-                question_number: 2,
-                selected_index: 1,
-                reward: 25,
-                answered_at: 101,
-            },
-            SessionCall::Finish {
-                session_id: 4,
-                status: "completed".to_owned(),
-                completed_at: 102,
-            },
-            SessionCall::Cancel { session_id: 4 },
-        ]
-    );
 }
 
 #[test]
@@ -778,7 +607,7 @@ fn test_current_member_filter_removes_departed_players_before_aggregation() {
     let (questions, _) = generate(snapshot, [] as [&str; 0], 50, false, Some(&members));
     let question = by_key(&questions)["tips:most_jc_sent"];
 
-    assert_eq!(question.correct_answer(), "Nick07");
+    assert_eq!(correct_answer(question), "Nick07");
     let rendered = questions
         .iter()
         .flat_map(|question| {
@@ -880,7 +709,7 @@ fn test_glicko_openskill_display_and_rank_discrepancies_use_same_scale() {
         None,
     );
     let display = by_key(&display_questions)["ratings:largest_display_gap"];
-    assert_eq!(display.correct_answer(), "Nick01");
+    assert_eq!(correct_answer(display), "Nick01");
     assert!(display.explanation.contains("2500 points"));
 
     let (rank_questions, _) = generate(
@@ -896,7 +725,7 @@ fn test_glicko_openskill_display_and_rank_discrepancies_use_same_scale() {
         None,
     );
     let rank = by_key(&rank_questions)["ratings:largest_rank_gap"];
-    assert_eq!(rank.correct_answer(), "Nick01");
+    assert_eq!(correct_answer(rank), "Nick01");
     assert!(rank.explanation.contains("3 places"));
 }
 
@@ -928,7 +757,7 @@ fn test_spicy_questions_are_opt_in_but_neutral_loss_history_is_not_spicy() {
     assert!(by_key(&spicy)["economy:lowest_balance"].spicy);
     assert!(!by_key(&normal).contains_key("economy:deepest_historical_debt"));
     assert_eq!(
-        by_key(&deep_spicy)["economy:deepest_historical_debt"].correct_answer(),
+        correct_answer(by_key(&deep_spicy)["economy:deepest_historical_debt"]),
         "Nick04"
     );
 
@@ -965,7 +794,7 @@ fn test_spicy_questions_are_opt_in_but_neutral_loss_history_is_not_spicy() {
         None,
     );
     let lost = by_key(&hero_questions)["heroes:most_distinct_lost"];
-    assert_eq!(lost.correct_answer(), "Nick01");
+    assert_eq!(correct_answer(lost), "Nick01");
     assert!(!lost.spicy);
 }
 
@@ -995,9 +824,9 @@ fn test_tip_amount_and_transaction_leaders_are_separate_statistics() {
         None,
     );
     let keyed = by_key(&questions);
-    assert_eq!(keyed["tips:most_jc_sent"].correct_answer(), "Nick01");
+    assert_eq!(correct_answer(keyed["tips:most_jc_sent"]), "Nick01");
     assert_eq!(
-        keyed["tips:most_transactions_sent"].correct_answer(),
+        correct_answer(keyed["tips:most_transactions_sent"]),
         "Nick02"
     );
 }
@@ -1044,8 +873,8 @@ fn test_exact_wheel_outcome_supports_lightning_frequency_and_ignores_null_codes(
     let keyed = by_key(&questions);
     let leader = keyed["wheel:exact_outcome_leader:lightning"];
     let count = keyed["wheel:exact_outcome_count:lightning:1"];
-    assert_eq!(leader.correct_answer(), "Nick01");
-    assert_eq!(count.correct_answer(), "100 times");
+    assert_eq!(correct_answer(leader), "Nick01");
+    assert_eq!(correct_answer(count), "100 times");
     assert!(count.text.contains("Lightning"));
     assert!(
         questions
@@ -1057,16 +886,15 @@ fn test_exact_wheel_outcome_supports_lightning_frequency_and_ignores_null_codes(
 #[test]
 fn test_finalized_disbursement_history_can_ask_about_burn() {
     let mut rows = Vec::new();
-    let mut proposal_id = 1;
+    let mut finalized_at = 1;
     for _ in 0..3 {
         rows.push(DisbursementVoteRow {
-            proposal_id,
             discord_id: 1,
             vote_method: "burn".to_owned(),
             proposal_outcome: "burn".to_owned(),
-            finalized_at: Some(proposal_id),
+            finalized_at: Some(finalized_at),
         });
-        proposal_id += 1;
+        finalized_at += 1;
     }
     for (player_id, method) in [
         (2, "even"),
@@ -1075,13 +903,12 @@ fn test_finalized_disbursement_history_can_ask_about_burn() {
         (5, "stimulus"),
     ] {
         rows.push(DisbursementVoteRow {
-            proposal_id,
             discord_id: player_id,
             vote_method: method.to_owned(),
             proposal_outcome: method.to_owned(),
-            finalized_at: Some(proposal_id),
+            finalized_at: Some(finalized_at),
         });
-        proposal_id += 1;
+        finalized_at += 1;
     }
     let (questions, _) = generate(
         PlayerTriviaSnapshot {
@@ -1095,7 +922,7 @@ fn test_finalized_disbursement_history_can_ask_about_burn() {
         None,
     );
     let question = by_key(&questions)["disburse:most_common_vote:1"];
-    assert_eq!(question.correct_answer(), "Burn");
+    assert_eq!(correct_answer(question), "Burn");
     assert!(question.text.to_lowercase().contains("finalized"));
 }
 
@@ -1145,7 +972,7 @@ fn test_prediction_questions_include_market_descriptor_without_creator_metadata(
     );
     let loss = by_key(&questions)["predictions:loss_market:1:11"];
     assert_eq!(
-        loss.correct_answer(),
+        correct_answer(loss),
         "Market #11 — Will market 11 resolve YES?"
     );
     assert!(loss.text.contains("Nick01"));
@@ -1194,7 +1021,7 @@ fn test_prediction_questions_subtract_vanity_tax_from_total_pnl() {
         None,
     );
     let question = by_key(&questions)["predictions:best_total_pnl"];
-    assert_eq!(question.correct_answer(), "Nick02");
+    assert_eq!(correct_answer(question), "Nick02");
     assert!(question.explanation.contains("+24 JC"));
 }
 
@@ -1202,7 +1029,6 @@ fn test_prediction_questions_subtract_vanity_tax_from_total_pnl() {
 fn test_betting_questions_subtract_withholding_once_per_settlement() {
     let mut rows = vec![
         SettledBetRow {
-            bet_id: 1,
             discord_id: 1,
             match_id: 11,
             team_bet_on: "radiant".to_owned(),
@@ -1216,7 +1042,6 @@ fn test_betting_questions_subtract_withholding_once_per_settlement() {
             settlement_bankruptcy_penalty: 2,
         },
         SettledBetRow {
-            bet_id: 2,
             discord_id: 1,
             match_id: 11,
             team_bet_on: "radiant".to_owned(),
@@ -1232,7 +1057,6 @@ fn test_betting_questions_subtract_withholding_once_per_settlement() {
     ];
     for (index, amount) in [34, 33, 33].into_iter().enumerate() {
         rows.push(SettledBetRow {
-            bet_id: index as i64 + 3,
             discord_id: 1,
             match_id: index as i64 + 12,
             team_bet_on: "dire".to_owned(),
@@ -1246,11 +1070,9 @@ fn test_betting_questions_subtract_withholding_once_per_settlement() {
             settlement_bankruptcy_penalty: 0,
         });
     }
-    let mut next_bet_id = 10;
     for player_id in 2..=6 {
         for offset in 0..5 {
             rows.push(SettledBetRow {
-                bet_id: next_bet_id,
                 discord_id: player_id,
                 match_id: player_id * 100 + offset,
                 team_bet_on: "radiant".to_owned(),
@@ -1263,7 +1085,6 @@ fn test_betting_questions_subtract_withholding_once_per_settlement() {
                 settlement_low_priority_tax: 0,
                 settlement_bankruptcy_penalty: 0,
             });
-            next_bet_id += 1;
         }
     }
     let (questions, _) = generate(
@@ -1278,7 +1099,7 @@ fn test_betting_questions_subtract_withholding_once_per_settlement() {
         None,
     );
     let question = by_key(&questions)["betting:largest_loss"];
-    assert_eq!(question.correct_answer(), "Nick01");
+    assert_eq!(correct_answer(question), "Nick01");
     // +100 from the two bets on one settlement, minus its 1 JC vanity tax and
     // 2 JC bankruptcy penalty counted once, minus the 100 JC lost elsewhere.
     assert!(question.explanation.contains("down 3 JC"));
@@ -1347,7 +1168,7 @@ fn test_mafia_questions_use_only_resolved_non_cancelled_games() {
         None,
     );
     let question = by_key(&questions)["mafia:most_games"];
-    assert_eq!(question.correct_answer(), "Nick01");
+    assert_eq!(correct_answer(question), "Nick01");
     assert!(question.text.to_lowercase().contains("resolved"));
 }
 
@@ -1357,7 +1178,6 @@ fn every_live_python_candidate_family_is_representable_from_typed_snapshot() {
         players: (1_i64..=8)
             .map(|player_id| PlayerTriviaPlayer {
                 discord_id: player_id,
-                username: format!("Player {player_id}"),
                 wins: 100 - player_id * 4,
                 losses: player_id * 3,
                 balance: player_id * 100,
@@ -1463,7 +1283,6 @@ fn every_live_python_candidate_family_is_representable_from_typed_snapshot() {
                 amount: player_id * 10,
             });
             snapshot.bets.push(SettledBetRow {
-                bet_id: player_id * 100 + index,
                 discord_id: player_id,
                 match_id: player_id * 100 + index,
                 team_bet_on: "radiant".to_owned(),
@@ -1617,7 +1436,6 @@ fn every_live_python_candidate_family_is_representable_from_typed_snapshot() {
     for player_id in 1_i64..=8 {
         for index in 0_i64..player_id + 4 {
             snapshot.disbursement_votes.push(DisbursementVoteRow {
-                proposal_id: player_id * 100 + index,
                 discord_id: player_id,
                 vote_method: if index < player_id + 1 {
                     "burn".to_owned()

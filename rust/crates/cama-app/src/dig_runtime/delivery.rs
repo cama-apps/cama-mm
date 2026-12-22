@@ -21,16 +21,11 @@ pub struct DigRuntimeDeliveryContext {
     pub avatar_url: Option<String>,
 }
 
-/// Immutable delivery inputs captured before the actor transaction. The
-/// SQLite adapter persists the resulting projection beside the action row;
-/// lightweight stores use the existing attach hook as a compatibility path.
+/// What a committed Dig's Discord projection is built from.
 #[derive(Clone, Debug)]
 pub struct DigRuntimeDeliveryDraft {
-    pub discord_id: i64,
-    pub guild_id: i64,
     pub outcome: DigRuntimeOutcome,
     pub context: DigRuntimeDeliveryContext,
-    pub committed_at: i64,
 }
 
 impl DigRuntimeDeliveryContext {
@@ -106,21 +101,12 @@ pub struct DigRuntimeRenderSnapshot {
     pub title: String,
     pub description: String,
     pub layer_color: u32,
-    pub depth_transition: String,
-    pub layer_name: String,
     pub flavor_narrative: Option<String>,
-    pub footer: Option<String>,
-    pub boss_boundary_copy: Option<String>,
-    pub consumed_copy: Option<String>,
-    pub artifact_name: Option<String>,
-    pub relic_trim_notice_copy: Option<String>,
     pub event_kind: Option<DigRuntimeEventKind>,
     pub event: Option<DigRuntimeEventRenderSnapshot>,
     pub layer_media_key: String,
     pub pickaxe_tier: i64,
     pub item_media_keys: Vec<String>,
-    #[serde(default)]
-    pub weather: Option<DigRuntimeWeatherInfo>,
     pub boss: Option<DigRuntimeBossRenderSnapshot>,
 }
 
@@ -429,20 +415,6 @@ pub struct DigRuntimeEventRequest<'a> {
     pub chained: bool,
 }
 
-/// Full typed event result retained through Discord presentation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DigRuntimeEventOutcome {
-    pub success: bool,
-    pub error: Option<String>,
-    pub resolution: Option<CanonicalEventResolution>,
-    pub depth_before: i64,
-    pub depth_after: i64,
-    pub balance_after: i64,
-    pub action_id: Option<i64>,
-    pub reward_row_id: Option<i64>,
-    pub applied_now: bool,
-}
-
 pub(super) fn build_delivery_snapshot(
     outcome: &DigRuntimeOutcome,
     discord_id: i64,
@@ -505,15 +477,6 @@ pub(super) fn build_delivery_snapshot(
     } else {
         String::new()
     };
-    let artifact_name = outcome.artifact_id.as_deref().map(|artifact_id| {
-        crate::dig_loot::artifact_catalog()
-            .into_iter()
-            .find(|artifact| artifact.id == artifact_id)
-            .map_or_else(
-                || artifact_id.replace('_', " "),
-                |artifact| artifact.name.to_owned(),
-            )
-    });
     let render = DigRuntimeRenderSnapshot {
         kind,
         title: if outcome.first_dig {
@@ -525,24 +488,12 @@ pub(super) fn build_delivery_snapshot(
         },
         description,
         layer_color: delivery_layer_color(layer.name),
-        depth_transition: format!("{} → {}", outcome.depth_before, outcome.depth_after),
-        layer_name: layer.name.to_owned(),
         flavor_narrative: None,
-        footer: (!outcome.tip.is_empty()).then(|| outcome.tip.clone()),
-        boss_boundary_copy: outcome
-            .boss_boundary
-            .map(|boundary| format!("A boss encounter begins at depth {boundary}.")),
-        consumed_copy: (!outcome.items_used.is_empty()).then(|| outcome.items_used.join(", ")),
-        artifact_name,
-        relic_trim_notice_copy: outcome
-            .relic_trim_notice
-            .then(|| "Your relic loadout was trimmed to the active capacity.".to_owned()),
         event_kind,
         event,
         layer_media_key: layer.name.to_owned(),
         pickaxe_tier: outcome.pickaxe_tier,
         item_media_keys: outcome.items_used.clone(),
-        weather: outcome.weather.clone(),
         boss: None,
     };
     Some(DigRuntimeDeliverySnapshot {

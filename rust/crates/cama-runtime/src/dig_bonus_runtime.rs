@@ -13,6 +13,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::{blocking, offload};
+use crate::replies::followup_ephemeral;
 use async_trait::async_trait;
 use cama_app::dig_bonus_events::{
     DigBonus, DigTriviaSession, GuildMember, MessageUpdate, PackageBonusPresentation,
@@ -30,7 +32,6 @@ use thiserror::Error;
 use crate::application_config::ApplicationConfig;
 use crate::betting_provider::BettingRegistrationProvider;
 use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResolver};
-use crate::economy_events_worker::EconomyEventsWorkerConfig;
 use crate::ids::signed_id;
 use crate::registration::{
     ComponentRoute, InteractionActionRow, InteractionButton, InteractionButtonStyle,
@@ -97,69 +98,20 @@ impl DigBonusRuntimeConfig {
 pub trait DigBonusDiscordPort: Send + Sync {
     async fn guild_members(&self, guild_id: i64) -> Result<Vec<GuildMember>, String>;
 
+    /// Send a bonus follow-up. A failure is always treated as ambiguous:
+    /// Discord may have accepted the message, so the durable wheel, deal or
+    /// trivia claim behind it must not be released for a retry.
     async fn send_bonus(
         &self,
         responder: Arc<dyn InteractionResponder>,
         response: InteractionResponse,
-    ) -> Result<InteractionMessageReceipt, DigBonusSendFailure>;
+    ) -> Result<InteractionMessageReceipt, String>;
 
     async fn edit_bonus_message(
         &self,
         receipt: InteractionMessageReceipt,
         response: InteractionResponse,
     ) -> Result<(), String>;
-}
-
-/// Sending a bonus follow-up is the only presentation step that can race a
-/// durable wheel/deal/trivia claim.  A definite rejection is safe for the
-/// provider to retry; an ambiguous HTTP/network result is terminal for this
-/// action and is reported to the user without releasing the action marker.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum DigBonusSendFailure {
-    #[error("Discord definitely rejected the bonus message: {0}")]
-    Rejected(String),
-    #[error("Discord may have accepted the bonus message: {0}")]
-    Ambiguous(String),
-}
-
-/// Adapter for transports whose responder already knows how to send and edit
-/// follow-ups.  Production composition can wrap this with member snapshots
-/// from Serenity's guild cache/HTTP API.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ResponderDigBonusMessagePort;
-
-#[async_trait]
-impl DigBonusDiscordPort for ResponderDigBonusMessagePort {
-    async fn guild_members(&self, _guild_id: i64) -> Result<Vec<GuildMember>, String> {
-        Err("Dig bonus member snapshots are not configured".to_owned())
-    }
-
-    async fn send_bonus(
-        &self,
-        responder: Arc<dyn InteractionResponder>,
-        response: InteractionResponse,
-    ) -> Result<InteractionMessageReceipt, DigBonusSendFailure> {
-        responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| DigBonusSendFailure::Ambiguous(error.to_string()))?
-            .ok_or_else(|| {
-                DigBonusSendFailure::Ambiguous(
-                    "bonus follow-up did not return a message receipt".to_owned(),
-                )
-            })
-    }
-
-    async fn edit_bonus_message(
-        &self,
-        _receipt: InteractionMessageReceipt,
-        _response: InteractionResponse,
-    ) -> Result<(), String> {
-        Err(
-            "the responder-only Dig bonus port cannot edit a follow-up without a Discord transport"
-                .to_owned(),
-        )
-    }
 }
 
 /// Narrow wheel boundary.  The blanket production adapter below calls the
@@ -264,14 +216,6 @@ impl SqliteDigBonusRewardSource {
             actions: DigBonusRepository::new(&path),
         }
     }
-
-    #[must_use]
-    pub fn from_application_config(path: impl AsRef<Path>, config: &ApplicationConfig) -> Self {
-        Self::new(
-            path,
-            EconomyEventsWorkerConfig::from_application_config(config).event,
-        )
-    }
 }
 
 impl DigBonusRewardSource for SqliteDigBonusRewardSource {
@@ -318,10 +262,6 @@ impl DigBonusRewardSource for SqliteDigBonusRewardSource {
 pub enum DigBonusRuntimeError {
     #[error("Dig bonus interaction was malformed: {0}")]
     InvalidInteraction(String),
-    #[error("Dig bonus runtime dependency failed: {0}")]
-    Dependency(String),
-    #[error("Dig bonus session is no longer active")]
-    StaleSession,
 }
 
 #[derive(Clone, Debug)]
@@ -390,13 +330,10 @@ pub struct DigBonusRuntime {
 }
 
 impl DigBonusRuntime {
-    /// Construct the production adapter around the existing betting provider
-    /// and the already-composed economy-event policy.
     #[must_use]
     pub fn new(
         database_path: impl AsRef<Path>,
-        config: DigBonusRuntimeConfig,
-        economy_config: EconomyEventConfig,
+        config: &ApplicationConfig,
         catalog: Arc<TriviaCatalog>,
         betting: BettingRegistrationProvider,
         discord: Arc<dyn DigBonusDiscordPort>,
@@ -404,54 +341,13 @@ impl DigBonusRuntime {
         let database_path = database_path.as_ref().to_path_buf();
         Self::with_ports(
             database_path.clone(),
-            config,
+            DigBonusRuntimeConfig::from_application_config(config),
             catalog,
             Arc::new(BettingDigBonusWheelPort::new(betting)),
             Arc::new(SqliteDigBonusRewardSource::new(
                 &database_path,
-                economy_config,
+                config.economy_events(),
             )),
-            discord,
-        )
-    }
-
-    /// Named alias for callers that want to make the shared policy argument
-    /// especially explicit at the composition site.
-    #[must_use]
-    pub fn new_with_economy_config(
-        database_path: impl AsRef<Path>,
-        config: DigBonusRuntimeConfig,
-        economy_config: EconomyEventConfig,
-        catalog: Arc<TriviaCatalog>,
-        betting: BettingRegistrationProvider,
-        discord: Arc<dyn DigBonusDiscordPort>,
-    ) -> Self {
-        Self::new(
-            database_path,
-            config,
-            economy_config,
-            catalog,
-            betting,
-            discord,
-        )
-    }
-
-    /// Convenience constructor that takes the application config's trivia
-    /// timeout while preserving the fixed Python package timeout.
-    #[must_use]
-    pub fn from_application_config(
-        database_path: impl AsRef<Path>,
-        app_config: &ApplicationConfig,
-        catalog: Arc<TriviaCatalog>,
-        betting: BettingRegistrationProvider,
-        discord: Arc<dyn DigBonusDiscordPort>,
-    ) -> Self {
-        Self::new_with_economy_config(
-            database_path,
-            DigBonusRuntimeConfig::from_application_config(app_config),
-            EconomyEventsWorkerConfig::from_application_config(app_config).event,
-            catalog,
-            betting,
             discord,
         )
     }
@@ -490,52 +386,6 @@ impl DigBonusRuntime {
         self
     }
 
-    /// Return the number of currently live process-local views.
-    #[must_use]
-    pub fn active_session_count(&self) -> usize {
-        self.state
-            .sessions
-            .lock()
-            .map_or(0, |sessions| sessions.len())
-    }
-
-    /// Remove expired views and apply trivia's timeout penalty before editing
-    /// the stale Discord message.  The Tokio timer calls this same operation;
-    /// exposing it makes restart/recovery tests deterministic.
-    pub async fn expire_sessions(&self) -> Result<usize, String> {
-        self.expire_sessions_at(Instant::now()).await
-    }
-
-    async fn expire_sessions_at(&self, now: Instant) -> Result<usize, String> {
-        let expired = {
-            let mut sessions = self
-                .state
-                .sessions
-                .lock()
-                .map_err(|_| "Dig bonus session lock poisoned".to_owned())?;
-            let keys = sessions
-                .iter()
-                .filter(|(_, session)| session.expired(now))
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|key| sessions.remove(&key).map(|session| (key, session)))
-                .collect::<Vec<_>>()
-        };
-        let count = expired.len();
-        for (_key, session) in expired {
-            let receipt = session.receipt();
-            let response = self.timeout_response(session).await?;
-            // A Discord deletion/HTTP 404 is presentation-only after trivia's
-            // durable -5 settlement; the caller may log the edit failure.
-            self.state
-                .discord
-                .edit_bonus_message(receipt, response)
-                .await?;
-        }
-        Ok(count)
-    }
-
     async fn timeout_response(
         &self,
         session: LiveBonusSession,
@@ -551,9 +401,8 @@ impl DigBonusRuntime {
             }
             LiveBonusSession::Trivia { mut view, .. } => {
                 let economy = self.state.economy.clone();
-                let update = tokio::task::spawn_blocking(move || view.on_timeout(&economy))
-                    .await
-                    .map_err(|error| format!("Dig trivia timeout task failed: {error}"))?
+                let update = offload("Dig trivia timeout", move || view.on_timeout(&economy))
+                    .await?
                     .ok_or_else(|| "Dig trivia timeout session was already resolved".to_owned())?;
                 Ok(message_update_response(update))
             }
@@ -622,10 +471,10 @@ impl DigBonusRuntime {
         let session = match self.take_session(&parsed.key, actor_id, guild_id)? {
             SessionLookup::Ready(session) => *session,
             SessionLookup::WrongOwner => {
-                return respond_ephemeral(&responder, "This isn't your Dig bonus session.").await;
+                return followup_ephemeral(&responder, "This isn't your Dig bonus session.").await;
             }
             SessionLookup::Missing | SessionLookup::WrongGuild | SessionLookup::Expired => {
-                return respond_ephemeral(&responder, "This bonus is no longer active.").await;
+                return followup_ephemeral(&responder, "This bonus is no longer active.").await;
             }
         };
         let update = match (parsed.kind, session) {
@@ -634,15 +483,14 @@ impl DigBonusRuntime {
                 LiveBonusSession::Package { mut view, .. },
             ) => {
                 let packages = self.state.packages.clone();
-                tokio::task::spawn_blocking(move || view.select_partner(partner_id, &packages))
-                    .await
-                    .map_err(|error| format!("Dig package selection task failed: {error}"))?
+                offload("Dig package selection", move || {
+                    view.select_partner(partner_id, &packages)
+                })
+                .await?
             }
             (BonusComponentKind::Trivia(choice), LiveBonusSession::Trivia { mut view, .. }) => {
                 let economy = self.state.economy.clone();
-                tokio::task::spawn_blocking(move || view.answer(choice, &economy))
-                    .await
-                    .map_err(|error| format!("Dig trivia answer task failed: {error}"))?
+                offload("Dig trivia answer", move || view.answer(choice, &economy)).await?
             }
             (_, session) => {
                 return Err(DigBonusRuntimeError::InvalidInteraction(format!(
@@ -658,7 +506,7 @@ impl DigBonusRuntime {
         responder
             .update(message_update_response(update))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     fn take_session(
@@ -733,19 +581,6 @@ impl DigBonusDispatchPort for DigBonusRuntime {
             }
         }
     }
-
-    async fn report_partial_failure(
-        &self,
-        responder: Arc<dyn InteractionResponder>,
-    ) -> Result<(), String> {
-        responder
-            .followup(
-                InteractionResponse::message(cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE)
-                    .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
-    }
 }
 
 impl DigBonusRuntime {
@@ -768,20 +603,18 @@ impl DigBonusRuntime {
         }
         let economy = self.state.economy.clone();
         let config = self.state.config;
-        let presentation = tokio::task::spawn_blocking(move || {
+        let presentation = blocking("Dig package preparation", move || {
             let mut entropy =
                 SeededLootEntropy::new(action_id.unsigned_abs() ^ config.entropy_secret);
             prepare_package_bonus(&economy, guild_id, user_id, &members, &mut entropy)
         })
-        .await
-        .map_err(|error| format!("Dig package preparation task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
 
         let (response, session) = match presentation {
             PackageBonusPresentation::InsufficientCandidates(update) => {
                 let mut response = message_update_response(update);
                 response.ephemeral = true;
-                let _ = self.send_definite_or_ambiguous(responder, response).await?;
+                let _ = self.send_bonus_or_report(responder, response).await?;
                 return Ok(());
             }
             PackageBonusPresentation::Offer { embed, session } => {
@@ -790,7 +623,7 @@ impl DigBonusRuntime {
             }
         };
         let Some(receipt) = self
-            .send_definite_or_ambiguous(Arc::clone(&responder), response)
+            .send_bonus_or_report(Arc::clone(&responder), response)
             .await?
         else {
             return Ok(());
@@ -819,7 +652,7 @@ impl DigBonusRuntime {
     ) -> Result<(), String> {
         let reward_source = Arc::clone(&self.state.reward_source);
         let dispatch_timestamp = Utc::now().timestamp();
-        let reward = tokio::task::spawn_blocking(move || {
+        let reward = offload("Dig trivia reward lookup", move || {
             reward_source.event_adjusted_gross_jc_at(
                 action_id,
                 user_id,
@@ -827,22 +660,20 @@ impl DigBonusRuntime {
                 dispatch_timestamp,
             )
         })
-        .await
-        .map_err(|error| format!("Dig trivia reward lookup task failed: {error}"))??;
+        .await??;
         let catalog = Arc::clone(&self.state.catalog);
         let retries = self.state.config.trivia_generation_retries;
-        let question = tokio::task::spawn_blocking(move || {
+        let question = offload("Dig trivia question", move || {
             let mut random = SeededTriviaRandom::new(action_id.unsigned_abs());
             generate_question(&catalog, 0, &[], retries, &mut random)
         })
-        .await
-        .map_err(|error| format!("Dig trivia question task failed: {error}"))?
+        .await?
         .ok_or_else(|| "the configured trivia catalog could not produce a question".to_owned())?;
         let (embed, session) = prepare_trivia_bonus(user_id, guild_id, question, reward);
         let response =
             trivia_offer_response(action_id, embed, &session, self.state.config.trivia_timeout);
         let Some(receipt) = self
-            .send_definite_or_ambiguous(Arc::clone(&responder), response)
+            .send_bonus_or_report(Arc::clone(&responder), response)
             .await?
         else {
             return Ok(());
@@ -861,7 +692,7 @@ impl DigBonusRuntime {
         Ok(())
     }
 
-    async fn send_definite_or_ambiguous(
+    async fn send_bonus_or_report(
         &self,
         responder: Arc<dyn InteractionResponder>,
         response: InteractionResponse,
@@ -873,8 +704,7 @@ impl DigBonusRuntime {
             .await
         {
             Ok(receipt) => Ok(Some(receipt)),
-            Err(DigBonusSendFailure::Rejected(error)) => Err(error),
-            Err(DigBonusSendFailure::Ambiguous(error)) => {
+            Err(error) => {
                 self.report_ambiguous_delivery(&responder, &error).await;
                 // No receipt exists that can safely own a component session.
                 // Preserve the provider marker and report the partial result;
@@ -1017,16 +847,6 @@ fn session_kind(session: &LiveBonusSession) -> &'static str {
         LiveBonusSession::Package { .. } => "package",
         LiveBonusSession::Trivia { .. } => "trivia",
     }
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 fn message_update_response(update: MessageUpdate) -> InteractionResponse {
@@ -1254,7 +1074,7 @@ mod tests {
         sent: Mutex<Vec<InteractionResponse>>,
         edits: Mutex<Vec<(InteractionMessageReceipt, InteractionResponse)>>,
         next_message_id: AtomicI64,
-        send_failure: Mutex<Option<DigBonusSendFailure>>,
+        send_failure: Mutex<Option<String>>,
         edit_failure: Mutex<Option<String>>,
     }
 
@@ -1268,7 +1088,7 @@ mod tests {
             &self,
             _responder: Arc<dyn InteractionResponder>,
             response: InteractionResponse,
-        ) -> Result<InteractionMessageReceipt, DigBonusSendFailure> {
+        ) -> Result<InteractionMessageReceipt, String> {
             if let Some(error) = self.send_failure.lock().expect("failure lock").take() {
                 return Err(error);
             }
@@ -1512,6 +1332,10 @@ mod tests {
         );
     }
 
+    fn open_sessions(runtime: &DigBonusRuntime) -> usize {
+        runtime.state.sessions.lock().expect("bonus sessions").len()
+    }
+
     #[tokio::test]
     async fn package_dispatch_uses_four_truncated_candidates_and_persists_session() {
         let database = fixture();
@@ -1534,7 +1358,7 @@ mod tests {
             .dispatch_bonus(8, USER, GUILD, CHANNEL, DigBonus::PackageDeal, responder)
             .await
             .expect("dispatch package bonus");
-        assert_eq!(runtime.active_session_count(), 1);
+        assert_eq!(open_sessions(&runtime), 1);
         let sent = discord.sent.lock().expect("sent lock");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].embeds[0].color, Some(0xF1_C4_0F));
@@ -1644,7 +1468,7 @@ mod tests {
         );
         assert_eq!(sent[0].embeds[0].color, Some(0x58_65_F2));
         assert_eq!(sent[0].components[0].buttons.len(), 4);
-        assert_eq!(runtime.active_session_count(), 1);
+        assert_eq!(open_sessions(&runtime), 1);
     }
 
     #[tokio::test]
@@ -1696,7 +1520,7 @@ mod tests {
             )
             .await
             .expect("owner rejection response");
-        assert_eq!(runtime.active_session_count(), 1);
+        assert_eq!(open_sessions(&runtime), 1);
         assert!(
             wrong.follows.lock().expect("follow lock")[0]
                 .content
@@ -1721,7 +1545,7 @@ mod tests {
             .await
             .expect("owner update");
         assert_eq!(owner.updates.lock().expect("update lock").len(), 1);
-        assert_eq!(runtime.active_session_count(), 0);
+        assert_eq!(open_sessions(&runtime), 0);
     }
 
     #[tokio::test]
@@ -1745,8 +1569,11 @@ mod tests {
                 expires_at: Instant::now() - Duration::from_secs(1),
             },
         );
-        assert_eq!(runtime.expire_sessions().await.expect("expire session"), 1);
-        assert_eq!(runtime.active_session_count(), 0);
+        runtime
+            .expire_session_key(&trivia_session_key(12), Instant::now())
+            .await
+            .expect("expire session");
+        assert_eq!(open_sessions(&runtime), 0);
         let balance = Connection::open(database.path())
             .expect("open fixture")
             .query_row(
@@ -1794,7 +1621,7 @@ mod tests {
         let result = runtime.expire_session_key(&key, Instant::now()).await;
 
         assert_eq!(result, Err("Unknown Message".to_owned()));
-        assert_eq!(runtime.active_session_count(), 0);
+        assert_eq!(open_sessions(&runtime), 0);
         let balance = Connection::open(database.path())
             .expect("open fixture")
             .query_row(
@@ -1838,7 +1665,7 @@ mod tests {
                 expires_at: Instant::now() + Duration::from_secs(60),
             },
         );
-        assert_eq!(first.active_session_count(), 1);
+        assert_eq!(open_sessions(&first), 1);
 
         let restarted = runtime(&database, Arc::clone(&discord));
         let responder = Arc::new(FakeResponder::default());
@@ -1858,7 +1685,7 @@ mod tests {
             )
             .await
             .expect("stale view response");
-        assert_eq!(restarted.active_session_count(), 0);
+        assert_eq!(open_sessions(&restarted), 0);
         assert!(
             responder.follows.lock().expect("follow lock")[0]
                 .content
@@ -1894,7 +1721,10 @@ mod tests {
             },
         );
 
-        assert_eq!(runtime.expire_sessions().await.expect("expire package"), 1);
+        runtime
+            .expire_session_key(&package_session_key(89), Instant::now())
+            .await
+            .expect("expire package");
         let edits = discord.edits.lock().expect("edit lock");
         assert_eq!(edits.len(), 1);
         let response = &edits[0].1;

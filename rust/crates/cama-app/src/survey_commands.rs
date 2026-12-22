@@ -114,13 +114,6 @@ impl Session {
             .iter()
             .find(|question| question.question_id == id)
     }
-
-    #[must_use]
-    pub fn message_id(&self) -> Option<i64> {
-        self.recipient
-            .ui_message_id
-            .or(self.recipient.dm_message_id)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,21 +175,6 @@ impl Embed {
                 .map(|field| field.name.len() + field.value.len())
                 .sum::<usize>()
             + self.footer.as_ref().map_or(0, String::len)
-    }
-
-    #[must_use]
-    pub fn discord_safe(&self) -> bool {
-        self.title.len() <= 256
-            && self.description.len() <= 4_096
-            && self.fields.len() <= 25
-            && self.fields.iter().all(|field| {
-                field.name.len() <= 256 && !field.name.is_empty() && field.value.len() <= 1_024
-            })
-            && self
-                .footer
-                .as_ref()
-                .is_none_or(|footer| footer.len() <= 2_048)
-            && self.content_len() <= 6_000
     }
 }
 
@@ -800,16 +778,8 @@ pub struct ReviewOption {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResponseView {
-    pub owner_id: i64,
     pub timeout_seconds: Option<i64>,
     pub controls: Vec<Control>,
-}
-
-impl ResponseView {
-    #[must_use]
-    pub fn interaction_check(&self, discord_id: i64) -> bool {
-        self.owner_id == discord_id
-    }
 }
 
 #[must_use]
@@ -842,7 +812,6 @@ pub fn question_view(session: &Session, question: &Question) -> ResponseView {
         });
     }
     ResponseView {
-        owner_id: session.recipient.discord_id,
         timeout_seconds: None,
         controls,
     }
@@ -851,7 +820,6 @@ pub fn question_view(session: &Session, question: &Question) -> ResponseView {
 #[must_use]
 pub fn review_view(session: &Session) -> ResponseView {
     ResponseView {
-        owner_id: session.recipient.discord_id,
         timeout_seconds: None,
         controls: vec![
             Control::Edit {

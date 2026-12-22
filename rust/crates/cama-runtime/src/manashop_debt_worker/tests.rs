@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
+use cama_domain::clock::Clock;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -28,7 +29,7 @@ struct FixedClock {
     calls: Arc<AtomicUsize>,
 }
 
-impl UnixClock for FixedClock {
+impl Clock for FixedClock {
     fn now(&self) -> i64 {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.now

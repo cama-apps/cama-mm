@@ -59,6 +59,15 @@ pub struct Player {
 }
 
 impl Player {
+    #[cfg(any(test, feature = "test-support"))]
+    /// An unrated player with every other field at its default.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
     /// Shared economy identities have no Dota rating until Dota registration completes.
     #[must_use]
     pub fn has_dota_rating(&self) -> bool {
@@ -66,14 +75,6 @@ impl Player {
             || self.mmr.is_some()
             || self.glicko_rating.is_some()
             || self.os_mu.is_some()
-    }
-
-    /// Construct an unrated player with the same defaults as the Python model.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ..Self::default()
-        }
     }
 
     /// Select the player's effective rating for team balancing.
@@ -142,29 +143,6 @@ impl Player {
             }
             _ => 1.0,
         }
-    }
-
-    /// This player's effective value when assigned `role`, after the
-    /// role-performance multiplier.
-    ///
-    /// Deliberately unclamped. In jopacoin mode `get_value` returns a balance
-    /// that can be negative, and clamping here would collapse every debtor to
-    /// zero - the shuffler could no longer tell a player 5,000 in the hole
-    /// from one 100 down. The off-role path still clamps, via
-    /// [`crate::team::calculate_off_role_value`], because a flat penalty can
-    /// otherwise drive a value arbitrarily negative.
-    #[must_use]
-    pub fn role_adjusted_value(
-        &self,
-        role: &str,
-        use_glicko: bool,
-        use_openskill: bool,
-        use_jopacoin: bool,
-    ) -> f64 {
-        apply_role_factor(
-            self.get_value(use_glicko, use_openskill, use_jopacoin),
-            self.role_factor_for(role),
-        )
     }
 }
 
@@ -363,21 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn test_matchmaking_multiplier_composes_with_the_role_factor() {
-        let player = Player {
-            glicko_rating: Some(2_000.0),
-            matchmaking_multiplier: Some(1.10),
-            ..Player::new("Flex")
-        };
-
-        let expected = 2_000.0 * 1.10 * player.role_factor_for("1");
-        assert_eq!(
-            player.role_adjusted_value("1", true, false, false),
-            expected
-        );
-    }
-
-    #[test]
     fn test_one_role_player_keeps_their_rating_whatever_their_record() {
         // A climb played entirely on mid: the wins are already in the rating,
         // so a lopsided record in the only role played must not add to it.
@@ -389,10 +352,6 @@ mod tests {
 
         assert_eq!(specialist.overall_role_record(), RoleRecord::new(57, 24));
         assert_eq!(specialist.role_factor_for("2"), 1.0);
-        assert_eq!(
-            specialist.role_adjusted_value("2", true, false, false),
-            3_075.0
-        );
         // A role never played has no sample, so it is neutral too.
         assert_eq!(specialist.role_factor_for("1"), 1.0);
     }
@@ -418,8 +377,6 @@ mod tests {
         assert!((flex.role_factor_for("1") - 1.0375).abs() < 1e-9);
         assert!((flex.role_factor_for("2") - 0.9625).abs() < 1e-9);
         assert_eq!(flex.role_factor_for("3"), 1.0);
-        assert!((flex.role_adjusted_value("1", true, false, false) - 2_075.0).abs() < 1e-9);
-        assert!((flex.role_adjusted_value("2", true, false, false) - 1_925.0).abs() < 1e-9);
     }
 
     #[test]

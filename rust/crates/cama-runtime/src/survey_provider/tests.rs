@@ -251,19 +251,26 @@ async fn ready_recovery_is_repeatable_and_skips_identical_response_edits() {
             false,
         )
         .unwrap();
-    let claimed = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let claimed = repository
+        .claim_deliveries(22, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(claimed.recipient_id, claimed.attempt_count, 55, 66)
         .unwrap();
 
+    let scope = SurveyRecoveryScope {
+        guild_id: 22,
+        survey_id: None,
+    };
     provider
         .state
-        .reconcile_response_messages(SurveyRecoveryScope::Guild(22))
+        .reconcile_response_messages(scope)
         .await
         .unwrap();
     provider
         .state
-        .reconcile_response_messages(SurveyRecoveryScope::Guild(22))
+        .reconcile_response_messages(scope)
         .await
         .unwrap();
     assert_eq!(discord.edits.lock().unwrap().len(), 1);

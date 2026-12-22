@@ -50,9 +50,8 @@ Run the staging script above and make `.cama-build/dotabase.db` and
 cargo run --locked --manifest-path rust/Cargo.toml -p cama-runtime --bin cama-rust -- serve
 ```
 
-Use `inventory` in place of `serve` to list runtime components, or
-`health-check --max-age-seconds 90` to check a running instance. Use the
-same database path for the health check.
+Use `health-check --max-age-seconds 90` in place of `serve` to check a
+running instance. Use the same database path for the health check.
 
 If commands are missing after startup, check the invite scopes and try
 `/admin sync`.

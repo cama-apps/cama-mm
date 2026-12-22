@@ -277,7 +277,6 @@ const VIOLET: Rgba = Rgba::rgb(92, 33, 240);
 const COBALT: Rgba = Rgba::rgb(34, 40, 220);
 const PLUM: Rgba = Rgba::rgb(60, 12, 80);
 const AQUA: Rgba = Rgba::rgb(18, 216, 196);
-const RADIANT: Rgba = Rgba::rgb(46, 184, 92);
 
 pub(super) fn palette(theme: WrappedTheme) -> Palette {
     let (bg, fg, accent, soft, on_accent) = match theme {
@@ -329,14 +328,6 @@ pub(super) fn palette(theme: WrappedTheme) -> Palette {
             CREAM,
         ),
         WrappedTheme::Months => (ORANGE, INK, PLUM, Rgba::rgb(255, 148, 66), CREAM),
-        WrappedTheme::Squad => (RADIANT, INK, PLUM, Rgba::rgb(74, 206, 116), CREAM),
-        WrappedTheme::Rivals => (
-            Rgba::rgb(196, 20, 52),
-            CREAM,
-            YELLOW,
-            Rgba::rgb(170, 14, 44),
-            INK,
-        ),
         WrappedTheme::Rating => (
             Rgba::rgb(16, 18, 46),
             CREAM,
@@ -1011,8 +1002,6 @@ mod tests {
             WrappedTheme::QueueAlt,
             WrappedTheme::Heroes,
             WrappedTheme::Months,
-            WrappedTheme::Squad,
-            WrappedTheme::Rivals,
             WrappedTheme::Rating,
             WrappedTheme::GambaUp,
             WrappedTheme::GambaDown,

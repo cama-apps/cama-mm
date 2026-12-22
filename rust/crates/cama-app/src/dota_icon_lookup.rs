@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
-use crate::trivia_data::{
-    RawAbility, RawFacet, RawHero, RawItem, RawVoiceline, TriviaDataError, TriviaDataRegistry,
-    TriviaDataSource,
-};
+use crate::trivia_data::{TriviaDataRegistry, TriviaDataSource};
 
 /// The most ability icons one hero block shows.
 pub const MAX_HERO_ABILITY_ICONS: usize = 4;
@@ -54,17 +51,6 @@ impl DotaIconLookup {
         Self::new(PRODUCTION_DOTABASE_PATH)
     }
 
-    /// A lookup over rows already in hand instead of a Dotabase file.
-    #[must_use]
-    pub fn from_rows(items: Vec<RawItem>, abilities: Vec<RawAbility>) -> Self {
-        let icons = OnceLock::new();
-        let _ = icons.set(catalog_icons(Rows { items, abilities }));
-        Self {
-            dotabase_path: PathBuf::new(),
-            icons,
-        }
-    }
-
     fn icons(&self) -> &Icons {
         self.icons
             .get_or_init(|| catalog_icons(DotabaseSqliteSource::new(&self.dotabase_path)))
@@ -94,34 +80,6 @@ impl DotaIconLookup {
             .abilities
             .get(&hero_id)
             .map_or(&[], Vec::as_slice)
-    }
-}
-
-/// Item and ability rows standing in for a Dotabase file.
-struct Rows {
-    items: Vec<RawItem>,
-    abilities: Vec<RawAbility>,
-}
-
-impl TriviaDataSource for Rows {
-    fn heroes(&self) -> Result<Vec<RawHero>, TriviaDataError> {
-        Ok(Vec::new())
-    }
-
-    fn abilities(&self) -> Result<Vec<RawAbility>, TriviaDataError> {
-        Ok(self.abilities.clone())
-    }
-
-    fn items(&self) -> Result<Vec<RawItem>, TriviaDataError> {
-        Ok(self.items.clone())
-    }
-
-    fn voicelines(&self) -> Result<Vec<RawVoiceline>, TriviaDataError> {
-        Ok(Vec::new())
-    }
-
-    fn facets(&self) -> Result<Vec<RawFacet>, TriviaDataError> {
-        Ok(Vec::new())
     }
 }
 
@@ -185,6 +143,36 @@ fn catalog_icons(source: impl TriviaDataSource) -> Icons {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trivia_data::{
+        RawAbility, RawFacet, RawHero, RawItem, RawVoiceline, TriviaDataError,
+    };
+
+    struct Catalog {
+        items: Vec<RawItem>,
+        abilities: Vec<RawAbility>,
+    }
+
+    impl TriviaDataSource for Catalog {
+        fn heroes(&self) -> Result<Vec<RawHero>, TriviaDataError> {
+            Ok(Vec::new())
+        }
+
+        fn abilities(&self) -> Result<Vec<RawAbility>, TriviaDataError> {
+            Ok(self.abilities.clone())
+        }
+
+        fn items(&self) -> Result<Vec<RawItem>, TriviaDataError> {
+            Ok(self.items.clone())
+        }
+
+        fn voicelines(&self) -> Result<Vec<RawVoiceline>, TriviaDataError> {
+            Ok(Vec::new())
+        }
+
+        fn facets(&self) -> Result<Vec<RawFacet>, TriviaDataError> {
+            Ok(Vec::new())
+        }
+    }
 
     fn item(name: &str, cost: Option<i64>, key: Option<&str>) -> RawItem {
         RawItem {
@@ -223,8 +211,8 @@ mod tests {
         innate.innate = true;
         let mut talent = ability(13, "+10 Agility", 1, "talent");
         talent.is_talent = true;
-        DotaIconLookup::from_rows(
-            vec![
+        let icons = catalog_icons(Catalog {
+            items: vec![
                 item("Blink Dagger", Some(2250), Some("blink")),
                 dagon,
                 dagon_two,
@@ -233,7 +221,7 @@ mod tests {
                 item("No Icon", Some(10), None),
                 aegis,
             ],
-            vec![
+            abilities: vec![
                 ability(10, "Mana Break", 1, "antimage_mana_break"),
                 ability(11, "Blink", 1, "antimage_blink"),
                 innate,
@@ -244,7 +232,11 @@ mod tests {
                 ability(17, "hidden_ability", 1, "hidden"),
                 ability(20, "Battle Hunger", 2, "axe_battle_hunger"),
             ],
-        )
+        });
+        DotaIconLookup {
+            dotabase_path: PathBuf::new(),
+            icons: OnceLock::from(icons),
+        }
     }
 
     #[test]

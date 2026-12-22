@@ -14,7 +14,8 @@ serde_json = { version = "1.0.151", features = ["raw_value"] }
 thiserror.workspace = true
 
 [dev-dependencies]
-cama-db-match = { path = "../cama-db-match" }
+cama-db-core = { path = "../cama-db-core", features = ["test-support"] }
+cama-db-match = { path = "../cama-db-match", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

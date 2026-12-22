@@ -8,14 +8,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
+use cama_domain::mana::{Land, ManaEffects, mana_day_label_at};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
-use self::white_stipend::pay_white_stipend;
 use crate::open_runtime_connection;
-
-#[path = "white_stipend.rs"]
-mod white_stipend;
 
 pub const PLAINS_GUARDIAN_CAPACITY: i64 = 25;
 
@@ -33,6 +33,17 @@ pub struct ManaRow {
     pub assigned_date: String,
     pub consumed_today: bool,
     pub white_shield_remaining: i64,
+}
+
+impl ManaRow {
+    /// What this assignment does on `mana_day`: nothing once stale or spent.
+    #[must_use]
+    pub fn effects_on(&self, mana_day: &str) -> ManaEffects {
+        if self.assigned_date != mana_day || self.consumed_today {
+            return ManaEffects::default();
+        }
+        Land::from_name(&self.current_land).map_or_else(ManaEffects::default, ManaEffects::for_land)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,14 +111,6 @@ impl ManaRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -117,7 +120,7 @@ impl ManaRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<ManaRow>, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection
             .query_row(
@@ -139,6 +142,20 @@ impl ManaRepository {
             .map_err(Into::into)
     }
 
+    /// The player's mana effects at `now`, neutral without active mana.
+    pub fn active_effects(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        now: i64,
+    ) -> Result<ManaEffects, ManaRepositoryError> {
+        Ok(self
+            .get_mana(discord_id, guild_id)?
+            .map(|mana| mana.effects_on(&mana_day_label_at(now)))
+            .unwrap_or_default())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_mana(
         &self,
         discord_id: i64,
@@ -146,7 +163,7 @@ impl ManaRepository {
         land: &str,
         assigned_date: &str,
     ) -> Result<(), ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO player_mana (
@@ -165,7 +182,7 @@ impl ManaRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Vec<GuildManaRow>, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT discord_id, current_land, assigned_date, consumed_today,
@@ -186,37 +203,6 @@ impl ManaRepository {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// Atomically advance one player's assignment unless this mana day was
-    /// already claimed. A new day resets all daily-use state.
-    pub fn claim_mana_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        land: &str,
-        assigned_date: &str,
-    ) -> Result<bool, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_date = transaction
-            .query_row(
-                "SELECT assigned_date FROM player_mana
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        if current_date.as_deref() == Some(assigned_date) {
-            transaction.commit()?;
-            return Ok(false);
-        }
-
-        upsert_claim(&transaction, discord_id, guild_id, land, assigned_date)?;
-        transaction.commit()?;
-        Ok(true)
     }
 
     /// Claim one mana day for a batch on one connection and one immediate
@@ -243,7 +229,7 @@ impl ManaRepository {
             .iter()
             .filter(|(discord_id, _)| seen.insert(*discord_id))
             .collect::<Vec<_>>();
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = Vec::with_capacity(unique.len());
@@ -282,31 +268,13 @@ impl ManaRepository {
         Ok(claimed)
     }
 
-    pub fn mark_mana_consumed_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE player_mana
-             SET consumed_today = 1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?1 AND guild_id = ?2 AND consumed_today = 0",
-            params![discord_id, guild_id],
-        )?;
-        transaction.commit()?;
-        Ok(changed > 0)
-    }
-
     pub fn claim_bankrupt_buff_atomic(
         &self,
         discord_id: i64,
         guild_id: Option<i64>,
         buff: BankruptBuff,
     ) -> Result<bool, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let statement = format!(
@@ -326,7 +294,7 @@ impl ManaRepository {
         guild_id: Option<i64>,
         buff: BankruptBuff,
     ) -> Result<bool, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let statement = format!(
             "SELECT {} FROM player_mana WHERE discord_id = ?1 AND guild_id = ?2",
@@ -341,11 +309,8 @@ impl ManaRepository {
 }
 
 /// Pay the White stipend to eligible bankrupt Plains claimants inside the
-/// caller's claim transaction, mirroring
-/// `LoanRepository::distribute_nonprofit_stipends_atomic`: only players with a
-/// non-positive balance are paid, in input order, until the nonprofit reserve
-/// is empty, with each mutation running through the shared
-/// [`white_stipend::pay_white_stipend`] core.
+/// caller's claim transaction: only players with a non-positive balance are
+/// paid, in input order, until the nonprofit reserve is empty.
 fn pay_plains_stipends(
     transaction: &Transaction<'_>,
     plains_ids: &[i64],
@@ -355,16 +320,7 @@ fn pay_plains_stipends(
     if white_stipend <= 0 || plains_ids.is_empty() {
         return Ok(());
     }
-    let mut remaining = transaction
-        .query_row(
-            "SELECT COALESCE(total_collected, 0)
-             FROM nonprofit_fund WHERE guild_id = ?1",
-            [guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .unwrap_or(0)
-        .max(0);
+    let mut remaining = balances::nonprofit_total(transaction, guild_id)?.max(0);
 
     for discord_id in plains_ids {
         if remaining == 0 {
@@ -384,12 +340,54 @@ fn pay_plains_stipends(
             continue;
         }
         let amount = white_stipend.min(remaining);
-        if pay_white_stipend(transaction, guild_id, *discord_id, amount)?.is_err() {
+        if !pay_white_stipend(transaction, guild_id, *discord_id, amount)? {
             return Err(ManaRepositoryError::StipendGuard(*discord_id));
         }
         remaining -= amount;
     }
     Ok(())
+}
+
+/// Debit the nonprofit reserve and credit one bankrupt recipient, each under
+/// its own ledger context. Audit queries key on the exact reason strings.
+/// `false` means a guard rejected the payment and the caller must roll back.
+fn pay_white_stipend(
+    transaction: &Transaction<'_>,
+    guild_id: i64,
+    discord_id: i64,
+    amount: i64,
+) -> Result<bool, rusqlite::Error> {
+    let metadata = format!(r#"{{"amount": {amount}, "land": "Plains"}}"#);
+    LedgerContext::new("mana", "white mana bankruptcy stipend reserve debit")
+        .related("bankruptcy_stipend", discord_id)
+        .metadata(&metadata)
+        .set(transaction)?;
+    let reserve_changed = transaction.execute(
+        "UPDATE nonprofit_fund
+         SET total_collected = total_collected - ?1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE guild_id = ?2 AND total_collected >= ?1",
+        params![amount, guild_id],
+    )?;
+    ledger::clear(transaction)?;
+    if reserve_changed != 1 {
+        return Ok(false);
+    }
+
+    LedgerContext::new("mana", "white mana bankruptcy stipend")
+        .related_type("bankruptcy_stipend")
+        .metadata(&metadata)
+        .set(transaction)?;
+    let recipient_changed = transaction.execute(
+        "UPDATE players
+         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE discord_id = ?2 AND guild_id = ?3
+           AND COALESCE(jopacoin_balance, 0) <= 0",
+        params![amount, discord_id, guild_id],
+    )?;
+    ledger::clear(transaction)?;
+    Ok(recipient_changed == 1)
 }
 
 fn guardian_capacity(land: &str) -> i64 {

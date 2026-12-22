@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 
+use cama_domain::pixel_font;
 use gif::{Encoder, Frame, Repeat};
 use thiserror::Error;
 
@@ -15,13 +16,6 @@ pub const POST_MATCH_GIF_WIDTH: u16 = 400;
 pub const POST_MATCH_GIF_HEIGHT: u16 = 300;
 pub const POST_MATCH_GIF_FRAME_COUNT: usize = 18;
 pub const POST_MATCH_GIF_FINAL_HOLD_MS: u32 = 60_000;
-pub const POST_MATCH_GIF_THEMES: [&str; 5] = [
-    "divine_rapier_position",
-    "buyback_denied",
-    "ancient_liquidated",
-    "beyond_godlike",
-    "odds_anomaly",
-];
 
 const PIXEL_COUNT: usize = POST_MATCH_GIF_WIDTH as usize * POST_MATCH_GIF_HEIGHT as usize;
 const CRT_BLACK: u8 = 0;
@@ -172,7 +166,6 @@ pub fn render_post_match_gif(
         kind: theme.key(),
         bytes,
         frame_durations_ms: durations,
-        shared_palette: true,
     })
 }
 
@@ -458,101 +451,18 @@ impl Canvas {
     }
 
     fn text_centered(&mut self, text: &str, y: i32, color: u8, scale: i32, bold: bool) {
-        let x = (i32::from(POST_MATCH_GIF_WIDTH) - text_width(text, scale)) / 2;
+        let x = (i32::from(POST_MATCH_GIF_WIDTH) - pixel_font::text_width(text, scale)) / 2;
         self.text(text, x, y, color, scale, bold);
     }
 
     fn text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        let advance = 6 * scale;
-        for (index, character) in text.chars().enumerate() {
-            let offset = i32::try_from(index)
-                .unwrap_or(i32::MAX)
-                .saturating_mul(advance);
-            self.glyph(character, x.saturating_add(offset), y, color, scale, bold);
-        }
-    }
-
-    fn glyph(&mut self, character: char, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        for (row, bits) in glyph_rows(character).into_iter().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let base_x = x + column * scale;
-                let base_y = y + i32::try_from(row).unwrap_or_default() * scale;
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        self.set(base_x + dx, base_y + dy, color);
-                    }
-                    if bold {
-                        self.set(base_x + scale, base_y + dy, color);
-                    }
+        for (left, top) in pixel_font::cells(text, x, y, scale) {
+            for y in top..top + scale {
+                for x in left..left + scale + i32::from(bold) {
+                    self.set(x, y, color);
                 }
             }
         }
-    }
-}
-
-fn text_width(text: &str, scale: i32) -> i32 {
-    i32::try_from(text.chars().count())
-        .unwrap_or(i32::MAX)
-        .saturating_mul(6 * scale)
-        .saturating_sub(scale)
-}
-
-#[allow(clippy::too_many_lines)]
-fn glyph_rows(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
-        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
-        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
-        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
-        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
-        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
-        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a],
-        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-        '1' => [0x04, 0x0c, 0x14, 0x04, 0x04, 0x04, 0x1f],
-        '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-        '3' => [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
-        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-        '5' => [0x1f, 0x10, 0x10, 0x1e, 0x01, 0x01, 0x1e],
-        '6' => [0x0e, 0x10, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e],
-        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        '=' => [0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
-        '<' => [0x01, 0x02, 0x04, 0x08, 0x04, 0x02, 0x01],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x08],
-        '%' => [0x11, 0x02, 0x04, 0x08, 0x11, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
-        ' ' => [0; 7],
-        _ => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
     }
 }
 
@@ -572,7 +482,6 @@ mod tests {
         )
         .expect("render post-match theme");
         assert_eq!(asset.kind, theme);
-        assert!(asset.shared_palette);
         assert_eq!(asset.frame_durations_ms, frame_durations_ms());
         assert!(asset.bytes.len() < 4 * 1_024 * 1_024);
 
@@ -624,20 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn test_post_match_gif_exports_all_supported_themes() {
-        assert_eq!(
-            POST_MATCH_GIF_THEMES,
-            [
-                "divine_rapier_position",
-                "buyback_denied",
-                "ancient_liquidated",
-                "beyond_godlike",
-                "odds_anomaly",
-            ]
-        );
-    }
-
-    #[test]
     fn test_post_match_gif_rejects_unknown_theme() {
         let error = render_post_match_gif("TestUser", 100, "not_a_theme")
             .expect_err("unknown themes must be rejected");
@@ -679,22 +574,6 @@ mod tests {
                     .filter(|pixel| **pixel == NEON_GREEN)
                     .count()
         );
-    }
-
-    #[test]
-    fn native_font_atlas_covers_required_ascii_with_exact_scale_geometry() {
-        for character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-=<>/\\:.,%_".chars() {
-            assert_ne!(glyph_rows(character), [0; 7], "missing glyph {character:?}");
-        }
-        assert_eq!(text_width("CAMA", 1), 23);
-        assert_eq!(text_width("CAMA", 2), 46);
-    }
-
-    #[test]
-    fn native_font_atlas_is_fixed_width_and_unknown_glyphs_are_visible() {
-        assert_eq!(text_width("IIII", 2), text_width("WWWW", 2));
-        assert_eq!(glyph_rows('λ'), glyph_rows('?'));
-        assert_ne!(glyph_rows('λ'), [0; 7]);
     }
 
     #[test]

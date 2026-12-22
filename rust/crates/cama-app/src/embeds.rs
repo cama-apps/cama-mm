@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
-pub use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::draft_analysis::draft_winner;
 use cama_domain::embed_safety::{EmbedModel, FIELD_VALUE_LIMIT, add_lines_field, truncate_field};
 use cama_domain::formatting::{
@@ -604,26 +604,6 @@ pub fn create_enriched_match_embed(
 }
 
 #[must_use]
-pub fn create_match_summary_embed(
-    match_id: i64,
-    winning_team: i64,
-    radiant: &[MatchParticipant],
-    dire: &[MatchParticipant],
-    valve_match_id: Option<i64>,
-) -> EmbedModel {
-    create_match_summary_embed_with_context(
-        match_id,
-        winning_team,
-        radiant,
-        dire,
-        valve_match_id,
-        None,
-        "shuffle",
-        None,
-    )
-}
-
-#[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn create_match_summary_embed_with_context(
     match_id: i64,
@@ -721,6 +701,25 @@ mod tests {
     use cama_domain::embed_safety::validate_embed;
 
     use super::*;
+
+    fn create_match_summary_embed(
+        match_id: i64,
+        winning_team: i64,
+        radiant: &[MatchParticipant],
+        dire: &[MatchParticipant],
+        valve_match_id: Option<i64>,
+    ) -> EmbedModel {
+        create_match_summary_embed_with_context(
+            match_id,
+            winning_team,
+            radiant,
+            dire,
+            valve_match_id,
+            None,
+            "shuffle",
+            None,
+        )
+    }
 
     fn field<'a>(
         embed: &'a EmbedModel,
@@ -883,6 +882,31 @@ mod tests {
         let description = embed.description.expect("lobby description");
         assert!(description.contains(&format!("<t:{epoch}:t>")));
         assert!(description.contains("Opened at"));
+    }
+
+    #[test]
+    fn a_full_lobby_is_told_to_ready_check_before_the_shuffle() {
+        let field = |regular_count, name: &str| {
+            let request = LobbyEmbedRequest {
+                regular_count,
+                ..LobbyEmbedRequest::default()
+            };
+            create_lobby_embed(request, &[], &[], None)
+                .fields
+                .into_iter()
+                .find(|field| field.name == name)
+                .map(|field| field.value)
+        };
+        assert_eq!(
+            field(10, "✅ Ready!").as_deref(),
+            Some("Run `/readycheck` before `/shuffle`.")
+        );
+        assert_eq!(field(10, "Status"), None);
+        assert_eq!(
+            field(9, "Status").as_deref(),
+            Some("🟢 Open - Need 1 more player!")
+        );
+        assert_eq!(field(9, "✅ Ready!"), None);
     }
 
     #[test]

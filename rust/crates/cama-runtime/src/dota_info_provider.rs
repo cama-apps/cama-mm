@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::blocking::offload;
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::dota_icon_lookup::DotaIconLookup;
 use cama_app::dota_info::{DotaInfoEmbed, DotaInfoService, DotaInfoSource};
@@ -79,13 +81,12 @@ impl ProductionRecentMatchesPort {
 impl RecentMatchesPort for ProductionRecentMatchesPort {
     async fn lookup_steam_id(&self, discord_id: i64) -> Result<Option<i64>, String> {
         let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("lookup steam id", move || {
             OpenDotaPlayerRepository::new(&db_path)
                 .get_steam_id(discord_id)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
 
     async fn fetch_recent_matches(
@@ -136,10 +137,6 @@ pub struct DotaInfoRegistrationProvider<S = DotabaseSqliteSource> {
 }
 
 impl DotaInfoRegistrationProvider<DotabaseSqliteSource> {
-    pub fn production() -> Result<Self, String> {
-        Self::from_path(PRODUCTION_DOTABASE_PATH)
-    }
-
     pub fn production_with_recent(
         db_path: impl AsRef<Path>,
         opendota: Arc<OpenDotaRuntimeServices>,
@@ -207,83 +204,73 @@ impl<S: DotaInfoSource> DotaInfoRegistrationProvider<S> {
 
 impl<S: DotaInfoSource> RegistrationProvider for DotaInfoRegistrationProvider<S> {
     fn register(&self, registry: &mut RegistryBuilder) -> Result<(), RegistrationError> {
-        let mut count_option = CommandOptionSpec::new(
+        let count_option = CommandOptionSpec::new(
             "count",
             format!(
                 "Number of recent matches to show (1-{MAX_RECENT_MATCH_COUNT}, default {DEFAULT_RECENT_MATCH_COUNT})"
             ),
             CommandOptionKind::Integer,
-        );
-        count_option.min_integer = Some(1);
-        count_option.max_integer = Some(MAX_RECENT_MATCH_COUNT as i64);
+        )
+.integer_range(1, MAX_RECENT_MATCH_COUNT as i64);
 
-        let mut visibility_option = CommandOptionSpec::new(
+        let visibility_option = CommandOptionSpec::new(
             "visibility",
             "Show privately (default) or publicly in this channel",
             CommandOptionKind::String,
-        );
-        visibility_option.choices = vec![
-            CommandOptionChoice::String {
-                name: "Private (only you)".to_owned(),
-                value: "private".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "Public (channel)".to_owned(),
-                value: "public".to_owned(),
-            },
-        ];
+        )
+        .string_choices([
+            ("Private (only you)", "private"),
+            ("Public (channel)", "public"),
+        ]);
 
         registry.command(CommandSpec {
             name: "dota".to_owned(),
             description: "Dota 2 hero, ability, and recent match reference".to_owned(),
             options: vec![
-                CommandOptionSpec::new(
+                CommandOptionSpec::subcommand(
                     "hero",
                     "Get information about a Dota 2 hero",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![
-                    CommandOptionSpec::new(
-                        "hero_name",
-                        "The hero name (e.g., Anti-Mage, Pudge)",
-                        CommandOptionKind::String,
-                    )
-                    .required(true)
-                    .autocomplete(),
-                ]),
-                CommandOptionSpec::new(
+                    vec![
+                        CommandOptionSpec::new(
+                            "hero_name",
+                            "The hero name (e.g., Anti-Mage, Pudge)",
+                            CommandOptionKind::String,
+                        )
+                        .required(true)
+                        .autocomplete(),
+                    ],
+                ),
+                CommandOptionSpec::subcommand(
                     "ability",
                     "Get information about a Dota 2 ability",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![
-                    CommandOptionSpec::new(
-                        "ability_name",
-                        "The ability name (e.g., Blink, Mana Break)",
-                        CommandOptionKind::String,
-                    )
-                    .required(true)
-                    .autocomplete(),
-                ]),
-                CommandOptionSpec::new(
+                    vec![
+                        CommandOptionSpec::new(
+                            "ability_name",
+                            "The ability name (e.g., Blink, Mana Break)",
+                            CommandOptionKind::String,
+                        )
+                        .required(true)
+                        .autocomplete(),
+                    ],
+                ),
+                CommandOptionSpec::subcommand(
                     "recent",
                     "Show a player's most recent Dota 2 matches with hero & item icons",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![
-                    CommandOptionSpec::new(
-                        "player",
-                        "Discord player to inspect (defaults to you)",
-                        CommandOptionKind::User,
-                    ),
-                    CommandOptionSpec::new(
-                        "steam_id",
-                        "Steam32/64 ID or Dotabuff/OpenDota/Steam profile URL",
-                        CommandOptionKind::String,
-                    ),
-                    count_option,
-                    visibility_option,
-                ]),
+                    vec![
+                        CommandOptionSpec::new(
+                            "player",
+                            "Discord player to inspect (defaults to you)",
+                            CommandOptionKind::User,
+                        ),
+                        CommandOptionSpec::new(
+                            "steam_id",
+                            "Steam32/64 ID or Dotabuff/OpenDota/Steam profile URL",
+                            CommandOptionKind::String,
+                        ),
+                        count_option,
+                        visibility_option,
+                    ],
+                ),
             ],
             handler: self.handler.clone(),
         })?;
@@ -345,7 +332,7 @@ impl<S: DotaInfoSource> InteractionHandler for DotaInfoHandler<S> {
                             .collect(),
                     )
                     .await
-                    .map_err(|error| InteractionHandlerError::Handler(error.to_string()))
+                    .map_err(Into::into)
             }
             InteractionRequest::Command {
                 user_id,
@@ -354,10 +341,7 @@ impl<S: DotaInfoSource> InteractionHandler for DotaInfoHandler<S> {
                 ..
             } => match parse_subcommand(&options) {
                 Some(DotaCommand::Info(kind, query)) => {
-                    responder
-                        .defer(false)
-                        .await
-                        .map_err(|error| InteractionHandlerError::Handler(error.to_string()))?;
+                    responder.defer(false).await?;
                     let service = Arc::clone(&self.service);
                     let query_for_lookup = query.clone();
                     let embed = tokio::task::spawn_blocking(move || match kind {
@@ -379,10 +363,7 @@ impl<S: DotaInfoSource> InteractionHandler for DotaInfoHandler<S> {
                             }
                         )),
                     };
-                    responder
-                        .followup(response)
-                        .await
-                        .map_err(|error| InteractionHandlerError::Handler(error.to_string()))
+                    followup(&responder, response).await
                 }
                 Some(DotaCommand::Recent(args)) => {
                     self.handle_recent_command(user_id, user_display_name, args, responder)
@@ -414,35 +395,22 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let ephemeral = !args.public;
-        responder
-            .defer(ephemeral)
-            .await
-            .map_err(|error| InteractionHandlerError::Handler(error.to_string()))?;
+        responder.defer(ephemeral).await?;
 
         let Some(port) = &self.recent else {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "Recent match lookup is not configured in this runtime.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+            return followup_ephemeral(
+                &responder,
+                "Recent match lookup is not configured in this runtime.",
+            )
+            .await;
         };
 
         // Resolve target Steam32 ID and player label.
         let (steam_id, initial_label, fetch_persona) = if let Some(raw_steam) = args.steam_id {
             let Some(parsed) = parse_steam_identifier(&raw_steam) else {
-                return responder
-                    .followup(
-                        InteractionResponse::message(format!(
+                return followup_ephemeral(&responder, format!(
                             "Could not parse `{raw_steam}` as a Steam32/64 ID or Dotabuff/OpenDota/Steam profile URL."
-                        ))
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+                        )).await;
             };
             (parsed, format!("Steam32 {parsed}"), true)
         } else {
@@ -453,13 +421,7 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
                 None => (caller_id, caller_display_name),
             };
             let Ok(target_discord_i64) = i64::try_from(target_discord_u64) else {
-                return responder
-                    .followup(
-                        InteractionResponse::message("Discord user ID is out of range.")
-                            .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+                return followup_ephemeral(&responder, "Discord user ID is out of range.").await;
             };
             let steam_id = match port.lookup_steam_id(target_discord_i64).await {
                 Ok(Some(id)) => id,
@@ -472,21 +434,14 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
                             "**{target_name}** does not have a Steam account linked. Pass `steam_id:` directly to look them up."
                         )
                     };
-                    return responder
-                        .followup(InteractionResponse::message(message).ephemeral())
-                        .await
-                        .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+                    return followup_ephemeral(&responder, message).await;
                 }
                 Err(error) => {
-                    return responder
-                        .followup(
-                            InteractionResponse::message(format!(
-                                "Failed to look up Steam account: {error}"
-                            ))
-                            .ephemeral(),
-                        )
-                        .await
-                        .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+                    return followup_ephemeral(
+                        &responder,
+                        format!("Failed to look up Steam account: {error}"),
+                    )
+                    .await;
                 }
             };
             (steam_id, target_name, false)
@@ -498,28 +453,20 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
         {
             Ok(result) => result,
             Err(error) => {
-                return responder
-                    .followup(
-                        InteractionResponse::message(format!(
-                            "Could not fetch recent matches from OpenDota: {error}"
-                        ))
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+                return followup_ephemeral(
+                    &responder,
+                    format!("Could not fetch recent matches from OpenDota: {error}"),
+                )
+                .await;
             }
         };
 
         if matches.is_empty() {
-            return responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "No recent public matches found on OpenDota for Steam32 `{steam_id}`."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+            return followup_ephemeral(
+                &responder,
+                format!("No recent public matches found on OpenDota for Steam32 `{steam_id}`."),
+            )
+            .await;
         }
 
         let player_label = persona.unwrap_or(initial_label);
@@ -564,10 +511,7 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
             png,
             session_id,
         );
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| InteractionHandlerError::Handler(error.to_string()))
+        followup(&responder, response).await
     }
 
     async fn handle_recent_component(
@@ -584,49 +528,31 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
             .get(&session_id)
             .cloned();
         let Some(session) = session else {
-            return responder
-                .respond(
-                    InteractionResponse::message(
-                        "This recent-matches view has expired. Run `/dota recent` again.",
-                    )
-                    .ephemeral()
-                    .without_mentions(),
-                )
-                .await
-                .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+            return respond_ephemeral(
+                &responder,
+                "This recent-matches view has expired. Run `/dota recent` again.",
+            )
+            .await;
         };
 
         // Acknowledge component update before locking or rendering.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| InteractionHandlerError::Handler(error.to_string()))?;
+        responder.defer(false).await?;
 
         let mut session = session.lock().await;
         let now = tokio::time::Instant::now();
         if session.expires_at <= now {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "This recent-matches view has expired. Run `/dota recent` again.",
-                    )
-                    .ephemeral()
-                    .without_mentions(),
-                )
-                .await
-                .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+            return followup_ephemeral(
+                &responder,
+                "This recent-matches view has expired. Run `/dota recent` again.",
+            )
+            .await;
         }
         if session.owner_id != user_id {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "Only the person who ran `/dota recent` can paginate this view.",
-                    )
-                    .ephemeral()
-                    .without_mentions(),
-                )
-                .await
-                .map_err(|error| InteractionHandlerError::Handler(error.to_string()));
+            return followup_ephemeral(
+                &responder,
+                "Only the person who ran `/dota recent` can paginate this view.",
+            )
+            .await;
         }
 
         let total_pages = page_count(session.matches.len(), RECENT_MATCHES_PAGE_SIZE);
@@ -666,10 +592,7 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
             png,
             Some(session_id),
         );
-        responder
-            .update(response)
-            .await
-            .map_err(|error| InteractionHandlerError::Handler(error.to_string()))?;
+        responder.update(response).await?;
         session.current_page = target_page;
         Ok(())
     }

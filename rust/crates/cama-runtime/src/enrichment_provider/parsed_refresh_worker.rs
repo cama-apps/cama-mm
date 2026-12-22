@@ -42,7 +42,7 @@ impl EnrichmentHandler {
         let matches = self.matches.clone();
         let opendota = Arc::clone(&self.opendota);
         let refresh_interval = self.parsed_refresh_interval;
-        run_blocking(move || {
+        blocking("enrichment", move || {
             let candidates = matches
                 .recent_matches_missing_role_inputs(
                     PARSED_REFRESH_MAX_AGE,

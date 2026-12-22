@@ -382,16 +382,6 @@ fn test_tab_state_custom_values() {
 }
 
 #[test]
-fn test_initial_tab_balance() {
-    let view = UnifiedLeaderboardView::new(
-        FakeRepository::default(),
-        Some(GUILD),
-        Some(member_directory()),
-    );
-    assert_eq!(view.current_tab(), LeaderboardTab::Balance);
-}
-
-#[test]
 fn test_initial_tab_custom() {
     let view = view(FakeRepository::default(), LeaderboardTab::Gambling, 100);
     assert_eq!(view.current_tab(), LeaderboardTab::Gambling);
@@ -504,9 +494,9 @@ fn test_load_marks_tab_as_loaded() {
 fn test_second_load_does_not_refetch() {
     let mut view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
     assert!(view.load_tab(LeaderboardTab::Balance).unwrap());
-    let call_count = view.repository().calls.len();
+    let call_count = view.repository.calls.len();
     assert!(!view.load_tab(LeaderboardTab::Balance).unwrap());
-    assert_eq!(view.repository().calls.len(), call_count);
+    assert_eq!(view.repository.calls.len(), call_count);
 }
 
 #[test]
@@ -536,7 +526,7 @@ fn test_balance_backfills_after_departed_member() {
     assert_eq!(data.total_count, 2);
     assert_eq!(data.players[0].rank, 1);
     assert!(
-        view.repository()
+        view.repository
             .calls
             .contains(&RepositoryCall::BalanceCandidates {
                 guild_id: Some(GUILD),
@@ -583,7 +573,7 @@ fn assert_rating_backfill(kind: RatingKind) {
     );
     assert_eq!(data.total_rated, 2);
     assert!(
-        view.repository()
+        view.repository
             .calls
             .contains(&RepositoryCall::RatingCandidates {
                 guild_id: Some(GUILD),
@@ -630,7 +620,7 @@ fn test_gambling_backfills_after_departed_member() {
         [123, 456]
     );
     assert!(
-        view.repository()
+        view.repository
             .calls
             .contains(&RepositoryCall::GamblingSnapshot {
                 guild_id: Some(GUILD),
@@ -667,7 +657,7 @@ fn test_tips_backfills_after_departed_member() {
         [123, 456]
     );
     assert!(
-        view.repository()
+        view.repository
             .calls
             .contains(&RepositoryCall::TipsSnapshot {
                 guild_id: Some(GUILD),
@@ -715,7 +705,7 @@ fn test_trivia_backfills_after_departed_member() {
         [123, 456]
     );
     assert!(
-        view.repository()
+        view.repository
             .calls
             .contains(&RepositoryCall::TriviaCandidates {
                 guild_id: Some(GUILD),
@@ -794,7 +784,7 @@ fn test_apm_filters_sorts_and_backfills_after_departed_member() {
     );
     assert_eq!(entries[0].average_apm, 200.0);
     assert!(
-        view.repository()
+        view.repository
             .calls
             .contains(&RepositoryCall::ApmCandidates {
                 guild_id: Some(GUILD),
@@ -851,7 +841,7 @@ fn test_gambling_bankruptcy_lookup_scoped_to_guild() {
     };
     let mut view = view(repository, LeaderboardTab::Gambling, 100);
     view.load_tab(LeaderboardTab::Gambling).unwrap();
-    assert!(view.repository().calls.iter().any(|call| matches!(
+    assert!(view.repository.calls.iter().any(|call| matches!(
         call,
         RepositoryCall::BankruptcyStates {
             guild_id: Some(GUILD),
@@ -927,14 +917,7 @@ fn test_multi_section_page_size() {
 }
 
 fn assert_deep_link(value: &str, expected: LeaderboardTab) {
-    let view = UnifiedLeaderboardView::from_type_parameter(
-        FakeRepository::default(),
-        Some(GUILD),
-        Some(member_directory()),
-        Some(value),
-        100,
-    );
-    assert_eq!(view.current_tab(), expected);
+    assert_eq!(LeaderboardTab::from_type_parameter(Some(value)), expected);
 }
 
 #[test]

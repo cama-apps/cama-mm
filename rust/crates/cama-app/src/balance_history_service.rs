@@ -6,9 +6,8 @@
 //! remains the live repository/runtime authority during parity.
 
 use std::collections::BTreeMap;
-use std::thread;
 
-use thiserror::Error;
+use serde_json::Value;
 
 use crate::drawing::BalancePoint;
 
@@ -26,8 +25,6 @@ pub const SOURCE_DIG: &str = "dig";
 
 pub const LEGACY_WIN_REWARD: i64 = 10;
 pub const LEGACY_PARTICIPATION_REWARD: i64 = 5;
-
-type EventCollector<'a> = Box<dyn Fn(DiscordId, GuildId) -> Vec<BalanceEvent> + Send + Sync + 'a>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BetHistoryRow {
@@ -228,12 +225,6 @@ impl BalanceHistory {
     }
 }
 
-#[derive(Debug, Error, Eq, PartialEq)]
-pub enum BalanceHistoryError {
-    #[error("a balance-history source worker panicked")]
-    WorkerPanic,
-}
-
 #[derive(Clone, Debug)]
 pub struct BalanceHistoryService<P> {
     port: P,
@@ -249,61 +240,24 @@ where
     }
 
     #[must_use]
-    pub const fn port(&self) -> &P {
-        &self.port
-    }
-
-    pub fn port_mut(&mut self) -> &mut P {
-        &mut self.port
-    }
-
-    #[must_use]
     pub fn get_balance_event_series(
         &self,
         discord_id: DiscordId,
         guild_id: GuildId,
     ) -> BalanceHistory {
         merge_events(
-            self.collectors()
-                .into_iter()
-                .flat_map(|collector| collector(discord_id, guild_id))
-                .collect(),
+            [
+                self.bet_events(discord_id, guild_id),
+                self.prediction_events(discord_id, guild_id),
+                self.wheel_events(discord_id, guild_id),
+                self.double_or_nothing_events(discord_id, guild_id),
+                self.tip_events(discord_id, guild_id),
+                self.disbursement_events(discord_id, guild_id),
+                self.bonus_events(discord_id, guild_id),
+                self.dig_events(discord_id, guild_id),
+            ]
+            .concat(),
         )
-    }
-
-    /// Run all eight independent source reads in parallel. Join order matches
-    /// collector order, preserving synchronous stable ordering for equal
-    /// timestamps.
-    pub fn get_balance_event_series_concurrently(
-        &self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<BalanceHistory, BalanceHistoryError> {
-        let source_events = thread::scope(|scope| {
-            let handles = self
-                .collectors()
-                .into_iter()
-                .map(|collector| scope.spawn(move || collector(discord_id, guild_id)))
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().map_err(|_| BalanceHistoryError::WorkerPanic))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        Ok(merge_events(source_events.into_iter().flatten().collect()))
-    }
-
-    fn collectors(&self) -> [EventCollector<'_>; 8] {
-        [
-            Box::new(|discord_id, guild_id| self.bet_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.prediction_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.wheel_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.double_or_nothing_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.tip_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.disbursement_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.bonus_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.dig_events(discord_id, guild_id)),
-        ]
     }
 
     fn bet_events(&self, discord_id: DiscordId, guild_id: GuildId) -> Vec<BalanceEvent> {
@@ -349,13 +303,12 @@ where
                 if row.result == 0 {
                     return None;
                 }
-                let withheld = |key: &str| {
-                    row.outcome_metadata
-                        .as_deref()
-                        .and_then(|metadata| json_i64(metadata, key))
-                        .unwrap_or_default()
-                        .max(0)
-                };
+                let outcome: Value = row
+                    .outcome_metadata
+                    .as_deref()
+                    .and_then(|metadata| serde_json::from_str(metadata).ok())
+                    .unwrap_or_default();
+                let withheld = |key: &str| outcome[key].as_i64().unwrap_or_default().max(0);
                 let vanity_tax = withheld("vanity_tax");
                 // A low-priority spinner is withheld a second, separately
                 // recorded tax out of the same spin. Both must come off the
@@ -536,27 +489,34 @@ pub fn dig_row_delta(discord_id: DiscordId, row: &DigHistoryRow) -> i64 {
     if row.jc_delta != 0 && is_actor {
         return row.jc_delta;
     }
-    let detail = row.detail.as_deref().unwrap_or("{}");
+    let detail: Value = row
+        .detail
+        .as_deref()
+        .and_then(|detail| serde_json::from_str(detail).ok())
+        .unwrap_or_default();
+    let amount = |key: &str| detail[key].as_i64().unwrap_or_default();
+    // Older rows store flags as numbers.
+    let flag = |key: &str| detail[key].as_bool().unwrap_or(detail[key] == 1);
     match row.action_type.as_str() {
-        "dig" if is_actor => json_i64(detail, "jc").unwrap_or_default(),
+        "dig" if is_actor => amount("jc"),
         "help" if is_actor => 1,
         "sabotage" => {
-            let trap_triggered = json_bool(detail, "trap_triggered").unwrap_or(false);
+            let trap_triggered = flag("trap_triggered");
             if is_actor && trap_triggered {
-                -json_i64(detail, "jc_lost").unwrap_or_default()
+                -amount("jc_lost")
             } else if is_actor {
-                -json_i64(detail, "cost").unwrap_or_default()
+                -amount("cost")
             } else if is_target && trap_triggered {
-                json_i64(detail, "jc_lost").unwrap_or_default() / 2
+                amount("jc_lost") / 2
             } else {
                 0
             }
         }
         "boss_fight" if is_actor => {
-            let won = json_bool(detail, "won").unwrap_or(false);
-            let wager = json_i64(detail, "wager").unwrap_or_default();
+            let won = flag("won");
+            let wager = amount("wager");
             if won {
-                let gross = json_i64(detail, "jc_delta").unwrap_or_default();
+                let gross = amount("jc_delta");
                 if wager > 0 && gross > 0 {
                     gross.saturating_sub(wager)
                 } else {
@@ -566,38 +526,16 @@ pub fn dig_row_delta(discord_id: DiscordId, row: &DigHistoryRow) -> i64 {
                 -wager
             }
         }
-        "boss_retreat" if is_actor => -json_i64(detail, "loss").unwrap_or_default(),
+        "boss_retreat" if is_actor => -amount("loss"),
         "event" if is_actor => {
-            if json_bool(detail, "cruel_echoes").unwrap_or(false) {
+            if flag("cruel_echoes") {
                 -1
             } else {
-                json_i64(detail, "jc_delta")
-                    .or_else(|| json_i64(detail, "jc"))
-                    .unwrap_or_default()
+                detail["jc_delta"].as_i64().unwrap_or_else(|| amount("jc"))
             }
         }
-        "abandon" if is_actor => json_i64(detail, "refund").unwrap_or_default(),
+        "abandon" if is_actor => amount("refund"),
         _ => 0,
-    }
-}
-
-fn json_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("\"{key}\"");
-    let start = raw.find(&marker)? + marker.len();
-    let remainder = raw[start..].trim_start().strip_prefix(':')?.trim_start();
-    let end = remainder.find([',', '}']).unwrap_or(remainder.len());
-    Some(remainder[..end].trim())
-}
-
-fn json_i64(raw: &str, key: &str) -> Option<i64> {
-    json_value(raw, key)?.parse().ok()
-}
-
-fn json_bool(raw: &str, key: &str) -> Option<bool> {
-    match json_value(raw, key)? {
-        "true" | "1" => Some(true),
-        "false" | "0" => Some(false),
-        _ => None,
     }
 }
 

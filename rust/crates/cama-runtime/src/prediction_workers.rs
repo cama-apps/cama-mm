@@ -8,8 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::drawing::draw_prediction_market_chart;
 use cama_app::predictions::{neutralize_discord_mentions, resolve_and_neutralize_discord_mentions};
@@ -19,17 +20,17 @@ use cama_db::prediction_worker_repository::{
     PredictionRefreshSettings, PredictionWorkerRepository, RefreshRequest,
 };
 use cama_db::predictions_repository::{Book, MarketSnapshot};
+use cama_domain::clock::{SharedClock, SystemClock};
 use cama_domain::discord_content::UNKNOWN_PLAYER;
 use chrono::{DateTime, TimeZone, Utc};
 use tracing::{info, warn};
 
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordDestinationStatus, DiscordMessage, DiscordTransport,
-    GuildPlayerNameDirectory, resolve_guild_player_names,
+    DiscordDestinationStatus, DiscordMessage, DiscordTransport, GuildPlayerNameDirectory,
+    resolve_guild_player_names,
 };
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::gamba_guild_source::{GambaDestination, GambaGuildSource};
-use crate::ids::blocking;
 use crate::registration::{InteractionAttachment, InteractionEmbed, InteractionResponse};
 use crate::{ApplicationConfig, BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 
@@ -147,22 +148,6 @@ pub(crate) fn unresolved_prediction_text(text: &str) -> String {
     )
 }
 
-trait PredictionClock: Send + Sync {
-    fn now_seconds(&self) -> i64;
-}
-
-#[derive(Default)]
-struct SystemPredictionClock;
-
-impl PredictionClock for SystemPredictionClock {
-    fn now_seconds(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs().try_into().unwrap_or(i64::MAX))
-            .unwrap_or_default()
-    }
-}
-
 trait PredictionDriftSource: Send + Sync {
     fn drift(&self, minimum: i64, maximum: i64) -> i64;
 }
@@ -187,7 +172,7 @@ pub struct PredictionRefreshWorker {
     wake_interval: Duration,
     contract_value: i64,
     discord: Arc<dyn PredictionDiscordPort>,
-    clock: Arc<dyn PredictionClock>,
+    clock: SharedClock,
     drift: Arc<dyn PredictionDriftSource>,
 }
 
@@ -207,7 +192,7 @@ impl PredictionRefreshWorker {
             wake_interval: worker_config.refresh_wake_interval,
             contract_value: worker_config.contract_value,
             discord,
-            clock: Arc::new(SystemPredictionClock),
+            clock: Arc::new(SystemClock),
             drift: Arc::new(UniformPredictionDrift),
         }
     }
@@ -218,7 +203,7 @@ impl PredictionRefreshWorker {
         settings: PredictionRefreshSettings,
         wake_interval: Duration,
         discord: Arc<dyn PredictionDiscordPort>,
-        clock: Arc<dyn PredictionClock>,
+        clock: SharedClock,
         drift: Arc<dyn PredictionDriftSource>,
     ) -> Self {
         Self {
@@ -238,9 +223,7 @@ impl PredictionRefreshWorker {
         let repository = self.repository.clone();
         let refresh_seconds = self.settings.refresh_seconds;
         blocking("prediction refresh scan blocking", move || {
-            repository
-                .due_refresh_markets(now, refresh_seconds)
-                .map_err(|error| error.to_string())
+            repository.due_refresh_markets(now, refresh_seconds)
         })
         .await
     }
@@ -250,15 +233,13 @@ impl PredictionRefreshWorker {
         let settings = self.settings.clone();
         let drift = self.drift.drift(self.drift_min, self.drift_max);
         let outcome = blocking("prediction market refresh blocking", move || {
-            repository
-                .refresh_market(
-                    market.guild_id,
-                    market.prediction_id,
-                    now,
-                    RefreshRequest::Scheduled { drift },
-                    &settings,
-                )
-                .map_err(|error| error.to_string())
+            repository.refresh_market(
+                market.guild_id,
+                market.prediction_id,
+                now,
+                RefreshRequest::Scheduled { drift },
+                &settings,
+            )
         })
         .await?;
         if let Some(outcome) = outcome {
@@ -277,9 +258,7 @@ impl PredictionRefreshWorker {
     async fn pending_publications(&self) -> Result<Vec<PredictionRefreshPublication>, String> {
         let repository = self.repository.clone();
         blocking("prediction refresh outbox read blocking", move || {
-            repository
-                .pending_refresh_publications()
-                .map_err(|error| error.to_string())
+            repository.pending_refresh_publications()
         })
         .await
     }
@@ -295,9 +274,7 @@ impl PredictionRefreshWorker {
                 let prediction_id = *prediction_id;
                 let recent_limit = self.settings.recent_trades_shown;
                 let display = blocking("prediction market display read blocking", move || {
-                    repository
-                        .market_display(prediction_id, recent_limit)
-                        .map_err(|error| error.to_string())
+                    repository.market_display(prediction_id, recent_limit)
                 })
                 .await?;
                 let Some(display) = display else {
@@ -335,7 +312,7 @@ impl PredictionRefreshWorker {
                 let contract_value = self.contract_value;
                 // Rasterizing the chart is CPU work; keep it off the async worker.
                 let message = blocking("prediction market chart render blocking", move || {
-                    Ok(prediction_market_message(
+                    Ok::<_, String>(prediction_market_message(
                         &snapshot,
                         &question,
                         &trader_names,
@@ -360,9 +337,7 @@ impl PredictionRefreshWorker {
                 let repository = self.repository.clone();
                 let prediction_id = *prediction_id;
                 let open = blocking("prediction summary open-status check blocking", move || {
-                    repository
-                        .market_is_open(prediction_id)
-                        .map_err(|error| error.to_string())
+                    repository.market_is_open(prediction_id)
                 })
                 .await?;
                 if !open {
@@ -433,14 +408,13 @@ impl PredictionRefreshWorker {
                 repository
                     .acknowledge_refresh_publication(&publication)
                     .map(drop)
-                    .map_err(|error| error.to_string())
             },
         )
         .await
     }
 
     async fn wake_once(&self, context: &WorkerContext) -> Result<(), String> {
-        let now = self.clock.now_seconds();
+        let now = self.clock.now();
         let live_guilds = self
             .discord
             .live_guild_ids()?
@@ -530,7 +504,7 @@ pub struct PredictionDigestWorker {
     refresh_seconds: i64,
     anchor_hour_utc: u32,
     wake_interval: Duration,
-    clock: Arc<dyn PredictionClock>,
+    clock: SharedClock,
 }
 
 impl PredictionDigestWorker {
@@ -549,7 +523,7 @@ impl PredictionDigestWorker {
             refresh_seconds: worker_config.refresh.refresh_seconds,
             anchor_hour_utc: worker_config.digest_hour_utc,
             wake_interval: worker_config.digest_wake_interval,
-            clock: Arc::new(SystemPredictionClock),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -561,7 +535,7 @@ impl PredictionDigestWorker {
         refresh_seconds: i64,
         anchor_hour_utc: u32,
         wake_interval: Duration,
-        clock: Arc<dyn PredictionClock>,
+        clock: SharedClock,
     ) -> Self {
         Self {
             repository: PredictionWorkerRepository::new(database_path),
@@ -586,7 +560,6 @@ impl PredictionDigestWorker {
             repository
                 .queue_digest_if_due(destination.guild_id, slot, now, refresh_seconds)
                 .map(drop)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -594,9 +567,7 @@ impl PredictionDigestWorker {
     async fn pending_publications(&self) -> Result<Vec<PredictionDigestPublication>, String> {
         let repository = self.repository.clone();
         blocking("prediction digest outbox read blocking", move || {
-            repository
-                .pending_digest_publications()
-                .map_err(|error| error.to_string())
+            repository.pending_digest_publications()
         })
         .await
     }
@@ -641,7 +612,7 @@ impl PredictionDigestWorker {
                     let history = repository
                         .digest_market_history(guild_id, market.prediction_id)
                         .map_err(|error| error.to_string())?;
-                    Ok(prediction_chart_attachment(&market, &history, now))
+                    Ok::<_, String>(prediction_chart_attachment(&market, &history, now))
                 })
                 .await?,
             )
@@ -700,7 +671,6 @@ impl PredictionDigestWorker {
                 repository
                     .acknowledge_digest_publication(&publication)
                     .map(drop)
-                    .map_err(|error| error.to_string())
             },
         )
         .await
@@ -712,7 +682,7 @@ impl PredictionDigestWorker {
             .iter()
             .map(|destination| (destination.guild_id, destination.channel_id))
             .collect::<BTreeMap<_, _>>();
-        let now = self.clock.now_seconds();
+        let now = self.clock.now();
         let slot = latest_digest_slot(now, self.anchor_hour_utc)?;
         let mut failures = Vec::new();
         for destination in destinations {
@@ -997,12 +967,7 @@ fn prediction_digest_message(
             .attachment(attachment),
         None => InteractionResponse::message("").embed(embed),
     };
-    DiscordMessage {
-        response,
-        allowed_mentions: DiscordAllowedMentions::None,
-        content_mode: Default::default(),
-        suppress_notifications: false,
-    }
+    DiscordMessage::silent(response)
 }
 
 fn digest_market_field(market: &PredictionDigestMarket) -> (String, String) {

@@ -1,8 +1,8 @@
-use std::io::Cursor;
+use crate::registration::CommandOptionChoice;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
 
+use cama_app::neon_degen::NeonConfig;
 use cama_db::low_priority_repository::SetLowPriorityInput;
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
@@ -14,7 +14,10 @@ use crate::discord_transport::{
     DiscordMessageSnapshot, GuildPlayerNameDirectory, GuildPlayerNameResolver,
 };
 use crate::gamba_guild_source::GambaDestination;
-use crate::registration::{InteractionResponseError, InteractionValue, Registry};
+use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
+use crate::registration::{
+    InteractionAllowedMentions, InteractionResponseError, InteractionValue, Registry,
+};
 
 const GUILD: i64 = 42;
 const GAMBA_CHANNEL: i64 = 420;
@@ -104,15 +107,6 @@ impl InteractionResponder for CapturingResponder {
             .modals
             .push(modal);
         Ok(())
-    }
-}
-
-#[derive(Default)]
-struct FakeVanityTax;
-
-impl PredictionVanityTaxPort for FakeVanityTax {
-    fn taxable_ids(&self, _guild_id: i64) -> BTreeSet<i64> {
-        BTreeSet::new()
     }
 }
 
@@ -258,45 +252,6 @@ impl PredictionCommandDiscordPort for FakeCommandDiscord {
 struct FakeMarketDiscord {
     edits: Mutex<Vec<(i64, i64, DiscordMessage)>>,
     messages: Mutex<Vec<(i64, DiscordMessage)>>,
-}
-
-#[derive(Default)]
-struct FakePredictionNeon {
-    events: Mutex<Vec<PredictionBigWin>>,
-}
-
-struct FixedPredictionNeonRandom(bool);
-
-impl PredictionNeonRandomPort for FixedPredictionNeonRandom {
-    fn roll(&self, _chance: f64) -> bool {
-        self.0
-    }
-}
-
-#[derive(Default)]
-struct ImmediatePredictionNeonSleep {
-    durations: Mutex<Vec<Duration>>,
-}
-
-#[async_trait]
-impl PredictionNeonSleepPort for ImmediatePredictionNeonSleep {
-    async fn sleep(&self, duration: Duration) {
-        self.durations
-            .lock()
-            .expect("prediction Neon sleeps")
-            .push(duration);
-    }
-}
-
-#[async_trait]
-impl PredictionNeonPort for FakePredictionNeon {
-    async fn on_big_win(&self, event: PredictionBigWin) -> Result<(), String> {
-        self.events
-            .lock()
-            .expect("prediction Neon events")
-            .push(event);
-        Ok(())
-    }
 }
 
 impl crate::first_game_pool_worker::FirstGamePoolGuildSource for FakeMarketDiscord {
@@ -480,7 +435,7 @@ struct Fixture {
     command: Arc<FakeCommandDiscord>,
     market: Arc<FakeMarketDiscord>,
     discord: Arc<FakeDiscordTransport>,
-    neon: Arc<FakePredictionNeon>,
+    neon: Arc<NeonDesk>,
 }
 
 impl Fixture {
@@ -489,13 +444,14 @@ impl Fixture {
         let path = directory.path().join("cama.db");
         initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
             .expect("migrate temporary database");
+        let neon = quiet_neon(&path);
         Self {
             _directory: directory,
             path,
             command: Arc::new(FakeCommandDiscord::accepting_gamba()),
             market: Arc::new(FakeMarketDiscord::default()),
             discord: Arc::new(FakeDiscordTransport::default()),
-            neon: Arc::new(FakePredictionNeon::default()),
+            neon,
         }
     }
 
@@ -563,7 +519,7 @@ impl Fixture {
                 pets: PetEvolutionRepository::new(&self.path),
                 low_priority: LowPriorityRepository::new(&self.path),
                 config,
-                vanity_tax: Arc::new(FakeVanityTax),
+                vanity_tax: Arc::new(VanityTaxService::new(&self.path, 0.0)),
                 command_discord: self.command.clone(),
                 market_discord: self.market.clone(),
                 gamba_guilds: Arc::new(FakeGambaGuilds::default()),
@@ -806,7 +762,6 @@ fn registers_the_complete_python_predict_tree_and_persistent_component_prefix() 
         registry.component_routes()[0].custom_id_prefix,
         PREDICTION_COMPONENT_PREFIX
     );
-    assert!(!registry.global_command_sync_enabled());
 }
 
 #[tokio::test]
@@ -857,8 +812,8 @@ async fn create_persists_only_real_surface_ids_and_installs_exact_persistent_but
     // The creator and the player the question names keep their pings on a
     // trailing mention line; the readable text above it shows names.
     assert_eq!(
-        announcement.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([ADMIN as u64, TRADER as u64]))
+        announcement.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([ADMIN as u64, TRADER as u64]))
     );
     let (text, pings) = announcement
         .response
@@ -874,8 +829,8 @@ async fn create_persists_only_real_surface_ids_and_installs_exact_persistent_but
     assert!(announcement.response.embeds.is_empty());
     assert_eq!(thread_name, "Market #1: Will @Trader win this market?");
     assert_eq!(
-        market_message.allowed_mentions,
-        DiscordAllowedMentions::None
+        market_message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     assert_eq!(
         market_message.response.embeds[0].description.as_deref(),
@@ -1386,7 +1341,17 @@ async fn recreated_provider_rejects_stale_prediction_callbacks_without_duplicate
 
 #[tokio::test]
 async fn resolve_rollback_cancel_drive_durable_state_and_terminal_or_restored_components() {
-    let fixture = Fixture::migrated();
+    let mut fixture = Fixture::migrated();
+    fixture.neon = Arc::new(NeonDesk::new(
+        &fixture.path,
+        NeonConfig {
+            bigwin_min_payout: 100,
+            ..NeonConfig::default()
+        },
+        fixture.discord.clone(),
+        None,
+    ));
+    queue_neon_rolls(&fixture.neon, vec![0.0]).await;
     fixture.player(TRADER, 1_000);
     let prediction_id = fixture.market("Will the full lifecycle settle correctly?");
     PredictionRepository::new(&fixture.path)
@@ -1436,15 +1401,21 @@ async fn resolve_rollback_cancel_drive_durable_state_and_terminal_or_restored_co
         )
         .expect("read settled wallet");
     assert_eq!(settled_balance, 1_190);
-    assert_eq!(
-        *fixture.neon.events.lock().expect("prediction Neon events"),
-        [PredictionBigWin {
-            discord_id: TRADER,
-            guild_id: GUILD,
-            channel_id: COMMAND_CHANNEL,
-            payout: 200,
-        }]
-    );
+    let sent_to = |channel: i64| {
+        let channel = u64::try_from(channel).expect("positive channel ID");
+        fixture
+            .discord
+            .sends
+            .lock()
+            .expect("channel sends")
+            .iter()
+            .filter(|(channel_id, _)| *channel_id == channel)
+            .map(|(_, message)| message.response.content.clone())
+            .collect::<Vec<_>>()
+    };
+    let lines = sent_to(COMMAND_CHANNEL);
+    assert_eq!(lines.len(), 1, "one Neon line for the winner");
+    assert!(lines[0].contains("+200 JC"));
 
     {
         let edits = fixture.command.edits.lock().expect("command edits");
@@ -1463,10 +1434,7 @@ async fn resolve_rollback_cancel_drive_durable_state_and_terminal_or_restored_co
             .content
             .contains("resolved **YES**")
     );
-    assert_eq!(
-        fixture.discord.sends.lock().expect("gamba sends")[0].0,
-        u64::try_from(GAMBA_CHANNEL).expect("positive gamba ID")
-    );
+    assert_eq!(sent_to(GAMBA_CHANNEL).len(), 1);
 
     let rollback_responder = Arc::new(CapturingResponder::default());
     registry
@@ -1632,113 +1600,6 @@ async fn resolve_taxes_active_low_priority_profit_through_its_own_ledger_row() {
 }
 
 #[tokio::test]
-async fn production_prediction_neon_posts_real_media_and_deletes_after_exactly_sixty_seconds() {
-    let fixture = Fixture::migrated();
-    fixture.player(TRADER, 1_000);
-    let sleep = Arc::new(ImmediatePredictionNeonSleep::default());
-    let neon = ProductionPredictionNeonPort::with_test_ports(
-        PredictionNeonConfig {
-            bigwin_floor: 0.05,
-            bigwin_full_payout: 5_000,
-            bigwin_min_payout: 500,
-            cooldown_seconds: 60,
-            enabled: true,
-        },
-        fixture.discord.clone(),
-        Arc::new(FixedPredictionNeonRandom(true)),
-        sleep.clone(),
-    );
-
-    neon.on_big_win(PredictionBigWin {
-        discord_id: TRADER,
-        guild_id: GUILD,
-        channel_id: COMMAND_CHANNEL,
-        payout: 3_200,
-    })
-    .await
-    .expect("send production prediction Neon");
-    tokio::task::yield_now().await;
-
-    let sends = fixture.discord.sends.lock().expect("channel sends");
-    assert_eq!(sends.len(), 1);
-    assert_eq!(sends[0].0, u64::try_from(COMMAND_CHANNEL).unwrap());
-    assert_eq!(sends[0].1.response.attachments.len(), 1);
-    let attachment = &sends[0].1.response.attachments[0];
-    assert_eq!(attachment.filename, "jopat_terminal.gif");
-    let mut decoder = gif::DecodeOptions::new()
-        .read_info(Cursor::new(&attachment.bytes))
-        .expect("decode attached Neon GIF");
-    assert_eq!((decoder.width(), decoder.height()), (400, 300));
-    let mut durations = Vec::new();
-    while let Some(frame) = decoder.read_next_frame().expect("decode Neon frame") {
-        durations.push(u32::from(frame.delay) * 10);
-    }
-    assert_eq!(durations.len(), 40);
-    assert_eq!(durations.last(), Some(&60_000));
-    assert!(
-        sends[0]
-            .1
-            .response
-            .content
-            .starts_with("```ansi\n[LEDGER] +3,200 JC")
-    );
-    drop(sends);
-
-    assert_eq!(
-        *sleep.durations.lock().expect("prediction Neon sleeps"),
-        [Duration::from_secs(60)]
-    );
-    assert_eq!(
-        *fixture.discord.deletes.lock().expect("channel deletes"),
-        [(u64::try_from(COMMAND_CHANNEL).unwrap(), 1)]
-    );
-}
-
-#[tokio::test]
-async fn production_prediction_neon_preserves_threshold_chance_and_cooldown_gates() {
-    let fixture = Fixture::migrated();
-    fixture.player(TRADER, 1_000);
-    let neon = ProductionPredictionNeonPort::with_test_ports(
-        PredictionNeonConfig {
-            bigwin_floor: 0.05,
-            bigwin_full_payout: 5_000,
-            bigwin_min_payout: 500,
-            cooldown_seconds: 60,
-            enabled: true,
-        },
-        fixture.discord.clone(),
-        Arc::new(FixedPredictionNeonRandom(true)),
-        Arc::new(ImmediatePredictionNeonSleep::default()),
-    );
-    let base = PredictionBigWin {
-        discord_id: TRADER,
-        guild_id: GUILD,
-        channel_id: COMMAND_CHANNEL,
-        payout: 499,
-    };
-    neon.on_big_win(base).await.expect("below threshold no-op");
-    neon.on_big_win(PredictionBigWin {
-        payout: 500,
-        ..base
-    })
-    .await
-    .expect("threshold fires");
-    neon.on_big_win(PredictionBigWin {
-        payout: 5_000,
-        ..base
-    })
-    .await
-    .expect("cooldown no-op");
-    assert_eq!(
-        fixture.discord.sends.lock().expect("channel sends").len(),
-        1
-    );
-    assert!((neon.chance(0) - 0.05).abs() < f64::EPSILON);
-    assert!((neon.chance(5_000) - 0.95).abs() < f64::EPSILON);
-    assert!((neon.chance(50_000) - 0.95).abs() < f64::EPSILON);
-}
-
-#[tokio::test]
 async fn remaining_live_subcommands_and_position_button_preserve_python_visibility() {
     let fixture = Fixture::migrated();
     fixture.player(TRADER, 1_000);
@@ -1865,7 +1726,7 @@ async fn remaining_live_subcommands_and_position_button_preserve_python_visibili
     assert!(set_fair.followups[0].content.ends_with(" <@99>"));
     assert_eq!(
         set_fair.followups[0].allowed_mentions,
-        crate::registration::InteractionAllowedMentions::Users(vec![ADMIN as u64])
+        crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([ADMIN as u64]))
     );
 
     let force = Arc::new(CapturingResponder::default());
@@ -2180,7 +2041,7 @@ async fn market_announcements_name_admins_and_ping_participants_beside_their_nam
     );
     assert_eq!(
         settlement.allowed_mentions,
-        crate::registration::InteractionAllowedMentions::Users(vec![TRADER as u64])
+        crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([TRADER as u64]))
     );
 
     let rolled_back = run("rollback", vec![integer("prediction_id", prediction_id)]).await;
@@ -2211,55 +2072,7 @@ async fn market_announcements_name_admins_and_ping_participants_beside_their_nam
         }));
         assert_eq!(
             announcement.allowed_mentions,
-            crate::registration::InteractionAllowedMentions::Users(vec![ADMIN as u64])
+            crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([ADMIN as u64]))
         );
     }
-}
-
-#[tokio::test]
-async fn prediction_big_win_text_is_model_written_when_a_model_is_attached() {
-    let fixture = Fixture::migrated();
-    fixture.player(TRADER, 1_000);
-    let ai = crate::test_support::ScriptedAi::replying("[12:00:00.001] STATUS: OVERPAID");
-    let mut neon = ProductionPredictionNeonPort::with_test_ports(
-        PredictionNeonConfig {
-            bigwin_floor: 0.05,
-            bigwin_full_payout: 5_000,
-            bigwin_min_payout: 500,
-            cooldown_seconds: 60,
-            enabled: true,
-        },
-        fixture.discord.clone(),
-        Arc::new(FixedPredictionNeonRandom(true)),
-        Arc::new(ImmediatePredictionNeonSleep::default()),
-    );
-    neon.neon_llm = Some(NeonLlm::new(
-        ai.service(),
-        Arc::new(crate::player_context::ProductionPlayerContext::new(
-            &fixture.path,
-            Arc::new(DiscordIdPlayerNameResolver),
-        )),
-    ));
-
-    neon.on_big_win(PredictionBigWin {
-        discord_id: TRADER,
-        guild_id: GUILD,
-        channel_id: COMMAND_CHANNEL,
-        payout: 3_200,
-    })
-    .await
-    .expect("send prediction Neon");
-
-    let sends = fixture.discord.sends.lock().expect("channel sends");
-    assert_eq!(
-        sends[0].1.response.content,
-        ansi_block("[12:00:00.001] STATUS: OVERPAID")
-    );
-    assert_eq!(sends[0].1.response.attachments.len(), 1);
-    let requests = ai.requests();
-    assert!(
-        requests[0].messages[1]
-            .content
-            .contains("[LEDGER] +3,200 JC settled.")
-    );
 }

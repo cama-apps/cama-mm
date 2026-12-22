@@ -6,6 +6,127 @@ use super::*;
 const USER_ID: i64 = 10_001;
 const GUILD_ID: i64 = 123;
 
+const VALID_VOICES: [&str; 3] = ["cosmic_dread", "industrial_grim", "cryptic_folkloric"];
+
+#[derive(Default)]
+struct MemoryRepositoryState {
+    balances: BTreeMap<(i64, i64), i64>,
+    names: BTreeMap<(i64, i64), String>,
+    tunnels: BTreeMap<(i64, i64), TunnelFlavorState>,
+    memories: BTreeMap<(i64, i64), String>,
+    actions: Vec<DigAction>,
+}
+
+/// Keeps everything the flavor service reads and writes in memory.
+#[derive(Default)]
+struct MemoryDigFlavorRepository {
+    state: Mutex<MemoryRepositoryState>,
+}
+
+impl MemoryDigFlavorRepository {
+    fn register_player(&self, discord_id: i64, guild_id: i64, name: &str, balance: i64) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("memory repository is not poisoned");
+        state.balances.insert((discord_id, guild_id), balance);
+        state.names.insert((discord_id, guild_id), name.to_owned());
+    }
+
+    fn create_tunnel(&self, discord_id: i64, guild_id: i64, name: &str) {
+        self.state
+            .lock()
+            .expect("memory repository is not poisoned")
+            .tunnels
+            .insert(
+                (discord_id, guild_id),
+                TunnelFlavorState {
+                    tunnel_name: name.to_owned(),
+                    ..TunnelFlavorState::default()
+                },
+            );
+    }
+
+    fn balance(&self, discord_id: i64, guild_id: i64) -> i64 {
+        *self
+            .state
+            .lock()
+            .expect("memory repository is not poisoned")
+            .balances
+            .get(&(discord_id, guild_id))
+            .unwrap_or(&0)
+    }
+
+    fn dm_memory(&self, discord_id: i64, guild_id: i64) -> String {
+        self.state
+            .lock()
+            .expect("memory repository is not poisoned")
+            .memories
+            .get(&(discord_id, guild_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn write_dm_memory(&self, discord_id: i64, guild_id: i64, value: &str) {
+        let value = truncate_utf8_bytes(value, MEMORY_MAX_BYTES);
+        self.state
+            .lock()
+            .expect("memory repository is not poisoned")
+            .memories
+            .insert((discord_id, guild_id), value);
+    }
+}
+
+impl DigFlavorDataPort for MemoryDigFlavorRepository {
+    fn gather(&self, discord_id: i64, guild_id: i64) -> Result<GatheredFlavorData, String> {
+        let state = self.state.lock().map_err(|error| error.to_string())?;
+        let names = state
+            .names
+            .iter()
+            .filter(|((_, action_guild), _)| *action_guild == guild_id)
+            .map(|((id, _), name)| (*id, name.clone()))
+            .collect();
+        let social_actions = state
+            .actions
+            .iter()
+            .filter(|action| {
+                action.guild_id == guild_id
+                    && (action.actor_id == discord_id || action.target_id == Some(discord_id))
+                    && matches!(action.action_type.as_str(), "sabotage" | "help" | "cheer")
+            })
+            .cloned()
+            .collect();
+        let recent_actions = state
+            .actions
+            .iter()
+            .filter(|action| {
+                action.guild_id == guild_id
+                    && (action.actor_id == discord_id || action.target_id == Some(discord_id))
+            })
+            .cloned()
+            .collect();
+        Ok(GatheredFlavorData {
+            tunnel: state.tunnels.get(&(discord_id, guild_id)).cloned(),
+            balance: *state.balances.get(&(discord_id, guild_id)).unwrap_or(&0),
+            social_actions,
+            recent_actions,
+            player_rank: 0,
+            names,
+        })
+    }
+
+    fn add_balance(&self, discord_id: i64, guild_id: i64, delta: i64) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        *state.balances.entry((discord_id, guild_id)).or_default() += delta;
+        Ok(())
+    }
+
+    fn set_dm_memory(&self, discord_id: i64, guild_id: i64, value: &str) -> Result<(), String> {
+        self.write_dm_memory(discord_id, guild_id, value);
+        Ok(())
+    }
+}
+
 #[test]
 fn dig_flame_pool_is_non_empty() {
     assert!(!CATASTROPHIC_LINES.is_empty());
@@ -95,16 +216,6 @@ fn dig_npcs_triggers_are_non_blank() {
 }
 
 // tests/test_dig_npcs.py::TestRosterIntegrity::test_sample_lines_present_and_well_formed
-#[test]
-fn dig_npcs_sample_lines_are_present_and_well_formed() {
-    for npc in NPCS {
-        assert!(!npc.sample_lines().is_empty());
-        for line in npc.sample_lines() {
-            assert!(!line.trim().is_empty());
-        }
-    }
-}
-
 // tests/test_dig_npcs.py::TestRosterIntegrity::test_npc_is_frozen_dataclass
 #[test]
 fn dig_npcs_npc_is_an_immutable_copy_value() {
@@ -338,37 +449,24 @@ fn test_memory_update_truncated_to_byte_cap() {
 }
 
 #[test]
-fn test_under_cap_passes() {
+fn the_narration_tool_asks_for_every_field_the_validator_reads() {
+    let tool = narrate_dig_ai_tool_definition();
+    assert_eq!(tool.name, "narrate_dig");
+    assert_eq!(tool.required, ["narrative", "tone"]);
     assert_eq!(
-        validate_splash_narrative("Bob feels something missing."),
-        "Bob feels something missing."
-    );
-}
-
-#[test]
-fn test_truncates_over_cap() {
-    assert!(validate_splash_narrative(&"y".repeat(600)).chars().count() <= 200);
-}
-
-#[test]
-fn test_blank_returns_empty() {
-    assert_eq!(validate_splash_narrative("   "), "");
-}
-
-#[test]
-fn test_narrate_dig_tool_has_expected_shape() {
-    assert_eq!(NARRATE_DIG_TOOL.kind, "function");
-    assert_eq!(NARRATE_DIG_TOOL.name, "narrate_dig");
-    for field in NARRATE_DIG_PROPERTIES {
-        assert!(NARRATE_DIG_TOOL.properties.contains(&field));
-    }
-    assert_eq!(
-        NARRATE_DIG_TOOL
-            .required
+        tool.properties
             .iter()
-            .copied()
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["narrative", "tone"])
+            .map(|property| property.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "narrative",
+            "tone",
+            "callback_reference",
+            "picked_event_id",
+            "npc_appearance",
+            "flavor_bonus_pct",
+            "memory_update",
+        ]
     );
 }
 
@@ -1221,87 +1319,5 @@ fn test_flavor_writes_dm_memory() {
         repository
             .dm_memory(USER_ID, GUILD_ID)
             .contains("first threshold")
-    );
-}
-
-#[test]
-fn test_get_returns_empty_when_missing() {
-    assert_eq!(
-        MemoryDigFlavorRepository::default().dm_memory(99_999, GUILD_ID),
-        ""
-    );
-}
-
-#[test]
-fn test_set_then_get_round_trip() {
-    let repository = MemoryDigFlavorRepository::default();
-    repository.write_dm_memory(99_001, GUILD_ID, "Notable moment recorded.");
-    assert_eq!(
-        repository.dm_memory(99_001, GUILD_ID),
-        "Notable moment recorded."
-    );
-}
-
-#[test]
-fn test_overwrite_replaces_text() {
-    let repository = MemoryDigFlavorRepository::default();
-    repository.write_dm_memory(99_001, GUILD_ID, "First note.");
-    repository.write_dm_memory(99_001, GUILD_ID, "Second note.");
-    assert_eq!(repository.dm_memory(99_001, GUILD_ID), "Second note.");
-}
-
-#[test]
-fn test_2kb_truncation_byte_safe() {
-    let repository = MemoryDigFlavorRepository::default();
-    repository.write_dm_memory(99_001, GUILD_ID, &"🪨".repeat(5_000));
-    assert!(repository.dm_memory(99_001, GUILD_ID).len() <= MEMORY_MAX_BYTES);
-}
-
-#[test]
-fn test_per_guild_isolation() {
-    let repository = MemoryDigFlavorRepository::default();
-    repository.write_dm_memory(99_001, GUILD_ID, "guild A memory");
-    repository.write_dm_memory(99_001, 999, "guild B memory");
-    assert_eq!(repository.dm_memory(99_001, GUILD_ID), "guild A memory");
-    assert_eq!(repository.dm_memory(99_001, 999), "guild B memory");
-}
-
-#[test]
-fn test_empty_when_none_logged() {
-    assert!(
-        MemoryDigFlavorRepository::default()
-            .recent_social_actions(USER_ID, GUILD_ID)
-            .is_empty()
-    );
-}
-
-#[test]
-fn test_returns_only_social_actions() {
-    let repository = MemoryDigFlavorRepository::default();
-    repository.log_action(DigAction {
-        guild_id: GUILD_ID,
-        actor_id: USER_ID,
-        target_id: Some(10_002),
-        action_type: "sabotage".to_owned(),
-        depth_before: 50,
-        depth_after: 45,
-        jc_delta: -5,
-        ..DigAction::default()
-    });
-    repository.log_action(DigAction {
-        guild_id: GUILD_ID,
-        actor_id: USER_ID,
-        action_type: "dig".to_owned(),
-        depth_before: 48,
-        depth_after: 50,
-        ..DigAction::default()
-    });
-    assert_eq!(
-        repository
-            .recent_social_actions(USER_ID, GUILD_ID)
-            .into_iter()
-            .map(|action| action.action_type)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["sabotage".to_owned()])
     );
 }

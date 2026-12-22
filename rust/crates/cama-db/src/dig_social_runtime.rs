@@ -6,8 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
+    ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -382,14 +384,11 @@ impl DigSocialRuntimeRepository {
 
         let mut helper_deductions = ProfitDeductions::default();
         if settlement.helper_reward > 0 {
-            set_ledger_context(
-                &transaction,
-                expected.helper_key.discord_id,
-                "help",
-                expected.target_key.discord_id,
-                "dig help reward",
-                settlement.detail_json,
-            )?;
+            LedgerContext::new("dig", "dig help reward")
+                .actor(expected.helper_key.discord_id)
+                .related("help", expected.target_key.discord_id)
+                .metadata(settlement.detail_json)
+                .set(&transaction)?;
             let updated = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -401,7 +400,7 @@ impl DigSocialRuntimeRepository {
                     expected.helper_key.guild_id,
                 ],
             );
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if updated? != 1 {
                 transaction.rollback()?;
                 return Ok(DigHelpSettlementOutcome::MissingHelperPlayer);
@@ -412,12 +411,8 @@ impl DigSocialRuntimeRepository {
                 expected.helper_key.discord_id,
                 settlement.helper_reward,
                 policy,
-                &DeductionLedgerContext {
-                    source: "dig",
-                    related_type: Some("help"),
-                    related_id: Some(expected.target_key.discord_id),
-                    reason: "dig help reward",
-                },
+                &LedgerContext::new("dig", "dig help reward")
+                    .related("help", expected.target_key.discord_id),
             )?
             else {
                 transaction.rollback()?;
@@ -482,14 +477,11 @@ impl DigSocialRuntimeRepository {
         }
         let mut deductions = ProfitDeductions::default();
         if amount > 0 {
-            set_ledger_context(
-                &transaction,
-                helper_id,
-                "mentor_bonus",
-                helper_id,
-                "dig mentor target bonus",
-                detail_json,
-            )?;
+            LedgerContext::new("dig", "dig mentor target bonus")
+                .actor(helper_id)
+                .related("mentor_bonus", helper_id)
+                .metadata(detail_json)
+                .set(&transaction)?;
             let result = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -497,7 +489,7 @@ impl DigSocialRuntimeRepository {
                  WHERE discord_id=?2 AND guild_id=?3",
                 params![amount, target_id, guild_id],
             );
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             result?;
             let Some(withheld) = withhold_profit_deductions(
                 &transaction,
@@ -505,12 +497,8 @@ impl DigSocialRuntimeRepository {
                 target_id,
                 amount,
                 policy,
-                &DeductionLedgerContext {
-                    source: "dig",
-                    related_type: Some("mentor_bonus"),
-                    related_id: Some(helper_id),
-                    reason: "dig mentor target bonus",
-                },
+                &LedgerContext::new("dig", "dig mentor target bonus")
+                    .related("mentor_bonus", helper_id),
             )?
             else {
                 transaction.rollback()?;
@@ -613,14 +601,11 @@ impl DigSocialRuntimeRepository {
         }
 
         if settlement.actor_jc_cost > 0 {
-            set_ledger_context(
-                &transaction,
-                expected.actor_key.discord_id,
-                settlement.action_type,
-                expected.target_key.discord_id,
-                "dig sabotage cost",
-                settlement.detail_json,
-            )?;
+            LedgerContext::new("dig", "dig sabotage cost")
+                .actor(expected.actor_key.discord_id)
+                .related(settlement.action_type, expected.target_key.discord_id)
+                .metadata(settlement.detail_json)
+                .set(&transaction)?;
             let result = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
@@ -635,7 +620,7 @@ impl DigSocialRuntimeRepository {
             if result != 1 {
                 return Ok(DigSabotageSettlementOutcome::MissingActorPlayer);
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         if fail_after_actor_debit {
             return Err(DigSocialRuntimeRepositoryError::InjectedFailure);
@@ -643,14 +628,11 @@ impl DigSocialRuntimeRepository {
         let mut target_deductions = ProfitDeductions::default();
         let mut target_credit = 0;
         if settlement.target_jc_credit > 0 {
-            set_ledger_context(
-                &transaction,
-                expected.actor_key.discord_id,
-                settlement.action_type,
-                expected.target_key.discord_id,
-                "dig sabotage target credit",
-                settlement.detail_json,
-            )?;
+            LedgerContext::new("dig", "dig sabotage target credit")
+                .actor(expected.actor_key.discord_id)
+                .related(settlement.action_type, expected.target_key.discord_id)
+                .metadata(settlement.detail_json)
+                .set(&transaction)?;
             let result = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -662,7 +644,7 @@ impl DigSocialRuntimeRepository {
                     expected.target_key.guild_id
                 ],
             );
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             // A target without a player row receives nothing, so there is
             // nothing to withhold from either.
             if result? == 1 {
@@ -673,12 +655,8 @@ impl DigSocialRuntimeRepository {
                     expected.target_key.discord_id,
                     settlement.target_jc_credit,
                     policy,
-                    &DeductionLedgerContext {
-                        source: "dig",
-                        related_type: Some(settlement.action_type),
-                        related_id: Some(expected.actor_key.discord_id),
-                        reason: "dig sabotage target credit",
-                    },
+                    &LedgerContext::new("dig", "dig sabotage target credit")
+                        .related(settlement.action_type, expected.actor_key.discord_id),
                 )?
                 else {
                     transaction.rollback()?;
@@ -688,20 +666,17 @@ impl DigSocialRuntimeRepository {
             }
         }
         if settlement.actor_jc_cost > target_credit {
-            set_ledger_context(
-                &transaction,
-                expected.actor_key.discord_id,
-                settlement.action_type,
-                expected.target_key.discord_id,
-                "dig sabotage cost",
-                settlement.detail_json,
-            )?;
-            cama_db_core::credit_nonprofit(
+            LedgerContext::new("dig", "dig sabotage cost")
+                .actor(expected.actor_key.discord_id)
+                .related(settlement.action_type, expected.target_key.discord_id)
+                .metadata(settlement.detail_json)
+                .set(&transaction)?;
+            balances::credit_nonprofit(
                 &transaction,
                 expected.actor_key.guild_id,
                 settlement.actor_jc_cost - target_credit,
             )?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         if settlement.target_depth_delta != 0 {
             transaction.execute(
@@ -832,14 +807,11 @@ impl DigSocialRuntimeRepository {
         }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_ledger_context(
-            &transaction,
-            settlement.target_id,
-            "vendetta_reflect",
-            settlement.target_id,
-            "dig vendetta reflect debit",
-            settlement.reflect_detail_json,
-        )?;
+        LedgerContext::new("dig", "dig vendetta reflect debit")
+            .actor(settlement.target_id)
+            .related("vendetta_reflect", settlement.target_id)
+            .metadata(settlement.reflect_detail_json)
+            .set(&transaction)?;
         // The balance floor is what makes a broke attacker reflect nothing
         // instead of going negative.
         let debited = transaction.execute(
@@ -850,7 +822,7 @@ impl DigSocialRuntimeRepository {
                AND COALESCE(jopacoin_balance,0)>=?1",
             params![settlement.reflect, settlement.actor_id, settlement.guild_id],
         );
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         let reflected = if debited? == 1 { settlement.reflect } else { 0 };
         if fail_after_reflect_debit {
             // Dropping the transaction unread rolls the debit back.
@@ -861,14 +833,11 @@ impl DigSocialRuntimeRepository {
             guild_id: settlement.guild_id,
         };
         let bonus_credited = if settlement.bonus > 0 && player_exists(&transaction, target_key)? {
-            set_ledger_context(
-                &transaction,
-                settlement.actor_id,
-                "vendetta_reflect",
-                settlement.actor_id,
-                "dig vendetta reflect bonus",
-                settlement.bonus_detail_json,
-            )?;
+            LedgerContext::new("dig", "dig vendetta reflect bonus")
+                .actor(settlement.actor_id)
+                .related("vendetta_reflect", settlement.actor_id)
+                .metadata(settlement.bonus_detail_json)
+                .set(&transaction)?;
             let credited = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -876,7 +845,7 @@ impl DigSocialRuntimeRepository {
                  WHERE discord_id=?2 AND guild_id=?3",
                 params![settlement.bonus, settlement.target_id, settlement.guild_id],
             );
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if credited? == 1 { settlement.bonus } else { 0 }
         } else {
             0
@@ -888,20 +857,17 @@ impl DigSocialRuntimeRepository {
         })
         .to_string();
         if reflected > bonus_credited {
-            set_ledger_context(
-                &transaction,
-                settlement.target_id,
-                "vendetta_reflect",
-                settlement.target_id,
-                "dig vendetta reflect debit",
-                settlement.reflect_detail_json,
-            )?;
-            cama_db_core::credit_nonprofit(
+            LedgerContext::new("dig", "dig vendetta reflect debit")
+                .actor(settlement.target_id)
+                .related("vendetta_reflect", settlement.target_id)
+                .metadata(settlement.reflect_detail_json)
+                .set(&transaction)?;
+            balances::credit_nonprofit(
                 &transaction,
                 settlement.guild_id,
                 reflected - bonus_credited,
             )?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         transaction.execute(
             "INSERT INTO dig_actions
@@ -944,14 +910,11 @@ impl DigSocialRuntimeRepository {
             return Ok(None);
         }
         if credit.amount > 0 {
-            set_ledger_context(
-                &transaction,
-                credit.actor_id,
-                credit.related_type,
-                credit.actor_id,
-                credit.reason,
-                credit.detail_json,
-            )?;
+            LedgerContext::new("dig", credit.reason)
+                .actor(credit.actor_id)
+                .related(credit.related_type, credit.actor_id)
+                .metadata(credit.detail_json)
+                .set(&transaction)?;
             let result = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -959,7 +922,7 @@ impl DigSocialRuntimeRepository {
                  WHERE discord_id=?2 AND guild_id=?3",
                 params![credit.amount, credit.recipient_id, credit.guild_id],
             );
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             result?;
         }
         let balance = player_balance(&transaction, key)?;
@@ -1231,40 +1194,7 @@ fn player_balance(
     transaction: &Transaction<'_>,
     key: DigSocialKey,
 ) -> Result<Option<i64>, rusqlite::Error> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![key.discord_id, key.guild_id],
-            |row| row.get(0),
-        )
-        .optional()
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    related_type: &str,
-    related_id: i64,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-            (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,'dig',?1,?2,?3,?4,?5)
-         ON CONFLICT(id) DO UPDATE SET
-            source=excluded.source,actor_id=excluded.actor_id,
-            related_type=excluded.related_type,related_id=excluded.related_id,
-            reason=excluded.reason,metadata=excluded.metadata",
-        params![actor_id, related_type, related_id, reason, metadata],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
-    Ok(())
+    balances::player_balance(transaction, key.discord_id, key.guild_id)
 }
 
 #[cfg(test)]

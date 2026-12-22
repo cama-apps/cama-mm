@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
 use crate::discord_transport::GuildPlayerNameDirectory;
+use crate::neon::test_desk::quiet_neon;
 use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
 use crate::test_support::initialize_test_database as initialize_or_migrate;
 
@@ -20,7 +21,6 @@ struct Fixture {
     _directory: TempDir,
     path: std::path::PathBuf,
     provider: ShopRegistrationProvider,
-    discord: Arc<RecordingDiscord>,
 }
 
 impl Fixture {
@@ -28,16 +28,17 @@ impl Fixture {
         let directory = tempfile::tempdir().expect("temporary Shop provider directory");
         let path = directory.path().join("cama.db");
         initialize_or_migrate(&path).expect("migrate Shop provider database");
-        let discord = Arc::new(RecordingDiscord::default());
-        let port: Arc<dyn ShopDiscordPort> = discord.clone();
-        let provider = ShopRegistrationProvider::new(&path, &config(), port, None)
-            .expect("construct Shop provider");
+        let provider = shop_provider(&path);
         Self {
             _directory: directory,
             path,
             provider,
-            discord,
         }
+    }
+
+    /// Another provider over the same database, as after a restart.
+    fn restart(&self) -> ShopRegistrationProvider {
+        shop_provider(&self.path)
     }
 
     fn connection(&self) -> Connection {
@@ -73,10 +74,18 @@ impl Fixture {
     }
 }
 
-#[derive(Default)]
-struct RecordingDiscord {
-    temporary: Mutex<Vec<(i64, InteractionResponse, Duration)>>,
+fn shop_provider(path: &Path) -> ShopRegistrationProvider {
+    ShopRegistrationProvider::new(
+        path,
+        &config(),
+        Arc::new(FakeShopDiscord),
+        None,
+        quiet_neon(path),
+    )
+    .expect("construct Shop provider")
 }
+
+struct FakeShopDiscord;
 
 struct StaticPlayerNames;
 
@@ -107,39 +116,16 @@ impl FlavorAiPort for CapturingFlavorAi {
             .push(input.clone());
         Ok(Some("rendered flavor".to_owned()))
     }
-
-    fn complete_insight(
-        &self,
-        _prompt: &str,
-        _system_prompt: &str,
-        _feature: &str,
-    ) -> Result<Option<String>, String> {
-        Ok(None)
-    }
 }
 
 #[async_trait]
-impl ShopDiscordPort for RecordingDiscord {
+impl ShopDiscordPort for FakeShopDiscord {
     async fn shop_user_avatar_url(
         &self,
         _guild_id: i64,
         user_id: i64,
     ) -> Result<Option<String>, String> {
         Ok(Some(format!("https://example.test/{user_id}.png")))
-    }
-
-    async fn shop_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String> {
-        self.temporary.lock().expect("temporary messages").push((
-            channel_id,
-            response,
-            delete_after,
-        ));
-        Ok(())
     }
 }
 
@@ -277,9 +263,6 @@ fn runtime_config() -> ShopRuntimeConfig {
         double_or_nothing_cost: 500,
         double_or_nothing_cooldown: 60,
         recalibrate_cost: 600,
-        recalibration_cooldown: 86_400,
-        recalibration_initial_rd: 350.0,
-        recalibration_initial_volatility: 0.06,
         soft_avoid_cost: 700,
         package_deal_base_cost: 800,
         package_deal_rating_divisor: 100.0,
@@ -395,17 +378,10 @@ fn targeted_flex_comparison_and_cherry_pick_match_python_truthiness_rules() {
 
 #[test]
 fn mana_schema_preserves_all_fifteen_fixed_choices() {
-    let choices = mana_choices();
-    let values = choices
-        .iter()
-        .map(|choice| match choice {
-            CommandOptionChoice::String { value, .. } => value.as_str(),
-            _ => panic!("mana choice must be a string"),
-        })
-        .collect::<Vec<_>>();
+    let values = MANA_ITEM_CHOICES.map(|(_, value)| value);
     assert_eq!(
         values,
-        vec![
+        [
             "pyroclasm",
             "dynamite_cache",
             "wildfire",
@@ -471,17 +447,9 @@ async fn paid_ping_defers_before_debit_and_mentions_only_configured_target() {
     );
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![555])
+        InteractionAllowedMentions::Users(BTreeSet::from([555]))
     );
     assert_eq!(balance(&fixture), 90);
-    assert!(
-        fixture
-            .discord
-            .temporary
-            .lock()
-            .expect("temporary")
-            .is_empty()
-    );
 }
 
 #[tokio::test]
@@ -497,7 +465,7 @@ async fn autocomplete_filters_catalog_without_waiting_on_recalibration_state() {
             params![
                 i64::try_from(BUYER).unwrap(),
                 i64::try_from(GUILD).unwrap(),
-                unix_timestamp().unwrap()
+                unix_now()
             ],
         )
         .expect("seed recalibration cooldown");
@@ -588,7 +556,7 @@ async fn targeted_announcement_preserves_python_stats_media_mentions_and_restart
     assert_eq!(followup.content, format!("<@{TARGET}>"));
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![TARGET])
+        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
     );
     let embed = &followup.embeds[0];
     assert_eq!(embed.title.as_deref(), Some("WEALTH ANNOUNCEMENT"));
@@ -611,9 +579,7 @@ async fn targeted_announcement_preserves_python_stats_media_mentions_and_restart
             .unwrap(),
         expected
     );
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let restarted = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("restart Shop provider on the same database");
+    let restarted = fixture.restart();
     assert_eq!(
         restarted
             .handler
@@ -630,8 +596,7 @@ async fn targeted_announcement_preserves_python_stats_media_mentions_and_restart
 async fn failed_mana_effect_refunds_debit_releases_daily_slot_and_keeps_public_copy() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 100);
-    let today =
-        pacific_mana_day(unix_timestamp().expect("current timestamp")).expect("Pacific mana day");
+    let today = mana_day_label_at(unix_now());
     fixture
         .connection()
         .execute(
@@ -667,7 +632,7 @@ async fn failed_mana_effect_refunds_debit_releases_daily_slot_and_keeps_public_c
     assert!(!followup.ephemeral);
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![404])
+        InteractionAllowedMentions::Users(BTreeSet::from([404]))
     );
     let connection = fixture.connection();
     assert_eq!(
@@ -706,7 +671,7 @@ async fn failed_mana_effect_refunds_debit_releases_daily_slot_and_keeps_public_c
 async fn failed_ultimate_with_conduit_does_not_keep_a_rebate() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 100);
-    let today = pacific_mana_day(unix_timestamp().unwrap()).unwrap();
+    let today = mana_day_label_at(unix_now());
     let connection = fixture.connection();
     connection
         .execute(
@@ -770,7 +735,7 @@ async fn failed_ultimate_with_conduit_does_not_keep_a_rebate() {
 async fn purchases_defer_before_any_player_lookup_or_debit() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 1_000);
-    let today = pacific_mana_day(unix_timestamp().unwrap()).unwrap();
+    let today = mana_day_label_at(unix_now());
     fixture
         .connection()
         .execute(
@@ -792,9 +757,7 @@ async fn purchases_defer_before_any_player_lookup_or_debit() {
     // A fresh provider per purchase keeps the per-user shop rate limit out
     // of the way.
     let fresh_registry = || {
-        let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-        let provider = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-            .expect("Shop provider");
+        let provider = fixture.restart();
         let mut builder = RegistryBuilder::default();
         builder
             .add_provider(&provider)
@@ -861,7 +824,7 @@ async fn purchases_defer_before_any_player_lookup_or_debit() {
 async fn successful_mana_effect_is_completed_before_delivery_failure() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 100);
-    let today = pacific_mana_day(unix_timestamp().unwrap()).unwrap();
+    let today = mana_day_label_at(unix_now());
     let connection = fixture.connection();
     connection
         .execute(
@@ -921,8 +884,8 @@ async fn blood_pact_purchase_copy_advertises_an_uncapped_skim() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 10_000);
     fixture.player(TARGET, 1_000);
-    let now = unix_timestamp().expect("current timestamp");
-    let today = pacific_mana_day(now).expect("Pacific mana day");
+    let now = unix_now();
+    let today = mana_day_label_at(now);
     let connection = fixture.connection();
     connection
         .execute(
@@ -933,7 +896,7 @@ async fn blood_pact_purchase_copy_advertises_an_uncapped_skim() {
             params![
                 i64::try_from(BUYER).unwrap(),
                 i64::try_from(GUILD).unwrap(),
-                land_for_color("Black"),
+                "Swamp",
                 today
             ],
         )
@@ -967,7 +930,7 @@ async fn blood_pact_purchase_copy_advertises_an_uncapped_skim() {
     assert!(!followup.content.contains(&format!("<@{BUYER}>")));
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![TARGET])
+        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
     );
     assert!(
         followup.content.contains("with no cap"),
@@ -991,14 +954,14 @@ async fn mana_burn_spells_split_only_actual_losses_with_the_reserve_once() {
             fixture.player(id, 1_000);
         }
         let db = fixture.connection();
-        let now = unix_timestamp().unwrap();
+        let now = unix_now();
         db.execute(
             "INSERT INTO player_mana(discord_id,guild_id,current_land,assigned_date,consumed_today)
              VALUES(?1,?2,'Mountain',?3,0)",
             params![
                 i64::try_from(BUYER).unwrap(),
                 guild_id,
-                pacific_mana_day(now).unwrap()
+                mana_day_label_at(now)
             ],
         )
         .unwrap();
@@ -1066,9 +1029,9 @@ async fn all_fifteen_mana_items_complete_durably_and_reject_replay_after_restart
         fixture.player(BUYER, 10_000);
         fixture.player(TARGET, 1_000);
         fixture.player(303, 1_000);
-        let now = unix_timestamp().expect("current timestamp");
-        let today = pacific_mana_day(now).expect("Pacific mana day");
-        let land = land_for_color(spec.color);
+        let now = unix_now();
+        let today = mana_day_label_at(now);
+        let land = spec.land.name();
         let connection = fixture.connection();
         connection
             .execute(
@@ -1185,9 +1148,7 @@ async fn all_fifteen_mana_items_complete_durably_and_reject_replay_after_restart
         );
         drop(connection);
 
-        let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-        let restarted = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-            .expect("restart Shop provider");
+        let restarted = fixture.restart();
         let mut builder = RegistryBuilder::default();
         builder
             .add_provider(&restarted)
@@ -1294,9 +1255,7 @@ async fn all_simple_products_debit_once_deliver_publicly_and_survive_restart() {
             .unwrap(),
         expected_balance
     );
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let restarted = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("restart Shop provider");
+    let restarted = fixture.restart();
     assert_eq!(
         restarted
             .handler
@@ -1376,9 +1335,7 @@ async fn double_or_nothing_settles_once_and_restart_enforces_cooldown() {
         1
     );
 
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let restarted = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("restart Shop provider");
+    let restarted = fixture.restart();
     let mut builder = RegistryBuilder::default();
     builder
         .add_provider(&restarted)
@@ -1449,9 +1406,7 @@ async fn avoid_and_package_purchases_are_private_listable_and_restart_durable() 
         );
     }
 
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let restarted = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("restart Shop provider");
+    let restarted = fixture.restart();
     let mut builder = RegistryBuilder::default();
     builder
         .add_provider(&restarted)
@@ -1492,9 +1447,8 @@ async fn soft_avoid_renders_server_nickname_instead_of_interaction_display_name(
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 100_000);
     fixture.player(TARGET, 100_000);
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let provider = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("construct Shop provider")
+    let provider = fixture
+        .restart()
         .with_player_names(Arc::new(StaticPlayerNames));
     let projected = provider
         .handler
@@ -1962,7 +1916,7 @@ async fn recalibration_debit_and_uncertainty_reset_are_atomic_and_restart_durabl
             params![i64::try_from(BUYER).unwrap(), i64::try_from(GUILD).unwrap()],
         )
         .expect("seed recalibration rating");
-    let today = pacific_mana_day(fixture.provider.handler.clock.now().unwrap()).unwrap();
+    let today = mana_day_label_at(unix_now());
     fixture
         .connection()
         .execute(
@@ -2038,12 +1992,10 @@ async fn recalibration_debit_and_uncertainty_reset_are_atomic_and_restart_durabl
         |r| Ok((r.get(0)?, r.get(1)?)),
     ).unwrap();
     assert_eq!(charge, (1, -discounted_cost));
-    assert_eq!(rd, fixture.provider.handler.config.recalibration_initial_rd);
+    assert_eq!(rd, 250.0);
     drop(connection);
 
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let restarted = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("restart Shop provider");
+    let restarted = fixture.restart();
     let mut builder = RegistryBuilder::default();
     builder
         .add_provider(&restarted)
@@ -2151,8 +2103,7 @@ async fn insight_on_a_player_without_a_tunnel_names_and_pings_the_target() {
     let fixture = Fixture::migrated();
     fixture.player(BUYER, 10_000);
     fixture.player(TARGET, 1_000);
-    let today =
-        pacific_mana_day(unix_timestamp().expect("current timestamp")).expect("Pacific mana day");
+    let today = mana_day_label_at(unix_now());
     fixture
         .connection()
         .execute(
@@ -2195,85 +2146,6 @@ async fn insight_on_a_player_without_a_tunnel_names_and_pings_the_target() {
     assert!(followup.embeds.is_empty());
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![TARGET])
-    );
-}
-
-fn neon_context() -> CommandContext {
-    CommandContext {
-        interaction_id: 31_000,
-        user_id: i64::try_from(BUYER).unwrap(),
-        user_display_name: "Global Buyer".to_owned(),
-        guild_id: i64::try_from(GUILD).unwrap(),
-        channel_id: Some(9),
-        member_permissions: None,
-        subcommand: "buy".to_owned(),
-        options: Vec::new(),
-        rendered_user_names: BTreeMap::new(),
-    }
-}
-
-fn shop_neon_template() -> NeonResult {
-    NeonResult::text(
-        1,
-        cama_app::neon_degen::ansi_block("[COIN] Client: Buyer Display\nAt risk: 500 JC"),
-    )
-}
-
-#[tokio::test]
-async fn shop_neon_text_is_model_written_and_falls_back_to_the_template() {
-    let fixture = Fixture::migrated();
-    fixture.player(BUYER, 100_000);
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let ai = crate::test_support::ScriptedAi::replying("[10:00:00.001] STATUS: DOUBLED");
-    let provider =
-        ShopRegistrationProvider::new(&fixture.path, &config(), port, Some(ai.service()))
-            .expect("construct Shop provider")
-            .with_player_names(Arc::new(StaticPlayerNames));
-    provider
-        .handler
-        .send_neon(&neon_context(), 9, shop_neon_template())
-        .await;
-
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let failing = crate::test_support::ScriptedAi::failing();
-    let provider =
-        ShopRegistrationProvider::new(&fixture.path, &config(), port, Some(failing.service()))
-            .expect("construct Shop provider");
-    provider
-        .handler
-        .send_neon(&neon_context(), 9, shop_neon_template())
-        .await;
-
-    let port: Arc<dyn ShopDiscordPort> = fixture.discord.clone();
-    let provider = ShopRegistrationProvider::new(&fixture.path, &config(), port, None)
-        .expect("construct Shop provider");
-    provider
-        .handler
-        .send_neon(&neon_context(), 9, shop_neon_template())
-        .await;
-
-    let sent = fixture
-        .discord
-        .temporary
-        .lock()
-        .expect("temporary messages");
-    let contents = sent
-        .iter()
-        .map(|(_, response, _)| response.content.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        contents,
-        [
-            cama_app::neon_degen::ansi_block("[10:00:00.001] STATUS: DOUBLED"),
-            shop_neon_template().text_block.unwrap(),
-            shop_neon_template().text_block.unwrap(),
-        ]
-    );
-    let requests = ai.requests();
-    let prompt = &requests[0].messages[1].content;
-    assert!(
-        prompt.contains("At risk: 500 JC") && prompt.contains("username: Buyer Display"),
-        "{prompt}"
+        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
     );
 }

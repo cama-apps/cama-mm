@@ -6,9 +6,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::LedgerContext;
+use cama_domain::clock::unix_now;
 use cama_domain::disbursement::{
     DistributionMethod, PlayerSnapshot, calculate_method_distributions,
 };
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use thiserror::Error;
@@ -106,8 +110,6 @@ pub enum DisbursementRepositoryError {
     InsufficientFunds { available: i64, minimum: i64 },
     #[error("disbursement amount arithmetic overflowed")]
     AmountOverflow,
-    #[error("Disbursement aborted: recipient {0} is not registered")]
-    MissingRecipient(i64),
     #[error("Insufficient funds in nonprofit. Available: {available}, needed: {needed}")]
     InsufficientDistributionFunds { available: i64, needed: i64 },
     #[error(transparent)]
@@ -129,14 +131,6 @@ impl DisbursementRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -146,7 +140,7 @@ impl DisbursementRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<DisbursementProposal>, DisbursementRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         read_active_proposal(&connection, guild_id)
     }
 
@@ -191,7 +185,7 @@ impl DisbursementRepository {
         proposal_id: i64,
         minimum_fund: i64,
     ) -> Result<DisbursementProposal, DisbursementRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if transaction
@@ -221,7 +215,7 @@ impl DisbursementRepository {
             ),
             None => proposal_id,
         };
-        let available = nonprofit_total(&transaction, guild_id)?;
+        let available = balances::nonprofit_total(&transaction, guild_id)?;
         let minimum_fund = minimum_fund.max(MINIMUM_PROPOSAL_BALANCE);
         if available < minimum_fund {
             return Err(DisbursementRepositoryError::InsufficientFunds {
@@ -231,12 +225,13 @@ impl DisbursementRepository {
         }
         let quorum_required = active_quorum(&transaction, guild_id)?;
         let fund_amount = (i128::from(available) * 90 / 100) as i64;
-        with_ledger_context(
-            &transaction,
+        proposal_ledger(
             proposal_id,
             "Jopacoin Reserve funds locked for allocation vote",
-            || set_nonprofit_total(&transaction, guild_id, available - fund_amount),
-        )?;
+        )
+        .during(&transaction, || {
+            balances::set_nonprofit_total(&transaction, guild_id, available - fund_amount)
+        })?;
         // `guild_id` is the table primary key, so a completed or reset row still
         // occupies the slot. Drop it only after confirming there is no active vote.
         transaction.execute(
@@ -295,7 +290,7 @@ impl DisbursementRepository {
         method: &str,
     ) -> Result<DisbursementProposal, DisbursementRepositoryError> {
         validate_method(method)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_id: i64 = transaction
@@ -309,7 +304,7 @@ impl DisbursementRepository {
         if active_id != proposal_id {
             return Err(DisbursementRepositoryError::StaleProposal);
         }
-        let now = unix_seconds();
+        let now = unix_now();
         transaction.execute(
             "INSERT INTO disburse_votes(guild_id, proposal_id, discord_id, vote_method, voted_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -330,7 +325,7 @@ impl DisbursementRepository {
     {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let Some(proposal) = read_active_proposal(&transaction, guild_id)? else {
             return Ok(None);
         };
@@ -372,7 +367,7 @@ impl DisbursementRepository {
         outcome: &str,
         expected: Option<(i64, bool)>,
     ) -> Result<bool, DisbursementRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some((proposal_id, fund_amount)) = transaction
@@ -407,18 +402,16 @@ impl DisbursementRepository {
             params![guild_id, proposal_id],
         )?;
         if fund_amount > 0 {
-            with_ledger_context(
+            proposal_ledger(proposal_id, "cancelled proposal funds returned to reserve").during(
                 &transaction,
-                proposal_id,
-                "cancelled proposal funds returned to reserve",
                 || {
-                    let current = nonprofit_total(&transaction, guild_id)?;
+                    let current = balances::nonprofit_total(&transaction, guild_id)?;
                     let updated = current.checked_add(fund_amount).ok_or(
                         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                             "fund overflow",
                         ))),
                     )?;
-                    set_nonprofit_total(&transaction, guild_id, updated)
+                    balances::set_nonprofit_total(&transaction, guild_id, updated)
                 },
             )?;
         }
@@ -438,7 +431,7 @@ impl DisbursementRepository {
                 method.to_owned(),
             ));
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected_proposal_id = proposal_id;
@@ -478,7 +471,7 @@ impl DisbursementRepository {
             "INSERT INTO disburse_history
                  (guild_id, disbursed_at, total_amount, method, recipient_count, recipients)
              VALUES (?1, ?2, ?3, ?4, 0, '[]')",
-            params![guild_id, unix_seconds(), amount, method],
+            params![guild_id, unix_now(), amount, method],
         )?;
         transaction.commit()?;
         Ok(amount)
@@ -505,7 +498,7 @@ impl DisbursementRepository {
                 )
             })
             .ok_or_else(|| DisbursementRepositoryError::InvalidMethod(method.to_owned()))?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let proposal =
@@ -535,40 +528,32 @@ impl DisbursementRepository {
             params![guild_id, proposal_id],
         )?;
         if fund_amount > 0 {
-            with_ledger_context(
+            proposal_ledger(proposal_id, "Jopacoin Reserve proposal funds returned").during(
                 &transaction,
-                proposal_id,
-                "Jopacoin Reserve proposal funds returned",
                 || {
-                    let current = nonprofit_total(&transaction, guild_id)?;
+                    let current = balances::nonprofit_total(&transaction, guild_id)?;
                     let updated = current.checked_add(fund_amount).ok_or(
                         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                             "fund overflow",
                         ))),
                     )?;
-                    set_nonprofit_total(&transaction, guild_id, updated)
+                    balances::set_nonprofit_total(&transaction, guild_id, updated)
                 },
             )?;
         }
         if total > 0 {
-            let available = nonprofit_total(&transaction, guild_id)?;
+            let available = balances::nonprofit_total(&transaction, guild_id)?;
             if available < total {
                 return Err(DisbursementRepositoryError::InsufficientDistributionFunds {
                     available,
                     needed: total,
                 });
             }
-            with_ledger_context(
-                &transaction,
-                proposal_id,
-                "Jopacoin Reserve disbursement debit",
-                || set_nonprofit_total(&transaction, guild_id, available - total),
-            )?;
-            with_ledger_context(
-                &transaction,
-                proposal_id,
-                "Jopacoin Reserve disbursement payout",
-                || {
+            proposal_ledger(proposal_id, "Jopacoin Reserve disbursement debit")
+                .during(&transaction, || {
+                    balances::set_nonprofit_total(&transaction, guild_id, available - total)
+                })?;
+            proposal_ledger(proposal_id, "Jopacoin Reserve disbursement payout").during(&transaction, || {
                     for (discord_id, amount) in &distributions {
                         let changed = transaction.execute(
                             "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -581,8 +566,7 @@ impl DisbursementRepository {
                         }
                     }
                     Ok(())
-                },
-            )?;
+                })?;
         }
         if !distributions.is_empty() {
             transaction.execute(
@@ -591,7 +575,7 @@ impl DisbursementRepository {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     guild_id,
-                    unix_seconds(),
+                    unix_now(),
                     total,
                     method,
                     i64::try_from(distributions.len()).unwrap_or(i64::MAX),
@@ -611,7 +595,7 @@ impl DisbursementRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<DisbursementHistory>, DisbursementRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let Some(row) = connection
             .query_row(
                 "SELECT id, guild_id, disbursed_at, total_amount, method,
@@ -778,56 +762,10 @@ fn validate_method(method: &str) -> Result<(), DisbursementRepositoryError> {
         .ok_or_else(|| DisbursementRepositoryError::InvalidMethod(method.to_owned()))
 }
 
-fn nonprofit_total(transaction: &Transaction<'_>, guild_id: i64) -> Result<i64, rusqlite::Error> {
-    Ok(transaction
-        .query_row(
-            "SELECT COALESCE(total_collected, 0) FROM nonprofit_fund WHERE guild_id = ?1",
-            [guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(0))
-}
-
-fn set_nonprofit_total(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-    total: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO nonprofit_fund(guild_id, total_collected, updated_at)
-         VALUES (?1, ?2, CURRENT_TIMESTAMP)
-         ON CONFLICT(guild_id) DO UPDATE SET
-             total_collected = excluded.total_collected,
-             updated_at = CURRENT_TIMESTAMP",
-        params![guild_id, total],
-    )?;
-    Ok(())
-}
-
-fn with_ledger_context<F, T>(
-    transaction: &Transaction<'_>,
-    proposal_id: i64,
-    reason: &str,
-    operation: F,
-) -> Result<T, rusqlite::Error>
-where
-    F: FnOnce() -> Result<T, rusqlite::Error>,
-{
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id, source, related_type, related_id, reason, metadata)
-         VALUES (1, 'disburse', 'disbursement', ?1, ?2, ?3)",
-        params![
-            proposal_id.to_string(),
-            reason,
-            json!({"proposal_id": proposal_id}).to_string()
-        ],
-    )?;
-    let result = operation();
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    result
+fn proposal_ledger(proposal_id: i64, reason: &str) -> LedgerContext<'_> {
+    LedgerContext::new("disburse", reason)
+        .related("disbursement", proposal_id)
+        .metadata(json!({"proposal_id": proposal_id}).to_string())
 }
 
 fn archive_votes(
@@ -842,17 +780,9 @@ fn archive_votes(
               proposal_outcome, finalized_at)
          SELECT guild_id, proposal_id, discord_id, vote_method, voted_at, ?1, ?2
          FROM disburse_votes WHERE guild_id = ?3 AND proposal_id = ?4",
-        params![outcome, unix_seconds(), guild_id, proposal_id],
+        params![outcome, unix_now(), guild_id, proposal_id],
     )?;
     Ok(())
-}
-
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
 }
 
 #[cfg(test)]

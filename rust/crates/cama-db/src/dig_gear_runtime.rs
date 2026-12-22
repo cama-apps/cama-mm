@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::dig_gear::{Artifact, GearPiece, GearSlot, Tunnel};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -80,8 +82,6 @@ pub enum DigGearRuntimeCommitOutcome {
 pub enum DigGearRuntimeRepositoryError {
     #[error("Dig gear SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("Dig gear row has invalid slot `{0}`")]
-    InvalidSlot(String),
     #[error("Dig gear proposed state is invalid: {0}")]
     InvalidState(&'static str),
 }
@@ -174,21 +174,13 @@ fn query_shop_snapshot(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<Option<DigGearShopSnapshot>, DigGearRuntimeRepositoryError> {
-    let balance = connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
+    let balance = balances::player_balance(connection, discord_id, guild_id)?;
     let Some(balance) = balance else {
         return Ok(None);
     };
     let tunnel = connection
         .query_row(
-            "SELECT depth,max_depth,prestige_level,pickaxe_tier,
-                    COALESCE(relic_trim_notice,0),COALESCE(cavein_free_streak,0)
+            "SELECT depth,max_depth,prestige_level,pickaxe_tier
                FROM tunnels WHERE discord_id=?1 AND guild_id=?2",
             params![discord_id, guild_id],
             |row| {
@@ -197,8 +189,6 @@ fn query_shop_snapshot(
                     max_depth: row.get(1)?,
                     prestige_level: row.get(2)?,
                     pickaxe_tier: row.get(3)?,
-                    relic_trim_notice: row.get::<_, i64>(4)? != 0,
-                    cavein_free_streak: row.get(5)?,
                 })
             },
         )
@@ -237,21 +227,13 @@ fn query_snapshot(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<Option<DigGearRuntimeSnapshot>, DigGearRuntimeRepositoryError> {
-    let balance = connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
+    let balance = balances::player_balance(connection, discord_id, guild_id)?;
     let Some(balance) = balance else {
         return Ok(None);
     };
     let tunnel = connection
         .query_row(
-            "SELECT depth,max_depth,prestige_level,pickaxe_tier,
-                    COALESCE(relic_trim_notice,0),COALESCE(cavein_free_streak,0)
+            "SELECT depth,max_depth,prestige_level,pickaxe_tier
                FROM tunnels WHERE discord_id=?1 AND guild_id=?2",
             params![discord_id, guild_id],
             |row| {
@@ -260,8 +242,6 @@ fn query_snapshot(
                     max_depth: row.get(1)?,
                     prestige_level: row.get(2)?,
                     pickaxe_tier: row.get(3)?,
-                    relic_trim_notice: row.get::<_, i64>(4)? != 0,
-                    cavein_free_streak: row.get(5)?,
                 })
             },
         )
@@ -462,7 +442,6 @@ fn validate_proposed(
     if proposed.tunnel.depth != expected.tunnel.depth
         || proposed.tunnel.max_depth != expected.tunnel.max_depth
         || proposed.tunnel.prestige_level != expected.tunnel.prestige_level
-        || proposed.tunnel.cavein_free_streak != expected.tunnel.cavein_free_streak
     {
         return Err(DigGearRuntimeRepositoryError::InvalidState(
             "gear management cannot mutate progression",
@@ -477,16 +456,13 @@ fn apply_tunnel(
     proposed: &DigGearRuntimeState,
 ) -> Result<(), DigGearRuntimeRepositoryError> {
     let changed = transaction.execute(
-        "UPDATE tunnels SET pickaxe_tier=?1,relic_trim_notice=?2
-          WHERE discord_id=?3 AND guild_id=?4 AND pickaxe_tier=?5
-            AND COALESCE(relic_trim_notice,0)=?6",
+        "UPDATE tunnels SET pickaxe_tier=?1
+          WHERE discord_id=?2 AND guild_id=?3 AND pickaxe_tier=?4",
         params![
             i64::from(proposed.tunnel.pickaxe_tier),
-            i64::from(proposed.tunnel.relic_trim_notice),
             expected.discord_id,
             expected.guild_id,
             i64::from(expected.tunnel.pickaxe_tier),
-            i64::from(expected.tunnel.relic_trim_notice),
         ],
     )?;
     if changed != 1 {
@@ -586,17 +562,11 @@ fn apply_balance(
     if request.proposed.balance == request.expected.balance {
         return Ok(());
     }
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-         (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,'dig',?1,'gear',?2,'dig gear cost',?3)",
-        params![
-            request.expected.discord_id,
-            request.action_type,
-            request.detail_json
-        ],
-    )?;
+    LedgerContext::new("dig", "dig gear cost")
+        .actor(request.expected.discord_id)
+        .related("gear", request.action_type)
+        .metadata(request.detail_json)
+        .set(transaction)?;
     let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
           WHERE discord_id=?2 AND guild_id=?3 AND COALESCE(jopacoin_balance,0)=?4",
@@ -613,13 +583,13 @@ fn apply_balance(
         ));
     }
     if request.expected.balance > request.proposed.balance {
-        cama_db_core::credit_nonprofit(
+        balances::credit_nonprofit(
             transaction,
             request.expected.guild_id,
             request.expected.balance - request.proposed.balance,
         )?;
     }
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
+    ledger::clear(transaction)?;
     Ok(())
 }
 

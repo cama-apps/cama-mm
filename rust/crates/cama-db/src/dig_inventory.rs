@@ -10,6 +10,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -176,46 +179,8 @@ impl DigInventoryRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
-    }
-
-    pub fn balance(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<i64, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
-    }
-
-    pub fn tunnel(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<TunnelDefenseRecord>, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        query_tunnel(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
-    }
-
-    pub fn inventory(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Vec<InventoryItemRecord>, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        query_inventory(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
     }
 
     pub fn queued_items(
@@ -224,7 +189,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
     ) -> Result<Vec<InventoryItemRecord>, DigInventoryRepositoryError> {
         let connection = self.connection()?;
-        query_queued_items(&connection, discord_id, Self::normalize_guild_id(guild_id))
+        query_queued_items(&connection, discord_id, normalize_guild_id(guild_id))
             .map_err(Into::into)
     }
 
@@ -235,37 +200,12 @@ impl DigInventoryRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<Vec<InventoryItemRecord>>, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         if !tunnel_exists(&connection, discord_id, guild_id)? {
             return Ok(None);
         }
         Ok(Some(query_inventory(&connection, discord_id, guild_id)?))
-    }
-
-    #[cfg(test)]
-    /// Insert an existing-schema inventory row. This is also used by reward
-    /// settlement adapters; it is not schema initialization.
-    pub fn add_item(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_type: &str,
-        created_at: i64,
-    ) -> Result<i64, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute(
-            "INSERT INTO dig_inventory
-                 (discord_id, guild_id, item_type, queued, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4)",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                item_type,
-                created_at
-            ],
-        )?;
-        Ok(connection.last_insert_rowid())
     }
 
     pub fn buy_item_atomic(
@@ -274,7 +214,7 @@ impl DigInventoryRepository {
     ) -> Result<BuyItemOutcome, DigInventoryRepositoryError> {
         validate_cost(request.price)?;
         let inventory_limit = sqlite_inventory_limit(request.inventory_limit)?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -356,7 +296,7 @@ impl DigInventoryRepository {
             validate_cost(selection.price)?;
         }
         let inventory_limit = sqlite_inventory_limit(request.inventory_limit)?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let reserved_balance = request.reserved_balance.max(0);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -510,7 +450,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
         item_type: &str,
     ) -> Result<QueueItemOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -560,65 +500,13 @@ impl DigInventoryRepository {
         })
     }
 
-    pub fn queue_item_id_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: i64,
-    ) -> Result<QueueItemOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let target = transaction
-            .query_row(
-                "SELECT id, discord_id, guild_id, item_type, queued, created_at
-                 FROM dig_inventory
-                 WHERE id = ?1 AND discord_id = ?2 AND guild_id = ?3",
-                params![item_id, discord_id, guild_id],
-                inventory_item_from_row,
-            )
-            .optional()?;
-        let Some(target) = target else {
-            transaction.commit()?;
-            return Ok(QueueItemOutcome::NotOwned);
-        };
-        let queued_types = query_queued_items(&transaction, discord_id, guild_id)?
-            .into_iter()
-            .map(|item| item.item_type)
-            .collect::<HashSet<_>>();
-        if is_boss_preparation(&target.item_type)
-            && queued_types
-                .iter()
-                .any(|queued| is_boss_preparation(queued))
-        {
-            transaction.commit()?;
-            return Ok(QueueItemOutcome::BossPreparationAlreadyQueued);
-        }
-        if queued_types.contains(&target.item_type) {
-            transaction.commit()?;
-            return Ok(QueueItemOutcome::AlreadyQueued {
-                item_type: target.item_type,
-            });
-        }
-        transaction.execute(
-            "UPDATE dig_inventory SET queued = 1
-             WHERE id = ?1 AND discord_id = ?2 AND guild_id = ?3 AND queued = 0",
-            params![item_id, discord_id, guild_id],
-        )?;
-        transaction.commit()?;
-        Ok(QueueItemOutcome::Queued {
-            item_id,
-            item_type: target.item_type,
-        })
-    }
-
     pub fn set_trap_atomic(
         &self,
         discord_id: i64,
         guild_id: Option<i64>,
         game_date: &str,
     ) -> Result<SetTrapOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(tunnel) = query_tunnel(&transaction, discord_id, guild_id)? else {
@@ -678,7 +566,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<BuyInsuranceOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(tunnel) = query_tunnel(&transaction, discord_id, guild_id)? else {
@@ -819,15 +707,7 @@ fn query_balance(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<i64, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0)
-             FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map(Option::unwrap_or_default)
+    balances::player_balance(connection, discord_id, guild_id).map(Option::unwrap_or_default)
 }
 
 fn tunnel_exists(
@@ -877,26 +757,6 @@ fn inventory_count(
     )
 }
 
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    discord_id: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id, source, actor_id, related_type, related_id, reason, metadata)
-         VALUES (1, 'dig', ?1, 'dig_action', NULL,
-                 'dig cost or penalty', NULL)",
-        params![discord_id],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
-}
-
 fn debit_player(
     transaction: &Transaction<'_>,
     discord_id: i64,
@@ -910,7 +770,10 @@ fn debit_player(
     let required_balance = cost
         .checked_add(reserved_balance)
         .ok_or(DigInventoryRepositoryError::AmountOverflow)?;
-    set_ledger_context(transaction, discord_id)?;
+    LedgerContext::new("dig", "dig cost or penalty")
+        .actor(discord_id)
+        .related_type("dig_action")
+        .set(transaction)?;
     let debit = transaction.execute(
         "UPDATE players
          SET jopacoin_balance = jopacoin_balance - ?1,
@@ -920,9 +783,9 @@ fn debit_player(
         params![cost, discord_id, guild_id, required_balance],
     )?;
     if debit == 1 {
-        cama_db_core::credit_nonprofit(transaction, guild_id, cost)?;
+        balances::credit_nonprofit(transaction, guild_id, cost)?;
     }
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     Ok(debit == 1)
 }
 

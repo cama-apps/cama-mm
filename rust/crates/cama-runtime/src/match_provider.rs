@@ -7,12 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
-use cama_app::ai_services::{
-    AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, PlayerContextPort,
-};
+use cama_app::ai_services::{AIService, FlavorEvent, FlavorTextService, PlayerContextPort};
 use cama_app::betting_reminder_messaging::{
     AllowedMentions as ReminderAllowedMentions, BettingFlavorPort,
     BettingMode as ReminderBettingMode, MentionUsers, PendingBettingState,
@@ -23,18 +23,13 @@ use cama_app::betting_service::{
     AutomaticSpectatorConfig, WealthSnapshot, plan_automatic_spectator_bets,
 };
 use cama_app::dota_streak::{dota_streak_bonus, previous_game_date};
-use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
-use cama_app::embeds::LobbyKind;
-use cama_app::loan::{LoanPolicy, LoanService};
-use cama_app::lobby_runtime::AMBIGUOUS_LOBBY_MESSAGE;
-use cama_app::manashop_rework::BuffService;
+use cama_app::loan::repay_match_loans;
 use cama_app::match_recording::{GamesMilestone, RivalryRecord, WinStreakRecord};
 use cama_app::match_voting_service::{MatchVotingService, MatchVotingServiceError};
 use cama_app::neon_degen::{RatingHistorySnapshot, choose_notable_winner};
 use cama_app::queue_hype::{HypeFacts, QueueHype, should_post_hype};
-use cama_app::reminders::LobbyKind as ReminderLobbyKind;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::autobet_investments::AutobetInvestmentRepository;
 use cama_db::betting_service_repository::{
     AutomaticBasisPointBetRequest, AutomaticBetOutcome, BetSettlementAdjustments,
@@ -48,7 +43,7 @@ use cama_db::core_repositories::{
 };
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
 use cama_db::dota_bet_seed_repository::{
-    BettingMode as SeedBettingMode, BettingTeam, DotaBetSeedRepository, FirstGameLobby,
+    BettingMode as SeedBettingMode, BettingTeam, DotaBetSeedRepository,
 };
 use cama_db::dota_session_repository::DotaSessionRepository;
 use cama_db::dota_streak_repository::{DotaStreakCredit, DotaStreakRepository};
@@ -73,9 +68,12 @@ use cama_db::rating_history_repository::RatingHistoryRepository;
 use cama_db::shop_runtime::ShopRuntimeRepository;
 use cama_db::soft_avoid_repository::SoftAvoidRepository;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::{unix_now, unix_now_precise};
 use cama_domain::discord_content::{chunk_default_discord_content, chunk_discord_content};
 use cama_domain::dota_hosting::DotaHostingOptions;
-use cama_domain::dota_lobby::{STEAM_INDIVIDUAL_BASE, account_id as dota_account_id};
+use cama_domain::dota_lobby::{
+    AMBIGUOUS_LOBBY_MESSAGE, LobbyKind, STEAM_INDIVIDUAL_BASE, account_id as dota_account_id,
+};
 use cama_domain::economy_scaling::{
     rate_basis_points, rate_percentage_points, scale_minigame_jc_delta,
 };
@@ -84,8 +82,8 @@ use cama_domain::formatting::{
     BettingDisplayOptions, JOPACOIN_EMOTE, LOW_PRIORITY_BADGE, ROLE_EMOJIS, ROLE_NAMES,
     escape_discord_text, format_betting_display,
 };
-use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating as OpenSkillRating};
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::player::Player;
 use cama_domain::rate_limiter::RateLimiter;
@@ -109,21 +107,22 @@ use crate::discord_transport::{
     DiscordDeliveryError, DiscordMessage, DiscordTransport, GuildPlayerNameDirectory,
     GuildPlayerNameResolver, resolve_guild_player_names,
 };
+use crate::dota_options::{FIRST_PICKS, GAME_MODES, VISIBILITIES, has_settings, parse_settings};
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_ORANGE};
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
 use crate::ids::signed_id;
 use crate::lobby_provider::{MatchLobbyPort, NewMatchReservation};
-use crate::option_ext::string_option;
+use crate::option_ext::{lobby_choice_option, selected_lobby, string_option};
 use crate::push_notification_provider::PushNotificationHooks;
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionEmbed,
     InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
+    InteractionResponder, InteractionResponse, MAX_INTEGER_OPTION, RegistrationError,
     RegistrationProvider, RegistryBuilder,
 };
-use crate::reminder_provider::{ReminderDeliveryReport, ReminderHooks};
+use crate::reminder_provider::ReminderHooks;
 use crate::runtime_ports::{
     AdminExtendBettingRequest, AdminExtendBettingResult, AdminMatchControl,
     AdminRoleBackfillResult, CorrectionWinRewardControl, CorrectionWinRewardRequest,
@@ -135,8 +134,6 @@ pub use crate::runtime_ports::{
     MatchPostMatchDebriefPort, MatchPostMatchDebriefRequest,
 };
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const SHUFFLE_RATE_LIMIT: usize = 2;
 const RECORD_RATE_LIMIT: usize = 3;
 const RATE_LIMIT_WINDOW: u64 = 30;
@@ -305,8 +302,8 @@ trait MatchReminderPort: Send + Sync {
         guild_id: i64,
         bet_lock_until: i64,
         pending_match_id: i64,
-        lobby_kind: ReminderLobbyKind,
-    ) -> Result<ReminderDeliveryReport, String>;
+        lobby_kind: LobbyKind,
+    ) -> Result<(), String>;
 }
 
 #[async_trait]
@@ -316,15 +313,10 @@ impl MatchReminderPort for ReminderHooks {
         guild_id: i64,
         bet_lock_until: i64,
         pending_match_id: i64,
-        lobby_kind: ReminderLobbyKind,
-    ) -> Result<ReminderDeliveryReport, String> {
-        self.notify_betting(
-            guild_id,
-            bet_lock_until,
-            Some(pending_match_id),
-            Some(lobby_kind),
-        )
-        .await
+        lobby_kind: LobbyKind,
+    ) -> Result<(), String> {
+        self.notify_betting(guild_id, bet_lock_until, pending_match_id, lobby_kind)
+            .await
     }
 }
 
@@ -334,7 +326,7 @@ impl MatchRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         lobbies: MatchLobbyPort,
         recorded_match_discovery: Arc<dyn RecordedMatchDiscovery>,
         discord: Arc<dyn DiscordTransport>,
@@ -366,7 +358,7 @@ impl MatchRegistrationProvider {
         let path = database_path.as_ref().to_path_buf();
         let economy = Arc::new(SqliteEconomyEventService::new(
             &path,
-            match_economy_config(config),
+            config.economy_events(),
         ));
         let correction_rewards = Arc::new(ProductionMatchRewardControl {
             database_path: path.clone(),
@@ -375,7 +367,8 @@ impl MatchRegistrationProvider {
             vanity_tax_rate: config.values.vanity_tax_rate,
             low_priority_tax_rate: config.values.low_priority_profit_tax_rate,
             minigame_scale: config.values.minigame_jc_delta_scale,
-            vanity_tax: Arc::new(PersistentMatchVanityTax(vanity_tax)),
+            vanity_tax,
+            saved_vanity_taxable_ids: None,
             economy: Arc::clone(&economy),
         });
         let handler = Arc::new(MatchHandler {
@@ -511,12 +504,10 @@ impl MatchRegistrationProvider {
     ) -> Result<(), String> {
         self.cancel_betting_reminders(guild_id, pending_match_id);
         let repository = self.handler.pending.clone();
-        if let Some(pending) = tokio::task::spawn_blocking(move || {
+        if let Some(pending) = blocking("hosted betting window changed", move || {
             repository.pending_match(guild_id, pending_match_id)
         })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?
+        .await?
         {
             self.handler.schedule_betting_reminders(&pending, false);
         }
@@ -609,9 +600,10 @@ pub fn production_betting_flavor(
     let player_context: Arc<dyn PlayerContextPort> = Arc::new(
         crate::player_context::ProductionPlayerContext::new(&path, player_names),
     );
-    let guild_config: Arc<dyn GuildAiConfigPort> = Arc::new(ProductionBettingGuildAiConfig {
-        repository: GuildConfigRepository::new(&path, config.values.ai_features_enabled),
-    });
+    let guild_config = Arc::new(GuildConfigRepository::new(
+        &path,
+        config.values.ai_features_enabled,
+    ));
     Arc::new(FlavorTextService::new(ai_service, player_context).with_config(guild_config))
 }
 
@@ -670,204 +662,109 @@ impl MatchRegistrationProvider {
 
 fn shuffle_options() -> Vec<CommandOptionSpec> {
     let mut options = vec![
-        choices(
-            CommandOptionSpec::new(
-                "rating_system",
-                "Rating system for team balancing (experimental)",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("Glicko-2 (default)", "glicko"),
-                ("OpenSkill (experimental)", "openskill"),
-                ("Jopacoin Balance", "jopacoin"),
-            ],
-        ),
-        choices(
-            CommandOptionSpec::new(
-                "lobby",
-                "Lobby to shuffle (defaults to the lobby you're in)",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("🍽️ All You Can Feed", "open"),
-                ("🧀 Whine & Cheese", "lowskill"),
-            ],
-        ),
+        CommandOptionSpec::new(
+            "rating_system",
+            "Rating system for team balancing (experimental)",
+            CommandOptionKind::String,
+        )
+        .string_choices([
+            ("Glicko-2 (default)", "glicko"),
+            ("OpenSkill (experimental)", "openskill"),
+            ("Jopacoin Balance", "jopacoin"),
+        ]),
+        lobby_choice_option("Lobby to shuffle (defaults to the lobby you're in)"),
     ];
     options.extend(dota_shuffle_options());
     options
 }
 
-const DOTA_SHUFFLE_OPTIONS: &[(&str, &str)] = &[
-    ("hosting", "hosting"),
-    ("server_region", "region"),
-    ("game_mode", "game_mode"),
-    ("first_pick", "first_pick"),
-    ("start", "start"),
-    ("tv_delay", "tv_delay"),
-    ("league_id", "league_id"),
-    ("visibility", "visibility"),
-];
-
 fn dota_shuffle_options() -> Vec<CommandOptionSpec> {
-    let integer = |name: &str, description: &str, minimum, maximum| {
-        let mut option = CommandOptionSpec::new(name, description, CommandOptionKind::Integer);
-        option.min_integer = Some(minimum);
-        option.max_integer = Some(maximum);
-        option
-    };
-    let integer_choices = |name: &str, description: &str, values: &[(&str, i64)]| {
-        let mut option = CommandOptionSpec::new(name, description, CommandOptionKind::Integer);
-        option.choices = values
-            .iter()
-            .map(|(name, value)| CommandOptionChoice::Integer {
-                name: (*name).to_owned(),
-                value: *value,
-            })
-            .collect();
-        option
-    };
     vec![
-        choices(
-            CommandOptionSpec::new(
-                "hosting",
-                "Admin: who creates this match's Dota lobby",
-                CommandOptionKind::String,
-            ),
-            &[("Bot hosted", "bot"), ("Manual (no Dota bot)", "manual")],
-        ),
-        integer(
+        CommandOptionSpec::new(
+            "hosting",
+            "Admin: who creates this match's Dota lobby",
+            CommandOptionKind::String,
+        )
+        .string_choices([("Bot hosted", "bot"), ("Manual (no Dota bot)", "manual")]),
+        CommandOptionSpec::new(
             "server_region",
             "Admin: Dota server region ID for this match",
-            1,
-            100,
-        ),
-        integer_choices(
+            CommandOptionKind::Integer,
+        )
+        .integer_range(1, 100),
+        CommandOptionSpec::new(
             "game_mode",
             "Admin: Dota game mode for this match",
-            &[
-                ("All Pick", 1),
-                ("Captains Mode", 2),
-                ("Random Draft", 3),
-                ("Single Draft", 4),
-                ("All Random", 5),
-                ("Least Played", 12),
-                ("Captains Draft", 16),
-                ("Ability Draft", 18),
-                ("All Random Deathmatch", 20),
-                ("Ranked All Pick", 22),
-                ("Turbo", 23),
-            ],
-        ),
-        choices(
-            CommandOptionSpec::new(
-                "first_pick",
-                "Admin: first-pick side for this match",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("Radiant", "radiant"),
-                ("Dire", "dire"),
-                ("Random", "random"),
-            ],
-        ),
-        choices(
-            CommandOptionSpec::new(
-                "start",
-                "Admin: automatic start or wait for /admin dota start",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("Automatic when everyone is ready", "automatic"),
-                ("Admin starts manually", "manual"),
-            ],
-        ),
-        integer_choices(
+            CommandOptionKind::Integer,
+        )
+        .integer_choices(GAME_MODES),
+        CommandOptionSpec::new(
+            "first_pick",
+            "Admin: first-pick side for this match",
+            CommandOptionKind::String,
+        )
+        .string_choices(FIRST_PICKS),
+        CommandOptionSpec::new(
+            "start",
+            "Admin: automatic start or wait for /admin dota start",
+            CommandOptionKind::String,
+        )
+        .string_choices([
+            ("Automatic when everyone is ready", "automatic"),
+            ("Admin starts manually", "manual"),
+        ]),
+        CommandOptionSpec::new(
             "tv_delay",
             "Admin: Dota TV delay for this match",
-            &[
-                ("No added delay (0)", 0),
-                ("1 minute", 1),
-                ("2 minutes", 2),
-                ("5 minutes", 3),
-                ("15 minutes", 4),
-            ],
-        ),
-        integer(
+            CommandOptionKind::Integer,
+        )
+        .integer_choices([
+            ("No added delay (0)", 0),
+            ("1 minute", 1),
+            ("2 minutes", 2),
+            ("5 minutes", 3),
+            ("15 minutes", 4),
+        ]),
+        CommandOptionSpec::new(
             "league_id",
             "Admin: league ID for this match",
-            1,
-            i64::from(u32::MAX),
-        ),
-        integer_choices(
+            CommandOptionKind::Integer,
+        )
+        .integer_range(1, i64::from(u32::MAX)),
+        CommandOptionSpec::new(
             "visibility",
             "Admin: Dota lobby visibility for this match",
-            &[("Public", 0), ("Unlisted", 2)],
-        ),
+            CommandOptionKind::Integer,
+        )
+        .integer_choices(VISIBILITIES),
     ]
-}
-
-fn requested_dota_hosting(options: &[InteractionOption]) -> Result<DotaHostingOptions, String> {
-    let mut values = serde_json::Map::new();
-    for (name, field) in DOTA_SHUFFLE_OPTIONS {
-        let Some(option) = options.iter().find(|option| option.name == *name) else {
-            continue;
-        };
-        let value = match &option.value {
-            InteractionValue::String(value) => json!(value),
-            InteractionValue::Integer(value) => json!(value),
-            _ => return Err(format!("Invalid value for {name}.")),
-        };
-        values.insert((*field).to_owned(), value);
-    }
-    let options: DotaHostingOptions = serde_json::from_value(values.into())
-        .map_err(|error| format!("Invalid Dota lobby options: {error}"))?;
-    options.validate()?;
-    Ok(options)
 }
 
 fn record_options() -> Vec<CommandOptionSpec> {
     vec![
-        choices(
-            CommandOptionSpec::new(
-                "result",
-                "Match result: Radiant won, Dire won, or Abort",
-                CommandOptionKind::String,
-            )
-            .required(true),
-            &[
-                ("Radiant Won", "radiant"),
-                ("Dire Won", "dire"),
-                ("Abort Match", "abort"),
-            ],
-        ),
+        CommandOptionSpec::new(
+            "result",
+            "Match result: Radiant won, Dire won, or Abort",
+            CommandOptionKind::String,
+        )
+        .required(true)
+        .string_choices([
+            ("Radiant Won", "radiant"),
+            ("Dire Won", "dire"),
+            ("Abort Match", "abort"),
+        ]),
         CommandOptionSpec::new(
             "dotabuff_match_id",
             "Dotabuff match ID (optional)",
             CommandOptionKind::String,
         ),
-        {
-            let mut option = CommandOptionSpec::new(
-                "pending_match",
-                "Admin only: select the pending match to record",
-                CommandOptionKind::Integer,
-            );
-            option.min_integer = Some(1);
-            option.max_integer = Some(9_007_199_254_740_991);
-            option
-        },
+        CommandOptionSpec::new(
+            "pending_match",
+            "Admin only: select the pending match to record",
+            CommandOptionKind::Integer,
+        )
+        .integer_range(1, MAX_INTEGER_OPTION),
     ]
-}
-
-fn choices(mut option: CommandOptionSpec, values: &[(&str, &str)]) -> CommandOptionSpec {
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: (*name).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
 }
 
 #[derive(Clone)]
@@ -878,34 +775,11 @@ struct ProductionMatchRewardControl {
     vanity_tax_rate: f64,
     low_priority_tax_rate: f64,
     minigame_scale: f64,
-    vanity_tax: Arc<dyn MatchVanityTaxSource>,
+    vanity_tax: Arc<VanityTaxService>,
+    /// The roster saved with a match whose recording is being resumed. It
+    /// replaces the live one.
+    saved_vanity_taxable_ids: Option<BTreeSet<i64>>,
     economy: Arc<SqliteEconomyEventService>,
-}
-
-trait MatchVanityTaxSource: Send + Sync {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64>;
-}
-
-struct FrozenMatchVanityTax {
-    guild_id: i64,
-    ids: BTreeSet<i64>,
-}
-impl MatchVanityTaxSource for FrozenMatchVanityTax {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        if guild_id == self.guild_id {
-            self.ids.clone()
-        } else {
-            BTreeSet::new()
-        }
-    }
-}
-
-struct PersistentMatchVanityTax(Arc<PersistentVanityTaxService>);
-
-impl MatchVanityTaxSource for PersistentMatchVanityTax {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        self.0.taxable_ids(guild_id)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1020,10 +894,10 @@ impl ProductionMatchRewardControl {
                 *profit = profit.saturating_sub(loser.effective_amount);
             }
         }
-        let now = unix_seconds();
+        let now = unix_now();
         let target_ids = profits.keys().copied().collect::<Vec<_>>();
-        let targets = BuffService::new(ManashopRepository::new(&self.database_path), now)
-            .blood_pact_targets(&target_ids, guild_id)
+        let targets = ManashopRepository::new(&self.database_path)
+            .blood_pact_targets(&target_ids, guild_id, now)
             .unwrap_or_default();
         let mut skims = BTreeMap::new();
         for (discord_id, profit) in profits {
@@ -1062,6 +936,12 @@ impl ProductionMatchRewardControl {
         Ok(skims)
     }
 
+    fn vanity_taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
+        self.saved_vanity_taxable_ids
+            .clone()
+            .unwrap_or_else(|| self.vanity_tax.taxable_ids(guild_id))
+    }
+
     fn award_generated_batch(
         &self,
         batch: GeneratedRewardBatch<'_>,
@@ -1069,13 +949,11 @@ impl ProductionMatchRewardControl {
         if batch.player_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let now = unix_seconds();
-        let buff_service = BuffService::new(ManashopRepository::new(&self.database_path), now)
-            .with_minigame_scale(self.minigame_scale);
-        let pact_targets = buff_service
-            .blood_pact_targets(batch.player_ids, batch.guild_id)
+        let now = unix_now();
+        let pact_targets = ManashopRepository::new(&self.database_path)
+            .blood_pact_targets(batch.player_ids, batch.guild_id, now)
             .map_err(|error| error.to_string())?;
-        let vanity_taxable_ids = self.vanity_tax.taxable_ids(batch.guild_id);
+        let vanity_taxable_ids = self.vanity_taxable_ids(batch.guild_id);
         let queried_low_priority_taxable_ids = match batch.low_priority_taxable_ids {
             Some(_) => None,
             None => Some(
@@ -1205,7 +1083,7 @@ impl ProductionMatchRewardControl {
                 event_key,
                 minigame_jc_delta_scale: self.minigame_scale,
                 occurred_at: now,
-                mana_date: pacific_mana_day(now)?,
+                mana_date: cama_domain::mana::mana_day_label_at(now),
             })
             .map_err(|error| error.to_string())?;
         Ok(settlement.applied_amount)
@@ -1234,8 +1112,7 @@ impl ProductionMatchRewardControl {
         low_priority_taxable_ids: Option<&BTreeSet<i64>>,
     ) -> Result<MatchWinRewardOutcome, String> {
         let vanity_tax_rate = if self
-            .vanity_tax
-            .taxable_ids(request.guild_id)
+            .vanity_taxable_ids(request.guild_id)
             .contains(&request.discord_id)
         {
             self.vanity_tax_rate
@@ -1294,7 +1171,7 @@ impl ProductionMatchRewardControl {
                 )
                 .unwrap_or_default()
         };
-        let now = unix_seconds();
+        let now = unix_now();
         let manashop = ManashopRepository::new(&self.database_path);
         let communion = manashop
             .active_for(
@@ -1367,25 +1244,6 @@ impl CorrectionWinRewardControl for ProductionMatchRewardControl {
             snapshot_balance_delta: outcome.snapshot_balance_delta(),
         })
     }
-}
-
-pub(crate) fn match_economy_config(config: &ApplicationConfig) -> EconomyEventConfig {
-    let values = &config.values;
-    EconomyEventConfig {
-        enabled: values.economy_events_enabled,
-        normal_annual_rate: values.economy_normal_annual_rate,
-        lookback_days: values.economy_event_lookback_days,
-        max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
-        trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
-            .unwrap_or(10),
-    }
-    .normalized()
-}
-
-/// The mana day for a timestamp, as a provider-facing `Result`.
-pub(crate) fn pacific_mana_day(timestamp: i64) -> Result<String, String> {
-    cama_domain::mana::mana_day_label_at(timestamp)
-        .ok_or_else(|| format!("invalid Unix timestamp {timestamp}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1692,14 +1550,10 @@ impl InteractionHandler for MatchHandler {
                     ))
                     .ephemeral(),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             return Ok(());
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         match name.as_str() {
             "shuffle" => self.handle_shuffle(context, responder).await,
             "record" => self.handle_record(context, responder).await,
@@ -2050,27 +1904,23 @@ impl MatchHandler {
         // or attaching statistics to the manually recorded replacement.
         let sessions = DotaSessionRepository::new(&self.database_path);
         let (guild, pending_id) = (result.guild_id, result.pending_match_id);
-        let replaced = tokio::task::spawn_blocking(move || {
-            sessions
-                .session(guild, pending_id)
-                .map(|session| {
-                    session.is_some_and(|session| {
-                        session
-                            .payload
-                            .get("manual_record_override")
-                            .is_some_and(|value| !value.is_null())
-                    })
+        let replaced = blocking("hosted replacement lookup", move || {
+            sessions.session(guild, pending_id).map(|session| {
+                session.is_some_and(|session| {
+                    session
+                        .payload
+                        .get("manual_record_override")
+                        .is_some_and(|value| !value.is_null())
                 })
-                .map_err(|error| error.to_string())
+            })
         })
-        .await
-        .map_err(|error| format!("hosted replacement lookup task failed: {error}"))??;
+        .await?;
         if replaced {
             return Err("Hosted result rejected: this pending match was replaced by an admin's manual recording.".to_owned());
         }
 
         let matches = MatchRepository::new(&self.database_path);
-        let existing_match_id = tokio::task::spawn_blocking({
+        let existing_match_id = offload("hosted match id lookup", {
             let matches = matches.clone();
             let result = result.clone();
             move || {
@@ -2079,11 +1929,10 @@ impl MatchHandler {
                     .map_err(|error| error.to_string())
             }
         })
-        .await
-        .map_err(|error| format!("hosted match id lookup task failed: {error}"))??;
+        .await??;
 
         let pending_repository = self.pending.clone();
-        let pending = tokio::task::spawn_blocking({
+        let pending = offload("hosted pending-match lookup", {
             let result = result.clone();
             move || {
                 pending_repository
@@ -2091,8 +1940,7 @@ impl MatchHandler {
                     .map_err(|error| error.to_string())
             }
         })
-        .await
-        .map_err(|error| format!("hosted pending-match lookup task failed: {error}"))??;
+        .await??;
 
         let Some(pending) = pending else {
             let Some(match_id) = existing_match_id else {
@@ -2105,7 +1953,7 @@ impl MatchHandler {
             let worker = self.clone();
             let result_for_task = result.clone();
             let task_guard = guard.clone();
-            tokio::task::spawn_blocking(move || {
+            offload("hosted recorded-match verification", move || {
                 let _guard = task_guard;
                 let matches = MatchRepository::new(&path);
                 let summary = matches
@@ -2116,10 +1964,7 @@ impl MatchHandler {
                 worker.ensure_valve_match_id(match_id, result_for_task.guild_id, valve_match_id)?;
                 save_hosted_statistics(&path, match_id, &result_for_task)
             })
-            .await
-            .map_err(|error| {
-                format!("hosted recorded-match verification task failed: {error}")
-            })??;
+            .await??;
             // A missing pending row means the durable record and all of its
             // retryable post-core phases already crossed their cleanup point.
             // The idempotent retry only needs to verify the immutable result.
@@ -2130,24 +1975,20 @@ impl MatchHandler {
             let path = self.database_path.clone();
             let result = result.clone();
             let pending = pending.clone();
-            tokio::task::spawn_blocking(move || {
+            offload("hosted roster validation", move || {
                 validate_hosted_pending_match(&path, &pending, &result)
             })
-            .await
-            .map_err(|error| format!("hosted roster validation task failed: {error}"))?
+            .await?
         };
         validation?;
 
         if existing_match_id.is_none() {
             let matches = matches.clone();
             let guild_id = result.guild_id;
-            let owner = tokio::task::spawn_blocking(move || {
-                matches
-                    .match_id_for_valve_match(valve_match_id, Some(guild_id))
-                    .map_err(|error| error.to_string())
+            let owner = blocking("hosted Valve match lookup", move || {
+                matches.match_id_for_valve_match(valve_match_id, Some(guild_id))
             })
-            .await
-            .map_err(|error| format!("hosted Valve match lookup task failed: {error}"))??;
+            .await?;
             if let Some(owner) = owner {
                 return Err(format!(
                     "Valve match ID {valve_match_id} is already attached to match {owner}"
@@ -2159,7 +2000,7 @@ impl MatchHandler {
             let path = self.database_path.clone();
             let result_for_task = result.clone();
             let pending_for_task = pending.clone();
-            tokio::task::spawn_blocking(move || {
+            offload("hosted recorded-match verification", move || {
                 let matches = MatchRepository::new(&path);
                 let summary = matches
                     .get_match(match_id, Some(result_for_task.guild_id))
@@ -2176,10 +2017,7 @@ impl MatchHandler {
                 }
                 Ok::<_, String>(())
             })
-            .await
-            .map_err(|error| {
-                format!("hosted recorded-match verification task failed: {error}")
-            })??;
+            .await??;
         }
 
         let pending = self.prepare_recording_effects(&pending).await?;
@@ -2264,12 +2102,10 @@ impl MatchHandler {
         let matches = MatchRepository::new(&self.database_path);
         let guild_id = pending.guild_id;
         let pending_match_id = pending.pending_match_id;
-        let recorded = tokio::task::spawn_blocking(move || {
+        let recorded = blocking("record recovery identity", move || {
             matches.match_id_for_pending_match(guild_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("record recovery identity task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Some(match_id) = recorded {
             // A committed core row means `/record` crossed the durable point.
             // Re-enter the idempotent core/money path to finish any stranded
@@ -2277,12 +2113,10 @@ impl MatchHandler {
             // pending row after the durable result delivery succeeds.
             let path = self.database_path.clone();
             let guild = pending.guild_id;
-            let winner = tokio::task::spawn_blocking(move || {
+            let winner = blocking("recover pending match", move || {
                 MatchRepository::new(path).get_match(match_id, Some(guild))
             })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?
+            .await?
             .ok_or_else(|| format!("recorded match {match_id} disappeared"))?;
             let valve_match_id = winner.valve_match_id;
             let winner = sql_i64(&winner.winning_team).map_or("dire", |winning_team| {
@@ -2293,7 +2127,7 @@ impl MatchHandler {
             let winner = winner.to_owned();
             let winner_for_effects = winner.clone();
             let task_guard = guard.clone();
-            let (recorded, pending) = tokio::task::spawn_blocking(move || {
+            let (recorded, pending) = offload("record recovery", move || {
                 let _guard = task_guard;
                 worker.record_match_blocking_with_valve(
                     &pending_for_task,
@@ -2302,8 +2136,7 @@ impl MatchHandler {
                     valve_match_id,
                 )
             })
-            .await
-            .map_err(|error| format!("record recovery task failed: {error}"))??;
+            .await??;
             self.finish_recorded_match(&pending, &winner_for_effects, &recorded)
                 .await?;
             self.cancel_betting_tasks(pending.guild_id, Some(pending.pending_match_id));
@@ -2330,7 +2163,7 @@ impl MatchHandler {
             .lock()
             .map_err(|_| "match rate-limit lock was poisoned")?
             .check_at(
-                monotonic_seconds(),
+                unix_now_precise(),
                 scope,
                 context.guild_id,
                 context.user_id,
@@ -2342,9 +2175,7 @@ impl MatchHandler {
 
     fn is_admin(&self, context: &MatchCommandContext) -> bool {
         self.config.admin_user_ids.contains(&context.user_id)
-            || context.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            || manages_guild(context.member_permissions)
     }
 
     async fn handle_shuffle(
@@ -2352,24 +2183,17 @@ impl MatchHandler {
         context: MatchCommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        if context.options.iter().any(|option| {
-            DOTA_SHUFFLE_OPTIONS
-                .iter()
-                .any(|(name, _)| option.name == *name)
-        }) && !self.is_admin(&context)
-        {
+        if has_settings(&context.options) && !self.is_admin(&context) {
             return followup_ephemeral(
                 &responder,
                 "❌ Only admins can override Dota lobby settings. Omit those options to use the server defaults.",
             ).await;
         }
-        let dota_hosting = match requested_dota_hosting(&context.options) {
+        let dota_hosting = match parse_settings(&context.options) {
             Ok(options) => options,
             Err(error) => return followup_ephemeral(&responder, &format!("❌ {error}")).await,
         };
-        let explicit_kind = string_option(&context.options, "lobby")
-            .map(parse_lobby_kind)
-            .transpose()?;
+        let explicit_kind = selected_lobby(&context.options)?;
         let memberships = self
             .lobbies
             .lobby_kinds_for_player(context.guild_id, context.user_id);
@@ -2402,12 +2226,10 @@ impl MatchHandler {
         let pending_repository = self.pending.clone();
         let guild_id = context.guild_id;
         let user_id = context.user_id;
-        let participant_match = tokio::task::spawn_blocking(move || {
+        let participant_match = blocking("pending-match lookup", move || {
             pending_repository.pending_match_for_participant(guild_id, user_id)
         })
-        .await
-        .map_err(|error| format!("pending-match lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Some(pending) = participant_match {
             let mut message = format!(
                 "❌ You're already in a pending match (Match #{})!",
@@ -2524,7 +2346,7 @@ impl MatchHandler {
                     "glicko".to_owned()
                 }
             });
-        let shuffle_timestamp = unix_seconds();
+        let shuffle_timestamp = unix_now();
         let lobby_wait_minutes = lobby_wait_minutes(&snapshot, &player_ids, shuffle_timestamp);
         let request = PrepareShuffleRequest {
             source_lobby_message_id: snapshot.lobby_message_id,
@@ -2624,10 +2446,10 @@ impl MatchHandler {
             }
             let repository = self.pending.clone();
             let (guild, id) = (context.guild_id, *id);
-            let found = tokio::task::spawn_blocking(move || repository.pending_match(guild, id))
-                .await
-                .map_err(|error| format!("pending-match selection task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+            let found = blocking("pending-match selection", move || {
+                repository.pending_match(guild, id)
+            })
+            .await?;
             if found.is_none() {
                 return followup_ephemeral(
                     &responder,
@@ -2679,11 +2501,10 @@ impl MatchHandler {
                 pending_match_id: Some(pending.pending_match_id),
             };
             let user_id = context.user_id;
-            let submission = tokio::task::spawn_blocking(move || {
+            let submission = offload("abort-vote", move || {
                 voting.add_abort_submission(key, user_id, false)
             })
-            .await
-            .map_err(|error| format!("abort-vote task failed: {error}"))?;
+            .await?;
             let submission = match submission {
                 Ok(submission) => submission,
                 Err(error) => {
@@ -2725,11 +2546,10 @@ impl MatchHandler {
         };
         let user_id = context.user_id;
         let vote_result = result.clone();
-        let submission = tokio::task::spawn_blocking(move || {
+        let submission = offload("record-vote", move || {
             voting.add_record_submission(key, user_id, &vote_result, is_admin)
         })
-        .await
-        .map_err(|error| format!("record-vote task failed: {error}"))?;
+        .await?;
         let submission = match submission {
             Ok(submission) => submission,
             Err(error) => {
@@ -2786,10 +2606,10 @@ impl MatchHandler {
     ) -> Result<Option<i64>, String> {
         let sessions = DotaSessionRepository::new(&self.database_path);
         let (guild, pending_id) = (pending.guild_id, pending.pending_match_id);
-        let session = tokio::task::spawn_blocking(move || sessions.session(guild, pending_id))
-            .await
-            .map_err(|error| format!("hosted session lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let session = blocking("hosted session lookup", move || {
+            sessions.session(guild, pending_id)
+        })
+        .await?;
         let Some(session) = session else {
             return Ok(None);
         };
@@ -2937,10 +2757,11 @@ impl MatchHandler {
             content.push('\n');
             content.push_str(&mentions);
         }
-        responder
-            .followup(InteractionResponse::message(content).with_user_mentions(users))
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(
+            &responder,
+            InteractionResponse::message(content).with_user_mentions(users),
+        )
+        .await
     }
 
     async fn finalize_abort_owned(
@@ -2961,12 +2782,11 @@ impl MatchHandler {
                 .collect::<Vec<_>>()
         };
         let task_guard = guard.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = offload("atomic abort", move || {
             let _guard = task_guard;
             bets.abort_pending_match_atomic(Some(guild_id), pending_match_id, &participant_ids)
         })
-        .await
-        .map_err(|error| format!("atomic abort task failed: {error}"))?;
+        .await?;
         match outcome {
             Err(cama_db::betting_service_repository::BettingServiceRepositoryError::MatchAlreadyRecorded(
                 _,
@@ -2981,7 +2801,7 @@ impl MatchHandler {
             .thread_shuffle_thread_id
             .and_then(|thread_id| u64::try_from(thread_id).ok())
         {
-            let lobby = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
+            let lobby = pending.state.lobby();
             if let Err(error) = self
                 .discord
                 .send_message(
@@ -3054,7 +2874,7 @@ impl MatchHandler {
             let (guild, pending_id) = (pending.guild_id, pending.pending_match_id);
             let actor = u64::try_from(context.user_id).map_err(|_| "Admin ID is invalid")?;
             let task_guard = guard.clone();
-            let detached = tokio::task::spawn_blocking(move || {
+            let detached = offload("manual replacement", move || {
                 let _guard = task_guard;
                 sessions
                     .replace_hosted_match_for_manual_record(
@@ -3062,12 +2882,11 @@ impl MatchHandler {
                         pending_id,
                         replacement_match_id,
                         actor,
-                        unix_seconds(),
+                        unix_now(),
                     )
                     .map_err(|error| error.to_string())
             })
-            .await
-            .map_err(|error| format!("manual replacement task failed: {error}"))?;
+            .await?;
             if let Err(error) = detached {
                 return followup_ephemeral(&responder, &format!("❌ {error}")).await;
             }
@@ -3075,11 +2894,11 @@ impl MatchHandler {
         let pending = if replacement.is_some() {
             let repository = self.pending.clone();
             let (guild, id) = (pending.guild_id, pending.pending_match_id);
-            tokio::task::spawn_blocking(move || repository.pending_match(guild, id))
-                .await
-                .map_err(|error| format!("replacement pending reload failed: {error}"))?
-                .map_err(|error| error.to_string())?
-                .ok_or("Pending match disappeared during replacement recording")?
+            blocking("replacement pending reload", move || {
+                repository.pending_match(guild, id)
+            })
+            .await?
+            .ok_or("Pending match disappeared during replacement recording")?
         } else {
             pending
         };
@@ -3088,14 +2907,12 @@ impl MatchHandler {
         let pending = if pending.state.extra.contains_key(HOSTED_CHANNEL_RESULT_KEY) {
             let repository = self.pending.clone();
             let (guild, id) = (pending.guild_id, pending.pending_match_id);
-            let cleared = tokio::task::spawn_blocking(move || {
+            let cleared = blocking("hosted summary marker", move || {
                 repository.mutate_pending_match(guild, id, |state| {
                     state.extra.remove(HOSTED_CHANNEL_RESULT_KEY);
                 })
             })
-            .await
-            .map_err(|error| format!("hosted summary marker task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             match cleared {
                 Some((pending, ())) => pending,
                 None => {
@@ -3200,8 +3017,7 @@ impl MatchHandler {
         for chunk in chunk_default_discord_content(&message) {
             responder
                 .followup(InteractionResponse::message(chunk).without_mentions())
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
 
         debug!(
@@ -3233,9 +3049,9 @@ impl MatchHandler {
             .and_then(|policy| policy.get("recorded_at"))
             .and_then(serde_json::Value::as_i64)
             .or(pending.state.shuffle_timestamp)
-            .unwrap_or_else(unix_seconds);
+            .unwrap_or_else(unix_now);
         let path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("record pet match activity", move || {
             let repository = PetEvolutionRepository::new(path);
             for id in participant_ids {
                 repository
@@ -3250,8 +3066,7 @@ impl MatchHandler {
             }
             Ok::<(), String>(())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
 
     fn spawn_moderation_completion_notifications(&self, guild_id: i64, match_id: i64) {
@@ -3674,13 +3489,11 @@ impl MatchHandler {
         let repository = self.pending.clone();
         let guild = pending.guild_id;
         let id = pending.pending_match_id;
-        let deleted = tokio::task::spawn_blocking(move || {
+        let deleted = blocking("record cleanup", move || {
             let _guard = guard;
             repository.delete_pending_match(guild, id)
         })
-        .await
-        .map_err(|error| format!("record cleanup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if deleted {
             self.spawn_recorded_match_discovery(guild, match_id, pending);
         }
@@ -3697,14 +3510,12 @@ impl MatchHandler {
         let guild = pending.guild_id;
         let id = pending.pending_match_id;
         let key = key.to_owned();
-        tokio::task::spawn_blocking(move || {
+        blocking("persist recording effect", move || {
             repository.mutate_pending_match(guild, id, move |state| {
                 state.extra.entry(key).or_insert(value);
             })
         })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?
+        .await?
         .map(|(record, ())| record)
         .ok_or_else(|| "pending match no longer exists; recording was cancelled".to_owned())
     }
@@ -3782,7 +3593,7 @@ impl MatchHandler {
                 .iter()
                 .filter_map(|id| i64::try_from(*id).ok())
                 .collect::<Vec<_>>();
-            tokio::task::spawn_blocking(move || {
+            offload("finish recorded match", move || {
                 rewards.award_generated_batch(GeneratedRewardBatch {
                     guild_id: guild,
                     player_ids: &ids,
@@ -3797,8 +3608,7 @@ impl MatchHandler {
                     event_nonce_tag: 6,
                 })
             })
-            .await
-            .map_err(|error| error.to_string())??;
+            .await??;
         }
         self.record_pet_match_activity(&pending, recorded.match_id)
             .await?;
@@ -3820,7 +3630,7 @@ impl MatchHandler {
         .into_iter()
         .flatten()
         .filter_map(|id| u64::try_from(id).ok());
-        let lobby = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
+        let lobby = pending.state.lobby();
         let winner = if winning_result == "radiant" {
             "Radiant"
         } else {
@@ -4265,10 +4075,8 @@ impl MatchHandler {
                 rewards.minigame_scale = value;
             }
             if let Some(ids) = policy.get("vanity_taxable_ids") {
-                rewards.vanity_tax = Arc::new(FrozenMatchVanityTax {
-                    guild_id: pending.guild_id,
-                    ids: serde_json::from_value(ids.clone()).map_err(|error| error.to_string())?,
-                });
+                rewards.saved_vanity_taxable_ids =
+                    Some(serde_json::from_value(ids.clone()).map_err(|error| error.to_string())?);
             }
             self.rewards = Arc::new(rewards);
         }
@@ -4678,7 +4486,7 @@ impl MatchHandler {
         core.openskill_updates = os_updates.values().copied().collect();
         core.openskill_algorithm_fingerprint = self.openskill.algorithm_fingerprint();
         core.first_calibration_ids = first_calibration_ids;
-        core.first_calibration_unix = unix_seconds();
+        core.first_calibration_unix = unix_now();
         if pending.state.exclusion_updates_deferred {
             core.exclusion_decay_ids = participant_ids.clone();
             core.full_exclusion_increment_ids = pending.state.full_exclusion_increment_ids.clone();
@@ -4690,7 +4498,7 @@ impl MatchHandler {
         core.expected_openskill_revision = Some(expected_openskill_revision);
         core.expected_low_priority = Some(low_priority);
         core.win_reward_jc = Some(self.config.jopacoin_win_reward);
-        core.settle_referrals_at = Some(unix_seconds());
+        core.settle_referrals_at = Some(unix_now());
         let vanity_taxable_ids: BTreeSet<i64> = match pending
             .state
             .extra
@@ -4699,7 +4507,7 @@ impl MatchHandler {
         {
             Some(ids) => serde_json::from_value(ids.clone())
                 .map_err(|error| format!("invalid saved vanity policy: {error}"))?,
-            None => self.rewards.vanity_tax.taxable_ids(pending.guild_id),
+            None => self.rewards.vanity_taxable_ids(pending.guild_id),
         };
         let payout_multiplier = pending
             .state
@@ -4709,7 +4517,7 @@ impl MatchHandler {
             .and_then(serde_json::Value::as_f64)
             .unwrap_or_else(|| {
                 self.economy
-                    .effects_at(pending.guild_id, unix_seconds())
+                    .effects_at(pending.guild_id, unix_now())
                     .map_or(1.0, |effects| effects.bet_payout_multiplier)
             });
         core.recording_policy = Some(
@@ -4845,16 +4653,12 @@ impl MatchHandler {
             &settlement,
             &self.profit_deductions(&vanity_taxable_ids, &low_priority_taxable_ids),
         )?;
-        LoanService::new(
-            LoanRepository::new(&self.database_path),
-            LoanPolicy {
-                cooldown_seconds: self.config.loan_cooldown_seconds,
-                max_amount: self.config.loan_max_amount,
-                fee_rate: self.config.loan_fee_rate,
-                max_debt: self.config.max_debt,
-            },
+        repay_match_loans(
+            &LoanRepository::new(&self.database_path),
+            &participant_ids,
+            Some(pending.guild_id),
+            match_id,
         )
-        .repay_outstanding_match_loans(&participant_ids, Some(pending.guild_id), match_id)
         .map_err(|error| error.to_string())?;
         let easter_eggs = self.collect_match_easter_eggs(
             &participant_ids,
@@ -5243,14 +5047,15 @@ impl MatchHandler {
                 })
             })
             .collect::<Vec<_>>();
-        let now = unix_seconds();
-        let targets = BuffService::new(ManashopRepository::new(&self.database_path), now)
+        let now = unix_now();
+        let targets = ManashopRepository::new(&self.database_path)
             .blood_pact_targets(
                 &credits
                     .iter()
                     .map(|credit| credit.discord_id)
                     .collect::<Vec<_>>(),
                 guild_id,
+                now,
             )
             .unwrap_or_default();
         if targets.is_empty() {
@@ -5332,8 +5137,8 @@ impl MatchHandler {
         player_ids.sort_unstable();
         player_ids.dedup();
         let player_ids_for_query = player_ids.clone();
-        let lobby_kind = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
-        let (players, low_priority_ids) = tokio::task::spawn_blocking(move || {
+        let lobby_kind = pending.state.lobby();
+        let (players, low_priority_ids) = blocking("shuffle embed player", move || {
             let mut players =
                 players_repository.get_by_ids(&player_ids_for_query, Some(guild_id))?;
             for player in &mut players {
@@ -5347,9 +5152,7 @@ impl MatchHandler {
                 });
             Ok::<_, cama_db::core_repositories::CoreRepositoryError>((players, badges))
         })
-        .await
-        .map_err(|error| format!("shuffle embed player task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let players_by_id = players
             .iter()
             .filter_map(|player| player.discord_id.map(|id| (id, player)))
@@ -5561,7 +5364,7 @@ impl MatchHandler {
         let matches = MatchRepository::new(&self.database_path);
         let shuffle_timestamp = pending.state.shuffle_timestamp.unwrap_or_default();
         let pending_match_id = pending.pending_match_id;
-        let (totals, recorded) = tokio::task::spawn_blocking(move || {
+        let (totals, recorded) = offload("bet totals", move || {
             let totals = bets
                 .get_pending_totals(Some(guild_id), shuffle_timestamp, Some(pending_match_id))
                 .map_err(|error| error.to_string())?;
@@ -5571,8 +5374,7 @@ impl MatchHandler {
                 .is_some();
             Ok::<_, String>((totals, recorded))
         })
-        .await
-        .map_err(|error| format!("bet totals task failed: {error}"))??;
+        .await??;
         let betting_seed = participant_excluded_betting_seed(pending);
         let (wager_name, wager_value) = format_betting_display(
             totals.radiant,
@@ -5580,7 +5382,7 @@ impl MatchHandler {
             &pending.state.betting_mode,
             BettingDisplayOptions {
                 lock_until: pending.state.bet_lock_until,
-                locked: recorded || !pending.state.betting_open(unix_seconds()),
+                locked: recorded || !pending.state.betting_open(unix_now()),
                 seed_radiant: betting_seed.radiant,
                 seed_dire: betting_seed.dire,
                 seed_bonus: betting_seed.bonus,
@@ -5606,17 +5408,14 @@ impl MatchHandler {
         let Some(lock_until) = pending.state.bet_lock_until else {
             return;
         };
-        let seconds_until_close = lock_until.saturating_sub(unix_seconds());
+        let seconds_until_close = lock_until.saturating_sub(unix_now());
         if seconds_until_close <= 0 {
             return;
         }
         if notify_subscribers && let Some(reminders) = self.betting_reminders.get().cloned() {
             let guild_id = pending.guild_id;
             let pending_match_id = pending.pending_match_id;
-            let lobby_kind = match parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref()) {
-                LobbyKind::Open => ReminderLobbyKind::Open,
-                LobbyKind::LowSkill => ReminderLobbyKind::LowSkill,
-            };
+            let lobby_kind = pending.state.lobby();
             tokio::spawn(async move {
                 if let Err(error) = reminders
                     .notify_betting(guild_id, lock_until, pending_match_id, lobby_kind)
@@ -5778,7 +5577,7 @@ impl MatchHandler {
                     lock_until: Some(expected_lock_until),
                     pending_match_id: Some(pending_match_id),
                     is_final_warning,
-                    now: unix_seconds(),
+                    now: unix_now(),
                     pending_state: &pending_state,
                     message_info: &message_info,
                     totals: ReminderPotTotals {
@@ -5829,15 +5628,11 @@ impl MatchHandler {
             }
         }
         if plan.locked_wager_refresh.is_some() {
-            let _ = self.refresh_shuffle_messages(&pending, true).await;
+            let _ = self.refresh_shuffle_messages(&pending).await;
         }
     }
 
-    async fn refresh_shuffle_messages(
-        &self,
-        pending: &PendingMatchRecord,
-        _locked: bool,
-    ) -> (usize, Vec<String>) {
+    async fn refresh_shuffle_messages(&self, pending: &PendingMatchRecord) -> (usize, Vec<String>) {
         let embed = match self.render_shuffle_embed(pending).await {
             Ok(embed) => embed,
             Err(error) => return (0, vec![error.to_string()]),
@@ -5892,18 +5687,16 @@ impl MatchHandler {
         pending_match_id: i64,
     ) -> Result<MatchWagerRefreshReport, String> {
         let repository = self.pending.clone();
-        let pending = tokio::task::spawn_blocking(move || {
+        let pending = blocking("wager refresh lookup", move || {
             repository.pending_match(guild_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("wager refresh lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?
+        .await?
         .ok_or_else(|| {
             format!(
                 "pending match {pending_match_id} not found in guild {guild_id} for wager refresh"
             )
         })?;
-        let (refreshed, failures) = self.refresh_shuffle_messages(&pending, false).await;
+        let (refreshed, failures) = self.refresh_shuffle_messages(&pending).await;
         Ok(MatchWagerRefreshReport {
             attempted: refreshed.saturating_add(failures.len()),
             refreshed,
@@ -5977,31 +5770,25 @@ impl AdminMatchControl for MatchHandler {
             .checked_mul(60)
             .ok_or_else(|| "betting extension overflow".to_owned())?;
         let repository = self.pending.clone();
-        let extension = tokio::task::spawn_blocking(move || {
+        let extension = blocking("betting extension", move || {
             repository.extend_betting_atomic(
                 request.guild_id,
                 request.pending_match_id,
-                unix_seconds(),
+                unix_now(),
                 extension_seconds,
             )
         })
-        .await
-        .map_err(|error| format!("betting extension task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         self.cancel_betting_tasks(request.guild_id, Some(request.pending_match_id));
         self.schedule_betting_reminders(&extension.pending_match, true);
         let (refreshed_routes, refresh_failures) = self
-            .refresh_shuffle_messages(&extension.pending_match, false)
+            .refresh_shuffle_messages(&extension.pending_match)
             .await;
         Ok(AdminExtendBettingResult {
             pending_match_id: request.pending_match_id,
             old_bet_lock_until: extension.old_lock_until,
             new_bet_lock_until: extension.new_lock_until,
-            lobby_label: parse_persisted_lobby_kind(
-                extension.pending_match.state.lobby_kind.as_deref(),
-            )
-            .label()
-            .to_owned(),
+            lobby_label: extension.pending_match.state.lobby().label().to_owned(),
             jump_url: extension.pending_match.state.shuffle_message_jump_url,
             refreshed_routes,
             refresh_failures,
@@ -6013,7 +5800,7 @@ impl AdminMatchControl for MatchHandler {
         guild_id: i64,
     ) -> Result<AdminRoleBackfillResult, String> {
         let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("role backfill", move || {
             let matches = MatchRepository::new(&database_path);
             let report = matches
                 .backfill_derived_roles(Some(guild_id))
@@ -6042,20 +5829,12 @@ impl AdminMatchControl for MatchHandler {
                 player_roles_above_minimum_sample: coverage.player_roles_above_minimum_sample,
             })
         })
-        .await
-        .map_err(|error| format!("role backfill task failed: {error}"))?
+        .await?
     }
 }
 
 fn checked_i32(value: i64, name: &'static str) -> Result<i32, MatchProviderBuildError> {
     i32::try_from(value).map_err(|_| MatchProviderBuildError::InvalidConfig(name))
-}
-
-fn unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
 }
 
 fn reminder_type(kind: BettingReminderType) -> MessageReminderType {
@@ -6080,18 +5859,6 @@ impl BettingFlavorPort for StaticBettingFlavor {
         let examples = FlavorEvent::BetLastCall.examples();
         let index = fastrand::usize(0..examples.len());
         Ok(examples.get(index).map(|line| (*line).to_owned()))
-    }
-}
-
-struct ProductionBettingGuildAiConfig {
-    repository: GuildConfigRepository,
-}
-
-impl GuildAiConfigPort for ProductionBettingGuildAiConfig {
-    fn ai_enabled(&self, guild_id: i64) -> Result<bool, String> {
-        self.repository
-            .get_ai_enabled(guild_id)
-            .map_err(|error| error.to_string())
     }
 }
 
@@ -6123,7 +5890,7 @@ fn reminder_pending_state(pending: &PendingMatchRecord) -> PendingBettingState {
         },
         bet_lock_until: pending.state.bet_lock_until,
         pending_match_id: Some(pending.pending_match_id),
-        lobby_kind: parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref()),
+        lobby_kind: pending.state.lobby(),
         bet_seed_radiant: betting_seed.radiant,
         bet_seed_dire: betting_seed.dire,
         bet_seed_bonus: betting_seed.bonus,
@@ -6164,38 +5931,7 @@ fn reminder_discord_message(
     }
 }
 
-fn monotonic_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |duration| duration.as_secs_f64())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string().into())
-}
-
 const RETIRED_MATCH_MESSAGE: &str = "This pending match contains retired test players. Use `/record` with the abort result to refund it.";
-
-fn parse_lobby_kind(value: &str) -> Result<LobbyKind, InteractionHandlerError> {
-    match value {
-        "open" => Ok(LobbyKind::Open),
-        "lowskill" => Ok(LobbyKind::LowSkill),
-        value => Err(format!("unknown lobby kind {value:?}").into()),
-    }
-}
-
-fn parse_persisted_lobby_kind(value: Option<&str>) -> LobbyKind {
-    match value {
-        Some("lowskill") => LobbyKind::LowSkill,
-        _ => LobbyKind::Open,
-    }
-}
 
 const fn first_pick_team(radiant: bool) -> &'static str {
     if radiant { "Radiant" } else { "Dire" }
@@ -6308,13 +6044,6 @@ fn lobby_wait_minutes(
             })
         })
         .collect()
-}
-
-fn lobby_kind_value(kind: LobbyKind) -> &'static str {
-    match kind {
-        LobbyKind::Open => "open",
-        LobbyKind::LowSkill => "lowskill",
-    }
 }
 
 fn sql_datetime(value: &SqlValue) -> Option<DateTime<Utc>> {

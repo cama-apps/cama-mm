@@ -34,8 +34,6 @@ pub mod pet_eating_repository;
 pub mod pet_evolution_repository;
 #[path = "../../cama-db/src/pet_keepsakes.rs"]
 pub mod pet_keepsake_repository;
-#[path = "../../cama-db/src/pet_migration_contracts.rs"]
-pub mod pet_migration_contracts;
 #[path = "../../cama-db/src/pet.rs"]
 pub mod pet_repository;
 #[path = "../../cama-db/src/shop_runtime.rs"]

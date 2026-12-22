@@ -3,7 +3,7 @@
 //! This module reuses the Dig artifact catalog, injects all entropy, and
 //! isolates the relic effects of the rework. It does not open SQLite or compose Discord commands.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 use cama_domain::dig_economy::scale_positive_dig_jc;
 use cama_domain::dig_stats::{MinerStats, miner_stat_effects};
@@ -11,52 +11,6 @@ use cama_domain::game_date::game_date_for_timestamp;
 
 use crate::dig_bosses::PINNACLE_DEPTH;
 use crate::dig_service::{LuminosityLevel, luminosity_level};
-
-pub const RELIC_SLOTS_BASE: i64 = 1;
-pub const RELIC_SLOTS_MAX: i64 = 6;
-
-#[cfg(test)]
-pub const NEW_RELIC_IDS: [&str; 8] = [
-    "prism_heart",
-    "mana_conduit",
-    "bloodstone",
-    "gamblers_charm",
-    "vendetta_coin",
-    "mentors_lantern",
-    "stormcaller",
-    "slow_drip",
-];
-
-#[cfg(test)]
-pub const DORMANT_RELIC_IDS: [&str; 7] = [
-    "root_network",
-    "frozen_clock",
-    "hollow_eye",
-    "mycelium_link",
-    "hollow_fang",
-    "echo_lantern",
-    "patient_stone",
-];
-
-#[cfg(test)]
-pub const BUFF_FUN_RELIC_IDS: [&str; 7] = [
-    "midas_splinter",
-    "lucky_seam",
-    "prospectors_streak",
-    "first_light",
-    "berserkers_mark",
-    "gamblers_edge",
-    "deaths_door",
-];
-
-pub const TROPHY_RELIC_IDS: [&str; 6] = [
-    "weeping_fang",
-    "runebitten_shard",
-    "aching_spine",
-    "listening_shard",
-    "hateborn_ember",
-    "deaths_door",
-];
 
 /// Python's `TROPHY_CARVE_RATE`: the per-kill chance a boss's signature trophy
 /// carves, rolled on every full kill until the player owns it.
@@ -149,36 +103,6 @@ pub trait RelicEntropy {
     fn unit(&mut self) -> f64;
 }
 
-#[derive(Clone, Debug)]
-pub struct ScriptedRelicEntropy {
-    values: VecDeque<f64>,
-    fallback: f64,
-}
-
-impl ScriptedRelicEntropy {
-    #[must_use]
-    pub fn new(values: impl IntoIterator<Item = f64>) -> Self {
-        Self {
-            values: values.into_iter().collect(),
-            fallback: 1.0,
-        }
-    }
-
-    #[must_use]
-    pub fn constant(value: f64) -> Self {
-        Self {
-            values: VecDeque::new(),
-            fallback: value,
-        }
-    }
-}
-
-impl RelicEntropy for ScriptedRelicEntropy {
-    fn unit(&mut self) -> f64 {
-        self.values.pop_front().unwrap_or(self.fallback)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct YieldContext<'a> {
     pub weather_code: Option<&'a str>,
@@ -241,13 +165,6 @@ pub fn relic_jc_yield_multiplier(
 pub fn storm_negates_hazard(relics: &RelicSet, weather_code: Option<&str>) -> bool {
     weather_code.is_some_and(|weather| weather.eq_ignore_ascii_case("storm"))
         && relics.contains("stormcaller")
-}
-
-#[must_use]
-pub fn relic_slot_cap(prestige: i64) -> i64 {
-    prestige
-        .saturating_add(RELIC_SLOTS_BASE)
-        .min(RELIC_SLOTS_MAX)
 }
 
 const GAME_DAY_BOUNDARY_UTC_SECONDS: i64 = 12 * 3_600;

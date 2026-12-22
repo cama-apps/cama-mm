@@ -1,7 +1,9 @@
 //! Migrated-SQLite production-path twins for the reward-ordering policy cases.
 
 use cama_app::dig_loot::{LootEntropy, SeededLootEntropy};
-use cama_app::dig_runtime::{DigRuntimeRequest, DigRuntimeService};
+use cama_app::dig_runtime::{
+    DigRuntimeDeliveryContext, DigRuntimeOutcome, DigRuntimeRequest, DigRuntimeService,
+};
 use cama_app::dig_service::layer_at;
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::economy_event_repository::{
@@ -173,7 +175,16 @@ fn latest_detail(database: &NamedTempFile, actor: i64, guild: i64) -> Value {
     serde_json::from_str(&raw).expect("detail JSON")
 }
 
-// tests/test_dig_reward_policy.py::test_live_dig_scales_full_positive_payout_before_sinks
+fn dig(database: &NamedTempFile, request: DigRuntimeRequest) -> DigRuntimeOutcome {
+    DigRuntimeService::sqlite(database.path())
+        .dig_with_delivery(
+            request,
+            DigRuntimeDeliveryContext::new(1, 2, "Test Miner", None),
+        )
+        .expect("live Dig")
+        .outcome
+}
+
 #[test]
 fn live_dig_scales_full_positive_payout_before_sinks() {
     let database = NamedTempFile::new().expect("normal reward database");
@@ -189,15 +200,16 @@ fn live_dig_scales_full_positive_payout_before_sinks() {
             |row| row.get(0),
         )
         .expect("normal balance");
-    let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+    let outcome = dig(
+        &database,
+        DigRuntimeRequest {
             discord_id: NORMAL_ACTOR,
             guild_id: NORMAL_GUILD,
             now,
             paid: false,
             forced_event: false,
-        })
-        .expect("live normal Dig");
+        },
+    );
     assert!(outcome.success, "live Dig failed: {:?}", outcome.error);
     assert!(!outcome.cave_in);
     let detail = latest_detail(&database, NORMAL_ACTOR, NORMAL_GUILD);
@@ -223,7 +235,6 @@ fn live_dig_scales_full_positive_payout_before_sinks() {
     );
 }
 
-// tests/test_dig_reward_policy.py::test_cave_in_scales_combined_positive_reward_once
 #[test]
 fn cave_in_scales_combined_positive_reward_once() {
     let database = NamedTempFile::new().expect("cave reward database");
@@ -256,15 +267,16 @@ fn cave_in_scales_combined_positive_reward_once() {
             |row| row.get(0),
         )
         .expect("cave balance");
-    let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+    let outcome = dig(
+        &database,
+        DigRuntimeRequest {
             discord_id: CAVE_ACTOR,
             guild_id: CAVE_GUILD,
             now,
             paid: false,
             forced_event: false,
-        })
-        .expect("live cave Dig");
+        },
+    );
     assert!(outcome.success, "live cave Dig failed: {:?}", outcome.error);
     assert!(outcome.cave_in);
     let detail = latest_detail(&database, CAVE_ACTOR, CAVE_GUILD);

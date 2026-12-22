@@ -19,6 +19,33 @@ fn gc_statistics_fixture() -> (NamedTempFile, MatchRecordingRepository) {
     (file, repository)
 }
 
+fn saved_statistics(file: &NamedTempFile, match_id: i64, guild_id: Option<i64>) -> Option<String> {
+    crate::core_repositories::MatchRepository::new(file.path())
+        .gc_statistics(match_id, guild_id)
+        .unwrap()
+}
+
+impl<'a> IncomeAwardRequest<'a> {
+    /// An untaxed award with no durable marker.
+    const fn ordinary(discord_id: i64, gross: i64, source: &'a str) -> Self {
+        Self {
+            discord_id,
+            gross,
+            garnishment_rate: 0.0,
+            apply_bankruptcy_penalty: false,
+            bankruptcy_penalty_rate_per_game: 0.0,
+            vanity_tax_rate: 0.0,
+            low_priority_tax_rate: 0.0,
+            decrement_bankruptcy_penalty: false,
+            source,
+            related_type: None,
+            related_id: None,
+            reason: source,
+            exact_once: false,
+        }
+    }
+}
+
 #[test]
 fn gc_statistics_preserve_first_sparse_snapshot_across_retries_and_guild_scoped_reads() {
     let (file, repository) = gc_statistics_fixture();
@@ -34,30 +61,18 @@ fn gc_statistics_preserve_first_sparse_snapshot_across_retries_and_guild_scoped_
         .unwrap();
     let reopened = MatchRecordingRepository::new(file.path());
     assert_eq!(
-        serde_json::from_str::<JsonValue>(
-            &reopened.gc_statistics(1, Some(GUILD)).unwrap().unwrap()
-        )
-        .unwrap(),
+        serde_json::from_str::<JsonValue>(&saved_statistics(&file, 1, Some(GUILD)).unwrap())
+            .unwrap(),
         payload
     );
-    assert!(
-        reopened
-            .gc_statistics(1, Some(GUILD + 1))
-            .unwrap()
-            .is_none()
-    );
-    assert!(reopened.gc_statistics(1, None).unwrap().is_none());
+    assert!(saved_statistics(&file, 1, Some(GUILD + 1)).is_none());
+    assert!(saved_statistics(&file, 1, None).is_none());
     reopened
         .save_gc_statistics(2, None, 901, "{\"match_id\":901,\"radiant_win\":false}")
         .unwrap();
-    assert!(reopened.gc_statistics(2, Some(0)).unwrap().is_some());
+    assert!(saved_statistics(&file, 2, Some(0)).is_some());
 
     let read_repository = crate::core_repositories::MatchRepository::new(file.path());
-    assert_eq!(
-        read_repository.gc_statistics(1, Some(GUILD)).unwrap(),
-        reopened.gc_statistics(1, Some(GUILD)).unwrap()
-    );
-    assert!(read_repository.gc_statistics(1, None).unwrap().is_none());
     assert_eq!(
         read_repository
             .raw_enrichment_data(1, Some(GUILD))
@@ -81,7 +96,7 @@ fn gc_statistics_preserve_first_sparse_snapshot_across_retries_and_guild_scoped_
 
 #[test]
 fn gc_statistics_reject_invalid_identity_and_winner_without_persisting() {
-    let (_file, repository) = gc_statistics_fixture();
+    let (file, repository) = gc_statistics_fixture();
     for (guild, valve_id, payload) in [
         (Some(GUILD + 1), 900, "{\"match_id\":900}"),
         (Some(GUILD), 901, "{\"match_id\":901}"),
@@ -96,7 +111,7 @@ fn gc_statistics_reject_invalid_identity_and_winner_without_persisting() {
             repository.save_gc_statistics(1, guild, valve_id, payload),
             Err(MatchRecordingRepositoryError::InvalidGcStatistics(_))
         ));
-        assert!(repository.gc_statistics(1, Some(GUILD)).unwrap().is_none());
+        assert!(saved_statistics(&file, 1, Some(GUILD)).is_none());
     }
     assert!(
         repository
@@ -116,7 +131,7 @@ fn gc_statistics_cannot_be_rebound_when_external_match_identity_changes() {
         .execute("UPDATE matches SET valve_match_id=999 WHERE match_id=1", [])
         .unwrap();
     assert!(
-        repository.gc_statistics(1, Some(GUILD)).unwrap().is_none(),
+        saved_statistics(&file, 1, Some(GUILD)).is_none(),
         "old statistics must never be returned for another Valve match"
     );
     assert!(
@@ -159,7 +174,7 @@ fn gc_statistics_prevent_enrichment_from_replacing_the_valve_match_association()
         .unwrap();
     assert_eq!(valve_id, 900);
     assert_eq!(payload, "{\"duration\":20}");
-    assert!(repository.gc_statistics(1, Some(GUILD)).unwrap().is_some());
+    assert!(saved_statistics(&file, 1, Some(GUILD)).is_some());
 }
 
 static FIXTURE_DATABASE_TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
@@ -475,7 +490,7 @@ fn insert_recorded_match(fixture: &Fixture, radiant: &[i64], dire: &[i64]) -> i6
         )
         .expect("insert fixture match");
     let match_id = transaction.last_insert_rowid();
-    for (team, ids) in [(TeamSide::Radiant, radiant), (TeamSide::Dire, dire)] {
+    for (team_number, team, ids) in [(1, TeamSide::Radiant, radiant), (2, TeamSide::Dire, dire)] {
         for discord_id in ids {
             transaction
                 .execute(
@@ -486,7 +501,7 @@ fn insert_recorded_match(fixture: &Fixture, radiant: &[i64], dire: &[i64]) -> i6
                         match_id,
                         discord_id,
                         GUILD,
-                        team.number(),
+                        team_number,
                         team == TeamSide::Radiant,
                         team.name()
                     ],

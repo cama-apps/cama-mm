@@ -1,26 +1,19 @@
-//! Existing-schema SQLite composition for the daily economy-event controller.
+//! Daily economy-event controller over the live SQLite schema.
 //!
-//! The generic policy service deliberately models an abstract two-phase event
-//! store. Production SQLite already has a stronger primitive: one transaction
-//! inserts the unique guild-day row, applies every direct balance effect, and
-//! records its ledger context. This facade reuses the policy math while routing
-//! activation and delivery stamps through that atomic repository operation.
+//! One transaction inserts the unique guild-day row, applies every direct
+//! balance effect, and records its ledger context. This service decides what
+//! that event is with the policy in [`crate::economy_event_service`].
 
 use std::path::Path;
-use std::sync::Mutex;
 
 use cama_db::economy_event_repository as db;
 use thiserror::Error;
 
 use crate::economy_event_service::{
-    BalanceSheet, Clock, DeterministicEventRng, Direction, EVENT_CATALOG, EconomyEventConfig,
-    EconomyEventEffects, EconomyEventError, EconomyEventService, EventRng, FixedClock, GuildId,
-    MemoryEconomy, MemoryEventStore, SECOND_ANNOUNCEMENT_DELAY_SECONDS, SurfaceVolumes,
-    SystemClock, apply_reward_multiplier, daily_target_correction,
+    EVENT_CATALOG, EconomyEventConfig, EconomyEventError, SECOND_ANNOUNCEMENT_DELAY_SECONDS,
+    announcement_text, apply_reward_multiplier, band_for_weekly_deviation, daily_target_correction,
+    estimate_effect, shortlist_index,
 };
-
-type PlanningService =
-    EconomyEventService<MemoryEventStore, MemoryEconomy, FixedClock, DeterministicEventRng>;
 
 #[derive(Debug, Error)]
 pub enum SqliteEconomyEventError {
@@ -28,71 +21,24 @@ pub enum SqliteEconomyEventError {
     Repository(#[from] db::EconomyEventRepositoryError),
     #[error(transparent)]
     Policy(#[from] EconomyEventError),
-    #[error("economy-event RNG lock is poisoned")]
-    RngLock,
-    #[error("economy-event catalog has no {0} candidates")]
-    EmptyCatalog(&'static str),
 }
 
 /// Production controller over the schema admitted by `cama-runtime`.
 ///
 /// Methods are synchronous by design. Runtime callers must execute them on
 /// Tokio's blocking pool because every operation may open SQLite connections.
-pub struct SqliteEconomyEventService<C = SystemClock, R = DeterministicEventRng> {
+pub struct SqliteEconomyEventService {
     repository: db::EconomyEventRepository,
     config: EconomyEventConfig,
-    clock: C,
-    rng: Mutex<R>,
 }
 
-impl SqliteEconomyEventService<SystemClock, DeterministicEventRng> {
+impl SqliteEconomyEventService {
     #[must_use]
     pub fn new(database_path: impl AsRef<Path>, config: EconomyEventConfig) -> Self {
-        Self::with_clock_and_rng(database_path, config, SystemClock, DeterministicEventRng)
-    }
-}
-
-impl<C, R> SqliteEconomyEventService<C, R>
-where
-    C: Clock,
-    R: EventRng,
-{
-    #[must_use]
-    pub fn with_clock_and_rng(
-        database_path: impl AsRef<Path>,
-        config: EconomyEventConfig,
-        clock: C,
-        rng: R,
-    ) -> Self {
         Self {
             repository: db::EconomyEventRepository::new(database_path),
             config: config.normalized(),
-            clock,
-            rng: Mutex::new(rng),
         }
-    }
-
-    #[must_use]
-    pub const fn config(&self) -> &EconomyEventConfig {
-        &self.config
-    }
-
-    pub fn ensure_daily_event(
-        &self,
-        guild_id: i64,
-    ) -> Result<(Option<db::EconomyEvent>, bool), SqliteEconomyEventError> {
-        self.ensure_daily_event_at(guild_id, self.clock.now())
-    }
-
-    /// Create and atomically apply the active guild-day event, or recover the
-    /// already committed row after a process/Discord failure.
-    pub fn ensure_daily_event_at(
-        &self,
-        guild_id: i64,
-        now: i64,
-    ) -> Result<(Option<db::EconomyEvent>, bool), SqliteEconomyEventError> {
-        self.ensure_daily_event_with_target_at(guild_id, now)
-            .map(|(event, created, _)| (event, created))
     }
 
     /// Also return the effective guild policy used for this wake's announcements.
@@ -101,8 +47,7 @@ where
         guild_id: i64,
         now: i64,
     ) -> Result<(Option<db::EconomyEvent>, bool, f64), SqliteEconomyEventError> {
-        let planner = self.planning_service(now);
-        let event_date = planner.event_date_for_timestamp(now)?;
+        let event_date = self.config.event_date_for_timestamp(now)?;
         let policy_mode = if self.config.enabled {
             db::PolicyMode::Normal
         } else {
@@ -124,7 +69,7 @@ where
             self.ensure_activation_snapshot(guild_id, &event_date, now)?;
             return Ok((Some(existing), false, policy.target_annual_rate));
         }
-        if planner.is_before_daily_trigger(now)? {
+        if self.config.is_before_daily_trigger(now)? {
             return Ok((None, false, policy.target_annual_rate));
         }
 
@@ -140,13 +85,12 @@ where
         let (direction, severity, required_effect, observed_daily_flow) = trends
             .get(&7)
             .and_then(Option::as_ref)
-            .map_or((Direction::Neutral, 1, 0, 0), |weekly| {
+            .map_or((db::EventDirection::Neutral, 1, 0, 0), |weekly| {
                 let elapsed_days = weekly.elapsed_days.max(1.0);
                 let target_period_rate =
                     (1.0 + policy.target_annual_rate).powf(elapsed_days / 365.0) - 1.0;
                 let weekly_deviation = weekly.period_rate - target_period_rate;
-                let (direction, severity) =
-                    PlanningService::band_for_weekly_deviation(weekly_deviation);
+                let (direction, severity) = band_for_weekly_deviation(weekly_deviation);
                 let required_effect = daily_target_correction(
                     weekly.anchor_stock,
                     target_period_rate,
@@ -157,20 +101,18 @@ where
                     (weekly.change_jc as f64 / elapsed_days).round_ties_even() as i64;
                 (direction, severity, required_effect, observed_daily_flow)
             });
-        let db_volumes = self.repository.get_surface_daily_volumes(
+        let volumes = self.repository.get_surface_daily_volumes(
             Some(guild_id),
             self.config.lookback_days,
             now,
         )?;
-        let balance_sheet = app_balance_sheet(&before);
-        let volumes = app_surface_volumes(&db_volumes);
         let mut candidates = EVENT_CATALOG
             .iter()
             .copied()
             .filter(|template| template.direction == direction)
             .map(|template| {
-                let effects = planner.effects_for(template, severity, &balance_sheet);
-                let expected = PlanningService::estimate_effect(&effects, &volumes);
+                let effects = self.config.effects_for(template, severity, &before);
+                let expected = estimate_effect(&effects, &volumes);
                 (
                     required_effect.abs_diff(expected),
                     template,
@@ -180,36 +122,28 @@ where
             })
             .collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| candidate.0);
-        let shortlist_len = candidates.len().min(3);
-        if shortlist_len == 0 {
-            return Err(SqliteEconomyEventError::EmptyCatalog(direction.as_str()));
-        }
-        let selected = self
-            .rng
-            .lock()
-            .map_err(|_| SqliteEconomyEventError::RngLock)?
-            .choose_index(GuildId(guild_id), &event_date, shortlist_len);
-        let (_, template, effects, expected_effect_jc) =
-            candidates[selected.min(shortlist_len - 1)].clone();
-        let (starts_at, ends_at) = planner.event_window(&event_date)?;
+        let picked = shortlist_index(guild_id, &event_date, candidates.len().min(3));
+        let (_, template, effects, expected_effect_jc) = candidates.swap_remove(picked);
+        let (starts_at, ends_at) = self.config.event_window(&event_date)?;
+        let announcement = announcement_text(
+            template,
+            severity,
+            &effects,
+            required_effect,
+            observed_daily_flow,
+        );
         let draft = db::EventDraft {
             event_date: event_date.clone(),
             name: template.name.to_owned(),
             hero: template.hero.to_owned(),
-            direction: db_direction(direction),
+            direction,
             severity: i64::from(severity),
             target_effect_jc: required_effect,
             forecast_flow_jc: observed_daily_flow,
             expected_effect_jc,
             monetary_stock_before: before.monetary_stock,
-            effects: db_effects(&effects),
-            announcement: PlanningService::announcement_text(
-                template,
-                severity,
-                &effects,
-                required_effect,
-                observed_daily_flow,
-            ),
+            effects,
+            announcement,
             starts_at,
             ends_at,
             created_at: now,
@@ -225,19 +159,11 @@ where
         ))
     }
 
-    pub fn seconds_until_next_trigger(&self) -> Result<i64, SqliteEconomyEventError> {
-        self.seconds_until_next_trigger_at(self.clock.now())
-    }
-
     pub fn seconds_until_next_trigger_at(&self, now: i64) -> Result<i64, SqliteEconomyEventError> {
-        Ok(self
-            .planning_service(now)
-            .seconds_until_next_trigger(Some(now))?)
+        Ok(self.config.seconds_until_next_trigger(now)?)
     }
 
-    /// Apply the same active Pacific-day reward multiplier used by Python.
-    /// This is a read-only operation; command providers call it after central
-    /// minigame scaling and fall back to that scaled amount on error.
+    /// Apply the active event's reward multiplier to an already scaled amount.
     pub fn adjust_reward_at(
         &self,
         guild_id: i64,
@@ -251,25 +177,22 @@ where
         Ok(apply_reward_multiplier(amount, multiplier))
     }
 
-    /// Read the active Pacific-day effects without creating an event or
-    /// mutating its delivery state. Match and prediction settlement use this
-    /// so their disclosed multipliers share the facade's DST/date policy.
+    /// The active event's effects; neutral when no event covers `now`.
     pub fn effects_at(
         &self,
         guild_id: i64,
         now: i64,
-    ) -> Result<EconomyEventEffects, SqliteEconomyEventError> {
+    ) -> Result<db::EventEffects, SqliteEconomyEventError> {
         if !self.config.enabled {
-            return Ok(EconomyEventEffects::default());
+            return Ok(db::EventEffects::default());
         }
-        let event_date = self.planning_service(now).event_date_for_timestamp(now)?;
+        let event_date = self.config.event_date_for_timestamp(now)?;
         Ok(self
             .repository
             .get_event_for_date(Some(guild_id), &event_date)?
             .filter(|event| event.starts_at <= now && now < event.ends_at)
-            .map_or_else(EconomyEventEffects::default, |event| {
-                app_event_effects(&event.effects)
-            }))
+            .map(|event| event.effects)
+            .unwrap_or_default())
     }
 
     #[must_use]
@@ -284,16 +207,6 @@ where
         (reminder_at <= now && now < event.ends_at).then_some("reminder")
     }
 
-    pub fn mark_event_announced(
-        &self,
-        guild_id: i64,
-        event_id: i64,
-    ) -> Result<bool, SqliteEconomyEventError> {
-        Ok(self
-            .repository
-            .mark_event_announced(Some(guild_id), event_id, self.clock.now())?)
-    }
-
     pub fn mark_event_announced_at(
         &self,
         guild_id: i64,
@@ -305,18 +218,6 @@ where
             .mark_event_announced(Some(guild_id), event_id, now)?)
     }
 
-    pub fn mark_event_reminder_announced(
-        &self,
-        guild_id: i64,
-        event_id: i64,
-    ) -> Result<bool, SqliteEconomyEventError> {
-        Ok(self.repository.mark_event_reminder_announced(
-            Some(guild_id),
-            event_id,
-            self.clock.now(),
-        )?)
-    }
-
     pub fn mark_event_reminder_announced_at(
         &self,
         guild_id: i64,
@@ -326,16 +227,6 @@ where
         Ok(self
             .repository
             .mark_event_reminder_announced(Some(guild_id), event_id, now)?)
-    }
-
-    fn planning_service(&self, now: i64) -> PlanningService {
-        EconomyEventService::new(
-            MemoryEventStore::default(),
-            MemoryEconomy::default(),
-            FixedClock::new(now),
-            DeterministicEventRng,
-            self.config.clone(),
-        )
     }
 
     fn ensure_activation_snapshot(
@@ -357,159 +248,289 @@ where
     }
 }
 
-fn app_balance_sheet(sheet: &db::BalanceSheet) -> BalanceSheet {
-    BalanceSheet {
-        player_wallets: sheet.player_wallets,
-        positive_wallets: sheet.positive_wallets,
-        visible_debt: sheet.visible_debt,
-        player_count: sheet.player_count,
-        average_wallet: sheet.average_wallet,
-        reserve_available: sheet.reserve_available,
-        reserve_locked: sheet.reserve_locked,
-        reserve_next_match_pot: sheet.reserve_next_match_pot,
-        prediction_open_cash: sheet.prediction_open_cash,
-        wager_escrow: sheet.wager_escrow,
-        monetary_stock: sheet.monetary_stock,
-    }
-}
-
-fn app_surface_volumes(volumes: &db::SurfaceVolumes) -> SurfaceVolumes {
-    SurfaceVolumes {
-        reward_credits: volumes.reward_credits,
-        gamba_credits: volumes.gamba_credits,
-        gamba_debits: volumes.gamba_debits,
-        bet_payouts: volumes.bet_payouts,
-        prediction_payouts: volumes.prediction_payouts,
-    }
-}
-
-fn app_event_effects(effects: &db::EventEffects) -> EconomyEventEffects {
-    EconomyEventEffects {
-        reward_multiplier: effects.reward_multiplier,
-        gamba_win_multiplier: effects.gamba_win_multiplier,
-        gamba_loss_multiplier: effects.gamba_loss_multiplier,
-        bet_payout_multiplier: effects.bet_payout_multiplier,
-        prediction_payout_multiplier: effects.prediction_payout_multiplier,
-        prediction_depth_multiplier: effects.prediction_depth_multiplier,
-        prediction_spread_ticks_delta: i32::try_from(effects.prediction_spread_ticks_delta)
-            .unwrap_or_else(|_| {
-                if effects.prediction_spread_ticks_delta.is_negative() {
-                    i32::MIN
-                } else {
-                    i32::MAX
-                }
-            }),
-        reserve_burn_jc: effects.reserve_burn_jc,
-        reserve_release_jc: effects.reserve_release_jc,
-        wallet_burn_rate: effects.wallet_burn_rate,
-        wallet_burn_jc: effects.wallet_burn_jc,
-        wallet_collection_jc: effects.wallet_collection_jc,
-        reserve_voting_disabled: effects.reserve_voting_disabled,
-    }
-}
-
-const fn db_direction(direction: Direction) -> db::EventDirection {
-    match direction {
-        Direction::Deflationary => db::EventDirection::Deflationary,
-        Direction::Neutral => db::EventDirection::Neutral,
-        Direction::Boon => db::EventDirection::Boon,
-    }
-}
-
-fn db_effects(effects: &crate::economy_event_service::EconomyEventEffects) -> db::EventEffects {
-    db::EventEffects {
-        reward_multiplier: effects.reward_multiplier,
-        gamba_win_multiplier: effects.gamba_win_multiplier,
-        gamba_loss_multiplier: effects.gamba_loss_multiplier,
-        bet_payout_multiplier: effects.bet_payout_multiplier,
-        prediction_payout_multiplier: effects.prediction_payout_multiplier,
-        prediction_depth_multiplier: effects.prediction_depth_multiplier,
-        prediction_spread_ticks_delta: i64::from(effects.prediction_spread_ticks_delta),
-        reserve_burn_jc: effects.reserve_burn_jc,
-        reserve_release_jc: effects.reserve_release_jc,
-        wallet_burn_rate: effects.wallet_burn_rate,
-        wallet_burn_jc: effects.wallet_burn_jc,
-        wallet_collection_jc: effects.wallet_collection_jc,
-        reserve_voting_disabled: effects.reserve_voting_disabled,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::test_support::copy_migrated_database as initialize_or_migrate;
-    use cama_db::economy_event_repository::{
-        EconomyEventRepository, EventDirection, EventDraft, EventEffects,
-    };
-    use tempfile::NamedTempFile;
+    use rusqlite::params;
 
-    use super::{EconomyEventConfig, SqliteEconomyEventService};
+    use super::db::{BalanceSheet, EconomyEvent, EventDirection, EventDraft, EventEffects};
+    use super::*;
+    use crate::test_support::{FastTestDatabase, fast_migrated_database, open_test_database};
 
     const GUILD: i64 = 8_871;
-    const NOW: i64 = 1_800_000_000;
+    const DATE: &str = "2026-07-18";
+    const DAY: i64 = 86_400;
 
-    fn service(
-        database: &NamedTempFile,
-    ) -> SqliteEconomyEventService<
-        crate::economy_event_service::FixedClock,
-        crate::economy_event_service::DeterministicEventRng,
-    > {
-        initialize_or_migrate(database.path()).expect("migrate database");
-        SqliteEconomyEventService::with_clock_and_rng(
-            database.path(),
-            EconomyEventConfig::default(),
-            crate::economy_event_service::FixedClock::new(NOW),
-            crate::economy_event_service::DeterministicEventRng,
-        )
+    struct Fixture {
+        database: FastTestDatabase,
+        service: SqliteEconomyEventService,
+    }
+
+    fn fixture(config: EconomyEventConfig) -> Fixture {
+        let database = fast_migrated_database();
+        let service = SqliteEconomyEventService::new(database.path(), config);
+        Fixture { database, service }
+    }
+
+    impl Fixture {
+        fn repository(&self) -> &db::EconomyEventRepository {
+            &self.service.repository
+        }
+
+        fn ensure(&self, now: i64) -> (Option<EconomyEvent>, bool, f64) {
+            self.service
+                .ensure_daily_event_with_target_at(GUILD, now)
+                .expect("ensure daily event")
+        }
+
+        fn store_event(
+            &self,
+            event_date: &str,
+            (starts_at, ends_at): (i64, i64),
+            effects: EventEffects,
+        ) -> EconomyEvent {
+            self.repository()
+                .activate_event_atomic(
+                    Some(GUILD),
+                    &EventDraft {
+                        event_date: event_date.to_owned(),
+                        name: "Focused event".to_owned(),
+                        hero: "Axe".to_owned(),
+                        direction: EventDirection::Neutral,
+                        severity: 1,
+                        target_effect_jc: 0,
+                        forecast_flow_jc: 0,
+                        expected_effect_jc: 0,
+                        monetary_stock_before: 0,
+                        effects,
+                        announcement: "Focused event".to_owned(),
+                        starts_at,
+                        ends_at,
+                        created_at: starts_at,
+                    },
+                )
+                .expect("store event")
+                .event
+        }
+
+        fn stored_event(&self, event_date: &str) -> Option<EconomyEvent> {
+            self.repository()
+                .get_event_for_date(Some(GUILD), event_date)
+                .expect("read event")
+        }
+    }
+
+    fn window(event_date: &str) -> (i64, i64) {
+        EconomyEventConfig::default()
+            .event_window(event_date)
+            .expect("event window")
+    }
+
+    fn rewards(reward_multiplier: f64) -> EventEffects {
+        EventEffects {
+            reward_multiplier,
+            ..EventEffects::default()
+        }
     }
 
     #[test]
-    fn effects_at_returns_neutral_effects_when_the_pacific_day_has_no_event() {
-        let database = NamedTempFile::new().expect("temporary database");
-        let service = service(&database);
+    fn the_daily_event_is_created_once_at_the_trigger() {
+        let fixture = fixture(EconomyEventConfig::default());
+        let trigger = window(DATE).0;
 
+        assert_eq!(fixture.ensure(trigger - 60), (None, false, 0.05));
+        assert_eq!(fixture.stored_event("2026-07-17"), None);
+
+        let (event, created, _) = fixture.ensure(trigger);
+        let event = event.expect("event at the trigger");
+        assert!(created);
         assert_eq!(
-            service.effects_at(GUILD, NOW).expect("read effects"),
-            crate::economy_event_service::EconomyEventEffects::default()
+            (event.event_date.as_str(), event.starts_at),
+            (DATE, trigger)
+        );
+        // Without a seven-day-old snapshot there is no trend to correct.
+        assert_eq!(
+            (event.direction, event.severity),
+            (EventDirection::Neutral, 1)
+        );
+        let snapshot = fixture
+            .repository()
+            .get_latest_snapshot(Some(GUILD))
+            .expect("read snapshot")
+            .expect("activation snapshot");
+        assert_eq!(snapshot.snapshot_date, DATE);
+
+        let (again, created, _) = fixture.ensure(trigger);
+        assert!(!created);
+        assert_eq!(again.expect("stored event").event_id, event.event_id);
+    }
+
+    #[test]
+    fn the_prior_event_stays_in_force_until_the_trigger() {
+        let fixture = fixture(EconomyEventConfig::default());
+        let trigger = window(DATE).0;
+        let prior = fixture.store_event("2026-07-17", window("2026-07-17"), rewards(0.8));
+        fixture.store_event(DATE, window(DATE), rewards(0.6));
+
+        let (event, created, _) = fixture.ensure(trigger - 60);
+        assert!(!created);
+        assert_eq!(event.expect("prior event").event_id, prior.event_id);
+        for (now, expected) in [(trigger - 1, 0.8), (trigger, 0.6)] {
+            let effects = fixture
+                .service
+                .effects_at(GUILD, now)
+                .expect("read effects");
+            assert_eq!(effects.reward_multiplier, expected);
+        }
+    }
+
+    #[test]
+    fn a_large_weekly_rise_brings_a_level_five_deflationary_event() {
+        let fixture = fixture(EconomyEventConfig::default());
+        let trigger = window(DATE).0;
+        let connection = open_test_database(fixture.database.path());
+        for (discord_id, balance) in [(1, 1_000), (2, 500)] {
+            connection
+                .execute(
+                    "INSERT INTO players (guild_id, discord_id, discord_username, jopacoin_balance)
+                     VALUES (?1, ?2, 'Player', ?3)",
+                    params![GUILD, discord_id, balance],
+                )
+                .expect("add player");
+        }
+        connection
+            .execute(
+                "INSERT INTO nonprofit_fund (guild_id, total_collected) VALUES (?1, 1000)",
+                [GUILD],
+            )
+            .expect("fund the reserve");
+        fixture
+            .repository()
+            .save_snapshot(
+                Some(GUILD),
+                "2026-07-11",
+                &BalanceSheet {
+                    monetary_stock: 1_000,
+                    ..BalanceSheet::default()
+                },
+                trigger - 7 * DAY,
+            )
+            .expect("seven-day-old snapshot");
+        let before = fixture
+            .repository()
+            .capture_balance_sheet(Some(GUILD))
+            .expect("read balances");
+        assert_eq!(before.monetary_stock, 2_500);
+
+        let event = fixture.ensure(trigger).0.expect("event at the trigger");
+        assert_eq!(
+            (event.direction, event.severity),
+            (EventDirection::Deflationary, 5)
+        );
+        let template = EVENT_CATALOG
+            .into_iter()
+            .find(|template| template.name == event.name)
+            .expect("catalog event");
+        let reward_at = |severity| {
+            fixture
+                .service
+                .config
+                .effects_for(template, severity, &before)
+                .reward_multiplier
+        };
+        assert_eq!(event.effects.reward_multiplier, reward_at(5));
+        assert_ne!(event.effects.reward_multiplier, reward_at(4));
+    }
+
+    #[test]
+    fn a_disabled_controller_creates_nothing_and_leaves_rewards_alone() {
+        let fixture = fixture(EconomyEventConfig {
+            enabled: false,
+            ..EconomyEventConfig::default()
+        });
+        let trigger = window(DATE).0;
+        assert_eq!(fixture.ensure(trigger), (None, false, 0.05));
+        fixture.store_event(DATE, window(DATE), rewards(0.5));
+        assert_eq!(
+            fixture.service.effects_at(GUILD, trigger).expect("effects"),
+            EventEffects::default()
+        );
+        assert_eq!(
+            fixture
+                .service
+                .adjust_reward_at(GUILD, 100, trigger)
+                .expect("reward"),
+            100
         );
     }
 
     #[test]
-    fn effects_at_returns_the_persisted_non_default_active_multiplier() {
-        let database = NamedTempFile::new().expect("temporary database");
-        let service = service(&database);
-        let event_date = service
-            .planning_service(NOW)
-            .event_date_for_timestamp(NOW)
-            .expect("Pacific event date");
-        let effects = EventEffects {
-            reward_multiplier: 1.15,
-            bet_payout_multiplier: 0.73,
-            ..EventEffects::default()
-        };
-        EconomyEventRepository::new(database.path())
-            .activate_event_atomic(
-                Some(GUILD),
-                &EventDraft {
-                    event_date,
-                    name: "Focused event".to_owned(),
-                    hero: "Axe".to_owned(),
-                    direction: EventDirection::Neutral,
-                    severity: 1,
-                    target_effect_jc: 0,
-                    forecast_flow_jc: 0,
-                    expected_effect_jc: 0,
-                    monetary_stock_before: 0,
-                    effects,
-                    announcement: "Focused event".to_owned(),
-                    starts_at: NOW - 60,
-                    ends_at: NOW + 60,
-                    created_at: NOW - 60,
-                },
-            )
-            .expect("persist active event");
+    fn the_configured_annual_target_is_the_one_announced() {
+        let fixture = fixture(EconomyEventConfig {
+            normal_annual_rate: 0.15,
+            ..EconomyEventConfig::default()
+        });
+        assert_eq!(fixture.ensure(window(DATE).0).2, 0.15);
+    }
 
-        let active = service.effects_at(GUILD, NOW).expect("read effects");
-        assert_eq!(active.bet_payout_multiplier, 0.73);
-        assert_eq!(active.reward_multiplier, 1.15);
+    #[test]
+    fn effects_apply_only_inside_the_event_window() {
+        let fixture = fixture(EconomyEventConfig::default());
+        let trigger = window(DATE).0;
+        assert_eq!(
+            fixture.service.effects_at(GUILD, trigger).expect("effects"),
+            EventEffects::default()
+        );
+        let effects = EventEffects {
+            bet_payout_multiplier: 0.73,
+            ..rewards(1.15)
+        };
+        fixture.store_event(DATE, (trigger + 60, trigger + 120), effects.clone());
+        for (now, expected, reward) in [
+            (trigger + 59, EventEffects::default(), 100),
+            (trigger + 60, effects, 115),
+            (trigger + 120, EventEffects::default(), 100),
+        ] {
+            assert_eq!(
+                fixture.service.effects_at(GUILD, now).expect("effects"),
+                expected
+            );
+            assert_eq!(
+                fixture
+                    .service
+                    .adjust_reward_at(GUILD, 100, now)
+                    .expect("reward"),
+                reward
+            );
+        }
+    }
+
+    #[test]
+    fn an_event_is_announced_once_and_reminded_once_twelve_hours_in() {
+        let fixture = fixture(EconomyEventConfig::default());
+        let (starts_at, ends_at) = window(DATE);
+        let reminder_at = starts_at + SECOND_ANNOUNCEMENT_DELAY_SECONDS;
+        let slot = |now| {
+            let event = fixture.stored_event(DATE).expect("stored event");
+            SqliteEconomyEventService::pending_announcement_slot(&event, now)
+        };
+        let event = fixture.store_event(DATE, (starts_at, ends_at), EventEffects::default());
+
+        assert_eq!(slot(starts_at), Some("initial"));
+        assert!(
+            fixture
+                .service
+                .mark_event_announced_at(GUILD, event.event_id, starts_at)
+                .expect("mark announced")
+        );
+        assert_eq!(slot(reminder_at - 1), None);
+        assert_eq!(slot(reminder_at), Some("reminder"));
+        assert_eq!(slot(ends_at), None);
+        assert!(
+            fixture
+                .service
+                .mark_event_reminder_announced_at(GUILD, event.event_id, reminder_at)
+                .expect("mark reminded")
+        );
+        assert_eq!(slot(reminder_at + 1), None);
     }
 }

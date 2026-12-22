@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::rating_analysis_command::{
     BackfillResult, CalibrationCurveData, CalibrationCurvePayload, CalibrationPoint, CommandPlan,
@@ -20,6 +21,7 @@ use cama_db::rating_analysis::{
     RatingAnalysisHistoricalMatch, RatingAnalysisPlayer, RatingAnalysisRepository,
 };
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating};
+use cama_domain::permissions::manages_guild;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use thiserror::Error;
 use tracing::{error, warn};
@@ -29,14 +31,11 @@ use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResol
 use crate::ids::signed_id;
 use crate::option_ext::{string_option, user_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionRequest,
-    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
-    RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionRequest, InteractionResponder,
+    InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const GUILD_ONLY: &str = "This command can only be used in a server.";
 const ADMIN_ONLY: &str = "This command is admin-only.";
 const STARTING_BACKFILL: &str = "Starting OpenSkill backfill... This may take a while.";
@@ -125,23 +124,15 @@ impl RegistrationProvider for RatingAnalysisRegistrationProvider {
 }
 
 fn action_option() -> CommandOptionSpec {
-    let mut option =
-        CommandOptionSpec::new("action", "Action to perform", CommandOptionKind::String)
-            .required(true);
-    option.choices = [
-        ("compare - Show Glicko vs OpenSkill comparison", "compare"),
-        ("calibration - Show calibration curves", "calibration"),
-        ("trend - Show accuracy over time", "trend"),
-        ("backfill - Recalculate OpenSkill from history", "backfill"),
-        ("player - Show player's OpenSkill rating details", "player"),
-    ]
-    .into_iter()
-    .map(|(name, value)| CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
-    .collect();
-    option
+    CommandOptionSpec::new("action", "Action to perform", CommandOptionKind::String)
+        .required(true)
+        .string_choices([
+            ("compare - Show Glicko vs OpenSkill comparison", "compare"),
+            ("calibration - Show calibration curves", "calibration"),
+            ("trend - Show accuracy over time", "trend"),
+            ("backfill - Recalculate OpenSkill from history", "backfill"),
+            ("player - Show player's OpenSkill rating details", "player"),
+        ])
 }
 
 struct RatingAnalysisHandler {
@@ -172,12 +163,12 @@ impl InteractionHandler for RatingAnalysisHandler {
             return Err(format!("rating-analysis handler received command {name:?}").into());
         }
         let Some(guild_id) = guild_id else {
-            return respond_initial(&responder, GUILD_ONLY).await;
+            return respond_ephemeral(&responder, GUILD_ONLY).await;
         };
         let user_id = signed_id(user_id, "user")?;
         let guild_id = signed_id(guild_id, "guild")?;
         if !self.is_admin(user_id, member_permissions) {
-            return respond_initial(&responder, ADMIN_ONLY).await;
+            return respond_ephemeral(&responder, ADMIN_ONLY).await;
         }
 
         let action = string_option(&options, "action").unwrap_or_default();
@@ -185,7 +176,7 @@ impl InteractionHandler for RatingAnalysisHandler {
             action,
             "backfill" | "compare" | "calibration" | "trend" | "player"
         ) {
-            return respond_initial(&responder, &format!("Unknown action: {action}")).await;
+            return respond_ephemeral(&responder, &format!("Unknown action: {action}")).await;
         }
         if let Err(response_error) = responder.defer(true).await {
             warn!(%response_error, action, "unable to defer /ratinganalysis interaction");
@@ -214,8 +205,7 @@ impl InteractionHandler for RatingAnalysisHandler {
                         .without_mentions()
                         .ephemeral(),
                 )
-                .await
-                .map_err(response_error)?;
+                .await?;
         }
 
         let worker = Arc::clone(&self.worker);
@@ -224,17 +214,11 @@ impl InteractionHandler for RatingAnalysisHandler {
             Ok(Ok(plan)) => plan,
             Ok(Err(message)) => {
                 error!(action, %message, "rating-analysis worker failed");
-                return responder
-                    .followup(worker_failure(action, &message))
-                    .await
-                    .map_err(response_error);
+                return followup(&responder, worker_failure(action, &message)).await;
             }
             Err(join_error) => {
                 error!(action, %join_error, "rating-analysis blocking task failed");
-                return responder
-                    .followup(worker_failure(action, "worker task failed"))
-                    .await
-                    .map_err(response_error);
+                return followup(&responder, worker_failure(action, "worker task failed")).await;
             }
         };
         for delivery in plan.deliveries {
@@ -249,10 +233,7 @@ impl InteractionHandler for RatingAnalysisHandler {
 
 impl RatingAnalysisHandler {
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.admin_user_ids.contains(&user_id)
-            || permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.admin_user_ids.contains(&user_id) || manages_guild(permissions)
     }
 }
 
@@ -384,8 +365,7 @@ impl ProductionComparisonPort {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Option<cama_app::rating_comparison_service::RatingComparisonResult>, String> {
-        RatingComparisonService::with_openskill(self, self.openskill.clone())
-            .analyze_rating_systems(guild_id)
+        RatingComparisonService::new(self, self.openskill.clone()).analyze_rating_systems(guild_id)
     }
 }
 
@@ -524,7 +504,7 @@ async fn deliver(
         DeliveryRoute::InitialResponse => responder.respond(response).await,
         DeliveryRoute::Followup => responder.followup(response).await,
     }
-    .map_err(response_error)
+    .map_err(Into::into)
 }
 
 fn interaction_embed(
@@ -579,24 +559,6 @@ fn worker_failure(action: &str, message: &str) -> InteractionResponse {
     } else {
         response
     }
-}
-
-async fn respond_initial(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .without_mentions()
-                .ephemeral(),
-        )
-        .await
-        .map_err(response_error)
-}
-
-fn response_error(error: crate::registration::InteractionResponseError) -> InteractionHandlerError {
-    error.to_string().into()
 }
 
 #[cfg(all(test, feature = "runtime-test-draft"))]

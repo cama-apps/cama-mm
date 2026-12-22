@@ -4,32 +4,36 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::draft::DraftStateManager;
-use cama_app::embeds::LobbyKind;
 use cama_app::scout::media::{NativeScoutImageRenderer, portrait_png_is_supported};
 use cama_app::scout::{
-    ContextSources, DraftContext, LinksOutcome, LinksRequest, PlayerProfile, ReportOutcome,
-    ReportRequest, ScoutData, ScoutImageRenderer, ScoutReportInput, ScoutService, TeamFilter,
-    Teams, plan_links, plan_report,
+    ContextSources, DraftContext, LinksOutcome, LinksRequest, NO_HERO_DATA_MESSAGE, PlayerProfile,
+    ReportOutcome, ReportRequest, ScoutData, ScoutReportInput, ScoutService, TeamFilter, Teams,
+    plan_links, plan_report,
 };
 use cama_app::trivia_data::{TriviaDataSource, hero_image_url};
 use cama_app::trivia_image_cache::production_steam_image_cache_root;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::herogrid_repository::{HeroGridRepository, HeroGridTeams, PersistedHeroGridSources};
+use cama_db::opendota_player::OpenDotaPlayerRepository;
 use cama_db::scout_repository::ScoutRepository;
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
+use cama_domain::guild::unique_ids;
 use thiserror::Error;
 use tracing::{error, warn};
 
 use crate::discord_transport::{GuildPlayerNameResolver, ScoutChannelPort};
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_GOLD};
 use crate::ids::signed_id;
-use crate::option_ext::string_option;
+use crate::option_ext::{lobby_choice_option, selected_lobby, string_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionAttachment, InteractionButton, InteractionButtonStyle,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionMessageDelivery,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionAttachment, InteractionButton, InteractionButtonStyle, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionMessageDelivery,
     InteractionMessageReceipt, InteractionOption, InteractionRequest, InteractionResponder,
     InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
@@ -95,6 +99,7 @@ impl ScoutRegistrationProvider {
         Ok(Self {
             handler: Arc::new(ScoutHandler {
                 scout_repository: ScoutRepository::new(&database_path),
+                steam_repository: OpenDotaPlayerRepository::new(&database_path),
                 context_repository: HeroGridRepository::new(&database_path),
                 player_repository: PlayerRepository::new(&database_path),
                 player_names,
@@ -112,28 +117,15 @@ impl ScoutRegistrationProvider {
 
 impl RegistrationProvider for ScoutRegistrationProvider {
     fn register(&self, registry: &mut RegistryBuilder) -> Result<(), RegistrationError> {
-        let team = || CommandOptionSpec {
-            choices: vec![
-                string_choice("Radiant", "radiant"),
-                string_choice("Dire", "dire"),
-            ],
-            ..CommandOptionSpec::new(
+        let team = || {
+            CommandOptionSpec::new(
                 "team",
                 "Team to use from the active match: radiant or dire",
                 CommandOptionKind::String,
             )
+            .string_choices([("Radiant", "radiant"), ("Dire", "dire")])
         };
-        let lobby = || CommandOptionSpec {
-            choices: vec![
-                string_choice("🍽️ All You Can Feed", "open"),
-                string_choice("🧀 Whine & Cheese", "lowskill"),
-            ],
-            ..CommandOptionSpec::new(
-                "lobby",
-                "Lobby to use (defaults to the lobby you're in)",
-                CommandOptionKind::String,
-            )
-        };
+        let lobby = || lobby_choice_option("Lobby to use (defaults to the lobby you're in)");
         let players = || {
             CommandOptionSpec::new(
                 "players",
@@ -145,18 +137,16 @@ impl RegistrationProvider for ScoutRegistrationProvider {
             name: "scout".to_owned(),
             description: "Player scouting tools".to_owned(),
             options: vec![
-                CommandOptionSpec::new(
+                CommandOptionSpec::subcommand(
                     "report",
                     "Generate hero scouting report for players",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![players(), team(), lobby()]),
-                CommandOptionSpec::new(
+                    vec![players(), team(), lobby()],
+                ),
+                CommandOptionSpec::subcommand(
                     "links",
                     "List Dotabuff profile links for players in the current game",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![players(), team(), lobby()]),
+                    vec![players(), team(), lobby()],
+                ),
             ],
             handler: self.handler.clone(),
         })?;
@@ -167,15 +157,9 @@ impl RegistrationProvider for ScoutRegistrationProvider {
     }
 }
 
-fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
-    CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    }
-}
-
 struct ScoutHandler {
     scout_repository: ScoutRepository,
+    steam_repository: OpenDotaPlayerRepository,
     context_repository: HeroGridRepository,
     player_repository: PlayerRepository,
     player_names: Arc<dyn GuildPlayerNameResolver>,
@@ -246,10 +230,7 @@ impl ScoutHandler {
             return Err(format!("Scout handler received command {name:?}").into());
         }
         let Some(guild_id) = guild_id else {
-            return responder
-                .respond(InteractionResponse::message(GUILD_ONLY_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, GUILD_ONLY_MESSAGE).await;
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let invoking_user_id = signed_id(user_id, "user")?;
@@ -268,20 +249,15 @@ impl ScoutHandler {
         };
         if !allowed {
             let players = self.player_repository.clone();
-            tokio::task::spawn_blocking(move || {
+            blocking("Scout channel penalty", move || {
                 players.collect_channel_penalty(invoking_user_id, guild_id, "scout")
             })
-            .await
-            .map_err(|error| format!("Scout channel penalty task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
-            return responder
-                .followup(InteractionResponse::message(WRONG_CHANNEL_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string().into());
+            .await?;
+            return followup_ephemeral(&responder, WRONG_CHANNEL_MESSAGE).await;
         }
         let (subcommand, options) = subcommand(&options)?;
         let team_filter = parse_team(string_option(options, "team"))?;
-        let explicit_lobby = parse_lobby(string_option(options, "lobby"))?;
+        let explicit_lobby = selected_lobby(options)?;
         let mentions = string_option(options, "players").map(str::to_owned);
         let sources = self
             .load_context(guild_id, invoking_user_id)
@@ -323,14 +299,13 @@ impl ScoutHandler {
     ) -> Result<ContextSources, String> {
         let repository = self.context_repository.clone();
         let drafts = Arc::clone(&self.draft_states);
-        tokio::task::spawn_blocking(move || {
+        offload("Scout context", move || {
             let persisted = repository
                 .get_persisted_sources(Some(guild_id), Some(invoking_user_id))
                 .map_err(|error| error.to_string())?;
             Ok(runtime_sources(persisted, &drafts, guild_id))
         })
-        .await
-        .map_err(|error| format!("Scout context task failed: {error}"))?
+        .await?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -347,18 +322,13 @@ impl ScoutHandler {
     ) -> Result<(), InteractionHandlerError> {
         let initial_plan = plan_report(&ReportRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: mentions.as_deref(),
             team_filter,
             explicit_lobby,
-            has_hero_data: true,
         });
         let plan = match initial_plan {
             ReportOutcome::Message(message) => {
-                return responder
-                    .followup(InteractionResponse::message(message))
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup(&responder, InteractionResponse::message(message)).await;
             }
             ReportOutcome::Render(plan) => plan,
         };
@@ -366,7 +336,7 @@ impl ScoutHandler {
         let query_ids = ids.clone();
         let repository = self.scout_repository.clone();
         let player_repository = self.player_repository.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
+        let loaded = offload("Scout report", move || {
             let scout_data = ScoutService::new(repository)
                 .get_scout_data(&query_ids, Some(guild_id), REPORT_LIMIT)
                 .map_err(|error| error.to_string())?;
@@ -375,25 +345,14 @@ impl ScoutHandler {
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>((scout_data, players))
         })
-        .await
-        .map_err(|error| format!("Scout report task failed: {error}"))?
+        .await?
         .map_err(InteractionHandlerError::from)?;
         if loaded.0.heroes.is_empty() {
-            let outcome = plan_report(&ReportRequest {
-                sources: &sources,
-                has_invoking_user: true,
-                mentions: mentions.as_deref(),
-                team_filter,
-                explicit_lobby,
-                has_hero_data: false,
-            });
-            let ReportOutcome::Message(message) = outcome else {
-                return Err("Scout empty-data plan unexpectedly requested rendering".into());
-            };
-            return responder
-                .followup(InteractionResponse::message(message))
-                .await
-                .map_err(|error| error.to_string().into());
+            return followup(
+                &responder,
+                InteractionResponse::message(NO_HERO_DATA_MESSAGE),
+            )
+            .await;
         }
         let player_names = self.player_names.resolve_names(guild_id, &ids).await;
         let player_names = loaded
@@ -419,10 +378,7 @@ impl ScoutHandler {
             Ok(response) => response,
             Err(message) => {
                 error!(%message, "Scout image generation failed");
-                return responder
-                    .followup(InteractionResponse::message(RENDER_FAILURE))
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup(&responder, InteractionResponse::message(RENDER_FAILURE)).await;
             }
         };
         self.views
@@ -466,16 +422,12 @@ impl ScoutHandler {
         {
             Ok(ids) => ids,
             Err(message) => {
-                return responder
-                    .followup(InteractionResponse::message(message))
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup(&responder, InteractionResponse::message(message)).await;
             }
         };
         if ids.is_empty() {
             let outcome = plan_links(&LinksRequest {
                 sources: &sources,
-                has_invoking_user: true,
                 mentions: mentions.as_deref(),
                 team_filter,
                 explicit_lobby,
@@ -486,10 +438,7 @@ impl ScoutHandler {
             let LinksOutcome::Message(message) = outcome else {
                 return Err("Scout empty link plan unexpectedly built an embed".into());
             };
-            return responder
-                .followup(InteractionResponse::message(message))
-                .await
-                .map_err(|error| error.to_string().into());
+            return followup(&responder, InteractionResponse::message(message)).await;
         }
         let player_names = self.player_names.resolve_names(guild_id, &ids).await;
         let display_names = ids
@@ -497,8 +446,8 @@ impl ScoutHandler {
             .filter_map(|id| player_names.cached_name(*id).map(|name| (*id, name)))
             .collect::<BTreeMap<_, _>>();
         let player_repository = self.player_repository.clone();
-        let scout_repository = self.scout_repository.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
+        let steam_repository = self.steam_repository.clone();
+        let loaded = offload("Scout links", move || {
             let players = player_repository
                 .get_by_ids(&ids, Some(guild_id))
                 .map_err(|error| error.to_string())?;
@@ -515,13 +464,14 @@ impl ScoutHandler {
                 .iter()
                 .map(|profile| profile.discord_id)
                 .collect::<Vec<_>>();
-            let steam_ids = scout_repository
+            let steam_ids = steam_repository
                 .get_steam_ids_bulk(&registered, Some(guild_id))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect();
             Ok::<_, String>((profiles, steam_ids))
         })
-        .await
-        .map_err(|error| format!("Scout links task failed: {error}"))?
+        .await?
         .map_err(InteractionHandlerError::from)?;
         let (mut profiles, steam_ids) = loaded;
         for profile in &mut profiles {
@@ -529,7 +479,6 @@ impl ScoutHandler {
         }
         match plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: mentions.as_deref(),
             team_filter,
             explicit_lobby,
@@ -537,19 +486,19 @@ impl ScoutHandler {
             steam_ids: &steam_ids,
             display_names: &display_names,
         }) {
-            LinksOutcome::Message(message) => responder
-                .followup(InteractionResponse::message(message))
-                .await
-                .map_err(|error| error.to_string().into()),
+            LinksOutcome::Message(message) => {
+                followup(&responder, InteractionResponse::message(message)).await
+            }
             LinksOutcome::Embed(embed) => {
                 let mut response_embed = InteractionEmbed::titled(embed.title).color(DISCORD_BLUE);
                 for field in embed.fields {
                     response_embed = response_embed.field(field.name, field.value, false);
                 }
-                responder
-                    .followup(InteractionResponse::message("").embed(response_embed))
-                    .await
-                    .map_err(|error| error.to_string().into())
+                followup(
+                    &responder,
+                    InteractionResponse::message("").embed(response_embed),
+                )
+                .await
             }
         }
     }
@@ -584,26 +533,18 @@ impl ScoutHandler {
                 None => None,
             };
             let Some(mut state) = view.filter(|state| Some(state.guild_id) == guild_id) else {
-                return responder
-                    .respond(
-                        InteractionResponse::message(
-                            "This Scout report has expired. Run `/scout report` again.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return respond_ephemeral(
+                    &responder,
+                    "This Scout report has expired. Run `/scout report` again.",
+                )
+                .await;
             };
             if state.owner_id != user_id {
-                return responder
-                    .respond(
-                        InteractionResponse::message(
-                            "Only the person who ran this command can page it.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return respond_ephemeral(
+                    &responder,
+                    "Only the person who ran this command can page it.",
+                )
+                .await;
             }
             let pages = total_pages(state.scout_data.heroes.len());
             let next = match direction {
@@ -611,10 +552,7 @@ impl ScoutHandler {
                 PageDirection::Next => state.page.saturating_add(1).min(pages - 1),
             };
             if next == state.page {
-                return responder
-                    .defer(false)
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return responder.defer(false).await.map_err(Into::into);
             }
             state.page = next;
             state.expiry_generation = state.expiry_generation.wrapping_add(1);
@@ -633,10 +571,7 @@ impl ScoutHandler {
                 error!(%message, view_id, "Scout page rendering failed");
                 InteractionHandlerError::from(message)
             })?;
-        responder
-            .update(response)
-            .await
-            .map_err(|error| error.to_string().into())
+        responder.update(response).await.map_err(Into::into)
     }
 
     async fn render_page(
@@ -647,7 +582,7 @@ impl ScoutHandler {
         let hero_urls = Arc::clone(&self.hero_urls);
         let portrait_cache_root = self.portrait_cache_root.clone();
         let portrait_batch_lock = Arc::clone(&self.portrait_batch_lock);
-        tokio::task::spawn_blocking(move || {
+        offload("Scout render", move || {
             let start = state.page.saturating_mul(HEROES_PER_PAGE);
             let end = start
                 .saturating_add(HEROES_PER_PAGE)
@@ -691,8 +626,7 @@ impl ScoutHandler {
                 .attachment(InteractionAttachment::bytes("scout_report.png", png))
                 .action_row(page_buttons(view_id, state.page, pages)))
         })
-        .await
-        .map_err(|error| format!("Scout render task failed: {error}"))?
+        .await?
     }
 
     /// Delete the report `view_timeout` after the last interaction with it.
@@ -871,10 +805,7 @@ fn runtime_sources(
                 dire: draft.dire_player_ids.clone(),
             },
             player_pool: draft.player_pool_ids.clone(),
-            lobby_kind: match draft.lobby_kind {
-                cama_app::draft::LobbyKind::Open => LobbyKind::Open,
-                cama_app::draft::LobbyKind::LowSkill => LobbyKind::LowSkill,
-            },
+            lobby_kind: draft.lobby_kind,
         }
     });
     ContextSources {
@@ -914,33 +845,26 @@ fn link_player_ids(
         .map(cama_app::scout::parse_mentions)
         .unwrap_or_default();
     if !mentioned.is_empty() {
-        return Ok(stable_unique(&mentioned));
+        return Ok(unique_ids(mentioned.iter().copied()));
     }
-    let context = cama_app::scout::resolve_team_context(sources, true, explicit_lobby)
-        .map_err(|_| cama_app::scout::AMBIGUOUS_LOBBY_MESSAGE.to_owned())?;
+    let context = cama_app::scout::resolve_team_context(sources, explicit_lobby)
+        .map_err(|_| AMBIGUOUS_LOBBY_MESSAGE.to_owned())?;
     if context.split {
         return Ok(match team_filter {
             Some(TeamFilter::Radiant) => context.radiant,
             Some(TeamFilter::Dire) => context.dire,
-            None => stable_unique(
-                &context
+            None => unique_ids(
+                context
                     .radiant
                     .into_iter()
                     .chain(context.dire)
-                    .collect::<Vec<_>>(),
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .copied(),
             ),
         });
     }
     Ok(context.flat)
-}
-
-fn stable_unique(values: &[i64]) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    values
-        .iter()
-        .copied()
-        .filter(|value| seen.insert(*value))
-        .collect()
 }
 
 fn subcommand(options: &[InteractionOption]) -> Result<(&str, &[InteractionOption]), String> {
@@ -954,15 +878,6 @@ fn parse_team(value: Option<&str>) -> Result<Option<TeamFilter>, String> {
         Some("radiant") => Ok(Some(TeamFilter::Radiant)),
         Some("dire") => Ok(Some(TeamFilter::Dire)),
         Some(value) => Err(format!("invalid Scout team {value:?}")),
-    }
-}
-
-fn parse_lobby(value: Option<&str>) -> Result<Option<LobbyKind>, String> {
-    match value {
-        None => Ok(None),
-        Some("open") => Ok(Some(LobbyKind::Open)),
-        Some("lowskill") => Ok(Some(LobbyKind::LowSkill)),
-        Some(value) => Err(format!("invalid Scout lobby {value:?}")),
     }
 }
 

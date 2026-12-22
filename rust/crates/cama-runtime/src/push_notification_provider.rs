@@ -12,12 +12,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
+use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
 use cama_app::ntfy_http::{DEFAULT_NTFY_SERVER, NtfyBuildError, NtfyHttpClient};
 use cama_db::push_notifications::{
     PushNotificationChannel, PushNotificationConfig, PushNotificationKind,
     PushNotificationRepository,
 };
+use cama_domain::clock::unix_now;
 use tokio::sync::Semaphore;
 use tracing::warn;
 
@@ -233,10 +236,10 @@ impl PushNotificationHandler {
         guild_id: i64,
     ) -> Result<Option<PushNotificationConfig>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || repository.get_config(discord_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("push notification config task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("push notification config", move || {
+            repository.get_config(discord_id, Some(guild_id))
+        })
+        .await
     }
 
     /// Fire-and-forget delivery: looks up enabled targets per channel on a
@@ -446,12 +449,12 @@ impl PushNotificationHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
-        let updated_at = now_seconds();
+        let updated_at = unix_now();
         let existing_config = self.config(discord_id, guild_id).await?;
         let enabled = !existing_config
             .as_ref()
             .is_some_and(|config| config.enabled(kind, channel));
-        let changed = tokio::task::spawn_blocking(move || {
+        let changed = blocking("push notification toggle", move || {
             repository.set_enabled(
                 discord_id,
                 Some(guild_id),
@@ -461,9 +464,7 @@ impl PushNotificationHandler {
                 updated_at,
             )
         })
-        .await
-        .map_err(|error| format!("push notification toggle task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if !changed {
             let kind = kind_str(kind);
             warn!(
@@ -475,7 +476,7 @@ impl PushNotificationHandler {
         responder
             .update(status_response(config.as_ref()))
             .await
-            .map_err(|error| error.to_string().into())
+            .map_err(Into::into)
     }
 
     async fn send_test(
@@ -489,7 +490,7 @@ impl PushNotificationHandler {
             return responder
                 .update(status_response(None))
                 .await
-                .map_err(|error| error.to_string().into());
+                .map_err(Into::into);
         };
         let dm_active = config.dm_readycheck_enabled || config.dm_match_started_enabled;
         if config.target.is_none() && !dm_active {
@@ -497,20 +498,14 @@ impl PushNotificationHandler {
             response
                 .content
                 .push_str("\n\n\u{26a0}\u{fe0f} Nothing is enabled to test yet.");
-            return responder
-                .update(response)
-                .await
-                .map_err(|error| error.to_string().into());
+            return responder.update(response).await.map_err(Into::into);
         }
         if let Some(retry_after) = self.claim_test_delivery(discord_id, guild_id)? {
             let mut response = status_response(Some(&config));
             response.content.push_str(&format!(
                 "\n\n⏳ Test delivery is rate-limited. Try again in {retry_after}s."
             ));
-            return responder
-                .update(response)
-                .await
-                .map_err(|error| error.to_string().into());
+            return responder.update(response).await.map_err(Into::into);
         }
         let mut notes = Vec::new();
         if let Some(target) = &config.target {
@@ -563,10 +558,7 @@ impl PushNotificationHandler {
         response
             .content
             .push_str(&format!("\n\n{}", notes.join("\n")));
-        responder
-            .update(response)
-            .await
-            .map_err(|error| error.to_string().into())
+        responder.update(response).await.map_err(Into::into)
     }
 
     fn claim_test_delivery(&self, discord_id: i64, guild_id: i64) -> Result<Option<u64>, String> {
@@ -601,14 +593,14 @@ impl PushNotificationHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || repository.delete_target(discord_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("push notification unsubscribe task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        blocking("push notification unsubscribe", move || {
+            repository.delete_target(discord_id, Some(guild_id))
+        })
+        .await?;
         responder
             .update(status_response(None))
             .await
-            .map_err(|error| error.to_string().into())
+            .map_err(Into::into)
     }
 
     async fn create_target(
@@ -619,21 +611,19 @@ impl PushNotificationHandler {
     ) -> Result<(), InteractionHandlerError> {
         let topic = generate_topic()?;
         let repository = self.repository.clone();
-        let updated_at = now_seconds();
+        let updated_at = unix_now();
         {
             let topic = topic.clone();
-            tokio::task::spawn_blocking(move || {
+            blocking("push notification set-target", move || {
                 repository.set_target(discord_id, Some(guild_id), &topic, updated_at)
             })
-            .await
-            .map_err(|error| format!("push notification set-target task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
         }
         let config = self.config(discord_id, guild_id).await?;
         responder
             .update(status_response(config.as_ref()))
             .await
-            .map_err(|error| error.to_string().into())
+            .map_err(Into::into)
     }
 }
 
@@ -663,22 +653,13 @@ impl InteractionHandler for PushNotificationHandler {
                         format!("push notification handler received command {name:?}").into(),
                     );
                 }
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let Some(guild_id) = guild_id else {
-                    return responder
-                        .followup(InteractionResponse::message(SERVER_ONLY_MESSAGE).ephemeral())
-                        .await
-                        .map_err(|error| error.to_string().into());
+                    return followup_ephemeral(&responder, SERVER_ONLY_MESSAGE).await;
                 };
                 let (discord_id, guild_id) = signed_ids(user_id, guild_id)?;
                 let config = self.config(discord_id, guild_id).await?;
-                responder
-                    .followup(status_response(config.as_ref()))
-                    .await
-                    .map_err(|error| error.to_string().into())
+                followup(&responder, status_response(config.as_ref())).await
             }
             InteractionRequest::Component {
                 custom_id,
@@ -690,7 +671,7 @@ impl InteractionHandler for PushNotificationHandler {
                     return responder
                         .update(InteractionResponse::message(SERVER_ONLY_MESSAGE).ephemeral())
                         .await
-                        .map_err(|error| error.to_string().into());
+                        .map_err(Into::into);
                 };
                 let (discord_id, guild_id) = signed_ids(user_id, guild_id)?;
                 match custom_id.as_str() {
@@ -762,13 +743,6 @@ const fn kind_str(kind: PushNotificationKind) -> &'static str {
         PushNotificationKind::Readycheck => "readycheck",
         PushNotificationKind::MatchStarted => "match_started",
     }
-}
-
-fn now_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default() as i64
 }
 
 fn generate_topic() -> Result<String, String> {

@@ -11,13 +11,16 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
 
+pub mod balances;
 #[doc(hidden)]
 pub mod json_numeric;
+pub mod ledger;
 pub mod profit_deductions;
 mod runtime_connection;
 pub mod schema_manager;
 pub mod schema_manager_contracts;
 pub mod shop_purchase;
+pub mod sql;
 pub mod steam_identity;
 
 #[cfg(test)]
@@ -50,28 +53,20 @@ pub fn grant_exclusion_credit(
     Ok(())
 }
 
-/// Credit collected JC in the caller's transaction and ledger context.
-pub fn credit_nonprofit(
+/// Mark a guild's OpenSkill ratings as changed in the caller's transaction, so
+/// a writer that computed ratings from an earlier read can tell they are stale.
+pub fn increment_openskill_revision(
     connection: &Connection,
     guild_id: i64,
-    amount: i64,
 ) -> rusqlite::Result<()> {
-    if amount > 0 {
-        let changed = connection.execute(
-            "INSERT INTO nonprofit_fund (guild_id,total_collected,updated_at)
-             VALUES (?1,?2,CURRENT_TIMESTAMP)
-             ON CONFLICT(guild_id) DO UPDATE SET
-               total_collected=COALESCE(nonprofit_fund.total_collected,0)+excluded.total_collected,
-               updated_at=CURRENT_TIMESTAMP
-             WHERE COALESCE(nonprofit_fund.total_collected,0)<=?3",
-            rusqlite::params![guild_id, amount, i64::MAX - amount],
-        )?;
-        if changed == 0 {
-            return Err(rusqlite::Error::ToSqlConversionFailure(
-                "nonprofit balance overflow".into(),
-            ));
-        }
-    }
+    connection.execute(
+        "INSERT INTO openskill_rating_revisions (guild_id,revision,updated_at)
+         VALUES (?1,1,CURRENT_TIMESTAMP)
+         ON CONFLICT(guild_id) DO UPDATE SET
+             revision=openskill_rating_revisions.revision+1,
+             updated_at=CURRENT_TIMESTAMP",
+        [guild_id],
+    )?;
     Ok(())
 }
 
@@ -342,24 +337,6 @@ fn query_string_set(
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
-
-    #[test]
-    fn nonprofit_deposits_cannot_overflow_the_integer_balance() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE nonprofit_fund(guild_id INTEGER PRIMARY KEY,total_collected INTEGER,updated_at TEXT)").unwrap();
-        credit_nonprofit(&connection, 7, i64::MAX).unwrap();
-        assert!(credit_nonprofit(&connection, 7, 1).is_err());
-        assert_eq!(
-            connection
-                .query_row(
-                    "SELECT total_collected FROM nonprofit_fund WHERE guild_id=7",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-            i64::MAX
-        );
-    }
 
     fn assert_runtime_connection_reuses_schema_sqlite_configuration() {
         let file = NamedTempFile::new().expect("create runtime connection database");

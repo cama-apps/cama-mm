@@ -525,6 +525,9 @@ mod tests {
             assert!(LOAN_ROAST_LINES.contains(&anonymous.as_str()));
         }
         assert!(roast_line(FlavorEvent::NegativeLoan, Some("Bob"), 0, 50, 1).is_some());
-        assert_eq!(roast_line(FlavorEvent::BetWon, Some("Bob"), 1, 1, 1), None);
+        assert_eq!(
+            roast_line(FlavorEvent::BetLastCall, Some("Bob"), 1, 1, 1),
+            None
+        );
     }
 }

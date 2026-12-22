@@ -29,7 +29,7 @@ use thiserror::Error;
 
 use crate::{
     expected_migrations,
-    json_numeric::{coerce_i64_like_python, coerce_integral_i64, number_f64},
+    json_numeric::{coerce_integral_i64, json_ban_integer, json_false_or_zero, number_f64},
 };
 
 /// Canonical schema produced by the current ordered migration set.
@@ -168,17 +168,6 @@ pub struct MigrationReport {
     pub rebuilt_tables: Vec<String>,
     /// Unknown/retired migration names deliberately retained in the ledger.
     pub historical_extra_migrations: Vec<String>,
-}
-
-#[cfg(test)]
-impl MigrationReport {
-    /// Whether the database was already at the current logical migration head.
-    #[must_use]
-    pub fn was_current(&self) -> bool {
-        self.newly_applied.is_empty()
-            && self.created_tables.is_empty()
-            && self.rebuilt_tables.is_empty()
-    }
 }
 
 /// Startup schema error.  Every variant raised after `BEGIN IMMEDIATE` causes
@@ -2109,17 +2098,6 @@ fn json_coerce_i64(value: &JsonValue) -> Option<i64> {
         JsonValue::String(number) => number.parse().ok(),
         JsonValue::Bool(_) | JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => None,
     }
-}
-
-fn json_false_or_zero(value: &JsonValue) -> bool {
-    matches!(value, JsonValue::Bool(false))
-        || matches!(value, JsonValue::Number(number) if number.as_f64() == Some(0.0))
-}
-
-fn json_ban_integer(value: &JsonValue) -> Option<i64> {
-    (!value.is_boolean())
-        .then(|| coerce_i64_like_python(value))
-        .flatten()
 }
 
 fn json_number_f64(value: Option<&JsonValue>) -> Option<f64> {

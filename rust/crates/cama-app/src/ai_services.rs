@@ -15,6 +15,9 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cama_db::guild_config_repository::GuildConfigRepository;
+use cama_domain::guild_config::GuildConfigStore;
+
 pub const SQL_TOOL_NAME: &str = "execute_sql_query";
 pub const FLAVOR_TOOL_NAME: &str = "generate_flavor_text";
 
@@ -594,21 +597,6 @@ impl AIService {
     #[cfg(test)]
     fn with_deadline_clock(mut self, clock: Arc<dyn AttemptClock>) -> Self {
         self.deadline_clock = clock;
-        self
-    }
-
-    /// Add an opt-in fallback.  A one-candidate service preserves Python's
-    /// fail-fast live behavior; callers may stage a migration fallback safely.
-    #[must_use]
-    pub fn with_fallback(
-        mut self,
-        config: ProviderConfig,
-        loader: Arc<dyn ProviderLoader>,
-    ) -> Self {
-        self.candidates.push(ProviderCandidate {
-            config,
-            provider: Arc::new(LazyProvider::new(loader)),
-        });
         self
     }
 
@@ -1585,8 +1573,6 @@ pub type QueryRow = BTreeMap<String, Value>;
 pub enum QueryRepositoryError {
     ReadOnlyViolation,
     InvalidQuery(String),
-    UnknownTable(String),
-    UnknownColumn(String),
     Storage(String),
 }
 
@@ -1595,8 +1581,6 @@ impl fmt::Display for QueryRepositoryError {
         match self {
             Self::ReadOnlyViolation => formatter.write_str("read-only query rejected a write"),
             Self::InvalidQuery(message) => write!(formatter, "invalid query: {message}"),
-            Self::UnknownTable(table) => write!(formatter, "unknown table: {table}"),
-            Self::UnknownColumn(column) => write!(formatter, "unknown column: {column}"),
             Self::Storage(message) => write!(formatter, "storage error: {message}"),
         }
     }
@@ -1605,13 +1589,6 @@ impl fmt::Display for QueryRepositoryError {
 impl StdError for QueryRepositoryError {}
 
 pub trait AIQueryRepository: Send + Sync + 'static {
-    fn execute_readonly(
-        &self,
-        sql: &str,
-        params: &[Value],
-        max_rows: usize,
-    ) -> Result<Vec<QueryRow>, QueryRepositoryError>;
-
     fn execute_readonly_guild_scoped(
         &self,
         sql: &str,
@@ -1620,10 +1597,7 @@ pub trait AIQueryRepository: Send + Sync + 'static {
         max_rows: usize,
     ) -> Result<Vec<QueryRow>, QueryRepositoryError>;
 
-    fn get_all_tables(&self) -> Result<Vec<String>, QueryRepositoryError>;
     fn get_guild_scoped_tables(&self) -> Result<BTreeSet<String>, QueryRepositoryError>;
-    fn get_table_schema(&self, table: &str) -> Result<Vec<ColumnSchema>, QueryRepositoryError>;
-    fn get_foreign_keys(&self, table: &str) -> Result<Vec<ForeignKey>, QueryRepositoryError>;
     fn get_schema_metadata(&self) -> Result<SchemaSnapshot, QueryRepositoryError>;
 }
 
@@ -2279,6 +2253,13 @@ pub trait GuildAiConfigPort: Send + Sync {
     fn ai_enabled(&self, guild_id: i64) -> Result<bool, String>;
 }
 
+impl GuildAiConfigPort for GuildConfigRepository {
+    fn ai_enabled(&self, guild_id: i64) -> Result<bool, String> {
+        self.get_ai_enabled(guild_id)
+            .map_err(|error| error.to_string())
+    }
+}
+
 pub struct SQLQueryService {
     repository: Arc<dyn AIQueryRepository>,
     schema_cache: Mutex<Option<String>>,
@@ -2590,44 +2571,13 @@ pub const BETTING_LAST_CALL_EXAMPLES: [&str; 5] = [
 pub enum FlavorEvent {
     LoanTaken,
     NegativeLoan,
-    LoanCooldown,
-    LoanDeniedDebt,
     BankruptcyDeclared,
-    BankruptcyCooldown,
-    DebtPaid,
-    BetWon,
-    BetLost,
-    LeverageLoss,
-    MatchWin,
     ShopAnnounce,
     ShopAnnounceTarget,
     DoubleOrNothingWin,
     DoubleOrNothingLose,
-    DoubleOrNothingZero,
-    MvpCallout,
     BetLastCall,
 }
-
-pub const ALL_FLAVOR_EVENTS: [FlavorEvent; 18] = [
-    FlavorEvent::LoanTaken,
-    FlavorEvent::NegativeLoan,
-    FlavorEvent::LoanCooldown,
-    FlavorEvent::LoanDeniedDebt,
-    FlavorEvent::BankruptcyDeclared,
-    FlavorEvent::BankruptcyCooldown,
-    FlavorEvent::DebtPaid,
-    FlavorEvent::BetWon,
-    FlavorEvent::BetLost,
-    FlavorEvent::LeverageLoss,
-    FlavorEvent::MatchWin,
-    FlavorEvent::ShopAnnounce,
-    FlavorEvent::ShopAnnounceTarget,
-    FlavorEvent::DoubleOrNothingWin,
-    FlavorEvent::DoubleOrNothingLose,
-    FlavorEvent::DoubleOrNothingZero,
-    FlavorEvent::MvpCallout,
-    FlavorEvent::BetLastCall,
-];
 
 impl FlavorEvent {
     #[must_use]
@@ -2635,21 +2585,11 @@ impl FlavorEvent {
         match self {
             Self::LoanTaken => "loan_taken",
             Self::NegativeLoan => "negative_loan",
-            Self::LoanCooldown => "loan_cooldown",
-            Self::LoanDeniedDebt => "loan_denied_debt",
             Self::BankruptcyDeclared => "bankruptcy_declared",
-            Self::BankruptcyCooldown => "bankruptcy_cooldown",
-            Self::DebtPaid => "debt_paid",
-            Self::BetWon => "bet_won",
-            Self::BetLost => "bet_lost",
-            Self::LeverageLoss => "leverage_loss",
-            Self::MatchWin => "match_win",
             Self::ShopAnnounce => "shop_announce",
             Self::ShopAnnounceTarget => "shop_announce_target",
             Self::DoubleOrNothingWin => "double_or_nothing_win",
             Self::DoubleOrNothingLose => "double_or_nothing_lose",
-            Self::DoubleOrNothingZero => "double_or_nothing_zero",
-            Self::MvpCallout => "mvp_callout",
             Self::BetLastCall => "bet_last_call",
         }
     }
@@ -2659,33 +2599,14 @@ impl FlavorEvent {
         match self {
             Self::LoanTaken => &["Your financial advisor just felt a disturbance in the force."],
             Self::NegativeLoan => &["Borrowing while broke is financial performance art."],
-            Self::LoanCooldown => &["The ink on your last loan is not even dry."],
-            Self::LoanDeniedDebt => &["Even loan sharks have standards."],
             Self::BankruptcyDeclared => &["Financial reset complete. Shame meter: still maxed."],
-            Self::BankruptcyCooldown => &["The bankruptcy judge is still laughing."],
-            Self::DebtPaid => &["Debt-free! Quick, take out another loan."],
-            Self::BetWon => &["Even a broken clock is right twice a day."],
-            Self::BetLost => &["The house sends its regards — and kept your money."],
-            Self::LeverageLoss => &["High risk, no reward. Classic."],
-            Self::MatchWin => &["The throne just heard footsteps."],
             Self::ShopAnnounce => &["Questionable financial priorities have entered the chat."],
             Self::ShopAnnounceTarget => &["The numbers say get rekt."],
             Self::DoubleOrNothingWin => &["The coin gods smile today."],
             Self::DoubleOrNothingLose => &["And it is gone. Every last jopacoin."],
-            Self::DoubleOrNothingZero => &["Zero doubled is still zero."],
-            Self::MvpCallout => &["The lobby was a stage. They were the show."],
             Self::BetLastCall => &BETTING_LAST_CALL_EXAMPLES,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlayerRecord {
-    pub username: String,
-    pub balance: i64,
-    pub wins: i64,
-    pub losses: i64,
-    pub lowest_balance: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2708,28 +2629,6 @@ pub struct PlayerContext {
 }
 
 impl PlayerContext {
-    #[must_use]
-    pub fn from_record(record: PlayerRecord) -> Self {
-        let games = record.wins.saturating_add(record.losses);
-        Self {
-            username: record.username,
-            balance: record.balance,
-            debt_amount: (record.balance < 0).then(|| record.balance.saturating_abs()),
-            win_rate: (games > 0).then(|| record.wins as f64 / games as f64 * 100.0),
-            degen_score: None,
-            bankruptcy_count: 0,
-            total_bets: 0,
-            total_loans: 0,
-            negative_loans: 0,
-            total_fees_paid: 0,
-            biggest_win: None,
-            biggest_loss: None,
-            bet_win_rate: None,
-            times_in_debt: 0,
-            lowest_balance: record.lowest_balance,
-        }
-    }
-
     #[must_use]
     pub fn prompt_context(&self) -> BTreeMap<String, Value> {
         let mut context = BTreeMap::from([
@@ -2802,26 +2701,11 @@ pub trait PlayerContextPort: Send + Sync {
 
 pub trait FlavorAiPort: Send + Sync {
     fn generate_flavor(&self, input: &FlavorPromptInput) -> Result<Option<String>, String>;
-    fn complete_insight(
-        &self,
-        prompt: &str,
-        system_prompt: &str,
-        feature: &str,
-    ) -> Result<Option<String>, String>;
 }
 
 impl FlavorAiPort for AIService {
     fn generate_flavor(&self, input: &FlavorPromptInput) -> Result<Option<String>, String> {
         Ok(AIService::generate_flavor(self, input))
-    }
-
-    fn complete_insight(
-        &self,
-        prompt: &str,
-        system_prompt: &str,
-        feature: &str,
-    ) -> Result<Option<String>, String> {
-        Ok(self.complete(prompt, Some(system_prompt), 0.7, Some(2_000), feature))
     }
 }
 
@@ -2846,12 +2730,6 @@ impl FlavorTextService {
     #[must_use]
     pub fn with_config(mut self, config: Arc<dyn GuildAiConfigPort>) -> Self {
         self.config = Some(config);
-        self
-    }
-
-    #[must_use]
-    pub fn with_betting_random(mut self, random: Arc<dyn BettingFlavorRandom>) -> Self {
-        self.betting_random = random;
         self
     }
 
@@ -2994,31 +2872,6 @@ impl FlavorTextService {
             _ => self.betting_fallback(),
         }
     }
-
-    #[must_use]
-    pub fn generate_data_insight(
-        &self,
-        guild_id: Option<i64>,
-        data_type: &str,
-        data: &BTreeMap<String, Value>,
-        context: Option<&str>,
-    ) -> Option<String> {
-        if !self.ai_enabled(guild_id) {
-            return None;
-        }
-        let prompt = build_insight_prompt(data_type, data, context)?;
-        let system_prompt = "You are a helpful analyst for a Dota 2 inhouse league. Generate a \
-                             brief summary focused on key takeaways.";
-        self.ai
-            .complete_insight(
-                &prompt,
-                system_prompt,
-                &format!("stats.{data_type}_insight"),
-            )
-            .ok()
-            .flatten()
-            .and_then(|value| sanitize_output(Some(&value), 1_000))
-    }
 }
 
 impl crate::betting_reminder_messaging::BettingFlavorPort for FlavorTextService {
@@ -3081,36 +2934,6 @@ fn render_value(value: Option<&Value>) -> String {
     }
 }
 
-fn build_insight_prompt(
-    data_type: &str,
-    data: &BTreeMap<String, Value>,
-    context: Option<&str>,
-) -> Option<String> {
-    let mut prompt = match data_type {
-        "pairwise" => format!(
-            "Pairwise stats for {}:",
-            render_value(data.get("player_name")).trim()
-        ),
-        "matchup" => format!(
-            "Head-to-head: {} vs {}",
-            render_value(data.get("player1_name")),
-            render_value(data.get("player2_name"))
-        ),
-        "leaderboard" => format!(
-            "Leaderboard with {} players: {}",
-            render_value(data.get("total_players")),
-            render_value(data.get("top_players"))
-        ),
-        _ => return None,
-    };
-    if let Some(context) = context {
-        prompt.push_str("\nAdditional context: ");
-        prompt.push_str(context);
-    }
-    prompt.push_str("\nExplain the notable patterns and key takeaways.");
-    Some(prompt)
-}
-
 #[must_use]
 pub fn contains_link_or_markup(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
@@ -3171,12 +2994,6 @@ pub fn sanitize_output(value: Option<&str>, max_chars: usize) -> Option<String> 
     }
     Some(cleaned.replace('@', "＠"))
 }
-
-#[cfg(test)]
-#[path = "ai_services/in_memory.rs"]
-mod in_memory;
-#[cfg(test)]
-use in_memory::InMemoryAIQueryRepository;
 
 #[cfg(test)]
 #[path = "ai_services/tests.rs"]

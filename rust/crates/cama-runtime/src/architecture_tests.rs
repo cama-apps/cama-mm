@@ -10,13 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use cama_db::autobet_investments::AutobetInvestmentRepository;
-use cama_db::core_repositories::PlayerRepository;
-use cama_db::dig_relic_recycling::DigRelicRecyclingRepository;
-use cama_db::loan_repository::LoanRepository;
-use cama_db::mafia_repository::MafiaRepository;
-use cama_db::match_recording_repository::MatchRecordingRepository;
 use cama_db::schema_manager::initialize_or_migrate;
-use cama_db::soft_avoid_repository::SoftAvoidRepository;
 use tempfile::NamedTempFile;
 
 fn root() -> PathBuf {
@@ -394,11 +388,9 @@ fn runtime_sqlite_providers_cross_a_blocking_boundary() {
             source.contains("async fn"),
             "{file} has no async entrypoint"
         );
-        // The shared `crate::ids::blocking` helper wraps `spawn_blocking`;
-        // providers that route through it still cross the boundary.
         assert!(
-            source.contains("spawn_blocking") || source.contains("ids::blocking"),
-            "{file} has async SQLite-facing code without spawn_blocking"
+            source.contains("spawn_blocking") || source.contains("use crate::blocking::"),
+            "{file} has async SQLite-facing code that never leaves the async workers"
         );
     }
 }
@@ -469,12 +461,12 @@ fn function_body(source: &str, name: &str) -> Range<usize> {
 /// `std::sync::Mutex`, and startup recovery holds the service lock across a
 /// bulk per-guild rescan. Taking either lock on a Tokio async worker therefore
 /// stalls every other task on that worker, so every acquisition must sit
-/// inside a `spawn_blocking` closure or inside a helper documented as
-/// blocking-only.
+/// inside a closure run by `blocking` or `spawn_blocking`, or inside a helper
+/// whose name ends in `_blocking`.
 #[test]
 fn reminder_runtime_locks_stay_off_async_workers() {
     let source = read("rust/crates/cama-runtime/src/reminder_provider.rs");
-    let mut allowed: Vec<Range<usize>> = ["task_snapshot", "cancel_dig", "cancel_pet"]
+    let mut allowed: Vec<Range<usize>> = ["task_snapshot"]
         .into_iter()
         .chain(
             source
@@ -490,7 +482,7 @@ fn reminder_runtime_locks_stay_off_async_workers() {
         .collect();
     allowed.extend(
         source
-            .match_indices("spawn_blocking(")
+            .match_indices("blocking(")
             .map(|(index, needle)| call_region(&source, index + needle.len() - 1)),
     );
 
@@ -515,31 +507,22 @@ fn reminder_runtime_locks_stay_off_async_workers() {
     }
 }
 
-/// Betting's Neon hooks read SQLite through the event port and can render a
-/// multi-frame GIF while holding the service's `std::sync::Mutex`, so the lock
-/// may only be taken inside `run_neon`, which runs the hook on the blocking
-/// pool.
+/// Neon hooks read SQLite and can render an animation while they hold the
+/// service's `std::sync::Mutex`, so only the desk's blocking `roll` takes it.
 #[test]
-fn betting_neon_hooks_stay_off_async_workers() {
-    let source = read("rust/crates/cama-runtime/src/betting_provider.rs");
-    let allowed = block_region(
+fn neon_hooks_stay_off_async_workers() {
+    let source = read("rust/crates/cama-runtime/src/neon.rs");
+    let roll = block_region(
         &source,
-        source
-            .find("async fn run_neon<")
-            .expect("run_neon is declared"),
+        source.find("async fn roll<").expect("roll is declared"),
     );
-    let mut locks = 0;
-    for (index, _) in source.match_indices(".lock()") {
-        if !source[..index].trim_end().ends_with("neon") {
-            continue;
-        }
-        locks += 1;
-        assert!(
-            allowed.contains(&index),
-            "betting_provider.rs locks the Neon service outside run_neon at byte {index}"
-        );
-    }
-    assert_eq!(locks, 1, "run_neon is the single Neon lock site");
+    let locks = source
+        .match_indices(".lock()")
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert_eq!(locks.len(), 1, "roll is the single Neon lock site");
+    assert!(roll.contains(&locks[0]));
+    assert!(source[roll].contains("blocking("));
 }
 
 #[test]
@@ -547,7 +530,7 @@ fn synchronous_sqlite_adapters_are_marked_for_blocking_callers() {
     for file in [
         "ai_query_sqlite.rs",
         "economy_event_sqlite.rs",
-        "pet_sqlite.rs",
+        "pet.rs",
         "reminder_sqlite.rs",
     ] {
         let relative = format!("rust/crates/cama-app/src/{file}");
@@ -589,24 +572,13 @@ fn db_repositories_use_the_existing_schema_connection() {
 }
 
 #[test]
-fn guild_normalization_is_one_zero_sentinel_convention() {
-    let repository_files = [
-        "core_repositories.rs",
-        "dig_relic_recycling.rs",
-        "loan.rs",
-        "mafia_repository.rs",
-        "match_recording.rs",
-        "soft_avoid.rs",
-    ];
-    for file in repository_files {
-        let source = production_source(&format!("rust/crates/cama-db/src/{file}"));
+fn repositories_share_one_guild_id_convention() {
+    for file in rust_source_files("rust/crates/cama-db/src") {
+        let source = fs::read_to_string(&file).expect("repository source");
         assert!(
-            source.contains("Some(guild_id) => guild_id"),
-            "{file} changes Some guild IDs"
-        );
-        assert!(
-            source.contains("None => 0"),
-            "{file} changes the None guild sentinel"
+            !source.contains("fn normalize_guild_id"),
+            "{} defines its own guild ID convention",
+            file.display()
         );
     }
 }
@@ -725,27 +697,6 @@ fn application_services_do_not_reach_runtime_modules() {
             !source.contains("crate::serenity_transport"),
             "{} reaches Serenity transport",
             file.display()
-        );
-    }
-}
-
-#[test]
-fn optional_guild_normalization_has_canonical_runtime_behavior() {
-    assert_eq!(PlayerRepository::normalize_guild_id(None), 0);
-    assert_eq!(LoanRepository::normalize_guild_id(None), 0);
-    assert_eq!(SoftAvoidRepository::normalize_guild_id(None), 0);
-    assert_eq!(DigRelicRecyclingRepository::normalize_guild_id(None), 0);
-    assert_eq!(MafiaRepository::normalize_guild_id(None), 0);
-    assert_eq!(MatchRecordingRepository::normalize_guild_id(None), 0);
-    for guild_id in [-42, 0, 42, i64::MAX] {
-        assert_eq!(
-            PlayerRepository::normalize_guild_id(Some(guild_id)),
-            guild_id
-        );
-        assert_eq!(LoanRepository::normalize_guild_id(Some(guild_id)), guild_id);
-        assert_eq!(
-            MafiaRepository::normalize_guild_id(Some(guild_id)),
-            guild_id
         );
     }
 }

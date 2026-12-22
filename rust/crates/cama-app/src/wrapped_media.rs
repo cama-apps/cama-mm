@@ -3,13 +3,12 @@
 //! Semantic story data becomes bold portrait cards. Every card is painted from
 //! one timeline, so an animated reveal always ends on exactly the still card.
 
-use std::io::Read;
 use std::sync::OnceLock;
 
 use crate::drawing::{GambaPoint, GambaStats};
+use crate::png_codec::{self, DecodedPng};
 pub use crate::wrapped_story::roast_pools::Punch as WrappedPunch;
 use crate::wrapped_story::roast_pools::StoryCopy;
-use flate2::read::ZlibDecoder;
 use fontdue::{Font, FontSettings};
 use thiserror::Error;
 
@@ -31,6 +30,8 @@ pub const WRAPPED_SLIDE_HEIGHT: usize = 900;
 
 /// Larger reveals fall back to the still card rather than risk a slow upload.
 const MAX_ANIMATION_BYTES: usize = 4 * 1024 * 1024;
+/// 8 MiB of decoded RGBA.
+const MAX_ART_PIXELS: usize = 2 * 1024 * 1024;
 
 /// Exact typed payload for the Gamba page in `/wrapped`.
 ///
@@ -67,15 +68,6 @@ impl WrappedRow {
         Self {
             primary: primary.into(),
             secondary: secondary.into(),
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
-    pub fn bar(primary: impl Into<String>, value: f64) -> Self {
-        Self {
-            primary: primary.into(),
-            value,
             ..Self::default()
         }
     }
@@ -137,8 +129,6 @@ pub enum WrappedTheme {
     QueueAlt,
     Heroes,
     Months,
-    Squad,
-    Rivals,
     Rating,
     GambaUp,
     GambaDown,
@@ -200,12 +190,6 @@ impl WrappedTheme {
     #[must_use]
     pub fn is_roast_beat(self) -> bool {
         ROAST_PALETTES.contains(&self)
-    }
-
-    /// Whether this is one of the popoff two-beat palettes.
-    #[must_use]
-    pub fn is_popoff_beat(self) -> bool {
-        POPOFF_PALETTES.contains(&self)
     }
 }
 
@@ -381,8 +365,8 @@ pub fn render_wrapped_slide(slide: &WrappedSlideData) -> Result<Vec<u8>, Wrapped
     Ok(encode_png(&stage::render_still(slide)))
 }
 
-/// Render one instant of a card's reveal as a PNG, for visual review.
-/// `progress` runs from 0 to 1, where 1 is the finished still.
+/// Render one instant of a card's reveal as a PNG, for the `wrapped_preview`
+/// example. `progress` runs from 0 to 1, where 1 is the finished still.
 pub fn render_wrapped_frame(
     slide: &WrappedSlideData,
     progress: f32,
@@ -599,22 +583,6 @@ pub fn vary_beat_palettes(slides: &mut [WrappedSlideData]) {
     }
 }
 
-/// Whether two-beat copy fits its card at the designed type size, without
-/// shrinking below the layout's minimum or breaking a word, under every
-/// punchline treatment.
-#[must_use]
-pub fn two_beat_copy_fits(setup: &str, punch: &str) -> bool {
-    beats::copy_fits(setup, punch)
-}
-
-/// Whether a two-beat card's unit label and fact line fit where a
-/// `treatment` card sets them, without shrinking below the minimum or
-/// breaking a word.
-#[must_use]
-pub fn two_beat_facts_fit(label: &str, credit: &str, treatment: WrappedPunch) -> bool {
-    beats::facts_fit(label, credit, treatment)
-}
-
 fn validate_slide(slide: &WrappedSlideData) -> Result<(), WrappedMediaError> {
     let row_text = slide
         .rows
@@ -712,13 +680,6 @@ impl Canvas {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct DecodedPng {
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) pixels: Vec<u8>,
-}
-
 pub(crate) fn decode_png(bytes: &[u8]) -> Option<DecodedPng> {
     decode_png_within(bytes, 1024)
 }
@@ -730,123 +691,12 @@ fn decode_art_png(bytes: &[u8]) -> Option<DecodedPng> {
 }
 
 fn decode_png_within(bytes: &[u8], longest_side: usize) -> Option<DecodedPng> {
-    if bytes.get(..8)? != b"\x89PNG\r\n\x1a\n" {
-        return None;
-    }
-    let mut offset = 8_usize;
-    let (mut width, mut height, mut color_type) = (0_usize, 0_usize, 0_u8);
-    let mut idat = Vec::new();
-    while offset.checked_add(12)? <= bytes.len() {
-        let length = usize::try_from(u32::from_be_bytes(
-            bytes.get(offset..offset + 4)?.try_into().ok()?,
-        ))
-        .ok()?;
-        let kind = bytes.get(offset + 4..offset + 8)?;
-        let data = bytes.get(offset + 8..offset.checked_add(8 + length)?)?;
-        offset = offset.checked_add(12 + length)?;
-        match kind {
-            b"IHDR" => {
-                width =
-                    usize::try_from(u32::from_be_bytes(data.get(0..4)?.try_into().ok()?)).ok()?;
-                height =
-                    usize::try_from(u32::from_be_bytes(data.get(4..8)?.try_into().ok()?)).ok()?;
-                if data.get(8) != Some(&8) || data.get(10..13) != Some(&[0, 0, 0]) {
-                    return None;
-                }
-                color_type = *data.get(9)?;
-            }
-            b"IDAT" => idat.extend_from_slice(data),
-            b"IEND" => break,
-            _ => {}
-        }
-    }
-    if width == 0 || height == 0 || width > longest_side || height > longest_side {
-        return None;
-    }
-    if width.checked_mul(height)?.checked_mul(4)? > 8 * 1024 * 1024 {
-        return None;
-    }
-    let channels = match color_type {
-        2 => 3,
-        6 => 4,
-        _ => return None,
-    };
-    let row_bytes = width.checked_mul(channels)?;
-    let expected = height.checked_mul(row_bytes.checked_add(1)?)?;
-    if expected > 8 * 1024 * 1024 {
-        return None;
-    }
-    let mut filtered = Vec::new();
-    ZlibDecoder::new(idat.as_slice())
-        .take(expected as u64 + 1)
-        .read_to_end(&mut filtered)
-        .ok()?;
-    if filtered.len() != expected {
-        return None;
-    }
-    let mut raw = vec![0_u8; width * height * channels];
-    for row in 0..height {
-        let source = &filtered[row * (row_bytes + 1)..(row + 1) * (row_bytes + 1)];
-        let filter = source[0];
-        for index in 0..row_bytes {
-            let x = source[index + 1];
-            let left = if index >= channels {
-                raw[row * row_bytes + index - channels]
-            } else {
-                0
-            };
-            let up = if row > 0 {
-                raw[(row - 1) * row_bytes + index]
-            } else {
-                0
-            };
-            let upper_left = if row > 0 && index >= channels {
-                raw[(row - 1) * row_bytes + index - channels]
-            } else {
-                0
-            };
-            raw[row * row_bytes + index] = match filter {
-                0 => x,
-                1 => x.wrapping_add(left),
-                2 => x.wrapping_add(up),
-                3 => x.wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => x.wrapping_add(paeth(left, up, upper_left)),
-                _ => return None,
-            };
-        }
-    }
-    let mut pixels = Vec::with_capacity(width * height * 4);
-    for pixel in raw.chunks_exact(channels) {
-        pixels.extend_from_slice(&[
-            pixel[0],
-            pixel[1],
-            pixel[2],
-            if channels == 4 { pixel[3] } else { 255 },
-        ]);
-    }
-    Some(DecodedPng {
-        width,
-        height,
-        pixels,
-    })
-}
-
-fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
-    let prediction = i32::from(left) + i32::from(up) - i32::from(upper_left);
-    let left_distance = (prediction - i32::from(left)).abs();
-    let up_distance = (prediction - i32::from(up)).abs();
-    let diagonal_distance = (prediction - i32::from(upper_left)).abs();
-    if left_distance <= up_distance && left_distance <= diagonal_distance {
-        left
-    } else if up_distance <= diagonal_distance {
-        up
-    } else {
-        upper_left
-    }
+    png_codec::decode_png(bytes, MAX_ART_PIXELS)
+        .filter(|image| image.width.max(image.height) <= longest_side)
 }
 
 fn encode_png(canvas: &Canvas) -> Vec<u8> {
-    crate::png_encoder::encode_rgba_png(canvas.width, canvas.height, &canvas.pixels)
+    png_codec::encode_rgba_png(canvas.width, canvas.height, &canvas.pixels)
 }
 
 #[cfg(test)]

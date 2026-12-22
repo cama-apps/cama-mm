@@ -13,14 +13,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::match_correction_repository::{
     BetCorrectionOptions, ClaimState, CoreCorrectionRequest, MatchCorrectionError,
     MatchCorrectionRepository, MatchSide, OPENSKILL_REPLAY_ALGORITHM_VERSION,
 };
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError};
 use cama_domain::rating::CamaRatingSystem;
 use thiserror::Error;
@@ -36,7 +38,6 @@ use crate::application_config::ApplicationConfig;
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
-use crate::ids::blocking;
 
 const CLAIM_STALE_AFTER_SECONDS: i64 = 300;
 const RECOVERY_OBSERVER_NAME: &str = "admin-match-correction-recovery";
@@ -65,7 +66,7 @@ impl AdminMatchCorrectionRuntime {
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
         rewards: Arc<dyn CorrectionWinRewardControl>,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
     ) -> Result<Self, AdminMatchCorrectionBuildError> {
         let openskill = CamaOpenSkillSystem::with_config(config.migration.openskill.clone())?;
         openskill.calibrate_win_probability(0.5, None)?;
@@ -83,7 +84,7 @@ impl AdminMatchCorrectionRuntime {
             vanity_tax_rate: config.values.vanity_tax_rate,
             low_priority_tax_rate: config.values.low_priority_profit_tax_rate,
             rewards,
-            vanity_tax: Arc::new(PersistentVanityTaxSource(vanity_tax)),
+            vanity_tax,
             replay_gate: Arc::new(AllowReplay),
         });
         let observer = Arc::new(AdminMatchCorrectionRecoveryObserver {
@@ -101,18 +102,6 @@ impl AdminMatchCorrectionRuntime {
     #[must_use]
     pub fn gateway_observer(&self) -> Arc<dyn GatewayEventObserver> {
         self.observer.clone()
-    }
-}
-
-trait CorrectionVanityTaxSource: Send + Sync {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64>;
-}
-
-struct PersistentVanityTaxSource(Arc<PersistentVanityTaxService>);
-
-impl CorrectionVanityTaxSource for PersistentVanityTaxSource {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        self.0.taxable_ids(guild_id)
     }
 }
 
@@ -137,7 +126,7 @@ struct ProductionAdminMatchCorrectionControl {
     vanity_tax_rate: f64,
     low_priority_tax_rate: f64,
     rewards: Arc<dyn CorrectionWinRewardControl>,
-    vanity_tax: Arc<dyn CorrectionVanityTaxSource>,
+    vanity_tax: Arc<VanityTaxService>,
     replay_gate: Arc<dyn ReplayGate>,
 }
 
@@ -191,7 +180,7 @@ impl ProductionAdminMatchCorrectionControl {
                 Some(request.guild_id),
                 requested_side,
                 &owner_token,
-                unix_seconds(),
+                unix_now(),
                 CLAIM_STALE_AFTER_SECONDS,
             )
             .map_err(classify_repository_error)?;
@@ -509,9 +498,7 @@ impl GatewayEventObserver for AdminMatchCorrectionRecoveryObserver {
                 let repository = self.control.repository.clone();
                 let guilds = unreleased.clone();
                 let released_leases = blocking("match correction lease release", move || {
-                    repository
-                        .release_match_correction_leases_for_startup_guilds(&guilds)
-                        .map_err(|error| error.to_string())
+                    repository.release_match_correction_leases_for_startup_guilds(&guilds)
                 })
                 .await;
                 if let Err(error) = released_leases {
@@ -538,7 +525,7 @@ impl GatewayEventObserver for AdminMatchCorrectionRecoveryObserver {
             let jobs = repository
                 .list_pending_openskill_replays()
                 .map_err(|error| error.to_string())?;
-            Ok((claims, jobs))
+            Ok::<_, String>((claims, jobs))
         })
         .await;
         let (claims, jobs) = match recoverable {
@@ -587,9 +574,7 @@ impl GatewayEventObserver for AdminMatchCorrectionRecoveryObserver {
             } else {
                 let repository = self.control.repository.clone();
                 let winner = blocking("match correction winner read", move || {
-                    repository
-                        .current_winner(match_id, Some(guild_id))
-                        .map_err(|error| error.to_string())
+                    repository.current_winner(match_id, Some(guild_id))
                 })
                 .await;
                 match winner {
@@ -638,7 +623,6 @@ impl GatewayEventObserver for AdminMatchCorrectionRecoveryObserver {
 fn classify_repository_error(error: MatchCorrectionError) -> AdminCorrectMatchError {
     match error {
         MatchCorrectionError::MatchNotFound(_)
-        | MatchCorrectionError::AlreadyWinner { .. }
         | MatchCorrectionError::MissingParticipant { .. } => {
             AdminCorrectMatchError::InvalidRequest(error.to_string())
         }
@@ -662,14 +646,6 @@ const fn runtime_side(side: MatchSide) -> AdminCorrectMatchSide {
         MatchSide::Radiant => AdminCorrectMatchSide::Radiant,
         MatchSide::Dire => AdminCorrectMatchSide::Dire,
     }
-}
-
-fn unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or_default()
 }
 
 fn owner_token() -> String {

@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::unified_leaderboard::{
     ApmEntry, BankruptcyState, ButtonStyle, GamblingEntry, GamblingServerStats, GamblingSnapshot,
     GuildMemberDirectory, LeaderboardTab, NegativeBalanceEntry, RatingKind,
-    ScopedTipLeaderboardEntry, TRIVIA_WINDOW_DAYS, TabState, TipsSnapshot, TriviaEntry,
+    ScopedTipLeaderboardEntry, TabState, TipsSnapshot, TriviaEntry,
     UnifiedLeaderboardRepositoryPort, UnifiedLeaderboardView,
 };
 use cama_db::bankruptcy_repository::BankruptcyRepository;
@@ -24,69 +25,12 @@ use cama_db::gambling_stats_repository::{GamblingStatsRepository, GamblingStatsS
 use cama_db::tip_repository::TipRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
 use cama_db::wrapped_repository::WrappedRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::permissions::manages_guild;
 use cama_domain::tip_service::{TipLeaderboardEntry, TipVolume};
 use tracing::warn;
-
-/// Read-only counts returned by the production `/leaderboard` repository
-/// adapters.  The snapshot smoke uses these normalized values so a copied
-/// current-schema database can be exercised without a Discord transport.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InfoAnalyticsSnapshot {
-    pub player_count: usize,
-    pub balance_candidates: usize,
-    pub glicko_candidates: usize,
-    pub openskill_candidates: usize,
-    pub gambling_entries: usize,
-    pub tip_sender_entries: usize,
-    pub tip_receiver_entries: usize,
-    pub trivia_entries: usize,
-    pub apm_entries: usize,
-}
-
-/// Read the production Info/profile analytics surfaces from an already
-/// admitted SQLite database.  This calls the same repository implementation
-/// used by `/leaderboard`; it does not migrate or write the database.
-pub fn read_info_analytics_snapshot(
-    database_path: impl AsRef<Path>,
-    guild_id: i64,
-    limit: usize,
-) -> Result<InfoAnalyticsSnapshot, String> {
-    let mut repository = InfoLeaderboardRepository::new(database_path);
-    let guild = Some(guild_id);
-    let player_count = repository.player_count(guild)?;
-    let balance_candidates = repository.balance_candidates(guild, limit)?.len();
-    let glicko_candidates = repository
-        .rating_candidates(guild, RatingKind::Glicko, limit)?
-        .len();
-    let openskill_candidates = repository
-        .rating_candidates(guild, RatingKind::OpenSkill, limit)?
-        .len();
-    let gambling_entries = repository
-        .gambling_snapshot(guild, limit)?
-        .map_or(0, |snapshot| snapshot.entries.len());
-    let (tip_sender_entries, tip_receiver_entries) = repository
-        .tips_snapshot(guild, limit)?
-        .map_or((0, 0), |snapshot| {
-            (snapshot.top_senders.len(), snapshot.top_receivers.len())
-        });
-    let trivia_entries = repository
-        .trivia_candidates(guild, TRIVIA_WINDOW_DAYS, limit)?
-        .len();
-    let apm_entries = repository.apm_candidates(guild, limit)?.len();
-    Ok(InfoAnalyticsSnapshot {
-        player_count,
-        balance_candidates,
-        glicko_candidates,
-        openskill_candidates,
-        gambling_entries,
-        tip_sender_entries,
-        tip_receiver_entries,
-        trivia_entries,
-        apm_entries,
-    })
-}
 
 use crate::application_config::ApplicationConfig;
 use crate::discord_transport::{
@@ -96,11 +40,11 @@ use crate::discord_transport::{
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_GOLD};
 use crate::option_ext::{integer_option, string_option, user_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionMessageDelivery,
-    InteractionMessageReceipt, InteractionRequest, InteractionResponder, InteractionResponse,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionMessageDelivery, InteractionMessageReceipt,
+    InteractionRequest, InteractionResponder, InteractionResponse, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 
 #[path = "info_provider/calibration.rs"]
@@ -111,8 +55,6 @@ use calibration::{CalibrationDataSources, calibration_response};
 const COMPONENT_PREFIX: &str = "info:";
 const VIEW_TIMEOUT: Duration = Duration::from_secs(840);
 const TAB_CLICK_WINDOW: Duration = Duration::from_millis(1_500);
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const TIPS_PINK: u32 = 0xE9_1E_63;
 const TRIVIA_ORANGE: u32 = 0xFF_A0_00;
 
@@ -175,14 +117,14 @@ impl RegistrationProvider for InfoRegistrationProvider {
                     "Leaderboard type (default: balance)",
                     CommandOptionKind::String,
                 )
-                .choices(vec![
-                    string_choice("Balance", "balance"),
-                    string_choice("Glicko-2 Rating", "glicko"),
-                    string_choice("OpenSkill Rating", "openskill"),
-                    string_choice("Gambling", "gambling"),
-                    string_choice("Tips", "tips"),
-                    string_choice("Trivia", "trivia"),
-                    string_choice("Actions Per Minute", "apm"),
+                .string_choices([
+                    ("Balance", "balance"),
+                    ("Glicko-2 Rating", "glicko"),
+                    ("OpenSkill Rating", "openskill"),
+                    ("Gambling", "gambling"),
+                    ("Tips", "tips"),
+                    ("Trivia", "trivia"),
+                    ("Actions Per Minute", "apm"),
                 ]),
                 CommandOptionSpec::new(
                     "limit",
@@ -206,13 +148,6 @@ impl RegistrationProvider for InfoRegistrationProvider {
             custom_id_prefix: COMPONENT_PREFIX.to_owned(),
             handler: self.handler.clone(),
         })
-    }
-}
-
-fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
-    CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
     }
 }
 
@@ -377,22 +312,19 @@ impl InfoHandler {
         let is_admin = i64::try_from(user_id)
             .ok()
             .is_some_and(|id| self.admin_user_ids.contains(&id))
-            || member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            });
-        responder
-            .followup(
-                InteractionResponse::message("")
-                    .embed(help_embed(
-                        &self.leverage_tiers,
-                        self.pingedash_cost,
-                        self.pingedkevin_cost,
-                        is_admin,
-                    ))
-                    .ephemeral(),
-            )
-            .await
-            .map_err(response_error)
+            || manages_guild(member_permissions);
+        followup(
+            &responder,
+            InteractionResponse::message("")
+                .embed(help_embed(
+                    &self.leverage_tiers,
+                    self.pingedash_cost,
+                    self.pingedkevin_cost,
+                    is_admin,
+                ))
+                .ephemeral(),
+        )
+        .await
     }
 
     async fn handle_leaderboard(
@@ -417,15 +349,11 @@ impl InfoHandler {
                 .retry_after("leaderboard", guild_id, user_id, 3, Duration::from_secs(20))
         };
         if let Some(retry_after) = retry_after {
-            return responder
-                .respond(
-                    InteractionResponse::message(format!(
-                        "⏳ Please wait {retry_after}s before using `/leaderboard` again."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                format!("⏳ Please wait {retry_after}s before using `/leaderboard` again."),
+            )
+            .await;
         }
         if let Err(error) = responder.defer(false).await {
             warn!(%error, "unable to defer /leaderboard interaction; attempting followup fallback");
@@ -443,10 +371,7 @@ impl InfoHandler {
                 Ok(members) => Some(members),
                 Err(error) => {
                     warn!(%error, "unable to resolve /leaderboard guild members");
-                    return responder
-                        .followup(leaderboard_failure_response())
-                        .await
-                        .map_err(response_error);
+                    return followup(&responder, leaderboard_failure_response()).await;
                 }
             },
             None => None,
@@ -469,10 +394,7 @@ impl InfoHandler {
             Ok(view) => view,
             Err(error) => {
                 warn!(%error, "unable to load /leaderboard");
-                return responder
-                    .followup(leaderboard_failure_response())
-                    .await
-                    .map_err(response_error);
+                return followup(&responder, leaderboard_failure_response()).await;
             }
         };
 
@@ -496,7 +418,7 @@ impl InfoHandler {
                 if let Ok(mut views) = self.views.lock() {
                     views.remove(&view_id);
                 }
-                return Err(response_error(error));
+                return Err(error.into());
             }
         };
         if let Ok(views) = self.views.lock()
@@ -590,15 +512,11 @@ impl InfoHandler {
             .cloned();
         let guild_id = signed_optional_id(guild_id, "guild")?;
         let Some(session) = session.filter(|session| session.guild_id == guild_id) else {
-            return responder
-                .respond(
-                    InteractionResponse::message(
-                        "This leaderboard has expired. Run `/leaderboard` again.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                "This leaderboard has expired. Run `/leaderboard` again.",
+            )
+            .await;
         };
         // The view is in use, so its deletion timer restarts from now -- before
         // any await, so a timer that would otherwise fire during this handler
@@ -621,7 +539,7 @@ impl InfoHandler {
                     throttled
                 };
                 if throttled {
-                    return responder.defer(false).await.map_err(response_error);
+                    return responder.defer(false).await.map_err(Into::into);
                 }
                 let needs_load = session
                     .view
@@ -681,8 +599,8 @@ impl InfoHandler {
                     changed.then(|| leaderboard_response(view_id, &view))
                 };
                 match response {
-                    Some(response) => responder.update(response).await.map_err(response_error),
-                    None => responder.defer(false).await.map_err(response_error),
+                    Some(response) => responder.update(response).await.map_err(Into::into),
+                    None => responder.defer(false).await.map_err(Into::into),
                 }
             }
         }
@@ -710,15 +628,11 @@ impl InfoHandler {
                 .retry_after("calibration", guild_id, user_id, 2, Duration::from_secs(30))
         };
         if let Some(retry_after) = retry_after {
-            return responder
-                .respond(
-                    InteractionResponse::message(format!(
-                        "⏳ Please wait {retry_after}s before using `/calibration` again."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                format!("⏳ Please wait {retry_after}s before using `/calibration` again."),
+            )
+            .await;
         }
         if let Err(error) = responder.defer(true).await {
             warn!(%error, "unable to defer /calibration interaction");
@@ -747,19 +661,14 @@ impl InfoHandler {
         .await
         .unwrap_or_else(|error| Err(format!("calibration task failed: {error}")));
         match response {
-            Ok(response) => responder.followup(response).await.map_err(response_error),
+            Ok(response) => followup(&responder, response).await,
             Err(error) => {
                 warn!(%error, "unable to render /calibration");
-                responder
-                    .followup(
-                        InteractionResponse::message(
-                            "❌ Couldn't render the calibration chart right now — try again in a moment.",
-                        )
-                        .ephemeral()
-                        .without_mentions(),
-                    )
-                    .await
-                    .map_err(response_error)
+                followup_ephemeral(
+                    &responder,
+                    "❌ Couldn't render the calibration chart right now — try again in a moment.",
+                )
+                .await
             }
         }
     }
@@ -1092,28 +1001,12 @@ fn help_embed(
 #[derive(Clone)]
 struct InfoLeaderboardRepository {
     path: PathBuf,
-    clock: Arc<dyn InfoClock>,
-}
-
-trait InfoClock: Send + Sync {
-    fn unix_timestamp(&self) -> i64;
-}
-
-struct SystemInfoClock;
-
-impl InfoClock for SystemInfoClock {
-    fn unix_timestamp(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64)
-    }
 }
 
 impl InfoLeaderboardRepository {
     fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-            clock: Arc::new(SystemInfoClock),
         }
     }
 
@@ -1344,10 +1237,7 @@ impl UnifiedLeaderboardRepositoryPort for InfoLeaderboardRepository {
         days: i64,
         limit: usize,
     ) -> Result<Vec<TriviaEntry>, Self::Error> {
-        let since = self
-            .clock
-            .unix_timestamp()
-            .saturating_sub(days.saturating_mul(86_400));
+        let since = unix_now().saturating_sub(days.saturating_mul(86_400));
         TriviaCommandsRepository::new(&self.path)
             .get_trivia_leaderboard(guild_id, since, limit)
             .map(|entries| {
@@ -1366,17 +1256,6 @@ impl UnifiedLeaderboardRepositoryPort for InfoLeaderboardRepository {
 
 fn sqlite_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
-}
-
-trait CommandOptionChoices {
-    fn choices(self, choices: Vec<CommandOptionChoice>) -> Self;
-}
-
-impl CommandOptionChoices for CommandOptionSpec {
-    fn choices(mut self, choices: Vec<CommandOptionChoice>) -> Self {
-        self.choices = choices;
-        self
-    }
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

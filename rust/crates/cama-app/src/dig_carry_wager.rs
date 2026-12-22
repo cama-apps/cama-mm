@@ -28,14 +28,8 @@ pub struct CarriedWager {
 
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum CarryPolicyError {
-    #[error("pinnacle phase must be 1, 2, or 3, got {0}")]
-    InvalidPhase(u8),
     #[error("wager cannot be negative: {0}")]
     NegativeWager(i64),
-    #[error("prestige level cannot be negative: {0}")]
-    NegativePrestige(i64),
-    #[error("pinnacle reward arithmetic overflowed")]
-    AmountOverflow,
     #[error("invalid Dig economy input: {0}")]
     Economy(#[from] DigEconomyInputError),
 }

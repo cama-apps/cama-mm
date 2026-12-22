@@ -34,7 +34,7 @@ fn matchmaking_regression_send_rejections_are_specific_to_the_destination() {
 async fn wrapped_profiles_keep_archived_names_without_gateway_access() {
     let archive = Arc::new(PlayerNameArchive::default());
     archive.record(42, [(7, "Last seen nickname".to_owned())]);
-    let transport = SerenityDiscordTransport::new().with_player_name_archive(archive);
+    let transport = SerenityDiscordTransport::default().with_player_name_archive(archive);
     let profile = transport
         .wrapped_profile(42, 7)
         .await
@@ -63,7 +63,8 @@ async fn wrapped_profile_fetches_a_cold_cache_name() {
     );
     let archive = Arc::new(PlayerNameArchive::default());
     archive.record(42, [(7, "Older nickname".to_owned())]);
-    let transport = SerenityDiscordTransport::new().with_player_name_archive(Arc::clone(&archive));
+    let transport =
+        SerenityDiscordTransport::default().with_player_name_archive(Arc::clone(&archive));
     *transport.context.write().unwrap() = Some(SerenityContext {
         http: Arc::new(
             HttpBuilder::new("test-token")
@@ -739,7 +740,7 @@ async fn scout_accepts_dota_mm_and_its_threads_but_not_other_channels_or_categor
 
 #[tokio::test]
 async fn command_channel_lookup_without_gateway_context_is_an_error() {
-    let transport = SerenityDiscordTransport::new();
+    let transport = SerenityDiscordTransport::default();
     assert!(transport.scout_channel_is_dota_mm(42, 11).await.is_err());
     assert!(transport.trivia_channel_is_gamba(42, 10).await.is_err());
 }
@@ -766,7 +767,7 @@ impl InteractionHandler for WireTestHandler {
     }
 }
 
-fn command_registry(global_sync_enabled: bool) -> Arc<Registry> {
+fn command_registry() -> Arc<Registry> {
     let mut builder = RegistryBuilder::default();
     builder
         .command(CommandSpec {
@@ -779,9 +780,6 @@ fn command_registry(global_sync_enabled: bool) -> Arc<Registry> {
             handler: Arc::new(WireTestHandler),
         })
         .expect("register wire-test command");
-    if global_sync_enabled {
-        builder.enable_global_command_sync();
-    }
     Arc::new(builder.build())
 }
 
@@ -897,7 +895,7 @@ async fn ready_sync_serializes_the_enabled_composed_registry_over_discord_wire()
         .proxy(fixture.proxy)
         .ratelimiter_disabled(true)
         .build();
-    let handler = wire_test_handler(command_registry(true));
+    let handler = wire_test_handler(command_registry());
 
     let outcome = handler.synchronize_global_commands(&http).await;
     let request = fixture
@@ -936,41 +934,29 @@ async fn ready_sync_serializes_the_enabled_composed_registry_over_discord_wire()
 }
 
 #[tokio::test]
-async fn ready_sync_disabled_preserves_discord_without_issuing_http() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind disabled command-sync proxy");
+async fn ready_sync_never_replaces_discords_commands_with_an_empty_tree() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind command-sync proxy");
     listener
         .set_nonblocking(true)
-        .expect("make disabled command-sync proxy nonblocking");
+        .expect("make command-sync proxy nonblocking");
     let proxy = format!(
         "http://{}",
-        listener
-            .local_addr()
-            .expect("disabled command-sync proxy address")
+        listener.local_addr().expect("command-sync proxy address")
     );
     let http = HttpBuilder::new("test-token")
         .application_id(ApplicationId::new(42))
         .proxy(proxy)
         .ratelimiter_disabled(true)
         .build();
-    let handler = wire_test_handler(command_registry(false));
+    let handler = wire_test_handler(Arc::new(RegistryBuilder::default().build()));
 
     let outcome = handler.synchronize_global_commands(&http).await;
 
+    assert!(outcome.error.is_some());
     assert_eq!(
-        outcome,
-        GlobalCommandSyncOutcome {
-            command_count: 1,
-            synchronized: false,
-            error: None,
-        }
-    );
-    assert_eq!(
-        handler
-            .synchronize_global_commands(&http)
-            .await
-            .lifecycle_event(0),
+        outcome.lifecycle_event(0),
         LifecycleEvent::CommandsRegistered {
-            command_count: 1,
+            command_count: 0,
             component_route_count: 0,
             synchronized: false,
         }
@@ -992,7 +978,7 @@ async fn ready_sync_rest_failure_reports_unsynchronized_lifecycle_outcome() {
         .proxy(fixture.proxy)
         .ratelimiter_disabled(true)
         .build();
-    let handler = wire_test_handler(command_registry(true));
+    let handler = wire_test_handler(command_registry());
 
     let outcome = handler.synchronize_global_commands(&http).await;
     let request = fixture
@@ -1268,7 +1254,7 @@ fn allowed_mentions_none_and_user_allowlist_map_to_discord_builders() {
     assert_eq!(none["roles"], serde_json::json!([]));
 
     let users = serde_json::to_value(
-        serenity_allowed_mentions(&InteractionAllowedMentions::Users(vec![7, 9]))
+        serenity_allowed_mentions(&InteractionAllowedMentions::Users(BTreeSet::from([7, 9])))
             .expect("explicit user policy"),
     )
     .expect("serialize allowed mentions");
@@ -1291,22 +1277,6 @@ fn thread_reply_builder_serializes_parent_reference() {
         serialized["message_reference"]["message_id"],
         serde_json::json!("77004")
     );
-}
-
-#[test]
-fn component_defer_keeps_update_ack_while_thinking_uses_public_type_five() {
-    let ordinary = serde_json::to_value(component_defer_response(false, false))
-        .expect("serialize ordinary component defer");
-    let thinking = serde_json::to_value(component_defer_response(true, false))
-        .expect("serialize public thinking defer");
-    let private_thinking = serde_json::to_value(component_defer_response(true, true))
-        .expect("serialize private thinking defer");
-
-    assert_eq!(ordinary["type"], serde_json::json!(6));
-    assert_eq!(thinking["type"], serde_json::json!(5));
-    assert_eq!(thinking["data"]["flags"], serde_json::json!(0));
-    assert_eq!(private_thinking["type"], serde_json::json!(5));
-    assert_eq!(private_thinking["data"]["flags"], serde_json::json!(64));
 }
 
 #[test]
@@ -1366,10 +1336,7 @@ fn auto_component_only_channel_edit_preserves_existing_body_and_uploads() {
         InteractionResponse::message("").action_row(InteractionActionRow::buttons(vec![
             InteractionButton::new("wheel:keep", "Keep result"),
         ]));
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Auto
-    );
+    assert!(!response.keep_attachments);
     assert!(is_component_only_edit(&response));
 
     let serialized = serde_json::to_value(edit_receipt_channel_message(response))
@@ -1405,54 +1372,20 @@ fn channel_fallback_preserve_replaces_view_without_clearing_content_or_attachmen
 }
 
 #[test]
-fn component_only_explicit_clear_serializes_empty_attachments() {
-    let response = InteractionResponse::message("")
-        .action_row(InteractionActionRow::buttons(vec![InteractionButton::new(
-            "pet:brawl:7:closed",
-            "Closed",
-        )]))
-        .clear_attachments();
-
-    assert!(!is_component_only_edit(&response));
-    let update = serde_json::to_value(CreateInteractionResponse::UpdateMessage(response_message(
-        response.clone(),
-    )))
-    .expect("serialize component update clear");
-    assert_eq!(update["data"]["attachments"], serde_json::json!([]));
-    for serialized in [
-        serde_json::to_value(edit_response(response.clone()))
-            .expect("serialize original response clear"),
-        serde_json::to_value(edit_followup_message(response.clone()))
-            .expect("serialize followup response clear"),
-        serde_json::to_value(edit_receipt_channel_message(response))
-            .expect("serialize channel fallback clear"),
-    ] {
-        assert_eq!(serialized["attachments"], serde_json::json!([]));
-        assert_eq!(
-            serialized["components"][0]["components"][0]["custom_id"],
-            "pet:brawl:7:closed"
-        );
-    }
-}
-
-#[test]
 fn auto_component_only_followup_uses_attachment_omitting_raw_payload() {
     let response =
         InteractionResponse::message("").action_row(InteractionActionRow::buttons(vec![
             InteractionButton::new("wheel:keep", "Keep result"),
         ]));
 
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Auto
-    );
+    assert!(!response.keep_attachments);
     assert!(is_component_only_edit(&response));
 
-    let regular_builder = serde_json::to_value(edit_followup_message(response.clone()))
+    let regular_builder = serde_json::to_value(followup_response(response.clone()))
         .expect("serialize Serenity followup edit");
     assert_eq!(regular_builder["attachments"], serde_json::json!([]));
 
-    let preserving = serde_json::to_value(component_only_interaction_edit(response.clone()))
+    let preserving = serde_json::to_value(MediaPreservingEdit::new(response.clone()))
         .expect("serialize attachment-preserving followup edit");
     assert!(preserving.get("attachments").is_none());
     assert_eq!(
@@ -1460,7 +1393,7 @@ fn auto_component_only_followup_uses_attachment_omitting_raw_payload() {
         "wheel:keep"
     );
 
-    let update = serde_json::to_value(attachment_preserving_interaction_callback(response))
+    let update = serde_json::to_value(MediaPreservingCallback::new(response))
         .expect("serialize automatic component update");
     assert!(update["data"].get("attachments").is_none());
     assert!(update["data"].get("embeds").is_none());
@@ -1474,9 +1407,9 @@ fn normal_followup_edit_can_omit_attachments_to_preserve_existing_upload() {
             "pet:brawl:7:accept",
             "Accept",
         )]))
-        .with_user_mentions(vec![77])
+        .with_user_mentions([77])
         .preserve_attachments();
-    let serialized = serde_json::to_value(attachment_preserving_message(response))
+    let serialized = serde_json::to_value(MediaPreservingEdit::new(response))
         .expect("serialize attachment-preserving normal followup edit");
 
     assert_eq!(serialized["content"], "settled");
@@ -1494,23 +1427,11 @@ fn normal_followup_edit_can_omit_attachments_to_preserve_existing_upload() {
 }
 
 #[test]
-fn normal_followup_edit_retains_explicit_clear_semantics() {
-    let serialized = serde_json::to_value(edit_followup_message(
-        InteractionResponse::message("replace body")
-            .embed(InteractionEmbed::titled("Clear media"))
-            .clear_attachments(),
-    ))
-    .expect("serialize explicit attachment clear");
-
-    assert_eq!(serialized["attachments"], serde_json::json!([]));
-}
-
-#[test]
 fn component_update_preserve_payload_omits_attachments_and_flags() {
     let response = InteractionResponse::message("")
         .embed(InteractionEmbed::titled("Challenge declined"))
         .preserve_attachments();
-    let serialized = serde_json::to_value(attachment_preserving_interaction_callback(response))
+    let serialized = serde_json::to_value(MediaPreservingCallback::new(response))
         .expect("serialize attachment-preserving component update");
 
     assert_eq!(serialized["type"], 7);
@@ -1522,7 +1443,7 @@ fn component_update_preserve_payload_omits_attachments_and_flags() {
     assert!(serialized["data"].get("attachments").is_none());
     assert!(serialized["data"].get("flags").is_none());
 
-    let component_only = serde_json::to_value(attachment_preserving_interaction_callback(
+    let component_only = serde_json::to_value(MediaPreservingCallback::new(
         InteractionResponse::message("")
             .action_row(InteractionActionRow::buttons(vec![InteractionButton::new(
                 "pet:brawl:7:accept",
@@ -1535,168 +1456,54 @@ fn component_update_preserve_payload_omits_attachments_and_flags() {
 }
 
 #[tokio::test]
-async fn component_only_followup_transport_preserves_existing_media() {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").expect("bind local Discord HTTP capture server");
-    let proxy = format!("http://{}", listener.local_addr().expect("capture address"));
-    let request_body = Arc::new(Mutex::new(None));
-    let captured_body = Arc::clone(&request_body);
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept Discord HTTP request");
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let header_end = loop {
-            let read = stream.read(&mut chunk).expect("read Discord HTTP request");
-            assert!(read > 0, "capture server received an incomplete request");
-            request.extend_from_slice(&chunk[..read]);
-            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&request[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("Content-Length:")
-                    .or_else(|| line.strip_prefix("content-length:"))
-            })
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .expect("JSON request content length");
-        while request.len() < header_end + content_length {
-            let read = stream.read(&mut chunk).expect("read JSON request body");
-            assert!(read > 0, "capture server received a truncated request body");
-            request.extend_from_slice(&chunk[..read]);
-        }
-        *captured_body.lock().expect("capture body lock") =
-            Some(request[header_end..header_end + content_length].to_vec());
-
-        let response = serde_json::to_vec(&Message::default()).expect("serialize HTTP reply");
-        write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.len()
-            )
-            .expect("write Discord HTTP response headers");
-        stream
-            .write_all(&response)
-            .expect("write Discord HTTP response body");
-    });
-
-    let http = HttpBuilder::new("test-token")
-        .application_id(ApplicationId::new(42))
-        .proxy(proxy)
-        .ratelimiter_disabled(true)
-        .build();
-    let response =
+async fn component_only_edits_leave_the_message_body_and_uploads_alone() {
+    let (responder, capture) = captured_responder(InteractionOrigin::Command, &[]);
+    let controls =
         InteractionResponse::message("").action_row(InteractionActionRow::buttons(vec![
             InteractionButton::new("wheel:timeout", "Timed out"),
         ]));
-    edit_component_only_followup(&http, "interaction-token", MessageId::new(99), response)
+    responder
+        .edit_original(controls.clone())
         .await
-        .expect("component-only followup edit succeeds");
-    server.join().expect("capture server completes");
+        .expect("original edit succeeds");
+    let receipt = InteractionMessageReceipt {
+        message_id: 99,
+        channel_id: 7,
+        delivery: InteractionMessageDelivery::InteractionFollowup,
+    };
+    responder
+        .edit_message(receipt, controls)
+        .await
+        .expect("follow-up edit succeeds");
 
-    let body = request_body
-        .lock()
-        .expect("capture body lock")
-        .clone()
-        .expect("captured edit request body");
-    let serialized: serde_json::Value = serde_json::from_slice(&body).expect("JSON edit body");
-    assert!(serialized.get("content").is_none());
-    assert!(serialized.get("embeds").is_none());
-    assert!(serialized.get("attachments").is_none());
-    assert_eq!(
-        serialized["components"][0]["components"][0]["custom_id"],
-        "wheel:timeout"
-    );
-}
-
-#[tokio::test]
-async fn component_only_original_transport_preserves_existing_media() {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").expect("bind local Discord HTTP capture server");
-    let proxy = format!("http://{}", listener.local_addr().expect("capture address"));
-    let request_body = Arc::new(Mutex::new(None));
-    let captured_body = Arc::clone(&request_body);
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept Discord HTTP request");
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        let header_end = loop {
-            let read = stream.read(&mut chunk).expect("read Discord HTTP request");
-            assert!(read > 0, "capture server received an incomplete request");
-            request.extend_from_slice(&chunk[..read]);
-            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&request[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("Content-Length:")
-                    .or_else(|| line.strip_prefix("content-length:"))
-            })
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .expect("JSON request content length");
-        while request.len() < header_end + content_length {
-            let read = stream.read(&mut chunk).expect("read JSON request body");
-            assert!(read > 0, "capture server received a truncated request body");
-            request.extend_from_slice(&chunk[..read]);
+    let captured = capture.finish();
+    let messages = "/api/v10/webhooks/42/interaction-token/messages";
+    for ((line, body), message) in captured.iter().zip(["@original", "99"]) {
+        assert!(
+            line.starts_with(&format!("PATCH {messages}/{message} ")),
+            "{line}"
+        );
+        let body = body.as_ref().expect("JSON edit body");
+        for unchanged in ["content", "embeds", "attachments"] {
+            assert!(
+                body.get(unchanged).is_none(),
+                "{unchanged} must be left out"
+            );
         }
-        *captured_body.lock().expect("capture body lock") =
-            Some(request[header_end..header_end + content_length].to_vec());
-
-        let response = serde_json::to_vec(&Message::default()).expect("serialize HTTP reply");
-        write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.len()
-            )
-            .expect("write Discord HTTP response headers");
-        stream
-            .write_all(&response)
-            .expect("write Discord HTTP response body");
-    });
-
-    let http = HttpBuilder::new("test-token")
-        .application_id(ApplicationId::new(42))
-        .proxy(proxy)
-        .ratelimiter_disabled(true)
-        .build();
-    let response =
-        InteractionResponse::message("").action_row(InteractionActionRow::buttons(vec![
-            InteractionButton::new("wheel:original-timeout", "Timed out"),
-        ]));
-    edit_component_only_original(&http, "interaction-token", response)
-        .await
-        .expect("component-only original edit succeeds");
-    server.join().expect("capture server completes");
-
-    let body = request_body
-        .lock()
-        .expect("capture body lock")
-        .clone()
-        .expect("captured edit request body");
-    let serialized: serde_json::Value = serde_json::from_slice(&body).expect("JSON edit body");
-    assert!(serialized.get("content").is_none());
-    assert!(serialized.get("embeds").is_none());
-    assert!(serialized.get("attachments").is_none());
-    assert_eq!(
-        serialized["components"][0]["components"][0]["custom_id"],
-        "wheel:original-timeout"
-    );
+        assert_eq!(
+            body["components"][0]["components"][0]["custom_id"],
+            "wheel:timeout"
+        );
+    }
+    assert_eq!(captured.len(), 2);
 }
 
 #[test]
 fn auto_non_component_followup_edit_retains_historical_media_clear() {
     let response = InteractionResponse::message("timeout complete");
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Auto
-    );
+    assert!(!response.keep_attachments);
     assert!(!is_component_only_edit(&response));
-    let serialized = serde_json::to_value(edit_followup_message(response))
+    let serialized = serde_json::to_value(followup_response(response))
         .expect("serialize automatic non-component media clear");
 
     assert_eq!(serialized["embeds"], serde_json::json!([]));
@@ -1706,7 +1513,7 @@ fn auto_non_component_followup_edit_retains_historical_media_clear() {
 
 #[test]
 fn followup_edit_with_new_media_replaces_existing_media() {
-    let serialized = serde_json::to_value(edit_followup_message(
+    let serialized = serde_json::to_value(followup_response(
         InteractionResponse::message("replacement")
             .embed(InteractionEmbed::titled("Replacement"))
             .attachment(InteractionAttachment::bytes(
@@ -2203,9 +2010,47 @@ async fn draft_delivery_nonce_passes_discord_http_length_validation() {
 
 type CapturedInteractionRequests = Vec<(String, Option<serde_json::Value>)>;
 
+/// A running [`capture_interaction_requests`] server.
+struct Capture {
+    proxy: String,
+    server: JoinHandle<CapturedInteractionRequests>,
+}
+
+impl Capture {
+    fn finish(self) -> CapturedInteractionRequests {
+        std::net::TcpStream::connect(self.proxy.trim_start_matches("http://"))
+            .expect("connect sentinel")
+            .write_all(b"SENTINEL\r\n\r\n")
+            .expect("send sentinel");
+        self.server.join().expect("capture server completes")
+    }
+}
+
+/// A responder in channel 7 whose Discord requests are captured.
+fn captured_responder(
+    origin: InteractionOrigin,
+    errors: &'static [(&'static str, i64)],
+) -> (DiscordResponder, Capture) {
+    let (proxy, server) = capture_interaction_requests(errors);
+    let http = HttpBuilder::new("test-token")
+        .application_id(ApplicationId::new(42))
+        .proxy(proxy.clone())
+        .ratelimiter_disabled(true)
+        .build();
+    let responder = DiscordResponder::new(
+        Arc::new(http),
+        InteractionId::new(5),
+        "interaction-token".to_owned(),
+        ChannelId::new(7),
+        origin,
+    );
+    (responder, Capture { proxy, server })
+}
+
 /// Record each request line and JSON body until a `SENTINEL` connection
-/// arrives, so a missing request fails the assertion instead of hanging. A
-/// After the scripted errors, DELETE gets 204 and other requests get a message.
+/// arrives, so a missing request fails the assertion instead of hanging.
+/// After the scripted errors, DELETE and initial responses get 204 and other
+/// requests get a message.
 fn capture_interaction_requests(
     errors: &'static [(&'static str, i64)],
 ) -> (String, JoinHandle<CapturedInteractionRequests>) {
@@ -2256,7 +2101,7 @@ fn capture_interaction_requests(
                 write!(
                     stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
                 ).unwrap();
-            } else if line.starts_with("DELETE") {
+            } else if line.starts_with("DELETE") || line.contains("/callback") {
                 write!(
                     stream,
                     "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2307,29 +2152,19 @@ async fn private_followup_after_public_deferral_deletes_the_original_first() {
             vec![("POST", FOLLOWUP), ("POST", FOLLOWUP)],
         ),
     ] {
-        let (proxy, server) = capture_interaction_requests(&[]);
-        let http = HttpBuilder::new("test-token")
-            .application_id(ApplicationId::new(42))
-            .proxy(proxy.clone())
-            .ratelimiter_disabled(true)
-            .build();
-        let deferral = PublicDeferral::default();
-        deferral.deferred(deferred_ephemeral).await;
+        let (responder, capture) = captured_responder(InteractionOrigin::Command, &[]);
+        *responder.deferral.0.lock().await = !deferred_ephemeral;
         for &ephemeral in &followups {
             let mut response = InteractionResponse::message("reply");
             if ephemeral {
                 response = response.ephemeral();
             }
-            create_interaction_followup(&http, "interaction-token", &deferral, response)
+            responder
+                .followup(response)
                 .await
                 .expect("follow-up delivered");
         }
-        let address = proxy.trim_start_matches("http://").to_owned();
-        std::net::TcpStream::connect(address)
-            .expect("connect sentinel")
-            .write_all(b"SENTINEL\r\n\r\n")
-            .expect("send sentinel");
-        let captured = server.join().expect("capture server completes");
+        let captured = capture.finish();
         assert_eq!(captured.len(), expected.len());
         let posts = captured
             .iter()
@@ -2360,27 +2195,16 @@ async fn private_followup_retries_public_deferral_cleanup_after_failure() {
         (true, MISSING_ORIGINAL, true),
         (true, MISSING_WEBHOOK, false),
     ] {
-        let (proxy, server) = capture_interaction_requests(errors);
-        let http = HttpBuilder::new("test-token")
-            .application_id(ApplicationId::new(42))
-            .proxy(proxy.clone())
-            .ratelimiter_disabled(true)
-            .build();
-        let deferral = PublicDeferral::default();
-        deferral.deferred(false).await;
+        let (responder, capture) = captured_responder(InteractionOrigin::Command, errors);
+        *responder.deferral.0.lock().await = true;
         let mut first = InteractionResponse::message("first");
         first.ephemeral = first_is_private;
         let (first_result, retry) = tokio::join!(
             biased;
-            create_interaction_followup(&http, "interaction-token", &deferral, first),
-            create_interaction_followup(&http, "interaction-token", &deferral,
-                InteractionResponse::message("private retry").ephemeral()),
+            responder.create_followup(first),
+            responder.create_followup(InteractionResponse::message("private retry").ephemeral()),
         );
-        std::net::TcpStream::connect(proxy.trim_start_matches("http://"))
-            .unwrap()
-            .write_all(b"SENTINEL\r\n\r\n")
-            .unwrap();
-        let captured = server.join().unwrap();
+        let captured = capture.finish();
         assert!(first_result.is_err());
         assert_eq!(retry.is_ok(), can_retry);
         let methods: Vec<_> = captured
@@ -2393,4 +2217,119 @@ async fn private_followup_retries_public_deferral_cleanup_after_failure() {
         }
         assert_eq!(methods, expected);
     }
+}
+
+#[tokio::test]
+async fn deferring_shows_thinking_only_where_a_new_message_follows() {
+    const KEEP_MESSAGE: (u64, Option<u64>) = (6, None);
+    const THINKING: (u64, Option<u64>) = (5, Some(0));
+    const PRIVATE_THINKING: (u64, Option<u64>) = (5, Some(64));
+    let control = InteractionOrigin::Component(MessageId::new(99));
+    for (origin, public, private) in [
+        (InteractionOrigin::Command, THINKING, PRIVATE_THINKING),
+        (control, KEEP_MESSAGE, KEEP_MESSAGE),
+        (InteractionOrigin::Modal, KEEP_MESSAGE, PRIVATE_THINKING),
+    ] {
+        let (responder, capture) = captured_responder(origin, &[]);
+        responder.defer(false).await.expect("public deferral");
+        responder.defer(true).await.expect("private deferral");
+        responder.defer_thinking(false).await.expect("thinking");
+        responder
+            .defer_thinking(true)
+            .await
+            .expect("private thinking");
+        let sent: Vec<_> = capture
+            .finish()
+            .into_iter()
+            .map(|(line, body)| {
+                assert!(
+                    line.starts_with("POST /api/v10/interactions/5/interaction-token/callback"),
+                    "{line}"
+                );
+                let body = body.expect("JSON callback body");
+                (
+                    body["type"].as_u64().expect("response type"),
+                    body["data"]["flags"].as_u64(),
+                )
+            })
+            .collect();
+        assert_eq!(sent, [public, private, THINKING, PRIVATE_THINKING]);
+    }
+}
+
+#[tokio::test]
+async fn an_undeliverable_public_followup_is_posted_to_the_channel() {
+    const EXPIRED: &[(&str, i64)] = &[("404 Not Found", 10_015)];
+    let control = InteractionOrigin::Component(MessageId::new(99));
+    for origin in [
+        InteractionOrigin::Command,
+        control,
+        InteractionOrigin::Modal,
+    ] {
+        let (responder, capture) = captured_responder(origin, EXPIRED);
+        let receipt = responder
+            .followup_with_receipt(InteractionResponse::message("result"))
+            .await
+            .expect("posted to the channel")
+            .expect("receipt");
+        assert_eq!(
+            receipt.delivery,
+            InteractionMessageDelivery::ChannelFallback
+        );
+        let captured = capture.finish();
+        assert_eq!(captured.len(), 2);
+        let posted = &captured[1].0;
+        assert!(
+            posted.starts_with("POST /api/v10/channels/7/messages "),
+            "{posted}"
+        );
+        assert_eq!(captured[1].1.as_ref().unwrap()["content"], "result");
+
+        let (responder, capture) = captured_responder(origin, EXPIRED);
+        let private = InteractionResponse::message("secret").ephemeral();
+        assert!(responder.followup(private).await.is_err());
+        assert_eq!(capture.finish().len(), 1, "a private reply stays private");
+    }
+}
+
+#[tokio::test]
+async fn recent_messages_stop_at_the_cutoff() {
+    let message = |id: u64, timestamp: &str| {
+        let mut message = serde_json::to_value(Message::default()).expect("serialize message");
+        message["id"] = id.to_string().into();
+        message["timestamp"] = timestamp.into();
+        message
+    };
+    let page = serde_json::json!([
+        message(3, "2026-12-22T00:00:02Z"),
+        message(2, "2026-12-22T00:00:01Z"),
+        message(1, "2026-12-22T00:00:00Z"),
+    ]);
+    // One reply only: asking for an older page would fail.
+    let (proxy, server) = canned_discord_reply("200 OK", page.to_string());
+    let http = HttpBuilder::new("test-token")
+        .proxy(proxy)
+        .ratelimiter_disabled(true)
+        .build();
+    let context = SerenityContext {
+        http: Arc::new(http),
+        cache: Arc::new(Cache::new()),
+    };
+    let cutoff = serenity::model::Timestamp::parse("2026-12-22T00:00:01Z")
+        .expect("timestamp")
+        .unix_timestamp();
+    let recent = context
+        .recent_messages(ChannelId::new(7), cutoff, 3)
+        .await
+        .expect("history page");
+    server.join().expect("capture server completes");
+    let ids: Vec<u64> = recent.iter().map(|message| message.id.get()).collect();
+    assert_eq!(ids, [3, 2]);
+}
+
+#[test]
+fn stored_ids_that_discord_never_issues_are_refused() {
+    assert_eq!(typed_id(42), Ok(UserId::new(42)));
+    assert!(typed_id::<UserId>(0).is_err());
+    assert!(typed_id::<UserId>(-1).is_err());
 }

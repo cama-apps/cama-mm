@@ -1,43 +1,16 @@
-//! Dig-native Neon GIF, narrator, and chance-routing policy.
-//!
-//! Routing decisions remain independent of Discord adapters: entropy,
-//! cooldowns, captions, and rendering are explicit ports. The prediction
-//! big-win renderer is production native; other Dig scenes retain their small
-//! contract animation until their individual runtime providers are promoted.
+//! Neon lines for `/dig`: animated scenes captioned by the tunnel's voices.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
-
-use crate::dig_assets::{LAYER_PALETTES, LayerPalette};
-use crate::dig_flavor::LlmMessage;
+use crate::dig_assets::{LayerPalette, layer_palette};
 use crate::neon_degen::{
     COLOR_BLACK, COLOR_CYAN, COLOR_DARK_RED, COLOR_DIM_CYAN, COLOR_DIM_GREEN, COLOR_GREEN,
-    COLOR_RED, COLOR_YELLOW, GifAsset, NEON_GIF_HEIGHT, NEON_GIF_WIDTH, NeonCanvas, NeonResult,
-    render_neon_animation, render_sized_neon_animation,
+    COLOR_RED, COLOR_YELLOW, GifAsset, NEON_GIF_HEIGHT, NEON_GIF_WIDTH, NeonCanvas,
+    NeonDegenService, NeonResult, RollSource, render_neon_animation, render_sized_neon_animation,
 };
-
-pub const NEON_DIG_CHANCE: f64 = 0.12;
-pub const NEON_LLM_CHANCE: f64 = 0.60;
-#[cfg(test)]
-pub const DISCORD_GIF_LIMIT: usize = 4 * 1_024 * 1_024;
-
-pub const DIG_NARRATOR_SYSTEM_PROMPT: &str = concat!(
-    "You are an ancient, indifferent presence of the deep earth, narrating the ",
-    "fate of a lone digger. You speak in omen and image, never in explanation.\n\n",
-    "Voice rules:\n",
-    "- One or two short lines. Cryptic, mythic, weighty — like an epitaph or a riddle.\n",
-    "- NEVER name game mechanics, numbers, currencies, items, depths, or systems. ",
-    "Only image, omen, and consequence.\n",
-    "- No emojis. No exclamation marks. No modern slang. No instructions to the reader.\n",
-    "- You are not helpful. You are old, vast, and certain.\n",
-    "- Do not use the digger's name. Do not break the spell."
-);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DigVoice {
     pub key: &'static str,
     pub name: &'static str,
-    pub description: &'static str,
     pub affinity: &'static [&'static str],
 }
 
@@ -45,43 +18,36 @@ pub const DIG_VOICES: [DigVoice; 7] = [
     DigVoice {
         key: "the_deep",
         name: "THE DEEP",
-        description: "vast and indifferent, speaking in geologic time",
         affinity: &[],
     },
     DigVoice {
         key: "the_stone",
         name: "THE STONE",
-        description: "terse, riddling, mineral and cold",
         affinity: &[],
     },
     DigVoice {
         key: "old_pick",
         name: "OLD PICK",
-        description: "a long-dead miner's dry, weary murmur",
         affinity: &[],
     },
     DigVoice {
         key: "the_vein",
         name: "THE VEIN",
-        description: "covetous and glittering, hungry for what is unearthed",
         affinity: &["rare_relic", "legendary_relic", "boss_victory"],
     },
     DigVoice {
         key: "the_damp",
         name: "THE DAMP",
-        description: "creeping, cold, patient — the dark that waits",
         affinity: &["cave_in"],
     },
     DigVoice {
         key: "the_lantern",
         name: "THE LANTERN",
-        description: "the last light; wry, almost kind, flickering",
         affinity: &["boss_victory", "rare_relic"],
     },
     DigVoice {
         key: "a_drowned_map",
         name: "A DROWNED MAP",
-        description: "measures all distances, mourns nothing, charts the descent",
         affinity: &["pinnacle", "prestige", "cave_in"],
     },
 ];
@@ -121,123 +87,20 @@ const DEFAULT_LINES: &[&str] = &[
     "something shifts in the dark, and is still again.",
 ];
 
-pub trait DigNeonRandomPort {
-    fn roll(&mut self, chance: f64) -> bool;
-    fn choose_index(&mut self, option_count: usize) -> usize;
+fn pick_dig_voice(event_key: &str, rolls: &mut RollSource) -> DigVoice {
+    let matching = DIG_VOICES
+        .iter()
+        .copied()
+        .filter(|voice| voice.affinity.contains(&event_key))
+        .collect::<Vec<_>>();
+    if !matching.is_empty() && rolls.roll(0.70) {
+        return rolls.pick(&matching);
+    }
+    rolls.pick(&DIG_VOICES)
 }
 
-#[derive(Clone, Debug)]
-pub struct SeededDigNeonRandom {
-    state: u64,
-}
-
-impl SeededDigNeonRandom {
-    #[must_use]
-    pub const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        let mut state = self.state.max(1);
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        self.state = state;
-        state
-    }
-
-    fn sample(&mut self) -> f64 {
-        self.next() as f64 / u64::MAX as f64
-    }
-}
-
-impl DigNeonRandomPort for SeededDigNeonRandom {
-    fn roll(&mut self, chance: f64) -> bool {
-        if chance.is_nan() || chance <= 0.0 {
-            return false;
-        }
-        if chance >= 1.0 {
-            return true;
-        }
-        self.sample() < chance
-    }
-
-    fn choose_index(&mut self, option_count: usize) -> usize {
-        if option_count == 0 {
-            return 0;
-        }
-        usize::try_from(self.next() % option_count as u64).unwrap_or(0)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ScriptedDigNeonRandom {
-    rolls: VecDeque<bool>,
-    default_roll: bool,
-    choice_cursor: usize,
-    observed_chances: Vec<f64>,
-}
-
-impl ScriptedDigNeonRandom {
-    #[must_use]
-    pub fn always(value: bool) -> Self {
-        Self {
-            rolls: VecDeque::new(),
-            default_roll: value,
-            choice_cursor: 0,
-            observed_chances: Vec::new(),
-        }
-    }
-
-    pub fn queue_rolls(&mut self, rolls: impl IntoIterator<Item = bool>) {
-        self.rolls.extend(rolls);
-    }
-
-    #[must_use]
-    pub fn observed_chances(&self) -> &[f64] {
-        &self.observed_chances
-    }
-}
-
-impl DigNeonRandomPort for ScriptedDigNeonRandom {
-    fn roll(&mut self, chance: f64) -> bool {
-        self.observed_chances.push(chance);
-        self.rolls.pop_front().unwrap_or(self.default_roll)
-    }
-
-    fn choose_index(&mut self, option_count: usize) -> usize {
-        if option_count == 0 {
-            return 0;
-        }
-        let selected = self.choice_cursor % option_count;
-        self.choice_cursor = self.choice_cursor.wrapping_add(1);
-        selected
-    }
-}
-
-#[must_use]
-pub fn pick_dig_voice<R>(event_key: Option<&str>, random: &mut R) -> &'static DigVoice
-where
-    R: DigNeonRandomPort,
-{
-    let matching = event_key.map_or_else(Vec::new, |event_key| {
-        DIG_VOICES
-            .iter()
-            .filter(|voice| voice.affinity.contains(&event_key))
-            .collect::<Vec<_>>()
-    });
-    if !matching.is_empty() && random.roll(0.70) {
-        return matching[random.choose_index(matching.len()) % matching.len()];
-    }
-    &DIG_VOICES[random.choose_index(DIG_VOICES.len()) % DIG_VOICES.len()]
-}
-
-#[must_use]
-pub fn fallback_line<R>(event_key: &str, random: &mut R) -> &'static str
-where
-    R: DigNeonRandomPort,
-{
-    let lines = match event_key {
+fn caption_line(event_key: &str, rolls: &mut RollSource) -> &'static str {
+    rolls.pick(match event_key {
         "boss_victory" => BOSS_VICTORY_LINES,
         "rare_relic" => RARE_RELIC_LINES,
         "legendary_relic" => LEGENDARY_RELIC_LINES,
@@ -245,36 +108,20 @@ where
         "pinnacle" => PINNACLE_LINES,
         "prestige" => PRESTIGE_LINES,
         _ => DEFAULT_LINES,
-    };
-    lines[random.choose_index(lines.len()) % lines.len()]
+    })
+}
+
+/// A prewritten caption spoken by one of the tunnel's voices.
+fn dig_caption(event_key: &str, rolls: &mut RollSource) -> String {
+    let voice = pick_dig_voice(event_key, rolls);
+    let line = caption_line(event_key, rolls);
+    format!("> *{line}*\n> — {}", voice.name)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DigRevealMotion {
     Victory,
     Unearth,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BigWinSource {
-    Match,
-    Prediction,
-    Gamba,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BigWinFlavor {
-    BigWin,
-    TopDog,
-    Underdog,
-}
-
-#[must_use]
-pub fn layer_palette(layer_name: &str) -> &'static LayerPalette {
-    LAYER_PALETTES
-        .iter()
-        .find(|palette| palette.name == layer_name)
-        .unwrap_or(&LAYER_PALETTES[0])
 }
 
 const DIG_ANIMATION_HOLD_MS: u32 = 60_000;
@@ -516,9 +363,9 @@ pub fn animate_cave_in(layer_name: &str, depth_before: i64, depth_after: i64) ->
         canvas.text_centered(&layer_label, 50, shadow, 1);
         let current =
             (depth_before as f64 + (depth_after - depth_before) as f64 * progress).round();
-        canvas.text_centered(&format!("DEPTH {current:.0}"), 118, highlight, 3);
         let darkness = (progress * 150.0) as i32;
         canvas.fill_rect(48, 88 + darkness / 6, 352, 275, COLOR_DARK_RED);
+        canvas.text_centered(&format!("DEPTH {current:.0}"), 118, highlight, 3);
         for index in 0..12 {
             let mut state = seed
                 .wrapping_add(index as u64 * 0x517c_c1b7)
@@ -828,114 +675,6 @@ pub fn animate_pinnacle(prestige: bool) -> GifAsset {
     )
 }
 
-pub trait DigNeonRenderPort: Send + Sync {
-    fn reveal(
-        &self,
-        layer_name: &str,
-        motion: DigRevealMotion,
-        title: &str,
-        sub_lines: &[&str],
-        sprite_id: Option<&str>,
-    ) -> Result<GifAsset, String>;
-    fn legendary_relic(&self, relic_name: &str) -> Result<GifAsset, String>;
-    fn cave_in(
-        &self,
-        layer_name: &str,
-        depth_before: i64,
-        depth_after: i64,
-    ) -> Result<GifAsset, String>;
-    fn pinnacle(&self, prestige: bool) -> Result<GifAsset, String>;
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ContractDigNeonRenderer;
-
-impl DigNeonRenderPort for ContractDigNeonRenderer {
-    fn reveal(
-        &self,
-        layer_name: &str,
-        motion: DigRevealMotion,
-        title: &str,
-        sub_lines: &[&str],
-        sprite_id: Option<&str>,
-    ) -> Result<GifAsset, String> {
-        Ok(animate_dig_reveal(
-            layer_name, motion, title, sub_lines, sprite_id,
-        ))
-    }
-
-    fn legendary_relic(&self, relic_name: &str) -> Result<GifAsset, String> {
-        Ok(animate_legendary_relic(relic_name))
-    }
-
-    fn cave_in(
-        &self,
-        layer_name: &str,
-        depth_before: i64,
-        depth_after: i64,
-    ) -> Result<GifAsset, String> {
-        Ok(animate_cave_in(layer_name, depth_before, depth_after))
-    }
-
-    fn pinnacle(&self, prestige: bool) -> Result<GifAsset, String> {
-        Ok(animate_pinnacle(prestige))
-    }
-}
-
-pub trait DigNeonCooldownPort {
-    fn is_ready(&self, discord_id: u64, guild_id: Option<u64>) -> bool;
-    fn mark_fired(&mut self, discord_id: u64, guild_id: Option<u64>);
-}
-
-#[derive(Clone, Debug)]
-pub struct MemoryDigNeonCooldown {
-    cooldown_seconds: u64,
-    now_seconds: u64,
-    last_fired: HashMap<(u64, u64), u64>,
-}
-
-impl Default for MemoryDigNeonCooldown {
-    fn default() -> Self {
-        Self {
-            cooldown_seconds: 60,
-            now_seconds: 10_000,
-            last_fired: HashMap::new(),
-        }
-    }
-}
-
-impl MemoryDigNeonCooldown {
-    pub fn advance(&mut self, seconds: u64) {
-        self.now_seconds = self.now_seconds.saturating_add(seconds);
-    }
-}
-
-impl DigNeonCooldownPort for MemoryDigNeonCooldown {
-    fn is_ready(&self, discord_id: u64, guild_id: Option<u64>) -> bool {
-        let key = (discord_id, guild_id.unwrap_or(0));
-        self.last_fired.get(&key).is_none_or(|last_fired| {
-            self.now_seconds.saturating_sub(*last_fired) >= self.cooldown_seconds
-        })
-    }
-
-    fn mark_fired(&mut self, discord_id: u64, guild_id: Option<u64>) {
-        self.last_fired
-            .insert((discord_id, guild_id.unwrap_or(0)), self.now_seconds);
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct DigCaptionRequest {
-    pub messages: Vec<LlmMessage>,
-    pub temperature: f64,
-    pub max_tokens: u32,
-    pub feature: &'static str,
-}
-
-pub trait DigCaptionPort: Send + Sync {
-    fn complete(&self, request: DigCaptionRequest) -> Result<Option<String>, String>;
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BossVictory<'a> {
     pub boss_name: &'a str,
@@ -953,156 +692,28 @@ pub struct RelicFound<'a> {
     pub layer_name: &'a str,
 }
 
-pub struct DigNeonService<R, C>
-where
-    R: DigNeonRandomPort,
-    C: DigNeonCooldownPort,
-{
-    enabled: bool,
-    dig_llm_enabled: bool,
-    ai_enabled: bool,
-    dig_chance: f64,
-    random: R,
-    cooldown: C,
-    renderer: Arc<dyn DigNeonRenderPort>,
-    caption: Option<Arc<dyn DigCaptionPort>>,
-}
-
-impl<R, C> DigNeonService<R, C>
-where
-    R: DigNeonRandomPort,
-    C: DigNeonCooldownPort,
-{
-    #[must_use]
-    pub fn new(random: R, cooldown: C) -> Self {
-        Self {
-            enabled: true,
-            dig_llm_enabled: true,
-            ai_enabled: true,
-            dig_chance: NEON_DIG_CHANCE,
-            random,
-            cooldown,
-            renderer: Arc::new(ContractDigNeonRenderer),
-            caption: None,
-        }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn with_caption(mut self, caption: Arc<dyn DigCaptionPort>) -> Self {
-        self.caption = Some(caption);
-        self
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
-
-    pub fn set_dig_llm_enabled(&mut self, enabled: bool) {
-        self.dig_llm_enabled = enabled;
-    }
-
-    pub fn set_ai_enabled(&mut self, enabled: bool) {
-        self.ai_enabled = enabled;
-    }
-
-    /// Set the base probability used by ordinary Dig Neon events.
-    ///
-    /// Retain the parsed Python configuration value verbatim. The random
-    /// port applies Python's comparison semantics for values outside the
-    /// probability interval, including infinities and NaN. Pinnacle and
-    /// prestige remain their separate authored 0.95 rolls.
-    pub fn set_dig_chance(&mut self, chance: f64) {
-        self.dig_chance = chance;
-    }
-
-    #[must_use]
-    pub const fn dig_chance(&self) -> f64 {
-        self.dig_chance
-    }
-
-    #[must_use]
-    pub const fn random(&self) -> &R {
-        &self.random
-    }
-
-    pub fn random_mut(&mut self) -> &mut R {
-        &mut self.random
-    }
-
-    #[must_use]
-    pub const fn cooldown(&self) -> &C {
-        &self.cooldown
-    }
-
-    pub fn dig_caption(
-        &mut self,
-        event_key: &str,
-        event_description: &str,
-        _guild_id: Option<u64>,
-    ) -> String {
-        let voice = *pick_dig_voice(Some(event_key), &mut self.random);
-        let fallback = fallback_line(event_key, &mut self.random).to_owned();
-        let line = if self.dig_llm_enabled
-            && self.ai_enabled
-            && self.caption.is_some()
-            && self.random.roll(NEON_LLM_CHANCE)
-        {
-            let prompt = format!(
-                "A lone digger {event_description}, far beneath the earth. Speak one or two short, cryptic lines as {} - {}. Only image and omen. Never name mechanics, numbers, or items.",
-                voice.name, voice.description
-            );
-            let request = DigCaptionRequest {
-                messages: vec![
-                    LlmMessage {
-                        role: "system",
-                        content: DIG_NARRATOR_SYSTEM_PROMPT.to_owned(),
-                    },
-                    LlmMessage {
-                        role: "user",
-                        content: prompt,
-                    },
-                ],
-                temperature: 1.0,
-                max_tokens: 120,
-                feature: "neon.dig_caption",
-            };
-            self.caption
-                .as_ref()
-                .and_then(|caption| caption.complete(request).ok().flatten())
-                .map(|line| clean_caption(&line))
-                .filter(|line| !line.is_empty())
-                .unwrap_or(fallback)
-        } else {
-            fallback
-        };
-        format!("> *{line}*\n> — {}", voice.name)
-    }
-
+impl NeonDegenService {
     pub fn on_dig_boss_victory(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         event: BossVictory<'_>,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.cooldown.is_ready(discord_id, guild_id) {
+        if !self.ready(discord_id, guild_id) {
             return None;
         }
-        let (gif, event_key, description) = if event.boundary >= 350 {
-            if !self.random.roll(0.95) {
+        let (gif, event_key) = if event.boundary >= 350 {
+            if !self.rolls.roll(0.95) {
                 return None;
             }
-            (
-                self.renderer.pinnacle(false).ok()?,
-                "pinnacle",
-                "has reached the Pinnacle, the floor of the world".to_owned(),
-            )
+            (animate_pinnacle(false), "pinnacle")
         } else {
-            let mut chance = scaled_chance(event.boundary as f64, self.dig_chance, 0.30, 350.0);
+            let mut chance =
+                scaled_chance(event.boundary as f64, self.config.dig_chance, 0.30, 350.0);
             if event.gear_drop || event.trophy_relic_drop {
                 chance = (chance + 0.10).min(0.45);
             }
-            if !self.random.roll(chance) {
+            if !self.rolls.roll(chance) {
                 return None;
             }
             let title = if event.boss_name.is_empty() {
@@ -1113,145 +724,98 @@ where
             let payout = (event.jc_delta != 0).then(|| format!("+{} jc", event.jc_delta));
             let sub_lines = payout.as_deref().into_iter().collect::<Vec<_>>();
             (
-                self.renderer
-                    .reveal(
-                        event.layer_name,
-                        DigRevealMotion::Victory,
-                        &title,
-                        &sub_lines,
-                        None,
-                    )
-                    .ok()?,
+                animate_dig_reveal(
+                    event.layer_name,
+                    DigRevealMotion::Victory,
+                    &title,
+                    &sub_lines,
+                    None,
+                ),
                 "boss_victory",
-                format!("has struck down the guardian {}", event.boss_name),
             )
         };
-        let text = self.dig_caption(event_key, &description, guild_id);
-        self.cooldown.mark_fired(discord_id, guild_id);
-        Some(neon_with_gif(Some(text), gif))
+        let text = dig_caption(event_key, &mut self.rolls);
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(text).with_gif(gif))
     }
 
     pub fn on_dig_relic_found(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         event: RelicFound<'_>,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.cooldown.is_ready(discord_id, guild_id) {
+        if !self.ready(discord_id, guild_id) {
             return None;
         }
         let rarity = event.rarity.to_ascii_lowercase();
-        let (gif, event_key, description) = if rarity == "legendary" {
-            if !self.random.roll(0.95) {
+        let (gif, event_key) = if rarity == "legendary" {
+            if !self.rolls.roll(0.95) {
                 return None;
             }
-            (
-                self.renderer.legendary_relic(event.relic_name).ok()?,
-                "legendary_relic",
-                format!("has unearthed the legendary {}", event.relic_name),
-            )
+            (animate_legendary_relic(event.relic_name), "legendary_relic")
         } else if rarity == "rare" {
-            if !self.random.roll(self.dig_chance) {
+            if !self.rolls.roll(self.config.dig_chance) {
                 return None;
             }
             (
-                self.renderer
-                    .reveal(
-                        event.layer_name,
-                        DigRevealMotion::Unearth,
-                        event.relic_name,
-                        &[],
-                        Some("crystal"),
-                    )
-                    .ok()?,
+                animate_dig_reveal(
+                    event.layer_name,
+                    DigRevealMotion::Unearth,
+                    event.relic_name,
+                    &[],
+                    Some("crystal"),
+                ),
                 "rare_relic",
-                format!("has unearthed the rare {}", event.relic_name),
             )
         } else {
             return None;
         };
-        let text = self.dig_caption(event_key, &description, guild_id);
-        self.cooldown.mark_fired(discord_id, guild_id);
-        Some(neon_with_gif(Some(text), gif))
+        let text = dig_caption(event_key, &mut self.rolls);
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(text).with_gif(gif))
     }
 
     pub fn on_dig_cave_in(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         depth_before: i64,
         depth_after: i64,
         layer_name: &str,
     ) -> Option<NeonResult> {
-        if !self.enabled {
-            return None;
-        }
         let lost = depth_before - depth_after;
-        if lost <= 0 || !self.cooldown.is_ready(discord_id, guild_id) {
+        if lost <= 0 || !self.ready(discord_id, guild_id) {
             return None;
         }
-        let chance = scaled_chance(lost as f64, self.dig_chance, 0.40, 40.0);
-        if !self.random.roll(chance) {
+        let chance = scaled_chance(lost as f64, self.config.dig_chance, 0.40, 40.0);
+        if !self.rolls.roll(chance) {
             return None;
         }
-        let gif = self
-            .renderer
-            .cave_in(layer_name, depth_before, depth_after)
-            .ok()?;
-        let text = self.dig_caption(
-            "cave_in",
-            "has lost their footing to a cave-in, the dark swallowing the way down",
-            guild_id,
-        );
-        self.cooldown.mark_fired(discord_id, guild_id);
-        Some(neon_with_gif(Some(text), gif))
+        let gif = animate_cave_in(layer_name, depth_before, depth_after);
+        let text = dig_caption("cave_in", &mut self.rolls);
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(text).with_gif(gif))
     }
 
-    pub fn on_dig_prestige(
-        &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
-    ) -> Option<NeonResult> {
-        if !self.enabled || !self.cooldown.is_ready(discord_id, guild_id) || !self.random.roll(0.95)
-        {
+    pub fn on_dig_prestige(&mut self, discord_id: i64, guild_id: i64) -> Option<NeonResult> {
+        if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.95) {
             return None;
         }
-        let gif = self.renderer.pinnacle(true).ok()?;
-        let text = self.dig_caption(
-            "prestige",
-            "has ascended, prestiging beyond the deepest dark",
-            guild_id,
-        );
-        self.cooldown.mark_fired(discord_id, guild_id);
-        Some(neon_with_gif(Some(text), gif))
+        let gif = animate_pinnacle(true);
+        let text = dig_caption("prestige", &mut self.rolls);
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(text).with_gif(gif))
     }
 }
 
 #[must_use]
-pub fn scaled_chance(score: f64, floor: f64, cap: f64, full_at: f64) -> f64 {
+fn scaled_chance(score: f64, floor: f64, cap: f64, full_at: f64) -> f64 {
     if full_at <= 0.0 {
         return cap;
     }
     let fraction = (score / full_at).clamp(0.0, 1.0);
     floor + (cap - floor) * fraction
-}
-
-fn clean_caption(value: &str) -> String {
-    let mut cleaned = value.trim();
-    if let Some(after_open) = cleaned.strip_prefix("```") {
-        cleaned = after_open.split_once('\n').map_or("", |(_, body)| body);
-        cleaned = cleaned.strip_suffix("```").unwrap_or(cleaned).trim();
-    }
-    cleaned.trim_matches('"').trim().to_owned()
-}
-
-fn neon_with_gif(text_block: Option<String>, gif_file: GifAsset) -> NeonResult {
-    NeonResult {
-        layer: 3,
-        text_block,
-        gif_file: Some(gif_file),
-        footer_text: None,
-    }
 }
 
 #[cfg(test)]

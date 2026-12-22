@@ -77,3 +77,13 @@ impl FastTestDatabase {
 pub(crate) fn fast_migrated_database() -> FastTestDatabase {
     FastTestDatabase::from_template(migrated_database_template().path())
 }
+
+/// Open a test database for seeding or reading, with the runtime's
+/// foreign-key policy.
+pub(crate) fn open_test_database(path: &Path) -> Connection {
+    let connection = Connection::open(path).expect("open test database");
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .expect("match the runtime's foreign-key policy");
+    connection
+}

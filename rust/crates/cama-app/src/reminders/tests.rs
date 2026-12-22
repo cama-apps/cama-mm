@@ -1,1262 +1,384 @@
 use std::collections::BTreeSet;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Barrier};
-use std::thread;
+
+use rusqlite::Params;
 
 use super::*;
+use crate::dig_service::FREE_DIG_COOLDOWN_SECONDS;
+use crate::test_support::{FastTestDatabase, fast_migrated_database, open_test_database};
 
-const NOW: i64 = 1_000_000;
-const TEST_GUILD_ID: i64 = 12_345;
-const TEST_GUILD_ID_2: i64 = 99_999;
+const NOW: i64 = 1_800_000_000;
+const TRIVIA_COOLDOWN: i64 = 21_600;
+const PET_HUNGER_DECAY: i64 = 20;
+const GUILD: GuildId = GuildId(700);
+const OTHER_GUILD: GuildId = GuildId(701);
+const PLAYER: UserId = UserId(1);
+const OTHER_PLAYER: UserId = UserId(2);
+const COOLDOWN_KINDS: [ReminderKind; 4] = [
+    ReminderKind::Wheel,
+    ReminderKind::Trivia,
+    ReminderKind::Dig,
+    ReminderKind::Pet,
+];
 
-fn user(value: i64) -> UserId {
-    UserId::new(value)
+struct Fixture {
+    database: FastTestDatabase,
+    service: ReminderService,
 }
 
-fn guild(value: i64) -> GuildId {
-    GuildId::new(value)
-}
-
-fn task_key(user_id: i64, guild_id: i64, kind: ReminderKind) -> ReminderTaskKey {
-    ReminderTaskKey::new(user(user_id), guild(guild_id), kind)
-}
-
-#[derive(Clone)]
-struct FixedClock {
-    seconds: Arc<AtomicI64>,
-    nanoseconds: Arc<AtomicI64>,
-}
-
-impl FixedClock {
-    fn new(seconds: i64) -> Self {
+impl Fixture {
+    fn new() -> Self {
+        let database = fast_migrated_database();
+        let store = SqliteReminderStore::new(database.path(), PET_HUNGER_DECAY);
         Self {
-            seconds: Arc::new(AtomicI64::new(seconds)),
-            nanoseconds: Arc::new(AtomicI64::new(seconds.saturating_mul(1_000_000_000))),
+            database,
+            service: ReminderService::new(store, TRIVIA_COOLDOWN),
         }
     }
-}
 
-impl ReminderClock for FixedClock {
-    fn now_seconds(&self) -> i64 {
-        self.seconds.load(Ordering::SeqCst)
+    fn execute(&self, sql: &str, params: impl Params) {
+        open_test_database(self.database.path())
+            .execute(sql, params)
+            .expect("seed reminder database");
     }
 
-    fn now_nanoseconds(&self) -> i64 {
-        self.nanoseconds.load(Ordering::SeqCst)
+    fn set(&self, key: ReminderTaskKey, enabled: bool) {
+        self.service
+            .store
+            .set_preference(key, enabled)
+            .expect("store preference");
     }
-}
 
-type TestService = ReminderService<InMemoryReminderStore, FixedClock>;
-
-fn fixture() -> TestService {
-    ReminderService::new(InMemoryReminderStore::default(), FixedClock::new(NOW))
-}
-
-/// A cancelled or replaced task generation is no longer armed anywhere.
-fn is_pending(service: &TestService, task_id: TaskId) -> bool {
-    service.tasks().values().any(|task| task.id == task_id)
-}
-
-fn set_store_preference(
-    store: &InMemoryReminderStore,
-    user_id: i64,
-    guild_id: i64,
-    kind: ReminderKind,
-    enabled: bool,
-) {
-    store
-        .set_preference(user(user_id), guild(guild_id), kind, enabled)
-        .unwrap();
-}
-
-#[test]
-fn test_defaults_when_no_row() {
-    let store = InMemoryReminderStore::default();
-    let preferences = store
-        .get_preferences(user(9_001), guild(TEST_GUILD_ID))
-        .unwrap();
-    assert!(
-        ReminderKind::ALL
-            .into_iter()
-            .all(|kind| !preferences.enabled(kind))
-    );
-}
-
-#[test]
-fn test_set_wheel_preference() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    let preferences = store
-        .get_preferences(user(1), guild(TEST_GUILD_ID))
-        .unwrap();
-    assert!(preferences.enabled(ReminderKind::Wheel));
-    assert!(!preferences.enabled(ReminderKind::Trivia));
-    assert!(!preferences.enabled(ReminderKind::Betting));
-}
-
-#[test]
-fn test_set_preference_idempotent() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Betting, true);
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Betting, true);
-    assert!(
-        store
-            .get_preferences(user(1), guild(TEST_GUILD_ID))
-            .unwrap()
-            .enabled(ReminderKind::Betting)
-    );
-}
-
-#[test]
-fn test_set_preference_toggle_off() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Trivia, true);
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Trivia, false);
-    assert!(
-        !store
-            .get_preferences(user(1), guild(TEST_GUILD_ID))
-            .unwrap()
-            .enabled(ReminderKind::Trivia)
-    );
-}
-
-#[test]
-fn test_set_lobby_preference_and_load_subscribers() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Lobby, true);
-    set_store_preference(&store, 2, TEST_GUILD_ID, ReminderKind::Lobby, false);
-    set_store_preference(&store, 3, TEST_GUILD_ID_2, ReminderKind::Lobby, true);
-    assert!(
-        store
-            .get_preferences(user(1), guild(TEST_GUILD_ID))
-            .unwrap()
-            .enabled(ReminderKind::Lobby)
-    );
-    assert_eq!(
-        store
-            .get_enabled_users_for_type(guild(TEST_GUILD_ID), ReminderKind::Lobby)
-            .unwrap(),
-        [user(1)]
-    );
-}
-
-#[test]
-fn test_get_enabled_users_for_type() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    set_store_preference(&store, 2, TEST_GUILD_ID, ReminderKind::Wheel, false);
-    set_store_preference(&store, 3, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    assert_eq!(
-        store
-            .get_enabled_users_for_type(guild(TEST_GUILD_ID), ReminderKind::Wheel)
-            .unwrap(),
-        [user(1), user(3)]
-    );
-}
-
-#[test]
-fn test_get_enabled_users_empty() {
-    let store = InMemoryReminderStore::default();
-    assert!(
-        store
-            .get_enabled_users_for_type(guild(TEST_GUILD_ID), ReminderKind::Betting)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn test_invalid_type_raises() {
-    let error = ReminderKind::from_str("invalid").unwrap_err();
-    assert_eq!(error.value(), "invalid");
-    assert_eq!(error.to_string(), "invalid reminder type: \"invalid\"");
-}
-
-#[test]
-fn test_guild_isolation() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    set_store_preference(&store, 1, TEST_GUILD_ID_2, ReminderKind::Wheel, false);
-    assert!(
-        store
-            .get_preferences(user(1), guild(TEST_GUILD_ID))
-            .unwrap()
-            .enabled(ReminderKind::Wheel)
-    );
-    assert!(
-        !store
-            .get_preferences(user(1), guild(TEST_GUILD_ID_2))
-            .unwrap()
-            .enabled(ReminderKind::Wheel)
-    );
-}
-
-#[test]
-fn test_guild_id_none_normalized() {
-    let mut service = fixture();
-    service
-        .set_preference(user(1), None, ReminderKind::Trivia, true)
-        .unwrap();
-    assert!(
-        service
-            .get_preferences(user(1), None)
-            .unwrap()
-            .enabled(ReminderKind::Trivia)
-    );
-    assert!(
-        service
-            .get_preferences(user(1), Some(GuildId::DIRECT_MESSAGE))
-            .unwrap()
-            .enabled(ReminderKind::Trivia)
-    );
-}
-
-#[test]
-fn test_lobby_target_subscription_is_idempotent_and_claimed_once() {
-    let store = InMemoryReminderStore::default();
-    let guild_id = guild(TEST_GUILD_ID);
-    assert!(
-        store
-            .add_lobby_target_subscription(user(1), user(10), guild_id, 100)
-            .unwrap()
-    );
-    assert!(
-        !store
-            .add_lobby_target_subscription(user(1), user(10), guild_id, 200)
-            .unwrap()
-    );
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild_id, i64::MAX)
-            .unwrap(),
-        [user(1)]
-    );
-    assert!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild_id, i64::MAX)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !store
-            .get_preferences(user(1), guild_id)
-            .unwrap()
-            .enabled(ReminderKind::Lobby)
-    );
-    assert!(
-        store
-            .get_enabled_users_for_type(guild_id, ReminderKind::Lobby)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn test_lobby_target_subscriptions_support_many_targets_and_subscribers() {
-    let store = InMemoryReminderStore::default();
-    let guild_id = guild(TEST_GUILD_ID);
-    assert!(
-        store
-            .add_lobby_target_subscription(user(1), user(10), guild_id, 100)
-            .unwrap()
-    );
-    assert!(
-        store
-            .add_lobby_target_subscription(user(1), user(11), guild_id, 110)
-            .unwrap()
-    );
-    assert!(
-        store
-            .add_lobby_target_subscription(user(2), user(10), guild_id, 120)
-            .unwrap()
-    );
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild_id, i64::MAX)
-            .unwrap(),
-        [user(1), user(2)]
-    );
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(11), guild_id, i64::MAX)
-            .unwrap(),
-        [user(1)]
-    );
-}
-
-#[test]
-fn test_lobby_target_subscription_claim_is_guild_scoped() {
-    let store = InMemoryReminderStore::default();
-    store
-        .add_lobby_target_subscription(user(1), user(10), guild(TEST_GUILD_ID), 100)
-        .unwrap();
-    store
-        .add_lobby_target_subscription(user(1), user(10), guild(TEST_GUILD_ID_2), 100)
-        .unwrap();
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild(TEST_GUILD_ID), i64::MAX)
-            .unwrap(),
-        [user(1)]
-    );
-    assert!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild(TEST_GUILD_ID), i64::MAX)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild(TEST_GUILD_ID_2), i64::MAX)
-            .unwrap(),
-        [user(1)]
-    );
-}
-
-#[test]
-fn test_has_lobby_target_subscription_reflects_add_and_claim() {
-    let store = InMemoryReminderStore::default();
-    let guild_id = guild(TEST_GUILD_ID);
-    assert!(
-        !store
-            .has_lobby_target_subscription(user(1), user(10), guild_id)
-            .unwrap()
-    );
-    store
-        .add_lobby_target_subscription(user(1), user(10), guild_id, 100)
-        .unwrap();
-    assert!(
-        store
-            .has_lobby_target_subscription(user(1), user(10), guild_id)
-            .unwrap()
-    );
-    assert!(
-        !store
-            .has_lobby_target_subscription(user(2), user(10), guild_id)
-            .unwrap()
-    );
-    assert!(
-        !store
-            .has_lobby_target_subscription(user(1), user(11), guild_id)
-            .unwrap()
-    );
-    assert!(
-        !store
-            .has_lobby_target_subscription(user(1), user(10), guild(TEST_GUILD_ID_2))
-            .unwrap()
-    );
-    store
-        .claim_lobby_target_subscribers(user(10), guild_id, i64::MAX)
-        .unwrap();
-    assert!(
-        !store
-            .has_lobby_target_subscription(user(1), user(10), guild_id)
-            .unwrap()
-    );
-}
-
-#[test]
-fn test_join_cutoff_leaves_subscriptions_created_after_the_join() {
-    let store = InMemoryReminderStore::default();
-    let guild_id = guild(TEST_GUILD_ID);
-    store
-        .add_lobby_target_subscription(user(1), user(10), guild_id, 100)
-        .unwrap();
-    store
-        .add_lobby_target_subscription(user(2), user(10), guild_id, 200)
-        .unwrap();
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild_id, 150)
-            .unwrap(),
-        [user(1)]
-    );
-    assert_eq!(
-        store
-            .claim_lobby_target_subscribers(user(10), guild_id, 300)
-            .unwrap(),
-        [user(2)]
-    );
-}
-
-#[test]
-fn test_toggle_off_to_on() {
-    let mut service = fixture();
-    assert!(
-        service
-            .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-            .unwrap()
-    );
-}
-
-#[test]
-fn test_toggle_on_to_off() {
-    let mut service = fixture();
-    service
-        .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-        .unwrap();
-    assert!(
-        !service
-            .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-            .unwrap()
-    );
-}
-
-#[test]
-fn test_get_preferences_proxy() {
-    let mut service = fixture();
-    service
-        .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Betting)
-        .unwrap();
-    assert!(
-        service
-            .get_preferences(user(1), Some(guild(TEST_GUILD_ID)))
-            .unwrap()
-            .enabled(ReminderKind::Betting)
-    );
-}
-
-#[test]
-fn test_no_task_when_pref_disabled() {
-    let mut service = fixture();
-    let scheduled = service
-        .schedule_wheel_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_600, None)
-        .unwrap();
-    assert_eq!(scheduled, None);
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Wheel))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_task_created_when_pref_enabled() {
-    let mut service = fixture();
-    service
-        .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-        .unwrap();
-    let task_id = service
-        .schedule_wheel_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_600, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Wheel))
-            .unwrap()
-            .id,
-        task_id
-    );
-}
-
-#[test]
-fn test_rescheduling_cancels_old_task() {
-    let mut service = fixture();
-    service
-        .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Trivia)
-        .unwrap();
-    let first = service
-        .schedule_trivia_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_600, None)
-        .unwrap()
-        .unwrap();
-    let second = service
-        .schedule_trivia_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_700, None)
-        .unwrap()
-        .unwrap();
-    assert_ne!(first, second);
-    assert!(!is_pending(&service, first));
-    assert_eq!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Trivia))
-            .unwrap()
-            .id,
-        second
-    );
-}
-
-#[test]
-fn test_disabling_cancels_task() {
-    let mut service = fixture();
-    service
-        .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-        .unwrap();
-    let task_id = service
-        .schedule_wheel_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_600, None)
-        .unwrap()
-        .unwrap();
-    assert!(
-        !service
-            .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-            .unwrap()
-    );
-    assert!(!is_pending(&service, task_id));
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Wheel))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_reschedule_skips_expired_cooldown() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(1),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps {
-                last_wheel_spin: Some(NOW - 200_000),
-                ..ReminderTimestamps::default()
-            },
-        )
-        .unwrap();
-    service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Wheel))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_reschedule_creates_task_for_active_cooldown() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(1),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps {
-                last_wheel_spin: Some(NOW - 100),
-                ..ReminderTimestamps::default()
-            },
-        )
-        .unwrap();
-    service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert_eq!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Wheel))
-            .unwrap()
-            .due_at,
-        next_wheel_reset_at(NOW - 100)
-    );
-}
-
-#[test]
-fn test_reschedule_skips_none_last_spin() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Wheel, true);
-    service
-        .store()
-        .seed_reminder_timestamps(user(1), guild(TEST_GUILD_ID), ReminderTimestamps::default())
-        .unwrap();
-    service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Wheel))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_dig_preference_toggle() {
-    let store = InMemoryReminderStore::default();
-    set_store_preference(&store, 1, TEST_GUILD_ID, ReminderKind::Dig, true);
-    assert!(
-        store
-            .get_preferences(user(1), guild(TEST_GUILD_ID))
-            .unwrap()
-            .enabled(ReminderKind::Dig)
-    );
-}
-
-#[test]
-fn test_dig_schedule_creates_task_when_enabled() {
-    let mut service = fixture();
-    service
-        .toggle_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Dig)
-        .unwrap();
-    let task_id = service
-        .schedule_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_600, None)
-        .unwrap()
-        .unwrap();
-    let task = service
-        .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-        .unwrap();
-    assert_eq!(task.id, task_id);
-    assert_eq!(task.message, DIG_REMINDER_MESSAGE);
-    assert_eq!(task.delay_seconds, 3_600);
-}
-
-#[test]
-fn test_dig_no_task_when_disabled() {
-    let mut service = fixture();
-    assert_eq!(
-        service
-            .schedule_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 3_600, None,)
-            .unwrap(),
-        None
-    );
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_reschedule_dig_uses_authoritative_ready_at() {
-    let mut service = fixture();
-    let ready_at = NOW + 5_400;
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Dig, true);
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), Some(ready_at))
-        .unwrap();
-    service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    let task = service
-        .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-        .unwrap();
-    assert_eq!(task.due_at, ready_at);
-    assert_eq!(task.delay_seconds, ready_at - NOW);
-}
-
-#[test]
-fn test_reschedule_dig_skips_already_ready() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Dig, true);
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), None)
-        .unwrap();
-    service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_reconcile_schedules_exact_authoritative_timestamp() {
-    let mut service = fixture();
-    let ready_at = NOW + 9_000;
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Dig, true);
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), Some(ready_at))
-        .unwrap();
-    let outcome = service
-        .reconcile_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), Some(NOW), None)
-        .unwrap();
-    assert!(matches!(outcome, DigReconcileOutcome::Scheduled(_)));
-    let task = service
-        .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-        .unwrap();
-    assert_eq!(task.due_at, ready_at);
-    assert_eq!(task.delay_seconds, 9_000);
-    assert_eq!(task.message, DIG_REMINDER_MESSAGE);
-}
-
-fn assert_reconcile_cancels_stale_task(ready_at: Option<i64>) {
-    let mut service = fixture();
-    service
-        .set_preference(user(1), Some(guild(TEST_GUILD_ID)), ReminderKind::Dig, true)
-        .unwrap();
-    let stale_task = service
-        .schedule_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), NOW + 100, None)
-        .unwrap()
-        .unwrap();
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), ready_at)
-        .unwrap();
-    let outcome = service
-        .reconcile_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), Some(NOW), None)
-        .unwrap();
-    assert_eq!(outcome, DigReconcileOutcome::Cancelled(Some(stale_task)));
-    assert!(!is_pending(&service, stale_task));
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_reconcile_cancels_stale_task_when_already_ready_none() {
-    assert_reconcile_cancels_stale_task(None);
-}
-
-#[test]
-fn test_reconcile_cancels_stale_task_when_already_ready_zero() {
-    assert_reconcile_cancels_stale_task(Some(NOW));
-}
-
-#[test]
-fn test_reconcile_cancels_stale_task_when_already_ready_negative_one() {
-    assert_reconcile_cancels_stale_task(Some(NOW - 1));
-}
-
-#[test]
-fn test_repeated_reconcile_replaces_with_one_task() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Dig, true);
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), Some(NOW + 100))
-        .unwrap();
-    let first = match service
-        .reconcile_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), Some(NOW), None)
-        .unwrap()
-    {
-        DigReconcileOutcome::Scheduled(task_id) => task_id,
-        outcome => panic!("expected schedule, got {outcome:?}"),
-    };
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), Some(NOW + 200))
-        .unwrap();
-    let second = match service
-        .reconcile_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)), Some(NOW), None)
-        .unwrap()
-    {
-        DigReconcileOutcome::Scheduled(task_id) => task_id,
-        outcome => panic!("expected schedule, got {outcome:?}"),
-    };
-    assert_ne!(first, second);
-    assert!(!is_pending(&service, first));
-    assert_eq!(service.tasks().len(), 1);
-    assert_eq!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Dig))
-            .unwrap()
-            .due_at,
-        NOW + 200
-    );
-}
-
-#[test]
-fn test_reconcile_keeps_same_user_guilds_independent() {
-    let mut service = fixture();
-    for (guild_id, ready_at) in [(TEST_GUILD_ID, NOW + 100), (TEST_GUILD_ID_2, NOW + 200)] {
-        set_store_preference(&service.store, 1, guild_id, ReminderKind::Dig, true);
-        service
-            .store()
-            .seed_dig_ready_at(user(1), guild(guild_id), Some(ready_at))
-            .unwrap();
-        service
-            .reconcile_dig_reminder(user(1), Some(guild(guild_id)), Some(NOW), None)
-            .unwrap();
+    fn enable(&self, key: ReminderTaskKey) {
+        self.set(key, true);
     }
-    let guild_one = task_key(1, TEST_GUILD_ID, ReminderKind::Dig);
-    let guild_two = task_key(1, TEST_GUILD_ID_2, ReminderKind::Dig);
-    let guild_two_task = service.task(guild_two).unwrap().id;
-    assert_eq!(
-        service.tasks().keys().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from([guild_one, guild_two])
-    );
-    service.cancel_dig_reminder(user(1), Some(guild(TEST_GUILD_ID)));
-    assert!(service.task(guild_one).is_none());
-    assert_eq!(service.task(guild_two).unwrap().id, guild_two_task);
-}
 
-#[test]
-fn test_stale_r0_reconcile_cannot_overwrite_live_r1() {
-    let mut service = fixture();
-    let r0 = NOW;
-    let r1 = r0 + 100;
-    let old_ready_at = r0 + 7_200;
-    let live_ready_at = r1 + 9_000;
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Dig, true);
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), Some(old_ready_at))
-        .unwrap();
-    let stale_ticket = service
-        .begin_dig_reconcile(user(1), Some(guild(TEST_GUILD_ID)), r0)
-        .unwrap();
-    let stale_read = service
-        .read_authoritative_dig_ready_at(stale_ticket)
-        .unwrap();
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID), Some(live_ready_at))
-        .unwrap();
-    let live_ticket = service
-        .begin_dig_reconcile(user(1), Some(guild(TEST_GUILD_ID)), r1)
-        .unwrap();
-    let live_read = service
-        .read_authoritative_dig_ready_at(live_ticket)
-        .unwrap();
-    assert_eq!(
-        service
-            .finish_dig_reconcile(stale_ticket, stale_read, Some(true))
-            .unwrap(),
-        DigReconcileOutcome::Superseded
-    );
-    assert!(matches!(
-        service
-            .finish_dig_reconcile(live_ticket, live_read, Some(true))
-            .unwrap(),
-        DigReconcileOutcome::Scheduled(_)
-    ));
-    let task = service.task(live_ticket.key()).unwrap();
-    assert_eq!(task.due_at, live_ready_at);
-    assert_ne!(task.due_at, old_ready_at);
-    assert_eq!(service.tasks().len(), 1);
-}
-
-#[test]
-fn test_recovery_completely_reconciles_existing_dig_tasks() {
-    let mut service = fixture();
-    for user_id in [1, 2] {
-        set_store_preference(
-            service.store(),
-            user_id,
-            TEST_GUILD_ID,
-            ReminderKind::Dig,
-            true,
+    /// Start every cooldown a reminder can wait on at `at`.
+    fn start_cooldowns(&self, user_id: UserId, guild_id: GuildId, at: i64) {
+        let ids = (user_id.0, guild_id.0, at);
+        self.execute(
+            "INSERT INTO players
+                (discord_id,guild_id,discord_username,last_wheel_spin,last_trivia_session)
+             VALUES (?1,?2,'player',?3,?3)
+             ON CONFLICT(discord_id,guild_id) DO UPDATE SET
+                last_wheel_spin=?3,last_trivia_session=?3",
+            ids,
         );
-        service
-            .schedule_dig_reminder(
-                user(user_id),
-                Some(guild(TEST_GUILD_ID)),
-                NOW + 100,
-                Some(true),
-            )
-            .unwrap();
+        self.execute(
+            "INSERT INTO tunnels (discord_id,guild_id,last_dig_at) VALUES (?1,?2,?3)
+             ON CONFLICT(discord_id,guild_id) DO UPDATE SET last_dig_at=?3",
+            ids,
+        );
+        self.execute(
+            "DELETE FROM pets WHERE discord_id=?1 AND guild_id=?2",
+            (user_id.0, guild_id.0),
+        );
+        self.execute(
+            "INSERT INTO pets
+                (discord_id,guild_id,name,species,adopted_at,hatched_at,adopt_fee,
+                 last_fed_at,hunger_at_last_fed,dig_work_at)
+             VALUES (?1,?2,'Alpaca','common_cama',?3,?3,0,?3,100,?3)",
+            ids,
+        );
     }
-    set_store_preference(service.store(), 1, TEST_GUILD_ID, ReminderKind::Dig, false);
-    service
-        .store()
-        .seed_dig_ready_at(user(2), guild(TEST_GUILD_ID), None)
-        .unwrap();
-    service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert!(
-        service
+
+    fn rearm(&mut self, key: ReminderTaskKey, now: i64) {
+        self.service.rearm(key, now).expect("rearm reminder");
+    }
+
+    fn due_at(&self, key: ReminderTaskKey) -> Option<i64> {
+        self.service.task(key).map(|task| task.due_at)
+    }
+}
+
+fn key(user_id: UserId, guild_id: GuildId, kind: ReminderKind) -> ReminderTaskKey {
+    ReminderTaskKey::new(user_id, guild_id, kind)
+}
+
+#[test]
+fn each_reminder_is_due_when_its_stored_cooldown_ends() {
+    let mut fixture = Fixture::new();
+    fixture.start_cooldowns(PLAYER, GUILD, NOW);
+    let warning_at = fixture
+        .service
+        .store
+        .pet_warning(PLAYER, GUILD, NOW)
+        .expect("read pet")
+        .expect("living pet")
+        .warning_at;
+    for (kind, due_at, message) in [
+        (
+            ReminderKind::Wheel,
+            next_wheel_reset_at(NOW),
+            "Your wheel cooldown has expired! You can `/gamba` again now.",
+        ),
+        (
+            ReminderKind::Trivia,
+            NOW + TRIVIA_COOLDOWN,
+            "Your trivia cooldown has expired! You can `/trivia` again now.",
+        ),
+        (
+            ReminderKind::Dig,
+            NOW + FREE_DIG_COOLDOWN_SECONDS,
+            "Your free dig cooldown has expired! You can `/dig go` again now.",
+        ),
+        (
+            ReminderKind::Pet,
+            warning_at,
+            "🦙 **Alpaca** is getting hungry! Check `/pet status` and feed it before it starves.",
+        ),
+    ] {
+        let key = key(PLAYER, GUILD, kind);
+        fixture.enable(key);
+        fixture.rearm(key, NOW);
+        let task = fixture.service.task(key).expect("armed reminder");
+        assert_eq!(task.due_at, due_at, "{kind}");
+        assert_eq!(task.message, message);
+    }
+}
+
+#[test]
+fn nothing_is_armed_while_a_reminder_is_off_or_nothing_is_cooling_down() {
+    let mut fixture = Fixture::new();
+    fixture.start_cooldowns(PLAYER, GUILD, NOW);
+    for kind in COOLDOWN_KINDS {
+        fixture.rearm(key(PLAYER, GUILD, kind), NOW);
+        let idle = key(OTHER_PLAYER, GUILD, kind);
+        fixture.enable(idle);
+        fixture.rearm(idle, NOW);
+        assert!(fixture.service.tasks().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn match_and_lobby_reminders_are_never_scheduled() {
+    let mut fixture = Fixture::new();
+    fixture.start_cooldowns(PLAYER, GUILD, NOW);
+    for kind in [ReminderKind::Betting, ReminderKind::Lobby] {
+        let key = key(PLAYER, GUILD, kind);
+        fixture.enable(key);
+        fixture.rearm(key, NOW);
+    }
+    assert!(fixture.service.tasks().is_empty());
+}
+
+#[test]
+fn toggling_flips_the_stored_preference_and_drops_the_pending_reminder() {
+    let mut fixture = Fixture::new();
+    fixture.start_cooldowns(PLAYER, GUILD, NOW);
+    let dig = key(PLAYER, GUILD, ReminderKind::Dig);
+    let enabled = |fixture: &Fixture| {
+        fixture
+            .service
+            .preferences(PLAYER, GUILD)
+            .expect("read preferences")
+            .enabled(ReminderKind::Dig)
+    };
+
+    assert!(fixture.service.toggle_preference(dig).expect("switch on"));
+    assert!(enabled(&fixture));
+    fixture.rearm(dig, NOW);
+    assert!(fixture.service.task(dig).is_some());
+
+    assert!(!fixture.service.toggle_preference(dig).expect("switch off"));
+    assert!(!enabled(&fixture));
+    assert!(fixture.service.tasks().is_empty());
+}
+
+#[test]
+fn rearming_replaces_the_pending_reminder_and_leaves_other_guilds_alone() {
+    let mut fixture = Fixture::new();
+    let dig = key(PLAYER, GUILD, ReminderKind::Dig);
+    let elsewhere = key(PLAYER, OTHER_GUILD, ReminderKind::Dig);
+    for key in [dig, elsewhere] {
+        fixture.start_cooldowns(PLAYER, key.guild_id, NOW);
+        fixture.enable(key);
+        fixture.rearm(key, NOW);
+    }
+    let first = fixture.service.task(dig).expect("first reminder").id;
+    let untouched = fixture.service.task(elsewhere).cloned();
+
+    fixture.start_cooldowns(PLAYER, GUILD, NOW + 100);
+    fixture.rearm(dig, NOW + 100);
+
+    let second = fixture.service.task(dig).cloned().expect("second reminder");
+    assert_ne!(second.id, first);
+    assert_eq!(second.due_at, NOW + 100 + FREE_DIG_COOLDOWN_SECONDS);
+    assert_eq!(fixture.service.task(elsewhere).cloned(), untouched);
+    assert_eq!(fixture.service.claim_task(dig, first), None);
+    assert_eq!(
+        fixture.service.claim_task(dig, second.id),
+        Some(second.clone())
+    );
+    assert_eq!(fixture.service.claim_task(dig, second.id), None);
+}
+
+#[test]
+fn an_ended_cooldown_drops_a_stale_reminder_but_not_one_that_just_came_due() {
+    let mut fixture = Fixture::new();
+    fixture.start_cooldowns(PLAYER, GUILD, NOW);
+    let dig = key(PLAYER, GUILD, ReminderKind::Dig);
+    fixture.enable(dig);
+    fixture.rearm(dig, NOW);
+    let due_at = fixture.due_at(dig).expect("armed reminder");
+
+    fixture.rearm(dig, due_at);
+    assert_eq!(fixture.due_at(dig), Some(due_at));
+
+    // An abandoned tunnel has no cooldown left to wait for.
+    fixture.execute("DELETE FROM tunnels", ());
+    fixture.rearm(dig, NOW);
+    assert_eq!(fixture.due_at(dig), None);
+}
+
+#[test]
+fn recovery_arms_subscribers_and_drops_everyone_else() {
+    let mut fixture = Fixture::new();
+    for user_id in [PLAYER, OTHER_PLAYER] {
+        fixture.start_cooldowns(user_id, GUILD, NOW);
+        for kind in COOLDOWN_KINDS {
+            fixture.enable(key(user_id, GUILD, kind));
+        }
+    }
+    assert!(fixture.service.reschedule_all(&[GUILD], NOW).is_empty());
+    assert_eq!(fixture.service.tasks().len(), 8);
+
+    for kind in COOLDOWN_KINDS {
+        fixture.set(key(OTHER_PLAYER, GUILD, kind), false);
+    }
+    assert!(fixture.service.reschedule_all(&[GUILD], NOW).is_empty());
+    assert_eq!(
+        fixture
+            .service
             .tasks()
             .keys()
-            .all(|key| key.guild_id != guild(TEST_GUILD_ID) || key.kind != ReminderKind::Dig)
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        COOLDOWN_KINDS.map(|kind| key(PLAYER, GUILD, kind)).into()
     );
 }
 
 #[test]
-fn test_recovery_continues_when_bulk_dig_result_omits_subscriber() {
-    let mut service = fixture();
-    for (user_id, guild_id) in [(1, TEST_GUILD_ID), (2, TEST_GUILD_ID), (1, TEST_GUILD_ID_2)] {
-        set_store_preference(service.store(), user_id, guild_id, ReminderKind::Dig, true);
+fn recovery_continues_past_a_broken_guild_and_can_be_retried() {
+    let mut fixture = Fixture::new();
+    let broken = key(PLAYER, GUILD, ReminderKind::Trivia);
+    let healthy = key(PLAYER, OTHER_GUILD, ReminderKind::Trivia);
+    for key in [broken, healthy] {
+        fixture.start_cooldowns(PLAYER, key.guild_id, NOW);
+        fixture.enable(key);
     }
-    service
-        .store()
-        .omit_dig_ready_at(user(1), guild(TEST_GUILD_ID))
-        .unwrap();
-    service
-        .store()
-        .seed_dig_ready_at(user(2), guild(TEST_GUILD_ID), Some(NOW + 100))
-        .unwrap();
-    service
-        .store()
-        .seed_dig_ready_at(user(1), guild(TEST_GUILD_ID_2), Some(NOW + 100))
-        .unwrap();
-    let report =
-        service.reschedule_all(&[Some(guild(TEST_GUILD_ID)), Some(guild(TEST_GUILD_ID_2))]);
-    assert_eq!(
-        report.omitted_dig_subscribers,
-        [(user(1), guild(TEST_GUILD_ID))]
-    );
-    assert!(
-        service
-            .task(task_key(2, TEST_GUILD_ID, ReminderKind::Dig))
-            .is_some()
-    );
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID_2, ReminderKind::Dig))
-            .is_some()
-    );
-}
-
-#[test]
-fn test_recovery_continues_after_guild_subscriber_snapshot_failure() {
-    let mut service = fixture();
-    set_store_preference(
-        service.store(),
-        1,
-        TEST_GUILD_ID,
-        ReminderKind::Trivia,
-        true,
-    );
-    set_store_preference(
-        service.store(),
-        2,
-        TEST_GUILD_ID_2,
-        ReminderKind::Wheel,
-        true,
-    );
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(1),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps {
-                last_trivia_session: Some(NOW),
-                ..ReminderTimestamps::default()
-            },
-        )
-        .unwrap();
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(2),
-            guild(TEST_GUILD_ID_2),
-            ReminderTimestamps {
-                last_wheel_spin: Some(NOW),
-                ..ReminderTimestamps::default()
-            },
-        )
-        .unwrap();
-    service
-        .store()
-        .set_bulk_preference_failure(guild(TEST_GUILD_ID), true)
-        .unwrap();
-    let first = service.reschedule_all(&[Some(guild(TEST_GUILD_ID)), Some(guild(TEST_GUILD_ID_2))]);
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Trivia))
-            .is_none()
-    );
-    assert!(
-        service
-            .task(task_key(2, TEST_GUILD_ID_2, ReminderKind::Wheel))
-            .is_some()
-    );
-    assert_eq!(first.failures.len(), 1);
-    assert_eq!(first.failures[0].guild_id, guild(TEST_GUILD_ID));
-    assert_eq!(first.failures[0].stage, RecoveryStage::SubscriberSnapshot);
-
-    service
-        .store()
-        .set_bulk_preference_failure(guild(TEST_GUILD_ID), false)
-        .unwrap();
-    let retry = service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert!(retry.failures.is_empty());
-    assert!(
-        service
-            .task(task_key(1, TEST_GUILD_ID, ReminderKind::Trivia))
-            .is_some()
-    );
-}
-
-#[test]
-fn test_arm_preference_schedules_pending_wheel_cooldown() {
-    let mut service = fixture();
-    let spun_at = NOW - 3_600;
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(4_242),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps {
-                last_wheel_spin: Some(spun_at),
-                ..ReminderTimestamps::default()
-            },
-        )
-        .unwrap();
-    service
-        .set_preference(
-            user(4_242),
-            Some(guild(TEST_GUILD_ID)),
-            ReminderKind::Wheel,
-            true,
-        )
-        .unwrap();
-    assert!(service.tasks().is_empty());
-    service
-        .arm_preference(user(4_242), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel)
-        .unwrap();
-    assert_eq!(
-        service
-            .task(task_key(4_242, TEST_GUILD_ID, ReminderKind::Wheel))
-            .unwrap()
-            .due_at,
-        next_wheel_reset_at(spun_at)
-    );
-    assert!(
-        service
-            .task(task_key(4_242, TEST_GUILD_ID, ReminderKind::Wheel))
-            .unwrap()
-            .delay_seconds
-            > 0
-    );
-}
-
-#[test]
-fn test_arm_preference_is_a_noop_with_no_pending_cooldown() {
-    let mut service = fixture();
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(4_243),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps::default(),
-        )
-        .unwrap();
-    service
-        .set_preference(
-            user(4_243),
-            Some(guild(TEST_GUILD_ID)),
-            ReminderKind::Wheel,
-            true,
-        )
-        .unwrap();
-    assert_eq!(
-        service
-            .arm_preference(user(4_243), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel,)
-            .unwrap(),
-        None
-    );
-    assert!(
-        service
-            .task(task_key(4_243, TEST_GUILD_ID, ReminderKind::Wheel))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_arm_preference_ignores_elapsed_cooldown() {
-    let mut service = fixture();
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(4_244),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps {
-                last_wheel_spin: Some(NOW - GAME_DAY_SECONDS - 60),
-                ..ReminderTimestamps::default()
-            },
-        )
-        .unwrap();
-    service
-        .set_preference(
-            user(4_244),
-            Some(guild(TEST_GUILD_ID)),
-            ReminderKind::Wheel,
-            true,
-        )
-        .unwrap();
-    assert_eq!(
-        service
-            .arm_preference(user(4_244), Some(guild(TEST_GUILD_ID)), ReminderKind::Wheel,)
-            .unwrap(),
-        None
-    );
-    assert!(
-        service
-            .task(task_key(4_244, TEST_GUILD_ID, ReminderKind::Wheel))
-            .is_none()
-    );
-}
-
-#[test]
-fn test_arm_preference_ignores_event_driven_types() {
-    let mut service = fixture();
-    for kind in [ReminderKind::Lobby, ReminderKind::Betting] {
-        assert_eq!(
-            service
-                .arm_preference(user(4_245), Some(guild(TEST_GUILD_ID)), kind)
-                .unwrap(),
-            None
+    let set_last_dig = |fixture: &Fixture, value: rusqlite::types::Value| {
+        fixture.execute(
+            "UPDATE tunnels SET last_dig_at=?1 WHERE guild_id=?2",
+            (value, GUILD.0),
         );
-    }
-    assert!(service.tasks().is_empty());
-}
+    };
+    fixture.enable(key(PLAYER, GUILD, ReminderKind::Dig));
+    set_last_dig(&fixture, "not a timestamp".to_owned().into());
 
-#[test]
-fn test_two_concurrent_claimers_have_exactly_one_winner() {
-    let store = InMemoryReminderStore::default();
-    store
-        .add_lobby_target_subscription(user(7_001), user(7_002), guild(TEST_GUILD_ID), 100)
-        .unwrap();
-    let start = Arc::new(Barrier::new(2));
-    let claimers: Vec<_> = (0..2)
-        .map(|_| {
-            let store = store.clone();
-            let start = Arc::clone(&start);
-            thread::spawn(move || {
-                start.wait();
-                store
-                    .claim_lobby_target_subscribers(user(7_002), guild(TEST_GUILD_ID), i64::MAX)
-                    .unwrap()
-            })
-        })
-        .collect();
-    let mut results: Vec<_> = claimers
-        .into_iter()
-        .map(|claimer| claimer.join().unwrap())
-        .collect();
-    results.sort_by_key(Vec::len);
-    assert_eq!(results, [vec![], vec![user(7_001)]]);
-}
+    let failures = fixture.service.reschedule_all(&[GUILD, OTHER_GUILD], NOW);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, GUILD);
+    assert!(matches!(failures[0].1, ReminderStoreError::Tunnels(_)));
+    assert!(fixture.due_at(broken).is_some());
+    assert!(fixture.due_at(healthy).is_some());
 
-#[test]
-fn test_reschedule_recovers_pending_pet_warning() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 8, TEST_GUILD_ID, ReminderKind::Pet, true);
-    service
-        .store()
-        .seed_pet_warning(
-            user(8),
-            guild(TEST_GUILD_ID),
-            PetWarning {
-                warning_at: NOW + 600,
-                pet_name: "Alpaca".to_owned(),
-            },
-        )
-        .unwrap();
-
-    let report = service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert!(report.failures.is_empty());
-    let task = service
-        .task(task_key(8, TEST_GUILD_ID, ReminderKind::Pet))
-        .expect("pet warning recovered");
-    assert_eq!(task.due_at, NOW + 600);
-    assert_eq!(
-        task.message,
-        "🦙 **Alpaca** is getting hungry! Check `/pet status` and feed it before it starves."
+    set_last_dig(&fixture, NOW.into());
+    assert!(fixture.service.reschedule_all(&[GUILD], NOW).is_empty());
+    assert!(
+        fixture
+            .due_at(key(PLAYER, GUILD, ReminderKind::Dig))
+            .is_some()
     );
 }
 
 #[test]
-fn test_arming_cooldown_respects_disabled_preference() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 8, TEST_GUILD_ID, ReminderKind::Pet, false);
-    service
-        .store()
-        .seed_pet_warning(
-            user(8),
-            guild(TEST_GUILD_ID),
-            PetWarning {
-                warning_at: NOW + 600,
-                pet_name: "Alpaca".to_owned(),
-            },
-        )
-        .unwrap();
-    service
-        .store()
-        .seed_reminder_timestamps(
-            user(8),
-            guild(TEST_GUILD_ID),
-            ReminderTimestamps {
-                last_wheel_spin: Some(NOW),
-                last_trivia_session: Some(NOW),
-            },
-        )
-        .unwrap();
-    service
-        .store()
-        .seed_dig_ready_at(user(8), guild(TEST_GUILD_ID), Some(NOW + 600))
-        .unwrap();
-    for kind in [
-        ReminderKind::Wheel,
-        ReminderKind::Trivia,
-        ReminderKind::Dig,
-        ReminderKind::Pet,
+fn an_unreadable_pet_only_costs_its_owner_a_reminder() {
+    let mut fixture = Fixture::new();
+    for user_id in [PLAYER, OTHER_PLAYER] {
+        fixture.start_cooldowns(user_id, GUILD, NOW);
+        fixture.enable(key(user_id, GUILD, ReminderKind::Pet));
+    }
+    fixture.execute(
+        "UPDATE pets SET last_fed_at='not a timestamp' WHERE discord_id=?1",
+        [PLAYER.0],
+    );
+    let failures = fixture.service.reschedule_all(&[GUILD], NOW);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(fixture.due_at(key(PLAYER, GUILD, ReminderKind::Pet)), None);
+    assert!(
+        fixture
+            .due_at(key(OTHER_PLAYER, GUILD, ReminderKind::Pet))
+            .is_some()
+    );
+}
+
+#[test]
+fn a_transfer_keeps_deadlines_and_prefers_reminders_already_armed() {
+    let mut fixture = Fixture::new();
+    let new_account = UserId(3);
+    let wheel = key(PLAYER, GUILD, ReminderKind::Wheel);
+    let trivia = key(PLAYER, GUILD, ReminderKind::Trivia);
+    let bystander = key(OTHER_PLAYER, GUILD, ReminderKind::Trivia);
+    for key in [wheel, trivia, bystander] {
+        fixture.start_cooldowns(key.user_id, GUILD, NOW);
+        fixture.enable(key);
+        fixture.rearm(key, NOW);
+    }
+    let wheel_due = fixture.due_at(wheel);
+    let new_wheel = ReminderTaskKey {
+        user_id: new_account,
+        ..wheel
+    };
+    let new_trivia = ReminderTaskKey {
+        user_id: new_account,
+        ..trivia
+    };
+    fixture.start_cooldowns(new_account, GUILD, NOW + 60);
+    fixture.enable(new_trivia);
+    fixture.rearm(new_trivia, NOW + 60);
+
+    let changed = fixture.service.transfer_pending_tasks(PLAYER, new_account);
+
+    assert_eq!(
+        changed.into_iter().collect::<BTreeSet<_>>(),
+        [wheel, new_wheel, trivia, new_trivia].into()
+    );
+    assert_eq!(fixture.due_at(new_wheel), wheel_due);
+    assert_eq!(fixture.due_at(new_trivia), Some(NOW + 60 + TRIVIA_COOLDOWN));
+    assert_eq!(
+        fixture
+            .service
+            .tasks()
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        [new_wheel, new_trivia, bystander].into()
+    );
+}
+
+#[test]
+fn a_betting_delivery_names_the_match_and_reaches_the_guilds_subscribers() {
+    let fixture = Fixture::new();
+    for (user_id, guild_id) in [
+        (OTHER_PLAYER, GUILD),
+        (PLAYER, GUILD),
+        (PLAYER, OTHER_GUILD),
     ] {
-        set_store_preference(service.store(), 8, TEST_GUILD_ID, kind, false);
-        assert_eq!(
-            service
-                .arm_preference(user(8), Some(guild(TEST_GUILD_ID)), kind)
-                .unwrap(),
-            None,
-            "{kind}"
-        );
-        assert!(service.tasks().is_empty(), "{kind}");
+        fixture.enable(key(user_id, guild_id, ReminderKind::Betting));
     }
-}
-
-#[test]
-fn test_recovering_elapsed_pet_warning_cancels_stale_generation() {
-    let mut service = fixture();
-    set_store_preference(service.store(), 8, TEST_GUILD_ID, ReminderKind::Pet, true);
-    service
-        .schedule_pet_reminder(
-            user(8),
-            Some(guild(TEST_GUILD_ID)),
-            NOW + 600,
-            "Alpaca",
-            Some(true),
-        )
-        .unwrap();
-    service
-        .store()
-        .seed_pet_warning(
-            user(8),
-            guild(TEST_GUILD_ID),
-            PetWarning {
-                warning_at: NOW,
-                pet_name: "Alpaca".to_owned(),
-            },
-        )
-        .unwrap();
-
-    let report = service.reschedule_all(&[Some(guild(TEST_GUILD_ID))]);
-    assert_eq!(report.cancelled.len(), 1);
-    assert!(
-        service
-            .task(task_key(8, TEST_GUILD_ID, ReminderKind::Pet))
-            .is_none()
+    let delivery = |guild_id, bet_lock_until| {
+        fixture
+            .service
+            .betting_delivery(guild_id, LobbyKind::LowSkill, 55, bet_lock_until, NOW)
+            .expect("betting delivery")
+    };
+    assert_eq!(
+        delivery(GUILD, NOW + 659),
+        ReminderDelivery {
+            recipients: vec![PLAYER, OTHER_PLAYER],
+            message: "A new 🧀 Whine & Cheese match (Match #55) has been shuffled! Betting is open for ~10 more minutes. Use `/bet` now!".to_owned(),
+        }
     );
-}
-
-#[test]
-fn pet_reminder_is_scheduled_only_when_enabled_and_still_ahead() {
-    let mut service = fixture();
-    let key = task_key(111, TEST_GUILD_ID, ReminderKind::Pet);
-
-    let disabled = service
-        .schedule_pet_reminder(
-            user(111),
-            Some(guild(TEST_GUILD_ID)),
-            NOW + 1_000,
-            "Blep",
-            Some(false),
-        )
-        .unwrap();
-    assert!(disabled.is_none());
-    assert!(service.task(key).is_none());
-
-    let past = service
-        .schedule_pet_reminder(
-            user(111),
-            Some(guild(TEST_GUILD_ID)),
-            NOW - 1,
-            "Blep",
-            Some(true),
-        )
-        .unwrap();
-    assert!(past.is_none());
-    assert!(service.task(key).is_none());
-
-    let armed = service
-        .schedule_pet_reminder(
-            user(111),
-            Some(guild(TEST_GUILD_ID)),
-            NOW + 1_000,
-            "Blep",
-            Some(true),
-        )
-        .unwrap()
-        .expect("armed pet reminder");
-    assert!(is_pending(&service, armed));
-    let task = service.task(key).expect("pet task");
-    assert!(
-        task.message.contains("**Blep** is getting hungry!"),
-        "{}",
-        task.message
-    );
+    assert!(delivery(GUILD, NOW - 1).message.contains("~0 more minutes"));
+    assert!(delivery(GuildId(702), NOW).recipients.is_empty());
 }

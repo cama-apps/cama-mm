@@ -1,0 +1,249 @@
+//! The RGBA image that charts and reports are drawn on.
+
+use cama_domain::pixel_font;
+use fontdue::Font;
+
+use crate::font_assets::{DejaVuFace, dejavu_font};
+use crate::png_codec::encode_rgba_png;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Rgba(pub [u8; 4]);
+
+impl Rgba {
+    pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
+        Self([red, green, blue, 0xff])
+    }
+
+    pub(crate) const fn with_alpha(self, alpha: u8) -> Self {
+        Self([self.0[0], self.0[1], self.0[2], alpha])
+    }
+}
+
+/// A DejaVu face at a pixel size. Without the font files, text is drawn in
+/// bitmap letters of about that size.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextStyle {
+    face: DejaVuFace,
+    size: f32,
+}
+
+impl TextStyle {
+    pub(crate) const fn regular(size: f32) -> Self {
+        Self {
+            face: DejaVuFace::Sans,
+            size,
+        }
+    }
+
+    pub(crate) const fn bold(size: f32) -> Self {
+        Self {
+            face: DejaVuFace::SansBold,
+            size,
+        }
+    }
+
+    pub(crate) fn width(self, text: &str) -> i32 {
+        match dejavu_font(self.face) {
+            Some(font) => text_width(font, text, self.size).ceil() as i32,
+            None => pixel_font::text_width(text, self.bitmap_scale()),
+        }
+    }
+
+    const fn bitmap_scale(self) -> i32 {
+        if self.size < 16.0 { 1 } else { 2 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Raster {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<u8>,
+}
+
+impl Raster {
+    pub(crate) fn new(width: usize, height: usize, color: Rgba) -> Self {
+        Self {
+            width,
+            height,
+            pixels: color.0.repeat(width * height),
+        }
+    }
+
+    /// Blend `color` over a pixel; points outside the image are ignored.
+    pub(crate) fn set_pixel(&mut self, x: i32, y: i32, color: Rgba) {
+        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
+            return;
+        };
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let offset = (y * self.width + x) * 4;
+        if color.0[3] == 0xff {
+            self.pixels[offset..offset + 4].copy_from_slice(&color.0);
+            return;
+        }
+        let alpha = u16::from(color.0[3]);
+        let inverse = 255_u16 - alpha;
+        for channel in 0..3 {
+            let blended = (u16::from(color.0[channel]) * alpha
+                + u16::from(self.pixels[offset + channel]) * inverse
+                + 127)
+                / 255;
+            self.pixels[offset + channel] = u8::try_from(blended).unwrap_or(255);
+        }
+        self.pixels[offset + 3] = 0xff;
+    }
+
+    /// Fill up to, but not including, `right` and `bottom`.
+    pub(crate) fn fill_rect(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: Rgba) {
+        for y in top.min(bottom)..top.max(bottom) {
+            for x in left.min(right)..left.max(right) {
+                self.set_pixel(x, y, color);
+            }
+        }
+    }
+
+    /// Outline a rectangle that includes `right` and `bottom`; extra `width`
+    /// grows outwards.
+    pub(crate) fn outline_rect(
+        &mut self,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        color: Rgba,
+        width: i32,
+    ) {
+        for offset in 0..width {
+            self.line(
+                (left - offset, top - offset),
+                (right + offset, top - offset),
+                color,
+                1,
+            );
+            self.line((right + offset, top), (right + offset, bottom), color, 1);
+            self.line((right, bottom + offset), (left, bottom + offset), color, 1);
+            self.line((left - offset, bottom), (left - offset, top), color, 1);
+        }
+    }
+
+    pub(crate) fn line(&mut self, start: (i32, i32), end: (i32, i32), color: Rgba, width: i32) {
+        let (mut x0, mut y0) = start;
+        let (x1, y1) = end;
+        let dx = (x1 - x0).abs();
+        let step_x = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let step_y = if y0 < y1 { 1 } else { -1 };
+        let mut error = dx + dy;
+        let radius = width.saturating_sub(1) / 2;
+        loop {
+            for offset_y in -radius..=radius {
+                for offset_x in -radius..=radius {
+                    self.set_pixel(x0 + offset_x, y0 + offset_y, color);
+                }
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let twice_error = error * 2;
+            if twice_error >= dy {
+                error += dy;
+                x0 += step_x;
+            }
+            if twice_error <= dx {
+                error += dx;
+                y0 += step_y;
+            }
+        }
+    }
+
+    pub(crate) fn circle(&mut self, center: (i32, i32), radius: i32, color: Rgba) {
+        let squared = radius * radius;
+        for y in -radius..=radius {
+            for x in -radius..=radius {
+                if x * x + y * y <= squared {
+                    self.set_pixel(center.0 + x, center.1 + y, color);
+                }
+            }
+        }
+    }
+
+    /// Draw `text` with its top-left corner at `x`, `y`.
+    pub(crate) fn styled_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        color: Rgba,
+        style: TextStyle,
+    ) {
+        let Some(font) = dejavu_font(style.face) else {
+            return self.bitmap_text(x, y, text, color, style.bitmap_scale());
+        };
+        rasterize_text(font, text, style.size, (x as f32, y), |x, y, coverage| {
+            let alpha = u16::from(coverage) * u16::from(color.0[3]) / 255;
+            self.set_pixel(x, y, color.with_alpha(alpha as u8));
+        });
+    }
+
+    /// Draw `text` in bitmap letters.
+    pub(crate) fn bitmap_text(&mut self, x: i32, y: i32, text: &str, color: Rgba, scale: i32) {
+        for (left, top) in pixel_font::cells(text, x, y, scale) {
+            self.fill_rect(left, top, left + scale, top + scale, color);
+        }
+    }
+
+    pub(crate) fn encode_png(&self) -> Vec<u8> {
+        encode_rgba_png(self.width, self.height, &self.pixels)
+    }
+}
+
+/// How far `text` reaches, with kerning.
+pub(crate) fn text_width(font: &Font, text: &str, size: f32) -> f32 {
+    let mut width = 0.0;
+    let mut previous = None;
+    for character in text.chars() {
+        width += kerning(font, previous, character, size);
+        width += font.metrics(character, size).advance_width;
+        previous = Some(character);
+    }
+    width
+}
+
+/// Call `draw(x, y, coverage)` for every pixel that `text` touches when its
+/// top-left corner is at `origin`.
+pub(crate) fn rasterize_text(
+    font: &Font,
+    text: &str,
+    size: f32,
+    origin: (f32, i32),
+    mut draw: impl FnMut(i32, i32, u8),
+) {
+    let ascent = font
+        .horizontal_line_metrics(size)
+        .map_or(size, |metrics| metrics.ascent);
+    let baseline = (origin.1 as f32 + ascent).round() as i32;
+    let mut pen_x = origin.0;
+    let mut previous = None;
+    for character in text.chars() {
+        pen_x += kerning(font, previous, character, size);
+        let (metrics, bitmap) = font.rasterize(character, size);
+        let left = pen_x.round() as i32 + metrics.xmin;
+        let top = baseline - metrics.ymin - metrics.height as i32;
+        for (index, coverage) in bitmap.into_iter().enumerate() {
+            if coverage > 0 {
+                let (row, column) = (index / metrics.width, index % metrics.width);
+                draw(left + column as i32, top + row as i32, coverage);
+            }
+        }
+        pen_x += metrics.advance_width;
+        previous = Some(character);
+    }
+}
+
+fn kerning(font: &Font, previous: Option<char>, character: char, size: f32) -> f32 {
+    previous
+        .and_then(|previous| font.horizontal_kern(previous, character, size))
+        .unwrap_or_default()
+}

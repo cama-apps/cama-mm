@@ -1,15 +1,12 @@
-#[path = "../src/player_mmr_fallback.rs"]
-mod player_mmr_fallback;
-
 use std::convert::Infallible;
 
-use cama_domain::openskill::CamaOpenSkillSystem;
-use cama_domain::rating::CamaRatingSystem;
-use player_mmr_fallback::{
+use cama_app::player_mmr_fallback::{
     MmrRegistrationRepository, OPENSKILL_ALGORITHM_VERSION, OpenDotaMmrValue, OpenDotaPlayerData,
     OpenDotaRegistrationPort, RegisterPlayerError, RegisterPlayerInput, RegistrationSeed,
     estimate_immortal_mmr, get_player_mmr_from_data, register_player,
 };
+use cama_domain::openskill::CamaOpenSkillSystem;
+use cama_domain::rating::CamaRatingSystem;
 
 const TEST_GUILD_ID: i64 = 12_345;
 

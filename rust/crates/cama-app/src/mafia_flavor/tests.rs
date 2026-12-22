@@ -1,5 +1,5 @@
 use super::*;
-use crate::mafia_service::{GameStatus, Phase};
+use crate::mafia_service::Phase;
 
 fn game(twist: Option<Twist>) -> Game {
     Game {
@@ -12,7 +12,6 @@ fn game(twist: Option<Twist>) -> Game {
         day_number: 1,
         winner: None,
         entry_fee: 8,
-        status: GameStatus::Active,
     }
 }
 

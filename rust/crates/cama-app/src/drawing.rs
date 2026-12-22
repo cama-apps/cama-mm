@@ -13,9 +13,9 @@ use std::io::Cursor;
 
 use cama_domain::formatting::format_grouped_unsigned;
 use chrono::{TimeZone, Utc};
-use fontdue::Font;
 
-use crate::font_assets::{DejaVuFace, dejavu_font};
+pub use crate::raster::Rgba;
+use crate::raster::{Raster, TextStyle};
 
 pub const DISCORD_BG: Rgba = Rgba::rgb(0x36, 0x39, 0x3f);
 pub const DISCORD_DARKER: Rgba = Rgba::rgb(0x2f, 0x31, 0x36);
@@ -44,112 +44,7 @@ const Y_LABEL_MAGNITUDES: [i32; 16] = [
 ];
 const GAMBA_LEGEND_TYPE_MARKER_RADIUS: i32 = 5;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Rgba(pub [u8; 4]);
-
-impl Rgba {
-    pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
-        Self([red, green, blue, 0xff])
-    }
-
-    const fn with_alpha(self, alpha: u8) -> Self {
-        Self([self.0[0], self.0[1], self.0[2], alpha])
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Raster {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-}
-
 impl Raster {
-    fn new(width: usize, height: usize, color: Rgba) -> Self {
-        let mut pixels = vec![0_u8; width.saturating_mul(height).saturating_mul(4)];
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&color.0);
-        }
-        Self {
-            width,
-            height,
-            pixels,
-        }
-    }
-
-    fn set_pixel(&mut self, x: i32, y: i32, color: Rgba) {
-        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
-            return;
-        };
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let offset = (y * self.width + x) * 4;
-        if color.0[3] == 0xff {
-            self.pixels[offset..offset + 4].copy_from_slice(&color.0);
-            return;
-        }
-        let alpha = u16::from(color.0[3]);
-        let inverse = 255_u16 - alpha;
-        for channel in 0..3 {
-            let blended = (u16::from(color.0[channel]) * alpha
-                + u16::from(self.pixels[offset + channel]) * inverse
-                + 127)
-                / 255;
-            self.pixels[offset + channel] = u8::try_from(blended).unwrap_or(255);
-        }
-        self.pixels[offset + 3] = 0xff;
-    }
-
-    fn fill_rect(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: Rgba) {
-        for y in top.min(bottom)..top.max(bottom) {
-            for x in left.min(right)..left.max(right) {
-                self.set_pixel(x, y, color);
-            }
-        }
-    }
-
-    fn line(&mut self, start: (i32, i32), end: (i32, i32), color: Rgba, width: i32) {
-        let (mut x0, mut y0) = start;
-        let (x1, y1) = end;
-        let dx = (x1 - x0).abs();
-        let step_x = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let step_y = if y0 < y1 { 1 } else { -1 };
-        let mut error = dx + dy;
-        let radius = width.saturating_sub(1) / 2;
-        loop {
-            for offset_y in -radius..=radius {
-                for offset_x in -radius..=radius {
-                    self.set_pixel(x0 + offset_x, y0 + offset_y, color);
-                }
-            }
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let twice_error = error * 2;
-            if twice_error >= dy {
-                error += dy;
-                x0 += step_x;
-            }
-            if twice_error <= dx {
-                error += dx;
-                y0 += step_y;
-            }
-        }
-    }
-
-    fn circle(&mut self, center: (i32, i32), radius: i32, color: Rgba) {
-        let squared = radius * radius;
-        for y in -radius..=radius {
-            for x in -radius..=radius {
-                if x * x + y * y <= squared {
-                    self.set_pixel(center.0 + x, center.1 + y, color);
-                }
-            }
-        }
-    }
-
     fn polygon(&mut self, points: &[(i32, i32)], color: Rgba) {
         if points.len() < 3 {
             return;
@@ -183,120 +78,12 @@ impl Raster {
         }
     }
 
-    fn draw_glyph(&mut self, x: i32, y: i32, character: char, color: Rgba, scale: i32) {
-        for (row, bits) in glyph(character).into_iter().enumerate() {
-            for column in 0..5_u8 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let pixel_x = x + i32::from(column) * scale;
-                let pixel_y = y + i32::try_from(row).unwrap_or(0) * scale;
-                self.fill_rect(pixel_x, pixel_y, pixel_x + scale, pixel_y + scale, color);
-            }
-        }
-    }
-
-    fn draw_glyph_case_sensitive(
-        &mut self,
-        x: i32,
-        y: i32,
-        character: char,
-        color: Rgba,
-        scale: i32,
-    ) {
-        for (row, bits) in case_sensitive_glyph(character).into_iter().enumerate() {
-            for column in 0..5_u8 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let pixel_x = x + i32::from(column) * scale;
-                let pixel_y = y + i32::try_from(row).unwrap_or(0) * scale;
-                self.fill_rect(pixel_x, pixel_y, pixel_x + scale, pixel_y + scale, color);
-            }
-        }
-    }
-
     fn text(&mut self, x: i32, y: i32, text: &str, color: Rgba, scale: i32) {
-        if let Some(font) = drawing_font() {
-            self.truetype_text(x, y, text, color, font_pixel_size(scale), font);
-            return;
-        }
-        let mut cursor = x;
-        for character in text.chars() {
-            self.draw_glyph(cursor, y, character, color, scale);
-            cursor += 6 * scale;
-        }
-    }
-
-    fn text_case_sensitive(&mut self, x: i32, y: i32, text: &str, color: Rgba, scale: i32) {
-        if let Some(font) = drawing_font() {
-            self.truetype_text(x, y, text, color, font_pixel_size(scale), font);
-            return;
-        }
-        let mut cursor = x;
-        for character in text.chars() {
-            self.draw_glyph_case_sensitive(cursor, y, character, color, scale);
-            cursor += 6 * scale;
-        }
+        self.styled_text(x, y, text, color, chart_text(scale));
     }
 
     fn text_width(text: &str, scale: i32) -> i32 {
-        if let Some(font) = drawing_font() {
-            return truetype_text_width(text, font_pixel_size(scale), font);
-        }
-        text.chars()
-            .count()
-            .try_into()
-            .unwrap_or(i32::MAX)
-            .saturating_mul(6)
-            .saturating_mul(scale.max(0))
-    }
-
-    fn truetype_text(
-        &mut self,
-        x: i32,
-        y: i32,
-        text: &str,
-        color: Rgba,
-        pixel_size: f32,
-        font: &Font,
-    ) {
-        let ascent = font
-            .horizontal_line_metrics(pixel_size)
-            .map_or(pixel_size, |metrics| metrics.ascent);
-        let baseline = y as f32 + ascent;
-        let mut pen_x = x as f32;
-        let mut previous = None;
-        for character in text.chars() {
-            if let Some(previous) = previous {
-                pen_x += font
-                    .horizontal_kern(previous, character, pixel_size)
-                    .unwrap_or_default();
-            }
-            let (metrics, bitmap) = font.rasterize(character, pixel_size);
-            let origin_x = pen_x.round() as i32 + metrics.xmin;
-            let origin_y = baseline.round() as i32
-                - metrics.ymin
-                - i32::try_from(metrics.height).unwrap_or_default();
-            for glyph_y in 0..metrics.height {
-                for glyph_x in 0..metrics.width {
-                    let alpha = bitmap[glyph_y * metrics.width + glyph_x];
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let alpha =
-                        u8::try_from(u16::from(alpha) * u16::from(color.0[3]) / u16::from(u8::MAX))
-                            .unwrap_or(u8::MAX);
-                    self.set_pixel(
-                        origin_x + i32::try_from(glyph_x).unwrap_or_default(),
-                        origin_y + i32::try_from(glyph_y).unwrap_or_default(),
-                        Rgba([color.0[0], color.0[1], color.0[2], alpha]),
-                    );
-                }
-            }
-            pen_x += metrics.advance_width;
-            previous = Some(character);
-        }
+        chart_text(scale).width(text)
     }
 
     fn circle_with_outline(&mut self, center: (i32, i32), radius: i32, fill: Rgba, outline: Rgba) {
@@ -411,120 +198,8 @@ impl Raster {
     }
 }
 
-fn drawing_font() -> Option<&'static Font> {
-    dejavu_font(DejaVuFace::Sans)
-}
-
-fn font_pixel_size(scale: i32) -> f32 {
-    if scale <= 1 { 14.0 } else { 20.0 }
-}
-
-fn truetype_text_width(text: &str, pixel_size: f32, font: &Font) -> i32 {
-    let mut width = 0.0_f32;
-    let mut previous = None;
-    for character in text.chars() {
-        if let Some(previous) = previous {
-            width += font
-                .horizontal_kern(previous, character, pixel_size)
-                .unwrap_or_default();
-        }
-        width += font.metrics(character, pixel_size).advance_width;
-        previous = Some(character);
-    }
-    width.ceil() as i32
-}
-
-fn glyph(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [14, 17, 17, 31, 17, 17, 17],
-        'B' => [30, 17, 17, 30, 17, 17, 30],
-        'C' => [14, 17, 16, 16, 16, 17, 14],
-        'D' => [30, 17, 17, 17, 17, 17, 30],
-        'E' => [31, 16, 16, 30, 16, 16, 31],
-        'F' => [31, 16, 16, 30, 16, 16, 16],
-        'G' => [14, 17, 16, 23, 17, 17, 15],
-        'H' => [17, 17, 17, 31, 17, 17, 17],
-        'I' => [31, 4, 4, 4, 4, 4, 31],
-        'J' => [7, 2, 2, 2, 18, 18, 12],
-        'K' => [17, 18, 20, 24, 20, 18, 17],
-        'L' => [16, 16, 16, 16, 16, 16, 31],
-        'M' => [17, 27, 21, 21, 17, 17, 17],
-        'N' => [17, 25, 21, 19, 17, 17, 17],
-        'O' => [14, 17, 17, 17, 17, 17, 14],
-        'P' => [30, 17, 17, 30, 16, 16, 16],
-        'Q' => [14, 17, 17, 17, 21, 18, 13],
-        'R' => [30, 17, 17, 30, 20, 18, 17],
-        'S' => [15, 16, 16, 14, 1, 1, 30],
-        'T' => [31, 4, 4, 4, 4, 4, 4],
-        'U' => [17, 17, 17, 17, 17, 17, 14],
-        'V' => [17, 17, 17, 17, 17, 10, 4],
-        'W' => [17, 17, 17, 21, 21, 21, 10],
-        'X' => [17, 17, 10, 4, 10, 17, 17],
-        'Y' => [17, 17, 10, 4, 4, 4, 4],
-        'Z' => [31, 1, 2, 4, 8, 16, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14],
-        '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31],
-        '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2],
-        '5' => [31, 16, 16, 30, 1, 1, 30],
-        '6' => [14, 16, 16, 30, 17, 17, 14],
-        '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14],
-        '9' => [14, 17, 17, 15, 1, 1, 14],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
-        '+' => [0, 4, 4, 31, 4, 4, 0],
-        '=' => [0, 31, 0, 31, 0, 0, 0],
-        '.' => [0, 0, 0, 0, 0, 12, 12],
-        ',' => [0, 0, 0, 0, 0, 4, 8],
-        ':' => [0, 12, 12, 0, 12, 12, 0],
-        '|' => [4, 4, 4, 4, 4, 4, 4],
-        '%' => [25, 25, 2, 4, 8, 19, 19],
-        '/' => [1, 2, 2, 4, 8, 8, 16],
-        '(' => [2, 4, 8, 8, 8, 4, 2],
-        ')' => [8, 4, 2, 2, 2, 4, 8],
-        '#' => [10, 31, 10, 10, 31, 10, 0],
-        '\'' => [4, 4, 2, 0, 0, 0, 0],
-        '?' => [14, 17, 1, 2, 4, 0, 4],
-        '·' => [0, 0, 0, 4, 0, 0, 0],
-        'μ' => [0, 0, 17, 17, 17, 27, 21],
-        'σ' => [0, 0, 14, 17, 17, 17, 14],
-        '—' => [0, 0, 0, 31, 0, 0, 0],
-        ' ' => [0; 7],
-        _ => [14, 17, 1, 2, 4, 0, 4],
-    }
-}
-
-fn case_sensitive_glyph(character: char) -> [u8; 7] {
-    match character {
-        'a' => [0, 0, 14, 1, 15, 17, 15],
-        'b' => [16, 16, 30, 17, 17, 17, 30],
-        'c' => [0, 0, 14, 17, 16, 17, 14],
-        'd' => [1, 1, 15, 17, 17, 17, 15],
-        'e' => [0, 0, 14, 17, 31, 16, 14],
-        'f' => [6, 9, 8, 28, 8, 8, 8],
-        'g' => [0, 0, 15, 17, 15, 1, 14],
-        'h' => [16, 16, 30, 17, 17, 17, 17],
-        'i' => [4, 0, 12, 4, 4, 4, 14],
-        'j' => [2, 0, 6, 2, 2, 18, 12],
-        'k' => [16, 16, 18, 20, 24, 20, 18],
-        'l' => [12, 4, 4, 4, 4, 4, 14],
-        'm' => [0, 0, 26, 21, 21, 21, 21],
-        'n' => [0, 0, 30, 17, 17, 17, 17],
-        'o' => [0, 0, 14, 17, 17, 17, 14],
-        'p' => [0, 0, 30, 17, 30, 16, 16],
-        'q' => [0, 0, 15, 17, 15, 1, 1],
-        'r' => [0, 0, 22, 25, 16, 16, 16],
-        's' => [0, 0, 15, 16, 14, 1, 30],
-        't' => [8, 8, 28, 8, 8, 9, 6],
-        'u' => [0, 0, 17, 17, 17, 19, 13],
-        'v' => [0, 0, 17, 17, 17, 10, 4],
-        'w' => [0, 0, 17, 17, 21, 21, 10],
-        'x' => [0, 0, 17, 10, 4, 10, 17],
-        'y' => [0, 0, 17, 17, 15, 1, 14],
-        'z' => [0, 0, 31, 2, 4, 8, 31],
-        _ => glyph(character),
-    }
+fn chart_text(scale: i32) -> TextStyle {
+    TextStyle::regular(if scale <= 1 { 14.0 } else { 20.0 })
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -2090,7 +1765,7 @@ pub fn draw_gamba_chart(
     stats: GambaStats,
 ) -> Cursor<Vec<u8>> {
     let mut raster = Raster::new(700, 400, DISCORD_BG);
-    raster.text_case_sensitive(
+    raster.text(
         60,
         12,
         &format!("{username}'s Gamba Journey"),
@@ -2102,7 +1777,7 @@ pub fn draw_gamba_chart(
     } else {
         format!("Degen Score {degen_score}  ·  {degen_title}")
     };
-    raster.text_case_sensitive(60, 40, &subtitle, DISCORD_GREY, 2);
+    raster.text(60, 40, &subtitle, DISCORD_GREY, 2);
     if series.is_empty() {
         let message = "No betting history";
         raster.text(
@@ -3352,11 +3027,7 @@ fn inverse_normal_cdf(probability: f64) -> f64 {
 }
 
 fn render(raster: Raster) -> Cursor<Vec<u8>> {
-    Cursor::new(crate::png_encoder::encode_rgba_png(
-        raster.width,
-        raster.height,
-        &raster.pixels,
-    ))
+    Cursor::new(raster.encode_png())
 }
 
 #[cfg(test)]

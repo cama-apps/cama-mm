@@ -8,9 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
+    ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
 };
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::rating::cap_glicko_rd;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -67,6 +70,15 @@ pub enum DuelTrial {
 }
 
 impl DuelTrial {
+    /// The name shown to players.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TrialByCombat => "Trial by Combat",
+            Self::TrialOfFive => "Trial of Five",
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -194,14 +206,6 @@ impl DuelChallengeRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -212,11 +216,7 @@ impl DuelChallengeRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<DuelChallenge>, DuelRepositoryError> {
         let connection = self.connection()?;
-        find_challenge(
-            &connection,
-            challenge_id,
-            Self::normalize_guild_id(guild_id),
-        )
+        find_challenge(&connection, challenge_id, normalize_guild_id(guild_id))
     }
 
     pub fn get_pending_for_recipient(
@@ -232,7 +232,7 @@ impl DuelChallengeRepository {
                    AND message_id IS NOT NULL
                  ORDER BY created_at DESC, challenge_id DESC
                  LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), recipient_id],
+                params![normalize_guild_id(guild_id), recipient_id],
                 row_to_challenge,
             )
             .optional()
@@ -251,10 +251,7 @@ impl DuelChallengeRepository {
              ORDER BY created_at DESC, challenge_id DESC",
         )?;
         Ok(statement
-            .query_map(
-                params![Self::normalize_guild_id(guild_id)],
-                row_to_challenge,
-            )?
+            .query_map(params![normalize_guild_id(guild_id)], row_to_challenge)?
             .collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -303,7 +300,7 @@ impl DuelChallengeRepository {
             ));
         }
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let upfront_cost = wager + DUEL_ISSUANCE_FEE;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -414,19 +411,17 @@ impl DuelChallengeRepository {
             "{{\"wager\": {wager}, \"issuance_fee\": {DUEL_ISSUANCE_FEE}, \
              \"total_debit\": {upfront_cost}, \"recipient_id\": {recipient_id}}}"
         );
-        set_ledger_context(
-            &transaction,
-            Some(actor_id),
-            challenge_id,
-            "challenger_escrow",
-            &metadata,
-        )?;
+        LedgerContext::new("duel_challenge", "challenger_escrow")
+            .actor(actor_id)
+            .related("duel_challenge", challenge_id)
+            .metadata(&metadata)
+            .set(&transaction)?;
         let debit = transaction.execute(
             "UPDATE players SET jopacoin_balance = jopacoin_balance - ?1
              WHERE discord_id = ?2 AND guild_id = ?3 AND jopacoin_balance >= ?1",
             params![upfront_cost, challenger_id, guild_id],
         );
-        let clear = clear_ledger_context(&transaction);
+        let clear = ledger::clear(&transaction);
         let changed = match debit {
             Ok(changed) => {
                 clear?;
@@ -456,7 +451,7 @@ impl DuelChallengeRepository {
         guild_id: Option<i64>,
         message_id: i64,
     ) -> Result<DuelChallenge, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -484,7 +479,7 @@ impl DuelChallengeRepository {
         now: i64,
         actor_id: i64,
     ) -> Result<DuelChallenge, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = transaction
@@ -547,7 +542,7 @@ impl DuelChallengeRepository {
         now: i64,
         actor_id: i64,
     ) -> Result<DuelChallenge, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = find_challenge(&transaction, challenge_id, guild_id)?
@@ -655,7 +650,7 @@ impl DuelChallengeRepository {
         now: i64,
         actor_id: i64,
     ) -> Result<DuelChallenge, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = find_challenge(&transaction, challenge_id, guild_id)?
@@ -734,7 +729,7 @@ impl DuelChallengeRepository {
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<DuelChallenge, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = transaction
@@ -817,7 +812,7 @@ impl DuelChallengeRepository {
         actor_id: i64,
         policy: &ProfitDeductionPolicy<'_>,
     ) -> Result<DuelResolution, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = find_challenge(&transaction, challenge_id, guild_id)?
@@ -857,12 +852,8 @@ impl DuelChallengeRepository {
                 winner_id,
                 challenge.wager,
                 policy,
-                &DeductionLedgerContext {
-                    source: "duel_challenge",
-                    related_type: Some("duel_challenge"),
-                    related_id: Some(challenge_id),
-                    reason: "duel winnings",
-                },
+                &LedgerContext::new("duel_challenge", "duel winnings")
+                    .related("duel_challenge", challenge_id),
             )?
             .ok_or(DuelRepositoryError::Invalid(
                 "A duel participant balance could not be updated.",
@@ -945,7 +936,7 @@ impl DuelChallengeRepository {
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<Option<DuelDueResult>, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = transaction
@@ -1009,7 +1000,7 @@ impl DuelChallengeRepository {
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<Option<DuelDueResult>, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = transaction
@@ -1069,7 +1060,7 @@ impl DuelChallengeRepository {
         now: i64,
         retry_at: i64,
     ) -> Result<Option<DuelDueResult>, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let challenge = transaction
@@ -1123,7 +1114,7 @@ impl DuelChallengeRepository {
         guild_id: Option<i64>,
         expected_next_reminder_at: i64,
     ) -> Result<bool, DuelRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -1147,7 +1138,7 @@ impl DuelChallengeRepository {
         if !matches!(expected_status, DuelStatus::Pending | DuelStatus::Accepted) {
             return Ok(false);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -1302,13 +1293,11 @@ fn update_player_balance(
     connection: &Connection,
     update: BalanceUpdate<'_>,
 ) -> Result<(), DuelRepositoryError> {
-    set_ledger_context(
-        connection,
-        update.actor_id,
-        update.challenge.challenge_id,
-        update.reason,
-        update.metadata,
-    )?;
+    LedgerContext::new("duel_challenge", update.reason)
+        .actor(update.actor_id)
+        .related("duel_challenge", update.challenge.challenge_id)
+        .metadata(update.metadata)
+        .set(connection)?;
     let result = if update.require_nonnegative {
         connection.execute(
             "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
@@ -1323,7 +1312,7 @@ fn update_player_balance(
             params![update.delta, update.player_id, update.guild_id],
         )
     };
-    let clear = clear_ledger_context(connection);
+    let clear = ledger::clear(connection);
     let changed = match result {
         Ok(changed) => {
             clear?;
@@ -1353,37 +1342,13 @@ fn collect_issuance_fee(
     transaction: &rusqlite::Transaction<'_>,
     challenge: &DuelChallenge,
 ) -> rusqlite::Result<()> {
-    set_ledger_context(
-        transaction,
-        Some(challenge.challenger_id),
-        challenge.challenge_id,
-        "duel issuance fee",
-        "{}",
-    )?;
-    cama_db_core::credit_nonprofit(transaction, challenge.guild_id, challenge.issuance_fee)?;
-    clear_ledger_context(transaction)
-}
-
-fn set_ledger_context(
-    connection: &Connection,
-    actor_id: Option<i64>,
-    challenge_id: i64,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'duel_challenge', ?1, 'duel_challenge', ?2, ?3, ?4)",
-        params![actor_id, challenge_id.to_string(), reason, metadata],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
+    LedgerContext::new("duel_challenge", "duel issuance fee")
+        .actor(challenge.challenger_id)
+        .related("duel_challenge", challenge.challenge_id)
+        .metadata("{}")
+        .set(transaction)?;
+    balances::credit_nonprofit(transaction, challenge.guild_id, challenge.issuance_fee)?;
+    ledger::clear(transaction)
 }
 
 #[cfg(test)]

@@ -4,8 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordGuildMemberSnapshot, DiscordMessageReceipt,
-    DiscordMessageSnapshot, DiscordUserSnapshot,
+    DiscordGuildMemberSnapshot, DiscordMessageReceipt, DiscordMessageSnapshot, DiscordUserSnapshot,
 };
 use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 use crate::push_notification_provider::{PushNotificationRegistrationProvider, PushPublisher};
@@ -456,15 +455,6 @@ impl DiscordTransport for RecordingTransport {
         Ok(())
     }
 
-    async fn add_thread_member(&self, thread_id: u64, member_id: u64) -> Result<(), String> {
-        let mut state = self.state.lock().expect("transport state");
-        if state.archived_threads.contains(&thread_id) {
-            return Err("cannot add a member to an archived thread".to_owned());
-        }
-        state.thread_members.push((thread_id, member_id));
-        Ok(())
-    }
-
     async fn pin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
         Ok(())
     }
@@ -865,7 +855,7 @@ fn registry_for(provider: &LobbyRegistrationProvider) -> Registry {
 fn lobby_option(kind: LobbyKind) -> InteractionOption {
     InteractionOption {
         name: "lobby".to_owned(),
-        value: InteractionValue::String(lobby_kind_value(kind).to_owned()),
+        value: InteractionValue::String(kind.as_str().to_owned()),
     }
 }
 
@@ -1118,7 +1108,10 @@ async fn slash_join_posts_the_same_thread_line_as_a_button_join() {
     assert_eq!(sent.len(), messages_before_join + 1);
     let join_message = &sent[messages_before_join].message;
     assert_eq!(join_message.response.content, "✅ Joiner joined. <@20>");
-    assert_eq!(join_message.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        join_message.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     assert!(
         transport
             .state
@@ -1175,8 +1168,8 @@ async fn join_during_an_archived_thread_spell_still_subscribes_the_joiner() {
         "the joiner's announcement must reach the archived thread exactly once"
     );
     assert_eq!(
-        join_lines[0].message.allowed_mentions,
-        DiscordAllowedMentions::None
+        join_lines[0].message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     let state = transport.state.lock().expect("transport state");
     assert!(
@@ -1488,13 +1481,13 @@ async fn join_button_routes_are_kind_scoped_dual_seat_persistent_and_mention_saf
     );
     for sent in transport.sent_messages() {
         if sent.message.response.content.contains("<@") {
-            match sent.message.allowed_mentions {
-                DiscordAllowedMentions::Users(ref users) => {
+            match sent.message.response.allowed_mentions {
+                InteractionAllowedMentions::Users(ref users) => {
                     assert!(!users.is_empty());
                     assert!(users.iter().all(|user_id| [10, 20].contains(user_id)));
                 }
-                DiscordAllowedMentions::None => {}
-                DiscordAllowedMentions::Default => {
+                InteractionAllowedMentions::None => {}
+                InteractionAllowedMentions::Default => {
                     panic!(
                         "message containing a user tag must carry an explicit user allowlist or suppress mentions entirely"
                     );
@@ -1560,7 +1553,8 @@ async fn raw_jopacoin_subscribes_the_thread_then_invokes_the_shared_neon_observe
     assert!(sent.iter().any(|sent| {
         sent.message.response.content
             == format!("{JOPACOIN_EMOTE} Fetched Spectator is here for the gamba! <@20>")
-            && sent.message.allowed_mentions == DiscordAllowedMentions::Users(BTreeSet::from([20]))
+            && sent.message.response.allowed_mentions
+                == InteractionAllowedMentions::Users(BTreeSet::from([20]))
     }));
 
     provider
@@ -1697,7 +1691,7 @@ fn low_priority_queue_ban_tracks_assignment_across_both_lobbies() {
     }
     repository.set_low_priority(&assignment).unwrap();
     let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
-    let now = unix_time_now() as i64;
+    let now = unix_now_precise() as i64;
     assert!(moderation.any_suspended(&players, scope, now).unwrap());
     repository
         .clear_low_priority(10, Some(42), 900, None)
@@ -1785,7 +1779,7 @@ async fn suspension_and_first_day_of_low_priority_block_private_joins() {
         vec![lobby_option(LobbyKind::Open)],
     )
     .await;
-    let now = unix_time_now() as i64;
+    let now = unix_now_precise() as i64;
     ModerationService::new(ModerationRepository::new(database.path()))
         .create_suspension(CreateSuspension {
             discord_id: 20,
@@ -1993,7 +1987,7 @@ async fn inferred_creator_reset_runs_cleanup_and_clears_the_existing_schema_row(
     assert_eq!(captured.deferred, [true]);
     assert!(captured.followups.iter().any(|response| {
         response.ephemeral
-            && response.allowed_mentions == InteractionAllowedMentions::Default
+            && response.allowed_mentions == InteractionAllowedMentions::None
             && response.content.to_lowercase().contains("reset")
     }));
 }
@@ -2089,7 +2083,7 @@ async fn test_creator_who_left_lobby_can_no_longer_kick() {
             .handler
             .state
             .service
-            .try_leave_lobby(
+            .leave_lobby(
                 AppUserId(7),
                 LobbyScope::new(AppGuildId(42), LobbyKind::Open),
             )
@@ -2145,8 +2139,8 @@ async fn test_creator_kick_audits_optional_reason_without_posting_it_publicly() 
     )
     .await;
 
-    let history = ModerationService::new(ModerationRepository::new(database.path()))
-        .history(Some(42), Some(20))
+    let history = ModerationRepository::new(database.path())
+        .history(Some(42), Some(20), 50, 0)
         .expect("moderation history");
     assert_eq!(history.len(), 1);
     assert_eq!(
@@ -2203,8 +2197,8 @@ async fn test_admin_kick_clears_both_lobbies_with_a_single_dm() {
                 .contains(&AppUserId(42))
         );
     }
-    let history = ModerationService::new(ModerationRepository::new(database.path()))
-        .history(Some(42), Some(42))
+    let history = ModerationRepository::new(database.path())
+        .history(Some(42), Some(42), 50, 0)
         .expect("moderation history");
     assert_eq!(history.len(), 2);
     assert_eq!(
@@ -2346,14 +2340,14 @@ async fn live_readycheck_reaches_quorum_once_with_explicit_user_allowlists() {
         sent.iter().any(|sent| {
             sent.channel_id == 9
                 && sent.message.response.content == announcement
-                && sent.message.allowed_mentions
-                    == DiscordAllowedMentions::Users(BTreeSet::from([10, 20]))
+                && sent.message.response.allowed_mentions
+                    == InteractionAllowedMentions::Users(BTreeSet::from([10, 20]))
         }),
         "the quorum announcement pings the confirmed players"
     );
     assert!(sent.iter().filter(|sent| sent.message.response.content.contains("<@")).all(
-        |sent| matches!(sent.message.allowed_mentions, DiscordAllowedMentions::Users(ref users) if !users.is_empty())
-            || sent.message.allowed_mentions == DiscordAllowedMentions::None
+        |sent| matches!(sent.message.response.allowed_mentions, InteractionAllowedMentions::Users(ref users) if !users.is_empty())
+            || sent.message.response.allowed_mentions == InteractionAllowedMentions::None
     ));
 }
 
@@ -2449,7 +2443,7 @@ async fn readycheck_explains_status_join_age_and_automatic_confirmations() {
         .load(scope.lobby_id(), Some(42))
         .expect("load lobby row")
         .expect("persisted lobby");
-    let now = unix_time_now();
+    let now = unix_now_precise();
     persisted.player_join_times = BTreeMap::from([
         (10, now - 3_605.0),
         (20, now - 1_205.0),
@@ -2589,7 +2583,7 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
 
     let removed = provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     assert_eq!(removed, 2);
@@ -2623,8 +2617,8 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
         "🧹 Removed (didn't confirm the last ready check): Away One (<@20>) Away Two (<@30>) — rejoin All You Can Feed with `/join`."
     );
     assert_eq!(
-        notice.message.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([20, 30]))
+        notice.message.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([20, 30]))
     );
     assert_eq!(
         provider
@@ -2652,7 +2646,7 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now() + 3_600.0)
+            .sweep_due_readychecks(unix_now_precise() + 3_600.0)
             .await,
         0,
         "one ready check sweeps once"
@@ -2676,8 +2670,9 @@ async fn readycheck_sweep_waits_for_the_response_deadline() {
         .handler
         .state
         .readychecks
-        .readycheck_created_at(LobbyScope::new(AppGuildId(42), LobbyKind::Open))
-        .expect("posted ready check");
+        .readycheck_generation(LobbyScope::new(AppGuildId(42), LobbyKind::Open))
+        .expect("posted ready check")
+        .created_at;
 
     assert_eq!(
         provider
@@ -2765,8 +2760,8 @@ async fn halfway_readycheck_reminder_pings_outstanding_members_once_in_the_origi
         "{content}"
     );
     assert_eq!(
-        reminder.message.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([20]))
+        reminder.message.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([20]))
     );
     let key = format!(
         "readycheck-reminder:{}:{}",
@@ -2803,9 +2798,10 @@ async fn halfway_readycheck_reminder_skips_confirmed_players_and_leavers() {
     assert!(state.readychecks.add_readycheck_reaction(
         scope,
         AppUserId(20),
-        Some(generation.message_id)
+        generation.message_id,
+        unix_now_precise(),
     ));
-    assert!(state.service.leave_lobby(AppUserId(30), scope));
+    assert_eq!(state.service.leave_lobby(AppUserId(30), scope), Ok(true));
     let sent_before = transport.sent_messages().len();
 
     assert_eq!(
@@ -2834,7 +2830,7 @@ async fn readycheck_sweep_keeps_players_reserved_by_an_in_flight_match() {
 
     let removed = provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     assert_eq!(removed, 1);
@@ -2872,7 +2868,7 @@ async fn swept_readycheck_expires_and_stops_updating() {
 
     provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     let repaints = readycheck_edits();
@@ -2995,7 +2991,7 @@ async fn readycheck_after_expiry_posts_a_new_message() {
     let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
     provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     let responder = dispatch_command(
@@ -3049,7 +3045,8 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
         assert!(provider.handler.state.readychecks.add_readycheck_reaction(
             scope,
             AppUserId(player_id),
-            None
+            AppMessageId(5_000),
+            unix_now_precise(),
         ));
     }
     let edits_before = transport.edit_count();
@@ -3057,7 +3054,7 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now())
+            .sweep_due_readychecks(unix_now_precise())
             .await,
         0
     );
@@ -3075,6 +3072,43 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
         transport.edit_count(),
         edits_before + 1,
         "only the expired ready check is repainted when nobody is removed"
+    );
+}
+
+/// Message 5,000 is a ready check that player 10 started at `created_at`.
+fn seed_readycheck(
+    provider: &LobbyRegistrationProvider,
+    scope: LobbyScope,
+    channel_id: AppChannelId,
+    confirm_invoker: bool,
+    created_at: f64,
+) {
+    let readychecks = &provider.handler.state.readychecks;
+    let plan = readychecks
+        .prepare_command(
+            ReadycheckCommandRequest {
+                scope,
+                invoker_id: AppUserId(10),
+                confirm_invoker,
+                message_available: false,
+                minimum_players: 0,
+                now: created_at,
+            },
+            BTreeMap::new(),
+        )
+        .expect("start a ready check");
+    let ReadycheckPublication::Post { permit, .. } = plan.publication else {
+        panic!("expected a new ready check");
+    };
+    assert_eq!(
+        readychecks.commit_publication(
+            permit,
+            AppMessageId(5_000),
+            channel_id,
+            BTreeMap::new(),
+            created_at,
+        ),
+        CommitPublicationResult::Applied
     );
 }
 
@@ -3101,8 +3135,8 @@ async fn unconfirmed_readycheck_fixture(
         .load(scope.lobby_id(), Some(42))
         .expect("load lobby row")
         .expect("persisted lobby");
-    let long_ago = unix_time_now() - 3_605.0;
-    let overdue_check_at = unix_time_now() - READYCHECK_SWEEP_SECONDS - 1.0;
+    let long_ago = unix_now_precise() - 3_605.0;
+    let overdue_check_at = unix_now_precise() - READYCHECK_SWEEP_SECONDS - 1.0;
     persisted.player_join_times = BTreeMap::from([(10, long_ago), (20, long_ago), (30, long_ago)]);
     repository.save(&persisted).expect("age lobby signups");
 
@@ -3128,17 +3162,7 @@ async fn unconfirmed_readycheck_fixture(
         .message_ids
         .thread_id
         .expect("lobby thread");
-    restarted.handler.state.readychecks.set_readycheck_state(
-        scope,
-        cama_app::readycheck::ReadycheckStateInput {
-            message_id: AppMessageId(5_000),
-            channel_id: thread_id,
-            lobby_ids: BTreeSet::from([AppUserId(10), AppUserId(20), AppUserId(30)]),
-            player_data: BTreeMap::new(),
-            created_at: Some(overdue_check_at),
-            initial_reacted: BTreeSet::from([AppUserId(10)]),
-        },
-    );
+    seed_readycheck(&restarted, scope, thread_id, true, overdue_check_at);
     restarted
 }
 
@@ -3153,7 +3177,7 @@ async fn failed_sweep_notice_delivery_does_not_block_the_sweep_and_recovers_once
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now())
+            .sweep_due_readychecks(unix_now_precise())
             .await,
         2,
         "the durable notice retry must not block the sweep"
@@ -3630,7 +3654,7 @@ async fn readycheck_sweep_does_not_prune_without_the_durable_notice_outbox() {
         .expect("open lobby database")
         .execute("DROP TABLE app_kv", [])
         .expect("remove ready-check notice outbox");
-    let now = unix_time_now();
+    let now = unix_now_precise();
 
     assert_eq!(provider.handler.sweep_due_readychecks(now).await, 0);
 
@@ -3747,7 +3771,7 @@ async fn full_lobby_readycheck_fixture(
         .expect("persisted lobby");
     persisted
         .player_join_times
-        .insert(20, unix_time_now() - 11.0 * 60.0);
+        .insert(20, unix_now_precise() - 11.0 * 60.0);
     repository.save(&persisted).expect("age the signup");
     drop(provider);
 
@@ -3926,7 +3950,7 @@ async fn readycheck_push_notification_fires_when_a_hydrated_lobby_exceeds_the_th
     for player_id in [20, 30] {
         persisted
             .player_join_times
-            .insert(player_id, unix_time_now() - 11.0 * 60.0);
+            .insert(player_id, unix_now_precise() - 11.0 * 60.0);
     }
     repository.save(&persisted).expect("age the signups");
     drop(provider);
@@ -3988,7 +4012,7 @@ async fn successful_bell_shortcut_advertises_in_the_persisted_origin_channel() {
         .expect("persisted lobby");
     persisted
         .player_join_times
-        .insert(10, unix_time_now() - 11.0 * 60.0);
+        .insert(10, unix_now_precise() - 11.0 * 60.0);
     repository.save(&persisted).expect("age the signup");
     let restarted = provider_for(&database, transport.clone());
     let push_publisher = Arc::new(RecordingPushPublisher::default());
@@ -4047,7 +4071,8 @@ async fn successful_bell_shortcut_advertises_in_the_persisted_origin_channel() {
                 .response
                 .content
                 .contains("[React in the lobby thread]")
-            && sent.message.allowed_mentions == DiscordAllowedMentions::Users(BTreeSet::from([10]))
+            && sent.message.response.allowed_mentions
+                == InteractionAllowedMentions::Users(BTreeSet::from([10]))
     }));
     assert!(
         push_publisher.wait_for_title("⚔️ Readycheck!").await,
@@ -4686,8 +4711,8 @@ async fn failed_readycheck_publication_releases_the_permit_for_the_next_attempt(
     let database = database_with_players(&[(10, "Creator"), (20, "Afk")]);
     let transport = Arc::new(RecordingTransport::default());
     let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
-    let long_ago = unix_time_now() - 3_605.0;
-    let stale_check_at = unix_time_now() - 2_400.0;
+    let long_ago = unix_now_precise() - 3_605.0;
+    let stale_check_at = unix_now_precise() - 2_400.0;
     {
         let provider = provider_for(&database, transport.clone());
         create_lobby_and_join_player(&provider, LobbyKind::Open, 10, "Creator", 20, "Afk").await;
@@ -4719,17 +4744,7 @@ async fn failed_readycheck_publication_releases_the_permit_for_the_next_attempt(
         );
     }
     // A generation stale enough to replace but recent enough to sweep.
-    provider.handler.state.readychecks.set_readycheck_state(
-        scope,
-        cama_app::readycheck::ReadycheckStateInput {
-            message_id: AppMessageId(5_000),
-            channel_id: AppChannelId(9),
-            lobby_ids: BTreeSet::from([AppUserId(10), AppUserId(20)]),
-            player_data: BTreeMap::new(),
-            created_at: Some(stale_check_at),
-            initial_reacted: BTreeSet::new(),
-        },
-    );
+    seed_readycheck(&provider, scope, AppChannelId(9), false, stale_check_at);
     transport.fail_edits();
 
     let first = dispatch_command_allowing_failure(
@@ -5171,8 +5186,8 @@ fn assert_silent_thread_update(
         .collect();
     assert_eq!(updates.len(), 1, "keep one thread update for the action");
     assert_eq!(
-        updates[0].message.allowed_mentions,
-        DiscordAllowedMentions::None
+        updates[0].message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     let message_id = to_u64(lobby.message_ids.message_id.unwrap().0).unwrap();
     assert!(
@@ -5292,8 +5307,8 @@ async fn test_lobby_message_carries_join_and_leave_buttons() {
             .all(|button| !button.disabled)
     );
     assert_eq!(
-        thread_message.allowed_mentions,
-        DiscordAllowedMentions::None
+        thread_message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
 }
 
@@ -5815,7 +5830,7 @@ async fn recovery_upgrades_legacy_thread_preview_and_reuses_controls_after_resta
         .handler
         .state
         .service
-        .try_set_lobby_message_ids(lobby.scope, ids)
+        .set_lobby_message_ids(lobby.scope, ids)
         .unwrap();
     drop(provider);
     let provider = provider_for(&database, transport.clone());
@@ -5941,7 +5956,7 @@ async fn concurrent_refreshes_recover_a_thread_send_without_duplicate_controls()
         .handler
         .state
         .service
-        .try_set_lobby_message_ids(lobby.scope, ids)
+        .set_lobby_message_ids(lobby.scope, ids)
         .unwrap();
     let before = transport.sent_messages().len();
     let (first, second) = tokio::join!(
@@ -6332,7 +6347,7 @@ async fn manual_ready_survives_expiry_and_is_shown_in_the_next_check_without_a_p
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now())
+            .sweep_due_readychecks(unix_now_precise())
             .await,
         1
     );

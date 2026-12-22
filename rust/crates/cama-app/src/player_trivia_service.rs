@@ -1,15 +1,18 @@
-//! Guild-scoped player-trivia generation and short-lived snapshot caching.
+//! Guild-scoped player-trivia generation over a short-lived snapshot cache.
 //!
-//! The Python service reads one heterogeneous repository snapshot, freezes it,
-//! and gives every caller an isolated copy. This additive Rust service keeps
-//! the same boundary with typed rows: repository adapters own SQL decoding,
-//! while question generation remains deterministic and Discord-neutral.
+//! One snapshot load serves every question set a guild asks for within
+//! [`PLAYER_TRIVIA_SNAPSHOT_CACHE_TTL_SECONDS`], and concurrent misses share it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use cama_db::player_trivia::{
+    ParticipantRow, PlayerTriviaPlayer, PlayerTriviaQuestion, PlayerTriviaRepository,
+    PlayerTriviaSnapshot, PredictionPositionRow, TunnelRow, WheelSpinRow,
+};
 use cama_db::predictions_repository::CONTRACT_VALUE;
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::hero_catalog::hero_name;
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, OPENSKILL_MIN_MU};
@@ -25,306 +28,6 @@ pub const PLAYER_TRIVIA_SNAPSHOT_CACHE_TTL_SECONDS: f64 = 45.0;
 /// generation. Only players named here can appear in a question.
 pub type PlayerLabels = BTreeMap<DiscordId, String>;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlayerTriviaPlayer {
-    pub discord_id: DiscordId,
-    pub username: String,
-    pub wins: i64,
-    pub losses: i64,
-    pub balance: i64,
-    pub lowest_balance_ever: Option<i64>,
-    pub glicko_rating: Option<f64>,
-    pub glicko_rd: Option<f64>,
-    pub openskill_mu: Option<f64>,
-    pub openskill_sigma: Option<f64>,
-    pub last_match_unix: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TipRow {
-    pub sender_id: DiscordId,
-    pub recipient_id: DiscordId,
-    pub amount: i64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WheelSpinRow {
-    pub spin_id: i64,
-    pub discord_id: DiscordId,
-    pub spin_time: i64,
-    pub outcome_code: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ParticipantRow {
-    pub discord_id: DiscordId,
-    pub match_id: i64,
-    pub match_time: i64,
-    pub hero_id: i64,
-    pub won: bool,
-    pub kills: Option<f64>,
-    pub assists: Option<f64>,
-    pub gpm: Option<f64>,
-    pub hero_damage: Option<f64>,
-    pub tower_damage: Option<f64>,
-    pub fantasy_points: Option<f64>,
-    pub lane_role: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RatingRow {
-    pub discord_id: DiscordId,
-    pub rating: Option<f64>,
-    pub rating_before: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PairingRow {
-    pub player1_id: DiscordId,
-    pub player2_id: DiscordId,
-    pub games_together: i64,
-    pub wins_together: i64,
-    pub games_against: i64,
-    pub player1_wins_against: i64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DoubleSpinRow {
-    pub discord_id: DiscordId,
-    pub won: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TriviaHistoryRow {
-    pub discord_id: DiscordId,
-    pub streak: i64,
-    pub jc_earned: i64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TunnelRow {
-    pub discord_id: DiscordId,
-    pub total_digs: i64,
-    pub max_depth: i64,
-    pub total_jc_earned: i64,
-    pub prestige_level: i64,
-    pub best_run_score: i64,
-    pub pickaxe_tier: i64,
-    pub stat_strength: i64,
-    pub stat_smarts: i64,
-    pub stat_stamina: i64,
-    pub stat_survival: i64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BankruptcyRow {
-    pub discord_id: DiscordId,
-    pub bankruptcy_count: i64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DisbursementVoteRow {
-    pub proposal_id: i64,
-    pub discord_id: DiscordId,
-    pub vote_method: String,
-    pub proposal_outcome: String,
-    pub finalized_at: Option<i64>,
-}
-
-/// Public prediction facts deliberately omit creator and metadata columns.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PredictionPositionRow {
-    pub prediction_id: i64,
-    pub discord_id: DiscordId,
-    pub status: String,
-    pub outcome: String,
-    pub yes_contracts: i64,
-    pub yes_cost_basis_total: i64,
-    pub no_contracts: i64,
-    pub no_cost_basis_total: i64,
-    pub bankruptcy_penalty: i64,
-    pub vanity_tax: i64,
-    pub low_priority_tax: i64,
-    pub question: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PredictionTradeRow {
-    pub prediction_id: i64,
-    pub discord_id: DiscordId,
-    pub contracts: i64,
-    pub status: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct SettledBetRow {
-    pub bet_id: i64,
-    pub discord_id: DiscordId,
-    pub match_id: i64,
-    pub team_bet_on: String,
-    pub winning_team: i64,
-    pub amount: i64,
-    pub leverage: i64,
-    pub effective_bet: Option<i64>,
-    pub payout: i64,
-    pub settlement_vanity_tax: i64,
-    pub settlement_low_priority_tax: i64,
-    pub settlement_bankruptcy_penalty: i64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MafiaGameRow {
-    pub game_id: i64,
-    pub phase: String,
-    pub status: String,
-    pub winner: Option<String>,
-    pub mvp_id: Option<DiscordId>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MafiaPlayerRow {
-    pub game_id: i64,
-    pub discord_id: DiscordId,
-    pub role: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DigArtifactRow {
-    pub discord_id: DiscordId,
-    pub is_relic: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DigAchievementRow {
-    pub discord_id: DiscordId,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DigActionRow {
-    pub actor_id: DiscordId,
-    pub action_type: String,
-    pub depth_before: Option<i64>,
-    pub depth_after: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MafiaActionRow {
-    pub game_id: i64,
-    pub actor_id: DiscordId,
-    pub action_type: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RecalibrationRow {
-    pub discord_id: DiscordId,
-    pub total_recalibrations: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PlayerTriviaSnapshot {
-    pub players: Vec<PlayerTriviaPlayer>,
-    pub participants: Vec<ParticipantRow>,
-    pub ratings: Vec<RatingRow>,
-    pub pairings: Vec<PairingRow>,
-    pub tips: Vec<TipRow>,
-    pub wheel_spins: Vec<WheelSpinRow>,
-    pub double_spins: Vec<DoubleSpinRow>,
-    pub trivia_sessions: Vec<TriviaHistoryRow>,
-    pub tunnels: Vec<TunnelRow>,
-    pub bankruptcies: Vec<BankruptcyRow>,
-    pub disbursement_votes: Vec<DisbursementVoteRow>,
-    pub prediction_positions: Vec<PredictionPositionRow>,
-    pub prediction_trades: Vec<PredictionTradeRow>,
-    pub bets: Vec<SettledBetRow>,
-    pub dig_artifacts: Vec<DigArtifactRow>,
-    pub dig_achievements: Vec<DigAchievementRow>,
-    pub dig_actions: Vec<DigActionRow>,
-    pub mafia_games: Vec<MafiaGameRow>,
-    pub mafia_players: Vec<MafiaPlayerRow>,
-    pub mafia_actions: Vec<MafiaActionRow>,
-    pub recalibrations: Vec<RecalibrationRow>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlayerTriviaQuestionRecord {
-    pub question_key: String,
-    pub category: String,
-    pub question_text: String,
-    pub options: [String; 4],
-    pub correct_index: usize,
-    pub explanation: String,
-    pub spicy: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlayerTriviaQuestion {
-    pub key: String,
-    pub category: String,
-    pub text: String,
-    pub options: [String; 4],
-    pub correct_index: usize,
-    pub explanation: String,
-    pub spicy: bool,
-}
-
-#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
-pub enum PlayerTriviaQuestionError {
-    #[error("player-trivia options must be distinct")]
-    DuplicateOptions,
-    #[error("correct_index must identify one of the four options")]
-    InvalidCorrectIndex,
-}
-
-impl PlayerTriviaQuestion {
-    pub fn new(
-        key: impl Into<String>,
-        category: impl Into<String>,
-        text: impl Into<String>,
-        options: [String; 4],
-        correct_index: usize,
-        explanation: impl Into<String>,
-        spicy: bool,
-    ) -> Result<Self, PlayerTriviaQuestionError> {
-        if correct_index >= options.len() {
-            return Err(PlayerTriviaQuestionError::InvalidCorrectIndex);
-        }
-        let distinct = options
-            .iter()
-            .map(|option| option.to_lowercase())
-            .collect::<BTreeSet<_>>();
-        if distinct.len() != options.len() {
-            return Err(PlayerTriviaQuestionError::DuplicateOptions);
-        }
-        Ok(Self {
-            key: key.into(),
-            category: category.into(),
-            text: text.into(),
-            options,
-            correct_index,
-            explanation: explanation.into(),
-            spicy,
-        })
-    }
-
-    #[must_use]
-    pub fn correct_answer(&self) -> &str {
-        &self.options[self.correct_index]
-    }
-
-    #[must_use]
-    pub fn to_record(&self) -> PlayerTriviaQuestionRecord {
-        PlayerTriviaQuestionRecord {
-            question_key: self.key.clone(),
-            category: self.category.clone(),
-            question_text: self.text.clone(),
-            options: self.options.clone(),
-            correct_index: self.correct_index,
-            explanation: self.explanation.clone(),
-            spicy: self.spicy,
-        }
-    }
-}
-
 pub trait PlayerTriviaSnapshotRepository: Send + Sync {
     fn load_snapshot(&self, guild_id: GuildId) -> Result<PlayerTriviaSnapshot, String>;
 
@@ -336,41 +39,20 @@ pub trait PlayerTriviaSnapshotRepository: Send + Sync {
     ) -> Result<Vec<String>, String>;
 }
 
-pub trait PlayerTriviaSessionRepository: Send + Sync {
-    type StartResult;
-    type AnswerResult;
-    type FinishResult;
-    type CancelResult;
+impl PlayerTriviaSnapshotRepository for PlayerTriviaRepository {
+    fn load_snapshot(&self, guild_id: GuildId) -> Result<PlayerTriviaSnapshot, String> {
+        Self::load_snapshot(self, guild_id).map_err(|error| error.to_string())
+    }
 
-    fn try_start_session(
+    fn recent_question_keys(
         &self,
         discord_id: DiscordId,
         guild_id: GuildId,
-        questions: &[PlayerTriviaQuestionRecord],
-        now: i64,
-        cooldown_seconds: i64,
-        bypass: bool,
-    ) -> Result<Self::StartResult, String>;
-
-    /// `guild_id` names the guild whose profit-withholding rosters apply.
-    fn settle_answer(
-        &self,
-        guild_id: GuildId,
-        session_id: i64,
-        question_number: i64,
-        selected_index: usize,
-        reward: i64,
-        answered_at: i64,
-    ) -> Result<Self::AnswerResult, String>;
-
-    fn finish_session(
-        &self,
-        session_id: i64,
-        status: &str,
-        completed_at: i64,
-    ) -> Result<Self::FinishResult, String>;
-
-    fn cancel_session_if_unanswered(&self, session_id: i64) -> Result<Self::CancelResult, String>;
+        since: i64,
+    ) -> Result<Vec<String>, String> {
+        Self::recent_question_keys(self, discord_id, guild_id, since)
+            .map_err(|error| error.to_string())
+    }
 }
 
 pub trait PlayerTriviaRandom: Send {
@@ -477,7 +159,11 @@ struct Candidate {
     identity: String,
 }
 
-pub struct PlayerTriviaService<R, G = SeededTriviaRandom, C = SystemMonotonicClock> {
+pub struct PlayerTriviaService<
+    R = PlayerTriviaRepository,
+    G = SeededTriviaRandom,
+    C = SystemMonotonicClock,
+> {
     repository: Arc<R>,
     random: Mutex<G>,
     clock: Arc<C>,
@@ -512,72 +198,6 @@ impl<R, G, C> PlayerTriviaService<R, G, C> {
             snapshot_cache_ttl_seconds: snapshot_cache_ttl_seconds.max(0.0),
             cache: Mutex::new(CacheState::default()),
         }
-    }
-
-    #[must_use]
-    pub fn repository(&self) -> &R {
-        &self.repository
-    }
-}
-
-impl<R, G, C> PlayerTriviaService<R, G, C>
-where
-    R: PlayerTriviaSessionRepository,
-{
-    pub fn try_start_session(
-        &self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        questions: &[PlayerTriviaQuestion],
-        now: i64,
-        cooldown_seconds: i64,
-        bypass: bool,
-    ) -> Result<R::StartResult, String> {
-        let records = questions
-            .iter()
-            .map(PlayerTriviaQuestion::to_record)
-            .collect::<Vec<_>>();
-        self.repository.try_start_session(
-            discord_id,
-            guild_id,
-            &records,
-            now,
-            cooldown_seconds,
-            bypass,
-        )
-    }
-
-    pub fn settle_answer(
-        &self,
-        guild_id: GuildId,
-        session_id: i64,
-        question_number: i64,
-        selected_index: usize,
-        reward: i64,
-        answered_at: i64,
-    ) -> Result<R::AnswerResult, String> {
-        self.repository.settle_answer(
-            guild_id,
-            session_id,
-            question_number,
-            selected_index,
-            reward,
-            answered_at,
-        )
-    }
-
-    pub fn finish_session(
-        &self,
-        session_id: i64,
-        status: &str,
-        completed_at: i64,
-    ) -> Result<R::FinishResult, String> {
-        self.repository
-            .finish_session(session_id, status, completed_at)
-    }
-
-    pub fn cancel_session_if_unanswered(&self, session_id: i64) -> Result<R::CancelResult, String> {
-        self.repository.cancel_session_if_unanswered(session_id)
     }
 }
 
@@ -661,22 +281,6 @@ where
             load.complete.notify_all();
         }
         loaded.map_err(PlayerTriviaServiceError::Repository)
-    }
-
-    pub fn snapshot_for_generation(
-        &self,
-        guild_id: GuildId,
-    ) -> Result<PlayerTriviaSnapshot, PlayerTriviaServiceError> {
-        self.raw_snapshot(guild_id)
-            .map(|snapshot| snapshot.as_ref().clone())
-    }
-
-    pub fn cached_guild_ids(&self) -> Result<BTreeSet<GuildId>, PlayerTriviaServiceError> {
-        let cache = self
-            .cache
-            .lock()
-            .map_err(|_| PlayerTriviaServiceError::CachePoisoned)?;
-        Ok(cache.snapshots.keys().copied().collect())
     }
 
     /// The players a question set for this guild may mention, so the caller
@@ -808,12 +412,6 @@ fn eligible_players<'a>(
         player.discord_id > 0
             && current_member_ids.is_none_or(|allowed| allowed.contains(&player.discord_id))
     })
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 /// The readable name a question shows for `player_id`. Generation only admits
@@ -954,18 +552,16 @@ fn add_player_leader(
         return;
     };
     let label = player_label(labels, winner_id);
-    let question = PlayerTriviaQuestion::new(
-        key,
-        category,
-        text,
-        options,
-        correct_index,
-        explanation(&label, winner_value),
-        spicy,
-    )
-    .expect("four_options always produces a structurally valid question");
     candidates.push(Candidate {
-        question,
+        question: PlayerTriviaQuestion {
+            key: key.to_owned(),
+            category: category.to_owned(),
+            text: text.to_owned(),
+            options,
+            correct_index,
+            explanation: explanation(&label, winner_value),
+            spicy,
+        },
         identity: format!("player:{winner_id}"),
     });
 }
@@ -989,17 +585,18 @@ fn add_value_question(
     let Some((options, correct_index)) = four_options(correct, distractors, random) else {
         return;
     };
-    let question = PlayerTriviaQuestion::new(
-        key,
-        category,
-        text,
-        options,
-        correct_index,
-        explanation,
-        spicy,
-    )
-    .expect("four_options always produces a structurally valid question");
-    candidates.push(Candidate { question, identity });
+    candidates.push(Candidate {
+        question: PlayerTriviaQuestion {
+            key,
+            category: category.to_owned(),
+            text,
+            options,
+            correct_index,
+            explanation,
+            spicy,
+        },
+        identity,
+    });
 }
 
 fn build_match_questions(

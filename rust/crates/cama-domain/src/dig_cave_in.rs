@@ -28,19 +28,6 @@ pub enum CaveInBand {
     Endgame,
 }
 
-impl CaveInBand {
-    /// Return the stable identifier persisted and exposed by the Python app.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Shallow => "shallow",
-            Self::Mid => "mid",
-            Self::Deep => "deep",
-            Self::Endgame => "endgame",
-        }
-    }
-}
-
 /// A value table with one entry for every cave-in band.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CaveInBandTable<T> {

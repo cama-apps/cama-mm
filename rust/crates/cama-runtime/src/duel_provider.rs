@@ -8,18 +8,21 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::duel::{
     CommandError, DuelApplicationService, DuelEvolutionPort, FlavorEvent, TRIAL_BY_COMBAT_RULES,
     resolution_detail,
 };
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::duel_repository::{DuelChallenge, DuelChallengeRepository, DuelStatus, DuelTrial};
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::escape_discord_text;
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 
 use crate::application_config::ApplicationConfig;
@@ -34,16 +37,14 @@ use crate::ids::{signed_id, unsigned_id};
 use crate::option_ext::{integer_option, string_option, user_option};
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionMessageReceipt, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, RegistrationError,
-    RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionMessageReceipt, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 
 const COMPONENT_PREFIX: &str = "duel:";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 
 #[derive(Clone)]
 pub struct DuelRegistrationProvider {
@@ -55,7 +56,7 @@ impl DuelRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn DiscordTransport>,
         ai_service: Option<Arc<AIService>>,
     ) -> Self {
@@ -397,17 +398,16 @@ impl DuelInteractionHandler {
         let challenge_id = challenge.challenge_id;
         let guild_id = challenge.guild_id;
         let actor_id = challenge.challenger_id;
-        match tokio::task::spawn_blocking(move || {
+        match offload("duel recovery-refund", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.mark_delivery_failed(challenge_id, guild_id, actor_id)
         })
-        .await
-        .map_err(|error| format!("duel recovery-refund task failed: {error}"))?
+        .await?
         {
             Ok(_) | Err(CommandError::Invalid(_)) => Ok(()),
             Err(error) => Err(error.to_string()),
@@ -455,13 +455,10 @@ impl DuelInteractionHandler {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
         let repository = self.repository.clone();
-        let pending = tokio::task::spawn_blocking(move || {
-            repository
-                .get_challenge(challenge_id, Some(guild_id))
-                .map_err(|error| error.to_string())
+        let pending = blocking("duel component preflight", move || {
+            repository.get_challenge(challenge_id, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("duel component preflight task failed: {error}"))??;
+        .await?;
         let valid = pending.is_some_and(|challenge| {
             challenge.challenge_id == challenge_id
                 && challenge.guild_id == guild_id
@@ -496,19 +493,16 @@ impl DuelInteractionHandler {
         let (recipient_id, recipient_is_bot) = (recipient.id, recipient.is_bot.unwrap_or(false));
         let wager = integer_option(options, "wager")
             .ok_or_else(|| "/duel issue requires wager".to_owned())?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
 
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
         let actor_id = context.user_id;
-        let challenge = tokio::task::spawn_blocking(move || {
+        let challenge = offload("duel issue", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.issue(
@@ -520,8 +514,7 @@ impl DuelInteractionHandler {
                 recipient_is_bot,
             )
         })
-        .await
-        .map_err(|error| format!("duel issue task failed: {error}"))?;
+        .await?;
         let challenge = match challenge {
             Ok(challenge) => challenge,
             Err(CommandError::RecipientFunding { wager, .. }) => {
@@ -548,7 +541,7 @@ impl DuelInteractionHandler {
         let flavor = self.flavor.generate(FlavorEvent::Issued, &challenge).await;
         let names = self.challenge_names(&challenge).await;
         let response = InteractionResponse::message(format!("<@{recipient_id}>"))
-            .with_user_mentions(vec![unsigned_id(recipient_id, "recipient")?])
+            .with_user_mentions([unsigned_id(recipient_id, "recipient")?])
             .embed(challenge_embed(&challenge, &flavor, &names));
         let receipt = match responder.followup_with_receipt(response).await {
             Ok(Some(receipt)) => receipt,
@@ -600,7 +593,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.bind_message(
@@ -626,17 +619,16 @@ impl DuelInteractionHandler {
         let evolution = self.evolution.clone();
         let challenge_id = challenge.challenge_id;
         let issuance_fee = challenge.issuance_fee;
-        let refunded = tokio::task::spawn_blocking(move || {
+        let refunded = offload("duel delivery-refund", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.mark_delivery_failed(challenge_id, guild_id, actor_id)
         })
-        .await
-        .map_err(|error| format!("duel delivery-refund task failed: {error}"))?;
+        .await?;
         match refunded {
             Ok(_) => {
                 followup_silent(
@@ -674,25 +666,21 @@ impl DuelInteractionHandler {
         let Some(guild_id) = context.guild_id else {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
         let recipient_id = context.user_id;
         let choice = choice.to_owned();
-        let challenge = tokio::task::spawn_blocking(move || {
+        let challenge = offload("duel response", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.respond_to(guild_id, recipient_id, &choice, challenge_id)
         })
-        .await
-        .map_err(|error| format!("duel response task failed: {error}"))?;
+        .await?;
         let challenge = match challenge {
             Ok(challenge) => challenge,
             Err(error) => return followup_silent(&responder, error.to_string(), true).await,
@@ -752,18 +740,12 @@ impl DuelInteractionHandler {
         let Some(guild_id) = context.guild_id else {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
-        let challenges = tokio::task::spawn_blocking(move || {
-            repository
-                .list_outstanding(Some(guild_id))
-                .map_err(|error| error.to_string())
+        let challenges = blocking("duel list", move || {
+            repository.list_outstanding(Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("duel list task failed: {error}"))??;
+        .await?;
         if challenges.is_empty() {
             return followup_silent(
                 &responder,
@@ -790,7 +772,7 @@ impl DuelInteractionHandler {
             for challenge in page {
                 let trial = challenge.trial_type.map_or_else(
                     || format!(" • responds <t:{}:R>", challenge.expires_at),
-                    |trial| format!(" • {}", trial_label(trial)),
+                    |trial| format!(" • {}", trial.label()),
                 );
                 embed = embed.field(
                     format!(
@@ -813,8 +795,7 @@ impl DuelInteractionHandler {
                         .without_mentions()
                         .embed(embed),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
         Ok(())
     }
@@ -829,9 +810,7 @@ impl DuelInteractionHandler {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
         if !self.admin_user_ids.contains(&context.user_id)
-            && !context.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            && !manages_guild(context.member_permissions)
         {
             return respond_ephemeral(
                 &responder,
@@ -844,22 +823,19 @@ impl DuelInteractionHandler {
         let outcome = string_option(options, "outcome")
             .ok_or_else(|| "/duel resolve requires outcome".to_owned())?
             .to_owned();
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
         let actor_id = context.user_id;
         let profit_deductions = self.profit_deductions.clone();
-        let resolution = tokio::task::spawn_blocking(move || {
+        let resolution = offload("duel resolution", move || {
             let policy = profit_deductions
                 .resolve(guild_id)
                 .map_err(CommandError::Internal)?;
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.resolve(
@@ -870,8 +846,7 @@ impl DuelInteractionHandler {
                 &policy.as_policy(),
             )
         })
-        .await
-        .map_err(|error| format!("duel resolution task failed: {error}"))?;
+        .await?;
         let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => return followup_silent(&responder, error.to_string(), true).await,
@@ -918,76 +893,53 @@ impl DuelInteractionHandler {
 }
 
 fn duel_subcommands() -> Vec<CommandOptionSpec> {
-    let mut wager = CommandOptionSpec::new(
+    let wager = CommandOptionSpec::new(
         "wager",
         "Wager per duelist (500-1000 JC)",
         CommandOptionKind::Integer,
     )
-    .required(true);
-    wager.min_integer = Some(500);
-    wager.max_integer = Some(1_000);
+    .required(true)
+    .integer_range(500, 1_000);
     vec![
-        CommandOptionSpec::new(
+        CommandOptionSpec::subcommand(
             "issue",
             "Challenge a player to a duel of honor",
-            CommandOptionKind::Subcommand,
-        )
-        .options(vec![
-            CommandOptionSpec::new("player", "Player to challenge", CommandOptionKind::User)
-                .required(true),
-            wager,
-        ]),
-        CommandOptionSpec::new(
+            vec![
+                CommandOptionSpec::new("player", "Player to challenge", CommandOptionKind::User)
+                    .required(true),
+                wager,
+            ],
+        ),
+        CommandOptionSpec::subcommand(
             "respond",
             "Answer your pending duel challenge",
-            CommandOptionKind::Subcommand,
-        )
-        .options(vec![choice_option(
-            "choice",
-            "Your answer",
-            &[
-                ("Decline in Cowardice", "decline"),
-                ("Trial by Combat", "trial_by_combat"),
-                ("Trial of Five", "trial_of_five"),
+            vec![
+                CommandOptionSpec::new("choice", "Your answer", CommandOptionKind::String)
+                    .required(true)
+                    .string_choices([
+                        ("Decline in Cowardice", "decline"),
+                        ("Trial by Combat", "trial_by_combat"),
+                        ("Trial of Five", "trial_of_five"),
+                    ]),
             ],
-        )]),
-        CommandOptionSpec::new(
-            "list",
-            "List outstanding duel challenges",
-            CommandOptionKind::Subcommand,
         ),
-        CommandOptionSpec::new(
+        CommandOptionSpec::subcommand("list", "List outstanding duel challenges", Vec::new()),
+        CommandOptionSpec::subcommand(
             "resolve",
             "Resolve an accepted duel challenge",
-            CommandOptionKind::Subcommand,
-        )
-        .options(vec![
-            CommandOptionSpec::new("challenge_id", "Challenge ID", CommandOptionKind::Integer)
-                .required(true),
-            choice_option(
-                "outcome",
-                "Duel outcome",
-                &[
-                    ("Challenger Victory", "challenger_victory"),
-                    ("Recipient Victory", "recipient_victory"),
-                    ("Void", "void"),
-                ],
-            ),
-        ]),
+            vec![
+                CommandOptionSpec::new("challenge_id", "Challenge ID", CommandOptionKind::Integer)
+                    .required(true),
+                CommandOptionSpec::new("outcome", "Duel outcome", CommandOptionKind::String)
+                    .required(true)
+                    .string_choices([
+                        ("Challenger Victory", "challenger_victory"),
+                        ("Recipient Victory", "recipient_victory"),
+                        ("Void", "void"),
+                    ]),
+            ],
+        ),
     ]
-}
-
-fn choice_option(name: &str, description: &str, values: &[(&str, &str)]) -> CommandOptionSpec {
-    let mut option =
-        CommandOptionSpec::new(name, description, CommandOptionKind::String).required(true);
-    option.choices = values
-        .iter()
-        .map(|(label, value)| CommandOptionChoice::String {
-            name: (*label).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
 }
 
 fn challenge_buttons(challenge_id: i64) -> InteractionActionRow {
@@ -1085,7 +1037,7 @@ pub(crate) fn challenge_embed(
             );
     }
     if let Some(trial) = challenge.trial_type {
-        embed = embed.field("Trial", trial_label(trial), true);
+        embed = embed.field("Trial", trial.label(), true);
         if challenge.status == DuelStatus::Accepted && trial == DuelTrial::TrialByCombat {
             embed = embed.field("Rules", TRIAL_BY_COMBAT_RULES, false);
         }
@@ -1134,31 +1086,10 @@ const fn status_label(status: DuelStatus) -> &'static str {
     }
 }
 
-const fn trial_label(trial: DuelTrial) -> &'static str {
-    match trial {
-        DuelTrial::TrialByCombat => "Trial by Combat",
-        DuelTrial::TrialOfFive => "Trial of Five",
-    }
-}
-
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {
     crate::option_ext::subcommand_option(options)
         .map(|(name, children)| (name.to_owned(), children))
         .ok_or_else(|| "/duel requires a subcommand".to_owned())
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
 }
 
 async fn followup_silent(
@@ -1170,19 +1101,9 @@ async fn followup_silent(
     if ephemeral {
         response = response.ephemeral();
     }
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
+    followup(responder, response).await
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-}
 #[cfg(all(test, feature = "runtime-test-draft"))]
 #[path = "duel_provider/tests.rs"]
 mod tests;

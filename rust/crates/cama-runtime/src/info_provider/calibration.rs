@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cama_app::drawing::draw_rating_distribution_with_median;
-use cama_app::embeds::LobbyKind;
 use cama_db::core_repositories::{LobbyTypeStats, MatchRepository, PlayerRepository};
+use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::openskill::CamaOpenSkillSystem;
 use cama_domain::player::Player;
 use cama_domain::rating::{CamaRatingSystem, MAX_GLICKO_RD, RatingConfig, cap_glicko_rd};
@@ -464,7 +465,7 @@ impl CalibrationDataSources {
         let count = connection
             .query_row(
                 "SELECT COUNT(*) FROM matches WHERE guild_id = ?1",
-                [PlayerRepository::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get::<_, i64>(0),
             )
             .map_err(|error| error.to_string())?;
@@ -486,17 +487,14 @@ impl CalibrationDataSources {
             )
             .map_err(|error| error.to_string())?;
         statement
-            .query_map(
-                params![PlayerRepository::normalize_guild_id(guild_id), limit],
-                |row| {
-                    Ok(PredictionRow {
-                        expected_radiant_win_prob: row.get(0)?,
-                        winning_team: row
-                            .get::<_, Option<i64>>(1)?
-                            .and_then(|value| i32::try_from(value).ok()),
-                    })
-                },
-            )
+            .query_map(params![normalize_guild_id(guild_id), limit], |row| {
+                Ok(PredictionRow {
+                    expected_radiant_win_prob: row.get(0)?,
+                    winning_team: row
+                        .get::<_, Option<i64>>(1)?
+                        .and_then(|value| i32::try_from(value).ok()),
+                })
+            })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
@@ -518,7 +516,7 @@ impl CalibrationDataSources {
             .map_err(|error| error.to_string())?;
         statement
             .query_map(
-                params![PlayerRepository::normalize_guild_id(guild_id), limit],
+                params![normalize_guild_id(guild_id), limit],
                 rating_history_from_row,
             )
             .map_err(|error| error.to_string())?
@@ -543,22 +541,19 @@ impl CalibrationDataSources {
             )
             .map_err(|error| error.to_string())?;
         statement
-            .query_map(
-                params![PlayerRepository::normalize_guild_id(guild_id), limit],
-                |row| {
-                    let probability = row.get::<_, f64>(1)?;
-                    let winner = row.get::<_, i32>(2)?;
-                    Ok(UpsetRow {
-                        match_id: row.get(0)?,
-                        underdog_win_prob: if winner == 1 {
-                            probability
-                        } else {
-                            1.0 - probability
-                        },
-                        winning_team: winner,
-                    })
-                },
-            )
+            .query_map(params![normalize_guild_id(guild_id), limit], |row| {
+                let probability = row.get::<_, f64>(1)?;
+                let winner = row.get::<_, i32>(2)?;
+                Ok(UpsetRow {
+                    match_id: row.get(0)?,
+                    underdog_win_prob: if winner == 1 {
+                        probability
+                    } else {
+                        1.0 - probability
+                    },
+                    winning_team: winner,
+                })
+            })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
@@ -576,7 +571,7 @@ impl CalibrationDataSources {
             )
             .map_err(|error| error.to_string())?;
         statement
-            .query_map([PlayerRepository::normalize_guild_id(guild_id)], |row| {
+            .query_map([normalize_guild_id(guild_id)], |row| {
                 Ok(PerformanceRow {
                     discord_id: row.get(0)?,
                     total_matches: row.get(1)?,
@@ -1154,10 +1149,10 @@ impl CalibrationDataSources {
         embed = embed
             .field("📋 Record", record, true)
             .footer("Rating delta shown per game | RD decrease = more stable rating");
-        let mut response = InteractionResponse::message("").embed(embed).ephemeral();
-        response.allowed_mentions =
-            InteractionAllowedMentions::Users(vec![u64::try_from(user_id).unwrap_or_default()]);
-        Ok(response)
+        Ok(InteractionResponse::message("")
+            .embed(embed)
+            .ephemeral()
+            .with_user_mentions(u64::try_from(user_id)))
     }
 
     fn player_history(
@@ -1182,11 +1177,7 @@ impl CalibrationDataSources {
             .map_err(|error| error.to_string())?;
         statement
             .query_map(
-                params![
-                    user_id,
-                    PlayerRepository::normalize_guild_id(guild_id),
-                    limit
-                ],
+                params![user_id, normalize_guild_id(guild_id), limit],
                 |row| {
                     Ok(DetailedHistory {
                         insight: RatingHistoryEntry {
@@ -1235,7 +1226,7 @@ impl CalibrationDataSources {
                FROM rating_history WHERE guild_id=? AND match_id IN ({placeholders})
                 AND os_mu_before IS NOT NULL AND os_sigma_before IS NOT NULL"
         );
-        let mut parameters = vec![PlayerRepository::normalize_guild_id(guild_id)];
+        let mut parameters = vec![normalize_guild_id(guild_id)];
         parameters.extend(&ids);
         let mut statement = connection
             .prepare(&sql)
@@ -1308,11 +1299,7 @@ impl CalibrationDataSources {
             .map_err(|error| error.to_string())?;
         statement
             .query_map(
-                params![
-                    user_id,
-                    PlayerRepository::normalize_guild_id(guild_id),
-                    limit
-                ],
+                params![user_id, normalize_guild_id(guild_id), limit],
                 |row| {
                     Ok(HeroStats {
                         hero_id: row.get(0)?,
@@ -1345,15 +1332,12 @@ impl CalibrationDataSources {
             )
             .map_err(|error| error.to_string())?;
         statement
-            .query_map(
-                params![user_id, PlayerRepository::normalize_guild_id(guild_id)],
-                |row| {
-                    Ok(HeroRoleCount {
-                        hero_id: row.get(0)?,
-                        games: row.get(1)?,
-                    })
-                },
-            )
+            .query_map(params![user_id, normalize_guild_id(guild_id)], |row| {
+                Ok(HeroRoleCount {
+                    hero_id: row.get(0)?,
+                    games: row.get(1)?,
+                })
+            })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
@@ -1409,7 +1393,7 @@ impl CalibrationDataSources {
         guild_id: Option<i64>,
     ) -> Result<Option<FantasyStats>, String> {
         let connection = self.connection()?;
-        let guild_id = PlayerRepository::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let aggregate = connection
             .query_row(
                 "SELECT COUNT(*),COALESCE(SUM(fantasy_points),0),

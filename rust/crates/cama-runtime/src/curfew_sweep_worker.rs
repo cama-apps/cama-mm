@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::curfew_service::{CurfewKick, CurfewService};
-use cama_app::embeds::LobbyKind;
+use cama_domain::dota_lobby::LobbyKind;
 use chrono::Utc;
 use tracing::{debug, info};
 
@@ -90,9 +91,10 @@ impl CurfewSweepWorker {
         let curfew = self.curfew.clone();
         let lobby = Arc::clone(&self.lobby);
         let now = Utc::now();
-        let kicks = tokio::task::spawn_blocking(move || curfew.sweep(&lobby, &guild_ids, now))
-            .await
-            .map_err(|error| format!("curfew sweep blocking task failed: {error}"))?;
+        let kicks = offload("curfew sweep", move || {
+            curfew.sweep(&lobby, &guild_ids, now)
+        })
+        .await?;
         for (discord_id, content) in curfew_kick_notices(&kicks) {
             let Ok(user_id) = u64::try_from(discord_id) else {
                 continue;

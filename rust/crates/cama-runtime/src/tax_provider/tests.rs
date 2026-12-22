@@ -1,6 +1,7 @@
+use crate::registration::CommandOptionChoice;
+use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::sync::Mutex;
 
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -26,21 +27,7 @@ impl Fixture {
         let directory = tempfile::tempdir().expect("temporary tax provider directory");
         let path = directory.path().join("cama.db");
         initialize_or_migrate(&path).expect("migrate tax provider database");
-        let mut container = ServiceContainer::new(
-            &path,
-            ServiceContainerOptions {
-                admin_user_ids: config.identities.admin_user_ids.clone(),
-                vanity_tax_rate: config.values.vanity_tax_rate,
-                ..ServiceContainerOptions::default()
-            },
-        );
-        container.initialize();
-        let vanity = Arc::clone(
-            &container
-                .components()
-                .expect("tax service components")
-                .vanity_tax_service,
-        );
+        let vanity = Arc::new(VanityTaxService::new(&path, config.values.vanity_tax_rate));
         let provider = TaxRegistrationProvider::new(&path, &config, vanity);
         Self {
             _directory: directory,
@@ -392,14 +379,11 @@ async fn public_event_and_vanity_do_not_require_tax_man() {
     );
 
     let now = Utc::now().timestamp();
-    let planner = EconomyEventService::new(
-        MemoryEventStore::default(),
-        MemoryEconomy::default(),
-        FixedClock::new(now),
-        DeterministicEventRng,
-        fixture.provider.handler.economy.config.clone(),
-    );
-    let event_date = planner
+    let event_date = fixture
+        .provider
+        .handler
+        .economy
+        .config
         .event_date_for_timestamp(now)
         .expect("current event date");
     fixture
@@ -601,14 +585,11 @@ async fn inflation_pins_the_policy_target_until_restored() {
 async fn migrated_legacy_severe_event_preserves_missing_voting_flag_fallback() {
     let fixture = Fixture::migrated();
     let now = Utc::now().timestamp();
-    let planner = EconomyEventService::new(
-        MemoryEventStore::default(),
-        MemoryEconomy::default(),
-        FixedClock::new(now),
-        DeterministicEventRng,
-        fixture.provider.handler.economy.config.clone(),
-    );
-    let event_date = planner
+    let event_date = fixture
+        .provider
+        .handler
+        .economy
+        .config
         .event_date_for_timestamp(now)
         .expect("current event date");
     fixture
@@ -1039,7 +1020,7 @@ async fn ledger_pager_is_owner_scoped_and_edits_next_page() {
         .load_view(600)
         .expect("load ledger view")
         .expect("stored ledger view")
-        .expires_at();
+        .expires_at;
     tokio::time::sleep(Duration::from_millis(1)).await;
 
     let denied = Arc::new(Responder::default());
@@ -1069,7 +1050,7 @@ async fn ledger_pager_is_owner_scoped_and_edits_next_page() {
         .load_view(600)
         .expect("reload ledger view")
         .expect("refreshed ledger view")
-        .expires_at();
+        .expires_at;
     assert!(expires_after_denial > expires_before_denial);
 
     let next = Arc::new(Responder::default());
@@ -1102,7 +1083,8 @@ async fn ledger_pager_is_owner_scoped_and_edits_next_page() {
 #[tokio::test]
 async fn expired_pager_is_removed_and_matches_discord_py_no_ack_timeout() {
     let fixture = Fixture::migrated();
-    let view = TaxLedgerView::new(GUILD, TAX_MAN, None, 1, 1, 2);
+    let mut pager = LedgerPager::new(GUILD, TAX_MAN, LedgerSubject::Ledger(None), 1);
+    pager.total_pages = 2;
     fixture
         .provider
         .handler
@@ -1111,9 +1093,9 @@ async fn expired_pager_is_removed_and_matches_discord_py_no_ack_timeout() {
         .expect("views")
         .insert(
             700,
-            StoredTaxView::Ledger {
+            StoredTaxView {
                 expires_at: Instant::now() - Duration::from_secs(1),
-                view,
+                pager,
             },
         );
     let responder = Arc::new(Responder::default());

@@ -16,6 +16,14 @@ economy = ["dep:cama-db-economy"]
 gameplay = ["dep:cama-db-gameplay"]
 match = ["dep:cama-db-match"]
 platform = ["dep:cama-db-platform"]
+# Fixtures shared with downstream crates' tests.
+test-support = [
+    "cama-db-core/test-support",
+    "cama-db-economy?/test-support",
+    "cama-db-gameplay?/test-support",
+    "cama-db-match?/test-support",
+    "cama-db-platform?/test-support",
+]
 
 [dependencies]
 cama-db-core = { path = "../cama-db-core" }

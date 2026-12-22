@@ -68,6 +68,37 @@ impl GuildConfigRepository {
         Ok(options)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_auto_enrich(
+        &self,
+        guild_id: i64,
+        enabled: bool,
+    ) -> Result<(), GuildConfigRepositoryError> {
+        self.connection()?.execute(
+            "INSERT INTO guild_config (guild_id, auto_enrich_matches, ai_features_enabled) \
+             VALUES (?1, ?2, NULL) \
+             ON CONFLICT(guild_id) DO UPDATE SET auto_enrich_matches = ?2, \
+             updated_at = CURRENT_TIMESTAMP",
+            params![guild_id, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_ai_enabled(
+        &self,
+        guild_id: i64,
+        enabled: bool,
+    ) -> Result<(), GuildConfigRepositoryError> {
+        self.connection()?.execute(
+            "INSERT INTO guild_config (guild_id, ai_features_enabled) VALUES (?1, ?2) \
+             ON CONFLICT(guild_id) DO UPDATE SET ai_features_enabled = ?2, \
+             updated_at = CURRENT_TIMESTAMP",
+            params![guild_id, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
     pub fn reset_dota_hosting_options(
         &self,
         guild_id: i64,
@@ -151,18 +182,6 @@ impl GuildConfigStore for GuildConfigRepository {
             .map_err(Into::into)
     }
 
-    fn set_auto_enrich(&self, guild_id: i64, enabled: bool) -> Result<(), Self::Error> {
-        let enabled = i64::from(enabled);
-        self.connection()?.execute(
-            "INSERT INTO guild_config (guild_id, auto_enrich_matches, ai_features_enabled) \
-             VALUES (?1, ?2, NULL) \
-             ON CONFLICT(guild_id) DO UPDATE SET auto_enrich_matches = ?2, \
-             updated_at = CURRENT_TIMESTAMP",
-            params![guild_id, enabled],
-        )?;
-        Ok(())
-    }
-
     fn get_auto_enrich(&self, guild_id: i64) -> Result<bool, Self::Error> {
         let stored = self
             .connection()?
@@ -174,17 +193,6 @@ impl GuildConfigStore for GuildConfigRepository {
             .optional()?;
         // Python defaults only a missing row to true; bool(NULL) is false.
         Ok(stored.is_none_or(|enabled| enabled.unwrap_or(false)))
-    }
-
-    fn set_ai_enabled(&self, guild_id: i64, enabled: bool) -> Result<(), Self::Error> {
-        let enabled = i64::from(enabled);
-        self.connection()?.execute(
-            "INSERT INTO guild_config (guild_id, ai_features_enabled) VALUES (?1, ?2) \
-             ON CONFLICT(guild_id) DO UPDATE SET ai_features_enabled = ?2, \
-             updated_at = CURRENT_TIMESTAMP",
-            params![guild_id, enabled],
-        )?;
-        Ok(())
     }
 
     fn get_ai_enabled(&self, guild_id: i64) -> Result<bool, Self::Error> {

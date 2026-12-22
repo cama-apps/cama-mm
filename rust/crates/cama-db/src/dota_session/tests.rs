@@ -359,14 +359,9 @@ fn manual_override_validates_guild_setup_committed_matches_and_terminal_state() 
             .is_err()
     );
     connection.execute("DELETE FROM matches", []).unwrap();
-    let terminal = repository
-        .transition_phase(
-            &original,
-            DotaSessionPhase::Recorded,
-            original.revision,
-            250,
-        )
-        .unwrap();
+    let terminal = advance(&repository, &original, 250, |next| {
+        next.phase = DotaSessionPhase::Recorded;
+    });
     assert!(
         repository
             .replace_hosted_match_for_manual_record(GUILD_A, 604, 2000, 99, 251)
@@ -516,6 +511,20 @@ fn claim_created(
     }
 }
 
+/// Save one lifecycle change at the record's current revision.
+fn advance(
+    repository: &DotaSessionRepository,
+    record: &DotaSessionRecord,
+    now: i64,
+    change: impl FnOnce(&mut DotaSessionRecord),
+) -> DotaSessionRecord {
+    let mut next = record.clone();
+    change(&mut next);
+    repository
+        .update(&next, record.revision, now)
+        .expect("advance session")
+}
+
 #[test]
 fn phase_storage_names_and_lease_policy_are_stable() {
     let expected = [
@@ -543,7 +552,7 @@ fn claim_is_idempotent_and_busy_is_scoped_to_the_host_account() {
     let created = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
 
     let existing = repository
-        .claim_session(GUILD_A, 100, ACCOUNT, json!({"new": true}), 11)
+        .claim_reserved_session(GUILD_A, 100, ACCOUNT, json!({"new": true}), 11)
         .expect("retry claim");
     assert_eq!(existing, DotaSessionClaim::Existing(created.clone()));
 
@@ -564,15 +573,15 @@ fn claim_is_idempotent_and_busy_is_scoped_to_the_host_account() {
 fn terminal_failed_row_releases_account_but_needs_review_keeps_it_leased() {
     let (_file, repository) = fixture();
     let created = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
-    let failed = repository
-        .transition_phase(&created, DotaSessionPhase::Failed, created.revision, 11)
-        .expect("mark known failure");
+    let failed = advance(&repository, &created, 11, |next| {
+        next.phase = DotaSessionPhase::Failed;
+    });
     let next = claim_created(&repository, GUILD_B, 200, ACCOUNT, 12);
     assert_eq!(next.account_key, ACCOUNT);
 
-    let review = repository
-        .transition_phase(&next, DotaSessionPhase::NeedsReview, next.revision, 13)
-        .expect("mark review");
+    let review = advance(&repository, &next, 13, |next| {
+        next.phase = DotaSessionPhase::NeedsReview;
+    });
     let busy = repository
         .claim_session(GUILD_A, 300, ACCOUNT, json!({}), 14)
         .expect("claim while review is active");
@@ -594,18 +603,18 @@ fn optimistic_update_and_id_association_are_durable_after_pending_cleanup() {
     assert_eq!(gathering.revision, created.revision + 1);
     assert_eq!(gathering.updated_at, 20);
 
-    let lobby = repository
-        .attach_lobby_id(&gathering, "lobby-42", gathering.revision, 21)
-        .expect("attach lobby");
-    let running = repository
-        .transition_phase(&lobby, DotaSessionPhase::Running, lobby.revision, 22)
-        .expect("mark running");
-    let recorded = repository
-        .attach_valve_match_id(&running, "987654321", running.revision, 23)
-        .expect("attach Valve match");
-    let recorded = repository
-        .transition_phase(&recorded, DotaSessionPhase::Recorded, recorded.revision, 24)
-        .expect("mark recorded");
+    let lobby = advance(&repository, &gathering, 21, |next| {
+        next.lobby_id = Some("lobby-42".to_owned());
+    });
+    let running = advance(&repository, &lobby, 22, |next| {
+        next.phase = DotaSessionPhase::Running;
+    });
+    let recorded = advance(&repository, &running, 23, |next| {
+        next.valve_match_id = Some("987654321".to_owned());
+    });
+    let recorded = advance(&repository, &recorded, 24, |next| {
+        next.phase = DotaSessionPhase::Recorded;
+    });
 
     Connection::open(file.path())
         .expect("open fixture")
@@ -627,14 +636,7 @@ fn optimistic_update_and_id_association_are_durable_after_pending_cleanup() {
         .expect("reload recorded session")
         .expect("record remains after pending cleanup");
     assert_eq!(loaded, recorded);
-    assert_eq!(
-        repository
-            .session_by_valve_match_id("987654321")
-            .expect("lookup Valve ID")
-            .expect("Valve ID exists")
-            .pending_match_id,
-        100
-    );
+    assert_eq!(loaded.valve_match_id.as_deref(), Some("987654321"));
 }
 
 #[test]
@@ -659,9 +661,9 @@ fn stale_update_and_duplicate_valve_ids_fail_closed() {
         })
     ));
 
-    let first_with_valve = repository
-        .attach_valve_match_id(&first_next, "123", first_next.revision, 13)
-        .expect("attach first Valve ID");
+    let first_with_valve = advance(&repository, &first_next, 13, |next| {
+        next.valve_match_id = Some("123".to_owned());
+    });
     let mut duplicate = second.clone();
     duplicate.valve_match_id = Some("123".to_owned());
     assert!(matches!(
@@ -719,7 +721,7 @@ fn concurrent_claims_allow_only_one_active_host_lease() {
 fn invalid_account_key_is_rejected_before_sqlite_write() {
     let (_file, repository) = fixture();
     assert!(matches!(
-        repository.claim_session(GUILD_A, 100, "  ", json!({}), 10),
+        repository.claim_reserved_session(GUILD_A, 100, "  ", json!({}), 10),
         Err(DotaSessionRepositoryError::EmptyAccountKey)
     ));
 }
@@ -738,18 +740,13 @@ fn phase_serialization_matches_the_payload_contract() {
 fn active_sessions_include_review_and_exclude_terminal_rows() {
     let (_file, repository) = fixture();
     let created = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
-    let review = repository
-        .transition_phase(
-            &created,
-            DotaSessionPhase::NeedsReview,
-            created.revision,
-            11,
-        )
-        .expect("needs review");
+    let review = advance(&repository, &created, 11, |next| {
+        next.phase = DotaSessionPhase::NeedsReview;
+    });
     let other = claim_created(&repository, GUILD_B, 200, "steam-bot-secondary", 12);
-    repository
-        .transition_phase(&other, DotaSessionPhase::Cancelled, other.revision, 13)
-        .expect("cancel other");
+    advance(&repository, &other, 13, |next| {
+        next.phase = DotaSessionPhase::Cancelled;
+    });
     assert_eq!(
         repository.active_sessions().expect("active sessions"),
         [review]
@@ -760,13 +757,13 @@ fn active_sessions_include_review_and_exclude_terminal_rows() {
 fn recent_sessions_are_newest_first_and_bounded() {
     let (_file, repository) = fixture();
     let first = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
-    let first = repository
-        .transition_phase(&first, DotaSessionPhase::Failed, first.revision, 30)
-        .expect("fail first");
+    let first = advance(&repository, &first, 30, |next| {
+        next.phase = DotaSessionPhase::Failed;
+    });
     let second = claim_created(&repository, GUILD_B, 200, "steam-bot-secondary", 20);
-    let _second = repository
-        .transition_phase(&second, DotaSessionPhase::Recorded, second.revision, 40)
-        .expect("record second");
+    let _second = advance(&repository, &second, 40, |next| {
+        next.phase = DotaSessionPhase::Recorded;
+    });
 
     assert_eq!(
         repository
@@ -789,9 +786,9 @@ fn recent_sessions_are_newest_first_and_bounded() {
 fn sqlite_unique_valve_index_is_retained_by_the_fixture_contract() {
     let (_file, repository) = fixture();
     let first = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
-    let first = repository
-        .attach_valve_match_id(&first, "1", first.revision, 11)
-        .expect("attach Valve ID");
+    let first = advance(&repository, &first, 11, |next| {
+        next.valve_match_id = Some("1".to_owned());
+    });
     let second = claim_created(&repository, GUILD_B, 200, "steam-bot-secondary", 12);
     let mut duplicate = second.clone();
     duplicate.valve_match_id = Some("1".to_owned());

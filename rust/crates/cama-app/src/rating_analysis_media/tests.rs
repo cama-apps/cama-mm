@@ -6,6 +6,7 @@ use crate::rating_comparison_service::{
 };
 
 use super::*;
+use crate::png_codec::DecodedPng;
 
 fn stats(name: &str, brier: f64, accuracy: f64, log_loss: f64) -> RatingSystemStats {
     RatingSystemStats {
@@ -94,8 +95,8 @@ fn test_lazy_rating_plotters_render_pngs() {
 
     for chart in charts {
         let decoded = decode(&chart);
-        assert!(decoded.width > 0);
-        assert!(decoded.height > 0);
+        assert!(decoded.0.width > 0);
+        assert!(decoded.0.height > 0);
     }
 }
 
@@ -103,7 +104,7 @@ fn test_lazy_rating_plotters_render_pngs() {
 fn comparison_png_decodes_to_three_semantic_metric_panels() {
     let decoded = decode(&draw_rating_comparison_chart(&comparison()));
     assert_eq!(
-        (decoded.width, decoded.height),
+        (decoded.0.width, decoded.0.height),
         (COMPARISON_WIDTH, COMPARISON_HEIGHT)
     );
     assert!(decoded.count(DISCORD_ACCENT) > 5_000);
@@ -116,7 +117,7 @@ fn calibration_png_contains_reference_and_both_observed_curves() {
     let curves = calibration_curves();
     let decoded = decode(&draw_calibration_curve(&curves));
     assert_eq!(
-        (decoded.width, decoded.height),
+        (decoded.0.width, decoded.0.height),
         (CALIBRATION_WIDTH, CALIBRATION_HEIGHT)
     );
     assert!(decoded.count(DISCORD_ACCENT) > 100);
@@ -127,61 +128,27 @@ fn calibration_png_contains_reference_and_both_observed_curves() {
 #[test]
 fn trend_png_decodes_with_two_distinct_rolling_series() {
     let decoded = decode(&draw_prediction_over_time(&comparison(), 20).unwrap());
-    assert_eq!((decoded.width, decoded.height), (TREND_WIDTH, TREND_HEIGHT));
+    assert_eq!(
+        (decoded.0.width, decoded.0.height),
+        (TREND_WIDTH, TREND_HEIGHT)
+    );
     assert!(decoded.count(DISCORD_ACCENT) > 100);
     assert!(decoded.count(DISCORD_GREEN) > 100);
     assert!(draw_prediction_over_time(&comparison(), 26).is_err());
 }
 
-struct Decoded {
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
+struct Decoded(DecodedPng);
+
+fn decode(bytes: &[u8]) -> Decoded {
+    Decoded(crate::png_codec::decode_png(bytes, 4_000 * 4_000).expect("a valid PNG"))
 }
 
 impl Decoded {
     fn count(&self, color: Rgba) -> usize {
-        self.rgba
+        self.0
+            .pixels
             .chunks_exact(4)
             .filter(|pixel| *pixel == color.0)
             .count()
-    }
-}
-
-fn decode(bytes: &[u8]) -> Decoded {
-    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    let mut cursor = 8;
-    let mut width = 0;
-    let mut height = 0;
-    let mut idat = Vec::new();
-    while cursor < bytes.len() {
-        let length = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
-        let kind = &bytes[cursor + 4..cursor + 8];
-        let payload = &bytes[cursor + 8..cursor + 8 + length];
-        if kind == b"IHDR" {
-            width = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
-            height = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
-        } else if kind == b"IDAT" {
-            idat.extend_from_slice(payload);
-        }
-        cursor += length + 12;
-    }
-    let mut filtered = Vec::new();
-    std::io::Read::read_to_end(
-        &mut flate2::read::ZlibDecoder::new(idat.as_slice()),
-        &mut filtered,
-    )
-    .unwrap();
-    let stride = width * 4 + 1;
-    assert_eq!(filtered.len(), stride * height);
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for row in filtered.chunks_exact(stride) {
-        assert_eq!(row[0], 0);
-        rgba.extend_from_slice(&row[1..]);
-    }
-    Decoded {
-        width,
-        height,
-        rgba,
     }
 }

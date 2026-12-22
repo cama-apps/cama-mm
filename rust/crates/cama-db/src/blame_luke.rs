@@ -10,6 +10,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -128,13 +130,10 @@ impl BlameLukeRepository {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        set_ledger_context(
-            &transaction,
-            "blame_luke",
-            user_id,
-            Some(&related_id),
-            "Blame Luke animation",
-        )?;
+        LedgerContext::new("blame_luke", "Blame Luke animation")
+            .actor(user_id)
+            .related("blame_luke", &related_id)
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
@@ -143,7 +142,7 @@ impl BlameLukeRepository {
                AND COALESCE(jopacoin_balance, 0) >= ?1",
             params![BLAME_LUKE_COST, user_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
 
         let outcome = if changed == 1 {
             transaction.execute(
@@ -174,14 +173,7 @@ impl BlameLukeRepository {
     ) -> Result<BlameLukeChargeOutcome, BlameLukeRepositoryError> {
         validate_spend_amount(BLAME_LUKE_COST)?;
         let connection = open_runtime_connection(&self.path)?;
-        let balance = connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                 FROM players WHERE discord_id=?1 AND guild_id=?2",
-                params![user_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+        let balance = balances::player_balance(&connection, user_id, guild_id)?;
         Ok(match balance {
             None => BlameLukeChargeOutcome::Unregistered,
             Some(balance) if balance < BLAME_LUKE_COST => BlameLukeChargeOutcome::InsufficientFunds,
@@ -266,13 +258,10 @@ impl BlameLukeRepository {
         let related_id = i64::try_from(identity.selected_reason_index)
             .map_err(|_| BlameLukeRepositoryError::ReasonIndexOverflow)?
             .to_string();
-        set_ledger_context(
-            &transaction,
-            "blame_luke",
-            identity.user_id,
-            Some(&related_id),
-            "Blame Luke animation",
-        )?;
+        LedgerContext::new("blame_luke", "Blame Luke animation")
+            .actor(identity.user_id)
+            .related("blame_luke", &related_id)
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
@@ -281,7 +270,7 @@ impl BlameLukeRepository {
                AND COALESCE(jopacoin_balance, 0) >= ?1",
             params![BLAME_LUKE_COST, identity.user_id, identity.guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
 
         let outcome = if changed == 1 {
             transaction.execute(
@@ -345,15 +334,12 @@ impl BlameLukeRepository {
             params![serde_json::to_string(&operation)?, guild_id, key, raw],
         )?;
         if updated == 1 {
-            set_ledger_context(
-                &transaction,
-                "blame_luke",
-                operation.user_id,
-                Some(&operation.selected_reason_index.to_string()),
-                "Blame Luke delivery",
-            )?;
-            cama_db_core::credit_nonprofit(&transaction, guild_id, BLAME_LUKE_COST)?;
-            clear_ledger_context(&transaction)?;
+            LedgerContext::new("blame_luke", "Blame Luke delivery")
+                .actor(operation.user_id)
+                .related("blame_luke", operation.selected_reason_index)
+                .set(&transaction)?;
+            balances::credit_nonprofit(&transaction, guild_id, BLAME_LUKE_COST)?;
+            ledger::clear(&transaction)?;
         }
         transaction.commit()?;
         Ok(updated == 1)
@@ -383,13 +369,10 @@ impl BlameLukeRepository {
             transaction.commit()?;
             return Ok(false);
         }
-        set_ledger_context(
-            &transaction,
-            "blame_luke_refund",
-            operation.user_id,
-            None,
-            "Blame Luke delivery refund",
-        )?;
+        LedgerContext::new("blame_luke_refund", "Blame Luke delivery refund")
+            .actor(operation.user_id)
+            .related_type("blame_luke")
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -397,7 +380,7 @@ impl BlameLukeRepository {
              WHERE discord_id = ?2 AND guild_id = ?3",
             params![BLAME_LUKE_COST, operation.user_id, operation.guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if changed != 1 {
             return Err(BlameLukeRepositoryError::RefundPlayerMissing);
         }
@@ -415,25 +398,13 @@ impl BlameLukeRepository {
         Ok(true)
     }
 
-    /// Refund all charged operations left by an interrupted provider.  Each
-    /// operation gets its own idempotent transaction so one malformed/missing
-    /// player cannot make the rest of the durable queue invisible forever.
+    /// Refund every charged operation an interrupted provider left behind in these guilds.
+    ///
+    /// Each operation gets its own idempotent transaction, so one malformed row or missing
+    /// player cannot strand the rest of the queue.
     pub fn recover_pending_interactions(
         &self,
-    ) -> Result<BlameLukeRecoverySummary, BlameLukeRepositoryError> {
-        self.recover_pending_interactions_scoped(None)
-    }
-
-    pub fn recover_pending_interactions_for_guilds(
-        &self,
         guild_ids: &BTreeSet<i64>,
-    ) -> Result<BlameLukeRecoverySummary, BlameLukeRepositoryError> {
-        self.recover_pending_interactions_scoped(Some(guild_ids))
-    }
-
-    fn recover_pending_interactions_scoped(
-        &self,
-        guild_ids: Option<&BTreeSet<i64>>,
     ) -> Result<BlameLukeRecoverySummary, BlameLukeRepositoryError> {
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
@@ -456,7 +427,7 @@ impl BlameLukeRepository {
                     continue;
                 }
             };
-            if guild_ids.is_some_and(|guild_ids| !guild_ids.contains(&operation.guild_id)) {
+            if !guild_ids.contains(&operation.guild_id) {
                 continue;
             }
             if operation.status == BlameLukeOperationStatus::Charged {
@@ -485,13 +456,10 @@ impl BlameLukeRepository {
     pub fn refund(&self, user_id: i64, guild_id: i64) -> Result<(), BlameLukeRepositoryError> {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_ledger_context(
-            &transaction,
-            "blame_luke_refund",
-            user_id,
-            None,
-            "Blame Luke delivery refund",
-        )?;
+        LedgerContext::new("blame_luke_refund", "Blame Luke delivery refund")
+            .actor(user_id)
+            .related_type("blame_luke")
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -499,7 +467,7 @@ impl BlameLukeRepository {
              WHERE discord_id = ?2 AND guild_id = ?3",
             params![BLAME_LUKE_COST, user_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if changed != 1 {
             return Err(BlameLukeRepositoryError::RefundPlayerMissing);
         }
@@ -590,28 +558,6 @@ pub fn validate_spend_amount(amount: i64) -> Result<(), BlameLukeRepositoryError
     if amount < 0 {
         return Err(BlameLukeRepositoryError::NegativeSpendAmount);
     }
-    Ok(())
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: i64,
-    related_id: Option<&str>,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason
-         ) VALUES (1, ?1, ?2, 'blame_luke', ?3, ?4)",
-        params![source, actor_id, related_id, reason],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
     Ok(())
 }
 
@@ -942,7 +888,7 @@ mod tests {
         let restarted = BlameLukeRepository::new(&fixture.path);
         assert_eq!(
             restarted
-                .recover_pending_interactions()
+                .recover_pending_interactions(&BTreeSet::from([GUILD]))
                 .expect("READY pending refund"),
             BlameLukeRecoverySummary {
                 operations_recovered: 1,
@@ -952,7 +898,7 @@ mod tests {
         assert_eq!(fixture.balance(), 25);
         assert_eq!(
             restarted
-                .recover_pending_interactions()
+                .recover_pending_interactions(&BTreeSet::from([GUILD]))
                 .expect("repeat READY recovery"),
             BlameLukeRecoverySummary::default()
         );
@@ -979,7 +925,7 @@ mod tests {
             .expect("second pending charge");
 
         let summary = repository
-            .recover_pending_interactions()
+            .recover_pending_interactions(&BTreeSet::from([GUILD]))
             .expect("recover both pending operations");
         assert_eq!(
             summary,
@@ -1009,7 +955,7 @@ mod tests {
             .expect("inject malformed durable row");
 
         let error = repository
-            .recover_pending_interactions()
+            .recover_pending_interactions(&BTreeSet::from([GUILD]))
             .expect_err("surface malformed row after processing all operations");
         assert!(matches!(error, BlameLukeRepositoryError::OperationJson(_)));
         assert_eq!(fixture.balance(), 25);
@@ -1022,7 +968,7 @@ mod tests {
             .expect("remove malformed durable row");
         assert_eq!(
             repository
-                .recover_pending_interactions()
+                .recover_pending_interactions(&BTreeSet::from([GUILD]))
                 .expect("repeat recovery"),
             BlameLukeRecoverySummary::default()
         );

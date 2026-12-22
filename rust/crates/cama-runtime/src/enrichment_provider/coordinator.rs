@@ -12,7 +12,7 @@ fn enrichment_request(
     EnrichMatchRequest {
         internal_match_id: InternalMatchId(match_id),
         valve_match_id: ValveMatchId(valve_match_id),
-        guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+        guild_id: Some(cama_domain::guild::GuildId(guild_id)),
         source: EnrichmentSource::Auto,
         confidence: Some(1.0),
         skip_validation: false,
@@ -57,7 +57,7 @@ impl EnrichmentHandler {
                 .and_then(|value| project_match_details(value, valve_match_id));
             if let Some(details) = details {
                 let enrichment = Arc::clone(&self.enrichment);
-                let result = run_blocking(move || {
+                let result = blocking("enrichment", move || {
                     Ok::<_, String>(enrichment.enrich_match(enrichment_request(
                         guild_id,
                         match_id,
@@ -91,7 +91,7 @@ impl EnrichmentHandler {
         for delay in &self.enrichment_retry_delays {
             tokio::time::sleep(*delay).await;
             let enrichment = Arc::clone(&self.enrichment);
-            let result = run_blocking(move || {
+            let result = blocking("enrichment", move || {
                 Ok::<_, String>(enrichment.enrich_match(enrichment_request(
                     guild_id,
                     match_id,
@@ -125,7 +125,7 @@ impl EnrichmentHandler {
                 tokio::time::sleep(delay).await;
                 let matches = matches.clone();
                 let enrichment = Arc::clone(&enrichment);
-                let result = run_blocking(move || {
+                let result = blocking("enrichment", move || {
                     let raw = matches
                         .raw_enrichment_data(match_id, Some(guild_id))
                         .map_err(|e| e.to_string())?;

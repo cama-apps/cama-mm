@@ -1,8 +1,8 @@
 //! Dig persistence repositories compiled independently from other database slices.
 
-pub(crate) use cama_db_core::{RuntimeConnection, open_runtime_connection};
 #[cfg(test)]
-pub(crate) use cama_db_core::{expected_migrations, schema_manager};
+pub(crate) use cama_db_core::schema_manager;
+pub(crate) use cama_db_core::{RuntimeConnection, open_runtime_connection};
 #[cfg(test)]
 pub(crate) use cama_db_match::core_repositories;
 
@@ -24,8 +24,6 @@ pub mod dig_gear_runtime;
 pub mod dig_guild_modifiers;
 #[path = "../../cama-db/src/dig_inventory.rs"]
 pub mod dig_inventory_repository;
-#[path = "../../cama-db/src/dig_migration_contracts.rs"]
-pub mod dig_migration_contracts;
 #[path = "../../cama-db/src/dig_miner_runtime.rs"]
 pub mod dig_miner_runtime;
 #[path = "../../cama-db/src/dig_prestige_runtime.rs"]

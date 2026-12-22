@@ -324,40 +324,6 @@ pub fn role_breakdown(matches: &[YearMatchRow]) -> Option<RoleBreakdownWrapped> 
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DegenScore {
-    pub total: i64,
-    pub title: String,
-    pub emoji: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WrappedAward {
-    pub category: String,
-    pub title: String,
-    pub stat_name: String,
-    pub stat_value: String,
-    pub discord_id: i64,
-    pub discord_username: String,
-    pub emoji: String,
-    pub flavor_text: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct WrappedAwardStats {
-    pub discord_id: i64,
-    pub discord_username: String,
-    pub games_played: i64,
-    pub avg_gpm: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct WrappedRatingChange {
-    pub discord_id: i64,
-    pub discord_username: String,
-    pub rating_change: f64,
-}
-
 const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let adjusted_year = year - if month <= 2 { 1 } else { 0 };
     let era = if adjusted_year >= 0 {
@@ -377,89 +343,6 @@ pub const fn year_timestamps(year: i32) -> (i64, i64) {
         days_from_civil(year, 1, 1) * 86_400,
         days_from_civil(year + 1, 1, 1) * 86_400,
     )
-}
-
-fn award_from_stats(
-    stats: &WrappedAwardStats,
-    category: &str,
-    title: &str,
-    stat_name: &str,
-    stat_value: String,
-    emoji: &str,
-) -> WrappedAward {
-    WrappedAward {
-        category: category.to_owned(),
-        title: title.to_owned(),
-        stat_name: stat_name.to_owned(),
-        stat_value,
-        discord_id: stats.discord_id,
-        discord_username: stats.discord_username.clone(),
-        emoji: emoji.to_owned(),
-        flavor_text: String::new(),
-    }
-}
-
-pub fn generate_awards(
-    match_stats: &[WrappedAwardStats],
-    rating_changes: &[WrappedRatingChange],
-) -> Vec<WrappedAward> {
-    let mut awards = Vec::new();
-    if let Some(stats) = match_stats
-        .iter()
-        .max_by(|left, right| left.avg_gpm.total_cmp(&right.avg_gpm))
-    {
-        awards.push(award_from_stats(
-            stats,
-            "performance",
-            "Highest average GPM",
-            "Best GPM",
-            format!("{:.0} avg", stats.avg_gpm),
-            "💰",
-        ));
-    }
-    if let Some(stats) = match_stats.iter().max_by_key(|stats| stats.games_played) {
-        awards.push(award_from_stats(
-            stats,
-            "fun",
-            "Most games played",
-            "Most Games",
-            stats.games_played.to_string(),
-            "🕰️",
-        ));
-    }
-    if let Some(change) = rating_changes
-        .iter()
-        .filter(|change| change.rating_change > 0.0)
-        .max_by(|left, right| left.rating_change.total_cmp(&right.rating_change))
-    {
-        awards.push(WrappedAward {
-            category: "rating".to_owned(),
-            title: "Largest rating gain".to_owned(),
-            stat_name: "Rating Gained".to_owned(),
-            stat_value: format!("+{:.0}", change.rating_change),
-            discord_id: change.discord_id,
-            discord_username: change.discord_username.clone(),
-            emoji: "📈".to_owned(),
-            flavor_text: String::new(),
-        });
-    }
-    if let Some(change) = rating_changes
-        .iter()
-        .filter(|change| change.rating_change < 0.0)
-        .min_by(|left, right| left.rating_change.total_cmp(&right.rating_change))
-    {
-        awards.push(WrappedAward {
-            category: "rating".to_owned(),
-            title: "Largest rating loss".to_owned(),
-            stat_name: "Rating Lost".to_owned(),
-            stat_value: format!("{:.0}", change.rating_change),
-            discord_id: change.discord_id,
-            discord_username: change.discord_username.clone(),
-            emoji: "📉".to_owned(),
-            flavor_text: String::new(),
-        });
-    }
-    awards
 }
 
 #[cfg(test)]

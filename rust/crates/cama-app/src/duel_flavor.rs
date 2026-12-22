@@ -5,6 +5,7 @@
 //! while every policy decision remains deterministic and locally testable.
 
 use crate::duel::{FlavorDetails, FlavorEvent, FlavorPort};
+use cama_domain::discord_content::{compatibility_fold, is_unicode_format};
 use thiserror::Error;
 
 pub const SYSTEM_PROMPT: &str = concat!(
@@ -77,18 +78,6 @@ const VOIDED_FALLBACKS: [&str; 2] = [
 const UNRESOLVED_FALLBACKS: [&str; 2] = [
     "🗡️ The meadow still waits: two knights sworn to a tilt that no one has ridden.",
     "🗡️ The rolls show an unfinished trial; even the wards have expired waiting.",
-];
-
-pub const ALL_FLAVOR_EVENTS: [FlavorEvent; 9] = [
-    FlavorEvent::Issued,
-    FlavorEvent::Reminder,
-    FlavorEvent::AcceptedCombat,
-    FlavorEvent::AcceptedFive,
-    FlavorEvent::Declined,
-    FlavorEvent::Expired,
-    FlavorEvent::Resolved,
-    FlavorEvent::Voided,
-    FlavorEvent::Unresolved,
 ];
 
 pub fn fallbacks(event: FlavorEvent) -> &'static [&'static str; 2] {
@@ -173,15 +162,6 @@ pub trait DuelFlavorChoicePort {
     fn choose_index(&mut self, option_count: usize) -> usize;
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FirstDuelFlavorChoice;
-
-impl DuelFlavorChoicePort for FirstDuelFlavorChoice {
-    fn choose_index(&mut self, _option_count: usize) -> usize {
-        0
-    }
-}
-
 pub struct DuelFlavorService<L, C, S> {
     llm: Option<L>,
     config: Option<C>,
@@ -200,14 +180,6 @@ where
             config,
             selector,
         }
-    }
-
-    pub fn llm(&self) -> Option<&L> {
-        self.llm.as_ref()
-    }
-
-    pub fn config(&self) -> Option<&C> {
-        self.config.as_ref()
     }
 
     pub fn generate(
@@ -339,43 +311,6 @@ pub fn sanitize_output(value: &str, max_length: usize) -> String {
     }
 }
 
-fn compatibility_fold(character: char) -> char {
-    match character {
-        '\u{3000}' => ' ',
-        '\u{ff01}'..='\u{ff5e}' => {
-            char::from_u32(u32::from(character) - 0xfee0).unwrap_or(character)
-        }
-        _ => character,
-    }
-}
-
-fn is_unicode_format(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00ad}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-    )
-}
-
 pub fn contains_link_or_markup(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     if lower.contains("://")
@@ -466,6 +401,26 @@ fn token_contains_network_address(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL_FLAVOR_EVENTS: [FlavorEvent; 9] = [
+        FlavorEvent::Issued,
+        FlavorEvent::Reminder,
+        FlavorEvent::AcceptedCombat,
+        FlavorEvent::AcceptedFive,
+        FlavorEvent::Declined,
+        FlavorEvent::Expired,
+        FlavorEvent::Resolved,
+        FlavorEvent::Voided,
+        FlavorEvent::Unresolved,
+    ];
+
+    struct FirstDuelFlavorChoice;
+
+    impl DuelFlavorChoicePort for FirstDuelFlavorChoice {
+        fn choose_index(&mut self, _option_count: usize) -> usize {
+            0
+        }
+    }
 
     #[derive(Clone, Debug)]
     struct RecordingLlm {
@@ -562,7 +517,7 @@ mod tests {
         assert!(!result.contains('\n'));
         assert!(result.chars().count() <= 300);
 
-        let requests = &service.llm().expect("LLM configured").requests;
+        let requests = &service.llm.as_ref().expect("LLM configured").requests;
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert!(!request.system_prompt.contains("Game of Thrones"));
@@ -577,7 +532,10 @@ mod tests {
         );
         assert!(request.system_prompt.ends_with(PROMPT_CONSTRAINTS));
         assert_eq!(request.feature, "duel.issued");
-        assert_eq!(service.config().expect("config present").guild_ids, [42]);
+        assert_eq!(
+            service.config.as_ref().expect("config present").guild_ids,
+            [42]
+        );
     }
 
     #[test]
@@ -637,8 +595,18 @@ mod tests {
         let result = service.generate(FlavorEvent::Declined, 42, &[]);
 
         assert_eq!(result, fallbacks(FlavorEvent::Declined)[0]);
-        assert!(service.llm().expect("LLM configured").requests.is_empty());
-        assert_eq!(service.config().expect("config present").guild_ids, [42]);
+        assert!(
+            service
+                .llm
+                .as_ref()
+                .expect("LLM configured")
+                .requests
+                .is_empty()
+        );
+        assert_eq!(
+            service.config.as_ref().expect("config present").guild_ids,
+            [42]
+        );
     }
 
     #[test]
@@ -670,7 +638,10 @@ mod tests {
         let result = service.generate(FlavorEvent::Resolved, 42, &[]);
 
         assert_eq!(result, fallbacks(FlavorEvent::Resolved)[0]);
-        assert_eq!(service.llm().expect("LLM configured").requests.len(), 1);
+        assert_eq!(
+            service.llm.as_ref().expect("LLM configured").requests.len(),
+            1
+        );
     }
 
     #[test]
@@ -685,7 +656,7 @@ mod tests {
         );
 
         assert_eq!(result, "The lists are opened.");
-        let prompt = &service.llm().expect("LLM configured").requests[0].prompt;
+        let prompt = &service.llm.as_ref().expect("LLM configured").requests[0].prompt;
         assert!(
             !prompt.chars().any(|character| {
                 matches!(character, '<' | '>' | '@' | '`' | '\n' | '\r' | '\t')

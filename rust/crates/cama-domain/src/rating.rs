@@ -1,10 +1,7 @@
 //! Pure Glicko-2 and Cama rating policy.
 //!
-//! The Python application uses the third-party `glicko2.Player` both directly
-//! and through a `FixedVolatilityPlayer` subclass.  This module keeps those two
-//! behaviours in one typed player: [`Player::new`] uses the canonical dynamic
-//! volatility update, while [`Player::new_fixed`] preserves volatility exactly.
-//! Cama-created players and all synthetic team representatives are fixed.
+//! Volatility is an input that rating periods never change, so [`Player::update`]
+//! omits Glicko-2's iterative volatility step.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,8 +23,6 @@ pub const LEGACY_STREAK_MULTIPLIER_PER_GAME: f64 = 0.20;
 pub const LEGACY_STREAK_THRESHOLD: i64 = 3;
 
 pub const GLICKO2_SCALE: f64 = 173.7178;
-pub const GLICKO2_TAU: f64 = 0.5;
-const VOLATILITY_EPSILON: f64 = 0.000_001;
 
 /// Bound both the continuous rating change and the difference between rounded displayed ratings.
 pub(crate) fn cap_rating_update(
@@ -71,49 +66,16 @@ pub const fn cap_glicko_rd(rd: f64) -> f64 {
     }
 }
 
-/// SQLite-like values accepted by the historical streak parsers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RecordedValue<'a> {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(&'a str),
-    Boolean(bool),
-    Invalid,
-}
-
-/// Parse a persisted per-match streak rate, falling back to the legacy curve.
+/// Streak rate recorded with a match; older rows without one used the legacy curve.
 #[must_use]
-pub fn recorded_streak_rate(value: RecordedValue<'_>) -> f64 {
-    match value {
-        RecordedValue::Null | RecordedValue::Invalid => LEGACY_STREAK_MULTIPLIER_PER_GAME,
-        RecordedValue::Integer(value) => value as f64,
-        RecordedValue::Real(value) => value,
-        RecordedValue::Text(value) => value
-            .trim()
-            .parse()
-            .unwrap_or(LEGACY_STREAK_MULTIPLIER_PER_GAME),
-        RecordedValue::Boolean(value) => f64::from(u8::from(value)),
-    }
+pub fn recorded_streak_rate(recorded: Option<f64>) -> f64 {
+    recorded.unwrap_or(LEGACY_STREAK_MULTIPLIER_PER_GAME)
 }
 
-/// Parse a persisted per-match streak threshold, falling back to the legacy value.
+/// Streak threshold recorded with a match; older rows without one used the legacy value.
 #[must_use]
-pub fn recorded_streak_threshold(value: RecordedValue<'_>) -> i64 {
-    match value {
-        RecordedValue::Null | RecordedValue::Invalid => LEGACY_STREAK_THRESHOLD,
-        RecordedValue::Integer(value) => value,
-        RecordedValue::Real(value) if value.is_finite() => value.trunc() as i64,
-        RecordedValue::Real(_) => LEGACY_STREAK_THRESHOLD,
-        RecordedValue::Text(value) => value.trim().parse().unwrap_or(LEGACY_STREAK_THRESHOLD),
-        RecordedValue::Boolean(value) => i64::from(value),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum VolatilityPolicy {
-    Dynamic,
-    Fixed,
+pub fn recorded_streak_threshold(recorded: Option<i64>) -> i64 {
+    recorded.unwrap_or(LEGACY_STREAK_THRESHOLD)
 }
 
 /// A Glicko-2 player snapshot on the external rating/RD scale.
@@ -122,36 +84,21 @@ pub struct Player {
     pub rating: f64,
     pub rd: f64,
     pub volatility: f64,
-    volatility_policy: VolatilityPolicy,
 }
 
 impl Player {
-    /// Construct a canonical Glicko-2 player with inferred volatility.
     #[must_use]
     pub const fn new(rating: f64, rd: f64, volatility: f64) -> Self {
         Self {
             rating,
             rd,
             volatility,
-            volatility_policy: VolatilityPolicy::Dynamic,
-        }
-    }
-
-    /// Construct a player whose volatility remains an input, not inferred state.
-    #[must_use]
-    pub const fn new_fixed(rating: f64, rd: f64, volatility: f64) -> Self {
-        Self {
-            rating,
-            rd,
-            volatility,
-            volatility_policy: VolatilityPolicy::Fixed,
         }
     }
 
     /// Apply one Glicko-2 rating period containing the supplied opponents.
     ///
-    /// Cama match updates contain one synthetic opponent; accepting a slice
-    /// also pins parity with the underlying Python library's public operation.
+    /// Match updates contain one synthetic opponent representing the other team.
     pub fn update(&mut self, opponents: &[Opponent]) -> Result<(), RatingError> {
         if opponents.is_empty() {
             return Err(RatingError::NoOpponents);
@@ -181,20 +128,12 @@ impl Player {
             })
             .sum::<f64>();
 
-        let new_volatility = match self.volatility_policy {
-            VolatilityPolicy::Fixed => self.volatility,
-            VolatilityPolicy::Dynamic => {
-                new_volatility(phi, self.volatility, variance, variance * score_sum)
-            }
-        };
-
-        let pre_rating_phi = (phi * phi + new_volatility * new_volatility).sqrt();
+        let pre_rating_phi = (phi * phi + self.volatility * self.volatility).sqrt();
         let new_phi = 1.0 / (1.0 / (pre_rating_phi * pre_rating_phi) + 1.0 / variance).sqrt();
         let new_mu = mu + new_phi * new_phi * score_sum;
 
         self.rating = new_mu * GLICKO2_SCALE + 1500.0;
         self.rd = new_phi * GLICKO2_SCALE;
-        self.volatility = new_volatility;
         Ok(())
     }
 }
@@ -220,43 +159,6 @@ fn g(phi: f64) -> f64 {
 
 fn expectation(mu: f64, opponent_mu: f64, opponent_phi: f64) -> f64 {
     1.0 / (1.0 + (-g(opponent_phi) * (mu - opponent_mu)).exp())
-}
-
-fn volatility_objective(x: f64, delta: f64, phi: f64, variance: f64, a: f64) -> f64 {
-    let exponent = x.exp();
-    let numerator = exponent * (delta * delta - phi * phi - variance - exponent);
-    let denominator = 2.0 * (phi * phi + variance + exponent).powi(2);
-    numerator / denominator - (x - a) / GLICKO2_TAU.powi(2)
-}
-
-fn new_volatility(phi: f64, volatility: f64, variance: f64, delta: f64) -> f64 {
-    let a = (volatility * volatility).ln();
-    let mut left = a;
-    let mut right = if delta * delta > phi * phi + variance {
-        (delta * delta - phi * phi - variance).ln()
-    } else {
-        let mut k = 1.0;
-        while volatility_objective(a - k * GLICKO2_TAU, delta, phi, variance, a) < 0.0 {
-            k += 1.0;
-        }
-        a - k * GLICKO2_TAU
-    };
-
-    let mut f_left = volatility_objective(left, delta, phi, variance, a);
-    let mut f_right = volatility_objective(right, delta, phi, variance, a);
-    while (right - left).abs() > VOLATILITY_EPSILON {
-        let candidate = left + (left - right) * f_left / (f_right - f_left);
-        let f_candidate = volatility_objective(candidate, delta, phi, variance, a);
-        if f_candidate * f_right <= 0.0 {
-            left = right;
-            f_left = f_right;
-        } else {
-            f_left /= 2.0;
-        }
-        right = candidate;
-        f_right = f_candidate;
-    }
-    (left / 2.0).exp()
 }
 
 /// Deployment-configurable values consumed by the pure rating policy.
@@ -356,11 +258,6 @@ impl CamaRatingSystem {
     }
 
     #[must_use]
-    pub fn is_calibrated(&self, rd: f64) -> bool {
-        rd <= self.config.calibration_rd_threshold
-    }
-
-    #[must_use]
     pub const fn streak_multiplier_per_game(&self) -> f64 {
         self.config.streak_multiplier_per_game
     }
@@ -426,12 +323,12 @@ impl CamaRatingSystem {
     pub fn create_player_from_mmr(&self, mmr: Option<i32>) -> Player {
         let source_mmr = mmr.unwrap_or(4000);
         let rating = self.mmr_to_rating(self.new_player_seed_mmr(source_mmr));
-        Player::new_fixed(rating, self.initial_rd, self.initial_volatility)
+        Player::new(rating, self.initial_rd, self.initial_volatility)
     }
 
     #[must_use]
     pub const fn create_player_from_rating(&self, rating: f64, rd: f64, volatility: f64) -> Player {
-        Player::new_fixed(rating, cap_glicko_rd(rd), volatility)
+        Player::new(rating, cap_glicko_rd(rd), volatility)
     }
 
     #[must_use]
@@ -468,25 +365,6 @@ impl CamaRatingSystem {
     }
 
     #[must_use]
-    pub fn update_player_rating(
-        &self,
-        player: Player,
-        team_rating: f64,
-        opponent_rating: f64,
-        opponent_rd: f64,
-        result: f64,
-    ) -> UpdatedPlayer {
-        self.update_player_rating_with_modifiers(
-            player,
-            team_rating,
-            opponent_rating,
-            opponent_rd,
-            result,
-            PlayerUpdateModifiers::default(),
-        )
-    }
-
-    #[must_use]
     pub fn update_player_rating_with_modifiers(
         &self,
         player: Player,
@@ -496,7 +374,7 @@ impl CamaRatingSystem {
         result: f64,
         modifiers: PlayerUpdateModifiers,
     ) -> UpdatedPlayer {
-        let mut synthetic = Player::new_fixed(team_rating, player.rd, player.volatility);
+        let mut synthetic = Player::new(team_rating, player.rd, player.volatility);
         synthetic
             .update(&[Opponent::new(opponent_rating, opponent_rd, result)])
             .expect("a single synthetic opponent is always valid");
@@ -526,23 +404,6 @@ impl CamaRatingSystem {
             rd: player.rd.min(synthetic.rd.max(contraction_floor)),
             volatility: synthetic.volatility,
         }
-    }
-
-    pub fn update_ratings_after_match<Id>(
-        &self,
-        team1: &[TeamPlayer<Id>],
-        team2: &[TeamPlayer<Id>],
-        winning_team: i32,
-    ) -> Result<TeamUpdates<Id>, RatingError>
-    where
-        Id: Clone + Eq + Hash,
-    {
-        self.update_ratings_after_match_with_options(
-            team1,
-            team2,
-            winning_team,
-            &MatchUpdateOptions::default(),
-        )
     }
 
     pub fn update_ratings_after_match_with_options<Id>(
@@ -743,6 +604,43 @@ impl std::error::Error for RatingError {}
 mod tests {
     use super::*;
 
+    impl CamaRatingSystem {
+        fn update_player_rating(
+            &self,
+            player: Player,
+            team_rating: f64,
+            opponent_rating: f64,
+            opponent_rd: f64,
+            result: f64,
+        ) -> UpdatedPlayer {
+            self.update_player_rating_with_modifiers(
+                player,
+                team_rating,
+                opponent_rating,
+                opponent_rd,
+                result,
+                PlayerUpdateModifiers::default(),
+            )
+        }
+
+        fn update_ratings_after_match<Id>(
+            &self,
+            team1: &[TeamPlayer<Id>],
+            team2: &[TeamPlayer<Id>],
+            winning_team: i32,
+        ) -> Result<TeamUpdates<Id>, RatingError>
+        where
+            Id: Clone + Eq + Hash,
+        {
+            self.update_ratings_after_match_with_options(
+                team1,
+                team2,
+                winning_team,
+                &MatchUpdateOptions::default(),
+            )
+        }
+    }
+
     #[test]
     fn low_mmr_win_bonus_uses_pre_match_brackets_and_preserves_losses() {
         let system = CamaRatingSystem::default();
@@ -768,7 +666,7 @@ mod tests {
                 for result in [0.0, 0.5, 1.0] {
                     // Identical team strength and uncertainty isolate the player's bracket.
                     let baseline = system.update_player_rating_with_modifiers(
-                        Player::new_fixed(1500.0, 50.0, 0.06),
+                        Player::new(1500.0, 50.0, 0.06),
                         1500.0,
                         1500.0,
                         50.0,
@@ -776,7 +674,7 @@ mod tests {
                         modifiers,
                     );
                     let actual = system.update_player_rating_with_modifiers(
-                        Player::new_fixed(rating, 50.0, 0.06),
+                        Player::new(rating, 50.0, 0.06),
                         1500.0,
                         1500.0,
                         50.0,
@@ -1203,13 +1101,6 @@ mod tests {
             .unwrap();
         let change = (player.rating - 1500.0).abs();
         assert!(change > 0.0 && change < 100.0);
-    }
-
-    #[test]
-    fn test_is_calibrated_threshold() {
-        let system = CamaRatingSystem::default();
-        assert!(system.is_calibrated(CALIBRATION_RD_THRESHOLD));
-        assert!(!system.is_calibrated(CALIBRATION_RD_THRESHOLD + 0.1));
     }
 
     #[test]
@@ -1676,7 +1567,7 @@ mod tests {
             .unwrap();
         assert_close(player.rating, 1464.06, 0.5);
         assert_close(player.rd, 151.52, 0.5);
-        assert_close(player.volatility, 0.05999, 0.0001);
+        assert_eq!(player.volatility, 0.06);
     }
 
     fn streak(outcomes: &[bool], won: bool) -> StreakAdjustment {
@@ -1805,19 +1696,10 @@ mod tests {
 
     #[test]
     fn test_recorded_streak_helpers_fall_back_to_legacy_values() {
-        assert_close(recorded_streak_rate(RecordedValue::Null), 0.20, 1e-12);
-        assert_close(
-            recorded_streak_rate(RecordedValue::Text("not-a-number")),
-            0.20,
-            1e-12,
-        );
-        assert_close(recorded_streak_rate(RecordedValue::Real(0.30)), 0.30, 1e-12);
-        assert_eq!(recorded_streak_threshold(RecordedValue::Null), 3);
-        assert_eq!(
-            recorded_streak_threshold(RecordedValue::Text("not-a-number")),
-            3
-        );
-        assert_eq!(recorded_streak_threshold(RecordedValue::Integer(4)), 4);
+        assert_close(recorded_streak_rate(None), 0.20, 1e-12);
+        assert_close(recorded_streak_rate(Some(0.30)), 0.30, 1e-12);
+        assert_eq!(recorded_streak_threshold(None), 3);
+        assert_eq!(recorded_streak_threshold(Some(4)), 4);
     }
 
     #[test]

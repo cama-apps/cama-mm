@@ -48,38 +48,11 @@ pub const MILESTONES: [(i64, i64); 9] = [
 
 pub const STREAKS: [(i64, i64); 4] = [(3, 1), (7, 3), (14, 6), (30, 10)];
 
-/// Profit-only deductions shared by normal Dig yield and boss-victory yield.
-/// Basis points keep the transport-neutral mirror deterministic: the
-/// bankruptcy share is a flat number of basis points per outstanding penalty
-/// game, the vanity and low-priority taxes are flat shares of the same profit.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DigProfitPolicy {
-    /// Basis points withheld per outstanding penalty game. `0` never
-    /// withholds.
-    pub bankruptcy_penalty_bps_per_game: i64,
-    /// Penalty games the miner still has to win; `0` withholds nothing.
-    pub bankruptcy_penalty_games_remaining: i64,
-    /// Vanity tax on generated profit. `0` means the player is not taxable.
-    pub vanity_tax_basis_points: i64,
-    /// Low-priority tax on generated profit, accounted separately from the
-    /// vanity tax. `0` means the player is not in active low priority.
-    pub low_priority_tax_basis_points: i64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DigProfitSettlement {
-    pub gross: i64,
-    pub net: i64,
-    pub bankruptcy_penalty: i64,
-    pub vanity_tax: i64,
-    pub low_priority_tax: i64,
-}
-
 /// Apply a non-negative basis-point multiplier with Python's positive-value
 /// floor (`int(amount * multiplier)`). The i128 numerator keeps large but
 /// valid persisted amounts from overflowing before the authored truncation.
 #[must_use]
-pub fn scale_dig_reward_basis_points(amount: i64, basis_points: i64) -> i64 {
+fn scale_dig_reward_basis_points(amount: i64, basis_points: i64) -> i64 {
     if amount <= 0 || basis_points <= 0 {
         return 0;
     }
@@ -114,16 +87,6 @@ pub fn scale_dig_yield_once(amount: i64, multipliers_millionths: &[i64]) -> i64 
     (numerator / denominator).min(i128::from(i64::MAX)) as i64
 }
 
-fn percent_to_yield_millionths(percent: i64) -> i64 {
-    percent
-        .max(0)
-        .saturating_mul(DIG_YIELD_MULTIPLIER_SCALE / 100)
-}
-
-fn effective_yield_multiplier(explicit: Option<i64>, legacy_percent: i64) -> i64 {
-    explicit.unwrap_or_else(|| percent_to_yield_millionths(legacy_percent))
-}
-
 pub fn scale_dig_minigame_jc(amount: i64, scale_millionths: i64) -> i64 {
     if amount == 0 {
         return 0;
@@ -146,45 +109,6 @@ fn scale_dig_helltide_tax(amount: i64) -> i64 {
         base.saturating_add(1)
     } else {
         stronger
-    }
-}
-
-/// Apply both profit policies independently to the same positive gross yield.
-/// The withheld bankruptcy share is floored, rather than the kept share, so a
-/// 1-2 JC trivia- or Dig-sized reward is never rounded down to zero. It is
-/// truncated from the same `f64` product every other profit surface uses so
-/// one player state withholds the same JC everywhere.
-#[must_use]
-pub fn apply_jc_profit_policies(gross: i64, policy: DigProfitPolicy) -> DigProfitSettlement {
-    let gross = gross.max(0);
-    let rate_per_game = policy.bankruptcy_penalty_bps_per_game.clamp(0, 10_000) as f64 / 10_000.0;
-    let withheld_rate = cama_domain::bankruptcy::withheld_rate(
-        rate_per_game,
-        policy.bankruptcy_penalty_games_remaining,
-    );
-    let bankruptcy_penalty = (gross as f64 * withheld_rate) as i64;
-    let vanity_tax =
-        scale_dig_reward_basis_points(gross, policy.vanity_tax_basis_points.clamp(0, 10_000));
-    // Every sink takes its share of the same gross profit, so the combined
-    // withholding is clamped to that profit: a generated reward can be
-    // reduced to zero but must never turn into a wallet debit.
-    let low_priority_tax =
-        scale_dig_reward_basis_points(gross, policy.low_priority_tax_basis_points.clamp(0, 10_000))
-            .min(
-                gross
-                    .saturating_sub(bankruptcy_penalty)
-                    .saturating_sub(vanity_tax)
-                    .max(0),
-            );
-    DigProfitSettlement {
-        gross,
-        net: gross
-            .saturating_sub(bankruptcy_penalty)
-            .saturating_sub(vanity_tax)
-            .saturating_sub(low_priority_tax),
-        bankruptcy_penalty,
-        vanity_tax,
-        low_priority_tax,
     }
 }
 
@@ -401,13 +325,6 @@ pub fn sanitize_backstory(value: &str, max_chars: usize) -> String {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AutoBuyStatus {
-    Purchased,
-    QueuedFromInventory,
-    SkippedInsufficientBalance,
-}
-
 #[must_use]
 pub fn dig_advance_cap(stats: MinerAllocation, dynamite: bool, depth_charge: bool) -> i64 {
     let stat_effects = miner_stat_effects(
@@ -551,25 +468,7 @@ pub fn apply_boss_gate(
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TempBuff {
-    pub id: &'static str,
-    pub digs_remaining: i64,
-    pub advance_bonus: i64,
-    pub yield_percent: i64,
-}
-
-impl TempBuff {
-    pub fn consume(&mut self) {
-        self.digs_remaining = self.digs_remaining.saturating_sub(1);
-    }
-
-    #[must_use]
-    pub const fn active(&self) -> bool {
-        self.digs_remaining > 0
-    }
-}
-
+/// The part of a tunnel one dig changes, and what decides how far it goes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TunnelState {
     pub depth: i64,
@@ -577,158 +476,64 @@ pub struct TunnelState {
     pub balance: i64,
     pub total_digs: i64,
     pub last_dig_at: Option<i64>,
-    pub luminosity: i64,
     pub stats: MinerAllocation,
-    pub paid_digs_today: usize,
-    pub paid_dig_day: Option<i64>,
-    pub queued_consumables: Vec<&'static str>,
-    pub boss_preparation: Vec<&'static str>,
-    pub artifacts: Vec<&'static str>,
-    pub awarded_bosses: BTreeSet<i64>,
     pub defeated_bosses: BTreeSet<i64>,
     /// The next boss was fought or retreated from on the previous action, so
     /// this Dig stops short of it without opening the encounter.
     pub boss_resting: bool,
-    pub buff: Option<TempBuff>,
 }
 
-impl Default for TunnelState {
-    fn default() -> Self {
-        Self {
-            depth: 0,
-            max_depth: 0,
-            balance: 100,
-            total_digs: 0,
-            last_dig_at: None,
-            luminosity: 100,
-            stats: MinerAllocation::default(),
-            paid_digs_today: 0,
-            paid_dig_day: None,
-            queued_consumables: Vec::new(),
-            boss_preparation: Vec::new(),
-            artifacts: Vec::new(),
-            awarded_bosses: BTreeSet::new(),
-            defeated_bosses: BTreeSet::new(),
-            boss_resting: false,
-            buff: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What a dig rolled, before the payout rules.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DigOutcomeInput {
     pub advance: i64,
-    pub gross_jc: i64,
-    /// Explicit cave-in discriminator.  A grappling hook can absorb all
-    /// blocks while the Dig is still a cave-in (no advancement/milestones).
+    /// Loot after every yield factor and flat bonus, before the payout cap.
+    pub base_jc: i64,
+    /// Not implied by `cave_in_loss`: a grappling hook can absorb every block
+    /// of a cave-in.
     pub cave_in: bool,
     pub cave_in_loss: i64,
     pub dynamite: bool,
     pub depth_charge: bool,
-    /// A temporary yield buff scales both loot and the base-payout ceiling.
-    pub yield_buff_percent: i64,
-    /// Exact temporary yield-buff multiplier, when the caller has a
-    /// fractional authored value such as `1.75`. `None` preserves the legacy
-    /// integer-percent input above for source compatibility.
-    pub yield_buff_multiplier_millionths: Option<i64>,
-    /// A mana/weather combo scales loot but does not lift the ceiling.
-    pub weather_yield_percent: i64,
-    /// Exact composition of all non-buff yield factors. When present this
-    /// supersedes `weather_yield_percent`; the two factors are composed with
-    /// the temporary buff and truncated once at the base-roll boundary.
-    pub yield_multiplier_millionths: Option<i64>,
-    /// Flat weather/gear/mutation JC bonuses are applied before the base cap
-    /// and minigame scale, matching the Python normal-Dig pipeline.
-    pub flat_jc_bonus: i64,
-    /// Fully composed base loot after yield factors, flat rewards,
-    /// corruption/mutation, Mana variance, and Prospector's Streak. Live Dig
-    /// supplies this because those stages share its request entropy; the pure
-    /// fallback keeps composing the legacy fields above.
-    pub pre_cap_jc: Option<i64>,
+    /// A temporary yield buff lifts the payout cap by the same factor.
+    pub yield_buff_multiplier_millionths: i64,
     pub overgrowth_bonus: i64,
-    /// Persisted daily-economy multiplier represented in basis points.  The
-    /// integer form keeps this policy input `Eq` while retaining Python's
-    /// half-up reward rounding at the settlement boundary.
+    /// The daily economy event's multiplier.
     pub economy_reward_multiplier_basis_points: i64,
-    /// Cave/event branches apply the daily economy before the central
-    /// positive-JC scale; ordinary Digs apply it after structural bonuses.
-    pub economy_before_positive_scale: bool,
-    /// Deployment minigame scale in millionths. Non-zero authored rewards
-    /// retain Python's half-up rounding and minimum magnitude of one.
+    /// Deployment-wide scale for minigame rewards.
     pub minigame_jc_delta_scale_millionths: i64,
-    /// Daily streak bonus is a separate bucket and is included in the
-    /// economy-event basis for ordinary positive Digs only.
     pub streak_bonus: i64,
-    /// Patient Step's multiplier for the daily streak bucket. Python floors
-    /// this bucket before it joins the minigame scale.
     pub streak_bonus_multiplier_basis_points: i64,
-    /// Ascension's milestone multiplier. Each crossed authored milestone is
-    /// floored independently before the milestone buckets are summed.
+    /// Applied to each crossed milestone, floored one by one.
     pub milestone_multiplier_basis_points: i64,
-    /// Request-local Plains/Blue deduction after the daily economy event and
-    /// before Helltide/profit policies. Plains is populated only when its
-    /// separate nonprofit credit succeeded; Blue is a deflationary sink.
+    /// Withheld after the economy event and before Helltide.
     pub mana_yield_tax: i64,
     pub helltide_tax: i64,
+    /// Authored events and pet work are not clipped to the advance cap.
     pub authored_event: bool,
-    /// Ordinary by default; the live adapter supplies the player's snapshot.
-    pub profit_policy: DigProfitPolicy,
-}
-
-impl Default for DigOutcomeInput {
-    fn default() -> Self {
-        Self {
-            advance: 1,
-            gross_jc: 0,
-            cave_in: false,
-            cave_in_loss: 0,
-            dynamite: false,
-            depth_charge: false,
-            yield_buff_percent: 100,
-            yield_buff_multiplier_millionths: None,
-            weather_yield_percent: 100,
-            yield_multiplier_millionths: None,
-            flat_jc_bonus: 0,
-            pre_cap_jc: None,
-            overgrowth_bonus: 0,
-            economy_reward_multiplier_basis_points: 10_000,
-            economy_before_positive_scale: false,
-            minigame_jc_delta_scale_millionths: DIG_YIELD_MULTIPLIER_SCALE,
-            streak_bonus: 0,
-            streak_bonus_multiplier_basis_points: DIG_REWARD_BASIS_POINTS,
-            milestone_multiplier_basis_points: DIG_REWARD_BASIS_POINTS,
-            mana_yield_tax: 0,
-            helltide_tax: 0,
-            authored_event: false,
-            profit_policy: DigProfitPolicy::default(),
-        }
-    }
+    /// Share of the profit withheld for outstanding bankruptcy games.
+    pub bankruptcy_withheld_rate: f64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DigOutcome {
     pub advance: i64,
     pub depth_after: i64,
-    pub max_depth_after: i64,
     pub gross_jc: i64,
-    pub economy_gross_jc: i64,
     pub economy_adjusted_jc: i64,
     pub jc_earned: i64,
     pub milestone_bonus: i64,
     pub streak_bonus: i64,
-    pub overgrowth_bonus: i64,
     pub mana_yield_tax: i64,
     pub bankruptcy_penalty: i64,
-    pub vanity_tax: i64,
-    pub low_priority_tax: i64,
     pub cave_in: bool,
     pub boss_encounter: Option<i64>,
 }
 
+/// Move the tunnel by one dig and pay out what it earned.
 pub fn apply_dig_outcome(state: &mut TunnelState, input: DigOutcomeInput, now: i64) -> DigOutcome {
     let old_max_depth = state.max_depth;
-    let cave_in = input.cave_in || input.cave_in_loss > 0;
-    let (advance, depth_after, boss_encounter) = if cave_in {
+    let (advance, depth_after, boss_encounter) = if input.cave_in {
         (0, (state.depth - input.cave_in_loss).max(0), None)
     } else {
         let raw = if input.authored_event {
@@ -750,170 +555,97 @@ pub fn apply_dig_outcome(state: &mut TunnelState, input: DigOutcomeInput, now: i
     state.total_digs += 1;
     state.last_dig_at = Some(now);
 
-    let buff_multiplier = effective_yield_multiplier(
-        input.yield_buff_multiplier_millionths,
-        input.yield_buff_percent,
+    let payout_cap = scale_dig_yield_once(
+        BASE_DIG_JC_PAYOUT_CAP,
+        &[input.yield_buff_multiplier_millionths],
     );
-    let yield_multiplier = effective_yield_multiplier(
-        input.yield_multiplier_millionths,
-        input.weather_yield_percent,
-    );
-    // Python composes the weather/relic/ascension factors and the temporary
-    // buff before its one `int(...)` conversion. Keep that truncation at this
-    // boundary instead of truncating each factor in sequence.
-    let adjusted_base = input.pre_cap_jc.map_or_else(
-        || {
-            scale_dig_yield_once(input.gross_jc.max(0), &[yield_multiplier, buff_multiplier])
-                .saturating_add(input.flat_jc_bonus)
-                .max(0)
-        },
-        |pre_cap_jc| pre_cap_jc.max(0),
-    );
-    let lifted_cap = scale_dig_yield_once(BASE_DIG_JC_PAYOUT_CAP, &[buff_multiplier]);
-    let capped_base = adjusted_base.min(lifted_cap);
-    let milestone_bonus = if cave_in {
-        0
+    let (milestone_bonus, streak_bonus) = if input.cave_in {
+        (0, 0)
     } else {
-        let multiplier = input.milestone_multiplier_basis_points.clamp(0, i64::MAX);
-        MILESTONES
-            .iter()
-            .filter(|(depth, _)| old_max_depth < *depth && state.max_depth >= *depth)
-            .map(|(_, bonus)| scale_dig_reward_basis_points(*bonus, multiplier))
-            .sum()
-    };
-    let apply_economy = |amount: i64| {
-        if amount <= 0 {
-            0
-        } else {
-            // Daily economy uses half-up rounding on an already integer
-            // bucket, unlike the floor used for authored yield/perk factors.
-            let numerator = i128::from(amount).saturating_mul(i128::from(
-                input.economy_reward_multiplier_basis_points.max(0),
-            ));
-            ((numerator + i128::from(DIG_REWARD_BASIS_POINTS / 2))
-                / i128::from(DIG_REWARD_BASIS_POINTS))
-            .min(i128::from(i64::MAX)) as i64
-        }
-    };
-    let streak_bonus = if cave_in {
-        0
-    } else {
-        scale_dig_reward_basis_points(
-            input.streak_bonus.max(0),
-            input
-                .streak_bonus_multiplier_basis_points
-                .clamp(0, i64::MAX),
+        (
+            MILESTONES
+                .iter()
+                .filter(|(depth, _)| old_max_depth < *depth && state.max_depth >= *depth)
+                .map(|(_, bonus)| {
+                    scale_dig_reward_basis_points(*bonus, input.milestone_multiplier_basis_points)
+                })
+                .sum(),
+            scale_dig_reward_basis_points(
+                input.streak_bonus,
+                input.streak_bonus_multiplier_basis_points,
+            )
+            .min(DIG_STREAK_JC_PAYOUT_CAP),
         )
-        .min(DIG_STREAK_JC_PAYOUT_CAP)
     };
-    // Normal Dig structural additions (milestone and streak) are part of the
-    // minigame basis. Cave/event branches intentionally leave those buckets at
-    // zero and apply the economy event before the central positive scale.
-    let structural_base = capped_base.saturating_add(if input.economy_before_positive_scale {
-        0
-    } else {
-        milestone_bonus.saturating_add(streak_bonus)
-    });
     let gross_jc = scale_dig_minigame_jc(
-        structural_base.max(0),
+        input.base_jc.clamp(0, payout_cap) + milestone_bonus + streak_bonus,
         input.minigame_jc_delta_scale_millionths,
     );
-    let scaled_base = if input.economy_before_positive_scale {
-        scale_positive_dig_jc(apply_economy(gross_jc))
-    } else {
-        scale_positive_dig_jc(gross_jc)
+    // The daily economy event rounds half up on a whole amount, unlike the
+    // floor used for yield and perk factors.
+    let apply_economy = |amount: i64| {
+        let numerator = i128::from(amount.max(0)).saturating_mul(i128::from(
+            input.economy_reward_multiplier_basis_points.max(0),
+        ));
+        ((numerator + i128::from(DIG_REWARD_BASIS_POINTS / 2))
+            / i128::from(DIG_REWARD_BASIS_POINTS))
+        .min(i128::from(i64::MAX)) as i64
     };
-    let tax = if cave_in {
-        0
+    // Cave-in salvage takes the economy event before the positive scale and is
+    // never taxed by Helltide. An ordinary dig takes it last, Overgrowth
+    // included.
+    let (economy_adjusted_jc, positive_jc, helltide_tax) = if input.cave_in {
+        let adjusted = apply_economy(gross_jc);
+        (adjusted, scale_positive_dig_jc(adjusted), 0)
     } else {
-        scale_dig_helltide_tax(input.helltide_tax)
+        let adjusted = apply_economy(
+            scale_positive_dig_jc(gross_jc).saturating_add(input.overgrowth_bonus.max(0)),
+        );
+        (
+            adjusted,
+            adjusted,
+            scale_dig_helltide_tax(input.helltide_tax),
+        )
     };
-    let overgrowth_bonus = if cave_in {
-        0
-    } else {
-        input.overgrowth_bonus.max(0)
-    };
-    let economy_gross_jc = if input.economy_before_positive_scale {
-        gross_jc
-    } else {
-        (scaled_base + overgrowth_bonus).max(0)
-    };
-    let economy_adjusted_jc = if input.economy_before_positive_scale {
-        apply_economy(gross_jc)
-    } else {
-        apply_economy(economy_gross_jc)
-    };
-    let positive_jc = if input.economy_before_positive_scale {
-        scaled_base
-    } else {
-        economy_adjusted_jc
-    };
-    let mana_yield_tax = input.mana_yield_tax.max(0).min(positive_jc);
-    let pre_policy_jc = positive_jc
-        .saturating_sub(mana_yield_tax)
-        .saturating_sub(tax)
+    let mana_yield_tax = input.mana_yield_tax.clamp(0, positive_jc);
+    let profit = (positive_jc - mana_yield_tax)
+        .saturating_sub(helltide_tax)
         .max(0);
-    let profit = apply_jc_profit_policies(pre_policy_jc, input.profit_policy);
-    let jc_earned = profit.net;
+    // Truncate the withheld share, not the kept one, so a 1 JC reward survives.
+    let bankruptcy_penalty = (profit as f64 * input.bankruptcy_withheld_rate) as i64;
+    let jc_earned = profit - bankruptcy_penalty;
     state.balance += jc_earned;
-    if let Some(buff) = state.buff.as_mut() {
-        buff.consume();
-        if !buff.active() {
-            state.buff = None;
-        }
-    }
 
     DigOutcome {
         advance,
         depth_after,
-        max_depth_after: state.max_depth,
         gross_jc,
-        economy_gross_jc,
         economy_adjusted_jc,
         jc_earned,
         milestone_bonus,
         streak_bonus,
-        overgrowth_bonus,
         mana_yield_tax,
-        bankruptcy_penalty: profit.bankruptcy_penalty,
-        vanity_tax: profit.vanity_tax,
-        low_priority_tax: profit.low_priority_tax,
-        cave_in,
+        bankruptcy_penalty,
+        cave_in: input.cave_in,
         boss_encounter,
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FirstDigOutcome {
-    pub is_first_dig: bool,
-    pub dig_consumed: bool,
-    pub cave_in: bool,
-    pub advance: i64,
-    pub jc_earned: i64,
-}
-
+/// Open a tunnel with its first dig, which cannot cave in and is exempt from
+/// every tax. Returns the JC earned.
 pub fn apply_first_dig(
     state: &mut TunnelState,
-    advance_roll: i64,
-    jc_roll: i64,
+    advance: i64,
     daily_adjusted_jc: i64,
     now: i64,
-) -> FirstDigOutcome {
-    let advance = advance_roll.clamp(FIRST_DIG_ADVANCE_RANGE.0, FIRST_DIG_ADVANCE_RANGE.1);
-    let _gross = jc_roll.clamp(FIRST_DIG_JC_RANGE.0, FIRST_DIG_JC_RANGE.1);
+) -> i64 {
     let jc_earned = scale_positive_dig_jc(daily_adjusted_jc.max(0));
     state.depth = advance;
     state.max_depth = advance;
     state.total_digs = 1;
     state.last_dig_at = Some(now);
     state.balance += jc_earned;
-    FirstDigOutcome {
-        is_first_dig: true,
-        dig_consumed: false,
-        cave_in: false,
-        advance,
-        jc_earned,
-    }
+    jc_earned
 }
 
 #[must_use]

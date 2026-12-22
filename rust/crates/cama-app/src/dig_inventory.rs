@@ -7,12 +7,10 @@
 //! module while Python is the live runtime.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cama_db::dig_inventory_repository::{
-    AutoBuyItemOutcome, AutoBuyRequest, AutoBuySelection, AutoBuyStatus, BuyInsuranceOutcome,
-    BuyItemOutcome, BuyItemRequest, DigInventoryRepository, DigInventoryRepositoryError,
-    InventoryItemRecord, QueueItemOutcome, SetTrapOutcome,
+    BuyInsuranceOutcome, BuyItemOutcome, BuyItemRequest, DigInventoryRepository,
+    DigInventoryRepositoryError, InventoryItemRecord, QueueItemOutcome, SetTrapOutcome,
 };
 
 use crate::dig_loot::{MAX_INVENTORY_SLOTS, consumable};
@@ -28,23 +26,11 @@ pub trait DigInventoryPort {
 
     fn buy_item_atomic(&self, request: BuyItemRequest<'_>) -> Result<BuyItemOutcome, Self::Error>;
 
-    fn ensure_auto_buy_items_atomic(
-        &self,
-        request: AutoBuyRequest<'_>,
-    ) -> Result<Vec<AutoBuyItemOutcome>, Self::Error>;
-
     fn queue_item_type_atomic(
         &self,
         discord_id: i64,
         guild_id: Option<i64>,
         item_type: &str,
-    ) -> Result<QueueItemOutcome, Self::Error>;
-
-    fn queue_item_id_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: i64,
     ) -> Result<QueueItemOutcome, Self::Error>;
 
     fn inventory_for_tunnel(
@@ -75,13 +61,6 @@ impl DigInventoryPort for DigInventoryRepository {
         DigInventoryRepository::buy_item_atomic(self, request)
     }
 
-    fn ensure_auto_buy_items_atomic(
-        &self,
-        request: AutoBuyRequest<'_>,
-    ) -> Result<Vec<AutoBuyItemOutcome>, Self::Error> {
-        DigInventoryRepository::ensure_auto_buy_items_atomic(self, request)
-    }
-
     fn queue_item_type_atomic(
         &self,
         discord_id: i64,
@@ -89,15 +68,6 @@ impl DigInventoryPort for DigInventoryRepository {
         item_type: &str,
     ) -> Result<QueueItemOutcome, Self::Error> {
         DigInventoryRepository::queue_item_type_atomic(self, discord_id, guild_id, item_type)
-    }
-
-    fn queue_item_id_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: i64,
-    ) -> Result<QueueItemOutcome, Self::Error> {
-        DigInventoryRepository::queue_item_id_atomic(self, discord_id, guild_id, item_id)
     }
 
     fn inventory_for_tunnel(
@@ -157,16 +127,6 @@ impl DigInventoryAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutoBuyAction {
-    pub item_type: String,
-    pub item: String,
-    pub status: AutoBuyStatus,
-    pub cost: i64,
-    pub item_id: Option<i64>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryViewItem {
     pub item_type: String,
     pub name: String,
@@ -185,20 +145,6 @@ where
     #[must_use]
     pub const fn new(port: P) -> Self {
         Self { port }
-    }
-
-    #[must_use]
-    pub const fn port(&self) -> &P {
-        &self.port
-    }
-
-    pub fn buy_item(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_type: &str,
-    ) -> Result<DigInventoryAction, P::Error> {
-        self.buy_item_at(discord_id, guild_id, item_type, unix_timestamp())
     }
 
     pub fn buy_item_at(
@@ -248,46 +194,6 @@ where
         })
     }
 
-    /// Deterministic seam for scheduled dig orchestration and stale-snapshot
-    /// parity tests. Production callers normally pass `None` for the observed
-    /// balance and let the repository use its live transaction snapshot.
-    pub fn ensure_auto_buy_items_at(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_types: &[&str],
-        reserved_balance: i64,
-        created_at: i64,
-        observed_balance: Option<i64>,
-    ) -> Result<Vec<AutoBuyAction>, P::Error> {
-        let selected = item_types
-            .iter()
-            .filter_map(|item_type| {
-                if !AUTO_QUEUE_ON_BUY.contains(item_type) {
-                    return None;
-                }
-                let definition = consumable(item_type)?;
-                Some(AutoBuySelection {
-                    item_type: definition.id,
-                    price: definition.cost,
-                })
-            })
-            .collect::<Vec<_>>();
-        if selected.is_empty() {
-            return Ok(Vec::new());
-        }
-        let outcomes = self.port.ensure_auto_buy_items_atomic(AutoBuyRequest {
-            discord_id,
-            guild_id,
-            selections: &selected,
-            reserved_balance,
-            inventory_limit: MAX_INVENTORY_SLOTS,
-            created_at,
-            observed_balance,
-        })?;
-        Ok(outcomes.into_iter().map(auto_buy_action).collect())
-    }
-
     pub fn use_item(
         &self,
         discord_id: i64,
@@ -308,18 +214,6 @@ where
             .port
             .queue_item_type_atomic(discord_id, guild_id, definition.id)?;
         Ok(queue_outcome_action(outcome, Some(definition.name)))
-    }
-
-    pub fn queue_item(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: i64,
-    ) -> Result<DigInventoryAction, P::Error> {
-        let outcome = self
-            .port
-            .queue_item_id_atomic(discord_id, guild_id, item_id)?;
-        Ok(queue_outcome_action(outcome, None))
     }
 
     pub fn get_inventory(
@@ -409,22 +303,6 @@ where
     }
 }
 
-fn auto_buy_action(outcome: AutoBuyItemOutcome) -> AutoBuyAction {
-    let item = consumable(&outcome.item_type)
-        .map_or(outcome.item_type.as_str(), |definition| definition.name)
-        .to_owned();
-    let error = (outcome.status == AutoBuyStatus::SkippedMissingTunnel)
-        .then(|| "You don't have a tunnel. Dig first!".to_owned());
-    AutoBuyAction {
-        item_type: outcome.item_type,
-        item,
-        status: outcome.status,
-        cost: outcome.cost,
-        item_id: outcome.item_id,
-        error,
-    }
-}
-
 fn queue_outcome_action(outcome: QueueItemOutcome, known_name: Option<&str>) -> DigInventoryAction {
     match outcome {
         QueueItemOutcome::Queued { .. } => DigInventoryAction {
@@ -470,13 +348,6 @@ pub const fn consumable_description(item_type: &str) -> &'static str {
         b"rescue_line" => "One boss attempt: halves defeat knockback and extra gear wear.",
         _ => "",
     }
-}
-
-fn unix_timestamp() -> i64 {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    i64::try_from(seconds).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

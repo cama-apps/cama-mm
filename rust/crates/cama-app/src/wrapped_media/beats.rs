@@ -9,8 +9,7 @@
 
 use super::stage::{
     Align, DESCENT, FIRST_BASELINE, FOOTER_NAME, Face, HEIGHT, PILL_HEIGHT, Stage, WIDTH,
-    block_height, count_up, fit_text, fit_text_within, pill_extent, pill_size, text_width,
-    whole_word_size,
+    block_height, count_up, fit_text, fit_text_within, pill_extent, text_width, whole_word_size,
 };
 use super::*;
 
@@ -173,6 +172,7 @@ fn fitted(value: &str, style: Type) -> (f32, Vec<String>) {
 
 /// Whether `value` fits `style` at no less than its minimum size, whole words
 /// only.
+#[cfg(test)]
 fn fits(value: &str, style: Type) -> bool {
     let (size, rows) = fitted(value, style);
     let words = style.apply(value);
@@ -180,6 +180,8 @@ fn fits(value: &str, style: Type) -> bool {
         && rows.join(" ") == words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether a card's setup and punchline fit under every treatment.
+#[cfg(test)]
 pub(super) fn copy_fits(setup: &str, punch: &str) -> bool {
     fits(setup, SETUP_TYPE)
         && WrappedPunch::ALL
@@ -191,13 +193,16 @@ pub(super) fn copy_fits(setup: &str, punch: &str) -> bool {
 /// `treatment` card sets them: the label, then the credit as a cinema
 /// caption or under the punchline. A treatment missing its data falls back to
 /// Plain, so every credit must also fit a Plain card's chip.
+#[cfg(test)]
 pub(super) fn facts_fit(label: &str, credit: &str, treatment: WrappedPunch) -> bool {
     let set = match treatment {
         WrappedPunch::Plain => true,
         WrappedPunch::Cinema => memes::caption_fit(&credit.to_uppercase()).0 >= CREDIT_TYPE.minimum,
         _ => fits(credit, CREDIT_TYPE),
     };
-    fits(label, LABEL_TYPE) && pill_size(credit, COLUMN, CHIP_SIZE) >= CREDIT_TYPE.minimum && set
+    fits(label, LABEL_TYPE)
+        && stage::pill_size(credit, COLUMN, CHIP_SIZE) >= CREDIT_TYPE.minimum
+        && set
 }
 
 /// The height `value` occupies once fitted to `style`.

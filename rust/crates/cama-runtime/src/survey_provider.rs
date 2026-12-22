@@ -11,25 +11,27 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
+use crate::replies::followup;
 use async_trait::async_trait;
 use cama_app::survey_commands as policy;
 use cama_db::survey as db;
+use cama_domain::permissions::manages_guild;
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{error, warn};
 
-use crate::discord_transport::{DiscordAllowedMentions, DiscordMessage, DiscordMessageReceipt};
+use crate::discord_transport::{DiscordMessage, DiscordMessageReceipt};
 use crate::gateway::ReconnectPolicy;
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
-use crate::ids::blocking as sqlite;
 use crate::ids::signed_id as signed;
 use crate::option_ext::{
     boolean_option as optional_boolean, option_value, string_option as optional_string, user_option,
 };
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionButton,
     InteractionButtonStyle, InteractionEmbed, InteractionHandler, InteractionHandlerError,
     InteractionModal, InteractionOption, InteractionRequest, InteractionResponder,
@@ -44,8 +46,6 @@ pub const SURVEY_RECOVERY_WAKE_INTERVAL: Duration = Duration::from_secs(30);
 const SURVEY_RESPONSE_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const SURVEY_RESULTS_TIMEOUT: Duration =
     Duration::from_secs(policy::RESULTS_TIMEOUT_SECONDS as u64);
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const SURVEY_COMPONENT_PREFIX: &str = "survey:";
 const TEXT_MODAL_FIELD: &str = "answer";
 
@@ -253,18 +253,11 @@ struct SurveyResponseEditRetry {
     retry_at: Instant,
 }
 
+/// One guild's survey deliveries, optionally narrowed to a single survey.
 #[derive(Clone, Copy)]
-enum SurveyRecoveryScope {
-    Guild(i64),
-    Survey(i64, i64),
-}
-
-impl SurveyRecoveryScope {
-    const fn guild_id(self) -> i64 {
-        match self {
-            Self::Guild(guild_id) | Self::Survey(guild_id, _) => guild_id,
-        }
-    }
+struct SurveyRecoveryScope {
+    guild_id: i64,
+    survey_id: Option<i64>,
 }
 
 impl SurveyRuntimeState {
@@ -294,16 +287,19 @@ impl SurveyRuntimeState {
 
     fn recovery_scopes(&self, scope: Option<(i64, i64)>) -> Vec<SurveyRecoveryScope> {
         match scope {
-            Some((guild_id, survey_id)) => {
-                vec![SurveyRecoveryScope::Survey(guild_id, survey_id)]
-            }
+            Some((guild_id, survey_id)) => vec![SurveyRecoveryScope {
+                guild_id,
+                survey_id: Some(survey_id),
+            }],
             None => self
                 .active_guilds
                 .lock()
                 .expect("survey active guild registry poisoned")
                 .iter()
-                .copied()
-                .map(SurveyRecoveryScope::Guild)
+                .map(|&guild_id| SurveyRecoveryScope {
+                    guild_id,
+                    survey_id: None,
+                })
                 .collect(),
         }
     }
@@ -496,40 +492,27 @@ impl SurveyRuntimeState {
             loop {
                 self.reconcile_receipts(recovery_scope).await?;
                 let repository = self.repository.clone();
-                let guild_id = recovery_scope.guild_id();
-                sqlite("queue survey retries", move || {
-                    repository
-                        .queue_requested_delivery_retries_for_guild(Some(guild_id))
-                        .map_err(|error| error.to_string())
+                let SurveyRecoveryScope {
+                    guild_id,
+                    survey_id,
+                } = recovery_scope;
+                blocking("queue survey retries", move || {
+                    repository.queue_requested_delivery_retries(guild_id)
                 })
                 .await?;
                 let repository = self.repository.clone();
-                sqlite("recover stale survey claims", move || {
-                    repository
-                        .recover_stale_deliveries_for_guild(
-                            Some(guild_id),
-                            policy::DELIVERY_STALE_SECONDS,
-                        )
-                        .map_err(|error| error.to_string())
+                blocking("recover stale survey claims", move || {
+                    repository.recover_stale_deliveries(guild_id, policy::DELIVERY_STALE_SECONDS)
                 })
                 .await?;
                 let repository = self.repository.clone();
-                let claims = sqlite("claim survey deliveries", move || {
-                    let result = match recovery_scope {
-                        SurveyRecoveryScope::Guild(_) => repository.claim_deliveries_for_guild(
-                            Some(guild_id),
-                            policy::DELIVERY_BATCH_SIZE,
-                            policy::DELIVERY_STALE_SECONDS,
-                        ),
-                        SurveyRecoveryScope::Survey(_, survey_id) => repository
-                            .claim_deliveries_for_survey(
-                                guild_id,
-                                survey_id,
-                                policy::DELIVERY_BATCH_SIZE,
-                                policy::DELIVERY_STALE_SECONDS,
-                            ),
-                    };
-                    result.map_err(|error| error.to_string())
+                let claims = blocking("claim survey deliveries", move || {
+                    repository.claim_deliveries(
+                        guild_id,
+                        survey_id,
+                        policy::DELIVERY_BATCH_SIZE,
+                        policy::DELIVERY_STALE_SECONDS,
+                    )
                 })
                 .await?;
                 if claims.is_empty() {
@@ -566,10 +549,8 @@ impl SurveyRuntimeState {
         let repository = self.repository.clone();
         let survey_id = claim.survey_id;
         let discord_id = claim.discord_id;
-        let session = match sqlite("load survey delivery session", move || {
-            repository
-                .get_response_session(survey_id, discord_id)
-                .map_err(|error| error.to_string())
+        let session = match blocking("load survey delivery session", move || {
+            repository.get_response_session(survey_id, discord_id)
         })
         .await
         {
@@ -586,11 +567,10 @@ impl SurveyRuntimeState {
         let repository = self.repository.clone();
         let recipient_id = claim.recipient_id;
         let attempt_count = claim.attempt_count;
-        if let Err(message) = sqlite("renew survey delivery claim", move || {
+        if let Err(message) = blocking("renew survey delivery claim", move || {
             repository
                 .renew_delivery_claim(recipient_id, attempt_count)
                 .map(drop)
-                .map_err(|error| error.to_string())
         })
         .await
         {
@@ -617,26 +597,21 @@ impl SurveyRuntimeState {
         let channel_id = signed(receipt.channel_id, "DM channel")?;
         let message_id = signed(receipt.message_id, "DM message")?;
         let repository = self.repository.clone();
-        let marked = sqlite("persist survey delivery receipt", move || {
-            repository
-                .mark_delivery_sent(recipient_id, attempt_count, channel_id, message_id)
-                .map_err(|error| error.to_string())
+        let marked = blocking("persist survey delivery receipt", move || {
+            repository.mark_delivery_sent(recipient_id, attempt_count, channel_id, message_id)
         })
         .await;
         if marked.is_err() {
             let repository = self.repository.clone();
-            sqlite("reconcile survey delivery receipt", move || {
+            blocking("reconcile survey delivery receipt", move || {
                 repository
                     .reconcile_delivery_sent(recipient_id, attempt_count, channel_id, message_id)
                     .map(drop)
-                    .map_err(|error| error.to_string())
             })
             .await?;
             let repository = self.repository.clone();
-            if let Some(latest) = sqlite("reload reconciled survey delivery", move || {
-                repository
-                    .get_response_session(survey_id, discord_id)
-                    .map_err(|error| error.to_string())
+            if let Some(latest) = blocking("reload reconciled survey delivery", move || {
+                repository.get_response_session(survey_id, discord_id)
             })
             .await?
                 && latest.survey.status == db::SurveyStatus::Closed
@@ -657,33 +632,23 @@ impl SurveyRuntimeState {
         let repository = self.repository.clone();
         let recipient_id = claim.recipient_id;
         let attempt_count = claim.attempt_count;
-        sqlite("persist survey delivery failure", move || {
+        blocking("persist survey delivery failure", move || {
             repository
                 .mark_delivery_failed(recipient_id, attempt_count, category)
                 .map(drop)
-                .map_err(|error| error.to_string())
         })
         .await
     }
 
     async fn reconcile_receipts(&self, scope: SurveyRecoveryScope) -> Result<usize, String> {
         let repository = self.repository.clone();
-        let recipients = sqlite("list unconfirmed survey deliveries", move || {
-            let result = match scope {
-                SurveyRecoveryScope::Guild(guild_id) => repository
-                    .list_unconfirmed_deliveries_for_guild(
-                        guild_id,
-                        policy::DELIVERY_STALE_SECONDS,
-                        policy::DELIVERY_RECEIPT_GRACE_SECONDS,
-                    ),
-                SurveyRecoveryScope::Survey(guild_id, survey_id) => repository
-                    .list_unconfirmed_deliveries(
-                        Some((guild_id, survey_id)),
-                        policy::DELIVERY_STALE_SECONDS,
-                        policy::DELIVERY_RECEIPT_GRACE_SECONDS,
-                    ),
-            };
-            result.map_err(|error| error.to_string())
+        let recipients = blocking("list unconfirmed survey deliveries", move || {
+            repository.list_unconfirmed_deliveries(
+                scope.guild_id,
+                scope.survey_id,
+                policy::DELIVERY_STALE_SECONDS,
+                policy::DELIVERY_RECEIPT_GRACE_SECONDS,
+            )
         })
         .await?;
         let count = recipients.len();
@@ -711,7 +676,7 @@ impl SurveyRuntimeState {
                     &history.messages,
                 ) {
                     policy::ReceiptReconciliation::Found(message) => {
-                        sqlite("recover survey receipt from DM history", move || {
+                        blocking("recover survey receipt from DM history", move || {
                             repository
                                 .reconcile_delivery_sent(
                                     recipient.recipient_id,
@@ -720,16 +685,14 @@ impl SurveyRuntimeState {
                                     message.message_id,
                                 )
                                 .map(drop)
-                                .map_err(|error| error.to_string())
                         })
                         .await
                     }
                     policy::ReceiptReconciliation::Checked(_) => {
-                        sqlite("mark survey receipt inspected", move || {
+                        blocking("mark survey receipt inspected", move || {
                             repository
                                 .mark_delivery_receipt_checked(&recipient)
                                 .map(drop)
-                                .map_err(|error| error.to_string())
                         })
                         .await
                     }
@@ -754,18 +717,12 @@ impl SurveyRuntimeState {
         scope: SurveyRecoveryScope,
     ) -> Result<usize, String> {
         let repository = self.repository.clone();
-        let sessions = sqlite("list recoverable survey responses", move || {
-            repository
-                .list_recoverable_response_sessions_for_guild(Some(scope.guild_id()))
-                .map_err(|error| error.to_string())
+        let sessions = blocking("list recoverable survey responses", move || {
+            repository.list_recoverable_response_sessions(scope.guild_id, scope.survey_id)
         })
         .await?;
         let sessions = sessions
             .into_iter()
-            .filter(|session| match scope {
-                SurveyRecoveryScope::Guild(_) => true,
-                SurveyRecoveryScope::Survey(_, survey_id) => session.survey.survey_id == survey_id,
-            })
             .filter(|session| {
                 self.response_edit_is_due((session.survey.survey_id, session.recipient.discord_id))
             })
@@ -799,10 +756,8 @@ impl SurveyRuntimeState {
         let repository = self.repository.clone();
         let survey_id = snapshot.survey.survey_id;
         let discord_id = snapshot.recipient.discord_id;
-        let Some(latest) = sqlite("reload survey response", move || {
-            repository
-                .get_response_session(survey_id, discord_id)
-                .map_err(|error| error.to_string())
+        let Some(latest) = blocking("reload survey response", move || {
+            repository.get_response_session(survey_id, discord_id)
         })
         .await?
         else {
@@ -850,11 +805,10 @@ impl SurveyRuntimeState {
                         || latest.survey.status == db::SurveyStatus::Closed
                     {
                         let repository = self.repository.clone();
-                        sqlite("retire inaccessible survey response controls", move || {
+                        blocking("retire inaccessible survey response controls", move || {
                             repository
                                 .finalize_response_ui(survey_id, discord_id, message_id)
                                 .map(drop)
-                                .map_err(|error| error.to_string())
                         })
                         .await?;
                     } else {
@@ -881,11 +835,10 @@ impl SurveyRuntimeState {
             || latest.survey.status == db::SurveyStatus::Closed
         {
             let repository = self.repository.clone();
-            sqlite("finalize survey response controls", move || {
+            blocking("finalize survey response controls", move || {
                 repository
                     .finalize_response_ui(survey_id, discord_id, message_id)
                     .map(drop)
-                    .map_err(|error| error.to_string())
             })
             .await?;
             self.fingerprints
@@ -912,11 +865,10 @@ impl SurveyRuntimeState {
         let repository = self.repository.clone();
         let survey_id = session.survey.survey_id;
         let discord_id = session.recipient.discord_id;
-        sqlite("finalize committed survey response controls", move || {
+        blocking("finalize committed survey response controls", move || {
             repository
                 .finalize_response_ui(survey_id, discord_id, message_id)
                 .map(drop)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -1055,16 +1007,12 @@ impl SurveyInteractionHandler {
             guild_id.ok_or_else(|| "This command can only be used in a server.".to_owned())?,
             "guild",
         )?;
-        let permissions = member_permissions.unwrap_or_default();
-        if permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) == 0 {
+        if !manages_guild(member_permissions) {
             return Err(
                 "Admin only. You need Administrator or Manage Server permissions.".to_owned(),
             );
         }
-        responder
-            .defer_thinking(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer_thinking(true).await?;
         let (command, leaf) = leaf_command(&options)?;
         match command.as_str() {
             "create" => self.command_create(guild_id, leaf, responder).await,
@@ -1100,14 +1048,12 @@ impl SurveyInteractionHandler {
     ) -> Result<(), String> {
         let title = string_option(options, "title")?;
         let repository = self.state.repository.clone();
-        let survey = sqlite("create survey", move || {
-            repository
-                .create_survey(guild_id, &title)
-                .map_err(|error| error.to_string())
+        let survey = blocking("create survey", move || {
+            repository.create_survey(guild_id, &title)
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Created survey **#{} — {}**. Add questions before sending it.",
                 survey.survey_id,
@@ -1129,15 +1075,13 @@ impl SurveyInteractionHandler {
             .map(parse_status)
             .transpose()?;
         let repository = self.state.repository.clone();
-        let surveys = sqlite("list surveys", move || {
-            repository
-                .list_surveys(guild_id, status)
-                .map_err(|error| error.to_string())
+        let surveys = blocking("list surveys", move || {
+            repository.list_surveys(guild_id, status)
         })
         .await?;
         if surveys.is_empty() {
             return followup(
-                responder.as_ref(),
+                &responder,
                 InteractionResponse::message("No surveys found.")
                     .ephemeral()
                     .without_mentions(),
@@ -1156,7 +1100,7 @@ impl SurveyInteractionHandler {
             embed = embed.footer(format!("Showing 20 of {} surveys", surveys.len()));
         }
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message("")
                 .embed(embed)
                 .ephemeral()
@@ -1175,7 +1119,7 @@ impl SurveyInteractionHandler {
             let page = pages
                 .first()
                 .ok_or_else(|| "survey report has no pages".to_owned())?;
-            return followup(responder.as_ref(), page_response(page)).await;
+            return followup(&responder, page_response(page)).await;
         }
         let pager = self
             .state
@@ -1184,9 +1128,9 @@ impl SurveyInteractionHandler {
             let pager = pager.lock().await;
             pager_response(&pager, false)?
         };
-        if let Err(error) = followup(responder.as_ref(), response).await {
+        if let Err(error) = responder.followup(response).await {
             self.state.discard_pager(&pager).await;
-            return Err(error);
+            return Err(error.into());
         }
         self.state.arm_initial_pager_timeout(&pager).await;
         Ok(())
@@ -1201,18 +1145,14 @@ impl SurveyInteractionHandler {
     ) -> Result<(), String> {
         let survey_id = integer_option(options, "survey_id")?;
         let repository = self.state.repository.clone();
-        let survey = sqlite("load survey preview", move || {
-            repository
-                .get_survey(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let survey = blocking("load survey preview", move || {
+            repository.get_survey(guild_id, survey_id)
         })
         .await?
         .ok_or_else(|| "Survey not found in this server".to_owned())?;
         let repository = self.state.repository.clone();
-        let questions = sqlite("load survey questions", move || {
-            repository
-                .get_questions(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let questions = blocking("load survey questions", move || {
+            repository.get_questions(guild_id, survey_id)
         })
         .await?;
         let pages = policy::preview_pages(
@@ -1230,17 +1170,15 @@ impl SurveyInteractionHandler {
     ) -> Result<(), String> {
         let survey_id = integer_option(options, "survey_id")?;
         let repository = self.state.repository.clone();
-        let deleted = sqlite("delete survey", move || {
-            repository
-                .delete_survey(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let deleted = blocking("delete survey", move || {
+            repository.delete_survey(guild_id, survey_id)
         })
         .await?;
         if !deleted {
             return Err("Survey not found in this server".to_owned());
         }
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!("✅ Deleted survey **#{survey_id}**."))
                 .ephemeral()
                 .without_mentions(),
@@ -1259,14 +1197,12 @@ impl SurveyInteractionHandler {
         let question_type = parse_question_type(&string_option(options, "question_type")?)?;
         let required = optional_boolean(options, "required").unwrap_or(true);
         let repository = self.state.repository.clone();
-        let question = sqlite("add survey question", move || {
-            repository
-                .add_question(guild_id, survey_id, &prompt, question_type, required)
-                .map_err(|error| error.to_string())
+        let question = blocking("add survey question", move || {
+            repository.add_question(guild_id, survey_id, &prompt, question_type, required)
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Added question **{}** (ID `{}`).",
                 question.position, question.question_id
@@ -1294,21 +1230,19 @@ impl SurveyInteractionHandler {
             return Err("Provide at least one question change".to_owned());
         }
         let repository = self.state.repository.clone();
-        let question = sqlite("edit survey question", move || {
-            repository
-                .edit_question(
-                    guild_id,
-                    survey_id,
-                    question_id,
-                    prompt.as_deref(),
-                    question_type,
-                    required,
-                )
-                .map_err(|error| error.to_string())
+        let question = blocking("edit survey question", move || {
+            repository.edit_question(
+                guild_id,
+                survey_id,
+                question_id,
+                prompt.as_deref(),
+                question_type,
+                required,
+            )
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!("✅ Updated question **{}**.", question.position))
                 .ephemeral()
                 .without_mentions(),
@@ -1325,17 +1259,15 @@ impl SurveyInteractionHandler {
         let survey_id = integer_option(options, "survey_id")?;
         let question_id = integer_option(options, "question_id")?;
         let repository = self.state.repository.clone();
-        let removed = sqlite("remove survey question", move || {
-            repository
-                .remove_question(guild_id, survey_id, question_id)
-                .map_err(|error| error.to_string())
+        let removed = blocking("remove survey question", move || {
+            repository.remove_question(guild_id, survey_id, question_id)
         })
         .await?;
         if !removed {
             return Err("Survey question not found".to_owned());
         }
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message("✅ Removed and resequenced the draft question.")
                 .ephemeral()
                 .without_mentions(),
@@ -1354,10 +1286,8 @@ impl SurveyInteractionHandler {
         let position = usize::try_from(integer_option(options, "new_position")?)
             .map_err(|_| "Question position must be positive".to_owned())?;
         let repository = self.state.repository.clone();
-        let questions = sqlite("move survey question", move || {
-            repository
-                .move_question(guild_id, survey_id, question_id, position)
-                .map_err(|error| error.to_string())
+        let questions = blocking("move survey question", move || {
+            repository.move_question(guild_id, survey_id, question_id, position)
         })
         .await?;
         let moved = questions
@@ -1365,7 +1295,7 @@ impl SurveyInteractionHandler {
             .find(|question| question.question_id == question_id)
             .ok_or_else(|| "Survey question not found".to_owned())?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Moved question `{question_id}` to position **{}**.",
                 moved.position
@@ -1389,10 +1319,8 @@ impl SurveyInteractionHandler {
         let registered_only = optional_boolean(options, "registered_only").unwrap_or(false);
         let guild = self.state.discord.survey_guild_snapshot(guild_id).await?;
         let repository = self.state.repository.clone();
-        let registered = sqlite("load registered survey recipients", move || {
-            repository
-                .registered_discord_ids(guild_id)
-                .map_err(|error| error.to_string())
+        let registered = blocking("load registered survey recipients", move || {
+            repository.registered_discord_ids(guild_id)
         })
         .await?;
         let recipients = match target_type {
@@ -1447,7 +1375,7 @@ impl SurveyInteractionHandler {
         .map_err(|error| error.0.to_owned())?;
         let repository = self.state.repository.clone();
         let count = recipients.len();
-        sqlite("open survey", move || {
+        blocking("open survey", move || {
             repository
                 .open_survey(
                     guild_id,
@@ -1457,12 +1385,10 @@ impl SurveyInteractionHandler {
                     registered_only,
                 )
                 .map(drop)
-                .map_err(|error| error.to_string())
         })
         .await?;
         self.state.start_dispatch(Some((guild_id, survey_id)));
-        followup(
-            responder.as_ref(),
+        followup(&responder,
             InteractionResponse::message(format!(
                 "✅ Survey **#{survey_id}** opened for **{count}** recipients. Delivering by DM — check `/survey results` for delivery progress."
             ))
@@ -1480,22 +1406,18 @@ impl SurveyInteractionHandler {
     ) -> Result<(), String> {
         let survey_id = integer_option(options, "survey_id")?;
         let repository = self.state.repository.clone();
-        let queued = sqlite("request survey retry", move || {
-            repository
-                .retry_failed_deliveries(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let queued = blocking("request survey retry", move || {
+            repository.retry_failed_deliveries(guild_id, survey_id)
         })
         .await?;
         self.state.recover(Some((guild_id, survey_id))).await?;
         let repository = self.state.repository.clone();
-        let results = sqlite("load survey delivery progress", move || {
-            repository
-                .get_results(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let results = blocking("load survey delivery progress", move || {
+            repository.get_results(guild_id, survey_id)
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "Retry requested for **{queued}** failed deliveries. Delivered now: **{}/{}**.",
                 results.delivered_count, results.recipient_count
@@ -1515,10 +1437,8 @@ impl SurveyInteractionHandler {
     ) -> Result<(), String> {
         let survey_id = integer_option(options, "survey_id")?;
         let repository = self.state.repository.clone();
-        let results = sqlite("load survey results", move || {
-            repository
-                .get_results(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let results = blocking("load survey results", move || {
+            repository.get_results(guild_id, survey_id)
         })
         .await?;
         self.send_paged_response(
@@ -1536,26 +1456,22 @@ impl SurveyInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let survey_id = integer_option(options, "survey_id")?;
+        let scope = SurveyRecoveryScope {
+            guild_id,
+            survey_id: Some(survey_id),
+        };
         let _delivery = self.state.delivery_lock.lock().await;
-        self.state
-            .reconcile_receipts(SurveyRecoveryScope::Survey(guild_id, survey_id))
-            .await?;
+        self.state.reconcile_receipts(scope).await?;
         let repository = self.state.repository.clone();
-        let survey = sqlite("close survey", move || {
-            repository
-                .close_survey(guild_id, survey_id)
-                .map_err(|error| error.to_string())
+        let survey = blocking("close survey", move || {
+            repository.close_survey(guild_id, survey_id)
         })
         .await?;
-        self.state
-            .reconcile_receipts(SurveyRecoveryScope::Survey(guild_id, survey_id))
-            .await?;
+        self.state.reconcile_receipts(scope).await?;
         drop(_delivery);
-        self.state
-            .reconcile_response_messages(SurveyRecoveryScope::Survey(guild_id, survey_id))
-            .await?;
+        self.state.reconcile_response_messages(scope).await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Closed survey **#{} — {}**.",
                 survey.survey_id,
@@ -1607,23 +1523,18 @@ impl SurveyInteractionHandler {
                     }],
                 })
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         let repository = self.state.repository.clone();
-        let session = sqlite("load survey interaction session", move || {
-            repository
-                .get_response_session(action.survey_id, discord_id)
-                .map_err(|error| error.to_string())
+        let session = blocking("load survey interaction session", move || {
+            repository.get_response_session(action.survey_id, discord_id)
         })
         .await?
         .ok_or_else(|| "This survey response isn't yours.".to_owned())?;
         if session.recipient.discord_id != discord_id {
             return Err("This survey response isn't yours.".to_owned());
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let response_lock = self.state.response_lock(action.survey_id, discord_id);
         let _response = response_lock.lock().await;
         let next = match action.kind {
@@ -1635,34 +1546,28 @@ impl SurveyInteractionHandler {
                     .map_err(|_| "Choose a valid score".to_owned())?;
                 let repository = self.state.repository.clone();
                 let question_id = action.question_id.unwrap_or_default();
-                sqlite("save survey score", move || {
-                    repository
-                        .save_answer(
-                            action.survey_id,
-                            discord_id,
-                            question_id,
-                            db::SurveyAnswer::Numeric(value),
-                        )
-                        .map_err(|error| error.to_string())
+                blocking("save survey score", move || {
+                    repository.save_answer(
+                        action.survey_id,
+                        discord_id,
+                        question_id,
+                        db::SurveyAnswer::Numeric(value),
+                    )
                 })
                 .await?
             }
             ResponseActionKind::Skip => {
                 let repository = self.state.repository.clone();
                 let question_id = action.question_id.unwrap_or_default();
-                sqlite("skip survey question", move || {
-                    repository
-                        .skip_question(action.survey_id, discord_id, question_id)
-                        .map_err(|error| error.to_string())
+                blocking("skip survey question", move || {
+                    repository.skip_question(action.survey_id, discord_id, question_id)
                 })
                 .await?
             }
             ResponseActionKind::ReviewReturn => {
                 let repository = self.state.repository.clone();
-                sqlite("return to survey review", move || {
-                    repository
-                        .begin_review(action.survey_id, discord_id)
-                        .map_err(|error| error.to_string())
+                blocking("return to survey review", move || {
+                    repository.begin_review(action.survey_id, discord_id)
                 })
                 .await?
             }
@@ -1673,26 +1578,20 @@ impl SurveyInteractionHandler {
                     .parse::<i64>()
                     .map_err(|_| "Choose a valid question".to_owned())?;
                 let repository = self.state.repository.clone();
-                sqlite("select survey review question", move || {
-                    repository
-                        .select_response_question(action.survey_id, discord_id, question_id)
-                        .map_err(|error| error.to_string())
+                blocking("select survey review question", move || {
+                    repository.select_response_question(action.survey_id, discord_id, question_id)
                 })
                 .await?
             }
             ResponseActionKind::Submit => {
                 let repository = self.state.repository.clone();
-                sqlite("submit survey response", move || {
-                    repository
-                        .submit_response(action.survey_id, discord_id)
-                        .map_err(|error| error.to_string())
+                blocking("submit survey response", move || {
+                    repository.submit_response(action.survey_id, discord_id)
                 })
                 .await?;
                 let repository = self.state.repository.clone();
-                sqlite("reload submitted survey response", move || {
-                    repository
-                        .get_response_session(action.survey_id, discord_id)
-                        .map_err(|error| error.to_string())
+                blocking("reload submitted survey response", move || {
+                    repository.get_response_session(action.survey_id, discord_id)
                 })
                 .await?
                 .ok_or_else(|| "This survey response no longer exists".to_owned())?
@@ -1740,23 +1639,18 @@ impl SurveyInteractionHandler {
             .get(TEXT_MODAL_FIELD)
             .cloned()
             .ok_or_else(|| "Text answer cannot be empty".to_owned())?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let response_lock = self.state.response_lock(action.survey_id, discord_id);
         let _response = response_lock.lock().await;
         let repository = self.state.repository.clone();
         let question_id = action.question_id.unwrap_or_default();
-        let session = sqlite("save survey text answer", move || {
-            repository
-                .save_answer(
-                    action.survey_id,
-                    discord_id,
-                    question_id,
-                    db::SurveyAnswer::Text(answer),
-                )
-                .map_err(|error| error.to_string())
+        let session = blocking("save survey text answer", move || {
+            repository.save_answer(
+                action.survey_id,
+                discord_id,
+                question_id,
+                db::SurveyAnswer::Text(answer),
+            )
         })
         .await?;
         let response = match interaction_response(&session) {
@@ -1784,14 +1678,14 @@ impl SurveyInteractionHandler {
             return responder
                 .update(stale_pager_response(&page))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         };
         let mut pager = pager_handle.lock().await;
         if pager.retired {
             return responder
                 .update(stale_pager_response(&page))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if pager.owner_id != user_id {
             drop(pager);
@@ -1993,12 +1887,7 @@ fn render_message(session: &db::SurveySession) -> Result<DiscordMessage, String>
     if let Some(view) = view {
         response = response.action_rows(response_rows(&view));
     }
-    Ok(DiscordMessage {
-        response,
-        allowed_mentions: DiscordAllowedMentions::None,
-        content_mode: crate::discord_transport::DiscordMessageContentMode::Replace,
-        suppress_notifications: false,
-    })
+    Ok(DiscordMessage::silent(response))
 }
 
 fn response_rows(view: &policy::ResponseView) -> Vec<InteractionActionRow> {
@@ -2210,22 +2099,30 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "list",
             "List this server's surveys",
-            vec![choices(
-                "status",
-                "Filter by status",
-                false,
-                &[("Draft", "draft"), ("Open", "open"), ("Closed", "closed")],
-            )],
+            vec![
+                CommandOptionSpec::new("status", "Filter by status", CommandOptionKind::String)
+                    .string_choices([("Draft", "draft"), ("Open", "open"), ("Closed", "closed")]),
+            ],
         ),
         CommandOptionSpec::subcommand(
             "preview",
             "Preview a survey and its questions",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::subcommand(
             "delete",
             "Delete a survey draft",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::new(
             "question",
@@ -2237,17 +2134,23 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "add",
                 "Add a question to a survey draft",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    choices(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    CommandOptionSpec::new(
                         "question_type",
                         "Answer format",
-                        true,
-                        &[
-                            ("NPS (0–10)", "nps"),
-                            ("Rating (1–5)", "rating"),
-                            ("Free text", "text"),
-                        ],
-                    ),
+                        CommandOptionKind::String,
+                    )
+                    .required(true)
+                    .string_choices([
+                        ("NPS (0–10)", "nps"),
+                        ("Rating (1–5)", "rating"),
+                        ("Free text", "text"),
+                    ]),
                     string("prompt", "Question shown to respondents", true, 1, 1_000),
                     boolean(
                         "required",
@@ -2260,25 +2163,29 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "edit",
                 "Edit a draft survey question",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    integer(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    scalar(
                         "question_id",
                         "Question ID shown by /survey preview",
+                        CommandOptionKind::Integer,
                         true,
-                        None,
-                        None,
                     ),
                     string("prompt", "Replacement prompt", false, 1, 1_000),
-                    choices(
+                    CommandOptionSpec::new(
                         "question_type",
                         "Replacement answer format",
-                        false,
-                        &[
-                            ("NPS (0–10)", "nps"),
-                            ("Rating (1–5)", "rating"),
-                            ("Free text", "text"),
-                        ],
-                    ),
+                        CommandOptionKind::String,
+                    )
+                    .string_choices([
+                        ("NPS (0–10)", "nps"),
+                        ("Rating (1–5)", "rating"),
+                        ("Free text", "text"),
+                    ]),
                     boolean("required", "Replacement required/optional setting", false),
                 ],
             ),
@@ -2286,13 +2193,17 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "remove",
                 "Remove a draft survey question",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    integer(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    scalar(
                         "question_id",
                         "Question ID shown by /survey preview",
+                        CommandOptionKind::Integer,
                         true,
-                        None,
-                        None,
                     ),
                 ],
             ),
@@ -2300,21 +2211,25 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "move",
                 "Move a draft question to a new position",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    integer(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    scalar(
                         "question_id",
                         "Question ID shown by /survey preview",
+                        CommandOptionKind::Integer,
                         true,
-                        None,
-                        None,
                     ),
-                    integer(
+                    scalar(
                         "new_position",
                         "New question position",
+                        CommandOptionKind::Integer,
                         true,
-                        Some(1),
-                        Some(10),
-                    ),
+                    )
+                    .integer_range(1, 10),
                 ],
             ),
         ]),
@@ -2322,17 +2237,19 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
             "send",
             "Send a survey immediately by DM",
             vec![
-                integer("survey_id", "Survey number", true, None, None),
-                choices(
-                    "target",
-                    "Recipient source",
+                scalar(
+                    "survey_id",
+                    "Survey number",
+                    CommandOptionKind::Integer,
                     true,
-                    &[
+                ),
+                CommandOptionSpec::new("target", "Recipient source", CommandOptionKind::String)
+                    .required(true)
+                    .string_choices([
                         ("All registered players", "all_registered"),
                         ("One member", "member"),
                         ("A role", "role"),
-                    ],
-                ),
+                    ]),
                 scalar(
                     "member",
                     "Required only for member targeting",
@@ -2355,17 +2272,32 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "retry",
             "Retry failed DMs for an open survey",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::subcommand(
             "results",
             "View anonymous survey results",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::subcommand(
             "close",
             "Close an open survey",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
     ]
 }
@@ -2380,47 +2312,11 @@ fn scalar(
 }
 
 fn string(name: &str, description: &str, required: bool, min: u16, max: u16) -> CommandOptionSpec {
-    CommandOptionSpec {
-        min_length: Some(min),
-        max_length: Some(max),
-        ..scalar(name, description, CommandOptionKind::String, required)
-    }
-}
-
-fn integer(
-    name: &str,
-    description: &str,
-    required: bool,
-    min: Option<i64>,
-    max: Option<i64>,
-) -> CommandOptionSpec {
-    CommandOptionSpec {
-        min_integer: min,
-        max_integer: max,
-        ..scalar(name, description, CommandOptionKind::Integer, required)
-    }
+    scalar(name, description, CommandOptionKind::String, required).length(min, max)
 }
 
 fn boolean(name: &str, description: &str, required: bool) -> CommandOptionSpec {
     scalar(name, description, CommandOptionKind::Boolean, required)
-}
-
-fn choices(
-    name: &str,
-    description: &str,
-    required: bool,
-    values: &[(&str, &str)],
-) -> CommandOptionSpec {
-    CommandOptionSpec {
-        choices: values
-            .iter()
-            .map(|(name, value)| CommandOptionChoice::String {
-                name: (*name).to_owned(),
-                value: (*value).to_owned(),
-            })
-            .collect(),
-        ..scalar(name, description, CommandOptionKind::String, required)
-    }
 }
 
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {
@@ -2528,16 +2424,6 @@ async fn respond_error(responder: &dyn InteractionResponder, message: &str) {
     if let Err(error) = result {
         warn!(%error, "survey error response could not be delivered");
     }
-}
-
-async fn followup(
-    responder: &dyn InteractionResponder,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

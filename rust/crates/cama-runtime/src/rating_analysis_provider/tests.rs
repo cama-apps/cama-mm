@@ -1,3 +1,5 @@
+use crate::registration::CommandOptionChoice;
+use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::sync::Mutex;
 
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};

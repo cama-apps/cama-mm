@@ -10,21 +10,21 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
+use crate::replies::{followup, followup_ephemeral, respond};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
-use cama_app::bankruptcy::BankruptcyPolicy;
 use cama_app::boss_duel::RiskTier;
 use cama_app::boss_multi_tier::{BossServiceError, EntropyPort, PausedBossDuel, ResolvedFight};
 use cama_app::dig_abandon_runtime::DigAbandonRuntimeService;
-use cama_app::dig_assets::{BossIdentity, BossScene};
+use cama_app::dig_assets::BossScene;
 use cama_app::dig_boss_runtime::{
     BOSS_DUEL_PROMPT_TIMEOUT_SECONDS, DigBossBrokenGear, DigBossEncounterInfo, DigBossGearDrop,
-    DigBossLowPriorityTaxPort, DigBossPrestigeRelicDrop, DigBossResolvedOutcome,
-    DigBossRetreatOutcome, DigBossRuntimeConfig, DigBossRuntimeError, DigBossRuntimeRequest,
-    DigBossRuntimeResult as DigBossCallResult, DigBossRuntimeService, DigBossScoutOutcome,
-    DigBossStartOutcome, DigPinnacleResolved,
+    DigBossPrestigeRelicDrop, DigBossResolvedOutcome, DigBossRetreatOutcome, DigBossRuntimeConfig,
+    DigBossRuntimeError, DigBossRuntimeRequest, DigBossRuntimeResult as DigBossCallResult,
+    DigBossRuntimeService, DigBossScoutOutcome, DigBossStartOutcome, DigPinnacleResolved,
 };
 use cama_app::dig_bosses::{
     PINNACLE_DEPTH, PINNACLE_SECRET_PHASE_CHANCE, luminosity_combat_penalty, pinnacle_by_id,
@@ -43,9 +43,7 @@ use cama_app::dig_flavor::{
 use cama_app::dig_inventory::DigInventoryService;
 use cama_app::dig_media_runtime::DigMediaRuntime;
 use cama_app::dig_miner_runtime::{DigMinerProfile, DigMinerRuntimeService};
-use cama_app::dig_neon::{
-    BossVictory, DigNeonCooldownPort, DigNeonService, RelicFound, SeededDigNeonRandom,
-};
+use cama_app::dig_neon::{BossVictory, RelicFound};
 use cama_app::dig_prestige_runtime::{
     DigPrestigePreview, DigPrestigeRequest, DigPrestigeResult, DigPrestigeRuntimeService,
 };
@@ -54,21 +52,25 @@ use cama_app::dig_runtime::{
     DigAdminMutationOutcome, DigRuntimeBloodPactSnapshot, DigRuntimeConfig,
     DigRuntimeDeliveryContext, DigRuntimeDeliveryPart, DigRuntimeDeliverySnapshot,
     DigRuntimeExecution, DigRuntimeFinalizeDelivery, DigRuntimeFlavorSnapshot, DigRuntimeFlexData,
-    DigRuntimeLowPriorityTaxPort, DigRuntimeMarkDelivered, DigRuntimePendingDeliveryCursor,
-    DigRuntimePendingDeliveryQuery, DigRuntimeRebindDeliveryChannel, DigRuntimeRenderKind,
-    DigRuntimeRetireDelivery, DigRuntimeSettleBloodPact, DigWeatherEffects,
+    DigRuntimeMarkDelivered, DigRuntimePendingDeliveryCursor, DigRuntimePendingDeliveryQuery,
+    DigRuntimeRebindDeliveryChannel, DigRuntimeRenderKind, DigRuntimeRetireDelivery,
+    DigRuntimeSettleBloodPact, DigWeatherEffects,
 };
 use cama_app::dig_service::{PICKAXE_TIERS, layer_at};
 use cama_app::dig_social_runtime::DigSocialRuntimeService;
-use cama_app::economy_event_service::EconomyEventConfig;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::neon_degen::{NeonDegenService, NeonResult};
+use cama_app::profit_tax::ProfitTax;
+use cama_app::reminders::ReminderKind;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::dig_inventory_repository::DigInventoryRepository;
 use cama_db::dig_miner_runtime::{DigMinerAllocation, DigMinerAutoBuyUpdate};
 use cama_db::low_priority_repository::LowPriorityRepository;
-use cama_db::neon_events::NeonEventRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
+use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
@@ -85,6 +87,7 @@ use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
 use crate::ids::signed_id;
+use crate::neon::NeonDesk;
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
@@ -186,17 +189,10 @@ impl DigEventDeliveryFailure {
     }
 }
 
-#[derive(Clone, Debug)]
-enum DigNeonPost {
-    Cave { block_loss: i64 },
-    Relic { name: String, rarity: String },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DigBossNeonVictory {
     boss_name: String,
     boundary: i64,
-    layer_name: String,
     jc_delta: i64,
     gear_drop: bool,
     trophy_relic_drop: bool,
@@ -348,17 +344,6 @@ pub trait DigDiscordPort: Send + Sync {
         after_unix_seconds: i64,
         limit: usize,
     ) -> Result<DigPublicHistory, String>;
-
-    /// Send a best-effort Neon side message and remove it after the canonical
-    /// delay. Test transports may retain it by delegating to `dig_send_public`.
-    async fn dig_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        _delete_after: Duration,
-    ) -> Result<(), String> {
-        self.dig_send_public(channel_id, response).await
-    }
 }
 
 pub use crate::runtime_ports::DigBonusDispatchPort;
@@ -369,41 +354,33 @@ pub enum DigProviderBuildError {
     Database(String),
 }
 
+/// The parts of the bot that `/dig` works with.
+pub struct DigRuntimePorts {
+    pub discord: Arc<dyn DigDiscordPort>,
+    pub reminder_hooks: Option<ReminderHooks>,
+    pub ai_service: Option<Arc<AIService>>,
+    pub neon: Arc<NeonDesk>,
+    pub vanity_tax: Option<Arc<VanityTaxService>>,
+    /// Runs the wheel, package-deal and trivia bonuses a dig can roll.
+    pub bonus_dispatcher: Option<Arc<dyn DigBonusDispatchPort>>,
+}
+
 #[derive(Clone)]
 pub struct DigRegistrationProvider {
     handler: Arc<DigInteractionHandler>,
 }
 
 impl DigRegistrationProvider {
-    /// Compose the fail-closed production `/dig` provider.
-    ///
-    /// Production callers provide the shared AI service when available while
-    /// this constructor owns the canonical media root. The explicit-media
-    /// [`Self::with_media_and_ai`] seam remains available for tests and
-    /// deployment-specific asset fixtures.
+    /// Compose the production `/dig` provider; fails on an unknown schema.
     #[must_use = "inspect the provider admission result"]
     pub fn production(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
-        discord: Arc<dyn DigDiscordPort>,
-        reminder_hooks: Option<ReminderHooks>,
-        ai_service: Option<Arc<AIService>>,
-        bonus_dispatcher: Arc<dyn DigBonusDispatchPort>,
+        ports: DigRuntimePorts,
     ) -> Result<Self, DigProviderBuildError> {
-        let media = Arc::new(DigMediaRuntime::production(&DigRuntimeConfig::production()));
-        let provider = Self::with_media_ai_and_vanity(
-            database_path,
-            config,
-            discord,
-            reminder_hooks,
-            media,
-            ai_service,
-            Some(vanity_tax),
-            DigRuntimeConfig::production().entropy_secret,
-        )?;
-        provider.set_bonus_dispatcher(bonus_dispatcher);
-        Ok(provider)
+        let runtime = DigRuntimeConfig::production();
+        let media = Arc::new(DigMediaRuntime::production(&runtime));
+        Self::with_ports(database_path, config, media, runtime.entropy_secret, ports)
     }
 
     /// Compose the complete production `/dig` command/component surface.
@@ -447,31 +424,34 @@ impl DigRegistrationProvider {
         media: Arc<DigMediaRuntime>,
         ai_service: Option<Arc<AIService>>,
     ) -> Result<Self, DigProviderBuildError> {
-        Self::with_media_ai_and_vanity(
-            database_path,
-            config,
+        let ports = DigRuntimePorts {
             discord,
             reminder_hooks,
-            media,
             ai_service,
-            None,
-            0,
-        )
+            neon: crate::neon::test_desk::quiet_neon(&database_path),
+            vanity_tax: None,
+            bonus_dispatcher: None,
+        };
+        Self::with_ports(database_path, config, media, 0, ports)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_media_ai_and_vanity(
+    /// `entropy_secret` is mixed into dig seeds. Production draws an
+    /// unpredictable value; tests pass zero to keep their seeds fixed.
+    fn with_ports(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        discord: Arc<dyn DigDiscordPort>,
-        reminder_hooks: Option<ReminderHooks>,
         media: Arc<DigMediaRuntime>,
-        ai_service: Option<Arc<AIService>>,
-        vanity_tax: Option<Arc<PersistentVanityTaxService>>,
-        // Server-side secret mixed into dig seeds. Production draws an
-        // unpredictable value; tests pass zero to keep their seeds fixed.
         entropy_secret: u64,
+        ports: DigRuntimePorts,
     ) -> Result<Self, DigProviderBuildError> {
+        let DigRuntimePorts {
+            discord,
+            reminder_hooks,
+            ai_service,
+            neon,
+            vanity_tax,
+            bonus_dispatcher,
+        } = ports;
         let path = database_path.as_ref().to_path_buf();
         let audit = cama_db::schema_manager_contracts::audit_existing_schema(&path)
             .map_err(|error| DigProviderBuildError::Database(error.to_string()))?;
@@ -484,26 +464,10 @@ impl DigRegistrationProvider {
             .with_entropy_secret(entropy_secret)
             .with_runtime_policy(
                 config.values.minigame_jc_delta_scale,
-                EconomyEventConfig {
-                    enabled: config.values.economy_events_enabled,
-                    normal_annual_rate: config.values.economy_normal_annual_rate,
-                    lookback_days: config.values.economy_event_lookback_days,
-                    max_wallet_burn_pct: config.values.economy_event_max_wallet_burn_pct,
-                    trigger_hour_local: u8::try_from(
-                        config.values.economy_event_trigger_hour_local.clamp(0, 23),
-                    )
-                    .unwrap_or_default(),
-                },
+                config.economy_events(),
             )
             .with_bankruptcy_penalty_rate_per_game(config.values.bankruptcy_penalty_rate_per_game)
             .with_pet_decay_per_day(config.values.pet_hunger_decay_per_day);
-        let mut neon = DigNeonService::new(
-            SeededDigNeonRandom::new(fastrand::u64(..)),
-            RuntimeDigNeonCooldown::new(config.values.neon_cooldown_seconds),
-        );
-        neon.set_enabled(config.values.neon_degen_enabled);
-        neon.set_dig_llm_enabled(config.values.dig_llm_enabled);
-        neon.set_dig_chance(config.values.neon_dig_chance);
         let flavor_data = Arc::new(SqliteDigFlavorDataAdapter::new(&path));
         let ai_available = ai_service.is_some();
         let flavor_ai: Arc<dyn DigFlavorAiPort> = ai_service.map_or_else(
@@ -548,13 +512,10 @@ impl DigRegistrationProvider {
                     ),
                     vanity_tax,
                     low_priority_tax_rate: config.values.low_priority_profit_tax_rate,
-                    bankruptcy_policy: BankruptcyPolicy {
-                        fresh_start_balance: config.values.bankruptcy_fresh_start_balance,
-                        cooldown_seconds: config.values.bankruptcy_cooldown_seconds,
-                        penalty_games: config.values.bankruptcy_penalty_games,
-                        penalty_rate_per_game: config.values.bankruptcy_penalty_rate_per_game,
+                    bankruptcy_policy: BankruptcyPenaltyPolicy {
+                        rate_per_game: config.values.bankruptcy_penalty_rate_per_game,
                     },
-                    neon: Mutex::new(neon),
+                    neon,
                     boss_entropy: RuntimeBossEntropy::default(),
                     view_nonce: format!("{:016x}", fastrand::u64(..)),
                     abandon_views: Mutex::new(BTreeMap::new()),
@@ -565,7 +526,7 @@ impl DigRegistrationProvider {
                     route_views: Mutex::new(BTreeMap::new()),
                     rate_limits: Mutex::new(BTreeMap::new()),
                     force_events: Mutex::new(BTreeSet::new()),
-                    bonus_dispatcher: Mutex::new(None),
+                    bonus_dispatcher,
                     lifecycle_events: Mutex::new(None),
                     previous_heartbeat_at: Mutex::new(None),
                     pending_recovery: Mutex::new(PendingRecoveryState::default()),
@@ -595,13 +556,13 @@ impl DigRegistrationProvider {
         })
     }
 
-    /// Attach the composition-layer dispatcher for wheel/package/trivia
-    /// bonus sessions. Keeping this setter separate lets the provider be
-    /// admitted before the gateway has assembled those shared adapters.
-    pub fn set_bonus_dispatcher(&self, dispatcher: Arc<dyn DigBonusDispatchPort>) {
-        if let Ok(mut slot) = self.handler.state.bonus_dispatcher.lock() {
-            *slot = Some(dispatcher);
-        }
+    #[cfg(all(test, feature = "runtime-test-dig"))]
+    fn with_bonus_dispatcher(mut self, dispatcher: Arc<dyn DigBonusDispatchPort>) -> Self {
+        let handler = Arc::get_mut(&mut self.handler).expect("new Dig provider owns its handler");
+        Arc::get_mut(&mut handler.state)
+            .expect("new Dig provider owns its runtime state")
+            .bonus_dispatcher = Some(dispatcher);
+        self
     }
 
     /// Route the background outbox drain's completion report into the
@@ -1219,7 +1180,7 @@ struct DigRuntimeState {
     /// Always present for the fail-closed production constructor. Test-only
     /// constructors keep an explicit no-tax path so policy fixtures remain
     /// independent from gateway membership refresh state.
-    vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+    vanity_tax: Option<Arc<VanityTaxService>>,
     /// Rate applied to Dig JC profit for players in active low priority. The
     /// roster itself is persisted, so no gateway state is cached here.
     low_priority_tax_rate: f64,
@@ -1227,10 +1188,10 @@ struct DigRuntimeState {
     /// the blocking thread per guild; an unreadable roster fails closed.
     profit_deductions: ProfitDeductionSource,
     /// Bankruptcy penalty rate and length applied to boss winnings.
-    bankruptcy_policy: BankruptcyPolicy,
-    neon: Mutex<DigNeonService<SeededDigNeonRandom, RuntimeDigNeonCooldown>>,
+    bankruptcy_policy: BankruptcyPenaltyPolicy,
+    neon: Arc<NeonDesk>,
     boss_entropy: RuntimeBossEntropy,
-    bonus_dispatcher: Mutex<Option<Arc<dyn DigBonusDispatchPort>>>,
+    bonus_dispatcher: Option<Arc<dyn DigBonusDispatchPort>>,
     /// Where the background outbox drain reports its completion so health
     /// still sees a storage failure that happened after the gateway was
     /// ready. Absent in tests and tools that never build a runtime.
@@ -1275,8 +1236,10 @@ impl SqliteDigLowPriorityTax {
             rate,
         }
     }
+}
 
-    fn tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
+impl ProfitTax for SqliteDigLowPriorityTax {
+    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
         if gross_profit <= 0 || self.rate <= 0.0 {
             return 0;
         }
@@ -1293,22 +1256,10 @@ impl SqliteDigLowPriorityTax {
     }
 }
 
-impl DigRuntimeLowPriorityTaxPort for SqliteDigLowPriorityTax {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.tax(discord_id, guild_id, gross_profit)
-    }
-}
-
-impl DigBossLowPriorityTaxPort for SqliteDigLowPriorityTax {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.tax(discord_id, guild_id, gross_profit)
-    }
-}
-
 fn configured_dig_runtime(
     path: PathBuf,
     config: DigRuntimeConfig,
-    vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+    vanity_tax: Option<Arc<VanityTaxService>>,
     low_priority_tax_rate: f64,
 ) -> cama_app::dig_runtime::DigRuntimeService {
     let low_priority_tax = Arc::new(SqliteDigLowPriorityTax::new(&path, low_priority_tax_rate));
@@ -1324,9 +1275,9 @@ fn configured_dig_runtime(
 fn configured_boss_runtime(
     path: PathBuf,
     pet_hunger_decay_per_day: i64,
-    vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+    vanity_tax: Option<Arc<VanityTaxService>>,
     low_priority_tax_rate: f64,
-    bankruptcy_policy: BankruptcyPolicy,
+    bankruptcy_policy: BankruptcyPenaltyPolicy,
 ) -> DigBossRuntimeService {
     let low_priority_tax = Arc::new(SqliteDigLowPriorityTax::new(&path, low_priority_tax_rate));
     let service = DigBossRuntimeService::sqlite(
@@ -1456,35 +1407,6 @@ enum DigPaidViewAdmission {
     AlreadyClaimed,
 }
 
-#[derive(Clone, Debug)]
-struct RuntimeDigNeonCooldown {
-    cooldown_seconds: i64,
-    last_fired: BTreeMap<(u64, u64), i64>,
-}
-
-impl RuntimeDigNeonCooldown {
-    fn new(cooldown_seconds: i64) -> Self {
-        Self {
-            cooldown_seconds: cooldown_seconds.max(0),
-            last_fired: BTreeMap::new(),
-        }
-    }
-}
-
-impl DigNeonCooldownPort for RuntimeDigNeonCooldown {
-    fn is_ready(&self, discord_id: u64, guild_id: Option<u64>) -> bool {
-        let now = unix_now();
-        self.last_fired
-            .get(&(discord_id, guild_id.unwrap_or_default()))
-            .is_none_or(|last| now.saturating_sub(*last) >= self.cooldown_seconds)
-    }
-
-    fn mark_fired(&mut self, discord_id: u64, guild_id: Option<u64>) {
-        self.last_fired
-            .insert((discord_id, guild_id.unwrap_or_default()), unix_now());
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DigPrestigeViewState {
     owner_id: i64,
@@ -1601,10 +1523,8 @@ impl DigInteractionHandler {
         guild_id: i64,
     ) -> Result<Option<RiskTier>, String> {
         let path = self.state.database_path.clone();
-        blocking(move || {
-            DigMinerRuntimeService::sqlite(path)
-                .default_boss_risk(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        blocking("Dig", move || {
+            DigMinerRuntimeService::sqlite(path).default_boss_risk(user_id, guild_id)
         })
         .await
     }
@@ -2237,8 +2157,7 @@ impl DigInteractionHandler {
         if !admin_command {
             responder
                 .defer(dig_subcommand_defers_ephemeral(&subcommand))
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             if !self
                 .require_dig_channel(user_id, guild_id, channel_id, &responder)
                 .await?
@@ -2282,9 +2201,7 @@ impl DigInteractionHandler {
                 self.command_info(user_id, guild_id, &options, responder)
                     .await
             }
-            [sub] if sub == "leaderboard" => {
-                self.command_leaderboard(user_id, guild_id, responder).await
-            }
+            [sub] if sub == "leaderboard" => self.command_leaderboard(guild_id, responder).await,
             [sub] if sub == "halloffame" => self.command_hall_of_fame(guild_id, responder).await,
             [sub] if sub == "use" => {
                 self.command_use(user_id, guild_id, &options, responder)
@@ -2362,10 +2279,9 @@ impl DigInteractionHandler {
             ([subcommand], "item") if subcommand == "use" => {
                 if let Some((user_id, guild_id)) = identity {
                     let database_path = self.state.database_path.clone();
-                    blocking(move || {
+                    blocking("Dig", move || {
                         DigInventoryService::new(DigInventoryRepository::new(database_path))
                             .get_inventory(user_id, Some(guild_id))
-                            .map_err(|error| error.to_string())
                     })
                     .await
                     .map_or_else(|_| Vec::new(), |items| dig_item_choices(&query, &items))
@@ -2376,10 +2292,9 @@ impl DigInteractionHandler {
             ([subcommand], "item") if subcommand == "buy" => {
                 if let Some((user_id, guild_id)) = identity {
                     let database_path = self.state.database_path.clone();
-                    blocking(move || {
+                    blocking("Dig", move || {
                         cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(database_path)
                             .shop(user_id, guild_id)
-                            .map_err(|error| error.to_string())
                     })
                     .await
                     .ok()
@@ -2392,10 +2307,9 @@ impl DigInteractionHandler {
             ([subcommand], "artifact") if subcommand == "gift" => {
                 if let Some((user_id, guild_id)) = identity {
                     let database_path = self.state.database_path.clone();
-                    blocking(move || {
+                    blocking("Dig", move || {
                         cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(database_path)
                             .panel(user_id, guild_id)
-                            .map_err(|error| error.to_string())
                     })
                     .await
                     .ok()
@@ -2407,10 +2321,7 @@ impl DigInteractionHandler {
             }
             _ => Vec::new(),
         };
-        responder
-            .autocomplete(choices)
-            .await
-            .map_err(|error| error.to_string())
+        responder.autocomplete(choices).await.map_err(Into::into)
     }
 
     async fn handle_component(
@@ -2569,29 +2480,26 @@ impl DigInteractionHandler {
         channel_id: Option<i64>,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let now = unix_now();
         let result = match self.resume_boss(user_id, guild_id, option_index, now).await {
             Ok(result) => result,
             Err(error) => {
-                return responder
-                    .followup(boss_error_response(error))
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup(&responder, boss_error_response(error)).await;
             }
         };
         if boss_resume_is_resolved(&result) {
-            self.reconcile_resolved_boss(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         let action_id = result.action_id;
         let neon_victory = boss_resume_neon_victory(&result);
         let boss_defeated = neon_victory.is_some();
         let next_phase = boss_resume_has_next_phase(&result);
         let media = Arc::clone(&self.state.media);
-        let response = blocking(move || Ok(boss_resume_response(&result, &media))).await?;
+        let response = blocking("Dig", move || {
+            Ok::<_, String>(boss_resume_response(&result, &media))
+        })
+        .await?;
         self.send_boss_result(user_id, guild_id, boss_defeated, response, &responder)
             .await?;
         self.post_boss_neon(action_id, user_id, guild_id, channel_id, neon_victory)
@@ -2602,8 +2510,7 @@ impl DigInteractionHandler {
                     self.render_boss_encounter(user_id, guild_id, unix_now())
                         .await?,
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
         Ok(())
     }
@@ -2627,7 +2534,7 @@ impl DigInteractionHandler {
                 return responder
                     .update(expired_guide_response())
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
             match self.navigate_guide_view(
                 token,
@@ -2640,7 +2547,7 @@ impl DigInteractionHandler {
                     return responder
                         .update(guide_response(page, token))
                         .await
-                        .map_err(|error| error.to_string());
+                        .map_err(Into::into);
                 }
                 DigGuideViewAdmission::WrongOwner => {
                     return respond(
@@ -2656,7 +2563,7 @@ impl DigInteractionHandler {
                     return responder
                         .update(expired_guide_response())
                         .await
-                        .map_err(|error| error.to_string());
+                        .map_err(Into::into);
                 }
             }
         }
@@ -2694,10 +2601,8 @@ impl DigInteractionHandler {
                 return respond(&responder, response).await;
             }
             let path = self.state.database_path.clone();
-            let preview = blocking(move || {
-                DigPrestigeRuntimeService::sqlite(&path)
-                    .preview(user_id, guild_id)
-                    .map_err(|error| error.to_string())
+            let preview = blocking("Dig", move || {
+                DigPrestigeRuntimeService::sqlite(&path).preview(user_id, guild_id)
             })
             .await?;
             let offered = preview
@@ -2722,7 +2627,7 @@ impl DigInteractionHandler {
                         .action_rows(Vec::new()),
                     )
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
             if let Some(response) = prestige_admission_response(self.claim_prestige_view(
                 token,
@@ -2734,16 +2639,14 @@ impl DigInteractionHandler {
                 return respond(&responder, response).await;
             }
             let path = self.state.database_path.clone();
-            let result = blocking(move || {
-                DigPrestigeRuntimeService::sqlite(&path)
-                    .prestige(DigPrestigeRequest {
-                        discord_id: user_id,
-                        guild_id,
-                        perk_choice: &perk,
-                        mutation_choice: mutation.as_deref(),
-                        now,
-                    })
-                    .map_err(|error| error.to_string())
+            let result = blocking("Dig", move || {
+                DigPrestigeRuntimeService::sqlite(&path).prestige(DigPrestigeRequest {
+                    discord_id: user_id,
+                    guild_id,
+                    perk_choice: &perk,
+                    mutation_choice: mutation.as_deref(),
+                    now,
+                })
             })
             .await;
             let result = match result {
@@ -2756,13 +2659,10 @@ impl DigInteractionHandler {
                                 .action_rows(Vec::new()),
                         )
                         .await
-                        .map_err(|error| error.to_string());
+                        .map_err(Into::into);
                 }
             };
-            responder
-                .update(prestige_result_response(&result))
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.update(prestige_result_response(&result)).await?;
             if let Some(target) = self
                 .public_channel(guild_id, channel_id)
                 .await
@@ -2778,13 +2678,15 @@ impl DigInteractionHandler {
                     .discord
                     .dig_send_public(target, announcement)
                     .await;
-                if let Ok(Some(neon)) = self.prestige_neon_response(user_id, guild_id).await {
-                    let _ = self
-                        .state
-                        .discord
-                        .dig_send_temporary(target, neon, Duration::from_secs(60))
-                        .await;
-                }
+                self.state
+                    .neon
+                    .fire(
+                        u64::try_from(target).ok(),
+                        guild_id,
+                        Some(user_id),
+                        move |neon| neon.on_dig_prestige(user_id, guild_id),
+                    )
+                    .await;
             }
             return Ok(());
         }
@@ -2807,10 +2709,8 @@ impl DigInteractionHandler {
                 return respond(&responder, response).await;
             }
             let path = self.state.database_path.clone();
-            let preview = blocking(move || {
-                DigPrestigeRuntimeService::sqlite(&path)
-                    .preview(user_id, guild_id)
-                    .map_err(|error| error.to_string())
+            let preview = blocking("Dig", move || {
+                DigPrestigeRuntimeService::sqlite(&path).preview(user_id, guild_id)
             })
             .await?;
             if preview
@@ -2833,7 +2733,7 @@ impl DigInteractionHandler {
             return responder
                 .update(prestige_perk_response(&preview, token, Some(&mutation)))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         expired_dig_component(&responder).await
     }
@@ -2853,7 +2753,7 @@ impl DigInteractionHandler {
                 return responder
                     .update(InteractionResponse::message("Dig cancelled.").action_rows(Vec::new()))
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
             match self.claim_paid_view(raw, user_id, guild_id, unix_now())? {
                 DigPaidViewAdmission::Admitted => {}
@@ -2870,7 +2770,7 @@ impl DigInteractionHandler {
                             InteractionResponse::message("Dig cancelled.").action_rows(Vec::new()),
                         )
                         .await
-                        .map_err(|error| error.to_string());
+                        .map_err(Into::into);
                 }
                 DigPaidViewAdmission::AlreadyClaimed => {
                     return respond(
@@ -2889,8 +2789,7 @@ impl DigInteractionHandler {
                             .color(0xFF_A5_00),
                     ),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             let user_display_name = self.render_player_name(user_id, guild_id).await;
             // The same backlog replay `/dig go` runs, so a stale row is
             // retired here too instead of being reposted from this path.
@@ -2910,8 +2809,7 @@ impl DigInteractionHandler {
                     .edit_original(InteractionResponse::message(
                         "Your previous dig was already committed. Its result is being recovered; you were not charged for another dig. Run `/dig go` again after it appears.",
                     ))
-                    .await
-                    .map_err(|error| error.to_string());
+                    .await.map_err(Into::into);
             }
             let now = unix_now();
             let forced_event = self.force_event_pending(user_id, guild_id)?;
@@ -2948,7 +2846,7 @@ impl DigInteractionHandler {
                     return responder
                         .edit_original(InteractionResponse::message("Paid dig failed."))
                         .await
-                        .map_err(|error| error.to_string());
+                        .map_err(Into::into);
                 }
             };
             if result.forced_event_consumed {
@@ -2963,9 +2861,9 @@ impl DigInteractionHandler {
                             .unwrap_or_else(|| "Paid dig failed.".to_owned()),
                     ))
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
-            self.reconcile_dig_reminder(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
             let delivery = match result.delivery.as_ref() {
                 Some(delivery) => Some(self.prepare_delivery(delivery).await?),
                 None => None,
@@ -2989,19 +2887,13 @@ impl DigInteractionHandler {
                 )
                 .await?
             };
-            responder
-                .edit_original(stats)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.edit_original(stats).await?;
             if let Some(delivery) = delivery.as_ref() {
                 self.mark_delivery_part(delivery, DigRuntimeDeliveryPart::Main, unix_now())
                     .await?;
             }
             if let Some(event) = event {
-                responder
-                    .followup(event)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.followup(event).await?;
                 if let Some(delivery) = delivery.as_ref() {
                     self.mark_delivery_part(delivery, DigRuntimeDeliveryPart::Event, unix_now())
                         .await?;
@@ -3022,7 +2914,7 @@ impl DigInteractionHandler {
                 return responder
                     .update(InteractionResponse::message("Dig cancelled.").action_rows(Vec::new()))
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
             match self.claim_paid_view(raw, user_id, guild_id, unix_now())? {
                 DigPaidViewAdmission::Admitted | DigPaidViewAdmission::Expired => {}
@@ -3045,7 +2937,7 @@ impl DigInteractionHandler {
             return responder
                 .update(InteractionResponse::message("Dig cancelled.").action_rows(Vec::new()))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         expired_dig_component(&responder).await
     }
@@ -3079,12 +2971,11 @@ impl DigInteractionHandler {
             let now = unix_now();
             let path = self.state.database_path.clone();
             let config = self.state.dig_config.clone();
-            let prompt = match blocking(move || {
+            let prompt = match blocking("Dig", move || {
                 cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
                     &path, config,
                 )
                 .action_presentation(user_id, guild_id, action_id, now)
-                .map_err(|error| error.to_string())
             })
             .await
             {
@@ -3127,8 +3018,7 @@ impl DigInteractionHandler {
                     &self.state.view_nonce,
                     action_id,
                 ))
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
 
             let delivery_channel = channel_id
                 .ok_or_else(|| "Dig event interaction is missing its channel".to_owned())?;
@@ -3137,7 +3027,7 @@ impl DigInteractionHandler {
             let path = self.state.database_path.clone();
             let config = self.state.dig_config.clone();
             let choice_for_db = choice.clone();
-            let result = match blocking(move || {
+            let result = match blocking("Dig", move || {
                 cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
                     &path, config,
                 )
@@ -3151,21 +3041,16 @@ impl DigInteractionHandler {
                     },
                     event_delivery_context,
                 )
-                .map_err(|error| error.to_string())
             })
             .await
             {
                 Ok(result) => result,
                 Err(_) => {
-                    return responder
-                        .followup(
-                            InteractionResponse::message(
-                                "Event choice could not be resolved. Try `/dig go` to continue.",
-                            )
-                            .ephemeral(),
-                        )
-                        .await
-                        .map_err(|error| error.to_string());
+                    return followup_ephemeral(
+                        &responder,
+                        "Event choice could not be resolved. Try `/dig go` to continue.",
+                    )
+                    .await;
                 }
             };
             if !result.success {
@@ -3181,10 +3066,7 @@ impl DigInteractionHandler {
                     }
                 }
                 let response = self.event_response(guild_id, &result).await;
-                return responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup(&responder, response).await;
             }
             let resolved_action_id = result
                 .action_id
@@ -3202,17 +3084,11 @@ impl DigInteractionHandler {
                     .await?
                     .iter()
                     .any(|delivery| delivery.action_id == resolved_action_id);
-                return responder
-                    .followup(
-                        InteractionResponse::message(if pending {
+                return followup_ephemeral(&responder, if pending {
                             "Your event settled, but its reward is still pending. Use `/dig go` to retry."
                         } else {
                             "You've already resolved this event."
-                        })
-                            .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
+                        }).await;
             };
             let response = self
                 .event_response(delivery.guild_id, &delivery.outcome)
@@ -3294,11 +3170,13 @@ impl DigInteractionHandler {
             let state = Arc::clone(&self.state);
             let target_id = view.target_id;
             let target_name = view.target_name;
-            let result = blocking(move || {
+            let result = blocking("Dig", move || {
                 let deductions = state.profit_deductions.resolve(guild_id)?;
-                Ok(DigSocialRuntimeService::sqlite(&state.database_path)
-                    .with_profit_deductions(deductions)
-                    .sabotage(user_id, target_id, guild_id, now))
+                Ok::<_, String>(
+                    DigSocialRuntimeService::sqlite(&state.database_path)
+                        .with_profit_deductions(deductions)
+                        .sabotage(user_id, target_id, guild_id, now),
+                )
             })
             .await?;
             return responder
@@ -3310,7 +3188,7 @@ impl DigInteractionHandler {
                     .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if let Some(raw) = action.strip_prefix("sabotage:cancel:") {
             if raw.is_empty() || raw.contains(':') {
@@ -3354,7 +3232,7 @@ impl DigInteractionHandler {
             return responder
                 .update(InteractionResponse::message("Sabotage cancelled.").action_rows(Vec::new()))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if action == "sabotage:cancel" {
             return respond(
@@ -3402,10 +3280,8 @@ impl DigInteractionHandler {
                 return respond(&responder, response).await;
             }
             let path = self.state.database_path.clone();
-            let result = blocking(move || {
-                DigAbandonRuntimeService::sqlite(&path)
-                    .abandon(user_id, guild_id, now)
-                    .map_err(|error| error.to_string())
+            let result = blocking("Dig", move || {
+                DigAbandonRuntimeService::sqlite(&path).abandon(user_id, guild_id, now)
             })
             .await;
             return responder
@@ -3420,7 +3296,7 @@ impl DigInteractionHandler {
                     .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if let Some(raw) = action.strip_prefix("abandon:cancel:") {
             let mut parts = raw.split(':');
@@ -3446,7 +3322,7 @@ impl DigInteractionHandler {
             return responder
                 .update(InteractionResponse::message("Abandon cancelled.").action_rows(Vec::new()))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         expired_dig_component(&responder).await
     }
@@ -3476,13 +3352,10 @@ impl DigInteractionHandler {
         } else {
             return expired_dig_component(&responder).await;
         };
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let path = self.state.database_path.clone();
-        let result = blocking(move || {
-            Ok(DigMinerRuntimeService::sqlite(path).set_default_boss_risk(
+        let result = blocking("Dig", move || {
+            Ok::<_, String>(DigMinerRuntimeService::sqlite(path).set_default_boss_risk(
                 user_id,
                 guild_id,
                 risk,
@@ -3493,10 +3366,7 @@ impl DigInteractionHandler {
         let profile = match result {
             Ok(profile) => profile,
             Err(error) => {
-                return responder
-                    .followup(InteractionResponse::message(error.to_string()).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup_ephemeral(&responder, error.to_string()).await;
             }
         };
         let display_name = self.render_player_name(user_id, guild_id).await;
@@ -3508,7 +3378,7 @@ impl DigInteractionHandler {
                 guild_id,
             ))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3582,10 +3452,7 @@ impl DigInteractionHandler {
                 .await;
             }
             if mode == Some("carried") {
-                responder
-                    .defer(false)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(false).await?;
             }
             let info = match self.boss_encounter(user_id, guild_id, unix_now()).await {
                 Ok(info) => info,
@@ -3597,10 +3464,7 @@ impl DigInteractionHandler {
                     )
                     .ephemeral();
                     if mode == Some("carried") {
-                        return responder
-                            .followup(response)
-                            .await
-                            .map_err(|error| error.to_string());
+                        return followup(&responder, response).await;
                     }
                     return respond(&responder, response).await;
                 }
@@ -3608,10 +3472,7 @@ impl DigInteractionHandler {
             };
             if let (Some(wager), Some(risk_tier)) = (info.carried_wager, info.carried_risk_tier) {
                 if mode != Some("carried") {
-                    responder
-                        .defer(false)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    responder.defer(false).await?;
                 }
                 let now = unix_now();
                 let result = match self
@@ -3620,23 +3481,21 @@ impl DigInteractionHandler {
                 {
                     Ok(result) => result,
                     Err(error) => {
-                        return responder
-                            .followup(boss_error_response(error))
-                            .await
-                            .map_err(|error| error.to_string());
+                        return followup(&responder, boss_error_response(error)).await;
                     }
                 };
                 let resolved = boss_start_is_resolved(&result);
                 if resolved {
-                    self.reconcile_resolved_boss(user_id, guild_id, now).await;
+                    self.rearm_dig_reminder(user_id, guild_id).await;
                 }
                 let action_id = result.action_id;
                 let neon_victory = boss_start_neon_victory(&result);
                 let boss_defeated = neon_victory.is_some();
                 let media = Arc::clone(&self.state.media);
-                let response =
-                    blocking(move || Ok(boss_start_response(&result, user_id, guild_id, &media)))
-                        .await?;
+                let response = blocking("Dig", move || {
+                    Ok::<_, String>(boss_start_response(&result, user_id, guild_id, &media))
+                })
+                .await?;
                 if resolved {
                     self.send_boss_result(user_id, guild_id, boss_defeated, response, &responder)
                         .await?;
@@ -3649,15 +3508,11 @@ impl DigInteractionHandler {
                 return Ok(());
             }
             if mode == Some("carried") {
-                return responder
-                    .followup(
-                        InteractionResponse::message(
-                            "This carried boss wager is no longer active. Use `/dig go` to continue.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup_ephemeral(
+                    &responder,
+                    "This carried boss wager is no longer active. Use `/dig go` to continue.",
+                )
+                .await;
             }
             return respond(
                 &responder,
@@ -3687,10 +3542,7 @@ impl DigInteractionHandler {
                 )
                 .await;
             }
-            responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.defer(false).await?;
             let now = unix_now();
             let result = match self
                 .resume_boss(
@@ -3703,21 +3555,21 @@ impl DigInteractionHandler {
             {
                 Ok(result) => result,
                 Err(error) => {
-                    return responder
-                        .followup(boss_error_response(error))
-                        .await
-                        .map_err(|error| error.to_string());
+                    return followup(&responder, boss_error_response(error)).await;
                 }
             };
             if boss_resume_is_resolved(&result) {
-                self.reconcile_resolved_boss(user_id, guild_id, now).await;
+                self.rearm_dig_reminder(user_id, guild_id).await;
             }
             let action_id = result.action_id;
             let neon_victory = boss_resume_neon_victory(&result);
             let boss_defeated = neon_victory.is_some();
             let next_phase = boss_resume_has_next_phase(&result);
             let media = Arc::clone(&self.state.media);
-            let response = blocking(move || Ok(boss_resume_response(&result, &media))).await?;
+            let response = blocking("Dig", move || {
+                Ok::<_, String>(boss_resume_response(&result, &media))
+            })
+            .await?;
             self.send_boss_result(user_id, guild_id, boss_defeated, response, &responder)
                 .await?;
             self.post_boss_neon(action_id, user_id, guild_id, channel_id, neon_victory)
@@ -3728,8 +3580,7 @@ impl DigInteractionHandler {
                         self.render_boss_encounter(user_id, guild_id, unix_now())
                             .await?,
                     )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .await?;
             }
             return Ok(());
         }
@@ -3742,20 +3593,14 @@ impl DigInteractionHandler {
                 )
                 .await;
             }
-            responder
-                .defer(true)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.defer(true).await?;
             let result = self.scout_boss(user_id, guild_id, unix_now()).await?;
             let names = self
                 .state
                 .player_names
                 .resolve_names(guild_id, &boss_scout_player_ids(&result))
                 .await;
-            return responder
-                .followup(boss_scout_response(&result, &names).ephemeral())
-                .await
-                .map_err(|error| error.to_string());
+            return followup(&responder, boss_scout_response(&result, &names).ephemeral()).await;
         }
         if let Some(raw) = action.strip_prefix("boss:retreat:") {
             let (owner_id, expected_guild) = parse_boss_owner(raw)?;
@@ -3766,10 +3611,7 @@ impl DigInteractionHandler {
                 )
                 .await;
             }
-            responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.defer(false).await?;
             let result = self.retreat_boss(user_id, guild_id, unix_now()).await?;
             let mut content = format!(
                 "You retreated safely, losing {} blocks. Now at depth {}.",
@@ -3787,10 +3629,7 @@ impl DigInteractionHandler {
                     result.abandoned_wager_forfeit
                 ));
             }
-            return responder
-                .followup(InteractionResponse::message(content))
-                .await
-                .map_err(|error| error.to_string());
+            return followup(&responder, InteractionResponse::message(content)).await;
         }
         if let Some(raw) = action.strip_prefix("boss:cheer:") {
             let (target_id, expected_guild) = parse_boss_owner(raw)?;
@@ -3802,22 +3641,16 @@ impl DigInteractionHandler {
                 )
                 .await;
             }
-            responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.defer(false).await?;
             let result = self
                 .cheer_boss(user_id, target_id, guild_id, unix_now())
                 .await?;
             let user_display_name = self.render_player_name(user_id, guild_id).await;
-            return responder
-                .followup(InteractionResponse::message(format!(
+            return followup(&responder, InteractionResponse::message(format!(
                     "{user_display_name} cheers for the fighter! Boss odds boosted by +{}% ({}/3 cheers)",
                     (result.total_boost * 100.0) as i32,
                     result.cheer_count
-                )))
-                .await
-                .map_err(|error| error.to_string());
+                ))).await;
         }
         expired_dig_component(&responder).await
     }
@@ -3936,10 +3769,7 @@ impl DigInteractionHandler {
         wager: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let now = unix_now();
         let result = match self
             .start_boss(user_id, guild_id, risk_tier, wager, now)
@@ -3947,23 +3777,22 @@ impl DigInteractionHandler {
         {
             Ok(result) => result,
             Err(error) => {
-                return responder
-                    .followup(boss_error_response(error))
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup(&responder, boss_error_response(error)).await;
             }
         };
         let resolved = boss_start_is_resolved(&result);
         if resolved {
-            self.reconcile_resolved_boss(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         let action_id = result.action_id;
         let neon_victory = boss_start_neon_victory(&result);
         let boss_defeated = neon_victory.is_some();
         let next_phase = boss_start_has_next_phase(&result);
         let media = Arc::clone(&self.state.media);
-        let response =
-            blocking(move || Ok(boss_start_response(&result, user_id, guild_id, &media))).await?;
+        let response = blocking("Dig", move || {
+            Ok::<_, String>(boss_start_response(&result, user_id, guild_id, &media))
+        })
+        .await?;
         if resolved {
             self.send_boss_result(user_id, guild_id, boss_defeated, response, &responder)
                 .await?;
@@ -3979,8 +3808,7 @@ impl DigInteractionHandler {
                     self.render_boss_encounter(user_id, guild_id, unix_now())
                         .await?,
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
         Ok(())
     }
@@ -4085,20 +3913,17 @@ impl DigInteractionHandler {
 
     async fn registered(&self, user_id: i64, guild_id: i64) -> Result<bool, String> {
         let players = PlayerRepository::new(&self.state.database_path);
-        blocking(move || {
-            players
-                .exists(user_id, Some(guild_id))
-                .map_err(|error| error.to_string())
-        })
-        .await
+        blocking("Dig", move || players.exists(user_id, Some(guild_id))).await
     }
 
     async fn debit_channel_penalty(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .debit_channel_penalty(user_id, guild_id, WRONG_CHANNEL_PENALTY)
-                .map_err(|error| error.to_string())
+        blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).debit_channel_penalty(
+                user_id,
+                guild_id,
+                WRONG_CHANNEL_PENALTY,
+            )
         })
         .await
     }
@@ -4151,15 +3976,11 @@ impl DigInteractionHandler {
         }
         if result.route_choice_required {
             let Some(choice) = self.load_route_choice(user_id, guild_id).await? else {
-                return responder
-                    .followup(
-                        InteractionResponse::message(
-                            "The junction could not be read. Use `/dig go` to try again.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup_ephemeral(
+                    &responder,
+                    "The junction could not be read. Use `/dig go` to try again.",
+                )
+                .await;
             };
             let token = self.create_route_view(user_id, guild_id, choice.clone(), now)?;
             if let Err(error) = self
@@ -4179,14 +4000,13 @@ impl DigInteractionHandler {
             return Ok(());
         }
         if result.success {
-            self.reconcile_dig_reminder(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         if result.paid_dig_available {
             let token = self.create_paid_view(user_id, guild_id, now)?;
             let receipt = responder
                 .followup_with_receipt(paid_dig_response(&result, &token))
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             self.schedule_paid_view_timeout(token, responder, receipt);
             return Ok(());
         }
@@ -4286,10 +4106,7 @@ impl DigInteractionHandler {
                 }
             }
         }
-        let main_receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let main_receipt = responder.followup_with_receipt(response).await?;
         if let Some(receipt) = main_receipt.as_ref() {
             self.add_result_reactions(receipt, delivery.as_ref(), &reaction_outcome)
                 .await;
@@ -4299,10 +4116,7 @@ impl DigInteractionHandler {
                 .await?;
         }
         if let Some(event_response) = event_response {
-            responder
-                .followup(event_response)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.followup(event_response).await?;
             if let Some(delivery) = delivery.as_ref() {
                 self.mark_delivery_part(delivery, DigRuntimeDeliveryPart::Event, unix_now())
                     .await?;
@@ -4325,10 +4139,8 @@ impl DigInteractionHandler {
         guild_id: i64,
     ) -> Result<Option<DigRouteChoiceView>, String> {
         let path = self.state.database_path.clone();
-        let info = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .tunnel_info(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let info = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).tunnel_info(user_id, guild_id)
         })
         .await?;
         Ok(info.and_then(|info| route_choice_from_state(info.route_state.as_deref())))
@@ -4351,10 +4163,7 @@ impl DigInteractionHandler {
             None
         };
         let Some(choice) = choice else {
-            return responder
-                .followup(response)
-                .await
-                .map_err(|error| error.to_string());
+            return followup(responder, response).await;
         };
         let token = self.create_route_view(user_id, guild_id, choice.clone(), unix_now())?;
         let response = boss_result_with_route_choice(
@@ -4385,10 +4194,8 @@ impl DigInteractionHandler {
         guild_id: i64,
     ) -> Option<DigRouteChoiceView> {
         let path = self.state.database_path.clone();
-        let info = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .tunnel_info(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let info = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).tunnel_info(user_id, guild_id)
         })
         .await;
         match info {
@@ -4431,10 +4238,7 @@ impl DigInteractionHandler {
             self.schedule_route_view_timeout(token, Arc::clone(responder), None);
             return Ok(());
         }
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.schedule_route_view_timeout(token, Arc::clone(responder), receipt);
         Ok(())
     }
@@ -4447,27 +4251,27 @@ impl DigInteractionHandler {
         display_name: String,
         avatar: Option<String>,
     ) -> Result<(InteractionResponse, Option<InteractionResponse>), String> {
-        let event_prompt =
-            if let Some(action_id) = result.action_id.filter(|_| result.event_id.is_some()) {
-                let path = self.state.database_path.clone();
-                let config = self.state.dig_config.clone();
-                blocking(move || {
-                    cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
-                        &path, config,
-                    )
-                    .action_presentation(user_id, guild_id, action_id, unix_now())
-                    .map_err(|error| error.to_string())
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            };
+        let event_prompt = if let Some(action_id) =
+            result.action_id.filter(|_| result.event_id.is_some())
+        {
+            let path = self.state.database_path.clone();
+            let config = self.state.dig_config.clone();
+            blocking("Dig", move || {
+                cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
+                    &path, config,
+                )
+                .action_presentation(user_id, guild_id, action_id, unix_now())
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let media = self.state.media.clone();
         let view_nonce = self.state.view_nonce.clone();
-        blocking(move || {
-            Ok(dig_responses(
+        blocking("Dig", move || {
+            Ok::<_, String>(dig_responses(
                 &result,
                 &display_name,
                 avatar,
@@ -4525,7 +4329,7 @@ impl DigInteractionHandler {
         let vanity_tax = self.state.vanity_tax.clone();
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4538,7 +4342,6 @@ impl DigInteractionHandler {
                 guild_id,
                 now,
             })
-            .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4555,10 +4358,10 @@ impl DigInteractionHandler {
             .map_err(|error| error.to_string())?;
         let media = Arc::clone(&self.state.media);
         let default_risk = self.default_boss_risk(user_id, guild_id).await?;
-        blocking(move || {
+        blocking("Dig", move || {
             let mut response = boss_encounter_response(&info, user_id, guild_id, &media);
             apply_default_boss_risk(&mut response, default_risk);
-            Ok(response)
+            Ok::<_, String>(response)
         })
         .await
     }
@@ -4577,7 +4380,7 @@ impl DigInteractionHandler {
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
         let entropy = self.state.boss_entropy.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4595,18 +4398,13 @@ impl DigInteractionHandler {
                 wager,
                 entropy,
             )
-            .map_err(|error| error.to_string())
         })
         .await
     }
 
-    async fn reconcile_resolved_boss(&self, user_id: i64, guild_id: i64, now: i64) {
-        self.reconcile_dig_reminder(user_id, guild_id, now).await;
-    }
-
-    async fn reconcile_dig_reminder(&self, user_id: i64, guild_id: i64, now: i64) {
+    async fn rearm_dig_reminder(&self, user_id: i64, guild_id: i64) {
         if let Some(hooks) = &self.state.reminder_hooks
-            && let Err(error) = hooks.reconcile_dig(user_id, guild_id, Some(now)).await
+            && let Err(error) = hooks.rearm(user_id, guild_id, ReminderKind::Dig).await
         {
             warn!(
                 %error,
@@ -4630,7 +4428,7 @@ impl DigInteractionHandler {
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
         let entropy = self.state.boss_entropy.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4647,7 +4445,6 @@ impl DigInteractionHandler {
                 option_index,
                 entropy,
             )
-            .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4664,7 +4461,7 @@ impl DigInteractionHandler {
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
         let entropy = self.state.boss_entropy.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4680,7 +4477,6 @@ impl DigInteractionHandler {
                 },
                 entropy,
             )
-            .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4693,10 +4489,7 @@ impl DigInteractionHandler {
         response: InteractionResponse,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.schedule_boss_duel_timeout(user_id, guild_id, Arc::clone(responder), receipt);
         Ok(())
     }
@@ -4742,12 +4535,15 @@ impl DigInteractionHandler {
             return Ok(());
         };
         if boss_resume_is_resolved(&result) {
-            self.reconcile_resolved_boss(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         let boss_defeated = boss_resume_neon_victory(&result).is_some();
         let next_phase = boss_resume_has_next_phase(&result);
         let media = Arc::clone(&self.state.media);
-        let response = blocking(move || Ok(boss_resume_response(&result, &media))).await?;
+        let response = blocking("Dig", move || {
+            Ok::<_, String>(boss_resume_response(&result, &media))
+        })
+        .await?;
         let edited = match receipt {
             Some(receipt) => self
                 .edit_boss_prompt_into_result(
@@ -4777,8 +4573,7 @@ impl DigInteractionHandler {
                     self.render_boss_encounter(user_id, guild_id, unix_now())
                         .await?,
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
         Ok(())
     }
@@ -4803,7 +4598,7 @@ impl DigInteractionHandler {
             return responder
                 .edit_message(receipt, response)
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         };
         let token = self.create_route_view(user_id, guild_id, choice.clone(), unix_now())?;
         let response = boss_result_with_route_choice(
@@ -4876,7 +4671,7 @@ impl DigInteractionHandler {
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
         let entropy = self.state.boss_entropy.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4892,7 +4687,6 @@ impl DigInteractionHandler {
                 },
                 entropy,
             )
-            .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4909,7 +4703,7 @@ impl DigInteractionHandler {
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
         let entropy = self.state.boss_entropy.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4925,7 +4719,6 @@ impl DigInteractionHandler {
                 },
                 entropy,
             )
-            .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4942,7 +4735,7 @@ impl DigInteractionHandler {
         let vanity_tax = self.state.vanity_tax.clone();
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
         let bankruptcy_policy = self.state.bankruptcy_policy;
-        blocking(move || {
+        blocking("Dig", move || {
             configured_boss_runtime(
                 path,
                 decay,
@@ -4951,7 +4744,6 @@ impl DigInteractionHandler {
                 bankruptcy_policy,
             )
             .cheer(cheerer_id, target_id, guild_id, now)
-            .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4962,10 +4754,8 @@ impl DigInteractionHandler {
         guild_id: i64,
     ) -> Result<Option<cama_app::dig_gear_runtime::DigGearRuntimePanel>, String> {
         let path = self.state.database_path.clone();
-        blocking(move || {
-            cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(path)
-                .panel(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        blocking("Dig", move || {
+            cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(path).panel(user_id, guild_id)
         })
         .await
     }
@@ -4977,10 +4767,13 @@ impl DigInteractionHandler {
         action: cama_app::dig_gear_runtime::DigGearRuntimeAction,
     ) -> Result<cama_app::dig_gear_runtime::DigGearRuntimeOutcome, String> {
         let path = self.state.database_path.clone();
-        blocking(move || {
-            cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(path)
-                .execute(user_id, guild_id, action, unix_now())
-                .map_err(|error| error.to_string())
+        blocking("Dig", move || {
+            cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(path).execute(
+                user_id,
+                guild_id,
+                action,
+                unix_now(),
+            )
         })
         .await
     }
@@ -4992,12 +4785,12 @@ impl DigInteractionHandler {
         selected_row_ids: Vec<i64>,
     ) -> Result<cama_app::dig_relic_recycling::RecycleRelicsOutcome, String> {
         let path = self.state.database_path.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             let service = cama_app::dig_relic_recycling::DigRelicRecyclingService::new(
                 cama_db::dig_relic_recycling::DigRelicRecyclingRepository::new(path),
             );
             let mut entropy = RuntimeRelicEntropy;
-            Ok(service.recycle_relics(
+            Ok::<_, String>(service.recycle_relics(
                 user_id,
                 guild_id,
                 &selected_row_ids,
@@ -5051,7 +4844,7 @@ impl DigInteractionHandler {
                     &self.state.view_nonce,
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if verb == "open" || verb == "page" {
             let mode = parts.get(4).copied().unwrap_or_default();
@@ -5076,10 +4869,7 @@ impl DigInteractionHandler {
                     )
                     .await;
                 };
-                return responder
-                    .update(response)
-                    .await
-                    .map_err(|error| error.to_string());
+                return responder.update(response).await.map_err(Into::into);
             }
             let panel = self
                 .load_gear_panel(user_id, guild_id)
@@ -5105,10 +4895,7 @@ impl DigInteractionHandler {
                 )
                 .await;
             };
-            return responder
-                .update(response)
-                .await
-                .map_err(|error| error.to_string());
+            return responder.update(response).await.map_err(Into::into);
         }
         if verb == "recycle" {
             let selected_row_ids = values
@@ -5140,12 +4927,8 @@ impl DigInteractionHandler {
                     guild_id,
                     &self.state.view_nonce,
                 ))
-                .await
-                .map_err(|error| error.to_string())?;
-            return responder
-                .followup(relic_recycle_followup(&outcome))
-                .await
-                .map_err(|error| error.to_string());
+                .await?;
+            return followup(&responder, relic_recycle_followup(&outcome)).await;
         }
         let action = if verb == "repair_all" {
             cama_app::dig_gear_runtime::DigGearRuntimeAction::RepairAll
@@ -5226,12 +5009,8 @@ impl DigInteractionHandler {
                 guild_id,
                 &self.state.view_nonce,
             ))
-            .await
-            .map_err(|error| error.to_string())?;
-        responder
-            .followup(gear_action_followup(&outcome))
-            .await
-            .map_err(|error| error.to_string())
+            .await?;
+        followup(&responder, gear_action_followup(&outcome)).await
     }
 
     async fn public_channel(
@@ -5252,27 +5031,6 @@ impl DigInteractionHandler {
         Ok(current)
     }
 
-    async fn prestige_neon_response(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<InteractionResponse>, String> {
-        let user_id =
-            u64::try_from(user_id).map_err(|_| "Dig prestige user id is negative".to_owned())?;
-        let guild_id =
-            u64::try_from(guild_id).map_err(|_| "Dig prestige guild id is negative".to_owned())?;
-        let state = Arc::clone(&self.state);
-        blocking(move || {
-            let result = state
-                .neon
-                .lock()
-                .map_err(|_| "Dig Neon lock poisoned".to_owned())?
-                .on_dig_prestige(user_id, Some(guild_id));
-            Ok(result.map(dig_neon_response))
-        })
-        .await
-    }
-
     async fn run_dig(
         &self,
         user_id: i64,
@@ -5286,7 +5044,7 @@ impl DigInteractionHandler {
         let config = self.state.dig_config.clone();
         let vanity_tax = self.state.vanity_tax.clone();
         let low_priority_tax_rate = self.state.low_priority_tax_rate;
-        blocking(move || {
+        blocking("Dig", move || {
             let pet_path = path.clone();
             let service = configured_dig_runtime(path, config, vanity_tax, low_priority_tax_rate);
             let outcome = service
@@ -5317,7 +5075,7 @@ impl DigInteractionHandler {
                     now,
                 );
             }
-            Ok(outcome)
+            Ok::<_, String>(outcome)
         })
         .await
     }
@@ -5331,7 +5089,7 @@ impl DigInteractionHandler {
     ) {
         let path = self.state.database_path.clone();
         let source_key = dig_pet_activity_source_key(action_id);
-        if let Err(error) = blocking(move || {
+        if let Err(error) = blocking("Dig", move || {
             PetEvolutionRepository::new(path)
                 .record_activity(
                     user_id,
@@ -5341,7 +5099,6 @@ impl DigInteractionHandler {
                     occurred_at,
                 )
                 .map(|_| ())
-                .map_err(|error| error.to_string())
         })
         .await
         {
@@ -5368,17 +5125,27 @@ impl DigInteractionHandler {
             return;
         }
         let action_id = outcome.action_id.expect("checked action id");
+        let depth_after = outcome.depth_after;
+        let layer_name = layer_at(depth_after).name;
 
         if let Some(block_loss) = catastrophic_cave_in_block_loss(outcome) {
-            self.post_catastrophic_flame(action_id, user_id, guild_id, outcome, channel_id)
+            self.post_catastrophic_flame(action_id, user_id, guild_id, depth_after, channel_id)
                 .await;
             self.post_dig_neon(
                 action_id,
-                user_id,
-                guild_id,
-                outcome,
+                "neon",
+                depth_after,
+                (user_id, guild_id),
                 channel_id,
-                DigNeonPost::Cave { block_loss },
+                move |neon| {
+                    neon.on_dig_cave_in(
+                        user_id,
+                        guild_id,
+                        depth_after.saturating_add(block_loss),
+                        depth_after,
+                        layer_name,
+                    )
+                },
             )
             .await;
         } else if let Some(artifact_id) = outcome.artifact_id.as_deref()
@@ -5386,11 +5153,21 @@ impl DigInteractionHandler {
         {
             self.post_dig_neon(
                 action_id,
-                user_id,
-                guild_id,
-                outcome,
+                "neon",
+                depth_after,
+                (user_id, guild_id),
                 channel_id,
-                DigNeonPost::Relic { name, rarity },
+                move |neon| {
+                    neon.on_dig_relic_found(
+                        user_id,
+                        guild_id,
+                        RelicFound {
+                            relic_name: &name,
+                            rarity: &rarity,
+                            layer_name,
+                        },
+                    )
+                },
             )
             .await;
         }
@@ -5401,22 +5178,19 @@ impl DigInteractionHandler {
         action_id: i64,
         user_id: i64,
         guild_id: i64,
-        outcome: &cama_app::dig_runtime::DigRuntimeOutcome,
+        depth_after: i64,
         channel_id: i64,
     ) {
-        let event_type = format!("dig:{action_id}:catastrophic_flame");
-        let path = self.state.database_path.clone();
-        let depth_after = outcome.depth_after;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, depth_after, unix_now())
-                .map_err(|error| error.to_string())
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig catastrophic flame claim failed");
-            }
+        if !self
+            .claim_once(
+                action_id,
+                "catastrophic_flame",
+                depth_after,
+                user_id,
+                guild_id,
+            )
+            .await
+        {
             return;
         }
         let response =
@@ -5436,88 +5210,49 @@ impl DigInteractionHandler {
         }
     }
 
+    /// Claim one of an action's side effects for good, before it happens, so a
+    /// retry or a restart never repeats it. `layer` is stored with the claim.
+    async fn claim_once(
+        &self,
+        action_id: i64,
+        effect: &str,
+        layer: i64,
+        user_id: i64,
+        guild_id: i64,
+    ) -> bool {
+        let event = format!("dig:{action_id}:{effect}");
+        match self.state.neon.claim(user_id, guild_id, event, layer).await {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                warn!(action_id, effect, %error, "Dig side effect claim failed");
+                false
+            }
+        }
+    }
+
+    /// Roll for a Neon line about an action, at most once per action.
     async fn post_dig_neon(
         &self,
         action_id: i64,
-        user_id: i64,
-        guild_id: i64,
-        outcome: &cama_app::dig_runtime::DigRuntimeOutcome,
+        effect: &str,
+        layer: i64,
+        (user_id, guild_id): (i64, i64),
         channel_id: i64,
-        post: DigNeonPost,
+        hook: impl FnOnce(&mut NeonDegenService) -> Option<NeonResult> + Send + 'static,
     ) {
-        let Ok(discord_id) = u64::try_from(user_id) else {
-            return;
-        };
-        let Ok(guild_id_u64) = u64::try_from(guild_id) else {
-            return;
-        };
-        let event_type = format!("dig:{action_id}:neon");
-        let path = self.state.database_path.clone();
-        let depth_after = outcome.depth_after;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, depth_after, unix_now())
-                .map_err(|error| error.to_string())
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig Neon claim failed");
-            }
-            return;
-        }
-
-        let layer_name = layer_at(depth_after).name;
-        let neon_result = {
-            let state = Arc::clone(&self.state);
-            blocking(move || {
-                let mut neon = state
-                    .neon
-                    .lock()
-                    .map_err(|_| "Dig Neon lock poisoned".to_owned())?;
-                let result = match post {
-                    DigNeonPost::Cave { block_loss } => neon.on_dig_cave_in(
-                        discord_id,
-                        Some(guild_id_u64),
-                        depth_after.saturating_add(block_loss),
-                        depth_after,
-                        layer_name,
-                    ),
-                    DigNeonPost::Relic { name, rarity } => neon.on_dig_relic_found(
-                        discord_id,
-                        Some(guild_id_u64),
-                        RelicFound {
-                            relic_name: &name,
-                            rarity: &rarity,
-                            layer_name,
-                        },
-                    ),
-                };
-                Ok(result)
-            })
-            .await
-        };
-        let neon_result = match neon_result {
-            Ok(Some(result)) => result,
-            Ok(None) => return,
-            Err(error) => {
-                warn!(action_id, %error, "Dig Neon hook failed");
-                return;
-            }
-        };
-        if let Err(error) = self
-            .state
-            .discord
-            .dig_send_temporary(
-                channel_id,
-                dig_neon_response(neon_result),
-                Duration::from_secs(60),
-            )
+        if self
+            .claim_once(action_id, effect, layer, user_id, guild_id)
             .await
         {
-            warn!(action_id, %error, "Dig Neon delivery failed");
-            // `String` errors may arrive after Discord accepted the message;
-            // retain the claim to make retries at-most-once.
+            self.state
+                .neon
+                .fire(
+                    u64::try_from(channel_id).ok(),
+                    guild_id,
+                    Some(user_id),
+                    hook,
+                )
+                .await;
         }
     }
 
@@ -5529,78 +5264,32 @@ impl DigInteractionHandler {
         channel_id: Option<i64>,
         victory: Option<DigBossNeonVictory>,
     ) {
-        let Some(action_id) = action_id else {
+        let (Some(action_id), Some(channel_id), Some(victory)) = (action_id, channel_id, victory)
+        else {
             return;
         };
-        let Some(channel_id) = channel_id else {
-            return;
-        };
-        let Some(victory) = victory else {
-            return;
-        };
-        let Ok(discord_id) = u64::try_from(user_id) else {
-            return;
-        };
-        let Ok(guild_id_u64) = u64::try_from(guild_id) else {
-            return;
-        };
-        let event_type = format!("dig:{action_id}:boss_neon");
-        let path = self.state.database_path.clone();
-        let boundary = victory.boundary;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, boundary, unix_now())
-                .map_err(|error| error.to_string())
-        })
+        self.post_dig_neon(
+            action_id,
+            "boss_neon",
+            victory.boundary,
+            (user_id, guild_id),
+            channel_id,
+            move |neon| {
+                neon.on_dig_boss_victory(
+                    user_id,
+                    guild_id,
+                    BossVictory {
+                        boss_name: &victory.boss_name,
+                        boundary: victory.boundary,
+                        layer_name: layer_at(victory.boundary).name,
+                        jc_delta: victory.jc_delta,
+                        gear_drop: victory.gear_drop,
+                        trophy_relic_drop: victory.trophy_relic_drop,
+                    },
+                )
+            },
+        )
         .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig boss Neon claim failed");
-            }
-            return;
-        }
-
-        let state = Arc::clone(&self.state);
-        let neon_result = blocking(move || {
-            let mut neon = state
-                .neon
-                .lock()
-                .map_err(|_| "Dig Neon lock poisoned".to_owned())?;
-            let result = neon.on_dig_boss_victory(
-                discord_id,
-                Some(guild_id_u64),
-                BossVictory {
-                    boss_name: &victory.boss_name,
-                    boundary: victory.boundary,
-                    layer_name: &victory.layer_name,
-                    jc_delta: victory.jc_delta,
-                    gear_drop: victory.gear_drop,
-                    trophy_relic_drop: victory.trophy_relic_drop,
-                },
-            );
-            Ok(result)
-        })
-        .await;
-        let neon_result = match neon_result {
-            Ok(Some(result)) => result,
-            Ok(None) => return,
-            Err(error) => {
-                warn!(action_id, %error, "Dig boss Neon hook failed");
-                return;
-            }
-        };
-        if let Err(error) = self
-            .state
-            .discord
-            .dig_send_temporary(
-                channel_id,
-                dig_neon_response(neon_result),
-                Duration::from_secs(60),
-            )
-            .await
-        {
-            warn!(action_id, %error, "Dig boss Neon delivery failed");
-        }
     }
 
     async fn add_result_reactions(
@@ -5650,13 +5339,7 @@ impl DigInteractionHandler {
         let Some(action_id) = outcome.action_id else {
             return;
         };
-        let dispatcher = self
-            .state
-            .bonus_dispatcher
-            .lock()
-            .ok()
-            .and_then(|dispatcher| dispatcher.clone());
-        let Some(dispatcher) = dispatcher else {
+        let Some(dispatcher) = &self.state.bonus_dispatcher else {
             return;
         };
         let Some(bonus) =
@@ -5664,19 +5347,16 @@ impl DigInteractionHandler {
         else {
             return;
         };
-        let event_type = format!("dig:{action_id}:bonus:{}", bonus.as_str());
-        let path = self.state.database_path.clone();
-        let depth_after = outcome.depth_after;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, depth_after, unix_now())
-                .map_err(|error| error.to_string())
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig bonus claim failed");
-            }
+        if !self
+            .claim_once(
+                action_id,
+                &format!("bonus:{}", bonus.as_str()),
+                outcome.depth_after,
+                user_id,
+                guild_id,
+            )
+            .await
+        {
             return;
         }
 
@@ -5727,10 +5407,9 @@ impl DigInteractionHandler {
     ) -> Result<Vec<DigEventDeliverySnapshot>, String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(&path, config)
                 .pending_event_deliveries(query)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5741,10 +5420,9 @@ impl DigInteractionHandler {
     ) -> Result<Vec<DigEventDeliverySnapshot>, String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(&path, config)
                 .pending_event_delivery_recoveries(query)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5757,10 +5435,9 @@ impl DigInteractionHandler {
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(&path, config)
                 .recover_pending_event_effects(guild_id, discord_id, limit)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5768,11 +5445,10 @@ impl DigInteractionHandler {
     async fn recover_event_delivery(&self, action_id: i64) -> Result<bool, String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(&path, config)
                 .recover_event_delivery(action_id)
                 .map(|outcome| outcome.is_some())
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5798,10 +5474,9 @@ impl DigInteractionHandler {
             source_key: delivery.source_key.clone(),
             delivered_at,
         };
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(&path, config)
                 .mark_event_delivery_delivered(request)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5935,10 +5610,9 @@ impl DigInteractionHandler {
     ) -> Result<Vec<DigRuntimeDeliverySnapshot>, String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite_with_config(&path, config)
                 .pending_deliveries(query)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5957,10 +5631,9 @@ impl DigInteractionHandler {
             delivered_at,
             part,
         };
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite_with_config(&path, config)
                 .mark_delivery_delivered(request)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5981,10 +5654,9 @@ impl DigInteractionHandler {
             expected_channel_id,
             fallback_channel_id,
         };
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite_with_config(&path, config)
                 .rebind_pending_delivery_channel(request)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -5995,10 +5667,9 @@ impl DigInteractionHandler {
     ) -> Result<DigRuntimeDeliverySnapshot, String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite_with_config(&path, config)
                 .finalize_delivery(request)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -6114,10 +5785,9 @@ impl DigInteractionHandler {
     ) -> Result<Option<DigRuntimeDeliverySnapshot>, String> {
         let path = self.state.database_path.clone();
         let config = self.state.dig_config.clone();
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite_with_config(&path, config)
                 .delivery(action_id)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -6135,10 +5805,9 @@ impl DigInteractionHandler {
             source_key: delivery.source_key.clone(),
             occurred_at: delivery.committed_at,
         };
-        blocking(move || {
+        blocking("Dig", move || {
             configured_dig_runtime(path, config, vanity_tax, low_priority_tax_rate)
                 .settle_blood_pact_delivery(request)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -6164,10 +5833,9 @@ impl DigInteractionHandler {
             retired_at,
             reason: reason.to_owned(),
         };
-        blocking(move || {
+        blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite_with_config(&path, config)
                 .retire_delivery(request)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -6227,7 +5895,7 @@ impl DigInteractionHandler {
         let discord_id = delivery.discord_id;
         let guild_id = delivery.guild_id;
         let action_id = delivery.action_id;
-        let receipt = blocking(move || {
+        let receipt = blocking("Dig", move || {
             flavor.flavor(&mut flavor_outcome, discord_id, guild_id, false);
             flavor_data
                 .get_flavor_receipt(action_id, discord_id, guild_id)
@@ -6460,25 +6128,23 @@ impl DigInteractionHandler {
                 "You can't pat your own back with a pickaxe. Well, you can, but you shouldn't.",
                 "Self-help books are in aisle 3. This is a mine.",
             ];
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        SELF_HELP_LINES[fastrand::usize(..SELF_HELP_LINES.len())],
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(
+                &responder,
+                SELF_HELP_LINES[fastrand::usize(..SELF_HELP_LINES.len())],
+            )
+            .await;
         }
         let _ = target_name;
         let target_name = self.render_player_name(target_id, guild_id).await;
         let state = Arc::clone(&self.state);
         let now = unix_now();
-        let result = blocking(move || {
+        let result = blocking("Dig", move || {
             let deductions = state.profit_deductions.resolve(guild_id)?;
-            Ok(DigSocialRuntimeService::sqlite(&state.database_path)
-                .with_profit_deductions(deductions)
-                .help(user_id, target_id, guild_id, now))
+            Ok::<_, String>(
+                DigSocialRuntimeService::sqlite(&state.database_path)
+                    .with_profit_deductions(deductions)
+                    .help(user_id, target_id, guild_id, now),
+            )
         })
         .await?;
         let response = match result {
@@ -6492,10 +6158,7 @@ impl DigInteractionHandler {
             ),
             Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
         };
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response).await
     }
 
     async fn command_sabotage(
@@ -6516,9 +6179,11 @@ impl DigInteractionHandler {
             .await;
         }
         let path = self.state.database_path.clone();
-        let preview = blocking(move || {
-            Ok(DigSocialRuntimeService::sqlite(&path)
-                .sabotage_preview(user_id, target_id, guild_id))
+        let preview = blocking("Dig", move || {
+            Ok::<_, String>(
+                DigSocialRuntimeService::sqlite(&path)
+                    .sabotage_preview(user_id, target_id, guild_id),
+            )
         })
         .await?;
         let preview = match preview {
@@ -6573,7 +6238,7 @@ impl DigInteractionHandler {
         let target_id = target.map_or(user_id, |(id, _)| id);
         let target_name = self.render_player_name(target_id, guild_id).await;
         let path = self.state.database_path.clone();
-        let (info, can_prestige) = blocking(move || {
+        let (info, can_prestige) = blocking("Dig", move || {
             let info = cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
                 .tunnel_info(target_id, guild_id)
                 .map_err(|error| error.to_string())?;
@@ -6650,15 +6315,12 @@ impl DigInteractionHandler {
 
     async fn command_leaderboard(
         &self,
-        _user_id: i64,
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let rows = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .leaderboard(guild_id)
-                .map_err(|error| error.to_string())
+        let rows = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).leaderboard(guild_id)
         })
         .await?;
         if rows.is_empty() {
@@ -6709,10 +6371,8 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let rows = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .hall_of_fame(guild_id)
-                .map_err(|error| error.to_string())
+        let rows = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).hall_of_fame(guild_id)
         })
         .await?;
         if rows.is_empty() {
@@ -6771,24 +6431,22 @@ impl DigInteractionHandler {
         let item = string_option(options, "item")?.unwrap_or_default();
         let path = self.state.database_path.clone();
         let item_for_db = item.clone();
-        let result = blocking(move || {
-            DigInventoryService::new(DigInventoryRepository::new(path))
-                .use_item(user_id, Some(guild_id), &item_for_db)
-                .map_err(|error| error.to_string())
+        let result = blocking("Dig", move || {
+            DigInventoryService::new(DigInventoryRepository::new(path)).use_item(
+                user_id,
+                Some(guild_id),
+                &item_for_db,
+            )
         })
         .await?;
         if !result.success {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        result
-                            .error
-                            .unwrap_or_else(|| "Failed to queue item.".to_owned()),
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(
+                &responder,
+                result
+                    .error
+                    .unwrap_or_else(|| "Failed to queue item.".to_owned()),
+            )
+            .await;
         }
         let item_name = result.item.as_deref().unwrap_or(&item);
         let mut embed = InteractionEmbed::titled(format!("{item_name} Queued"))
@@ -6796,16 +6454,16 @@ impl DigInteractionHandler {
             .color(GOLD_COLOR);
         let media = self.state.media.clone();
         let item_for_media = item.clone();
-        let item_art = blocking(move || Ok(media.item_art(&item_for_media))).await?;
+        let item_art = blocking("Dig", move || {
+            Ok::<_, String>(media.item_art(&item_for_media))
+        })
+        .await?;
         let mut response = InteractionResponse::message("").ephemeral();
         if let Some(item_art) = item_art {
             embed = embed.thumbnail(format!("attachment://{}", item_art.filename));
             response = response.attachment(interaction_attachment(item_art));
         }
-        responder
-            .followup(response.embed(embed))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response.embed(embed)).await
     }
 
     async fn command_gift(
@@ -6824,8 +6482,8 @@ impl DigInteractionHandler {
         let path = self.state.database_path.clone();
         let artifact_for_db = artifact.clone();
         let now = unix_now();
-        let result = blocking(move || {
-            Ok(DigSocialRuntimeService::sqlite(&path).gift_relic(
+        let result = blocking("Dig", move || {
+            Ok::<_, String>(DigSocialRuntimeService::sqlite(&path).gift_relic(
                 user_id,
                 target_id,
                 guild_id,
@@ -6841,10 +6499,7 @@ impl DigInteractionHandler {
             )),
             Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
         };
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response).await
     }
 
     async fn command_shop(
@@ -6854,21 +6509,16 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let shop = blocking(move || {
-            cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(path)
-                .shop(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let shop = blocking("Dig", move || {
+            cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(path).shop(user_id, guild_id)
         })
         .await?;
         let Some(shop) = shop else {
-            return responder
-                .followup(InteractionResponse::message(REGISTER_FIRST_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(&responder, REGISTER_FIRST_MESSAGE).await;
         };
         let mut embed = shop_embed(&shop);
         let media = self.state.media.clone();
-        let shop_art = blocking(move || Ok(media.compose_shop_grid())).await?;
+        let shop_art = blocking("Dig", move || Ok::<_, String>(media.compose_shop_grid())).await?;
         let mut response = InteractionResponse::message("");
         if let Some(shop_art) = shop_art {
             embed = embed.image(format!("attachment://{}", shop_art.filename));
@@ -6878,10 +6528,7 @@ impl DigInteractionHandler {
         if responder.followup(response.clone()).await.is_ok() {
             return Ok(());
         }
-        responder
-            .followup(response.ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response.ephemeral()).await
     }
 
     async fn command_buy(
@@ -6903,17 +6550,13 @@ impl DigInteractionHandler {
             };
             let result = self.execute_gear_action(user_id, guild_id, action).await?;
             if !result.success {
-                return responder
-                    .followup(
-                        InteractionResponse::message(
-                            result
-                                .error
-                                .unwrap_or_else(|| "Purchase failed.".to_owned()),
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup_ephemeral(
+                    &responder,
+                    result
+                        .error
+                        .unwrap_or_else(|| "Purchase failed.".to_owned()),
+                )
+                .await;
             }
             let name = gear_purchase_name(slot, tier).unwrap_or_else(|| item.clone());
             let content = if slot == "weapon" || slot == "pickaxe" {
@@ -6928,32 +6571,28 @@ impl DigInteractionHandler {
                     result.cost,
                 )
             };
-            return responder
-                .followup(InteractionResponse::message(content).ephemeral())
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(&responder, content).await;
         }
 
         let path = self.state.database_path.clone();
         let item_for_db = item.clone();
-        let result = blocking(move || {
-            DigInventoryService::new(DigInventoryRepository::new(path))
-                .buy_item_at(user_id, Some(guild_id), &item_for_db, unix_now())
-                .map_err(|error| error.to_string())
+        let result = blocking("Dig", move || {
+            DigInventoryService::new(DigInventoryRepository::new(path)).buy_item_at(
+                user_id,
+                Some(guild_id),
+                &item_for_db,
+                unix_now(),
+            )
         })
         .await?;
         if !result.success {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        result
-                            .error
-                            .unwrap_or_else(|| "Purchase failed.".to_owned()),
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(
+                &responder,
+                result
+                    .error
+                    .unwrap_or_else(|| "Purchase failed.".to_owned()),
+            )
+            .await;
         }
         let hint = if item == "streak_charm" {
             "This charm is passive and triggers automatically.".to_owned()
@@ -6972,16 +6611,16 @@ impl DigInteractionHandler {
             .color(GOLD_COLOR);
         let media = self.state.media.clone();
         let item_for_media = item.clone();
-        let item_art = blocking(move || Ok(media.item_art(&item_for_media))).await?;
+        let item_art = blocking("Dig", move || {
+            Ok::<_, String>(media.item_art(&item_for_media))
+        })
+        .await?;
         let mut response = InteractionResponse::message("").ephemeral();
         if let Some(item_art) = item_art {
             embed = embed.thumbnail(format!("attachment://{}", item_art.filename));
             response = response.attachment(interaction_attachment(item_art));
         }
-        responder
-            .followup(response.embed(embed))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response.embed(embed)).await
     }
 
     async fn command_flex(
@@ -6992,30 +6631,21 @@ impl DigInteractionHandler {
     ) -> Result<(), String> {
         let display_name = self.render_player_name(user_id, guild_id).await;
         let path = self.state.database_path.clone();
-        let info = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .flex_data(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let info = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).flex_data(user_id, guild_id)
         })
         .await;
         let Some(info) = (match info {
             Ok(info) => info,
             Err(_) => {
-                return responder
-                    .followup(InteractionResponse::message("Flex unavailable.").ephemeral())
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup_ephemeral(&responder, "Flex unavailable.").await;
             }
         }) else {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "You don't have a tunnel yet. Use `/dig go` to start!",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(
+                &responder,
+                "You don't have a tunnel yet. Use `/dig go` to start!",
+            )
+            .await;
         };
         let avatar = self
             .state
@@ -7024,15 +6654,16 @@ impl DigInteractionHandler {
             .await
             .ok()
             .flatten();
-        responder
-            .followup(flex_response(
+        followup(
+            &responder,
+            flex_response(
                 &info,
                 &display_name,
                 avatar.as_deref(),
                 fastrand::usize(..FLEX_ROASTS.len()),
-            ))
-            .await
-            .map_err(|error| error.to_string())
+            ),
+        )
+        .await
     }
 
     async fn command_perks(
@@ -7042,10 +6673,8 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let preview = blocking(move || {
-            DigPrestigeRuntimeService::sqlite(&path)
-                .preview(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let preview = blocking("Dig", move || {
+            DigPrestigeRuntimeService::sqlite(&path).preview(user_id, guild_id)
         })
         .await?;
         let mut embed = InteractionEmbed::titled("Prestige Perks")
@@ -7058,10 +6687,11 @@ impl DigInteractionHandler {
             let value = format!("{}\n{}", prestige_perk_ownership(&perk), perk.description);
             embed = embed.field(perk.name, value, false);
         }
-        responder
-            .followup(InteractionResponse::message("").ephemeral().embed(embed))
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            InteractionResponse::message("").ephemeral().embed(embed),
+        )
+        .await
     }
 
     async fn command_prestige(
@@ -7071,10 +6701,8 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let preview = blocking(move || {
-            DigPrestigeRuntimeService::sqlite(&path)
-                .preview(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let preview = blocking("Dig", move || {
+            DigPrestigeRuntimeService::sqlite(&path).preview(user_id, guild_id)
         })
         .await?;
         if !preview.can_prestige {
@@ -7107,10 +6735,8 @@ impl DigInteractionHandler {
     ) -> Result<(), String> {
         let now = unix_now();
         let path = self.state.database_path.clone();
-        let preview = blocking(move || {
-            DigAbandonRuntimeService::sqlite(&path)
-                .preview_at(user_id, guild_id, now)
-                .map_err(|error| error.to_string())
+        let preview = blocking("Dig", move || {
+            DigAbandonRuntimeService::sqlite(&path).preview_at(user_id, guild_id, now)
         })
         .await;
         let preview = match preview {
@@ -7149,10 +6775,12 @@ impl DigInteractionHandler {
     ) -> Result<(), String> {
         let game_date = cama_domain::game_date::get_game_date();
         let path = self.state.database_path.clone();
-        let result = blocking(move || {
-            DigInventoryService::new(DigInventoryRepository::new(path))
-                .set_trap(user_id, Some(guild_id), &game_date)
-                .map_err(|error| error.to_string())
+        let result = blocking("Dig", move || {
+            DigInventoryService::new(DigInventoryRepository::new(path)).set_trap(
+                user_id,
+                Some(guild_id),
+                &game_date,
+            )
         })
         .await?;
         let response = if result.success {
@@ -7169,10 +6797,7 @@ impl DigInteractionHandler {
             )
             .ephemeral()
         };
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response).await
     }
 
     async fn command_insure(
@@ -7182,10 +6807,12 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let result = blocking(move || {
-            DigInventoryService::new(DigInventoryRepository::new(path))
-                .buy_insurance_at(user_id, Some(guild_id), unix_now())
-                .map_err(|error| error.to_string())
+        let result = blocking("Dig", move || {
+            DigInventoryService::new(DigInventoryRepository::new(path)).buy_insurance_at(
+                user_id,
+                Some(guild_id),
+                unix_now(),
+            )
         })
         .await?;
         let response = if result.success {
@@ -7201,10 +6828,7 @@ impl DigInteractionHandler {
             )
             .ephemeral()
         };
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response).await
     }
 
     async fn command_inventory(
@@ -7214,21 +6838,18 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let (items, shop) = blocking(move || {
+        let (items, shop) = blocking("Dig", move || {
             let items = DigInventoryService::new(DigInventoryRepository::new(&path))
                 .get_inventory(user_id, Some(guild_id))
                 .map_err(|error| error.to_string())?;
             let shop = cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(&path)
                 .shop(user_id, guild_id)
                 .map_err(|error| error.to_string())?;
-            Ok((items, shop))
+            Ok::<_, String>((items, shop))
         })
         .await?;
         let Some(shop) = shop else {
-            return responder
-                .followup(InteractionResponse::message(REGISTER_FIRST_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(&responder, REGISTER_FIRST_MESSAGE).await;
         };
         let mut embed = InteractionEmbed::titled("Mining Inventory").color(0x8B_45_13);
         if items.is_empty() {
@@ -7250,7 +6871,10 @@ impl DigInteractionHandler {
         embed = embed.footer(format!("{}/{INVENTORY_LIMIT} slots used", items.len()));
         let media = self.state.media.clone();
         let pickaxe_tier = i64::from(shop.owned_pickaxe_tier);
-        let pickaxe_art = blocking(move || Ok(media.pickaxe_art(pickaxe_tier))).await?;
+        let pickaxe_art = blocking("Dig", move || {
+            Ok::<_, String>(media.pickaxe_art(pickaxe_tier))
+        })
+        .await?;
         let mut response = InteractionResponse::message("");
         if let Some(pickaxe_art) = pickaxe_art {
             embed = embed.thumbnail(format!("attachment://{}", pickaxe_art.filename));
@@ -7260,10 +6884,7 @@ impl DigInteractionHandler {
         if responder.followup(response.clone()).await.is_ok() {
             return Ok(());
         }
-        responder
-            .followup(response.ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response.ephemeral()).await
     }
 
     async fn command_artifacts(
@@ -7273,15 +6894,16 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let artifacts = blocking(move || {
+        let artifacts = blocking("Dig", move || {
             cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
                 .snapshot(user_id, guild_id)
                 .map(|snapshot| snapshot.artifacts)
-                .map_err(|error| error.to_string())
         })
         .await?;
         for embed in artifact_catalog_embeds(&artifacts) {
-            followup(&responder, InteractionResponse::message("").embed(embed)).await?;
+            responder
+                .followup(InteractionResponse::message("").embed(embed))
+                .await?;
         }
         Ok(())
     }
@@ -7293,10 +6915,9 @@ impl DigInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.state.database_path.clone();
-        let panel = blocking(move || {
+        let panel = blocking("Dig", move || {
             cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(&path)
                 .panel(user_id, guild_id)
-                .map_err(|error| error.to_string())
         })
         .await?;
         let Some(panel) = panel else {
@@ -7323,10 +6944,12 @@ impl DigInteractionHandler {
     ) -> Result<(), String> {
         let date = cama_domain::game_date::get_game_date();
         let path = self.state.database_path.clone();
-        let weather = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .weather_projection(guild_id, &date, unix_now())
-                .map_err(|error| error.to_string())
+        let weather = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).weather_projection(
+                guild_id,
+                &date,
+                unix_now(),
+            )
         })
         .await?;
         if weather.is_empty() {
@@ -7389,15 +7012,11 @@ impl DigInteractionHandler {
                 let Some((target_id, target_name)) = user_option(options, "user")? else {
                     return Err("/dig admin resetcooldown requires user".to_owned());
                 };
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let path = self.state.database_path.clone();
-                let outcome = blocking(move || {
+                let outcome = blocking("Dig", move || {
                     cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
                         .reset_cooldown(target_id, guild_id)
-                        .map_err(|error| error.to_string())
                 })
                 .await?;
                 let content = match outcome {
@@ -7411,10 +7030,7 @@ impl DigInteractionHandler {
                         "That player doesn't have a tunnel.".to_owned()
                     }
                 };
-                responder
-                    .followup(InteractionResponse::message(content).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string())
+                followup_ephemeral(&responder, content).await
             }
             "forceevent" => {
                 let Some((target_id, _)) = user_option(options, "user")? else {
@@ -7436,15 +7052,11 @@ impl DigInteractionHandler {
                     return Err("/dig admin setdepth requires user".to_owned());
                 };
                 let depth = integer_option(options, "depth")?.unwrap_or_default().max(0);
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let path = self.state.database_path.clone();
-                let outcome = blocking(move || {
+                let outcome = blocking("Dig", move || {
                     cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
                         .set_depth(target_id, guild_id, depth)
-                        .map_err(|error| error.to_string())
                 })
                 .await?;
                 let content = match outcome {
@@ -7458,10 +7070,7 @@ impl DigInteractionHandler {
                         "That player doesn't have a tunnel.".to_owned()
                     }
                 };
-                responder
-                    .followup(InteractionResponse::message(content).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string())
+                followup_ephemeral(&responder, content).await
             }
             _ => Err(format!("unknown /dig admin subcommand {subcommand:?}")),
         }
@@ -7479,31 +7088,27 @@ impl DigInteractionHandler {
             "profile" => {
                 let display_name = self.render_player_name(user_id, guild_id).await;
                 let path = self.state.database_path.clone();
-                let result =
-                    blocking(move || {
-                        Ok(DigMinerRuntimeService::sqlite(&path).profile(
-                            user_id,
-                            guild_id,
-                            unix_now(),
-                        ))
-                    })
-                    .await?;
+                let result = blocking("Dig", move || {
+                    Ok::<_, String>(DigMinerRuntimeService::sqlite(&path).profile(
+                        user_id,
+                        guild_id,
+                        unix_now(),
+                    ))
+                })
+                .await?;
                 let response = match result {
                     Ok(profile) => {
                         miner_profile_response(&display_name, &profile, user_id, guild_id)
                     }
                     Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
                 };
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             }
             "about" => {
                 let backstory = string_option(options, "backstory")?.unwrap_or_default();
                 let path = self.state.database_path.clone();
-                let result = blocking(move || {
-                    Ok(DigMinerRuntimeService::sqlite(&path).set_backstory(
+                let result = blocking("Dig", move || {
+                    Ok::<_, String>(DigMinerRuntimeService::sqlite(&path).set_backstory(
                         user_id,
                         guild_id,
                         &backstory,
@@ -7530,8 +7135,8 @@ impl DigInteractionHandler {
                 let stamina = integer_option(options, "stamina")?.unwrap_or_default();
                 let survival = integer_option(options, "survival")?.unwrap_or_default();
                 let path = self.state.database_path.clone();
-                let result = blocking(move || {
-                    Ok(DigMinerRuntimeService::sqlite(&path).allocate_stats(
+                let result = blocking("Dig", move || {
+                    Ok::<_, String>(DigMinerRuntimeService::sqlite(&path).allocate_stats(
                         user_id,
                         guild_id,
                         DigMinerAllocation {
@@ -7554,15 +7159,16 @@ impl DigInteractionHandler {
                         .ephemeral(),
                     Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
                 };
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             }
             "respec" => {
                 let path = self.state.database_path.clone();
-                let result = blocking(move || {
-                    Ok(DigMinerRuntimeService::sqlite(&path).respec(user_id, guild_id, unix_now()))
+                let result = blocking("Dig", move || {
+                    Ok::<_, String>(DigMinerRuntimeService::sqlite(&path).respec(
+                        user_id,
+                        guild_id,
+                        unix_now(),
+                    ))
                 })
                 .await?;
                 let response = match result {
@@ -7586,10 +7192,7 @@ impl DigInteractionHandler {
                     }
                     Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
                 };
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             }
             "autobuy" => {
                 let item = string_option(options, "item")?.unwrap_or_default();
@@ -7616,20 +7219,16 @@ impl DigInteractionHandler {
                         grappling_hook: Some(enabled),
                     },
                     _ => {
-                        return responder
-                            .followup(
-                                InteractionResponse::message(
-                                    "Choose at least one auto-buy setting to update.",
-                                )
-                                .ephemeral(),
-                            )
-                            .await
-                            .map_err(|error| error.to_string());
+                        return followup_ephemeral(
+                            &responder,
+                            "Choose at least one auto-buy setting to update.",
+                        )
+                        .await;
                     }
                 };
                 let path = self.state.database_path.clone();
-                let result = blocking(move || {
-                    Ok(DigMinerRuntimeService::sqlite(&path).set_auto_buy(
+                let result = blocking("Dig", move || {
+                    Ok::<_, String>(DigMinerRuntimeService::sqlite(&path).set_auto_buy(
                         user_id,
                         guild_id,
                         update,
@@ -7648,10 +7247,7 @@ impl DigInteractionHandler {
                         .ephemeral(),
                     Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
                 };
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             }
             _ => Err(format!("unknown /dig miner subcommand {subcommand:?}")),
         }
@@ -7720,10 +7316,7 @@ impl DigInteractionHandler {
                 // discord.py's callback acknowledges duplicate clicks without
                 // issuing another follow-up.  Keep that quiet one-shot
                 // behavior while still acknowledging the component.
-                responder
-                    .defer(false)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(false).await?;
                 return Ok(());
             }
             DigRouteViewAdmission::InvalidRoute => {
@@ -7742,10 +7335,13 @@ impl DigInteractionHandler {
         }
         let path = self.state.database_path.clone();
         let route_id_for_db = route_id.clone();
-        let result = blocking(move || {
-            cama_app::dig_runtime::DigRuntimeService::sqlite(&path)
-                .choose_route(user_id, guild_id, &route_id_for_db, now)
-                .map_err(|error| error.to_string())
+        let result = blocking("Dig", move || {
+            cama_app::dig_runtime::DigRuntimeService::sqlite(&path).choose_route(
+                user_id,
+                guild_id,
+                &route_id_for_db,
+                now,
+            )
         })
         .await;
         let result = match result {
@@ -7769,19 +7365,17 @@ impl DigInteractionHandler {
         };
         if !result.success {
             let reopened = self.reset_route_view_claim(&token, user_id, guild_id)?;
-            return responder
-                .followup(
-                    InteractionResponse::message(if reopened {
-                        result.error.unwrap_or_else(|| {
-                            "The passage shifted before it could be marked. Try again.".to_owned()
-                        })
-                    } else {
-                        "This route view expired. Use `/dig go` to reopen it.".to_owned()
+            return followup_ephemeral(
+                &responder,
+                if reopened {
+                    result.error.unwrap_or_else(|| {
+                        "The passage shifted before it could be marked. Try again.".to_owned()
                     })
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+                } else {
+                    "This route view expired. Use `/dig go` to reopen it.".to_owned()
+                },
+            )
+            .await;
         }
         self.resolve_route_view(&token, user_id, guild_id)?;
         let Some(route) = choice
@@ -7789,18 +7383,13 @@ impl DigInteractionHandler {
             .iter()
             .find(|route| route.id == route_id)
         else {
-            return responder
-                .followup(
-                    InteractionResponse::message("That route was not offered for this junction.")
-                        .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(&responder, "That route was not offered for this junction.")
+                .await;
         };
         responder
             .edit_original(locked_route_response(&choice.layer, route))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 }
 
@@ -8004,38 +7593,18 @@ fn dig_options() -> Vec<CommandOptionSpec> {
                 "autobuy",
                 "Auto-buy Torch, Hard Hat, and/or Grappling Hook for each dig",
                 vec![
-                    CommandOptionSpec {
-                        name: "item".to_owned(),
-                        description: "Which auto-buy setting to update".to_owned(),
-                        kind: CommandOptionKind::String,
-                        required: true,
-                        options: Vec::new(),
-                        choices: vec![
-                            CommandOptionChoice::String {
-                                name: "Torch".to_owned(),
-                                value: "torch".to_owned(),
-                            },
-                            CommandOptionChoice::String {
-                                name: "Hard Hat".to_owned(),
-                                value: "hard_hat".to_owned(),
-                            },
-                            CommandOptionChoice::String {
-                                name: "Grappling Hook".to_owned(),
-                                value: "grappling_hook".to_owned(),
-                            },
-                            CommandOptionChoice::String {
-                                name: "All Three".to_owned(),
-                                value: "all".to_owned(),
-                            },
-                        ],
-                        min_integer: None,
-                        max_integer: None,
-                        min_number: None,
-                        max_number: None,
-                        min_length: None,
-                        max_length: None,
-                        autocomplete: false,
-                    },
+                    CommandOptionSpec::new(
+                        "item",
+                        "Which auto-buy setting to update",
+                        CommandOptionKind::String,
+                    )
+                    .required(true)
+                    .string_choices([
+                        ("Torch", "torch"),
+                        ("Hard Hat", "hard_hat"),
+                        ("Grappling Hook", "grappling_hook"),
+                        ("All Three", "all"),
+                    ]),
                     CommandOptionSpec::new(
                         "enabled",
                         "Whether to auto-buy this item on each real dig",
@@ -8058,10 +7627,6 @@ type DigRuntimeResult = cama_app::dig_runtime::DigRuntimeOutcome;
 struct RuntimeRelicEntropy;
 
 impl cama_app::dig_relic_recycling::RelicEntropy for RuntimeRelicEntropy {
-    fn unit(&mut self) -> f64 {
-        fastrand::f64()
-    }
-
     fn choose_index(&mut self, length: usize) -> usize {
         if length == 0 {
             0
@@ -8184,7 +7749,7 @@ async fn show_boss_wager_modal(
             inputs: vec![wager],
         })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(Into::into)
 }
 
 fn parse_risk_tier(value: &str) -> Option<RiskTier> {
@@ -8210,78 +7775,55 @@ fn boss_start_is_resolved(result: &DigBossCallResult<DigBossStartOutcome>) -> bo
     !matches!(&result.outcome, DigBossStartOutcome::Paused(_))
 }
 
+/// The Neon line's view of a boss fight that ended in a victory, or `None`
+/// while the fight goes on or was lost.
 fn boss_start_neon_victory(
     result: &DigBossCallResult<DigBossStartOutcome>,
 ) -> Option<DigBossNeonVictory> {
-    result.action_id?;
     match &result.outcome {
         DigBossStartOutcome::Paused(_) => None,
-        DigBossStartOutcome::RegularResolved(resolved)
-            if resolved.won && resolved.phase_transition.is_none() =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: cama_app::dig_bosses::boss_by_id(&resolved.boss_id)
-                    .map_or_else(|| resolved.boss_id.clone(), |boss| boss.name.to_owned()),
-                boundary: i64::from(resolved.boundary),
-                layer_name: layer_at(i64::from(resolved.boundary)).name.to_owned(),
-                // `jc_delta` is the committed net payout after economy,
-                // bankruptcy, and vanity sinks—the Rust counterpart to
-                // Python's resolved `payout` field.
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                // `prestige_relic_drop` is a separate Pinnacle/relic reward,
-                // not the Python trophy-relic boost signal.
-                trophy_relic_drop: result.trophy_relic_drop.is_some(),
-            })
-        }
-        DigBossStartOutcome::PinnacleResolved(resolved)
-            if resolved.won && resolved.phase == 3 && resolved.next_phase == 0 =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: resolved.boss_name.clone(),
-                boundary: i64::from(PINNACLE_DEPTH),
-                layer_name: layer_at(i64::from(PINNACLE_DEPTH)).name.to_owned(),
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                trophy_relic_drop: false,
-            })
-        }
-        DigBossStartOutcome::RegularResolved(_) | DigBossStartOutcome::PinnacleResolved(_) => None,
+        DigBossStartOutcome::RegularResolved(resolved) => regular_boss_victory(result, resolved),
+        DigBossStartOutcome::PinnacleResolved(resolved) => pinnacle_victory(result, resolved),
     }
 }
 
+/// [`boss_start_neon_victory`] for a fight that was paused and resumed.
 fn boss_resume_neon_victory(
     result: &DigBossCallResult<DigBossResolvedOutcome>,
 ) -> Option<DigBossNeonVictory> {
-    result.action_id?;
     match &result.outcome {
-        DigBossResolvedOutcome::Regular(resolved)
-            if resolved.won && resolved.phase_transition.is_none() =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: cama_app::dig_bosses::boss_by_id(&resolved.boss_id)
-                    .map_or_else(|| resolved.boss_id.clone(), |boss| boss.name.to_owned()),
-                boundary: i64::from(resolved.boundary),
-                layer_name: layer_at(i64::from(resolved.boundary)).name.to_owned(),
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                trophy_relic_drop: result.trophy_relic_drop.is_some(),
-            })
-        }
-        DigBossResolvedOutcome::Pinnacle(resolved)
-            if resolved.won && resolved.phase == 3 && resolved.next_phase == 0 =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: resolved.boss_name.clone(),
-                boundary: i64::from(PINNACLE_DEPTH),
-                layer_name: layer_at(i64::from(PINNACLE_DEPTH)).name.to_owned(),
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                trophy_relic_drop: false,
-            })
-        }
-        DigBossResolvedOutcome::Regular(_) | DigBossResolvedOutcome::Pinnacle(_) => None,
+        DigBossResolvedOutcome::Regular(resolved) => regular_boss_victory(result, resolved),
+        DigBossResolvedOutcome::Pinnacle(resolved) => pinnacle_victory(result, resolved),
     }
+}
+
+fn regular_boss_victory<T>(
+    result: &DigBossCallResult<T>,
+    resolved: &ResolvedFight,
+) -> Option<DigBossNeonVictory> {
+    result.action_id?;
+    (resolved.won && resolved.phase_transition.is_none()).then(|| DigBossNeonVictory {
+        boss_name: cama_app::dig_bosses::boss_by_id(&resolved.boss_id)
+            .map_or_else(|| resolved.boss_id.clone(), |boss| boss.name.to_owned()),
+        boundary: i64::from(resolved.boundary),
+        jc_delta: resolved.jc_delta,
+        gear_drop: result.gear_drop.is_some(),
+        trophy_relic_drop: result.trophy_relic_drop.is_some(),
+    })
+}
+
+fn pinnacle_victory<T>(
+    result: &DigBossCallResult<T>,
+    resolved: &DigPinnacleResolved,
+) -> Option<DigBossNeonVictory> {
+    result.action_id?;
+    (resolved.won && resolved.phase == 3 && resolved.next_phase == 0).then(|| DigBossNeonVictory {
+        boss_name: resolved.boss_name.clone(),
+        boundary: i64::from(PINNACLE_DEPTH),
+        jc_delta: resolved.jc_delta,
+        gear_drop: result.gear_drop.is_some(),
+        trophy_relic_drop: false,
+    })
 }
 
 fn boss_resume_has_next_phase(result: &DigBossCallResult<DigBossResolvedOutcome>) -> bool {
@@ -8295,34 +7837,6 @@ fn boss_resume_has_next_phase(result: &DigBossCallResult<DigBossResolvedOutcome>
 
 fn boss_resume_is_resolved<T>(result: &DigBossCallResult<T>) -> bool {
     result.action_id.is_some()
-}
-
-async fn blocking<T, F>(job: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    crate::ids::blocking("Dig SQLite", job).await
-}
-
-async fn respond(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .respond(response)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 /// Visibility of the up-front `/dig` defer: subcommands whose replies are all
@@ -8521,19 +8035,6 @@ fn sabotage_result_response(
             .description(description)
             .color(color),
     )
-}
-
-fn dig_neon_response(result: cama_app::neon_degen::NeonResult) -> InteractionResponse {
-    let mut response =
-        InteractionResponse::message(result.text_block.or(result.footer_text).unwrap_or_default())
-            .without_mentions();
-    if let Some(gif) = result.gif_file {
-        response = response.attachment(InteractionAttachment::bytes(
-            "jopat_terminal.gif",
-            gif.bytes,
-        ));
-    }
-    response
 }
 
 fn cave_in_detail(outcome: &cama_app::dig_runtime::DigRuntimeOutcome) -> Option<serde_json::Value> {
@@ -8898,8 +8399,7 @@ fn bool_option(options: &[InteractionOption], name: &str) -> Result<Option<bool>
 }
 
 fn is_admin(user_id: i64, permissions: Option<u64>, admin_ids: &BTreeSet<i64>) -> bool {
-    admin_ids.contains(&user_id)
-        || permissions.is_some_and(|bits| bits & ((1_u64 << 3) | (1_u64 << 5)) != 0)
+    admin_ids.contains(&user_id) || manages_guild(permissions)
 }
 
 #[derive(Clone, Copy)]
@@ -10059,13 +9559,6 @@ fn python_dig_result_embed(
         }
         embed = embed.field("Progress", progress, false);
     }
-    if result.relic_trim_notice {
-        embed = embed.field(
-            "Relic slots capped",
-            "Relics are now capped at **6**. Your extra relics were unequipped and are safe in your inventory — re-pick with `/dig gear`.",
-            false,
-        );
-    }
     if result.cave_in {
         let detail = result
             .cave_in_detail
@@ -10791,11 +10284,7 @@ fn boss_encounter_response_with_roll(
     let art = if info.is_pinnacle {
         media.pinnacle_phase_art(&info.boss_id, info.phase, layer_name, presentation.secret)
     } else {
-        media.boss_art(
-            BossIdentity::Id(&info.boss_id),
-            BossScene::Encounter,
-            layer_name,
-        )
+        media.boss_art(&info.boss_id, BossScene::Encounter, layer_name)
     };
     let mut embed = InteractionEmbed::titled(format!("Boss Encountered: {}!", presentation.name))
         .description(presentation.dialogue)
@@ -10985,7 +10474,7 @@ fn regular_boss_result_response(
     );
     let layer_name = layer_at(i64::from(result.boundary)).name;
     let art = media.boss_art(
-        BossIdentity::Id(&result.boss_id),
+        &result.boss_id,
         if result.won {
             BossScene::Victory
         } else {
@@ -11740,14 +11229,6 @@ fn event_history_matches(
                 .iter()
                 .map(|embed| embed.description.clone())
                 .collect::<Vec<_>>()
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
 }
 
 #[cfg(all(test, feature = "runtime-test-dig"))]

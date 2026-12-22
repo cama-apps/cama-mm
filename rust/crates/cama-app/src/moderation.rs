@@ -1,12 +1,12 @@
 //! Discord-neutral moderation policy over an existing-schema persistence port.
 
 use cama_db::moderation::{
-    CloseSuspensionOutcome, CloseSuspensionRequest, CompletedMatch, LobbySuspension,
-    LowPriorityMigrationState, ModerationEvent, ModerationEventType, ModerationRepository,
-    ModerationRepositoryError, ModerationSchemaContract, ModerationSource, ProgressMatchOutcome,
+    CloseSuspensionOutcome, CloseSuspensionRequest, LobbySuspension, ModerationEvent,
+    ModerationEventType, ModerationRepository, ModerationRepositoryError, ModerationSource,
     RecordModerationEventRequest, SaveSuspensionOutcome, SaveSuspensionRequest,
     SuspensionCompletion, SuspensionScope,
 };
+use cama_domain::dota_lobby::LobbyKind;
 use thiserror::Error;
 
 pub const MIN_DURATION_SECONDS: i64 = 5 * 60;
@@ -17,12 +17,6 @@ pub const MAX_MATCHES: i64 = 20;
 pub trait ModerationPort {
     type Error;
 
-    fn schema_contract(&self) -> Result<ModerationSchemaContract, Self::Error>;
-    fn low_priority_migration_state(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<LowPriorityMigrationState>, Self::Error>;
     fn suspension(
         &self,
         discord_id: i64,
@@ -45,33 +39,10 @@ pub trait ModerationPort {
         &self,
         request: RecordModerationEventRequest<'_>,
     ) -> Result<ModerationEvent, Self::Error>;
-    fn history(
-        &self,
-        guild_id: Option<i64>,
-        discord_id: Option<i64>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<ModerationEvent>, Self::Error>;
-    fn progress_completed_match(
-        &self,
-        completed: CompletedMatch<'_>,
-    ) -> Result<ProgressMatchOutcome, Self::Error>;
 }
 
 impl ModerationPort for ModerationRepository {
     type Error = ModerationRepositoryError;
-
-    fn schema_contract(&self) -> Result<ModerationSchemaContract, Self::Error> {
-        ModerationRepository::schema_contract(self)
-    }
-
-    fn low_priority_migration_state(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<LowPriorityMigrationState>, Self::Error> {
-        ModerationRepository::low_priority_migration_state(self, discord_id, guild_id)
-    }
 
     fn suspension(
         &self,
@@ -109,23 +80,37 @@ impl ModerationPort for ModerationRepository {
     ) -> Result<ModerationEvent, Self::Error> {
         ModerationRepository::record_event(self, request)
     }
+}
 
-    fn history(
-        &self,
-        guild_id: Option<i64>,
-        discord_id: Option<i64>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<ModerationEvent>, Self::Error> {
-        ModerationRepository::history(self, guild_id, discord_id, limit, offset)
+/// How a suspension's scope reads in Discord messages.
+#[must_use]
+pub const fn suspension_scope_label(scope: SuspensionScope) -> &'static str {
+    match scope {
+        SuspensionScope::All => "all matchmaking lobbies",
+        SuspensionScope::Open => LobbyKind::Open.label(),
+        SuspensionScope::Lowskill => LobbyKind::LowSkill.label(),
     }
+}
 
-    fn progress_completed_match(
-        &self,
-        completed: CompletedMatch<'_>,
-    ) -> Result<ProgressMatchOutcome, Self::Error> {
-        ModerationRepository::progress_completed_match(self, completed)
+/// The terms a suspended player still has to serve.
+#[must_use]
+pub fn suspension_terms(state: &LobbySuspension) -> String {
+    let mut terms = Vec::new();
+    if let Some(expires_at) = state.expires_at {
+        terms.push(format!("until <t:{expires_at}:F> (<t:{expires_at}:R>)"));
     }
+    if let Some(remaining) = state.matches_remaining {
+        let noun = if remaining == 1 { "match" } else { "matches" };
+        terms.push(format!("{remaining} completed {noun} remaining"));
+    }
+    if terms.is_empty() {
+        return "no remaining term".to_owned();
+    }
+    terms.join(if state.completion == SuspensionCompletion::Either {
+        " or "
+    } else {
+        " and "
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +134,7 @@ pub struct RecordKick<'a> {
     pub discord_id: i64,
     pub guild_id: Option<i64>,
     pub actor_id: i64,
-    pub lobby_kind: SuspensionScope,
+    pub lobby_kind: LobbyKind,
     pub reason: Option<&'a str>,
     pub source: ModerationSource,
     pub now: i64,
@@ -171,8 +156,6 @@ pub enum ModerationPolicyError {
     ReasonRequired,
     #[error("Player already has an active lobby suspension")]
     ActiveSuspensionExists,
-    #[error("A kick must identify the concrete lobby kind")]
-    ConcreteLobbyRequired,
     #[error("invalid low-priority moderation event")]
     InvalidLowPriorityEvent,
     #[error("wins_remaining cannot exceed wins_required")]
@@ -244,7 +227,7 @@ impl<P: ModerationPort> ModerationService<P> {
         &self,
         discord_id: i64,
         guild_id: Option<i64>,
-        lobby_kind: Option<SuspensionScope>,
+        lobby_kind: Option<LobbyKind>,
         now: i64,
     ) -> Result<Option<LobbySuspension>, ModerationServiceError<P::Error>> {
         for _ in 0..3 {
@@ -320,7 +303,6 @@ impl<P: ModerationPort> ModerationService<P> {
     pub fn list_active_suspensions(
         &self,
         guild_id: Option<i64>,
-        lobby_kind: Option<SuspensionScope>,
         now: i64,
     ) -> Result<Vec<LobbySuspension>, ModerationServiceError<P::Error>> {
         let states = self
@@ -330,7 +312,7 @@ impl<P: ModerationPort> ModerationService<P> {
         let mut active = Vec::new();
         for state in states {
             if let Some(current) =
-                self.get_active_suspension(state.discord_id, guild_id, lobby_kind, now)?
+                self.get_active_suspension(state.discord_id, guild_id, None, now)?
             {
                 active.push(current);
             }
@@ -338,23 +320,10 @@ impl<P: ModerationPort> ModerationService<P> {
         Ok(active)
     }
 
-    pub fn history(
-        &self,
-        guild_id: Option<i64>,
-        discord_id: Option<i64>,
-    ) -> Result<Vec<ModerationEvent>, P::Error> {
-        self.port.history(guild_id, discord_id, 50, 0)
-    }
-
     pub fn record_kick(
         &self,
         request: RecordKick<'_>,
     ) -> Result<ModerationEvent, ModerationServiceError<P::Error>> {
-        if request.lobby_kind == SuspensionScope::All {
-            return Err(ModerationServiceError::Policy(
-                ModerationPolicyError::ConcreteLobbyRequired,
-            ));
-        }
         self.port
             .record_event(RecordModerationEventRequest {
                 discord_id: request.discord_id,
@@ -366,7 +335,7 @@ impl<P: ModerationPort> ModerationService<P> {
                     .reason
                     .map(str::trim)
                     .filter(|reason| !reason.is_empty()),
-                scope: Some(request.lobby_kind),
+                scope: Some(request.lobby_kind.into()),
                 completion: None,
                 expires_at: None,
                 matches_required: None,

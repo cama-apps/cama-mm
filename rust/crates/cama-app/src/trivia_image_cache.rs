@@ -22,7 +22,7 @@ use reqwest::blocking::Client;
 use thiserror::Error;
 
 use crate::pet_assets::decode_png_raster;
-use crate::png_encoder::{PNG_SIGNATURE, encode_rgba_png};
+use crate::png_codec::{PNG_SIGNATURE, encode_rgba_png};
 use crate::trivia_questions::TriviaCatalog;
 
 pub const STEAM_IMAGE_CACHE_ROOT_ENV: &str = "STEAM_IMAGE_CACHE_ROOT";
@@ -116,11 +116,6 @@ impl TriviaImageCache {
             root: root.as_ref().to_path_buf(),
             writes: Mutex::new(()),
         })
-    }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     #[must_use]
@@ -325,7 +320,6 @@ fn read_cached_image(path: &Path) -> Option<Vec<u8>> {
 /// JPEG (start-of-image through end-of-image marker). Checking both ends
 /// rejects error pages served with a 200 and files cut short mid-write.
 fn is_complete_image(bytes: &[u8]) -> bool {
-    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     // The `IEND` chunk type followed by its fixed CRC-32.
     const PNG_END: &[u8] = &[b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82];
     let png = bytes.starts_with(PNG_SIGNATURE)

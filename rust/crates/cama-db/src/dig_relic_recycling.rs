@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::Value;
 use rusqlite::{TransactionBehavior, params, params_from_iter};
 use thiserror::Error;
@@ -56,14 +57,6 @@ impl DigRelicRecyclingRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -81,7 +74,7 @@ impl DigRelicRecyclingRepository {
         )?;
         statement
             .query_map(
-                params![owner.discord_id, Self::normalize_guild_id(owner.guild_id)],
+                params![owner.discord_id, normalize_guild_id(owner.guild_id)],
                 |row| {
                     Ok(PersistedRelicRow {
                         row_id: row.get(0)?,
@@ -111,7 +104,7 @@ impl DigRelicRecyclingRepository {
             return Err(DigRelicRecyclingRepositoryError::ExpectedThreeEligibleRelicRows);
         }
 
-        let guild_id = Self::normalize_guild_id(owner.guild_id);
+        let guild_id = normalize_guild_id(owner.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let selected = {

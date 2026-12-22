@@ -1,7 +1,35 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use super::*;
 use crate::dig_loot::artifact_catalog;
+
+/// Replays the scripted rolls, then repeats one value.
+struct ScriptedRelicEntropy {
+    values: VecDeque<f64>,
+    fallback: f64,
+}
+
+impl ScriptedRelicEntropy {
+    fn new(values: impl IntoIterator<Item = f64>) -> Self {
+        Self {
+            values: values.into_iter().collect(),
+            fallback: 1.0,
+        }
+    }
+
+    fn constant(value: f64) -> Self {
+        Self {
+            values: VecDeque::new(),
+            fallback: value,
+        }
+    }
+}
+
+impl RelicEntropy for ScriptedRelicEntropy {
+    fn unit(&mut self) -> f64 {
+        self.values.pop_front().unwrap_or(self.fallback)
+    }
+}
 
 fn close(left: f64, right: f64) {
     assert!((left - right).abs() < 1.0e-10, "{left} != {right}");
@@ -15,10 +43,37 @@ fn relic_ids() -> BTreeSet<&'static str> {
         .collect()
 }
 
+/// These effects look relics up by id, so a renamed catalog row would lose its
+/// effect without an error.
 #[test]
-fn test_new_relics_present_in_catalog() {
+fn relics_with_coded_effects_are_in_the_catalog() {
     let ids = relic_ids();
-    assert!(NEW_RELIC_IDS.iter().all(|id| ids.contains(id)));
+    for id in [
+        "prism_heart",
+        "mana_conduit",
+        "bloodstone",
+        "gamblers_charm",
+        "vendetta_coin",
+        "mentors_lantern",
+        "stormcaller",
+        "slow_drip",
+        "root_network",
+        "frozen_clock",
+        "hollow_eye",
+        "mycelium_link",
+        "hollow_fang",
+        "echo_lantern",
+        "patient_stone",
+        "midas_splinter",
+        "lucky_seam",
+        "prospectors_streak",
+        "first_light",
+        "berserkers_mark",
+        "gamblers_edge",
+        "deaths_door",
+    ] {
+        assert!(ids.contains(id), "{id}");
+    }
 }
 
 #[test]
@@ -32,12 +87,6 @@ fn test_slow_drip_tracks_gross_cap_but_credits_scaled_reward() {
     assert_eq!(capped.gross_jc, 5);
     assert_eq!(capped.credit_jc, 7);
     assert_eq!(capped.claimed_after, 100);
-}
-
-#[test]
-fn test_dormant_relics_present_in_catalog() {
-    let ids = relic_ids();
-    assert!(DORMANT_RELIC_IDS.iter().all(|id| ids.contains(id)));
 }
 
 #[test]
@@ -138,12 +187,6 @@ fn test_relic_yield_helper_bloodstone_random_only_when_enabled() {
 }
 
 #[test]
-fn test_buff_fun_relics_present_in_catalog() {
-    let ids = relic_ids();
-    assert!(BUFF_FUN_RELIC_IDS.iter().all(|id| ids.contains(id)));
-}
-
-#[test]
 fn test_deaths_door_renamed_off_the_second_wind_mutation() {
     assert!(
         artifact_catalog()
@@ -160,12 +203,6 @@ fn test_deaths_door_renamed_off_the_second_wind_mutation() {
     );
 }
 
-#[test]
-fn test_deaths_door_is_the_nameless_depth_trophy() {
-    assert!(TROPHY_RELIC_IDS.contains(&"deaths_door"));
-    assert_eq!(trophy_relic_for_boss("nameless_depth"), Some("deaths_door"));
-}
-
 /// Python's `BossDef.trophy_relic_id`: each signature trophy is carved by
 /// exactly one catalog boss, and no other boss carves one.
 #[test]
@@ -175,20 +212,16 @@ fn test_every_trophy_is_carved_by_exactly_one_catalog_boss() {
         .filter_map(|boss| trophy_relic_for_boss(boss.boss_id))
         .collect::<Vec<_>>();
     carved.sort_unstable();
-    let mut expected = TROPHY_RELIC_IDS.to_vec();
+    let mut expected = artifact_catalog()
+        .into_iter()
+        .filter(|artifact| artifact.trophy)
+        .map(|artifact| artifact.id)
+        .collect::<Vec<_>>();
     expected.sort_unstable();
     assert_eq!(carved, expected);
+    assert_eq!(trophy_relic_for_boss("nameless_depth"), Some("deaths_door"));
     assert_eq!(trophy_relic_for_boss("grothak"), None);
     assert!((TROPHY_CARVE_RATE - 0.25).abs() < f64::EPSILON);
-}
-
-#[test]
-fn test_relic_slot_cap_has_a_ceiling() {
-    assert_eq!(relic_slot_cap(0), 1);
-    assert_eq!(relic_slot_cap(3), 4);
-    assert_eq!(relic_slot_cap(5), 6);
-    assert_eq!(relic_slot_cap(6), 6);
-    assert_eq!(relic_slot_cap(50), 6);
 }
 
 #[test]

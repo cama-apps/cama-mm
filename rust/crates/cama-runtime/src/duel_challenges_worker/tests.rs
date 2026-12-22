@@ -1,3 +1,4 @@
+use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +9,7 @@ use cama_app::ai_services::{
     ProviderLoader, ProviderRequest, ProviderResponse,
 };
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
-use cama_domain::guild_config::GuildConfigStore;
+use cama_domain::clock::Clock;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -70,7 +71,7 @@ struct FixedClock {
     calls: Arc<AtomicUsize>,
 }
 
-impl UnixClock for FixedClock {
+impl Clock for FixedClock {
     fn now(&self) -> i64 {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.now
@@ -474,8 +475,8 @@ async fn migrated_sqlite_expiry_is_atomic_and_confirmed_after_discord_send() {
             .contains("cowardice by silence")
     );
     assert_eq!(
-        sent[0].message.allowed_mentions,
-        DiscordAllowedMentions::None
+        sent[0].message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     let edits = discord.edits.lock().expect("edit lock");
     assert_eq!(edits.len(), 1);
@@ -824,7 +825,7 @@ fn production_spec_exposes_exact_worker_name_and_interval() {
     let spec = duel_challenges_worker_spec(
         &fixture.path,
         Some(MAIN_CHANNEL),
-        Arc::new(SerenityDiscordTransport::new()),
+        Arc::new(SerenityDiscordTransport::default()),
         None,
         false,
     );

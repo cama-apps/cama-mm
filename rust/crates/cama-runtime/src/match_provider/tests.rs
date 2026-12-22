@@ -1,5 +1,5 @@
 use cama_db::core_repositories::NewPlayer;
-use cama_db::match_runtime::PendingMatchRepositoryError;
+use cama_domain::permissions::{ADMINISTRATOR_PERMISSION, MANAGE_GUILD_PERMISSION};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,12 +9,10 @@ use cama_app::ai_services::{
     ProviderLoader, ProviderRequest, ProviderResponse, ToolCall, Value,
 };
 use cama_app::betting_reminder_messaging::{BettingFlavorPort, FlavorKind, FlavorRequest};
-use cama_app::dedicated_lobby_channel::{
-    GuildId as LobbyGuildId, LobbyScope, UserId as LobbyUserId,
-};
+use cama_app::lobby_service::LobbyScope;
 use cama_db::betting_service_repository::{BettingServiceRepositoryError, PlaceBetRequest};
 use cama_db::guild_config_repository::GuildConfigRepository;
-use cama_domain::guild_config::GuildConfigStore;
+use cama_domain::guild::{GuildId as LobbyGuildId, UserId as LobbyUserId};
 use chrono::Duration as ChronoDuration;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
@@ -24,9 +22,7 @@ mod hosted_tests;
 #[path = "recap_tests.rs"]
 mod recap_tests;
 
-use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordIdPlayerNameResolver, GuildPlayerNameDirectory,
-};
+use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameDirectory};
 use crate::push_notification_provider::{PushNotificationRegistrationProvider, PushPublisher};
 use crate::registration::{InteractionAllowedMentions, InteractionResponseError, InteractionValue};
 use cama_db::push_notifications::PushNotificationRepository;
@@ -36,6 +32,7 @@ use crate::test_support::{
     FastTestDatabase, fast_database, initialize_test_database as initialize_or_migrate,
     migrated_database,
 };
+use cama_app::economy_event_service::EconomyEventConfig;
 use cama_domain::dota_hosting::{FirstPick, HostingMode, StartMode};
 
 const GUILD: i64 = 82_001;
@@ -52,14 +49,6 @@ impl MatchHandler {
     ) -> Result<RecordedMatch, String> {
         self.record_match_blocking_with_valve(pending, winning_result, dotabuff_match_id, None)
             .map(|(recorded, _)| recorded)
-    }
-}
-
-struct NoVanityTax;
-
-impl MatchVanityTaxSource for NoVanityTax {
-    fn taxable_ids(&self, _guild_id: i64) -> BTreeSet<i64> {
-        BTreeSet::new()
     }
 }
 
@@ -134,7 +123,8 @@ fn reward_fixture() -> (NamedTempFile, ProductionMatchRewardControl) {
         vanity_tax_rate: 0.10,
         low_priority_tax_rate: 0.10,
         minigame_scale: 1.0,
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(database.path(), 0.10)),
+        saved_vanity_taxable_ids: None,
         economy: Arc::new(SqliteEconomyEventService::new(database.path(), economy)),
     };
     (database, control)
@@ -188,7 +178,8 @@ fn blood_pact_cap_fixture(
         vanity_tax_rate: 0.10,
         low_priority_tax_rate: 0.10,
         minigame_scale,
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(database.path(), 0.10)),
+        saved_vanity_taxable_ids: None,
         economy: Arc::new(SqliteEconomyEventService::new(database.path(), economy)),
     };
     (database, control)
@@ -533,7 +524,6 @@ impl MatchRuntimeFixture {
     ) -> Self {
         use crate::lobby_provider::{LobbyRegistrationProvider, LobbyRuntimeConfig};
         use cama_app::draft::DraftStateManager;
-        use cama_app::service_container::ServiceContainer;
 
         let drafts = Arc::new(DraftStateManager::default());
         let lobby = LobbyRegistrationProvider::new(
@@ -543,15 +533,10 @@ impl MatchRuntimeFixture {
             Arc::clone(&discord),
         )
         .expect("compose shared lobby fixture");
-        let mut services =
-            ServiceContainer::new(database.path(), config.service_container_options(None));
-        services.initialize();
-        let vanity = Arc::clone(
-            &services
-                .components()
-                .expect("service container components")
-                .vanity_tax_service,
-        );
+        let vanity = Arc::new(VanityTaxService::new(
+            database.path(),
+            config.values.vanity_tax_rate,
+        ));
         let discovery: Arc<dyn RecordedMatchDiscovery> = Arc::new(StaticRecordedDiscovery {
             outcome: RecordedMatchDiscoveryOutcome::Disabled,
         });
@@ -598,7 +583,7 @@ impl MatchRuntimeFixture {
                     member_permissions: None,
                     options: vec![InteractionOption {
                         name: "lobby".to_owned(),
-                        value: InteractionValue::String(lobby_kind_value(lobby_kind).to_owned()),
+                        value: InteractionValue::String(lobby_kind.as_str().to_owned()),
                     }],
                 },
                 responder.clone(),
@@ -731,7 +716,7 @@ impl MatchRuntimeFixture {
                 &PendingMatchState {
                     radiant_team_ids: radiant,
                     dire_team_ids: dire,
-                    shuffle_timestamp: Some(unix_seconds()),
+                    shuffle_timestamp: Some(unix_now()),
                     lock_time: Some(lock_until),
                     bet_lock_until: Some(lock_until),
                     lobby_kind: Some("open".to_owned()),
@@ -743,7 +728,7 @@ impl MatchRuntimeFixture {
     }
 
     fn final_low_priority_pending(&self) -> (PendingMatchRecord, i64, i64) {
-        let pending = self.pending(unix_seconds() + 120);
+        let pending = self.pending(unix_now() + 120);
         let target = pending.state.radiant_team_ids[0];
         let peer = pending.state.radiant_team_ids[1];
         Connection::open(self.database.path())
@@ -853,7 +838,7 @@ impl MatchRuntimeFixture {
                 excluded_conditional_ids,
                 lobby_wait_minutes: HashMap::new(),
                 rating_system: rating_system.to_owned(),
-                shuffle_timestamp: unix_seconds(),
+                shuffle_timestamp: unix_now(),
                 is_bomb_pot: false,
                 dota_hosting: DotaHostingOptions::default(),
             })
@@ -1159,7 +1144,7 @@ fn test_firstpick_assignment_multiple_guilds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_firstpick_persists_through_record_workflow() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     pending.state.first_pick_team = Some(first_pick_team(fastrand::bool()).to_owned());
     assert!(
         PendingMatchRepository::new(fixture.database.path())
@@ -1219,7 +1204,7 @@ async fn test_record_match_updates_wins_and_clears_state() {
         "❌ No pending match to record."
     );
 
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let radiant = pending.state.radiant_team_ids.clone();
     let dire = pending.state.dire_team_ids.clone();
     fixture
@@ -1417,7 +1402,7 @@ fn test_single_warning_window_marks_it_final() {
 async fn test_reminder_tasks_are_owned_by_pending_match() {
     let fixture = MatchRuntimeFixture::new();
     let repository = PendingMatchRepository::new(fixture.database.path());
-    let lock_until = unix_seconds() + 900;
+    let lock_until = unix_now() + 900;
     let state = PendingMatchState {
         bet_lock_until: Some(lock_until),
         lock_time: Some(lock_until),
@@ -1456,7 +1441,7 @@ async fn test_reminder_tasks_are_owned_by_pending_match() {
 
 #[derive(Default)]
 struct MatchReminderProbe {
-    calls: Mutex<Vec<(i64, i64, i64, ReminderLobbyKind)>>,
+    calls: Mutex<Vec<(i64, i64, i64, LobbyKind)>>,
 }
 
 #[derive(Default)]
@@ -1658,7 +1643,7 @@ fn match_easter_egg_collector_keeps_milestones_when_pairing_lookup_fails() {
 #[test]
 fn committed_easter_streak_payload_survives_crash_retry_after_best_update() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let streak_data = BTreeMap::from([(
         winner,
@@ -1736,7 +1721,7 @@ fn committed_easter_streak_payload_survives_crash_retry_after_best_update() {
 #[test]
 fn easter_streak_persistence_failure_leaves_personal_best_unmutated() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let streak_data = BTreeMap::from([(
         winner,
@@ -1789,7 +1774,7 @@ fn easter_streak_persistence_failure_leaves_personal_best_unmutated() {
 #[test]
 fn persisted_easter_streak_payload_survives_best_update_failure() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let records = vec![WinStreakRecord {
         discord_id: winner,
@@ -1953,7 +1938,7 @@ async fn wager_refresh_adapter_reloads_pending_match_and_reports_edits() {
             &PendingMatchState {
                 shuffle_channel_id: Some(70_001),
                 shuffle_message_id: Some(80_001),
-                shuffle_timestamp: Some(unix_seconds()),
+                shuffle_timestamp: Some(unix_now()),
                 lobby_kind: Some("open".to_owned()),
                 ..PendingMatchState::default()
             },
@@ -1978,15 +1963,15 @@ impl MatchReminderPort for MatchReminderProbe {
         guild_id: i64,
         bet_lock_until: i64,
         pending_match_id: i64,
-        lobby_kind: ReminderLobbyKind,
-    ) -> Result<ReminderDeliveryReport, String> {
+        lobby_kind: LobbyKind,
+    ) -> Result<(), String> {
         self.calls.lock().expect("reminder probe").push((
             guild_id,
             bet_lock_until,
             pending_match_id,
             lobby_kind,
         ));
-        Ok(ReminderDeliveryReport::default())
+        Ok(())
     }
 }
 
@@ -2109,7 +2094,7 @@ fn production_betting_flavor_without_ai_uses_static_fallback() {
 #[test]
 fn production_betting_flavor_loads_sqlite_leader_context_including_zero_win_rate() {
     let fixture = MatchRuntimeFixture::new();
-    let _pending = fixture.pending(unix_seconds() + 900);
+    let _pending = fixture.pending(unix_now() + 900);
     let settled_match_id = 500_001_i64;
     let connection = Connection::open(fixture.database.path()).expect("open flavor database");
     connection
@@ -2129,7 +2114,7 @@ fn production_betting_flavor_loads_sqlite_leader_context_including_zero_win_rate
                  guild_id,match_id,discord_id,team_bet_on,amount,bet_time,
                  leverage,payout,is_blind
              ) VALUES(?1,?2,?3,'radiant',800,?4,1,0,0)",
-            params![GUILD, settled_match_id, 81_105_i64, unix_seconds()],
+            params![GUILD, settled_match_id, 81_105_i64, unix_now()],
         )
         .expect("seed losing leader bet");
     drop(connection);
@@ -2199,7 +2184,7 @@ fn production_betting_flavor_respects_guild_ai_disabled_without_provider_call() 
 async fn test_subscriber_notification_receives_match_and_lobby_identity() {
     let fixture = MatchRuntimeFixture::new();
     let repository = PendingMatchRepository::new(fixture.database.path());
-    let lock_until = unix_seconds() + 900;
+    let lock_until = unix_now() + 900;
     let pending = repository
         .create_pending_match(
             GUILD,
@@ -2234,7 +2219,7 @@ async fn test_subscriber_notification_receives_match_and_lobby_identity() {
             GUILD,
             lock_until,
             pending.pending_match_id,
-            ReminderLobbyKind::LowSkill,
+            LobbyKind::LowSkill,
         )]
     );
     abort_betting_tasks(&fixture, pending.pending_match_id);
@@ -2245,7 +2230,7 @@ async fn final_warning_uses_scoped_underdog_mentions_and_thread_reply_parent() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture =
         MatchRuntimeFixture::new_with_discord(Arc::clone(&discord) as Arc<dyn DiscordTransport>);
-    let pending = fixture.pending(unix_seconds() + 900);
+    let pending = fixture.pending(unix_now() + 900);
     let mut state = pending.state.clone();
     state.origin_channel_id = Some(77_001);
     state.shuffle_channel_id = Some(77_001);
@@ -2276,7 +2261,7 @@ async fn final_warning_uses_scoped_underdog_mentions_and_thread_reply_parent() {
         discord_id: 81_100,
         team: BettingTeam::Radiant,
         amount: 100,
-        bet_time: unix_seconds(),
+        bet_time: unix_now(),
         leverage: 1,
         max_debt: 500,
         is_blind: false,
@@ -2289,7 +2274,7 @@ async fn final_warning_uses_scoped_underdog_mentions_and_thread_reply_parent() {
         discord_id: 81_105,
         team: BettingTeam::Dire,
         amount: 500,
-        bet_time: unix_seconds(),
+        bet_time: unix_now(),
         leverage: 1,
         max_debt: 500,
         is_blind: false,
@@ -2317,8 +2302,10 @@ async fn final_warning_uses_scoped_underdog_mentions_and_thread_reply_parent() {
     assert_eq!(replies.len(), 1);
     assert_eq!((replies[0].0, replies[0].1), (77_003, 77_004));
     assert_eq!(
-        replies[0].2.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([81_100_u64, 81_101, 81_102, 81_103, 81_104]))
+        replies[0].2.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([
+            81_100_u64, 81_101, 81_102, 81_103, 81_104
+        ]))
     );
     assert!(replies[0].2.response.content.contains("REMINDER FLAVOR"));
     assert!(replies[0].2.response.content.contains("<@81100>"));
@@ -2474,7 +2461,7 @@ impl crate::gateway_events::GuildMemberPageSource for NoReadyMembers {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_recovery_rearms_uncommitted_pending_match_from_absolute_deadline() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let context = ReadyRecoveryContext::new(
         Arc::<[u64]>::from([u64::try_from(GUILD).expect("guild snowflake")]),
         Arc::new(NoReadyMembers),
@@ -2504,7 +2491,7 @@ async fn ready_recovery_rearms_uncommitted_pending_match_from_absolute_deadline(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_pending() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     let players = PlayerRepository::new(fixture.database.path());
     for discord_id in [81_110_i64, 81_111] {
         let mut player = NewPlayer::new(discord_id, format!("excluded-{discord_id}"), Some(GUILD));
@@ -2525,13 +2512,16 @@ async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_
         )
         .expect("seed participant exclusion counters");
     let avoid = SoftAvoidRepository::new(fixture.database.path())
-        .create_or_reactivate_avoid(
+        .purchase_avoid(
             Some(GUILD),
             pending.state.radiant_team_ids[0],
             pending.state.dire_team_ids[0],
+            0,
             3,
         )
-        .expect("seed effective avoid");
+        .expect("seed effective avoid")
+        .avoid
+        .expect("a new avoid");
     pending.state.excluded_player_ids = vec![81_110, 81_111];
     pending.state.exclusion_updates_deferred = true;
     pending.state.full_exclusion_increment_ids = vec![81_110];
@@ -2695,7 +2685,7 @@ async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_
 #[test]
 fn record_retry_recovers_settled_bet_snapshot_without_double_pay() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winning_bettor = 82_201_i64;
     let losing_bettor = 82_202_i64;
     let players = PlayerRepository::new(fixture.database.path());
@@ -2847,7 +2837,7 @@ fn assert_participant_rewards_paid_once(fixture: &MatchRuntimeFixture, match_id:
 #[test]
 fn snapshot_jc_changes_read_failure_does_not_consume_bonus_claim() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     Connection::open(fixture.database.path())
         .expect("install malformed snapshot trigger")
         .execute_batch(
@@ -2886,7 +2876,7 @@ fn snapshot_jc_changes_read_failure_does_not_consume_bonus_claim() {
 #[test]
 fn snapshot_blood_pact_read_failure_does_not_consume_bonus_claim() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     Connection::open(fixture.database.path())
         .expect("hide Blood Pact durable-event table")
         .execute(
@@ -2922,7 +2912,7 @@ fn snapshot_blood_pact_read_failure_does_not_consume_bonus_claim() {
 
 fn assert_settled_bet_summary_survives_snapshot_write_failure(with_protection: bool) {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winning_bettor = 82_301_i64;
     let losing_bettor = 82_302_i64;
     let skimmer = 82_303_i64;
@@ -3081,7 +3071,7 @@ fn settled_bet_summary_survives_snapshot_write_failure_with_protection() {
 #[test]
 fn production_reward_saga_recovers_partial_payout_without_compensation_or_double_pay() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     let excluded_id = 81_120_i64;
     pending.state.excluded_player_ids = vec![excluded_id];
     assert!(
@@ -3177,7 +3167,7 @@ fn production_reward_saga_recovers_partial_payout_without_compensation_or_double
 #[test]
 fn bonus_failure_recovers_claim_and_pays_every_player_exactly_once() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     let missing_recipient = 81_121_i64;
     pending.state.excluded_player_ids = vec![missing_recipient];
     PendingMatchRepository::new(fixture.database.path())
@@ -3251,7 +3241,7 @@ fn bonus_failure_recovers_claim_and_pays_every_player_exactly_once() {
 #[test]
 fn bonus_failure_compensates_partial_participation_and_releases_claim() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let participant_ids = pending
         .state
         .radiant_team_ids
@@ -3472,7 +3462,7 @@ fn bonus_failure_compensates_partial_participation_and_releases_claim() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extend_betting_updates_the_live_lock_until() {
     let fixture = MatchRuntimeFixture::new();
-    let original_lock = unix_seconds() + 600;
+    let original_lock = unix_now() + 600;
     let pending = fixture.pending(original_lock);
     let outcome = fixture
         .provider
@@ -3493,7 +3483,7 @@ async fn extend_betting_updates_the_live_lock_until() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_betting_is_persisted_to_the_pending_match_row() {
     let fixture = MatchRuntimeFixture::new();
-    let original_lock = unix_seconds() + 600;
+    let original_lock = unix_now() + 600;
     let pending = fixture.pending(original_lock);
     fixture
         .provider
@@ -3521,7 +3511,7 @@ async fn extended_betting_is_persisted_to_the_pending_match_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_betting_survives_a_fresh_repository_after_restart() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let original_lock = unix_seconds() + 600;
+    let original_lock = unix_now() + 600;
     let pending = fixture.pending(original_lock);
     fixture
         .provider
@@ -3550,7 +3540,7 @@ async fn extended_betting_survives_a_fresh_repository_after_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extending_an_expired_window_reopens_atomic_bet_placement() {
     let fixture = MatchRuntimeFixture::new();
-    let now = unix_seconds();
+    let now = unix_now();
     let pending = fixture.pending(now - 60);
     let bettor = pending.state.radiant_team_ids[0];
     let bets = BettingServiceRepository::new(fixture.database.path());
@@ -3589,9 +3579,9 @@ async fn extending_an_expired_window_reopens_atomic_bet_placement() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_betting_extension_uses_current_time_as_its_base() {
     let fixture = MatchRuntimeFixture::new();
-    let expired_lock = unix_seconds() - 300;
+    let expired_lock = unix_now() - 300;
     let pending = fixture.pending(expired_lock);
-    let before = unix_seconds();
+    let before = unix_now();
     let outcome = fixture
         .provider
         .handler
@@ -3603,7 +3593,7 @@ async fn expired_betting_extension_uses_current_time_as_its_base() {
         })
         .await
         .expect("extend expired betting window");
-    let after = unix_seconds();
+    let after = unix_now();
     assert_eq!(outcome.old_bet_lock_until, expired_lock);
     assert!(outcome.new_bet_lock_until >= before + 300);
     assert!(outcome.new_bet_lock_until <= after + 300);
@@ -3613,7 +3603,7 @@ async fn expired_betting_extension_uses_current_time_as_its_base() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiple_betting_extensions_accumulate_from_the_latest_lock() {
     let fixture = MatchRuntimeFixture::new();
-    let original_lock = unix_seconds() + 600;
+    let original_lock = unix_now() + 600;
     let pending = fixture.pending(original_lock);
     let first = fixture
         .provider
@@ -3647,7 +3637,7 @@ async fn multiple_betting_extensions_accumulate_from_the_latest_lock() {
 async fn admin_extension_mutates_only_selected_pending_and_replaces_its_reminders() {
     let fixture = MatchRuntimeFixture::new();
     let repository = PendingMatchRepository::new(fixture.database.path());
-    let original_lock = unix_seconds() + 120;
+    let original_lock = unix_now() + 120;
     let first = repository
         .create_pending_match(
             GUILD,
@@ -3725,7 +3715,7 @@ async fn admin_extension_mutates_only_selected_pending_and_replaces_its_reminder
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admin_record_override_commits_and_clears_the_production_pending_match() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let responder = Arc::new(RecordingMatchResponder::default());
     fixture
         .provider
@@ -3764,7 +3754,7 @@ async fn admin_record_override_commits_and_clears_the_production_pending_match()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registered_admin_record_settles_an_active_hosted_match_once() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let bettor = pending.state.radiant_team_ids[0];
     BettingServiceRepository::new(fixture.database.path())
         .place_bet_atomic(PlaceBetRequest {
@@ -3773,7 +3763,7 @@ async fn registered_admin_record_settles_an_active_hosted_match_once() {
             discord_id: bettor,
             team: BettingTeam::Radiant,
             amount: 1,
-            bet_time: unix_seconds(),
+            bet_time: unix_now(),
             leverage: 1,
             max_debt: 1_000,
             is_blind: false,
@@ -3795,24 +3785,21 @@ async fn registered_admin_record_settles_an_active_hosted_match_once() {
             pending.pending_match_id,
             "hosted-record-test-bot",
             json!({"test": "active hosted session", "manual_record_override": null}),
-            unix_seconds(),
+            unix_now(),
         )
         .expect("claim active hosted session")
     {
         cama_db::dota_session_repository::DotaSessionClaim::Created(record) => record,
         other => panic!("expected a new hosted session, got {other:?}"),
     };
-    let session = sessions
-        .transition_phase(
-            &session,
-            cama_db::dota_session_repository::DotaSessionPhase::Running,
-            session.revision,
-            unix_seconds(),
-        )
-        .expect("mark hosted session running");
+    let running = cama_db::dota_session_repository::DotaSessionRecord {
+        phase: cama_db::dota_session_repository::DotaSessionPhase::Running,
+        valve_match_id: Some("987654321".to_owned()),
+        ..session
+    };
     sessions
-        .attach_valve_match_id(&session, "987654321", session.revision, unix_seconds())
-        .expect("attach hosted Valve match ID");
+        .update(&running, running.revision, unix_now())
+        .expect("mark hosted session running");
 
     let first = fixture.dispatch_record_command(99_001, "radiant").await;
     assert!(
@@ -3866,7 +3853,7 @@ async fn registered_admin_record_settles_an_active_hosted_match_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_admin_record_requires_three_matching_participant_submissions() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let voters = &pending.state.radiant_team_ids[..3];
     let first = Arc::new(RecordingMatchResponder::default());
     fixture
@@ -3935,7 +3922,7 @@ async fn non_admin_record_requires_three_matching_participant_submissions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shuffle_and_record_pending_state_is_strictly_guild_scoped() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let wrong_guild = GUILD + 1;
     let rejected = Arc::new(RecordingMatchResponder::default());
     fixture
@@ -4245,11 +4232,12 @@ async fn test_shuffle_abort_applies_single_participant_only_exclusion_credit() {
     }
 
     assert!(
-        !fixture
-            .provider
-            .handler
-            .pending
-            .finalize_abort(GUILD, prepared.pending.pending_match_id, &participant_ids,)
+        !BettingServiceRepository::new(fixture.database.path())
+            .abort_pending_match_atomic(
+                Some(GUILD),
+                prepared.pending.pending_match_id,
+                &participant_ids,
+            )
             .expect("retry stale abort cleanup")
     );
     assert_eq!(
@@ -4266,7 +4254,7 @@ async fn test_shuffle_abort_applies_single_participant_only_exclusion_credit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_draft_abort_does_not_grant_shuffle_exclusion_credit() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     pending.state.is_draft = true;
     assert!(
         PendingMatchRepository::new(fixture.database.path())
@@ -4426,16 +4414,19 @@ async fn test_automatic_openskill_uses_available_ratings_without_game_gate() {
 #[test]
 fn soft_avoid_is_not_decremented_by_persisting_a_shuffle_alone() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     let avoid_repository = SoftAvoidRepository::new(fixture.database.path());
     let avoid = avoid_repository
-        .create_or_reactivate_avoid(
+        .purchase_avoid(
             Some(GUILD),
             pending.state.radiant_team_ids[0],
             pending.state.dire_team_ids[0],
+            0,
             10,
         )
-        .expect("create shuffle avoid");
+        .expect("create shuffle avoid")
+        .avoid
+        .expect("a new avoid");
     pending.state.effective_avoid_ids = vec![avoid.id];
     assert!(
         PendingMatchRepository::new(fixture.database.path())
@@ -4460,16 +4451,19 @@ fn soft_avoid_is_not_decremented_by_persisting_a_shuffle_alone() {
 #[test]
 fn soft_avoid_decrements_once_only_after_recording_opposite_teams() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     let avoid_repository = SoftAvoidRepository::new(fixture.database.path());
     let avoid = avoid_repository
-        .create_or_reactivate_avoid(
+        .purchase_avoid(
             Some(GUILD),
             pending.state.radiant_team_ids[0],
             pending.state.dire_team_ids[0],
+            0,
             10,
         )
-        .expect("create record avoid");
+        .expect("create record avoid")
+        .avoid
+        .expect("a new avoid");
     pending.state.effective_avoid_ids = vec![avoid.id];
     assert!(
         PendingMatchRepository::new(fixture.database.path())
@@ -4700,99 +4694,9 @@ fn test_low_priority_multiplier_never_reaches_stored_ratings() {
 }
 
 #[test]
-fn test_shuffle_display_uses_configured_flat_off_role_value_penalty() {
-    let mut config = production_test_config();
-    config.values.off_role_flat_value_penalty = 200.0;
-    let fixture = MatchRuntimeFixture::new_with_config_and_discord(
-        config,
-        Arc::new(PublicationDiscord::default()),
-    );
-    let player_specs = [
-        (5_000_i64, 3_000_i64, "1"),
-        (5_001, 2_800, "2"),
-        (5_002, 2_600, "3"),
-        (5_003, 2_400, "4"),
-        (5_004, 2_200, "5"),
-        (5_005, 2_000, "2"),
-        (5_006, 2_700, "2"),
-        (5_007, 2_500, "3"),
-        (5_008, 2_300, "4"),
-        (5_009, 2_100, "5"),
-    ];
-    let player_ids = fixture.add_shuffle_pool_from(5_000, player_specs.len(), false);
-    let repository = PlayerRepository::new(fixture.database.path());
-    let connection = Connection::open(fixture.database.path()).expect("open display fixture");
-    for (player_id, rating, preferred_role) in player_specs {
-        connection
-            .execute(
-                "UPDATE players SET preferred_roles=?1, glicko_rating=?2, glicko_rd=350.0,
-                        glicko_volatility=0.06
-                 WHERE discord_id=?3 AND guild_id=?4",
-                params![
-                    format!("[\"{preferred_role}\"]"),
-                    rating as f64,
-                    player_id,
-                    GUILD
-                ],
-            )
-            .expect("set configured display role and rating");
-    }
-    drop(connection);
-    let inputs = repository
-        .get_shuffle_inputs(&player_ids, Some(GUILD))
-        .expect("load configured display players");
-    let players_by_id = player_ids
-        .iter()
-        .map(|player_id| {
-            (
-                *player_id,
-                inputs
-                    .players
-                    .iter()
-                    .find(|player| player.discord_id == Some(*player_id))
-                    .cloned()
-                    .expect("configured display player"),
-            )
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let team = |ids: std::ops::Range<i64>, roles: [&str; 5]| {
-        Team::new(
-            ids.map(|player_id| players_by_id[&player_id].clone())
-                .collect(),
-            Some(roles.map(str::to_owned).to_vec()),
-        )
-        .expect("fixed display team")
-    };
-    let radiant = team(5_000..5_005, ["1", "2", "3", "4", "5"]);
-    let dire = team(5_005..5_010, ["1", "2", "3", "4", "5"]);
-    assert_eq!(
-        fixture.provider.handler.config.off_role_flat_value_penalty,
-        200.0
-    );
-    let configured = [radiant, dire]
-        .into_iter()
-        .map(|team| {
-            team.get_team_value_with_off_role_value_penalty(
-                true,
-                fixture.provider.handler.config.off_role_multiplier,
-                false,
-                false,
-                fixture.provider.handler.config.off_role_flat_value_penalty,
-            )
-            .expect("calculate configured display value")
-        })
-        .collect::<Vec<_>>();
-    // These fixture players have no recorded role history, so the role factor
-    // leaves every rating untouched. Radiant is fully on-role; Dire carries one
-    // off-role player who takes the off-role multiplier and flat penalty.
-    // Dire: 11_600 - 2_000 * 0.02 - 200 = 11_360.
-    assert_eq!(configured, [13_000.0, 11_360.0]);
-}
-
-#[test]
 fn record_match_applies_one_exclusion_decay_per_inclusion_exactly_once() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     let participant = pending.state.radiant_team_ids[0];
     Connection::open(fixture.database.path())
         .expect("seed exclusion decay")
@@ -4833,7 +4737,7 @@ fn record_match_applies_one_exclusion_decay_per_inclusion_exactly_once() {
 #[test]
 fn record_match_updates_every_rating_and_last_match_date_without_extra_decay() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     fixture
         .provider
         .handler
@@ -4877,7 +4781,7 @@ fn recording_caps_both_rating_systems_in_displayed_mmr() {
         config,
         Arc::new(PublicationDiscord::default()),
     );
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let connection = Connection::open(fixture.database.path()).unwrap();
     // Start both teams above the OpenSkill display floor so losses remain visible.
     connection
@@ -4971,7 +4875,7 @@ fn test_final_low_priority_win_boosts_both_rating_gains_before_release() {
 #[test]
 fn test_low_priority_set_after_the_shuffle_does_not_shrink_that_matchs_gain() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let target = pending.state.radiant_team_ids[0];
     // An admin placement after the shuffle takes the current pending match as
     // its watermark, so this match was not shaped by it.
@@ -5019,7 +4923,7 @@ fn test_low_priority_set_after_the_shuffle_does_not_shrink_that_matchs_gain() {
 #[test]
 fn test_recovery_retry_counts_the_recorded_win_streak_once() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let connection = Connection::open(fixture.database.path()).expect("open streak fixture");
     connection
@@ -5101,7 +5005,7 @@ fn test_recovery_retry_counts_the_recorded_win_streak_once() {
 #[test]
 fn recording_recovery_preserves_a_loan_taken_after_the_match() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let handler = &fixture.provider.handler;
     handler
         .record_match_blocking(&pending, "radiant", None)
@@ -5109,7 +5013,7 @@ fn recording_recovery_preserves_a_loan_taken_after_the_match() {
     let borrower = pending.state.radiant_team_ids[0];
     let loans = LoanRepository::new(fixture.database.path());
     loans
-        .execute_loan_atomic_at(borrower, Some(GUILD), 100, 20, 0, 100, unix_seconds())
+        .execute_loan_atomic_at(borrower, Some(GUILD), 100, 20, 0, 100, unix_now())
         .unwrap();
     loans.reset_cooldown(borrower, Some(GUILD)).unwrap();
 
@@ -5130,13 +5034,13 @@ fn recording_recovery_preserves_a_loan_taken_after_the_match() {
 #[test]
 fn recording_recovery_retries_failed_loan_debits_without_charging_replacement_loans() {
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let first = pending.state.radiant_team_ids[0];
     let second = pending.state.radiant_team_ids[1];
     let loans = LoanRepository::new(fixture.database.path());
     let borrow = |id| {
         loans
-            .execute_loan_atomic_at(id, Some(GUILD), 50, 10, 0, 100, unix_seconds())
+            .execute_loan_atomic_at(id, Some(GUILD), 50, 10, 0, 100, unix_now())
             .unwrap()
     };
     borrow(first);
@@ -5222,7 +5126,7 @@ async fn recording_recovery_dispatches_discovery_once() {
         }
     }
     let fixture = MatchRuntimeFixture::new_durable();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let mut handler = fixture.provider.handler.as_ref().clone();
     let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();
     handler.recorded_match_discovery = Arc::new(Discovery(sender));
@@ -5307,8 +5211,13 @@ fn test_openskill_replay_retains_recorded_low_priority_gain() {
     corrections
         .mark_openskill_replay_pending(Some(GUILD), "low-priority parity replay")
         .expect("request durable replay");
-    let summary = corrections
-        .replay_openskill_atomic(Some(GUILD))
+    let (summary, _) = corrections
+        .replay_openskill_atomic_configured(
+            Some(GUILD),
+            &CamaOpenSkillSystem::default(),
+            &CamaRatingSystem::default(),
+            0,
+        )
         .expect("replay recorded low-priority gain");
     assert!(summary.errors.is_empty());
     assert_eq!(summary.matches_processed, 1);
@@ -6255,7 +6164,7 @@ fn jc_text(lines: &[JcLine]) -> String {
 async fn test_record_summary_names_players_without_pinging() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     for player_id in &pending.state.radiant_team_ids {
         discord.set_member(
             GUILD as u64,
@@ -6360,7 +6269,7 @@ fn shuffle_command_context(user_id: i64, lobby_kind: LobbyKind) -> MatchCommandC
         member_permissions: None,
         options: vec![InteractionOption {
             name: "lobby".to_owned(),
-            value: InteractionValue::String(lobby_kind_value(lobby_kind).to_owned()),
+            value: InteractionValue::String(lobby_kind.as_str().to_owned()),
         }],
     }
 }
@@ -6402,14 +6311,14 @@ fn dota_shuffle_schema_omits_retired_mode_and_bounds_host_settings() {
         .unwrap();
     assert_eq!(modes.choices.len(), 11);
     assert!(
-        requested_dota_hosting(&[InteractionOption {
+        parse_settings(&[InteractionOption {
             name: "game_mode".into(),
             value: InteractionValue::Integer(21),
         }])
         .is_err()
     );
     assert!(
-        requested_dota_hosting(&[InteractionOption {
+        parse_settings(&[InteractionOption {
             name: "hosting".into(),
             value: InteractionValue::Integer(0),
         }])
@@ -6454,7 +6363,7 @@ fn dota_shuffle_parses_all_admin_options_without_conflating_balance_mode() {
         },
     ];
     assert_eq!(
-        requested_dota_hosting(&options).unwrap(),
+        parse_settings(&options).unwrap(),
         DotaHostingOptions {
             hosting: Some(HostingMode::Bot),
             region: Some(31),
@@ -6471,11 +6380,12 @@ fn dota_shuffle_parses_all_admin_options_without_conflating_balance_mode() {
 #[tokio::test]
 async fn dota_shuffle_overrides_require_admin_before_any_lobby_changes() {
     let fixture = MatchRuntimeFixture::new();
-    for (name, _) in DOTA_SHUFFLE_OPTIONS {
+    for option in dota_shuffle_options() {
+        let name = option.name;
         let responder = Arc::new(RecordingMatchResponder::default());
         let mut context = inferred_shuffle_command_context(99);
         context.options.push(InteractionOption {
-            name: (*name).to_owned(),
+            name: name.clone(),
             value: InteractionValue::String("manual".into()),
         });
         fixture
@@ -6944,7 +6854,7 @@ async fn test_active_draft_only_blocks_its_source_lobby() {
         .await;
     fixture
         .drafts
-        .create_draft(Some(GUILD), cama_app::draft::LobbyKind::Open)
+        .create_draft(Some(GUILD), LobbyKind::Open)
         .expect("seed open-lobby draft");
     let responder = Arc::new(RecordingMatchResponder::default());
     fixture
@@ -7041,7 +6951,7 @@ async fn test_active_draft_admin_hint_uses_central_admin_permission() {
     fixture.populate_lobby(&player_ids, LobbyKind::Open).await;
     let draft = fixture
         .drafts
-        .create_draft(Some(GUILD), cama_app::draft::LobbyKind::Open)
+        .create_draft(Some(GUILD), LobbyKind::Open)
         .expect("seed active draft");
     draft.lock().expect("draft state").captain1_id = Some(50);
     let mut context = shuffle_command_context(42, LobbyKind::Open);
@@ -7337,7 +7247,7 @@ async fn test_record_without_shuffle_raises() {
 #[test]
 fn test_record_with_invalid_winning_team_raises() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
 
     let error = fixture
         .provider
@@ -7357,7 +7267,7 @@ fn test_record_with_invalid_winning_team_raises() {
 #[test]
 fn test_excluded_player_on_a_team_aborts_recording() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let repository = PendingMatchRepository::new(fixture.database.path());
     let pending = repository
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
@@ -7445,7 +7355,12 @@ async fn shuffle_embed_omits_server_recommendation() {
 
 #[tokio::test]
 async fn lobby_scoped_roles_drive_shuffle_values_and_off_role_markers() {
-    let fixture = MatchRuntimeFixture::new();
+    let mut config = production_test_config();
+    config.values.off_role_flat_value_penalty = 200.0;
+    let fixture = MatchRuntimeFixture::new_with_config_and_discord(
+        config,
+        Arc::new(PublicationDiscord::default()),
+    );
     let ids = fixture.add_shuffle_pool(10, false);
     Connection::open(fixture.database.path())
         .unwrap()
@@ -8042,12 +7957,15 @@ async fn test_lobby_channel_shuffle_message_pings_the_match_players() {
     let lobby = shuffle_message(100);
     assert_eq!(lobby.response.content, expected_mentions);
     assert_eq!(
-        lobby.allowed_mentions,
-        DiscordAllowedMentions::Users(expected_ids)
+        lobby.response.allowed_mentions,
+        InteractionAllowedMentions::Users(expected_ids)
     );
     let command = shuffle_message(200);
     assert_eq!(command.response.content, "");
-    assert_eq!(command.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        command.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     abort_betting_tasks(&fixture, pending_match_id);
 }
 
@@ -8153,14 +8071,14 @@ async fn test_thread_and_pin_cleanup_finish_before_reset() {
 async fn test_abort_does_not_touch_a_new_or_sibling_lobby() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let aborted = fixture.pending(unix_seconds() + 120);
+    let aborted = fixture.pending(unix_now() + 120);
     let repository = PendingMatchRepository::new(fixture.database.path());
     let sibling = repository
         .create_pending_match(
             GUILD,
             &PendingMatchState {
                 lobby_kind: Some("lowskill".to_owned()),
-                shuffle_timestamp: Some(unix_seconds()),
+                shuffle_timestamp: Some(unix_now()),
                 ..PendingMatchState::default()
             },
         )
@@ -8207,7 +8125,7 @@ async fn test_abort_pings_everyone_from_the_shuffled_lobby() {
                 dire_team_ids: vec![40, 20],
                 excluded_player_ids: vec![50, 10],
                 excluded_conditional_player_ids: vec![60, 50],
-                shuffle_timestamp: Some(unix_seconds()),
+                shuffle_timestamp: Some(unix_now()),
                 ..PendingMatchState::default()
             },
         )
@@ -8232,7 +8150,7 @@ async fn test_abort_pings_everyone_from_the_shuffled_lobby() {
     );
     assert_eq!(
         responses[0].allowed_mentions,
-        InteractionAllowedMentions::Users(vec![10, 20, 30, 40, 50, 60])
+        InteractionAllowedMentions::Users(BTreeSet::from([10, 20, 30, 40, 50, 60]))
     );
     assert!(!responses[0].ephemeral);
 }
@@ -8240,7 +8158,7 @@ async fn test_abort_pings_everyone_from_the_shuffled_lobby() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_abort_refund_failure_keeps_pending_match_retryable() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     Connection::open(fixture.database.path())
         .expect("open refund failure fixture")
         .execute_batch("DROP TABLE bets")
@@ -8273,7 +8191,7 @@ async fn test_abort_refund_failure_keeps_pending_match_retryable() {
 async fn test_completed_match_thread_retains_source_lobby_label() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let repository = PendingMatchRepository::new(fixture.database.path());
     let pending = repository
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
@@ -8338,7 +8256,7 @@ async fn test_record_scopes_finalize_to_recorded_match() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
     let repository = PendingMatchRepository::new(fixture.database.path());
-    let first = fixture.pending(unix_seconds() + 120);
+    let first = fixture.pending(unix_now() + 120);
     let second = repository
         .create_pending_match(GUILD, &first.state)
         .expect("create sibling pending match");
@@ -8421,7 +8339,7 @@ async fn test_record_scopes_finalize_to_recorded_match() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daily_lobby_bonus_reaches_both_teams_without_bets_and_survives_reward_snapshot() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let pending = PendingMatchRepository::new(fixture.database.path())
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.bet_seed_reserved = 50;
@@ -8478,7 +8396,7 @@ async fn daily_lobby_bonus_reaches_both_teams_without_bets_and_survives_reward_s
 #[test]
 fn betting_reminder_retains_regular_seed_but_excludes_daily_allocation() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     pending.state.bet_seed_radiant = 75;
     pending.state.bet_seed_dire = 75;
     pending.state.first_game_pool_reserved = 50;
@@ -8490,7 +8408,7 @@ fn betting_reminder_retains_regular_seed_but_excludes_daily_allocation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_record_first_match_has_no_direct_first_game_award() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let responder = Arc::new(RecordingMatchResponder::default());
 
     fixture
@@ -8528,7 +8446,7 @@ async fn test_record_chunks_long_final_message_before_thread_finalize() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
     let repository = PendingMatchRepository::new(fixture.database.path());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let pending = repository
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.thread_shuffle_thread_id = Some(503);
@@ -8626,7 +8544,7 @@ async fn test_record_chunks_long_final_message_before_thread_finalize() {
 async fn test_record_finalizes_thread_even_if_final_followup_send_fails() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let pending = PendingMatchRepository::new(fixture.database.path())
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.thread_shuffle_thread_id = Some(504);
@@ -8692,9 +8610,9 @@ async fn test_record_finalizes_thread_even_if_final_followup_send_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_record_captures_pet_activity_before_final_followup_send() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let pet_owner = pending.state.radiant_team_ids[0];
-    let now = unix_seconds();
+    let now = unix_now();
     let connection = Connection::open(fixture.database.path()).expect("open pet activity fixture");
     connection
         .execute(
@@ -8749,7 +8667,7 @@ async fn test_record_captures_pet_activity_before_final_followup_send() {
 async fn test_finalize_archives_recorded_matchs_thread() {
     let discord = Arc::new(PublicationProbeDiscord::default());
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let pending = PendingMatchRepository::new(fixture.database.path())
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.thread_shuffle_thread_id = Some(505)
@@ -8803,7 +8721,7 @@ async fn test_aborted_match_thread_retains_source_lobby_label() {
             &PendingMatchState {
                 lobby_kind: Some("lowskill".to_owned()),
                 thread_shuffle_thread_id: Some(42),
-                shuffle_timestamp: Some(unix_seconds()),
+                shuffle_timestamp: Some(unix_now()),
                 ..PendingMatchState::default()
             },
         )
@@ -8919,8 +8837,8 @@ async fn assert_thread_rename_overlaps_ordered_posts_and_lock_waits_for_both() {
         "<@10> <@20>\nPlayers, take your starting positions"
     );
     assert_eq!(
-        ping_message.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::Users(BTreeSet::from([10, 20]))
+        ping_message.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([10, 20]))
     );
     let persisted = PendingMatchRepository::new(fixture.database.path())
         .pending_match(GUILD, pending.pending_match_id)
@@ -8954,7 +8872,7 @@ async fn test_abort_announcement_filters_fake_negative_player_ids() {
                 dire_team_ids: vec![3, -2],
                 excluded_player_ids: vec![4],
                 excluded_conditional_player_ids: vec![-3],
-                shuffle_timestamp: Some(unix_seconds()),
+                shuffle_timestamp: Some(unix_now()),
                 ..PendingMatchState::default()
             },
         )
@@ -8973,7 +8891,7 @@ async fn test_abort_announcement_filters_fake_negative_player_ids() {
     assert!(!responses[0].content.contains("<@-"));
     assert_eq!(
         responses[0].allowed_mentions,
-        InteractionAllowedMentions::Users(vec![1, 2, 3, 4])
+        InteractionAllowedMentions::Users(BTreeSet::from([1, 2, 3, 4]))
     );
 }
 
@@ -8989,7 +8907,7 @@ async fn test_concurrent_abort_finalizations_only_announce_once() {
                 radiant_team_ids: vec![1, 2],
                 dire_team_ids: vec![3, 4],
                 thread_shuffle_thread_id: Some(42),
-                shuffle_timestamp: Some(unix_seconds()),
+                shuffle_timestamp: Some(unix_now()),
                 ..PendingMatchState::default()
             },
         )
@@ -9048,7 +8966,7 @@ async fn test_concurrent_abort_finalizations_only_announce_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_abort_after_committed_record_is_refused_without_credit() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let participant_ids = pending
         .state
         .participant_ids()
@@ -9102,8 +9020,12 @@ async fn test_abort_after_committed_record_is_refused_without_credit() {
             .is_some()
     );
     assert!(matches!(
-        repository.finalize_abort(GUILD, pending.pending_match_id, &participant_ids),
-        Err(PendingMatchRepositoryError::MatchAlreadyRecorded(id))
+        BettingServiceRepository::new(fixture.database.path()).abort_pending_match_atomic(
+            Some(GUILD),
+            pending.pending_match_id,
+            &participant_ids,
+        ),
+        Err(BettingServiceRepositoryError::MatchAlreadyRecorded(id))
             if id == pending.pending_match_id
     ));
 }
@@ -9163,11 +9085,7 @@ async fn discovered_recorded_match_is_published_once_to_the_persisted_origin_cha
     let sent = discord.sent.lock().expect("publication capture");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, 77_001);
-    assert_eq!(sent[0].1.response, response);
-    assert_eq!(
-        sent[0].1.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::None
-    );
+    assert_eq!(sent[0].1, DiscordMessage::silent(response));
 }
 
 #[tokio::test]
@@ -9204,7 +9122,7 @@ async fn recorded_spectator_recap_requires_published_summary_and_matching_valve_
                 92_001,
                 game_time,
                 png.clone(),
-                unix_seconds(),
+                unix_now(),
             )
             .await
             .expect("capture recap fixture");
@@ -9585,7 +9503,7 @@ fn same_match_streak_and_win_bonus_withhold_at_the_pre_decrement_penalty_share()
         config,
         Arc::new(PublicationDiscord::default()),
     );
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let connection = Connection::open(fixture.database.path()).expect("open penalty fixture");
     connection
@@ -9655,7 +9573,7 @@ mod adversarial_shuffle;
 #[tokio::test]
 async fn manual_record_with_aborted_snapshot_cannot_commit_ratings() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     fixture
         .provider
         .handler
@@ -9712,7 +9630,7 @@ async fn manual_record_with_aborted_snapshot_cannot_commit_ratings() {
 #[tokio::test]
 async fn manual_retry_with_opposite_winner_is_rejected_without_rewards() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let (first, _) = fixture
         .provider
         .handler
@@ -9742,9 +9660,7 @@ async fn manual_retry_with_opposite_winner_is_rejected_without_rewards() {
         )
         .unwrap();
     assert_eq!(winner, 1, "the core retains the original Radiant winner");
-    let rewarded_winners = MatchCorrectionRepository::new(fixture.database.path())
-        .win_bonus_credited_ids(first.match_id, Some(GUILD))
-        .unwrap();
+    let rewarded_winners = win_bonus_recipients(fixture.database.path(), first.match_id);
     assert_eq!(
         rewarded_winners.len(),
         5,
@@ -9756,7 +9672,7 @@ async fn manual_retry_with_opposite_winner_is_rejected_without_rewards() {
 async fn matchmaking_regression_legacy_synthetic_match_can_only_be_aborted() {
     let fixture = MatchRuntimeFixture::new();
     let repository = PendingMatchRepository::new(fixture.database.path());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let connection = Connection::open(fixture.database.path()).unwrap();
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -9833,7 +9749,7 @@ async fn matchmaking_regression_record_finalizes_with_an_unwritable_thread_or_fa
                 .insert(555, error.to_owned());
         }
         let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-        let pending = fixture.pending(unix_seconds() + 120);
+        let pending = fixture.pending(unix_now() + 120);
         let repository = PendingMatchRepository::new(fixture.database.path());
         let (pending, ()) = repository
             .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
@@ -9889,7 +9805,7 @@ async fn result_delivery_failure_retains_work_and_recovery_finishes_without_doub
     let discord = Arc::new(PublicationProbeDiscord::default());
     discord.fail_sends_to([555]);
     let fixture = MatchRuntimeFixture::new_with_discord(discord.clone());
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let repository = PendingMatchRepository::new(fixture.database.path());
     let pending = repository
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
@@ -9919,9 +9835,7 @@ async fn result_delivery_failure_retains_work_and_recovery_finishes_without_doub
         .unwrap()
         .expect("durable recording work remains");
     let match_id = recorded_match_id_for_pending(&fixture, pending.pending_match_id);
-    let rewards = MatchCorrectionRepository::new(fixture.database.path())
-        .win_bonus_credited_ids(match_id, Some(GUILD))
-        .unwrap();
+    let rewards = win_bonus_recipients(fixture.database.path(), match_id);
     assert_eq!(rewards.len(), 5);
     discord.failed_send_channels.lock().unwrap().clear();
     fixture
@@ -9937,9 +9851,7 @@ async fn result_delivery_failure_retains_work_and_recovery_finishes_without_doub
             .is_none()
     );
     assert_eq!(
-        MatchCorrectionRepository::new(fixture.database.path())
-            .win_bonus_credited_ids(match_id, Some(GUILD))
-            .unwrap(),
+        win_bonus_recipients(fixture.database.path(), match_id),
         rewards
     );
     assert_eq!(
@@ -9954,8 +9866,25 @@ async fn result_delivery_failure_retains_work_and_recovery_finishes_without_doub
     );
 }
 
+/// Everyone the ledger credited with a win bonus for `match_id`.
+fn win_bonus_recipients(database_path: &Path, match_id: i64) -> Vec<i64> {
+    Connection::open(database_path)
+        .expect("open reward ledger")
+        .prepare(
+            "SELECT account_id FROM economy_ledger_entries
+             WHERE guild_id=?1 AND account_type='player'
+               AND related_type='match_win_bonus' AND related_id=?2
+             ORDER BY account_id",
+        )
+        .expect("prepare reward ledger")
+        .query_map(params![GUILD, match_id.to_string()], |row| row.get(0))
+        .expect("query reward ledger")
+        .collect::<Result<_, _>>()
+        .expect("read reward ledger")
+}
+
 fn claim_stuck_replacement_session(fixture: &MatchRuntimeFixture, pending: &PendingMatchRecord) {
-    use cama_db::dota_session_repository::{DotaSessionClaim, DotaSessionPhase};
+    use cama_db::dota_session_repository::{DotaSessionClaim, DotaSessionPhase, DotaSessionRecord};
     let sessions = DotaSessionRepository::new(fixture.database.path());
     let DotaSessionClaim::Created(session) = sessions
         .claim_session(
@@ -9963,23 +9892,18 @@ fn claim_stuck_replacement_session(fixture: &MatchRuntimeFixture, pending: &Pend
             pending.pending_match_id,
             "replacement-test-bot",
             json!({"launch_requested_at": 100, "server_id": 123, "manual_record_override": null}),
-            unix_seconds(),
+            unix_now(),
         )
         .unwrap()
     else {
         panic!("expected session");
     };
-    let session = sessions
-        .attach_valve_match_id(&session, "987654321", session.revision, unix_seconds())
-        .unwrap();
-    sessions
-        .transition_phase(
-            &session,
-            DotaSessionPhase::NeedsReview,
-            session.revision,
-            unix_seconds(),
-        )
-        .unwrap();
+    let stuck = DotaSessionRecord {
+        phase: DotaSessionPhase::NeedsReview,
+        valve_match_id: Some("987654321".to_owned()),
+        ..session
+    };
+    sessions.update(&stuck, stuck.revision, unix_now()).unwrap();
 }
 
 fn replacement_record_context(
@@ -10005,14 +9929,14 @@ fn replacement_record_context(
 #[tokio::test]
 async fn null_override_allows_manual_record_after_failed_lobby_creation() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     DotaSessionRepository::new(fixture.database.path())
         .claim_session(
             GUILD,
             pending.pending_match_id,
             "failed-create-bot",
             json!({"manual_record_override": null, "create_requested_at": 100}),
-            unix_seconds(),
+            unix_now(),
         )
         .unwrap();
     PendingMatchRepository::new(fixture.database.path())
@@ -10056,7 +9980,7 @@ async fn manual_replacement_recovers_committed_core_without_valve_id_once() {
 
 async fn assert_manual_replacement_retry(fail_after_core: bool) {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     claim_stuck_replacement_session(&fixture, &pending);
     BettingServiceRepository::new(fixture.database.path())
         .place_bet_atomic(PlaceBetRequest {
@@ -10065,7 +9989,7 @@ async fn assert_manual_replacement_retry(fail_after_core: bool) {
             discord_id: pending.state.radiant_team_ids[0],
             team: BettingTeam::Radiant,
             amount: 1,
-            bet_time: unix_seconds(),
+            bet_time: unix_now(),
             leverage: 1,
             max_debt: 1_000,
             is_blind: false,
@@ -10221,7 +10145,7 @@ async fn assert_manual_replacement_retry(fail_after_core: bool) {
 #[tokio::test]
 async fn manual_replacement_requires_admin_and_numeric_id_before_mutation() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     claim_stuck_replacement_session(&fixture, &pending);
     let sessions = DotaSessionRepository::new(fixture.database.path());
     let original = sessions
@@ -10294,7 +10218,7 @@ async fn manual_replacement_requires_admin_and_numeric_id_before_mutation() {
 #[tokio::test]
 async fn record_pending_selector_is_admin_only_and_scoped_to_the_current_guild() {
     let fixture = MatchRuntimeFixture::new();
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     let other = PendingMatchRepository::new(fixture.database.path())
         .create_pending_match(GUILD, &pending.state)
         .unwrap();
@@ -10372,7 +10296,7 @@ fn hype_match_id(posts: bool) -> i64 {
 }
 
 fn hype_pending(fixture: &MatchRuntimeFixture) -> PendingMatchRecord {
-    let pending = fixture.pending(unix_seconds() + 120);
+    let pending = fixture.pending(unix_now() + 120);
     PendingMatchRepository::new(fixture.database.path())
         .mutate_pending_match(GUILD, pending.pending_match_id, |state| {
             state.thread_shuffle_thread_id = Some(555)
@@ -10492,7 +10416,10 @@ async fn post_game_message_is_posted_once_in_the_main_channel_without_pings() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, 77_001, "main channel, not the match thread");
     assert_eq!(sent[0].1.response.content, "Player5 threw. Rematch.");
-    assert_eq!(sent[0].1.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        sent[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     let requests = ai.requests();
     assert_eq!(requests.len(), 1);
     let prompt = &requests[0].messages[1].content;
@@ -10538,7 +10465,10 @@ async fn post_game_message_falls_back_to_a_prewritten_line() {
         !line.is_empty() && !line.contains('{') && !line.contains("<@"),
         "{line}"
     );
-    assert_eq!(sent[0].1.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        sent[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
 }
 
 #[tokio::test]

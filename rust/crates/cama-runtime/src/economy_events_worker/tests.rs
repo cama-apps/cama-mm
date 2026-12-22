@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use cama_db::economy_event_repository::EconomyEventRepository;
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
+use cama_domain::clock::Clock;
 use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -30,7 +31,7 @@ impl FixedWorkerClock {
     }
 }
 
-impl EconomyEventsClock for FixedWorkerClock {
+impl Clock for FixedWorkerClock {
     fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
@@ -177,7 +178,7 @@ fn worker(
     guilds: Vec<i64>,
     destinations: Vec<GambaDestination>,
     announcements: Arc<dyn EconomyEventAnnouncementPort>,
-    clock: Arc<dyn EconomyEventsClock>,
+    clock: SharedClock,
 ) -> EconomyEventsWorker {
     EconomyEventsWorker::with_clock(
         path,
@@ -196,7 +197,9 @@ fn worker_context() -> (watch::Sender<bool>, WorkerContext) {
 
 #[test]
 fn dota_seed_reservation_and_abort_preserve_stock_with_partial_daily_records() {
-    use cama_db::dota_bet_seed_repository::{BettingMode, DotaBetSeedRepository, FirstGameLobby};
+    use cama_db::betting_service_repository::BettingServiceRepository;
+    use cama_db::dota_bet_seed_repository::{BettingMode, DotaBetSeedRepository};
+    use cama_domain::dota_lobby::LobbyKind;
 
     let fixture = Fixture::migrated();
     // Exercise both funding sources and each recoverable form of the daily award.
@@ -222,7 +225,7 @@ fn dota_seed_reservation_and_abort_preserve_stock_with_partial_daily_records() {
         let before = sheet();
         let seeds = DotaBetSeedRepository::new(&fixture.path);
         let claimed = seeds
-            .claim_first_game_pool(Some(guild), FirstGameLobby::Open, "2026-07-18", guild)
+            .claim_first_game_pool(Some(guild), LobbyKind::Open, "2026-07-18", guild)
             .unwrap();
         assert_eq!(claimed, 20);
         assert_eq!(sheet().monetary_stock, before.monetary_stock);
@@ -251,7 +254,9 @@ fn dota_seed_reservation_and_abort_preserve_stock_with_partial_daily_records() {
         );
         assert_eq!(pending.wager_escrow, if queued > 0 { 90 } else { 50 });
         assert_eq!(pending.monetary_stock, before.monetary_stock);
-        seeds.abort_seed_atomic(Some(guild), guild).unwrap();
+        BettingServiceRepository::new(&fixture.path)
+            .abort_pending_match_atomic(Some(guild), guild, &[])
+            .unwrap();
         assert_eq!(sheet().monetary_stock, before.monetary_stock);
         assert_eq!(sheet().wager_escrow, 0);
     }

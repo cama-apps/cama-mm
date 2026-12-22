@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::LedgerContext;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use thiserror::Error;
@@ -38,28 +39,6 @@ impl ManaProtectionRepository {
 
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
-    }
-
-    pub fn reconcile_guardian(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        since_timestamp: i64,
-        mana_date: &str,
-        now: i64,
-    ) -> Result<i64, ManaProtectionRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let refunded = reconcile_one(
-            &transaction,
-            discord_id,
-            guild_id.unwrap_or_default(),
-            since_timestamp,
-            mana_date,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(refunded)
     }
 
     /// Reconcile an ordered batch under one write lock. Each recipient is
@@ -237,24 +216,18 @@ fn credit_retro_event(
         "pool_key": pool_key,
     })
     .to_string();
-    set_ledger_context(
-        connection,
-        "mana_protection",
-        "hostile_loss_event",
-        event.event_id,
-        "retroactive guardian reimbursement",
-        &metadata,
-    )?;
-    let update = connection.execute(
-        "UPDATE players
+    let changed = LedgerContext::new("mana_protection", "retroactive guardian reimbursement")
+        .related("hostile_loss_event", event.event_id)
+        .metadata(&metadata)
+        .during(connection, || {
+            connection.execute(
+                "UPDATE players
          SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
              updated_at = CURRENT_TIMESTAMP
          WHERE discord_id = ?2 AND guild_id = ?3",
-        params![amount, discord_id, guild_id],
-    );
-    let clear = connection.execute("DELETE FROM economy_ledger_context", []);
-    let changed = update?;
-    clear?;
+                params![amount, discord_id, guild_id],
+            )
+        })?;
     if changed != 1 {
         return Err(ManaProtectionRepositoryError::PlayerNotFound(discord_id));
     }
@@ -285,30 +258,6 @@ fn credit_retro_event(
     // Retroactive reconciliation is intentionally represented in the
     // normalized protection table; Python does not rewrite the hostile row's
     // original `protection_details` JSON.
-    Ok(())
-}
-
-fn set_ledger_context(
-    connection: &Connection,
-    source: &str,
-    related_type: &str,
-    related_id: i64,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, ?1, NULL, ?2, ?3, ?4, ?5)",
-        params![
-            source,
-            related_type,
-            related_id.to_string(),
-            reason,
-            metadata
-        ],
-    )?;
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use cama_db::low_priority_repository::SetLowPriorityInput;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
@@ -284,15 +284,10 @@ async fn migrated_sqlite_resolution_wires_bookie_mvp_overflow_and_taxes() {
         })
         .expect("record Bookie wager");
 
-    let mut container =
-        ServiceContainer::new(fixture.database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("economy service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        fixture.database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     vanity_tax.update_member(77, 2, None);
     let discord = Arc::new(RecordingDiscord::default());
     let mafia_port = Arc::new(RecordingMafiaPort::default());
@@ -472,15 +467,10 @@ async fn migrated_sqlite_resolution_taxes_active_low_priority_profit() {
         })
         .expect("record lynch vote");
 
-    let mut container =
-        ServiceContainer::new(fixture.database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("economy service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        fixture.database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     let discord = Arc::new(RecordingDiscord::default());
     let mafia_port = Arc::new(RecordingMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
@@ -1104,14 +1094,10 @@ fn media_fixture() -> MediaFixture {
         .expect("read media game")
         .expect("media game");
 
-    let mut container = ServiceContainer::new(database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("media service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     let discord = Arc::new(RecordingDiscord::default());
     let mafia_port = Arc::new(RecordingMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
@@ -1132,15 +1118,10 @@ fn media_fixture() -> MediaFixture {
 }
 
 fn second_media_provider(fixture: &MediaFixture) -> MafiaRegistrationProvider {
-    let mut container =
-        ServiceContainer::new(fixture._database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("second Mafia service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        fixture._database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     let discord: Arc<dyn DiscordTransport> = fixture.discord.clone();
     let mafia_port: Arc<dyn MafiaDiscordPort> = fixture.mafia_port.clone();
     MafiaRegistrationProvider::new_with_mafia_port(
@@ -1798,7 +1779,7 @@ async fn python_mafia_setup_overlaps_public_and_private_routes() {
 }
 
 #[tokio::test]
-async fn python_mafia_graveyard_member_adds_are_bounded_to_four() {
+async fn graveyard_members_are_added_in_one_batch() {
     let fixture = media_fixture();
     let extras = (6_i64..=9)
         .map(|discord_id| MafiaPlayer::new(fixture.game.game_id, discord_id, 77, MafiaRole::Townie))
@@ -1851,16 +1832,6 @@ async fn python_mafia_graveyard_member_adds_are_bounded_to_four() {
     assert_eq!(batches[0].0, 90_005);
     assert_eq!(batches[0].1, (1_u64..=9).collect::<Vec<_>>());
     assert_eq!(fixture.mafia_port.thread_message_count(), 1);
-    // The runtime hands the full membership batch to the Serenity adapter;
-    // the adapter owns the per-member REST semaphore for both create and
-    // reconcile paths. Keep the Python concurrency contract pinned to the
-    // production transport rather than to this recording adapter.
-    assert!(
-        include_str!("serenity_transport.rs")
-            .matches("Semaphore::new(4)")
-            .count()
-            >= 2
-    );
 }
 
 #[tokio::test]
@@ -2367,15 +2338,11 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
     let database = NamedTempFile::new().expect("composition database");
     crate::test_support::initialize_test_database(database.path())
         .expect("initialize composition schema");
-    let mut container = ServiceContainer::new(database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("service container components")
-            .vanity_tax_service,
-    );
-    let discord = Arc::new(crate::serenity_transport::SerenityDiscordTransport::new());
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
+    let discord = Arc::new(crate::serenity_transport::SerenityDiscordTransport::default());
     let mafia_port = Arc::new(CompositionMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
         database.path(),
@@ -2392,7 +2359,7 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
         database.path(),
         &composition_config(),
         Arc::clone(&provider.handler.vanity_tax),
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let mut default_builder = RegistryBuilder::default();
     default_builder

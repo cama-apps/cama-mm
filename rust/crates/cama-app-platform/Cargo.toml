@@ -17,7 +17,12 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+cama-db = { path = "../cama-db", default-features = false, features = ["test-support"] }
 tempfile.workspace = true
+
+[features]
+# Exposes the copy pools and their widest lines to other crates' fit checks.
+test-support = []
 
 [lints]
 workspace = true

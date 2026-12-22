@@ -1,683 +1,29 @@
-//! Deterministic reminder orchestration shared by tests and the Rust runtime.
+//! Pending reminder DMs.
 //!
-//! This module owns the policy exercised by `tests/test_reminders.py`: typed
-//! preferences, one-shot lobby subscriptions, task replacement/cancellation,
-//! restart recovery, and generation-fenced dig reconciliation. Clocks,
-//! persistence, timers, and Discord remain explicit ports; the production
-//! runtime supplies the existing-schema SQLite adapter and async delivery.
+//! [`ReminderService`] holds at most one pending DM for each player, guild and
+//! kind, always rebuilt from the stored cooldown it waits on. Callers only say
+//! which reminder may have changed. The runtime owns the timers and the
+//! delivery, and calls this service from the blocking pool.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
-use std::fmt;
-use std::str::FromStr;
-#[cfg(test)]
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
 
-pub use cama_domain::dota_lobby::LOWSKILL_RATING_CUTOFF;
-use cama_domain::game_date::{GAME_DAY_SECONDS, next_game_day_start_ts};
+pub use cama_db::notifications::{ReminderKind, ReminderPreferences};
+use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::{GuildId, UserId};
 
-pub const TRIVIA_COOLDOWN_SECONDS: i64 = 21_600;
+use crate::reminder_sqlite::{ReminderStoreError, SqliteReminderStore};
+use crate::wheel::next_wheel_reset_at;
 
-pub const WHEEL_REMINDER_MESSAGE: &str =
-    "Your wheel cooldown has expired! You can `/gamba` again now.";
-pub const TRIVIA_REMINDER_MESSAGE: &str =
+const WHEEL_REMINDER_MESSAGE: &str = "Your wheel cooldown has expired! You can `/gamba` again now.";
+const TRIVIA_REMINDER_MESSAGE: &str =
     "Your trivia cooldown has expired! You can `/trivia` again now.";
-pub const DIG_REMINDER_MESSAGE: &str =
+const DIG_REMINDER_MESSAGE: &str =
     "Your free dig cooldown has expired! You can `/dig go` again now.";
 
-fn next_wheel_reset_at(last_spin: i64) -> i64 {
-    next_game_day_start_ts(last_spin).unwrap_or_else(|_| last_spin.saturating_add(GAME_DAY_SECONDS))
-}
-
+/// Identifies one armed reminder, so the timer of a replaced or cancelled one
+/// cannot deliver anything.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReminderCooldowns {
-    pub trivia_seconds: i64,
-}
-
-impl Default for ReminderCooldowns {
-    fn default() -> Self {
-        Self {
-            trivia_seconds: TRIVIA_COOLDOWN_SECONDS,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct UserId(i64);
-
-impl UserId {
-    #[must_use]
-    pub const fn new(value: i64) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn value(self) -> i64 {
-        self.0
-    }
-}
-
-pub use cama_domain::guild::GuildId;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum ReminderKind {
-    Wheel,
-    Trivia,
-    Betting,
-    Dig,
-    Lobby,
-    Pet,
-}
-
-impl ReminderKind {
-    pub const ALL: [Self; 6] = [
-        Self::Wheel,
-        Self::Trivia,
-        Self::Betting,
-        Self::Dig,
-        Self::Lobby,
-        Self::Pet,
-    ];
-
-    const fn index(self) -> usize {
-        match self {
-            Self::Wheel => 0,
-            Self::Trivia => 1,
-            Self::Betting => 2,
-            Self::Dig => 3,
-            Self::Lobby => 4,
-            Self::Pet => 5,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Wheel => "wheel",
-            Self::Trivia => "trivia",
-            Self::Betting => "betting",
-            Self::Dig => "dig",
-            Self::Lobby => "lobby",
-            Self::Pet => "pet",
-        }
-    }
-
-    #[must_use]
-    pub const fn is_event_driven(self) -> bool {
-        matches!(self, Self::Lobby | Self::Betting)
-    }
-}
-
-impl fmt::Display for ReminderKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InvalidReminderKind(String);
-
-impl InvalidReminderKind {
-    #[must_use]
-    pub fn value(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for InvalidReminderKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "invalid reminder type: {:?}", self.0)
-    }
-}
-
-impl Error for InvalidReminderKind {}
-
-impl FromStr for ReminderKind {
-    type Err = InvalidReminderKind;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "wheel" => Ok(Self::Wheel),
-            "trivia" => Ok(Self::Trivia),
-            "betting" => Ok(Self::Betting),
-            "dig" => Ok(Self::Dig),
-            "lobby" => Ok(Self::Lobby),
-            "pet" => Ok(Self::Pet),
-            invalid => Err(InvalidReminderKind(invalid.to_owned())),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReminderPreferences {
-    enabled: [bool; 6],
-}
-
-impl ReminderPreferences {
-    #[must_use]
-    pub const fn enabled(self, kind: ReminderKind) -> bool {
-        self.enabled[kind.index()]
-    }
-
-    pub fn set(&mut self, kind: ReminderKind, enabled: bool) {
-        self.enabled[kind.index()] = enabled;
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LobbyKind {
-    #[default]
-    Open,
-    LowSkill,
-}
-
-impl LobbyKind {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Open => "🍽️ All You Can Feed",
-            Self::LowSkill => "🧀 Whine & Cheese",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlayerRating {
-    pub user_id: UserId,
-    pub glicko_rating: Option<f64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReminderTimestamps {
-    pub last_wheel_spin: Option<i64>,
-    pub last_trivia_session: Option<i64>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PetWarning {
-    pub warning_at: i64,
-    pub pet_name: String,
-}
-
-impl ReminderTimestamps {
-    const fn anchor(self, kind: ReminderKind) -> Option<i64> {
-        match kind {
-            ReminderKind::Wheel => self.last_wheel_spin,
-            ReminderKind::Trivia => self.last_trivia_session,
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PortError {
-    operation: &'static str,
-    message: String,
-}
-
-impl PortError {
-    #[must_use]
-    pub fn new(operation: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            operation,
-            message: message.into(),
-        }
-    }
-
-    #[must_use]
-    pub const fn operation(&self) -> &'static str {
-        self.operation
-    }
-
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-impl fmt::Display for PortError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} failed: {}", self.operation, self.message)
-    }
-}
-
-impl Error for PortError {}
-
-/// Persistence boundary. A SQLite adapter must make `claim_lobby_target_subscribers`
-/// one atomic read/delete transaction (the Python adapter uses `BEGIN IMMEDIATE`).
-pub trait ReminderStore {
-    fn get_preferences(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-    ) -> Result<ReminderPreferences, PortError>;
-
-    fn set_preference(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        kind: ReminderKind,
-        enabled: bool,
-    ) -> Result<(), PortError>;
-
-    fn get_enabled_users_for_type(
-        &self,
-        guild_id: GuildId,
-        kind: ReminderKind,
-    ) -> Result<Vec<UserId>, PortError>;
-
-    fn get_enabled_users_by_type_bulk(
-        &self,
-        guild_id: GuildId,
-        kinds: &[ReminderKind],
-    ) -> Result<BTreeMap<ReminderKind, Vec<UserId>>, PortError>;
-
-    fn add_lobby_target_subscription(
-        &self,
-        subscriber_id: UserId,
-        target_id: UserId,
-        guild_id: GuildId,
-        created_at_ns: i64,
-    ) -> Result<bool, PortError>;
-
-    fn has_lobby_target_subscription(
-        &self,
-        subscriber_id: UserId,
-        target_id: UserId,
-        guild_id: GuildId,
-    ) -> Result<bool, PortError>;
-
-    fn claim_lobby_target_subscribers(
-        &self,
-        target_id: UserId,
-        guild_id: GuildId,
-        created_at_cutoff_ns: i64,
-    ) -> Result<Vec<UserId>, PortError>;
-
-    fn get_player_ratings(
-        &self,
-        user_ids: &[UserId],
-        guild_id: GuildId,
-    ) -> Result<Vec<PlayerRating>, PortError>;
-
-    fn get_reminder_timestamps_bulk(
-        &self,
-        user_ids: &[UserId],
-        guild_id: GuildId,
-    ) -> Result<BTreeMap<UserId, ReminderTimestamps>, PortError>;
-
-    fn get_free_dig_ready_at(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        now: i64,
-    ) -> Result<Option<i64>, PortError>;
-
-    /// A missing map entry is distinct from an entry whose value is `None`:
-    /// missing means the snapshot omitted that subscriber, while `None` means
-    /// the subscriber is already ready and any stale task must be cancelled.
-    fn get_free_dig_ready_times_bulk(
-        &self,
-        user_ids: &[UserId],
-        guild_id: GuildId,
-        now: i64,
-    ) -> Result<BTreeMap<UserId, Option<i64>>, PortError>;
-
-    fn get_pet_warning(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        now: i64,
-    ) -> Result<Option<PetWarning>, PortError>;
-}
-
-pub trait ReminderClock {
-    fn now_seconds(&self) -> i64;
-    fn now_nanoseconds(&self) -> i64;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemReminderClock;
-
-impl ReminderClock for SystemReminderClock {
-    fn now_seconds(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-            .unwrap_or_default()
-    }
-
-    fn now_nanoseconds(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-            .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone, Default)]
-pub struct InMemoryReminderStore {
-    state: Arc<Mutex<InMemoryReminderState>>,
-}
-
-#[derive(Default)]
-#[cfg(test)]
-struct InMemoryReminderState {
-    preferences: BTreeMap<(UserId, GuildId), ReminderPreferences>,
-    lobby_targets: BTreeMap<(GuildId, UserId, UserId), i64>,
-    ratings: BTreeMap<(GuildId, UserId), Option<f64>>,
-    timestamps: BTreeMap<(GuildId, UserId), ReminderTimestamps>,
-    dig_ready_times: BTreeMap<(GuildId, UserId), Option<i64>>,
-    pet_warnings: BTreeMap<(GuildId, UserId), PetWarning>,
-    failed_bulk_preference_guilds: BTreeSet<GuildId>,
-}
-
-#[cfg(test)]
-impl InMemoryReminderStore {
-    fn lock_state(&self) -> Result<MutexGuard<'_, InMemoryReminderState>, PortError> {
-        self.state
-            .lock()
-            .map_err(|_| PortError::new("in_memory_reminder_store", "state lock poisoned"))
-    }
-
-    pub fn seed_reminder_timestamps(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        timestamps: ReminderTimestamps,
-    ) -> Result<(), PortError> {
-        self.lock_state()?
-            .timestamps
-            .insert((guild_id, user_id), timestamps);
-        Ok(())
-    }
-
-    pub fn seed_dig_ready_at(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        ready_at: Option<i64>,
-    ) -> Result<(), PortError> {
-        self.lock_state()?
-            .dig_ready_times
-            .insert((guild_id, user_id), ready_at);
-        Ok(())
-    }
-
-    pub fn omit_dig_ready_at(&self, user_id: UserId, guild_id: GuildId) -> Result<(), PortError> {
-        self.lock_state()?
-            .dig_ready_times
-            .remove(&(guild_id, user_id));
-        Ok(())
-    }
-
-    pub fn seed_pet_warning(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        warning: PetWarning,
-    ) -> Result<(), PortError> {
-        self.lock_state()?
-            .pet_warnings
-            .insert((guild_id, user_id), warning);
-        Ok(())
-    }
-
-    /// Deterministic adapter failpoint used to prove recovery isolates guilds
-    /// and retries the failed guild on a later invocation.
-    pub fn set_bulk_preference_failure(
-        &self,
-        guild_id: GuildId,
-        should_fail: bool,
-    ) -> Result<(), PortError> {
-        let mut state = self.lock_state()?;
-        if should_fail {
-            state.failed_bulk_preference_guilds.insert(guild_id);
-        } else {
-            state.failed_bulk_preference_guilds.remove(&guild_id);
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl ReminderStore for InMemoryReminderStore {
-    fn get_preferences(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-    ) -> Result<ReminderPreferences, PortError> {
-        Ok(self
-            .lock_state()?
-            .preferences
-            .get(&(user_id, guild_id))
-            .copied()
-            .unwrap_or_default())
-    }
-
-    fn set_preference(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        kind: ReminderKind,
-        enabled: bool,
-    ) -> Result<(), PortError> {
-        let mut state = self.lock_state()?;
-        state
-            .preferences
-            .entry((user_id, guild_id))
-            .or_default()
-            .set(kind, enabled);
-        Ok(())
-    }
-
-    fn get_enabled_users_for_type(
-        &self,
-        guild_id: GuildId,
-        kind: ReminderKind,
-    ) -> Result<Vec<UserId>, PortError> {
-        Ok(self
-            .lock_state()?
-            .preferences
-            .iter()
-            .filter_map(|(&(user_id, stored_guild_id), preferences)| {
-                (stored_guild_id == guild_id && preferences.enabled(kind)).then_some(user_id)
-            })
-            .collect())
-    }
-
-    fn get_enabled_users_by_type_bulk(
-        &self,
-        guild_id: GuildId,
-        kinds: &[ReminderKind],
-    ) -> Result<BTreeMap<ReminderKind, Vec<UserId>>, PortError> {
-        let state = self.lock_state()?;
-        if state.failed_bulk_preference_guilds.contains(&guild_id) {
-            return Err(PortError::new(
-                "get_enabled_users_by_type_bulk",
-                format!("broken guild snapshot for {}", guild_id.value()),
-            ));
-        }
-
-        let unique_kinds: BTreeSet<_> = kinds.iter().copied().collect();
-        let mut subscribers: BTreeMap<_, Vec<_>> = unique_kinds
-            .iter()
-            .copied()
-            .map(|kind| (kind, Vec::new()))
-            .collect();
-        for (&(user_id, stored_guild_id), preferences) in &state.preferences {
-            if stored_guild_id != guild_id {
-                continue;
-            }
-            for kind in &unique_kinds {
-                if preferences.enabled(*kind) {
-                    subscribers.entry(*kind).or_default().push(user_id);
-                }
-            }
-        }
-        Ok(subscribers)
-    }
-
-    fn add_lobby_target_subscription(
-        &self,
-        subscriber_id: UserId,
-        target_id: UserId,
-        guild_id: GuildId,
-        created_at_ns: i64,
-    ) -> Result<bool, PortError> {
-        let mut state = self.lock_state()?;
-        let key = (guild_id, target_id, subscriber_id);
-        if state.lobby_targets.contains_key(&key) {
-            return Ok(false);
-        }
-        state.lobby_targets.insert(key, created_at_ns);
-        Ok(true)
-    }
-
-    fn has_lobby_target_subscription(
-        &self,
-        subscriber_id: UserId,
-        target_id: UserId,
-        guild_id: GuildId,
-    ) -> Result<bool, PortError> {
-        Ok(self
-            .lock_state()?
-            .lobby_targets
-            .contains_key(&(guild_id, target_id, subscriber_id)))
-    }
-
-    fn claim_lobby_target_subscribers(
-        &self,
-        target_id: UserId,
-        guild_id: GuildId,
-        created_at_cutoff_ns: i64,
-    ) -> Result<Vec<UserId>, PortError> {
-        let mut state = self.lock_state()?;
-        let mut claimed: Vec<_> = state
-            .lobby_targets
-            .iter()
-            .filter_map(
-                |(&(stored_guild_id, stored_target_id, subscriber_id), &created_at)| {
-                    (stored_guild_id == guild_id
-                        && stored_target_id == target_id
-                        && created_at <= created_at_cutoff_ns)
-                        .then_some((created_at, subscriber_id))
-                },
-            )
-            .collect();
-        claimed.sort_unstable();
-        state
-            .lobby_targets
-            .retain(|&(stored_guild_id, stored_target_id, _), created_at| {
-                stored_guild_id != guild_id
-                    || stored_target_id != target_id
-                    || *created_at > created_at_cutoff_ns
-            });
-        Ok(claimed
-            .into_iter()
-            .map(|(_, subscriber_id)| subscriber_id)
-            .collect())
-    }
-
-    fn get_player_ratings(
-        &self,
-        user_ids: &[UserId],
-        guild_id: GuildId,
-    ) -> Result<Vec<PlayerRating>, PortError> {
-        let state = self.lock_state()?;
-        Ok(user_ids
-            .iter()
-            .filter_map(|&user_id| {
-                state
-                    .ratings
-                    .get(&(guild_id, user_id))
-                    .copied()
-                    .map(|glicko_rating| PlayerRating {
-                        user_id,
-                        glicko_rating,
-                    })
-            })
-            .collect())
-    }
-
-    fn get_reminder_timestamps_bulk(
-        &self,
-        user_ids: &[UserId],
-        guild_id: GuildId,
-    ) -> Result<BTreeMap<UserId, ReminderTimestamps>, PortError> {
-        let state = self.lock_state()?;
-        Ok(user_ids
-            .iter()
-            .filter_map(|&user_id| {
-                state
-                    .timestamps
-                    .get(&(guild_id, user_id))
-                    .copied()
-                    .map(|timestamps| (user_id, timestamps))
-            })
-            .collect())
-    }
-
-    fn get_free_dig_ready_at(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        _now: i64,
-    ) -> Result<Option<i64>, PortError> {
-        Ok(self
-            .lock_state()?
-            .dig_ready_times
-            .get(&(guild_id, user_id))
-            .copied()
-            .flatten())
-    }
-
-    fn get_free_dig_ready_times_bulk(
-        &self,
-        user_ids: &[UserId],
-        guild_id: GuildId,
-        _now: i64,
-    ) -> Result<BTreeMap<UserId, Option<i64>>, PortError> {
-        let state = self.lock_state()?;
-        Ok(user_ids
-            .iter()
-            .filter_map(|&user_id| {
-                state
-                    .dig_ready_times
-                    .get(&(guild_id, user_id))
-                    .copied()
-                    .map(|ready_at| (user_id, ready_at))
-            })
-            .collect())
-    }
-
-    fn get_pet_warning(
-        &self,
-        user_id: UserId,
-        guild_id: GuildId,
-        _now: i64,
-    ) -> Result<Option<PetWarning>, PortError> {
-        Ok(self
-            .lock_state()?
-            .pet_warnings
-            .get(&(guild_id, user_id))
-            .cloned())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TaskId(u64);
-
-impl TaskId {
-    #[must_use]
-    pub const fn value(self) -> u64 {
-        self.0
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ReminderTaskKey {
@@ -700,122 +46,37 @@ impl ReminderTaskKey {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduledReminder {
     pub id: TaskId,
-    pub key: ReminderTaskKey,
     pub due_at: i64,
-    pub delay_seconds: i64,
     pub message: String,
 }
 
+/// One DM for several players.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReminderDelivery {
     pub recipients: Vec<UserId>,
     pub message: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DigReconcileTicket {
-    key: ReminderTaskKey,
-    reference_now: i64,
-    version: u64,
-}
-
-impl DigReconcileTicket {
-    #[must_use]
-    pub const fn key(self) -> ReminderTaskKey {
-        self.key
-    }
-
-    #[must_use]
-    pub const fn reference_now(self) -> i64 {
-        self.reference_now
-    }
-
-    #[must_use]
-    pub const fn version(self) -> u64 {
-        self.version
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DigReconcileOutcome {
-    IgnoredOlderReference,
-    Superseded,
-    Cancelled(Option<TaskId>),
-    Disabled(Option<TaskId>),
-    Scheduled(TaskId),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecoveryStage {
-    SubscriberSnapshot,
-    TimestampSnapshot,
-    DigReadySnapshot,
-    PetWarningSnapshot,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecoveryFailure {
-    pub guild_id: GuildId,
-    pub stage: RecoveryStage,
-    pub error: PortError,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RecoveryReport {
-    pub scheduled: Vec<TaskId>,
-    pub cancelled: Vec<TaskId>,
-    pub omitted_dig_subscribers: Vec<(UserId, GuildId)>,
-    pub failures: Vec<RecoveryFailure>,
-}
-
-pub struct ReminderService<S, C> {
-    store: S,
-    clock: C,
+pub struct ReminderService {
+    store: SqliteReminderStore,
+    trivia_cooldown_seconds: i64,
     tasks: BTreeMap<ReminderTaskKey, ScheduledReminder>,
-    next_task_id: u64,
-    dig_reconcile_versions: BTreeMap<ReminderTaskKey, u64>,
-    dig_reference_times: BTreeMap<ReminderTaskKey, i64>,
-    next_dig_reconcile_version: u64,
-    cooldowns: ReminderCooldowns,
+    last_task_id: u64,
 }
 
-impl<S, C> ReminderService<S, C>
-where
-    S: ReminderStore,
-    C: ReminderClock,
-{
+impl ReminderService {
     #[must_use]
-    pub fn new(store: S, clock: C) -> Self {
+    pub const fn new(store: SqliteReminderStore, trivia_cooldown_seconds: i64) -> Self {
         Self {
             store,
-            clock,
+            trivia_cooldown_seconds,
             tasks: BTreeMap::new(),
-            next_task_id: 0,
-            dig_reconcile_versions: BTreeMap::new(),
-            dig_reference_times: BTreeMap::new(),
-            next_dig_reconcile_version: 0,
-            cooldowns: ReminderCooldowns::default(),
+            last_task_id: 0,
         }
     }
 
     #[must_use]
-    pub const fn with_cooldowns(mut self, cooldowns: ReminderCooldowns) -> Self {
-        self.cooldowns = cooldowns;
-        self
-    }
-
-    #[must_use]
-    pub const fn store(&self) -> &S {
-        &self.store
-    }
-
-    #[must_use]
-    pub const fn clock(&self) -> &C {
-        &self.clock
-    }
-
-    #[must_use]
-    pub fn tasks(&self) -> &BTreeMap<ReminderTaskKey, ScheduledReminder> {
+    pub const fn tasks(&self) -> &BTreeMap<ReminderTaskKey, ScheduledReminder> {
         &self.tasks
     }
 
@@ -824,639 +85,230 @@ where
         self.tasks.get(&key)
     }
 
-    pub fn get_preferences(
+    pub fn preferences(
         &self,
         user_id: UserId,
-        guild_id: Option<GuildId>,
-    ) -> Result<ReminderPreferences, PortError> {
-        self.store
-            .get_preferences(user_id, GuildId::normalize(guild_id))
+        guild_id: GuildId,
+    ) -> Result<ReminderPreferences, ReminderStoreError> {
+        self.store.preferences(user_id, guild_id)
     }
 
-    pub fn set_preference(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        kind: ReminderKind,
-        enabled: bool,
-    ) -> Result<bool, PortError> {
-        let guild_id = GuildId::normalize(guild_id);
-        self.store
-            .set_preference(user_id, guild_id, kind, enabled)?;
+    /// Flip one reminder and return whether it is now on. Switching it off
+    /// drops its pending DM; switching it on leaves arming to [`Self::rearm`].
+    pub fn toggle_preference(&mut self, key: ReminderTaskKey) -> Result<bool, ReminderStoreError> {
+        let enabled = !self.enabled(key)?;
+        self.store.set_preference(key, enabled)?;
         if !enabled {
-            self.cancel_task(ReminderTaskKey::new(user_id, guild_id, kind));
+            self.tasks.remove(&key);
         }
         Ok(enabled)
     }
 
-    pub fn toggle_preference(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        kind: ReminderKind,
-    ) -> Result<bool, PortError> {
-        let guild_id = GuildId::normalize(guild_id);
-        let enabled = !self.store.get_preferences(user_id, guild_id)?.enabled(kind);
-        self.set_preference(user_id, Some(guild_id), kind, enabled)
-    }
-
-    #[cfg(test)]
-    fn schedule_dig_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        ready_at: i64,
-        preference_enabled: Option<bool>,
-    ) -> Result<Option<TaskId>, PortError> {
-        self.schedule_cooldown(
-            user_id,
-            guild_id,
-            ReminderKind::Dig,
-            ready_at,
-            preference_enabled,
-        )
-    }
-
-    pub fn prepare_betting_delivery(
-        &self,
-        guild_id: Option<GuildId>,
-        bet_lock_until: i64,
-        pending_match_id: Option<i64>,
-        lobby_kind: Option<LobbyKind>,
-    ) -> Result<Option<ReminderDelivery>, PortError> {
-        let subscribers = self
-            .store
-            .get_enabled_users_for_type(GuildId::normalize(guild_id), ReminderKind::Betting)?;
-        if subscribers.is_empty() {
-            return Ok(None);
+    /// Rebuild one reminder from its stored cooldown, or drop it if the player
+    /// has it switched off.
+    pub fn rearm(&mut self, key: ReminderTaskKey, now: i64) -> Result<(), ReminderStoreError> {
+        if self.enabled(key)? {
+            return self.arm(key.guild_id, key.kind, &[key.user_id], now);
         }
+        self.tasks.remove(&key);
+        Ok(())
+    }
 
-        let minutes = bet_lock_until
-            .saturating_sub(self.clock.now_seconds())
-            .max(0)
-            / 60;
-        let mut match_description = lobby_kind.map_or_else(
-            || "match".to_owned(),
-            |kind| format!("{} match", kind.label()),
-        );
-        if let Some(match_id) = pending_match_id {
-            match_description.push_str(&format!(" (Match #{match_id})"));
+    /// Rebuild every reminder of `guild_ids` after a restart. A failed read is
+    /// returned and skips only what it covered: one kind in one guild, or one
+    /// player's pet.
+    pub fn reschedule_all(
+        &mut self,
+        guild_ids: &[GuildId],
+        now: i64,
+    ) -> Vec<(GuildId, ReminderStoreError)> {
+        let mut failures = Vec::new();
+        for &guild_id in guild_ids {
+            for kind in [
+                ReminderKind::Wheel,
+                ReminderKind::Trivia,
+                ReminderKind::Dig,
+                ReminderKind::Pet,
+            ] {
+                let subscribers = match self.store.enabled_users(guild_id, kind) {
+                    Ok(subscribers) => subscribers,
+                    Err(error) => {
+                        failures.push((guild_id, error));
+                        continue;
+                    }
+                };
+                self.tasks.retain(|key, _| {
+                    key.guild_id != guild_id
+                        || key.kind != kind
+                        || subscribers.contains(&key.user_id)
+                });
+                // Pets are read one by one, so a bad row costs only its owner.
+                let batch = if kind == ReminderKind::Pet {
+                    1
+                } else {
+                    usize::MAX
+                };
+                for users in subscribers.chunks(batch) {
+                    if let Err(error) = self.arm(guild_id, kind, users, now) {
+                        failures.push((guild_id, error));
+                    }
+                }
+            }
         }
-        let message = format!(
-            "A new {match_description} has been shuffled! Betting is open for ~{minutes} more minutes. Use `/bet` now!"
-        );
-        Ok(Some(ReminderDelivery {
-            recipients: subscribers,
-            message,
-        }))
+        failures
     }
 
-    pub fn schedule_wheel_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        ready_at: i64,
-        preference_enabled: Option<bool>,
-    ) -> Result<Option<TaskId>, PortError> {
-        self.schedule_cooldown(
-            user_id,
-            guild_id,
-            ReminderKind::Wheel,
-            ready_at,
-            preference_enabled,
-        )
-    }
-
-    pub fn schedule_trivia_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        ready_at: i64,
-        preference_enabled: Option<bool>,
-    ) -> Result<Option<TaskId>, PortError> {
-        self.schedule_cooldown(
-            user_id,
-            guild_id,
-            ReminderKind::Trivia,
-            ready_at,
-            preference_enabled,
-        )
-    }
-
-    pub fn schedule_pet_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        warning_at: i64,
-        pet_name: &str,
-        preference_enabled: Option<bool>,
-    ) -> Result<Option<TaskId>, PortError> {
-        let guild_id = GuildId::normalize(guild_id);
-        let key = ReminderTaskKey::new(user_id, guild_id, ReminderKind::Pet);
-        let enabled = match preference_enabled {
-            Some(enabled) => enabled,
-            None => self
-                .store
-                .get_preferences(user_id, guild_id)?
-                .enabled(ReminderKind::Pet),
-        };
-        if !enabled || warning_at <= self.clock.now_seconds() {
-            self.cancel_task(key);
-            return Ok(None);
-        }
-        let message = format!(
-            "🦙 **{pet_name}** is getting hungry! Check `/pet status` and feed it before it starves."
-        );
-        Ok(Some(self.register_task(key, warning_at, &message)))
-    }
-
-    pub fn cancel_pet_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-    ) -> Option<TaskId> {
-        self.cancel_task(ReminderTaskKey::new(
-            user_id,
-            GuildId::normalize(guild_id),
-            ReminderKind::Pet,
-        ))
-    }
-
-    /// Remove one scheduled generation if it is still current. Async runtimes
-    /// call this after their wall-clock sleep and only then attempt the DM, so
-    /// a replacement or cancellation can never deliver a stale reminder.
+    /// Take a reminder for delivery once its timer has run, unless it was
+    /// replaced or cancelled in the meantime.
     pub fn claim_task(
         &mut self,
         key: ReminderTaskKey,
         task_id: TaskId,
     ) -> Option<ScheduledReminder> {
-        if self.tasks.get(&key).map(|task| task.id) != Some(task_id) {
+        if self.task(key)?.id != task_id {
             return None;
         }
         self.tasks.remove(&key)
     }
 
-    /// Move pending generations after a durable account transfer. Keep the
-    /// original deadlines, including timers that became due during the move.
+    /// Move pending reminders to the account that replaced `old`, keeping
+    /// their deadlines even if one passed during the move. Returns every key
+    /// whose reminder changed.
     pub fn transfer_pending_tasks(&mut self, old: UserId, new: UserId) -> Vec<ReminderTaskKey> {
-        let old_keys: Vec<_> = self
+        let moved: Vec<_> = self
             .tasks
-            .keys()
-            .filter(|key| key.user_id == old)
-            .copied()
+            .extract_if(.., |key, _| key.user_id == old)
             .collect();
-        let mut changed = Vec::with_capacity(old_keys.len() * 2);
-        for key in old_keys {
-            let task = self.tasks.remove(&key).expect("collected pending task");
-            changed.push(key);
+        let mut changed = Vec::with_capacity(moved.len() * 2);
+        for (key, task) in moved {
             let replacement = ReminderTaskKey {
                 user_id: new,
                 ..key
             };
-            // READY recovery may already have armed the replacement using its
-            // newly transferred persistent cooldown anchor.
+            // Startup recovery may already have armed the replacement from its
+            // transferred cooldown.
             if !self.tasks.contains_key(&replacement) {
-                self.register_task(replacement, task.due_at, &task.message);
+                self.register_task(replacement, task.due_at, task.message);
             }
-            changed.push(replacement);
+            changed.extend([key, replacement]);
         }
-        self.dig_reconcile_versions
-            .retain(|key, _| key.user_id != old);
-        self.dig_reference_times.retain(|key, _| key.user_id != old);
         changed
     }
 
-    pub fn cancel_dig_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-    ) -> Option<TaskId> {
-        self.cancel_task(ReminderTaskKey::new(
-            user_id,
-            GuildId::normalize(guild_id),
-            ReminderKind::Dig,
-        ))
-    }
-
-    /// Reserve a generation for a dig read. An older recovery reference is
-    /// rejected before I/O; only the newest generation may commit task state.
-    pub fn begin_dig_reconcile(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        reference_now: i64,
-    ) -> Option<DigReconcileTicket> {
-        let key = ReminderTaskKey::new(user_id, GuildId::normalize(guild_id), ReminderKind::Dig);
-        if self
-            .dig_reference_times
-            .get(&key)
-            .is_some_and(|latest| reference_now < *latest)
-        {
-            return None;
-        }
-
-        self.next_dig_reconcile_version = self.next_dig_reconcile_version.saturating_add(1);
-        let version = self.next_dig_reconcile_version;
-        self.dig_reconcile_versions.insert(key, version);
-        self.dig_reference_times.insert(key, reference_now);
-        Some(DigReconcileTicket {
-            key,
-            reference_now,
-            version,
+    /// The DM for everyone who asked to hear when a match opens for betting.
+    pub fn betting_delivery(
+        &self,
+        guild_id: GuildId,
+        lobby: LobbyKind,
+        pending_match_id: i64,
+        bet_lock_until: i64,
+        now: i64,
+    ) -> Result<ReminderDelivery, ReminderStoreError> {
+        let minutes = bet_lock_until.saturating_sub(now).max(0) / 60;
+        Ok(ReminderDelivery {
+            recipients: self.store.enabled_users(guild_id, ReminderKind::Betting)?,
+            message: format!(
+                "A new {} match (Match #{pending_match_id}) has been shuffled! Betting is open for ~{minutes} more minutes. Use `/bet` now!",
+                lobby.label()
+            ),
         })
     }
 
-    /// Read through the injected authoritative dig store. Keeping this phase
-    /// separate lets an async adapter release `&mut self` while it offloads I/O.
-    pub fn read_authoritative_dig_ready_at(
-        &self,
-        ticket: DigReconcileTicket,
-    ) -> Result<Option<i64>, PortError> {
-        self.store.get_free_dig_ready_at(
-            ticket.key.user_id,
-            ticket.key.guild_id,
-            ticket.reference_now,
-        )
-    }
-
-    pub fn finish_dig_reconcile(
-        &mut self,
-        ticket: DigReconcileTicket,
-        ready_at: Option<i64>,
-        preference_enabled: Option<bool>,
-    ) -> Result<DigReconcileOutcome, PortError> {
-        if self.dig_reconcile_versions.get(&ticket.key) != Some(&ticket.version) {
-            return Ok(DigReconcileOutcome::Superseded);
-        }
-        if ready_at.is_none_or(|timestamp| timestamp <= ticket.reference_now) {
-            return Ok(DigReconcileOutcome::Cancelled(self.cancel_task(ticket.key)));
-        }
-
-        let enabled = match preference_enabled {
-            Some(enabled) => enabled,
-            None => self
-                .store
-                .get_preferences(ticket.key.user_id, ticket.key.guild_id)?
-                .enabled(ReminderKind::Dig),
-        };
-        if !enabled {
-            return Ok(DigReconcileOutcome::Disabled(self.cancel_task(ticket.key)));
-        }
-
-        let task_id = self.register_task(
-            ticket.key,
-            ready_at.unwrap_or_default(),
-            DIG_REMINDER_MESSAGE,
-        );
-        Ok(DigReconcileOutcome::Scheduled(task_id))
-    }
-
-    pub fn reconcile_dig_reminder(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        reference_now: Option<i64>,
-        preference_enabled: Option<bool>,
-    ) -> Result<DigReconcileOutcome, PortError> {
-        let reference_now = reference_now.unwrap_or_else(|| self.clock.now_seconds());
-        let Some(ticket) = self.begin_dig_reconcile(user_id, guild_id, reference_now) else {
-            return Ok(DigReconcileOutcome::IgnoredOlderReference);
-        };
-        let ready_at = self.read_authoritative_dig_ready_at(ticket)?;
-        self.finish_dig_reconcile(ticket, ready_at, preference_enabled)
-    }
-
-    pub fn arm_preference(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        kind: ReminderKind,
-    ) -> Result<Option<TaskId>, PortError> {
-        let guild_id = GuildId::normalize(guild_id);
-        let now = self.clock.now_seconds();
-        if kind.is_event_driven() {
-            return Ok(None);
-        }
-        if kind == ReminderKind::Pet {
-            let Some(warning) = self.store.get_pet_warning(user_id, guild_id, now)? else {
-                self.cancel_pet_reminder(user_id, Some(guild_id));
-                return Ok(None);
-            };
-            return self.schedule_pet_reminder(
-                user_id,
-                Some(guild_id),
-                warning.warning_at,
-                &warning.pet_name,
-                None,
-            );
-        }
-        if kind == ReminderKind::Dig {
-            let ready_times =
-                self.store
-                    .get_free_dig_ready_times_bulk(&[user_id], guild_id, now)?;
-            let Some(&ready_at) = ready_times.get(&user_id) else {
-                return Ok(None);
-            };
-            let Some(ticket) = self.begin_dig_reconcile(user_id, Some(guild_id), now) else {
-                return Ok(None);
-            };
-            return self.finish_dig_reconcile(ticket, ready_at, None).map(
-                |outcome| match outcome {
-                    DigReconcileOutcome::Scheduled(task_id) => Some(task_id),
-                    _ => None,
-                },
-            );
-        }
-
-        let timestamps = self
+    fn enabled(&self, key: ReminderTaskKey) -> Result<bool, ReminderStoreError> {
+        Ok(self
             .store
-            .get_reminder_timestamps_bulk(&[user_id], guild_id)?;
-        let Some(last_at) = timestamps
-            .get(&user_id)
-            .and_then(|timestamps| timestamps.anchor(kind))
-        else {
-            return Ok(None);
-        };
-        let ready_at = self.cooldown_ready_at(kind, last_at).unwrap_or(last_at);
-        if ready_at <= now {
-            return Ok(None);
+            .preferences(key.user_id, key.guild_id)?
+            .enabled(key.kind))
+    }
+
+    /// Rebuild the `kind` reminders of `users`, who all have them switched on.
+    fn arm(
+        &mut self,
+        guild_id: GuildId,
+        kind: ReminderKind,
+        users: &[UserId],
+        now: i64,
+    ) -> Result<(), ReminderStoreError> {
+        let mut due = self.due_reminders(guild_id, kind, users, now)?;
+        for &user_id in users {
+            let key = ReminderTaskKey::new(user_id, guild_id, kind);
+            match due.remove(&user_id) {
+                Some((due_at, message)) if due_at > now => {
+                    self.register_task(key, due_at, message);
+                }
+                // Nothing is cooling down any more. A reminder that has just
+                // come due still goes out.
+                _ => {
+                    if self.task(key).is_some_and(|task| task.due_at > now) {
+                        self.tasks.remove(&key);
+                    }
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// When each player's `kind` reminder is due and what it says. Players
+    /// with nothing to wait for are left out.
+    fn due_reminders(
+        &self,
+        guild_id: GuildId,
+        kind: ReminderKind,
+        users: &[UserId],
+        now: i64,
+    ) -> Result<BTreeMap<UserId, (i64, String)>, ReminderStoreError> {
+        let mut due = BTreeMap::new();
         match kind {
             ReminderKind::Wheel => {
-                self.schedule_wheel_reminder(user_id, Some(guild_id), ready_at, None)
+                for (user_id, last) in self.store.cooldown_anchors(users, guild_id)? {
+                    if let Some(last_spin) = last.last_wheel_spin {
+                        let ready_at = next_wheel_reset_at(last_spin);
+                        due.insert(user_id, (ready_at, WHEEL_REMINDER_MESSAGE.to_owned()));
+                    }
+                }
             }
             ReminderKind::Trivia => {
-                self.schedule_trivia_reminder(user_id, Some(guild_id), ready_at, None)
+                for (user_id, last) in self.store.cooldown_anchors(users, guild_id)? {
+                    if let Some(last_session) = last.last_trivia_session {
+                        let ready_at = last_session.saturating_add(self.trivia_cooldown_seconds);
+                        due.insert(user_id, (ready_at, TRIVIA_REMINDER_MESSAGE.to_owned()));
+                    }
+                }
             }
-            _ => Ok(None),
+            ReminderKind::Dig => {
+                for (user_id, ready_at) in self.store.dig_ready_times(users, guild_id, now)? {
+                    due.insert(user_id, (ready_at, DIG_REMINDER_MESSAGE.to_owned()));
+                }
+            }
+            ReminderKind::Pet => {
+                for &user_id in users {
+                    if let Some(warning) = self.store.pet_warning(user_id, guild_id, now)? {
+                        let message = format!(
+                            "🦙 **{}** is getting hungry! Check `/pet status` and feed it before it starves.",
+                            warning.pet_name
+                        );
+                        due.insert(user_id, (warning.warning_at, message));
+                    }
+                }
+            }
+            // Sent when a match or a lobby opens, not after a cooldown.
+            ReminderKind::Betting | ReminderKind::Lobby => {}
         }
+        Ok(due)
     }
 
-    pub fn reschedule_all(&mut self, guild_ids: &[Option<GuildId>]) -> RecoveryReport {
-        let now = self.clock.now_seconds();
-        let mut report = RecoveryReport::default();
-        let reminder_types = [
-            ReminderKind::Wheel,
-            ReminderKind::Trivia,
-            ReminderKind::Dig,
-            ReminderKind::Pet,
-        ];
-
-        for guild_id in guild_ids.iter().copied().map(GuildId::normalize) {
-            let subscribers_by_type = match self
-                .store
-                .get_enabled_users_by_type_bulk(guild_id, &reminder_types)
-            {
-                Ok(subscribers) => subscribers,
-                Err(error) => {
-                    report.failures.push(RecoveryFailure {
-                        guild_id,
-                        stage: RecoveryStage::SubscriberSnapshot,
-                        error,
-                    });
-                    continue;
-                }
-            };
-
-            let mut seen = BTreeSet::new();
-            let standard_subscribers: Vec<_> = [ReminderKind::Wheel, ReminderKind::Trivia]
-                .into_iter()
-                .flat_map(|kind| {
-                    subscribers_by_type
-                        .get(&kind)
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                })
-                .filter(|user_id| seen.insert(*user_id))
-                .collect();
-            let timestamps = match self
-                .store
-                .get_reminder_timestamps_bulk(&standard_subscribers, guild_id)
-            {
-                Ok(timestamps) => timestamps,
-                Err(error) => {
-                    report.failures.push(RecoveryFailure {
-                        guild_id,
-                        stage: RecoveryStage::TimestampSnapshot,
-                        error,
-                    });
-                    BTreeMap::new()
-                }
-            };
-
-            for kind in [ReminderKind::Wheel, ReminderKind::Trivia] {
-                for &user_id in subscribers_by_type.get(&kind).into_iter().flatten() {
-                    let Some(last_at) = timestamps
-                        .get(&user_id)
-                        .and_then(|timestamps| timestamps.anchor(kind))
-                    else {
-                        continue;
-                    };
-                    let ready_at = self.cooldown_ready_at(kind, last_at).unwrap_or(last_at);
-                    if ready_at <= now {
-                        continue;
-                    }
-                    let message = match kind {
-                        ReminderKind::Wheel => WHEEL_REMINDER_MESSAGE,
-                        ReminderKind::Trivia => TRIVIA_REMINDER_MESSAGE,
-                        _ => unreachable!("standard reminder kinds are fixed"),
-                    };
-                    let key = ReminderTaskKey::new(user_id, guild_id, kind);
-                    report
-                        .scheduled
-                        .push(self.register_task(key, ready_at, message));
-                }
-            }
-
-            for &user_id in subscribers_by_type
-                .get(&ReminderKind::Pet)
-                .into_iter()
-                .flatten()
-            {
-                match self.store.get_pet_warning(user_id, guild_id, now) {
-                    Ok(Some(warning)) if warning.warning_at > now => {
-                        if let Ok(Some(task_id)) = self.schedule_pet_reminder(
-                            user_id,
-                            Some(guild_id),
-                            warning.warning_at,
-                            &warning.pet_name,
-                            Some(true),
-                        ) {
-                            report.scheduled.push(task_id);
-                        }
-                    }
-                    Ok(_) => {
-                        if let Some(task_id) = self.cancel_pet_reminder(user_id, Some(guild_id)) {
-                            report.cancelled.push(task_id);
-                        }
-                    }
-                    Err(error) => report.failures.push(RecoveryFailure {
-                        guild_id,
-                        stage: RecoveryStage::PetWarningSnapshot,
-                        error,
-                    }),
-                }
-            }
-
-            let dig_subscribers = subscribers_by_type
-                .get(&ReminderKind::Dig)
-                .cloned()
-                .unwrap_or_default();
-            let dig_subscriber_set: BTreeSet<_> = dig_subscribers.iter().copied().collect();
-            let stale_keys: Vec<_> = self
-                .tasks
-                .keys()
-                .copied()
-                .filter(|key| {
-                    key.guild_id == guild_id
-                        && key.kind == ReminderKind::Dig
-                        && !dig_subscriber_set.contains(&key.user_id)
-                })
-                .collect();
-            for key in stale_keys {
-                if let Some(task_id) = self.cancel_stale_dig_for_recovery(key, now) {
-                    report.cancelled.push(task_id);
-                }
-            }
-
-            let ready_times =
-                match self
-                    .store
-                    .get_free_dig_ready_times_bulk(&dig_subscribers, guild_id, now)
-                {
-                    Ok(ready_times) => ready_times,
-                    Err(error) => {
-                        report.failures.push(RecoveryFailure {
-                            guild_id,
-                            stage: RecoveryStage::DigReadySnapshot,
-                            error,
-                        });
-                        continue;
-                    }
-                };
-
-            for user_id in dig_subscribers {
-                let Some(&ready_at) = ready_times.get(&user_id) else {
-                    report.omitted_dig_subscribers.push((user_id, guild_id));
-                    continue;
-                };
-                let Some(ticket) = self.begin_dig_reconcile(user_id, Some(guild_id), now) else {
-                    continue;
-                };
-                match self.finish_dig_reconcile(ticket, ready_at, Some(true)) {
-                    Ok(DigReconcileOutcome::Scheduled(task_id)) => {
-                        report.scheduled.push(task_id);
-                    }
-                    Ok(
-                        DigReconcileOutcome::Cancelled(Some(task_id))
-                        | DigReconcileOutcome::Disabled(Some(task_id)),
-                    ) => {
-                        report.cancelled.push(task_id);
-                    }
-                    Ok(_) => {}
-                    Err(error) => report.failures.push(RecoveryFailure {
-                        guild_id,
-                        stage: RecoveryStage::DigReadySnapshot,
-                        error,
-                    }),
-                }
-            }
-        }
-
-        report
-    }
-
-    fn schedule_cooldown(
-        &mut self,
-        user_id: UserId,
-        guild_id: Option<GuildId>,
-        kind: ReminderKind,
-        ready_at: i64,
-        preference_enabled: Option<bool>,
-    ) -> Result<Option<TaskId>, PortError> {
-        let guild_id = GuildId::normalize(guild_id);
-        let key = ReminderTaskKey::new(user_id, guild_id, kind);
-        let enabled = match preference_enabled {
-            Some(enabled) => enabled,
-            None => self.store.get_preferences(user_id, guild_id)?.enabled(kind),
-        };
-        if !enabled {
-            if kind == ReminderKind::Dig {
-                self.cancel_task(key);
-            }
-            return Ok(None);
-        }
-        let message = match kind {
-            ReminderKind::Wheel => WHEEL_REMINDER_MESSAGE,
-            ReminderKind::Trivia => TRIVIA_REMINDER_MESSAGE,
-            ReminderKind::Dig => DIG_REMINDER_MESSAGE,
-            _ => unreachable!("only cooldown reminder kinds are scheduled"),
-        };
-        Ok(Some(self.register_task(key, ready_at, message)))
-    }
-
-    fn register_task(&mut self, key: ReminderTaskKey, ready_at: i64, message: &str) -> TaskId {
-        self.cancel_task(key);
-        self.next_task_id = self.next_task_id.saturating_add(1);
-        let task_id = TaskId(self.next_task_id);
+    fn register_task(&mut self, key: ReminderTaskKey, due_at: i64, message: String) {
+        self.last_task_id += 1;
         self.tasks.insert(
             key,
             ScheduledReminder {
-                id: task_id,
-                key,
-                due_at: ready_at,
-                delay_seconds: ready_at.saturating_sub(self.clock.now_seconds()).max(0),
-                message: message.to_owned(),
+                id: TaskId(self.last_task_id),
+                due_at,
+                message,
             },
         );
-        task_id
-    }
-
-    fn cancel_task(&mut self, key: ReminderTaskKey) -> Option<TaskId> {
-        self.tasks.remove(&key).map(|task| task.id)
-    }
-
-    fn cancel_stale_dig_for_recovery(
-        &mut self,
-        key: ReminderTaskKey,
-        reference_now: i64,
-    ) -> Option<TaskId> {
-        if self
-            .dig_reference_times
-            .get(&key)
-            .is_some_and(|latest| reference_now < *latest)
-        {
-            return None;
-        }
-        self.next_dig_reconcile_version = self.next_dig_reconcile_version.saturating_add(1);
-        self.dig_reconcile_versions
-            .insert(key, self.next_dig_reconcile_version);
-        self.dig_reference_times.insert(key, reference_now);
-        self.cancel_task(key)
-    }
-
-    const fn cooldown_for(&self, kind: ReminderKind) -> Option<i64> {
-        match kind {
-            ReminderKind::Wheel => None,
-            ReminderKind::Trivia => Some(self.cooldowns.trivia_seconds),
-            ReminderKind::Betting | ReminderKind::Dig | ReminderKind::Lobby | ReminderKind::Pet => {
-                None
-            }
-        }
-    }
-
-    fn cooldown_ready_at(&self, kind: ReminderKind, last_at: i64) -> Option<i64> {
-        match kind {
-            ReminderKind::Wheel => Some(next_wheel_reset_at(last_at)),
-            _ => self
-                .cooldown_for(kind)
-                .map(|cooldown| last_at.saturating_add(cooldown)),
-        }
     }
 }
-
-pub use cama_domain::formatting::escape_discord_text;
 
 #[cfg(test)]
 #[path = "reminders/tests.rs"]

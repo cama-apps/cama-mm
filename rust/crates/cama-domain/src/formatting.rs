@@ -54,6 +54,15 @@ pub struct BettingDisplayOptions {
     pub seed_bonus: i64,
 }
 
+/// `value` with its first letter in upper case.
+#[must_use]
+pub fn capitalize(value: &str) -> String {
+    let mut characters = value.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + characters.as_str()
+    })
+}
+
 /// Escape Discord markdown characters and neutralize user-controlled mentions.
 #[must_use]
 pub fn escape_discord_text(value: &str) -> String {
@@ -286,6 +295,24 @@ pub fn python_round_decimals(value: f64, decimals: usize) -> f64 {
         return value;
     }
     format!("{value:.decimals$}").parse().unwrap_or(value)
+}
+
+/// `amount` with thousands separators and the Jopacoin emote.
+#[must_use]
+pub fn format_jc(amount: i64) -> String {
+    format!("{} {JOPACOIN_EMOTE}", format_grouped(amount))
+}
+
+/// Like [`format_jc`], with an explicit sign.
+#[must_use]
+pub fn format_signed_jc(amount: i64) -> String {
+    format!("{} {JOPACOIN_EMOTE}", format_grouped_signed(amount))
+}
+
+/// Join a text's words with single spaces.
+#[must_use]
+pub fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

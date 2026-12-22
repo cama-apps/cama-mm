@@ -132,7 +132,7 @@ async fn survey_transformer_error_redacts_value_disables_mentions_and_uses_initi
         InteractionAllowedMentions::None
     );
     assert!(!responses[0].content.contains(sensitive));
-    assert_eq!(hooks.usage_monitor().snapshot().command_failures, 1);
+    assert_eq!(hooks.usage.snapshot().command_failures, 1);
     let audit = interaction_error_audit(
         "survey",
         Some("survey send"),
@@ -206,7 +206,7 @@ async fn generic_and_response_delivery_failures_are_fail_soft() {
             failing,
         )
         .await;
-    assert_eq!(hooks.usage_monitor().snapshot().command_failures, 2);
+    assert_eq!(hooks.usage.snapshot().command_failures, 2);
 }
 
 #[tokio::test]

@@ -1,17 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read as _};
 
 use super::*;
+use crate::png_codec::DecodedPng;
 
-#[derive(Debug)]
-struct DecodedPng {
-    width: usize,
-    height: usize,
-    color_type: u8,
-    pixels: Vec<u8>,
+/// A rendered chart, decoded.
+struct Chart(DecodedPng);
+
+impl std::ops::Deref for Chart {
+    type Target = DecodedPng;
+
+    fn deref(&self) -> &DecodedPng {
+        &self.0
+    }
 }
 
-impl DecodedPng {
+fn decode_png(cursor: &Cursor<Vec<u8>>) -> Chart {
+    Chart(crate::png_codec::decode_png(cursor.get_ref(), 4_000 * 4_000).expect("a valid PNG"))
+}
+
+impl Chart {
     /// Every distinct colour in the image.
     fn colours(&self) -> BTreeSet<Rgba> {
         self.pixels
@@ -32,66 +40,6 @@ impl DecodedPng {
                 self.pixels[offset..offset + 4] == color.0
             })
         })
-    }
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"))
-}
-
-fn decode_png(cursor: &Cursor<Vec<u8>>) -> DecodedPng {
-    let bytes = cursor.get_ref();
-    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    let mut offset = 8;
-    let mut width = 0;
-    let mut height = 0;
-    let mut color_type = 0;
-    let mut compressed = Vec::new();
-    while offset < bytes.len() {
-        let length = read_u32(bytes, offset) as usize;
-        offset += 4;
-        let kind: [u8; 4] = bytes[offset..offset + 4].try_into().expect("chunk kind");
-        offset += 4;
-        let payload = &bytes[offset..offset + length];
-        offset += length;
-        let expected_crc = read_u32(bytes, offset);
-        offset += 4;
-        let mut checksum = kind.to_vec();
-        checksum.extend_from_slice(payload);
-        assert_eq!(
-            crate::png_encoder::crc32(&checksum),
-            expected_crc,
-            "valid chunk CRC"
-        );
-        match &kind {
-            b"IHDR" => {
-                width = read_u32(payload, 0) as usize;
-                height = read_u32(payload, 4) as usize;
-                assert_eq!(payload[8], 8, "eight-bit channels");
-                color_type = payload[9];
-            }
-            b"IDAT" => compressed.extend_from_slice(payload),
-            b"IEND" => break,
-            _ => panic!("unexpected PNG chunk"),
-        }
-    }
-    // The zlib decoder verifies the stream's Adler-32 trailer.
-    let mut filtered = Vec::new();
-    flate2::read::ZlibDecoder::new(compressed.as_slice())
-        .read_to_end(&mut filtered)
-        .expect("valid zlib stream");
-    let row_bytes = width * 4;
-    assert_eq!(filtered.len(), (row_bytes + 1) * height);
-    let mut pixels = Vec::with_capacity(row_bytes * height);
-    for row in filtered.chunks_exact(row_bytes + 1) {
-        assert_eq!(row[0], 0, "unfiltered scanline");
-        pixels.extend_from_slice(&row[1..]);
-    }
-    DecodedPng {
-        width,
-        height,
-        color_type,
-        pixels,
     }
 }
 
@@ -117,11 +65,12 @@ fn prediction_market_chart_is_real_fixed_size_png_for_empty_and_multi_point_hist
 
 #[test]
 fn prediction_chart_wraps_titles_and_formats_utc_ticks_like_python() {
-    let expected = if drawing_font().is_some() {
-        vec!["one", "two", "three", "four"]
-    } else {
-        vec!["one two", "three", "four"]
-    };
+    let expected =
+        if crate::font_assets::dejavu_font(crate::font_assets::DejaVuFace::Sans).is_some() {
+            vec!["one", "two", "three", "four"]
+        } else {
+            vec!["one two", "three", "four"]
+        };
     assert_eq!(
         wrap_prediction_title("one two three four", 54, 1),
         expected.into_iter().map(str::to_owned).collect::<Vec<_>>()
@@ -200,9 +149,8 @@ fn prediction_chart_native_output_is_deterministic_for_fixed_clock_input() {
     assert_eq!(first, second);
 }
 
-fn assert_rgba_png(cursor: &Cursor<Vec<u8>>, size: Option<(usize, usize)>) -> DecodedPng {
+fn assert_rgba_png(cursor: &Cursor<Vec<u8>>, size: Option<(usize, usize)>) -> Chart {
     let decoded = decode_png(cursor);
-    assert_eq!(decoded.color_type, 6, "PNG color type must be RGBA");
     assert!(decoded.width > 0 && decoded.height > 0);
     if let Some(expected) = size {
         assert_eq!((decoded.width, decoded.height), expected);
@@ -913,32 +861,7 @@ fn test_gamba_grouped_integer_copy_and_pixels_match_python() {
 }
 
 #[test]
-fn test_gamba_authored_copy_preserves_case_and_native_middle_dot_pixels() {
-    const SUBTITLE: &str = "Degen Score 73  ·  House Favorite";
-    assert_eq!(glyph('·'), [0, 0, 0, 4, 0, 0, 0]);
-    assert_ne!(
-        case_sensitive_glyph('e'),
-        glyph('e'),
-        "the authored-copy path must not silently reuse uppercase bitmaps"
-    );
-
-    let width = usize::try_from(Raster::text_width(SUBTITLE, 2)).expect("text width");
-    let mut authored = Raster::new(width, 24, DISCORD_BG);
-    authored.text_case_sensitive(0, 0, SUBTITLE, DISCORD_GREY, 2);
-    let mut uppercased = Raster::new(width, 24, DISCORD_BG);
-    uppercased.text(0, 0, SUBTITLE, DISCORD_GREY, 2);
-    let mut missing_dot = Raster::new(width, 24, DISCORD_BG);
-    missing_dot.text_case_sensitive(0, 0, &SUBTITLE.replace('·', "?"), DISCORD_GREY, 2);
-    if drawing_font().is_some() {
-        assert_eq!(
-            authored.pixels, uppercased.pixels,
-            "both production text paths preserve authored case with DejaVu"
-        );
-    } else {
-        assert_ne!(authored.pixels, uppercased.pixels);
-    }
-    assert_ne!(authored.pixels, missing_dot.pixels);
-
+fn gamba_chart_draws_its_subtitle() {
     let chart = decode_png(&draw_gamba_chart(
         "Visual Gambler",
         73,
@@ -948,7 +871,7 @@ fn test_gamba_authored_copy_preserves_case_and_native_middle_dot_pixels() {
     ));
     assert!(
         chart.contains_in((55, 35, 390, 65), DISCORD_GREY),
-        "the production Gamba subtitle renders with the authored DejaVu copy"
+        "the subtitle is drawn under the title"
     );
 }
 
@@ -1119,18 +1042,6 @@ fn test_shared_axis_changes_keep_balance_chart_rendering() {
     assert!(decoded.contains(DISCORD_GREEN));
     assert!(decoded.contains(DISCORD_RED));
     assert!(decoded.contains(DISCORD_WHITE));
-}
-
-#[test]
-fn rating_distribution_font_supports_authored_stats_punctuation() {
-    assert_eq!(
-        glyph('a'),
-        glyph('A'),
-        "native bitmap letters are uppercase"
-    );
-    assert_ne!(glyph('μ'), glyph('?'));
-    assert_ne!(glyph('σ'), glyph('?'));
-    assert_ne!(glyph(','), glyph('?'));
 }
 
 #[test]

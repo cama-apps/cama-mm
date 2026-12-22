@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::ai_services::{
     AIService, Message, MessageRole, ToolCallResult as AiToolCallResult,
@@ -18,6 +18,7 @@ use crate::ai_services::{
     ToolPropertySchema as AiToolPropertySchema, ToolRequest, Value as AiValue,
 };
 use crate::dig_service::BASE_DIG_JC_PAYOUT_CAP;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::truncate_utf8_bytes;
 use cama_domain::guild_config::GuildConfigStore;
 
@@ -29,7 +30,6 @@ pub const BONUS_CAP_BIG_PCT: f64 = 10.0;
 pub const BONUS_CAP_SMALL_PCT: f64 = 5.0;
 pub const BONUS_CAP_BIG_CHANCE: f64 = 0.10;
 pub const NARRATE_DIG_TOOL_NAME: &str = "narrate_dig";
-pub const NARRATE_SPLASH_TOOL_NAME: &str = "narrate_splash";
 
 pub const CATASTROPHIC_LINES: [&str; 8] = [
     "Far below, a tunnel folds shut. Stone settles for a long time.",
@@ -49,7 +49,6 @@ pub struct DigNpc {
     title: &'static str,
     voice: &'static str,
     triggers: &'static str,
-    sample_lines: &'static [&'static str],
 }
 
 impl DigNpc {
@@ -72,84 +71,40 @@ impl DigNpc {
     pub const fn triggers(self) -> &'static str {
         self.triggers
     }
-
-    #[must_use]
-    pub const fn sample_lines(self) -> &'static [&'static str] {
-        self.sample_lines
-    }
 }
 
-const THE_SURVEYOR_LINES: [&str; 3] = [
-    "Shaft 1923 went bad here too. Nothing rebuilt it.",
-    "Stone reads the same in any layer. Grain runs east. Yours runs through it.",
-    "I marked this passage twenty years ago. Nobody asked me back.",
-];
-
-const THE_OLD_HAND_LINES: [&str; 3] = [
-    "Walked away from worse. Walk on.",
-    "First one's the bad one. Each after, you carry a little less.",
-    "You're alright, kid. Keep your hands where you can see them.",
-];
-
-const THE_ONE_WHO_COUNTS_LINES: [&str; 3] = [
-    "There is a wall somewhere. New marks have appeared on it.",
-    "You feel counted. You do not know by what.",
-    "Something in the dark has finished tallying. It begins again.",
-];
-
-const THE_LISTENER_LINES: [&str; 3] = [
-    "The dark has been listening. The dark has been listening.",
-    "They say if you hear your own name down here, do not turn.",
-    "The names go in. The names do not always come back.",
-];
-
-const THE_FOREMAN_LINES: [&str; 3] = [
-    "Half of what you dug today, gone before sundown.",
-    "You earn it down here. You spend it up there. The arithmetic does the rest.",
-    "Nobody's asking how you sleep. They're asking what you owe.",
-];
-
-/// Canonical insertion order from Python's `NPCS` dict literal.
 pub const NPCS: &[DigNpc] = &[
     DigNpc {
         npc_id: "the_surveyor",
         title: "the Surveyor",
         voice: "industrial_grim",
         triggers: "Layer transitions, hesitation at boundaries, depth milestones. Speaks in short fragments about old shafts.",
-        sample_lines: &THE_SURVEYOR_LINES,
     },
     DigNpc {
         npc_id: "the_old_hand",
         title: "the Old Hand",
         voice: "industrial_grim",
         triggers: "After cave-ins, after long streaks, after debt or loss. Sympathetic but dry. Never sentimental.",
-        sample_lines: &THE_OLD_HAND_LINES,
     },
     DigNpc {
         npc_id: "the_one_who_counts",
         title: "the One Who Counts",
         voice: "cosmic_dread",
         triggers: "Boss boundaries, prestige resets, deep layers. Rarely speaks. Is felt rather than seen. Marks tally on the wall.",
-        sample_lines: &THE_ONE_WHO_COUNTS_LINES,
     },
     DigNpc {
         npc_id: "the_listener",
         title: "the Listener",
         voice: "cryptic_folkloric",
         triggers: "Low luminosity, risky-streak digs, after a vow or grudge. Speaks like local superstition. Repeats herself.",
-        sample_lines: &THE_LISTENER_LINES,
     },
     DigNpc {
         npc_id: "the_foreman",
         title: "the Foreman",
         voice: "industrial_grim",
         triggers: "Big JC hauls, after debt, near shop activity, after losses to the bombs / bets. Pragmatic, transactional, mocks waste.",
-        sample_lines: &THE_FOREMAN_LINES,
     },
 ];
-
-#[cfg(test)]
-pub const VALID_VOICES: [&str; 3] = ["cosmic_dread", "industrial_grim", "cryptic_folkloric"];
 
 /// Flatten the canon roster into the prompt-injection bullet representation.
 #[must_use]
@@ -166,8 +121,6 @@ pub fn roster_lines() -> Vec<String> {
         })
         .collect()
 }
-
-pub const SPLASH_NARRATION_SYSTEM_PROMPT: &str = "You write a single short prose beat — 1 to 2 sentences, ≤200 characters total — for the moment a tunnel event reaches other players in a Dota 2 inhouse league Discord bot's mining minigame.\n\nThe mechanical effects (JC movement, victims chosen) are already resolved. Do not restate amounts, rolls, success chances, rarity, percentages, or JC. Match the supplied event flavor, address victims by their Discord display names, and distinguish steal, burn, and grant. Output only a narrate_splash tool call.";
 
 pub const PICKAXE_TIER_NAMES: [&str; 7] = [
     "Wooden",
@@ -194,41 +147,7 @@ pub const TONE_PROFILES: [(&str, &str); 3] = [
     ),
 ];
 
-pub const NARRATE_DIG_PROPERTIES: [&str; 7] = [
-    "narrative",
-    "tone",
-    "callback_reference",
-    "picked_event_id",
-    "npc_appearance",
-    "flavor_bonus_pct",
-    "memory_update",
-];
-
 pub const NARRATE_DIG_REQUIRED: [&str; 2] = ["narrative", "tone"];
-pub const SPLASH_NARRATION_PROPERTIES: [&str; 1] = ["narrative"];
-pub const SPLASH_NARRATION_REQUIRED: [&str; 1] = ["narrative"];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ToolDefinition {
-    pub kind: &'static str,
-    pub name: &'static str,
-    pub properties: &'static [&'static str],
-    pub required: &'static [&'static str],
-}
-
-pub const NARRATE_DIG_TOOL: ToolDefinition = ToolDefinition {
-    kind: "function",
-    name: NARRATE_DIG_TOOL_NAME,
-    properties: &NARRATE_DIG_PROPERTIES,
-    required: &NARRATE_DIG_REQUIRED,
-};
-
-pub const SPLASH_NARRATION_TOOL: ToolDefinition = ToolDefinition {
-    kind: "function",
-    name: NARRATE_SPLASH_TOOL_NAME,
-    properties: &SPLASH_NARRATION_PROPERTIES,
-    required: &SPLASH_NARRATION_REQUIRED,
-};
 
 fn ai_string_property(name: &str, description: &str) -> AiToolProperty {
     AiToolProperty {
@@ -304,24 +223,6 @@ pub fn narrate_dig_ai_tool_definition() -> AiToolDefinition {
             ),
         ],
         required: NARRATE_DIG_REQUIRED
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
-        additional_properties: None,
-    }
-}
-
-/// Build the OpenAI-compatible schema for Python's `SPLASH_NARRATION_TOOL`.
-#[must_use]
-pub fn splash_narration_ai_tool_definition() -> AiToolDefinition {
-    AiToolDefinition {
-        name: NARRATE_SPLASH_TOOL_NAME.to_owned(),
-        description: "Narrate the moment a tunnel event reaches other players. Mechanics are already resolved — the JC has moved. Output is one short paragraph, no numbers, no mechanics.".to_owned(),
-        properties: vec![ai_string_property(
-            "narrative",
-            "1-2 sentences (≤200 characters total). Name the victim(s) by Discord display name. Match the event's vibe (luminous / ominous / etc.). Do NOT mention JC amounts, rolls, success rates, or rarity.",
-        )],
-        required: SPLASH_NARRATION_REQUIRED
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
@@ -430,76 +331,6 @@ pub fn validate_flavor_args(
         flavor_bonus_pct,
         memory_update,
     })
-}
-
-#[must_use]
-pub fn validate_splash_narrative(narrative: &str) -> String {
-    let narrative = narrative.trim();
-    if narrative.is_empty() {
-        String::new()
-    } else {
-        truncate_chars(narrative, 200)
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NamedSplashVictim {
-    pub name: String,
-    pub amount: i64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SplashVictim {
-    pub discord_id: i64,
-    pub amount: i64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct SplashNarrationInput<'a> {
-    pub digger_id: i64,
-    pub guild_id: i64,
-    pub event_name: &'a str,
-    pub event_description: &'a str,
-    pub splash_mode: &'a str,
-    pub victims: &'a [SplashVictim],
-    pub digger_layer: Option<&'a str>,
-}
-
-#[must_use]
-pub fn build_splash_narration_messages(
-    digger_name: &str,
-    digger_layer: &str,
-    event_name: &str,
-    event_description: &str,
-    splash_mode: &str,
-    victims: &[NamedSplashVictim],
-) -> Vec<LlmMessage> {
-    let victim_lines = if victims.is_empty() {
-        "- (no resolvable names)".to_owned()
-    } else {
-        victims
-            .iter()
-            .map(|victim| format!("- {}", victim.name))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let user = [
-        format!("=== DIGGER ===\n{digger_name} (in the {digger_layer})"),
-        format!("=== EVENT ===\n{event_name}\n{event_description}"),
-        format!("=== SPLASH MODE ===\n{splash_mode}"),
-        format!("=== VICTIMS ===\n{victim_lines}"),
-    ]
-    .join("\n\n");
-    vec![
-        LlmMessage {
-            role: "system",
-            content: SPLASH_NARRATION_SYSTEM_PROMPT.to_owned(),
-        },
-        LlmMessage {
-            role: "user",
-            content: user,
-        },
-    ]
 }
 
 #[must_use]
@@ -1235,7 +1066,6 @@ pub struct LlmMessage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DigFlavorRequest {
     pub messages: Vec<LlmMessage>,
-    pub tool: ToolDefinition,
     pub max_tokens: i64,
     pub feature: String,
     pub timeout_millis: u64,
@@ -1313,23 +1143,11 @@ impl AIServiceDigFlavorAiPort {
     pub fn new(ai: Arc<AIService>) -> Self {
         Self { ai }
     }
-
-    #[must_use]
-    pub fn ai(&self) -> &Arc<AIService> {
-        &self.ai
-    }
 }
 
 impl DigFlavorAiPort for AIServiceDigFlavorAiPort {
     fn call_with_tools(&self, request: DigFlavorRequest) -> Result<DigToolCallResult, String> {
         let timeout = Duration::from_millis(request.timeout_millis);
-        let tool = match request.tool.name {
-            NARRATE_DIG_TOOL_NAME => narrate_dig_ai_tool_definition(),
-            NARRATE_SPLASH_TOOL_NAME => splash_narration_ai_tool_definition(),
-            other => {
-                return Err(format!("unsupported Dig flavor tool {other}"));
-            }
-        };
         let messages = request
             .messages
             .into_iter()
@@ -1347,8 +1165,8 @@ impl DigFlavorAiPort for AIServiceDigFlavorAiPort {
         let result = self.ai.call_with_tools_with_timeout(
             ToolRequest {
                 messages,
-                tools: vec![tool],
-                tool_choice: AiToolChoice::Required(request.tool.name.to_owned()),
+                tools: vec![narrate_dig_ai_tool_definition()],
+                tool_choice: AiToolChoice::Required(NARRATE_DIG_TOOL_NAME.to_owned()),
                 max_tokens: u32::try_from(request.max_tokens.max(0)).ok(),
                 temperature: None,
                 feature: request.feature,
@@ -1518,41 +1336,8 @@ pub struct GatheredFlavorData {
     pub names: BTreeMap<i64, String>,
 }
 
-/// The intentionally narrow read set needed by splash narration.  Unlike a
-/// full flavor gather this contains no balance, action history,
-/// rank, or DM context; production adapters can therefore resolve display
-/// names and the digger's layer with two small guild-scoped queries.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GatheredSplashFlavorData {
-    pub digger_name: Option<String>,
-    pub digger_depth: i64,
-    pub names: BTreeMap<i64, String>,
-}
-
 pub trait DigFlavorDataPort: Send + Sync {
     fn gather(&self, discord_id: i64, guild_id: i64) -> Result<GatheredFlavorData, String>;
-
-    /// Read only the splash name/depth projection.  The default keeps test
-    /// and transitional adapters source-compatible; production adapters must
-    /// override it so `narrate_splash` does not fetch the full flavor bundle.
-    fn gather_splash(
-        &self,
-        digger_id: i64,
-        guild_id: i64,
-        victim_ids: &[i64],
-    ) -> Result<GatheredSplashFlavorData, String> {
-        let gathered = self.gather(digger_id, guild_id)?;
-        let digger_name = gathered.names.get(&digger_id).cloned();
-        let names = victim_ids
-            .iter()
-            .filter_map(|id| gathered.names.get(id).cloned().map(|name| (*id, name)))
-            .collect();
-        Ok(GatheredSplashFlavorData {
-            digger_name,
-            digger_depth: gathered.tunnel.as_ref().map_or(0, |tunnel| tunnel.depth),
-            names,
-        })
-    }
 
     fn add_balance(&self, discord_id: i64, guild_id: i64, delta: i64) -> Result<(), String>;
 
@@ -1671,11 +1456,6 @@ impl SqliteDigFlavorDataAdapter {
     ) -> Self {
         Self { repository }
     }
-
-    #[must_use]
-    pub fn repository(&self) -> &Arc<cama_db::dig_flavor_repository::DigFlavorRepository> {
-        &self.repository
-    }
 }
 
 impl DigFlavorDataPort for SqliteDigFlavorDataAdapter {
@@ -1683,22 +1463,6 @@ impl DigFlavorDataPort for SqliteDigFlavorDataAdapter {
         self.repository
             .gather(discord_id, guild_id, unix_now())
             .map(map_db_gathered)
-            .map_err(|error| error.to_string())
-    }
-
-    fn gather_splash(
-        &self,
-        digger_id: i64,
-        guild_id: i64,
-        victim_ids: &[i64],
-    ) -> Result<GatheredSplashFlavorData, String> {
-        self.repository
-            .gather_splash(digger_id, guild_id, victim_ids)
-            .map(|gathered| GatheredSplashFlavorData {
-                digger_name: gathered.digger_name,
-                digger_depth: gathered.digger_depth,
-                names: gathered.names,
-            })
             .map_err(|error| error.to_string())
     }
 
@@ -1779,13 +1543,6 @@ impl SqliteDigFlavorConfigAdapter {
             ),
         }
     }
-
-    #[must_use]
-    pub fn from_repository(
-        repository: Arc<cama_db::guild_config_repository::GuildConfigRepository>,
-    ) -> Self {
-        Self { repository }
-    }
 }
 
 impl DigFlavorConfigPort for SqliteDigFlavorConfigAdapter {
@@ -1865,14 +1622,6 @@ impl DigFlavorContextPort for SqliteDigFlavorContextAdapter {
             npc_roster: self.npc_roster.clone(),
         })
     }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            duration.as_secs().try_into().unwrap_or(i64::MAX)
-        })
 }
 
 fn map_db_flavor_receipt(
@@ -2142,74 +1891,6 @@ impl DigFlavorService {
         );
     }
 
-    /// Generate optional prose for an already-committed cross-player splash.
-    ///
-    /// The operation is deliberately fail-soft: configuration, lookup, and AI
-    /// failures all return an empty string so deterministic victim lines remain
-    /// available to the caller.
-    #[must_use]
-    pub fn narrate_splash(&self, input: SplashNarrationInput<'_>) -> String {
-        if input.victims.is_empty() {
-            return String::new();
-        }
-        if self
-            .config
-            .as_ref()
-            .is_some_and(|config| !matches!(config.ai_enabled(input.guild_id), Ok(true)))
-        {
-            return String::new();
-        }
-        let victim_ids = input
-            .victims
-            .iter()
-            .map(|victim| victim.discord_id)
-            .collect::<Vec<_>>();
-        let Ok(gathered) = self
-            .data
-            .gather_splash(input.digger_id, input.guild_id, &victim_ids)
-        else {
-            return String::new();
-        };
-        let digger_name = gathered.digger_name.as_deref().unwrap_or("the digger");
-        let digger_layer = input.digger_layer.map_or_else(
-            || layer_name(gathered.digger_depth).to_owned(),
-            str::to_owned,
-        );
-        let victims = input
-            .victims
-            .iter()
-            .map(|victim| NamedSplashVictim {
-                name: gathered
-                    .names
-                    .get(&victim.discord_id)
-                    .cloned()
-                    .unwrap_or_else(|| "a stranger".to_owned()),
-                amount: victim.amount,
-            })
-            .collect::<Vec<_>>();
-        let request = DigFlavorRequest {
-            messages: build_splash_narration_messages(
-                digger_name,
-                &digger_layer,
-                input.event_name,
-                input.event_description,
-                input.splash_mode,
-                &victims,
-            ),
-            tool: SPLASH_NARRATION_TOOL,
-            max_tokens: 200,
-            feature: "dig.splash".to_owned(),
-            timeout_millis: 3_000,
-        };
-        let Ok(call) = self.ai.call_with_tools(request) else {
-            return String::new();
-        };
-        if call.tool_name != NARRATE_SPLASH_TOOL_NAME {
-            return String::new();
-        }
-        validate_splash_narrative(call.tool_args.narrative.as_deref().unwrap_or_default())
-    }
-
     pub fn flavor(
         &self,
         result: &mut DigFlavorOutcome,
@@ -2305,7 +1986,6 @@ impl DigFlavorService {
         );
         let request = DigFlavorRequest {
             messages,
-            tool: NARRATE_DIG_TOOL,
             max_tokens: 600,
             feature: if is_boss {
                 "dig.boss".to_owned()
@@ -2396,7 +2076,8 @@ impl DigFlavorService {
         if result.jc_earned == 0 || flavor_bonus_pct.abs() <= f64::EPSILON {
             return 0;
         }
-        let mut delta = python_round(result.jc_earned as f64 * flavor_bonus_pct / 100.0);
+        let mut delta =
+            (result.jc_earned as f64 * flavor_bonus_pct / 100.0).round_ties_even() as i64;
         if delta > 0 && !is_boss {
             let nonstreak = result
                 .nonstreak_jc
@@ -2408,197 +2089,5 @@ impl DigFlavorService {
     }
 }
 
-fn python_round(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() <= f64::EPSILON {
-        let floor = floor as i64;
-        if floor % 2 == 0 { floor } else { floor + 1 }
-    } else {
-        value.round() as i64
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct MemoryRepositoryState {
-    balances: BTreeMap<(i64, i64), i64>,
-    names: BTreeMap<(i64, i64), String>,
-    tunnels: BTreeMap<(i64, i64), TunnelFlavorState>,
-    memories: BTreeMap<(i64, i64), String>,
-    actions: Vec<DigAction>,
-}
-
-/// Reference in-memory adapter for the parity tests.
-#[cfg(test)]
-#[derive(Default)]
-pub struct MemoryDigFlavorRepository {
-    state: Mutex<MemoryRepositoryState>,
-}
-
-#[cfg(test)]
-impl MemoryDigFlavorRepository {
-    pub fn register_player(&self, discord_id: i64, guild_id: i64, name: &str, balance: i64) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("memory repository is not poisoned");
-        state.balances.insert((discord_id, guild_id), balance);
-        state.names.insert((discord_id, guild_id), name.to_owned());
-    }
-
-    pub fn create_tunnel(&self, discord_id: i64, guild_id: i64, name: &str) {
-        self.state
-            .lock()
-            .expect("memory repository is not poisoned")
-            .tunnels
-            .insert(
-                (discord_id, guild_id),
-                TunnelFlavorState {
-                    tunnel_name: name.to_owned(),
-                    ..TunnelFlavorState::default()
-                },
-            );
-    }
-
-    #[must_use]
-    pub fn balance(&self, discord_id: i64, guild_id: i64) -> i64 {
-        *self
-            .state
-            .lock()
-            .expect("memory repository is not poisoned")
-            .balances
-            .get(&(discord_id, guild_id))
-            .unwrap_or(&0)
-    }
-
-    #[must_use]
-    pub fn dm_memory(&self, discord_id: i64, guild_id: i64) -> String {
-        self.state
-            .lock()
-            .expect("memory repository is not poisoned")
-            .memories
-            .get(&(discord_id, guild_id))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub fn write_dm_memory(&self, discord_id: i64, guild_id: i64, value: &str) {
-        let value = truncate_utf8_bytes(value, MEMORY_MAX_BYTES);
-        self.state
-            .lock()
-            .expect("memory repository is not poisoned")
-            .memories
-            .insert((discord_id, guild_id), value);
-    }
-
-    pub fn log_action(&self, action: DigAction) {
-        self.state
-            .lock()
-            .expect("memory repository is not poisoned")
-            .actions
-            .push(action);
-    }
-
-    #[must_use]
-    pub fn recent_social_actions(&self, discord_id: i64, guild_id: i64) -> Vec<DigAction> {
-        self.state
-            .lock()
-            .expect("memory repository is not poisoned")
-            .actions
-            .iter()
-            .filter(|action| {
-                action.guild_id == guild_id
-                    && (action.actor_id == discord_id || action.target_id == Some(discord_id))
-                    && matches!(action.action_type.as_str(), "sabotage" | "help" | "cheer")
-            })
-            .take(20)
-            .cloned()
-            .collect()
-    }
-}
-
-#[cfg(test)]
-impl DigFlavorDataPort for MemoryDigFlavorRepository {
-    fn gather(&self, discord_id: i64, guild_id: i64) -> Result<GatheredFlavorData, String> {
-        let state = self.state.lock().map_err(|error| error.to_string())?;
-        let names = state
-            .names
-            .iter()
-            .filter(|((_, action_guild), _)| *action_guild == guild_id)
-            .map(|((id, _), name)| (*id, name.clone()))
-            .collect();
-        let social_actions = state
-            .actions
-            .iter()
-            .filter(|action| {
-                action.guild_id == guild_id
-                    && (action.actor_id == discord_id || action.target_id == Some(discord_id))
-                    && matches!(action.action_type.as_str(), "sabotage" | "help" | "cheer")
-            })
-            .cloned()
-            .collect();
-        let recent_actions = state
-            .actions
-            .iter()
-            .filter(|action| {
-                action.guild_id == guild_id
-                    && (action.actor_id == discord_id || action.target_id == Some(discord_id))
-            })
-            .cloned()
-            .collect();
-        Ok(GatheredFlavorData {
-            tunnel: state.tunnels.get(&(discord_id, guild_id)).cloned(),
-            balance: *state.balances.get(&(discord_id, guild_id)).unwrap_or(&0),
-            social_actions,
-            recent_actions,
-            player_rank: 0,
-            names,
-        })
-    }
-
-    fn gather_splash(
-        &self,
-        digger_id: i64,
-        guild_id: i64,
-        victim_ids: &[i64],
-    ) -> Result<GatheredSplashFlavorData, String> {
-        let state = self.state.lock().map_err(|error| error.to_string())?;
-        let digger_name = state.names.get(&(digger_id, guild_id)).cloned();
-        let names = victim_ids
-            .iter()
-            .filter_map(|id| {
-                state
-                    .names
-                    .get(&(*id, guild_id))
-                    .cloned()
-                    .map(|name| (*id, name))
-            })
-            .collect();
-        Ok(GatheredSplashFlavorData {
-            digger_name,
-            digger_depth: state
-                .tunnels
-                .get(&(digger_id, guild_id))
-                .map_or(0, |tunnel| tunnel.depth),
-            names,
-        })
-    }
-
-    fn add_balance(&self, discord_id: i64, guild_id: i64, delta: i64) -> Result<(), String> {
-        let mut state = self.state.lock().map_err(|error| error.to_string())?;
-        *state.balances.entry((discord_id, guild_id)).or_default() += delta;
-        Ok(())
-    }
-
-    fn set_dm_memory(&self, discord_id: i64, guild_id: i64, value: &str) -> Result<(), String> {
-        self.write_dm_memory(discord_id, guild_id, value);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod splash_narration_tests;

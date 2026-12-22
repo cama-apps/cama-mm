@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
 use thiserror::Error;
 
@@ -76,14 +77,6 @@ impl MatchVotingRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -95,7 +88,7 @@ impl MatchVotingRepository {
         key: PendingVoteKey,
     ) -> Result<Option<PendingVoteSnapshot>, MatchVotingRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(key.guild_id);
+        let guild_id = normalize_guild_id(key.guild_id);
         let pending_match_id = resolve_match_id(&connection, guild_id, key.pending_match_id)?;
         resolved_snapshot(&connection, guild_id, pending_match_id)
     }
@@ -106,7 +99,7 @@ impl MatchVotingRepository {
         &self,
         request: VoteSubmissionCas<'_>,
     ) -> Result<VoteSubmissionCasOutcome, MatchVotingRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated_payload = payload_with_submission(

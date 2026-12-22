@@ -15,16 +15,15 @@ use cama_app::ai_services::{
 };
 use cama_app::pet_assets::EvolutionVisual;
 use cama_app::pet_flavor::{
-    BUNDLE_TOOL_NAME, FlavorClock, FlavorDataPort, FlavorRng, GuildAiPort, LINE_TOOL_NAME,
-    LedgerEntry, LlmPort, LlmRequest, PetFlavorService, ToolCallResult as FlavorToolCallResult,
-    ToolValue,
+    BUNDLE_TOOL_NAME, FlavorDataPort, FlavorRng, GuildAiPort, LINE_TOOL_NAME, LedgerEntry, LlmPort,
+    LlmRequest, PetFlavorService, ToolCallResult as FlavorToolCallResult, ToolValue,
 };
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::guild_config_repository::GuildConfigRepository;
+use cama_domain::clock::SystemClock;
 use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::pet::Pet;
 use cama_domain::pet_evolution::{PetCalling, PetInstinct};
-use chrono::Utc;
 use rusqlite::{Connection, params};
 
 /// Compose the production flavor service over an admitted SQLite database.
@@ -43,7 +42,7 @@ pub(crate) fn production_pet_flavor_service(
             ai_features_default,
         )))),
         Some(Arc::new(ProductionPetFlavorData::new(&database_path))),
-        Arc::new(SystemPetFlavorClock),
+        Arc::new(SystemClock),
         Box::new(ProductionPetFlavorRng),
     ))
 }
@@ -131,20 +130,6 @@ impl ProductionPetFlavorData {
     }
 }
 
-/// Read the production pet flavor finance context from an admitted SQLite
-/// database. The function performs no migration or writes.
-pub fn read_production_pet_flavor_context(
-    database_path: impl AsRef<Path>,
-    discord_id: i64,
-    guild_id: i64,
-    limit: usize,
-) -> Result<(i64, Vec<LedgerEntry>), String> {
-    let data = ProductionPetFlavorData::new(database_path);
-    let balance = data.balance(discord_id, guild_id)?;
-    let entries = data.recent_entries(guild_id, discord_id, limit)?;
-    Ok((balance, entries))
-}
-
 impl FlavorDataPort for ProductionPetFlavorData {
     fn balance(&self, discord_id: i64, guild_id: i64) -> Result<i64, String> {
         self.players
@@ -182,14 +167,6 @@ impl FlavorDataPort for ProductionPetFlavorData {
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
-    }
-}
-
-struct SystemPetFlavorClock;
-
-impl FlavorClock for SystemPetFlavorClock {
-    fn now(&self) -> i64 {
-        Utc::now().timestamp()
     }
 }
 
@@ -260,23 +237,14 @@ fn pet_tool_value(value: AiValue) -> ToolValue {
 }
 
 pub(crate) fn evolution_visual(pet: &Pet) -> Option<EvolutionVisual> {
-    let calling = parse_calling(pet.evolution_calling.as_deref()?)?;
-    let primary = parse_instinct(pet.evolution_primary.as_deref()?)?;
+    let calling = PetCalling::parse(pet.evolution_calling.as_deref()?)?;
+    let primary = PetInstinct::parse(pet.evolution_primary.as_deref()?)?;
     Some(EvolutionVisual {
         calling,
         primary,
-        secondary: pet.evolution_secondary.as_deref().and_then(parse_instinct),
+        secondary: pet
+            .evolution_secondary
+            .as_deref()
+            .and_then(PetInstinct::parse),
     })
-}
-
-fn parse_calling(value: &str) -> Option<PetCalling> {
-    PetCalling::ALL
-        .into_iter()
-        .find(|calling| calling.as_str() == value)
-}
-
-fn parse_instinct(value: &str) -> Option<PetInstinct> {
-    PetInstinct::ALL
-        .into_iter()
-        .find(|instinct| instinct.as_str() == value)
 }

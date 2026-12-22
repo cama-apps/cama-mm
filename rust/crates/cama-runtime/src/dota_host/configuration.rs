@@ -29,7 +29,7 @@ pub async fn guild_configure_command(
             "Choose at least one lobby setting; use `/admin dota manual` to change hosting.".into(),
         );
     }
-    blocking(move || {
+    blocking("Dota persistence", move || {
         let sessions = DotaSessionRepository::new(&path);
         let id = match pending {
             Some(id) => id,
@@ -86,7 +86,7 @@ pub async fn guild_configure_command(
         // A worker that has already read the old revision must fail its launch
         // intent write before it can send launch to Steam (and vice versa).
         sessions.update(&record, record.revision, now).map_err(|e| e.to_string())?;
-        Ok(format!("Lobby settings change queued for pending #{id}."))
+        Ok::<_, String>(format!("Lobby settings change queued for pending #{id}."))
     }).await
 }
 

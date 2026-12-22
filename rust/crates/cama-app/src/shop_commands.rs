@@ -1,502 +1,17 @@
-//! Discord-independent shop command policy and atomic settlement seams.
-//!
-//! This module keeps the command's validation order, visibility decisions,
-//! pricing, and transaction boundaries independent from the Discord
-//! transport.  Adapters implement the ports below without being able to
-//! write the same purchase twice.
-
-use std::collections::HashMap;
-use std::sync::Mutex;
+//! Shop prices, the mana item catalogue and hostile item effects.
 
 use cama_db::shop_runtime::{
     HostileDestination, HostileLossRequest, HostileLossSettlement, ShopPlayer,
 };
+use cama_db::soft_avoid_repository::SOFT_AVOID_GAMES;
 use cama_domain::economy_scaling::{scale_deflationary_minigame_jc_delta, scale_minigame_jc_delta};
+use cama_domain::mana::Land;
 use serde_json::json;
 
-pub const SHOP_ANNOUNCE_COST: i64 = 10;
-pub const SHOP_ANNOUNCE_TARGET_COST: i64 = 100;
-pub const SHOP_JOPA_COIN_COST: i64 = 10_000;
-pub const SHOP_NEW_MYSTERY_GIFT_COST: i64 = 20_000;
-pub const SHOP_DOUBLE_OR_NOTHING_COST: i64 = 50;
-pub const SHOP_RECALIBRATE_COST: i64 = 300;
 pub const SHOP_SOFT_AVOID_COST: i64 = 500;
 pub const SOFT_AVOID_MIN_COST: i64 = 250;
 pub const SOFT_AVOID_WINRATE_COST_SCALE: i64 = 1_000;
 pub const SOFT_AVOID_MIN_TEAMMATE_GAMES: i64 = 3;
-pub const SOFT_AVOID_GAMES: i64 = 10;
-pub const PACKAGE_DEAL_MAX_GAMES: i64 = 10;
-pub const PACKAGE_DEAL_NO_ACTIVE_COST: i64 = 1;
-pub const PINGEDASH_COST: i64 = 10;
-pub const PINGEDKEVIN_COST: i64 = PINGEDASH_COST;
-pub const PINGEDASH_COOLDOWN_SECONDS: i64 = 86_400;
-pub const DOUBLE_OR_NOTHING_COOLDOWN_SECONDS: i64 = 2_592_000;
-pub const PINGEDASH_TENOR_URL: &str = "https://tenor.com/view/hiash-gif-25282310";
-pub const PINGEDKEVIN_TENOR_URL: &str =
-    "https://tenor.com/view/in-trouble-mad-face-gif-10963449859613356314";
-pub const HOSTILE_LOSS_MIN_BALANCE: i64 = 50;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Visibility {
-    Public,
-    Ephemeral,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResponsePhase {
-    Initial,
-    FollowupAfterPublicDefer,
-    FollowupAfterEphemeralDefer,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandResponse {
-    pub content: String,
-    pub visibility: Visibility,
-    pub phase: ResponsePhase,
-    pub embed_title: Option<String>,
-    pub allowed_users: Vec<i64>,
-}
-
-impl CommandResponse {
-    fn initial_ephemeral(content: impl Into<String>) -> Self {
-        Self {
-            content: content.into(),
-            visibility: Visibility::Ephemeral,
-            phase: ResponsePhase::Initial,
-            embed_title: None,
-            allowed_users: Vec::new(),
-        }
-    }
-
-    fn public_followup(content: impl Into<String>, embed_title: Option<&str>) -> Self {
-        Self {
-            content: content.into(),
-            visibility: Visibility::Public,
-            phase: ResponsePhase::FollowupAfterPublicDefer,
-            embed_title: embed_title.map(str::to_owned),
-            allowed_users: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PaidPingKind {
-    Dash,
-    Kevin,
-}
-
-impl PaidPingKind {
-    #[must_use]
-    pub const fn command_name(self) -> &'static str {
-        match self {
-            Self::Dash => "pingedash",
-            Self::Kevin => "pingedkevin",
-        }
-    }
-
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Dash => "Pingedash",
-            Self::Kevin => "PingedKevin",
-        }
-    }
-
-    #[must_use]
-    pub const fn tenor_url(self) -> &'static str {
-        match self {
-            Self::Dash => PINGEDASH_TENOR_URL,
-            Self::Kevin => PINGEDKEVIN_TENOR_URL,
-        }
-    }
-
-    #[must_use]
-    pub fn description(self) -> String {
-        let cost = match self {
-            Self::Dash => PINGEDASH_COST,
-            Self::Kevin => PINGEDKEVIN_COST,
-        };
-        format!("Spend {cost} jopacoin to send the {}", self.display_name())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PurchaseFailureReason {
-    NotRegistered,
-    OnCooldown,
-    InsufficientBalance,
-    NothingToDouble,
-    InDebt,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaidPingPurchase {
-    pub success: bool,
-    pub reason: Option<PurchaseFailureReason>,
-    pub balance: i64,
-    pub cooldown_ends_at: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LedgerEntry {
-    pub account_id: i64,
-    pub guild_id: i64,
-    pub delta: i64,
-    pub source: String,
-    pub related_type: String,
-    pub related_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DoubleOrNothingSpin {
-    pub account_id: i64,
-    pub guild_id: i64,
-    pub cost: i64,
-    pub balance_at_risk: i64,
-    pub balance_after: i64,
-    pub won: bool,
-    pub spin_time: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DoubleOrNothingRequest {
-    pub account_id: i64,
-    pub guild_id: i64,
-    pub cost: i64,
-    pub won: bool,
-    pub now: i64,
-    pub cooldown_seconds: i64,
-    pub bypass_cooldown: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DoubleOrNothingSettlement {
-    pub success: bool,
-    pub reason: Option<PurchaseFailureReason>,
-    pub balance_before: i64,
-    pub balance_at_risk: i64,
-    pub balance_after: i64,
-    pub won: bool,
-    pub cooldown_ends_at: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct AccountState {
-    balance: i64,
-    last_double_or_nothing: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SettlementState {
-    accounts: HashMap<(i64, i64), AccountState>,
-    ledger: Vec<LedgerEntry>,
-    spins: Vec<DoubleOrNothingSpin>,
-}
-
-/// A deterministic, mutex-serialized implementation of the command's atomic
-/// semantics.  It is suitable for parity tests; production uses the same API
-/// through a SQLite adapter against Python's existing tables.
-#[derive(Debug, Default)]
-pub struct InMemoryShopSettlement {
-    state: Mutex<SettlementState>,
-}
-
-impl InMemoryShopSettlement {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register(&self, account_id: i64, guild_id: i64, balance: i64) {
-        self.state
-            .lock()
-            .expect("shop settlement mutex poisoned")
-            .accounts
-            .insert(
-                (account_id, guild_id),
-                AccountState {
-                    balance,
-                    ..AccountState::default()
-                },
-            );
-    }
-
-    pub fn set_balance(&self, account_id: i64, guild_id: i64, balance: i64) {
-        if let Some(account) = self
-            .state
-            .lock()
-            .expect("shop settlement mutex poisoned")
-            .accounts
-            .get_mut(&(account_id, guild_id))
-        {
-            account.balance = balance;
-        }
-    }
-
-    #[must_use]
-    pub fn balance(&self, account_id: i64, guild_id: i64) -> Option<i64> {
-        self.state
-            .lock()
-            .expect("shop settlement mutex poisoned")
-            .accounts
-            .get(&(account_id, guild_id))
-            .map(|account| account.balance)
-    }
-
-    #[must_use]
-    pub fn ledger(&self) -> Vec<LedgerEntry> {
-        self.state
-            .lock()
-            .expect("shop settlement mutex poisoned")
-            .ledger
-            .clone()
-    }
-
-    #[must_use]
-    pub fn spins(&self) -> Vec<DoubleOrNothingSpin> {
-        self.state
-            .lock()
-            .expect("shop settlement mutex poisoned")
-            .spins
-            .clone()
-    }
-
-    /// Settle the entire gamble under one lock.  `persist_spin=false` models a
-    /// failed spin-row insert and proves that no balance/cooldown mutation leaks.
-    pub fn settle_double_or_nothing(
-        &self,
-        request: DoubleOrNothingRequest,
-        persist_spin: bool,
-    ) -> Result<DoubleOrNothingSettlement, &'static str> {
-        let mut state = self.state.lock().expect("shop settlement mutex poisoned");
-        let Some(account_snapshot) = state
-            .accounts
-            .get(&(request.account_id, request.guild_id))
-            .cloned()
-        else {
-            return Ok(rejected_double(
-                PurchaseFailureReason::NotRegistered,
-                0,
-                request.won,
-                None,
-            ));
-        };
-
-        if let Some(last_used) = account_snapshot.last_double_or_nothing {
-            let cooldown_ends_at = last_used.saturating_add(request.cooldown_seconds);
-            if !request.bypass_cooldown && request.now < cooldown_ends_at {
-                return Ok(rejected_double(
-                    PurchaseFailureReason::OnCooldown,
-                    account_snapshot.balance,
-                    request.won,
-                    Some(cooldown_ends_at),
-                ));
-            }
-        }
-        let reason = if account_snapshot.balance < 0 {
-            Some(PurchaseFailureReason::InDebt)
-        } else if account_snapshot.balance < request.cost {
-            Some(PurchaseFailureReason::InsufficientBalance)
-        } else if account_snapshot.balance == request.cost {
-            Some(PurchaseFailureReason::NothingToDouble)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            return Ok(rejected_double(
-                reason,
-                account_snapshot.balance,
-                request.won,
-                None,
-            ));
-        }
-        if !persist_spin {
-            return Err("forced log failure");
-        }
-
-        let balance_before = account_snapshot.balance;
-        let balance_at_risk = balance_before - request.cost;
-        let balance_after = if request.won {
-            balance_at_risk.saturating_mul(2)
-        } else {
-            0
-        };
-        let account = state
-            .accounts
-            .get_mut(&(request.account_id, request.guild_id))
-            .expect("account existed in snapshot");
-        account.balance = balance_after;
-        account.last_double_or_nothing = Some(request.now);
-        state.spins.push(DoubleOrNothingSpin {
-            account_id: request.account_id,
-            guild_id: request.guild_id,
-            cost: request.cost,
-            balance_at_risk,
-            balance_after,
-            won: request.won,
-            spin_time: request.now,
-        });
-        state.ledger.push(LedgerEntry {
-            account_id: request.account_id,
-            guild_id: request.guild_id,
-            delta: balance_after - balance_before,
-            source: "double_or_nothing".to_owned(),
-            related_type: "command".to_owned(),
-            related_id: "double_or_nothing".to_owned(),
-        });
-        Ok(DoubleOrNothingSettlement {
-            success: true,
-            reason: None,
-            balance_before,
-            balance_at_risk,
-            balance_after,
-            won: request.won,
-            cooldown_ends_at: Some(request.now.saturating_add(request.cooldown_seconds)),
-        })
-    }
-}
-
-fn rejected_double(
-    reason: PurchaseFailureReason,
-    balance: i64,
-    won: bool,
-    cooldown_ends_at: Option<i64>,
-) -> DoubleOrNothingSettlement {
-    DoubleOrNothingSettlement {
-        success: false,
-        reason: Some(reason),
-        balance_before: balance,
-        balance_at_risk: balance,
-        balance_after: balance,
-        won,
-        cooldown_ends_at,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Choice {
-    pub name: &'static str,
-    pub value: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimpleProduct {
-    Announce,
-    AnnounceTarget,
-    JopaCoin,
-    MysteryGift,
-    Recalibrate,
-}
-
-impl SimpleProduct {
-    #[must_use]
-    pub const fn cost(self) -> i64 {
-        match self {
-            Self::Announce => SHOP_ANNOUNCE_COST,
-            Self::AnnounceTarget => SHOP_ANNOUNCE_TARGET_COST,
-            Self::JopaCoin => SHOP_JOPA_COIN_COST,
-            Self::MysteryGift => SHOP_NEW_MYSTERY_GIFT_COST,
-            Self::Recalibrate => SHOP_RECALIBRATE_COST,
-        }
-    }
-
-    #[must_use]
-    pub const fn source(self) -> &'static str {
-        match self {
-            Self::Announce | Self::AnnounceTarget => "shop_announce",
-            Self::JopaCoin => "shop_jopa_coin",
-            Self::MysteryGift => "shop_mystery_gift",
-            Self::Recalibrate => "shop_recalibrate",
-        }
-    }
-
-    const fn embed_title(self) -> &'static str {
-        match self {
-            Self::Announce | Self::AnnounceTarget => "WEALTH ANNOUNCEMENT",
-            Self::JopaCoin => "Jopa Coin(TM) Minted!",
-            Self::MysteryGift => "Arcana/Immortal Gift Redeemed!",
-            Self::Recalibrate => "Rating Recalibration",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpendIntent {
-    pub amount: i64,
-    pub source: &'static str,
-    pub actor_id: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SimplePurchaseOutcome {
-    pub response: CommandResponse,
-    pub spend: Option<SpendIntent>,
-    pub delivered: bool,
-    pub notice_transport_lapsed: bool,
-}
-
-#[must_use]
-pub fn simple_purchase(
-    product: SimpleProduct,
-    user_id: i64,
-    registered: bool,
-    observed_balance: i64,
-    debit_committed: bool,
-    notice_transport_alive: bool,
-) -> SimplePurchaseOutcome {
-    let cost = product.cost();
-    if !registered {
-        return SimplePurchaseOutcome {
-            response: CommandResponse::initial_ephemeral(
-                "You need to `/player register` before you can shop.",
-            ),
-            spend: None,
-            delivered: false,
-            notice_transport_lapsed: !notice_transport_alive,
-        };
-    }
-    if observed_balance < cost {
-        return SimplePurchaseOutcome {
-            response: CommandResponse::initial_ephemeral(format!(
-                "You need {cost} jopacoin for this, but you only have {observed_balance}."
-            )),
-            spend: None,
-            delivered: false,
-            notice_transport_lapsed: !notice_transport_alive,
-        };
-    }
-    let spend = Some(SpendIntent {
-        amount: cost,
-        source: product.source(),
-        actor_id: user_id,
-    });
-    if !debit_committed {
-        return SimplePurchaseOutcome {
-            response: CommandResponse::initial_ephemeral(format!(
-                "You no longer have {cost} jopacoin for this."
-            )),
-            spend,
-            delivered: false,
-            notice_transport_lapsed: !notice_transport_alive,
-        };
-    }
-    SimplePurchaseOutcome {
-        response: CommandResponse::public_followup("", Some(product.embed_title())),
-        spend,
-        delivered: true,
-        notice_transport_lapsed: false,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecalibrationEligibility {
-    Allowed,
-    NotRegistered,
-    NoRating,
-    InsufficientGames { games_played: i64, min_games: i64 },
-    OnCooldown { ends_at: i64 },
-}
 
 #[must_use]
 pub fn soft_avoid_choice_name(configured_default: i64) -> String {
@@ -527,11 +42,6 @@ pub fn calculate_soft_avoid_cost(pairing: Option<PairingRecord>, configured_defa
     (numerator / pairing.games_together).max(SOFT_AVOID_MIN_COST)
 }
 
-#[must_use]
-pub fn package_deal_games(configured_duration: i64) -> i64 {
-    configured_duration.min(PACKAGE_DEAL_MAX_GAMES)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManaTier {
     Cheap,
@@ -543,7 +53,7 @@ pub enum ManaTier {
 pub struct ManaItemSpec {
     pub key: &'static str,
     pub name: &'static str,
-    pub color: &'static str,
+    pub land: Land,
     pub cost: i64,
     pub tier: ManaTier,
     pub target_required: bool,
@@ -554,7 +64,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "pyroclasm",
         name: "Pyroclasm",
-        color: "Red",
+        land: Land::Mountain,
         cost: 25,
         tier: ManaTier::Cheap,
         target_required: false,
@@ -563,7 +73,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "insight",
         name: "Insight",
-        color: "Blue",
+        land: Land::Island,
         cost: 10,
         tier: ManaTier::Cheap,
         target_required: true,
@@ -572,7 +82,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "sapling",
         name: "Sapling",
-        color: "Green",
+        land: Land::Forest,
         cost: 10,
         tier: ManaTier::Cheap,
         target_required: false,
@@ -581,7 +91,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "reprieve",
         name: "Reprieve",
-        color: "White",
+        land: Land::Plains,
         cost: 15,
         tier: ManaTier::Cheap,
         target_required: false,
@@ -590,7 +100,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "soul_harvest",
         name: "Soul Harvest",
-        color: "Black",
+        land: Land::Swamp,
         cost: 25,
         tier: ManaTier::Cheap,
         target_required: false,
@@ -599,7 +109,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "dynamite_cache",
         name: "Dynamite Cache",
-        color: "Red",
+        land: Land::Mountain,
         cost: 35,
         tier: ManaTier::Mid,
         target_required: false,
@@ -608,7 +118,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "mana_shield",
         name: "Mana Shield",
-        color: "Blue",
+        land: Land::Island,
         cost: 35,
         tier: ManaTier::Mid,
         target_required: false,
@@ -617,7 +127,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "regrowth",
         name: "Regrowth",
-        color: "Green",
+        land: Land::Forest,
         cost: 25,
         tier: ManaTier::Mid,
         target_required: false,
@@ -626,7 +136,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "aegis",
         name: "Aegis",
-        color: "White",
+        land: Land::Plains,
         cost: 35,
         tier: ManaTier::Mid,
         target_required: false,
@@ -635,7 +145,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "blood_pact",
         name: "Blood Pact",
-        color: "Black",
+        land: Land::Swamp,
         cost: 75,
         tier: ManaTier::Mid,
         target_required: true,
@@ -644,7 +154,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "wildfire",
         name: "Wildfire",
-        color: "Red",
+        land: Land::Mountain,
         cost: 150,
         tier: ManaTier::Ultimate,
         target_required: false,
@@ -653,7 +163,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "counterspell",
         name: "Counterspell",
-        color: "Blue",
+        land: Land::Island,
         cost: 75,
         tier: ManaTier::Ultimate,
         target_required: false,
@@ -662,7 +172,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "overgrowth",
         name: "Overgrowth",
-        color: "Green",
+        land: Land::Forest,
         cost: 90,
         tier: ManaTier::Ultimate,
         target_required: false,
@@ -671,7 +181,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "sanctuary",
         name: "Sanctuary",
-        color: "White",
+        land: Land::Plains,
         cost: 90,
         tier: ManaTier::Ultimate,
         target_required: true,
@@ -680,7 +190,7 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
     ManaItemSpec {
         key: "dark_bargain",
         name: "Dark Bargain",
-        color: "Black",
+        land: Land::Swamp,
         cost: 150,
         tier: ManaTier::Ultimate,
         target_required: false,
@@ -691,71 +201,6 @@ pub const MANA_ITEMS: &[ManaItemSpec] = &[
 #[must_use]
 pub fn mana_item(key: &str) -> Option<ManaItemSpec> {
     MANA_ITEMS.iter().find(|item| item.key == key).copied()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManaPurchaseFailure {
-    AlreadyUsed,
-    PurchaseInProgress,
-    ManaTapped,
-    NotRegistered,
-    InsufficientBalance,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LossKind {
-    Bet {
-        won: bool,
-        amount: i64,
-        leverage: i64,
-    },
-    Wheel {
-        result: i64,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LossRecord {
-    pub account_id: i64,
-    pub guild_id: i64,
-    pub occurred_at: i64,
-    pub kind: LossKind,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LossAggregates {
-    pub largest: i64,
-    pub total: i64,
-}
-
-#[must_use]
-pub fn recent_loss_aggregates(
-    records: &[LossRecord],
-    account_id: i64,
-    guild_id: i64,
-    cutoff: i64,
-) -> LossAggregates {
-    records
-        .iter()
-        .filter(|record| {
-            record.account_id == account_id
-                && record.guild_id == guild_id
-                && record.occurred_at >= cutoff
-        })
-        .filter_map(|record| match record.kind {
-            LossKind::Bet {
-                won: false,
-                amount,
-                leverage,
-            } => Some(amount.saturating_mul(leverage)),
-            LossKind::Wheel { result } if result < 0 => Some(result.saturating_abs()),
-            _ => None,
-        })
-        .fold(LossAggregates::default(), |mut aggregate, loss| {
-            aggregate.largest = aggregate.largest.max(loss);
-            aggregate.total = aggregate.total.saturating_add(loss);
-            aggregate
-        })
 }
 
 /// Settings the hostile mana-shop effects read.

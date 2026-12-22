@@ -105,173 +105,6 @@ pub fn round_prestige_perk_bonus_half_up(value: f64) -> i64 {
     (value.max(0.0) + 0.5) as i64
 }
 
-pub const READING_STONE_SAFE_HINTS: [&str; 3] = [
-    "The walls whisper of patience here.",
-    "A familiar rhythm — caution holds today.",
-    "Stillness gathers along the safer passage.",
-];
-
-pub const READING_STONE_RISKY_HINTS: [&str; 3] = [
-    "The stones hum louder beside the bolder path.",
-    "Something glints just past the edge of the dark.",
-    "An unseen pull tugs you onward.",
-];
-
-pub const READING_STONE_DESPERATE_HINTS: [&str; 3] = [
-    "Old bones remember reckless feet.",
-    "The rock itself seems to dare you forward.",
-    "A wild current beckons from the deepest dark.",
-];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReadingStoneDirection {
-    Safe,
-    Risky,
-    Desperate,
-}
-
-impl ReadingStoneDirection {
-    const fn hints(self) -> &'static [&'static str; 3] {
-        match self {
-            Self::Safe => &READING_STONE_SAFE_HINTS,
-            Self::Risky => &READING_STONE_RISKY_HINTS,
-            Self::Desperate => &READING_STONE_DESPERATE_HINTS,
-        }
-    }
-}
-
-/// Return whether an authored event contains an economically or mechanically
-/// harmful outcome. Both canonical options and the legacy `outcomes` shape
-/// are supported because Veteran Miner applies to both catalogs.
-#[must_use]
-pub fn event_has_risk(event: &serde_json::Value) -> bool {
-    let Some(event) = event.as_object() else {
-        return false;
-    };
-    for option_key in ["safe_option", "risky_option", "desperate_option"] {
-        let Some(option) = event.get(option_key).and_then(serde_json::Value::as_object) else {
-            continue;
-        };
-        if ["success", "failure"].into_iter().any(|outcome| {
-            option
-                .get(outcome)
-                .and_then(serde_json::Value::as_object)
-                .is_some_and(prestige_outcome_has_risk)
-        }) {
-            return true;
-        }
-    }
-    event
-        .get("outcomes")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|outcomes| {
-            outcomes
-                .values()
-                .filter_map(serde_json::Value::as_object)
-                .any(prestige_outcome_has_risk)
-        })
-}
-
-fn prestige_outcome_has_risk(outcome: &serde_json::Map<String, serde_json::Value>) -> bool {
-    ["jc", "advance"]
-        .into_iter()
-        .any(|key| outcome.get(key).is_some_and(prestige_has_negative_number))
-        || outcome.get("cave_in").is_some_and(prestige_python_truthy)
-        || outcome
-            .get("streak_loss")
-            .and_then(prestige_json_integer)
-            .is_some_and(|loss| loss > 0)
-        || outcome.get("curse").is_some_and(prestige_python_truthy)
-}
-
-fn prestige_has_negative_number(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Number(number) => number.as_f64().is_some_and(|number| number < 0.0),
-        serde_json::Value::Array(values) => values
-            .iter()
-            .any(|value| value.as_f64().is_some_and(|number| number < 0.0)),
-        _ => false,
-    }
-}
-
-fn prestige_json_integer(value: &serde_json::Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
-}
-
-fn prestige_python_truthy(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(value) => *value,
-        serde_json::Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
-        serde_json::Value::String(value) => !value.is_empty(),
-        serde_json::Value::Array(value) => !value.is_empty(),
-        serde_json::Value::Object(value) => !value.is_empty(),
-    }
-}
-
-/// Pick the authored option with the highest JC expected value. Ties retain
-/// Python's stable safe/risky/desperate traversal order.
-#[must_use]
-pub fn reading_the_stone_direction(event: &serde_json::Value) -> Option<ReadingStoneDirection> {
-    let event = event.as_object()?;
-    let mut best: Option<(ReadingStoneDirection, f64)> = None;
-    for (key, direction) in [
-        ("safe_option", ReadingStoneDirection::Safe),
-        ("risky_option", ReadingStoneDirection::Risky),
-        ("desperate_option", ReadingStoneDirection::Desperate),
-    ] {
-        let Some(option) = event.get(key).and_then(serde_json::Value::as_object) else {
-            continue;
-        };
-        let success_chance = option
-            .get("success_chance")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1.0);
-        let success = option
-            .get("success")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|outcome| outcome.get("jc"))
-            .map_or(0.0, average_prestige_jc);
-        let failure = option
-            .get("failure")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|outcome| outcome.get("jc"))
-            .map_or(0.0, average_prestige_jc);
-        let expected_value = success_chance * success + (1.0 - success_chance) * failure;
-        if best.is_none_or(|(_, best_value)| expected_value > best_value) {
-            best = Some((direction, expected_value));
-        }
-    }
-    best.map(|(direction, _)| direction)
-}
-
-/// Select atmospheric Reading-the-Stone copy after the caller supplies an
-/// entropy-derived index. No expected-value number enters the returned copy.
-#[must_use]
-pub fn reading_the_stone_hint(
-    event: &serde_json::Value,
-    hint_choice: usize,
-) -> Option<&'static str> {
-    let hints = reading_the_stone_direction(event)?.hints();
-    Some(hints[hint_choice % hints.len()])
-}
-
-fn average_prestige_jc(value: &serde_json::Value) -> f64 {
-    match value {
-        serde_json::Value::Number(value) => value.as_f64().unwrap_or(0.0),
-        serde_json::Value::Array(values) if !values.is_empty() => {
-            values
-                .iter()
-                .filter_map(serde_json::Value::as_f64)
-                .sum::<f64>()
-                / values.len() as f64
-        }
-        _ => 0.0,
-    }
-}
-
 #[cfg(test)]
 pub const PRESTIGE_CROWNS: [&str; 21] = [
     "", "⛏️", "💎", "👑", "💠", "⭐", "🔱", "♾️", "🔥", "🌌", "🖤", "🖤", "🖤", "🖤", "🖤", "🖤",
@@ -653,7 +486,6 @@ const CORRUPT_ECHO: &[EffectSpec] = &[boolean("min_advance_roll", true)];
 pub struct CorruptionDefinition {
     pub id: &'static str,
     pub description: &'static str,
-    pub weird: bool,
     pub effects: &'static [EffectSpec],
 }
 
@@ -669,37 +501,31 @@ const CORRUPTION_BAD: [CorruptionDefinition; 6] = [
     CorruptionDefinition {
         id: "corrupt_jc",
         description: "-1 JC this dig",
-        weird: false,
         effects: CORRUPT_JC,
     },
     CorruptionDefinition {
         id: "corrupt_cave_in",
         description: "+3% cave-in this dig",
-        weird: false,
         effects: CORRUPT_CAVE_IN,
     },
     CorruptionDefinition {
         id: "corrupt_advance",
         description: "-1 advance this dig",
-        weird: false,
         effects: CORRUPT_ADVANCE,
     },
     CorruptionDefinition {
         id: "corrupt_luminosity",
         description: "-5 extra luminosity drain",
-        weird: false,
         effects: CORRUPT_LUMINOSITY,
     },
     CorruptionDefinition {
         id: "corrupt_no_artifact",
         description: "No artifact roll this dig",
-        weird: false,
         effects: CORRUPT_NO_ARTIFACT,
     },
     CorruptionDefinition {
         id: "corrupt_risky",
         description: "Risky event success -5%",
-        weird: false,
         effects: CORRUPT_RISKY,
     },
 ];
@@ -708,25 +534,21 @@ const CORRUPTION_WEIRD: [CorruptionDefinition; 4] = [
     CorruptionDefinition {
         id: "corrupt_double_half",
         description: "JC doubled then halved (net loss on odd)",
-        weird: true,
         effects: CORRUPT_DOUBLE_HALF,
     },
     CorruptionDefinition {
         id: "corrupt_ominous_name",
         description: "Tunnel name temporarily changes to something ominous",
-        weird: true,
         effects: CORRUPT_OMINOUS,
     },
     CorruptionDefinition {
         id: "corrupt_fixed_jc",
         description: "You find exactly 1 JC. Always 1. No more, no less.",
-        weird: true,
         effects: CORRUPT_FIXED,
     },
     CorruptionDefinition {
         id: "corrupt_echo",
         description: "Your pickaxe swings echo twice. Advance is rolled twice, take the lower.",
-        weird: true,
         effects: CORRUPT_ECHO,
     },
 ];

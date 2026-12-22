@@ -4,20 +4,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::offload;
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::balance_history_service::BalanceHistoryService;
-use cama_app::dedicated_lobby_channel::UserId;
 use cama_app::drawing::{
     GambaInfo, GambaPoint, GambaStats, HeroPerformanceEntry, POSITION_AXES, RatingHistoryEntry,
     draw_balance_chart, draw_gamba_chart, draw_hero_performance_chart, draw_lane_distribution,
     draw_position_winrate_radar, draw_rating_history_chart, draw_role_graph,
 };
-use cama_app::embeds::LobbyKind;
 use cama_app::match_discovery::SteamId;
 use cama_app::opendota_http::{OpenDotaHttpClient, OpenDotaRuntimeServices};
-use cama_app::opendota_player_service::{
-    OpenDotaPlayerService, RecordedHeroCatalog, SystemOpenDotaPlayerClock,
-};
+use cama_app::opendota_player_service::OpenDotaPlayerService;
 use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::{MatchRepository, PlayerRepository};
 use cama_db::gambling_stats_repository::{
@@ -32,9 +30,12 @@ use cama_db::predictions_repository::{CONTRACT_VALUE, PredictionRepository};
 use cama_db::rating_history_repository::RatingHistoryRepository;
 use cama_db::tip_repository::TipRepository;
 use cama_db::wrapped_repository::WrappedRepository;
+use cama_domain::clock::SystemClock;
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::{
     JOPACOIN_EMOTE, TOMBSTONE_EMOJI, format_grouped, format_grouped_signed,
 };
+use cama_domain::guild::{UserId, normalize_guild_id};
 use cama_domain::rating::cap_glicko_rd;
 use cama_domain::rating_insights::rd_to_certainty;
 use cama_domain::role_performance::MIN_GAMES_FOR_WINRATE;
@@ -64,60 +65,9 @@ const PROFILE_COMMAND_WINDOW: Duration = Duration::from_secs(30);
 const PROFILE_COMMAND_LIMIT: usize = 5;
 const PROFILE_COMPONENT_PREFIX: &str = "profile:";
 
-type LiveDotaProfileService = OpenDotaPlayerService<
-    OpenDotaPlayerRepository,
-    OpenDotaHttpClient,
-    SystemOpenDotaPlayerClock,
-    RecordedHeroCatalog,
->;
+type LiveDotaProfileService =
+    OpenDotaPlayerService<OpenDotaPlayerRepository, OpenDotaHttpClient, SystemClock>;
 type ProfileChartJob<'a> = Box<dyn FnOnce() -> Vec<u8> + Send + 'a>;
-
-/// Read-only evidence returned by the profile economy adapter.
-///
-/// This deliberately contains counts and normalized source totals instead of
-/// chart bytes.  The disposable snapshot smoke uses it to prove that the
-/// production balance-history reads can consume a copied current-schema
-/// database without starting Python or depending on Discord/OpenDota.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProfileBalanceHistorySnapshot {
-    pub event_count: usize,
-    pub source_event_counts: BTreeMap<String, usize>,
-    pub source_totals: BTreeMap<String, i64>,
-}
-
-/// Read the production profile economy history from an already admitted
-/// SQLite database.
-///
-/// This is intentionally a small, transport-free entry point for cutover
-/// evidence.  It uses the same [`SqliteBalanceHistoryPort`] composed into the
-/// live `/profile` provider and performs no schema creation or migration.
-pub fn read_balance_history_snapshot(
-    database_path: impl AsRef<Path>,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<ProfileBalanceHistorySnapshot, String> {
-    let history = BalanceHistoryService::new(
-        profile_balance_history::SqliteBalanceHistoryPort::new(database_path),
-    )
-    .get_balance_event_series_concurrently(discord_id, guild_id)
-    .map_err(|error| format!("profile balance-history worker failed: {error}"))?;
-
-    let mut source_event_counts = BTreeMap::new();
-    let mut source_totals = BTreeMap::new();
-    for point in &history.series {
-        *source_event_counts
-            .entry(point.event.source.to_owned())
-            .or_insert(0) += 1;
-        *source_totals
-            .entry(point.event.source.to_owned())
-            .or_insert(0) += point.event.delta;
-    }
-    Ok(ProfileBalanceHistorySnapshot {
-        event_count: history.series.len(),
-        source_event_counts,
-        source_totals,
-    })
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ProfileTab {
@@ -139,7 +89,7 @@ pub struct ProfileRegistrationProvider {
 
 impl ProfileRegistrationProvider {
     /// Compose the live command from the existing SQLite adapters and the
-    /// shared production OpenDota transport retained by `ServiceContainer`.
+    /// shared production OpenDota transport.
     #[must_use]
     pub fn new(database_path: impl AsRef<Path>, opendota: Arc<OpenDotaRuntimeServices>) -> Self {
         Self::with_timeout(database_path, opendota, PROFILE_VIEW_TIMEOUT)
@@ -290,15 +240,11 @@ impl ProfileHandler {
             .map_err(|_| "profile rate-limit lock was poisoned".to_owned())?
             .retry_after_seconds(guild_id, user_id);
         if let Some(retry_after) = retry_after {
-            return responder
-                .respond(
-                    InteractionResponse::message(format!(
-                        "⏳ Please wait {retry_after}s before using `/profile` again."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return respond_ephemeral(
+                &responder,
+                format!("⏳ Please wait {retry_after}s before using `/profile` again."),
+            )
+            .await;
         }
         if let Err(error) = responder.defer(false).await {
             warn!(%error, "unable to defer profile interaction");
@@ -318,33 +264,27 @@ impl ProfileHandler {
             })
             .unwrap_or_default();
         let sources = self.sources.clone();
-        let registered_name =
-            tokio::task::spawn_blocking(move || sources.registered_name(target_id, guild_id))
-                .await
-                .map_err(|error| format!("profile player lookup task failed: {error}"))??;
+        let registered_name = offload("profile player lookup", move || {
+            sources.registered_name(target_id, guild_id)
+        })
+        .await??;
         if registered_name.is_none() {
             let target_name = names.resolve(target_id);
-            return responder
-                .followup(
-                    InteractionResponse::message("").embed(
+            return followup(&responder, InteractionResponse::message("").embed(
                         InteractionEmbed::titled("Not Registered")
                             .description(format!(
                                 "{target_name} is not registered.\nUse `/player register` to get started."
                             ))
                             .color(DISCORD_RED),
-                    ),
-                )
-                .await
-                .map_err(|error| error.to_string());
+                    )).await;
         };
         let target_name = names.resolve(target_id);
         let sources = self.sources.clone();
         let build_name = target_name.clone();
-        let page = tokio::task::spawn_blocking(move || {
+        let page = offload("profile overview", move || {
             sources.build_page(ProfileTab::Overview, target_id, guild_id, &build_name)
         })
-        .await
-        .map_err(|error| format!("profile overview task failed: {error}"))??;
+        .await??;
 
         let state = Arc::new(tokio::sync::Mutex::new(ProfileViewState {
             target_id,
@@ -359,10 +299,7 @@ impl ProfileHandler {
             .map_err(|_| "profile view registry lock was poisoned".to_owned())?
             .insert(view_id, state);
         let response = profile_response(page, view_id, ProfileTab::Overview);
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.schedule_expiry(view_id, receipt, responder);
         Ok(())
     }
@@ -394,15 +331,11 @@ impl ProfileHandler {
             None => None,
         };
         let Some(mut state) = state.filter(|state| state.guild_id == guild_id) else {
-            return responder
-                .respond(
-                    InteractionResponse::message(
-                        "This profile view has expired. Run `/profile` again.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return respond_ephemeral(
+                &responder,
+                "This profile view has expired. Run `/profile` again.",
+            )
+            .await;
         };
 
         let now = Instant::now();
@@ -411,10 +344,7 @@ impl ProfileHandler {
             .get(&user_id)
             .is_some_and(|last| now.duration_since(*last) < PROFILE_CLICK_WINDOW)
         {
-            return responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string());
+            return responder.defer(false).await.map_err(Into::into);
         }
         state.last_click.insert(user_id, now);
         let cached = state.cache.get(&tab).cloned();
@@ -430,11 +360,10 @@ impl ProfileHandler {
             let target_id = state.target_id;
             let guild_id = state.guild_id;
             let target_name = state.target_name.clone();
-            let page = tokio::task::spawn_blocking(move || {
+            let page = offload(&format!("profile {tab:?}"), move || {
                 sources.build_page(tab, target_id, guild_id, &target_name)
             })
-            .await
-            .map_err(|error| format!("profile {tab:?} task failed: {error}"))??;
+            .await??;
             if tab.expensive() {
                 state.cache.insert(tab, page.clone());
             }
@@ -1013,7 +942,7 @@ impl ProfileDataSources {
             .map_err(|error| error.to_string())?;
         let history = self
             .balance_history
-            .get_balance_event_series(discord_id, MatchRepository::normalize_guild_id(guild_id));
+            .get_balance_event_series(discord_id, normalize_guild_id(guild_id));
         let (balance_emoji, color) = match player.jopacoin_balance.cmp(&0) {
             std::cmp::Ordering::Greater => ("💰", DISCORD_GREEN),
             std::cmp::Ordering::Less => ("⚠️", DISCORD_RED),

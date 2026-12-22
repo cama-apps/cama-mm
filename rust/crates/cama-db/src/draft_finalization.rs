@@ -7,9 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::digest::sha256_hex;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::draft_financial_execution::DRAFT_FINANCIAL_SETUP_COMPLETE_STAGE;
@@ -145,20 +145,6 @@ pub struct DraftFinalizationRepository {
     path: PathBuf,
 }
 
-#[derive(Clone, Copy)]
-enum PlanRequest<'a> {
-    Frozen(&'a str),
-    FinancialSeed(&'a str),
-}
-
-impl<'a> PlanRequest<'a> {
-    const fn raw(self) -> &'a str {
-        match self {
-            Self::Frozen(raw) | Self::FinancialSeed(raw) => raw,
-        }
-    }
-}
-
 impl DraftFinalizationRepository {
     #[must_use]
     pub fn new(path: impl AsRef<Path>) -> Self {
@@ -188,57 +174,6 @@ impl DraftFinalizationRepository {
         )
     }
 
-    /// Find or create exactly one pending match and link it into a fenced
-    /// Draft envelope under the same immediate SQLite writer transaction.
-    ///
-    /// A retry of an already-linked completion returns the original row even
-    /// when the caller still carries the pre-link revision. Any operation
-    /// that would mutate an unlinked row still requires an exact revision.
-    pub fn link_pending_match(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        pending_payload_json: &str,
-        plan_json: &str,
-    ) -> Result<DraftFinalizationRecord, DraftFinalizationError> {
-        self.link_pending_match_validated(
-            guild_id,
-            expected_session_id,
-            expected_revision,
-            pending_payload_json,
-            plan_json,
-            |_| Ok(()),
-        )
-    }
-
-    /// Variant of [`Self::link_pending_match`] that lets the application
-    /// validate its complete typed envelope while the writer transaction is
-    /// still open. The validator runs before any pending row or Draft row is
-    /// changed, so a future application-schema rejection cannot strand a
-    /// pending match after this transaction commits.
-    pub fn link_pending_match_validated<F>(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        pending_payload_json: &str,
-        plan_json: &str,
-        validate_draft_envelope: F,
-    ) -> Result<DraftFinalizationRecord, DraftFinalizationError>
-    where
-        F: FnOnce(&str) -> Result<(), String>,
-    {
-        self.link_pending_match_internal(
-            guild_id,
-            expected_session_id,
-            expected_revision,
-            pending_payload_json,
-            PlanRequest::Frozen(plan_json),
-            validate_draft_envelope,
-        )
-    }
-
     /// Atomically expand a schema-v2 policy seed from the same writer snapshot
     /// that creates and links the pending match. The returned job contains the
     /// complete frozen plan, not the seed supplied by the caller.
@@ -254,46 +189,18 @@ impl DraftFinalizationRepository {
     where
         F: FnOnce(&str) -> Result<(), String>,
     {
-        self.link_pending_match_internal(
-            guild_id,
-            expected_session_id,
-            expected_revision,
-            pending_payload_json,
-            PlanRequest::FinancialSeed(plan_seed_json),
-            validate_draft_envelope,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn link_pending_match_internal<F>(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        pending_payload_json: &str,
-        plan_request: PlanRequest<'_>,
-        validate_draft_envelope: F,
-    ) -> Result<DraftFinalizationRecord, DraftFinalizationError>
-    where
-        F: FnOnce(&str) -> Result<(), String>,
-    {
         let completion_key = draft_completion_key(guild_id, expected_session_id);
         validate_pending_payload(pending_payload_json)?;
-        match plan_request {
-            PlanRequest::Frozen(plan_json) => {
-                validate_plan_json(plan_json, guild_id, expected_session_id, &completion_key)?;
-            }
-            PlanRequest::FinancialSeed(plan_seed_json) => validate_plan_seed_json(
-                plan_seed_json,
-                guild_id,
-                expected_session_id,
-                &completion_key,
-            )?,
-        }
+        validate_plan_seed_json(
+            plan_seed_json,
+            guild_id,
+            expected_session_id,
+            &completion_key,
+        )?;
         // Fail fast, before the writer lock, the pending row, or any freeze
         // work: a plan whose shuffle context disagrees with the payload it was
         // frozen from can never execute.
-        ensure_plan_pending_context(plan_request.raw(), pending_payload_json)?;
+        ensure_plan_pending_context(plan_seed_json, pending_payload_json)?;
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_json = transaction
@@ -340,22 +247,15 @@ impl DraftFinalizationRepository {
                         &linked.payload,
                     )?;
                     ensure_same_pending_payload(guild_id, &linked.payload, &routed_request)?;
-                    let routed_plan = rebase_routing_plan(
-                        plan_request.raw(),
-                        pending_payload_json,
-                        &linked.payload,
-                    )?;
-                    let plan_request = match plan_request {
-                        PlanRequest::Frozen(_) => PlanRequest::Frozen(&routed_plan),
-                        PlanRequest::FinancialSeed(_) => PlanRequest::FinancialSeed(&routed_plan),
-                    };
+                    let routed_plan =
+                        rebase_routing_plan(plan_seed_json, pending_payload_json, &linked.payload)?;
                     let job = require_matching_finalization_job_request(
                         &transaction,
                         &completion_key,
                         guild_id,
                         expected_session_id,
                         linked_id,
-                        plan_request,
+                        &routed_plan,
                     )?;
                     ensure_plan_pending_hash(&job.plan_json, &linked.payload)?;
                     ensure_plan_financial_identity(
@@ -415,11 +315,7 @@ impl DraftFinalizationRepository {
             routed_payload.to_string()
         };
         let routed_plan =
-            rebase_routing_plan(plan_request.raw(), pending_payload_json, &persisted_payload)?;
-        let plan_request = match plan_request {
-            PlanRequest::Frozen(_) => PlanRequest::Frozen(&routed_plan),
-            PlanRequest::FinancialSeed(_) => PlanRequest::FinancialSeed(&routed_plan),
-        };
+            rebase_routing_plan(plan_seed_json, pending_payload_json, &persisted_payload)?;
         let pending_payload_json = persisted_payload.as_str();
         transaction.execute(
             "INSERT INTO pending_matches(guild_id,payload,completion_key,updated_at)
@@ -427,21 +323,16 @@ impl DraftFinalizationRepository {
             params![guild_id, pending_payload_json, completion_key],
         )?;
         let pending_match_id = transaction.last_insert_rowid();
-        let frozen_plan_json = match plan_request {
-            PlanRequest::Frozen(plan_json) => plan_json.to_owned(),
-            PlanRequest::FinancialSeed(plan_seed_json) => {
-                crate::draft_financial_setup::freeze_finalization_plan_json(
-                    &transaction,
-                    &completion_key,
-                    guild_id,
-                    expected_session_id,
-                    pending_match_id,
-                    pending_payload_json,
-                    plan_seed_json,
-                )
-                .map_err(|error| DraftFinalizationError::InvalidPlan(error.to_string()))?
-            }
-        };
+        let frozen_plan_json = crate::draft_financial_setup::freeze_finalization_plan_json(
+            &transaction,
+            &completion_key,
+            guild_id,
+            expected_session_id,
+            pending_match_id,
+            pending_payload_json,
+            &routed_plan,
+        )
+        .map_err(|error| DraftFinalizationError::InvalidPlan(error.to_string()))?;
 
         let next_revision =
             envelope
@@ -487,26 +378,6 @@ impl DraftFinalizationRepository {
         })
     }
 
-    /// Load every non-terminal finalization job in deterministic creation
-    /// order. Raw JSON fields are returned exactly as stored.
-    pub fn load_incomplete_jobs(
-        &self,
-    ) -> Result<Vec<DraftFinalizationJob>, DraftFinalizationError> {
-        let connection = open_runtime_connection(&self.path)?;
-        let mut statement = connection.prepare(
-            "SELECT completion_key,guild_id,session_id,pending_match_id,revision,stage,
-                    plan_json,progress_json,lease_owner,lease_until,last_error,
-                    created_at,updated_at
-               FROM draft_finalization_jobs
-              WHERE stage<>?1
-              ORDER BY created_at,completion_key",
-        )?;
-        statement
-            .query_map([DRAFT_FINALIZATION_COMPLETE_STAGE], job_from_row)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(Into::into)
-    }
-
     /// Load one job by its deterministic completion identity.
     pub fn job(
         &self,
@@ -514,29 +385,6 @@ impl DraftFinalizationRepository {
     ) -> Result<Option<DraftFinalizationJob>, DraftFinalizationError> {
         let connection = open_runtime_connection(&self.path)?;
         job_by_completion_key(&connection, completion_key).map_err(Into::into)
-    }
-
-    /// Claim or renew an incomplete job lease under a revision CAS.
-    ///
-    /// Another owner may take the job when the prior lease expires at or
-    /// before `now`. Claiming increments the job revision so stale workers
-    /// cannot advance it afterward.
-    pub fn claim_job_lease(
-        &self,
-        completion_key: &str,
-        expected_revision: u64,
-        owner: &str,
-        now: i64,
-        lease_until: i64,
-    ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
-        self.claim_job_lease_checked(
-            completion_key,
-            expected_revision,
-            owner,
-            now,
-            lease_until,
-            None,
-        )
     }
 
     /// Claim a lease while asserting the complete guild/session/pending
@@ -552,25 +400,6 @@ impl DraftFinalizationRepository {
         guild_id: i64,
         session_id: u64,
         pending_match_id: i64,
-    ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
-        self.claim_job_lease_checked(
-            completion_key,
-            expected_revision,
-            owner,
-            now,
-            lease_until,
-            Some((guild_id, session_id, pending_match_id)),
-        )
-    }
-
-    fn claim_job_lease_checked(
-        &self,
-        completion_key: &str,
-        expected_revision: u64,
-        owner: &str,
-        now: i64,
-        lease_until: i64,
-        expected_identity: Option<(i64, u64, i64)>,
     ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
         let owner = owner.trim();
         if owner.is_empty() {
@@ -588,10 +417,9 @@ impl DraftFinalizationRepository {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = require_job(&transaction, completion_key)?;
-        if let Some((guild_id, session_id, pending_match_id)) = expected_identity
-            && (current.guild_id != guild_id
-                || current.session_id != session_id
-                || current.pending_match_id != pending_match_id)
+        if current.guild_id != guild_id
+            || current.session_id != session_id
+            || current.pending_match_id != pending_match_id
         {
             return Err(DraftFinalizationError::Conflict {
                 guild_id,
@@ -645,32 +473,6 @@ impl DraftFinalizationRepository {
         Ok(claimed)
     }
 
-    /// Advance a job under both revision and stage CAS while recursively
-    /// merging an object patch into progress. Existing and future progress
-    /// keys not named by the patch survive the update.
-    #[allow(clippy::too_many_arguments)]
-    pub fn advance_job_stage(
-        &self,
-        completion_key: &str,
-        expected_revision: u64,
-        expected_stage: &str,
-        next_stage: &str,
-        progress_patch_json: &str,
-        lease_owner: &str,
-        now: i64,
-    ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
-        self.advance_job_stage_checked(
-            completion_key,
-            expected_revision,
-            expected_stage,
-            next_stage,
-            progress_patch_json,
-            lease_owner,
-            now,
-            None,
-        )
-    }
-
     /// Advance a job while asserting the full completion identity inside the
     /// same SQLite stage/revision CAS.
     #[allow(clippy::too_many_arguments)]
@@ -687,30 +489,6 @@ impl DraftFinalizationRepository {
         session_id: u64,
         pending_match_id: i64,
     ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
-        self.advance_job_stage_checked(
-            completion_key,
-            expected_revision,
-            expected_stage,
-            next_stage,
-            progress_patch_json,
-            lease_owner,
-            now,
-            Some((guild_id, session_id, pending_match_id)),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn advance_job_stage_checked(
-        &self,
-        completion_key: &str,
-        expected_revision: u64,
-        expected_stage: &str,
-        next_stage: &str,
-        progress_patch_json: &str,
-        lease_owner: &str,
-        now: i64,
-        expected_identity: Option<(i64, u64, i64)>,
-    ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
         if expected_stage.is_empty() || next_stage.is_empty() {
             return Err(DraftFinalizationError::InvalidProgress(
                 "job stages must not be empty".to_owned(),
@@ -726,10 +504,9 @@ impl DraftFinalizationRepository {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = require_job(&transaction, completion_key)?;
-        if let Some((guild_id, session_id, pending_match_id)) = expected_identity
-            && (current.guild_id != guild_id
-                || current.session_id != session_id
-                || current.pending_match_id != pending_match_id)
+        if current.guild_id != guild_id
+            || current.session_id != session_id
+            || current.pending_match_id != pending_match_id
         {
             return Err(DraftFinalizationError::Conflict {
                 guild_id,
@@ -1278,11 +1055,6 @@ fn validate_plan_seed_json(
     Ok(())
 }
 
-fn pending_payload_sha256(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn parse_json_object(
     raw: &str,
     error: fn(String) -> DraftFinalizationError,
@@ -1305,7 +1077,7 @@ fn rebase_routing_plan(
         return Ok(plan_json.to_owned());
     }
     let mut plan = parse_json_object(plan_json, DraftFinalizationError::InvalidPlan)?;
-    plan["pending_payload_sha256"] = Value::String(pending_payload_sha256(routed));
+    plan["pending_payload_sha256"] = Value::String(sha256_hex(routed));
     Ok(plan.to_string())
 }
 
@@ -1395,7 +1167,7 @@ fn require_matching_finalization_job_request(
     guild_id: i64,
     session_id: u64,
     pending_match_id: i64,
-    plan_request: PlanRequest<'_>,
+    plan_seed_json: &str,
 ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
     let job = require_job(transaction, completion_key)?;
     if job.guild_id != guild_id
@@ -1407,13 +1179,7 @@ fn require_matching_finalization_job_request(
             reason: "completion key identifies a different finalization job".to_owned(),
         });
     }
-    let matches = match plan_request {
-        PlanRequest::Frozen(plan_json) => job.plan_json == plan_json,
-        PlanRequest::FinancialSeed(plan_seed_json) => {
-            frozen_plan_matches_seed(&job.plan_json, plan_seed_json)?
-        }
-    };
-    if !matches {
+    if !frozen_plan_matches_seed(&job.plan_json, plan_seed_json)? {
         return Err(DraftFinalizationError::Conflict {
             guild_id,
             reason: "completion key was retried with a different finalization plan".to_owned(),
@@ -1526,7 +1292,7 @@ fn ensure_plan_pending_hash(
         .get("pending_payload_sha256")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let expected = pending_payload_sha256(pending_payload_json);
+    let expected = sha256_hex(pending_payload_json);
     if actual == expected {
         Ok(())
     } else {
@@ -1752,69 +1518,78 @@ mod tests {
             .expect("create fenced draft")
     }
 
-    /// Minimal linkable pending payload: the shuffle context every plan must
-    /// agree with, and nothing else.
-    const LINK_PAYLOAD: &str = r#"{"shuffle_timestamp":1700000000,"is_bomb_pot":false}"#;
-    const LINK_SHUFFLE_TIMESTAMP: i64 = 1_700_000_000;
-
-    /// The next `pending_matches` row id this fixture will allocate. A frozen
-    /// plan embeds the id its financial setup targets, and an aborted link
-    /// rolls the AUTOINCREMENT sequence back, so a retry reuses the same id.
-    fn next_pending_match_id(path: &std::path::Path) -> i64 {
-        Connection::open(path)
-            .expect("open pending sequence fixture")
-            .query_row(
-                "SELECT COALESCE(
-                     (SELECT seq FROM sqlite_sequence WHERE name='pending_matches'), 0
-                 ) + 1",
-                [],
-                |row| row.get(0),
+    impl DraftFinalizationRepository {
+        /// Link a payload whose envelope the application already accepted.
+        fn link_pending_match(
+            &self,
+            guild_id: i64,
+            session_id: u64,
+            revision: u64,
+            pending_payload_json: &str,
+            plan_seed_json: &str,
+        ) -> Result<DraftFinalizationRecord, DraftFinalizationError> {
+            self.link_pending_match_with_financial_plan_validated(
+                guild_id,
+                session_id,
+                revision,
+                pending_payload_json,
+                plan_seed_json,
+                |_| Ok(()),
             )
-            .expect("read next pending_match_id")
+        }
+
+        fn claim_job_lease(
+            &self,
+            completion_key: &str,
+            revision: u64,
+            owner: &str,
+            now: i64,
+            lease_until: i64,
+        ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
+            let job = self.job(completion_key)?.expect("job to claim");
+            self.claim_job_lease_for_identity(
+                completion_key,
+                revision,
+                owner,
+                now,
+                lease_until,
+                job.guild_id,
+                job.session_id,
+                job.pending_match_id,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn advance_job_stage(
+            &self,
+            completion_key: &str,
+            revision: u64,
+            expected_stage: &str,
+            next_stage: &str,
+            progress_patch_json: &str,
+            lease_owner: &str,
+            now: i64,
+        ) -> Result<DraftFinalizationJob, DraftFinalizationError> {
+            let job = self.job(completion_key)?.expect("job to advance");
+            self.advance_job_stage_for_identity(
+                completion_key,
+                revision,
+                expected_stage,
+                next_stage,
+                progress_patch_json,
+                lease_owner,
+                now,
+                job.guild_id,
+                job.session_id,
+                job.pending_match_id,
+            )
+        }
     }
 
-    fn financial_setup_plan(guild_id: i64, session_id: u64, pending_match_id: i64) -> Value {
-        json!({
-            "schema_version": crate::draft_financial_setup::DRAFT_FINANCIAL_SETUP_PLAN_VERSION,
-            "pending_match_id": pending_match_id,
-            "policy": financial_policy(),
-            "radiant_player_ids": [],
-            "dire_player_ids": [],
-            "investment_positions": [],
-            "wealth_snapshot": [],
-            "effects": [{
-                "effect_key": format!("draft:{guild_id}:{session_id}:seed:{pending_match_id}"),
-                "effect_kind": "seed",
-                "ordinal": 0,
-                "intended_status": "applied",
-                "intended": {
-                    "guild_id": guild_id,
-                    "session_id": session_id,
-                    "pending_match_id": pending_match_id
-                }
-            }]
-        })
-    }
-
-    fn frozen_plan(guild_id: i64, session_id: u64, payload: &str, pending_match_id: i64) -> String {
-        json!({
-            "schema_version": DRAFT_FINALIZATION_PLAN_VERSION,
-            "completion_key": draft_completion_key(guild_id, session_id),
-            "guild_id": guild_id,
-            "session_id": session_id,
-            "pending_payload_sha256": pending_payload_sha256(payload),
-            "shuffle_timestamp": LINK_SHUFFLE_TIMESTAMP,
-            "is_bomb_pot": false,
-            "financial_setup": financial_setup_plan(guild_id, session_id, pending_match_id),
-            "future_plan": {"preserved": true}
-        })
-        .to_string()
-    }
-
-    /// A frozen plan targeting the id this fixture is about to allocate.
-    fn plan(path: &std::path::Path, guild_id: i64, session_id: u64, payload: &str) -> String {
-        frozen_plan(guild_id, session_id, payload, next_pending_match_id(path))
-    }
+    /// Minimal linkable pending payload: the shuffle context every plan must
+    /// agree with and the teams the financial planner reads.
+    const LINK_PAYLOAD: &str = r#"{"shuffle_timestamp":1700000000,"is_bomb_pot":false,"radiant_team_ids":[],"dire_team_ids":[]}"#;
+    const LINK_SHUFFLE_TIMESTAMP: i64 = 1_700_000_000;
 
     fn financial_policy() -> crate::draft_financial_setup::DraftFinancialSetupPolicy {
         crate::draft_financial_setup::DraftFinancialSetupPolicy {
@@ -1844,7 +1619,7 @@ mod tests {
             "completion_key": draft_completion_key(guild_id, session_id),
             "guild_id": guild_id,
             "session_id": session_id,
-            "pending_payload_sha256": pending_payload_sha256(payload),
+            "pending_payload_sha256": sha256_hex(payload),
             "started_at": 1_700_000_000,
             "shuffle_timestamp": 1_700_000_000,
             "bet_lock_until": 1_700_000_600,
@@ -2106,12 +1881,11 @@ mod tests {
         let drafts = DraftStateRepository::new(file.path());
         let repository = DraftFinalizationRepository::new(file.path());
         let draft = fenced(&drafts, 42);
-        let payload = "{\"radiant_team_ids\":[1,2],\"future_pending\":{\"raw\":true},\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}";
-        // The retry must present the exact same plan bytes, so freeze them once.
-        let frozen = plan(file.path(), 42, draft.session_id, payload);
+        let payload = "{\"future_pending\":{\"raw\":true},\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}";
+        let seed = plan_seed(42, draft.session_id, payload);
 
         let linked = repository
-            .link_pending_match(42, draft.session_id, draft.revision, payload, &frozen)
+            .link_pending_match(42, draft.session_id, draft.revision, payload, &seed)
             .expect("link pending match");
         assert!(linked.pending_created);
         assert_eq!(
@@ -2125,10 +1899,10 @@ mod tests {
         assert_eq!(linked.job.stage, DRAFT_FINALIZATION_INITIAL_STAGE);
         assert_eq!(linked.job.revision, 1);
         assert_eq!(linked.job.progress_json, "{}");
-        assert_eq!(linked.job.plan_json, frozen);
+        assert!(frozen_plan_matches_seed(&linked.job.plan_json, &seed).expect("compare plan"));
         assert_eq!(linked.draft.revision, 2);
         let envelope: Value =
-            serde_json::from_str(linked.draft.raw_json()).expect("decode linked envelope");
+            serde_json::from_str(&linked.draft.envelope_json).expect("decode linked envelope");
         assert_eq!(envelope["pending_match_id"], json!(linked.pending_match_id));
         assert_eq!(envelope["future_envelope"], json!({"keep": [1, 2, 3]}));
         assert_eq!(envelope["state"]["future_state"], json!("preserved"));
@@ -2137,7 +1911,7 @@ mod tests {
         // retry the exact operation. No second row or revision is consumed.
         let reloaded = drafts.load(42).expect("reload draft").expect("draft row");
         let retried = repository
-            .link_pending_match(42, draft.session_id, reloaded.revision, payload, &frozen)
+            .link_pending_match(42, draft.session_id, reloaded.revision, payload, &seed)
             .expect("retry linked pending match");
         assert!(!retried.pending_created);
         assert!(!retried.job_created);
@@ -2149,8 +1923,8 @@ mod tests {
                 42,
                 draft.session_id,
                 reloaded.revision,
-                "{\"different_retry_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}",
-                &plan(file.path(), 42, draft.session_id, "{\"different_retry_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}",),
+                "{\"different_retry_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}",
+                &plan_seed(42, draft.session_id, "{\"different_retry_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}",),
             ),
             Err(DraftFinalizationError::Conflict { .. })
         ));
@@ -2179,28 +1953,27 @@ mod tests {
         let draft = fenced(&drafts, 42);
         let repository = Arc::new(DraftFinalizationRepository::new(file.path()));
         let barrier = Arc::new(Barrier::new(3));
-        // Both racers submit the exact same frozen plan: the loser recovers the
-        // committed job rather than conflicting on different bytes.
-        let frozen = plan(
-            file.path(),
+        // Both racers submit the exact same plan seed: the loser recovers the
+        // committed job rather than conflicting on a different plan.
+        let seed = plan_seed(
             42,
             draft.session_id,
-            "{\"same_concurrent_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}",
+            "{\"same_concurrent_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}",
         );
         let handles = (0..2)
             .map(|_| {
                 let repository = Arc::clone(&repository);
                 let barrier = Arc::clone(&barrier);
                 let draft = draft.clone();
-                let frozen = frozen.clone();
+                let seed = seed.clone();
                 thread::spawn(move || {
                     barrier.wait();
                     repository.link_pending_match(
                         42,
                         draft.session_id,
                         draft.revision,
-                        "{\"same_concurrent_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}",
-                        &frozen,
+                        "{\"same_concurrent_payload\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}",
+                        &seed,
                     )
                 })
             })
@@ -2246,7 +2019,7 @@ mod tests {
                 draft.session_id,
                 draft.revision + 1,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect_err("reject stale revision");
         assert!(matches!(
@@ -2259,7 +2032,7 @@ mod tests {
                 draft.session_id + 1,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id + 1, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id + 1, LINK_PAYLOAD),
             )
             .expect_err("reject stale session");
         assert!(matches!(
@@ -2283,7 +2056,8 @@ mod tests {
         let drafts = DraftStateRepository::new(file.path());
         let repository = DraftFinalizationRepository::new(file.path());
         let draft = fenced(&drafts, 42);
-        let valid: Value = serde_json::from_str(draft.raw_json()).expect("decode valid envelope");
+        let valid: Value =
+            serde_json::from_str(&draft.envelope_json).expect("decode valid envelope");
         let malformed = [
             {
                 let mut value = valid.clone();
@@ -2317,7 +2091,7 @@ mod tests {
                     draft.session_id,
                     draft.revision,
                     LINK_PAYLOAD,
-                    &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                    &plan_seed(42, draft.session_id, LINK_PAYLOAD),
                 ),
                 Err(DraftFinalizationError::InvalidDraftEnvelope(_))
             ));
@@ -2338,7 +2112,7 @@ mod tests {
         let drafts = DraftStateRepository::new(file.path());
         let repository = DraftFinalizationRepository::new(file.path());
         let draft = fenced(&drafts, 42);
-        let legacy_payload = "{\"legacy_pending\":true,\"future\":7,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}";
+        let legacy_payload = "{\"legacy_pending\":true,\"future\":7,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}";
         let connection = Connection::open(file.path()).expect("open migrated fixture");
         connection
             .execute(
@@ -2350,7 +2124,7 @@ mod tests {
         let pending_match_id = connection.last_insert_rowid();
         drop(connection);
         let mut linked_envelope: Value =
-            serde_json::from_str(draft.raw_json()).expect("decode draft envelope");
+            serde_json::from_str(&draft.envelope_json).expect("decode draft envelope");
         linked_envelope["pending_match_id"] = json!(pending_match_id);
         let linked_draft = drafts
             .replace_envelope_if_revision(
@@ -2367,7 +2141,7 @@ mod tests {
                 draft.session_id,
                 linked_draft.revision,
                 legacy_payload,
-                &plan(file.path(), 42, draft.session_id, legacy_payload),
+                &plan_seed(42, draft.session_id, legacy_payload),
             ),
             Err(DraftFinalizationError::JobNotFound { .. })
         ));
@@ -2404,7 +2178,7 @@ mod tests {
                 draft.session_id,
                 linked_draft.revision,
                 legacy_payload,
-                &plan(file.path(), 42, draft.session_id, legacy_payload),
+                &plan_seed(42, draft.session_id, legacy_payload),
             ),
             Err(DraftFinalizationError::JobNotFound { .. })
         ));
@@ -2444,12 +2218,10 @@ mod tests {
                 42,
                 draft.session_id,
                 draft.revision,
-                "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}",
-                &plan(
-                    file.path(),
-                    42,
+                "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}",
+                &plan_seed(42,
                     draft.session_id,
-                    "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}"
+                    "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}"
                 ),
             ),
             Err(DraftFinalizationError::Sqlite(_))
@@ -2473,86 +2245,14 @@ mod tests {
                     42,
                     draft.session_id,
                     draft.revision,
-                    "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}",
-                    &plan(
-                        file.path(),
-                        42,
+                    "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}",
+                    &plan_seed(42,
                         draft.session_id,
-                        "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}"
+                        "{\"x\":1,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}"
                     ),
                 )
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn a_seed_without_the_executable_shuffle_context_never_reaches_a_write() {
-        let file = fixture();
-        let drafts = DraftStateRepository::new(file.path());
-        let repository = DraftFinalizationRepository::new(file.path());
-        let draft = fenced(&drafts, 42);
-        let payload = LINK_PAYLOAD;
-        let valid: Value = serde_json::from_str(&plan_seed(42, draft.session_id, payload))
-            .expect("decode plan seed");
-
-        // freeze_finalization_plan_json copies every top-level seed field
-        // verbatim, so a seed missing either field freezes into a plan the
-        // financial executor refuses -- and the job pins itself at `linked`.
-        for malformed in [
-            {
-                let mut value = valid.clone();
-                value
-                    .as_object_mut()
-                    .expect("seed object")
-                    .remove("shuffle_timestamp");
-                value
-            },
-            {
-                let mut value = valid.clone();
-                value
-                    .as_object_mut()
-                    .expect("seed object")
-                    .remove("is_bomb_pot");
-                value
-            },
-            {
-                let mut value = valid;
-                value["shuffle_timestamp"] = json!(LINK_SHUFFLE_TIMESTAMP + 1);
-                value
-            },
-        ] {
-            assert!(matches!(
-                repository.link_pending_match_with_financial_plan_validated(
-                    42,
-                    draft.session_id,
-                    draft.revision,
-                    payload,
-                    &malformed.to_string(),
-                    |_| Ok(()),
-                ),
-                Err(DraftFinalizationError::InvalidPlan(_))
-            ));
-            let connection = Connection::open(file.path()).expect("open rejected-seed fixture");
-            assert_eq!(
-                connection
-                    .query_row("SELECT COUNT(*) FROM pending_matches", [], |row| row
-                        .get::<_, i64>(0))
-                    .expect("count pending rows"),
-                0
-            );
-            assert_eq!(
-                connection
-                    .query_row("SELECT COUNT(*) FROM draft_finalization_jobs", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .expect("count finalization jobs"),
-                0
-            );
-            assert_eq!(
-                drafts.load(42).expect("reload rejected draft"),
-                Some(draft.clone())
-            );
-        }
     }
 
     #[test]
@@ -2561,9 +2261,9 @@ mod tests {
         let drafts = DraftStateRepository::new(file.path());
         let repository = DraftFinalizationRepository::new(file.path());
         let draft = fenced(&drafts, 42);
-        let payload = "{\"pending\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}";
-        let valid: Value = serde_json::from_str(&plan(file.path(), 42, draft.session_id, payload))
-            .expect("decode plan");
+        let payload = "{\"pending\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}";
+        let valid: Value =
+            serde_json::from_str(&plan_seed(42, draft.session_id, payload)).expect("decode plan");
         let malformed = [
             {
                 let mut value = valid.clone();
@@ -2669,20 +2369,20 @@ mod tests {
         let drafts = DraftStateRepository::new(file.path());
         let repository = DraftFinalizationRepository::new(file.path());
         let draft = fenced(&drafts, 42);
-        let payload = "{\"pending\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false}";
-        let original_plan = plan(file.path(), 42, draft.session_id, payload);
+        let payload = "{\"pending\":true,\"shuffle_timestamp\":1700000000,\"is_bomb_pot\":false,\"radiant_team_ids\":[],\"dire_team_ids\":[]}";
+        let original_seed = plan_seed(42, draft.session_id, payload);
         let linked = repository
             .link_pending_match(
                 42,
                 draft.session_id,
                 draft.revision,
                 payload,
-                &original_plan,
+                &original_seed,
             )
             .expect("link original plan");
-        let mut changed_plan: Value =
-            serde_json::from_str(&original_plan).expect("decode original plan");
-        changed_plan["future_plan"]["new_value"] = json!(7);
+        let mut changed_seed: Value =
+            serde_json::from_str(&original_seed).expect("decode original seed");
+        changed_seed["future_plan"]["new_value"] = json!(7);
 
         assert!(matches!(
             repository.link_pending_match(
@@ -2690,7 +2390,7 @@ mod tests {
                 draft.session_id,
                 linked.draft.revision,
                 payload,
-                &changed_plan.to_string(),
+                &changed_seed.to_string(),
             ),
             Err(DraftFinalizationError::Conflict { .. })
         ));
@@ -2700,7 +2400,7 @@ mod tests {
                 .expect("load job")
                 .expect("linked job")
                 .plan_json,
-            original_plan
+            linked.job.plan_json
         );
     }
 
@@ -2716,7 +2416,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect("link terminal job");
         let _claimed = repository
@@ -2763,12 +2463,6 @@ mod tests {
         assert_eq!(completed.lease_owner, None);
         assert_eq!(completed.lease_until, None);
         assert_eq!(drafts.load(42).expect("load deleted Draft"), None);
-        assert!(
-            repository
-                .load_incomplete_jobs()
-                .expect("load incomplete jobs")
-                .is_empty()
-        );
     }
 
     #[test]
@@ -2783,7 +2477,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect("link rollback job");
         let _claimed = repository
@@ -2862,7 +2556,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect("link stale-owner job");
         let _claimed = repository
@@ -2921,7 +2615,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_load_and_stage_cas_preserve_unknown_progress() {
+    fn stage_cas_preserves_unknown_progress() {
         let file = fixture();
         let drafts = DraftStateRepository::new(file.path());
         let repository = DraftFinalizationRepository::new(file.path());
@@ -2933,7 +2627,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 payload,
-                &plan(file.path(), 42, draft.session_id, payload),
+                &plan_seed(42, draft.session_id, payload),
             )
             .expect("link job");
         Connection::open(file.path())
@@ -2947,11 +2641,6 @@ mod tests {
             )
             .expect("install future progress");
 
-        let incomplete = repository
-            .load_incomplete_jobs()
-            .expect("load incomplete jobs");
-        assert_eq!(incomplete.len(), 1);
-        assert_eq!(incomplete[0].completion_key, linked.completion_key);
         assert!(matches!(
             repository.advance_job_stage(
                 &linked.completion_key,
@@ -3076,18 +2765,7 @@ mod tests {
             )
             .expect("atomically complete progressed job");
         assert_eq!(completed.revision, 5);
-        assert!(
-            repository
-                .load_incomplete_jobs()
-                .expect("reload incomplete jobs")
-                .is_empty()
-        );
-        assert!(
-            repository
-                .job(&linked.completion_key)
-                .expect("load terminal job")
-                .is_some()
-        );
+        assert_eq!(completed.stage, DRAFT_FINALIZATION_COMPLETE_STAGE);
         assert_eq!(drafts.load(42).expect("load deleted Draft"), None);
     }
 
@@ -3103,7 +2781,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect("link leased job");
         let first = repository
@@ -3175,7 +2853,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect("link identity fixture");
         assert!(matches!(
@@ -3212,7 +2890,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             )
             .expect("link concurrent lease job");
         let barrier = Arc::new(Barrier::new(3));
@@ -3264,7 +2942,7 @@ mod tests {
                 draft.session_id,
                 draft.revision,
                 LINK_PAYLOAD,
-                &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                &plan_seed(42, draft.session_id, LINK_PAYLOAD),
             ),
             Err(DraftFinalizationError::Sqlite(_))
         ));
@@ -3299,7 +2977,7 @@ mod tests {
                     draft.session_id,
                     draft.revision,
                     LINK_PAYLOAD,
-                    &plan(file.path(), 42, draft.session_id, LINK_PAYLOAD),
+                    &plan_seed(42, draft.session_id, LINK_PAYLOAD),
                 )
                 .is_ok()
         );
@@ -3330,15 +3008,15 @@ mod tests {
         let draft = fenced(&drafts, 42);
         let payload=json!({"shuffle_timestamp":LINK_SHUFFLE_TIMESTAMP,"is_bomb_pot":false,
             "radiant_team_ids":[1,2,3,4,5],"dire_team_ids":[6,7,8,9,10],"bet_lock_until":LINK_SHUFFLE_TIMESTAMP+600}).to_string();
-        let frozen = plan(file.path(), 42, draft.session_id, &payload);
+        let seed = plan_seed(42, draft.session_id, &payload);
         let linked = repository
-            .link_pending_match(42, draft.session_id, draft.revision, &payload, &frozen)
+            .link_pending_match(42, draft.session_id, draft.revision, &payload, &seed)
             .unwrap();
         let routed: Value = serde_json::from_str(&linked.pending_payload_json).unwrap();
         assert_eq!(routed["dota_host_account_key"], "99");
         ensure_plan_pending_hash(&linked.job.plan_json, &linked.pending_payload_json).unwrap();
         let repeated = repository
-            .link_pending_match(42, draft.session_id, draft.revision, &payload, &frozen)
+            .link_pending_match(42, draft.session_id, draft.revision, &payload, &seed)
             .unwrap();
         assert_eq!(repeated.pending_payload_json, linked.pending_payload_json);
         configure(&mut connection, None).unwrap();

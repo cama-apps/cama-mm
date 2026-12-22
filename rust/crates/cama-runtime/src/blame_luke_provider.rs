@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::replies::{followup, followup_ephemeral, respond, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::blame_luke_media::{BLAME_LUKE_REASONS, render_blame_luke};
 use cama_db::blame_luke::{
@@ -213,7 +214,7 @@ impl BlameLukeWalletPort for BlameLukeRepository {
         &self,
         guild_ids: &BTreeSet<i64>,
     ) -> Result<BlameLukeRecoverySummary, String> {
-        BlameLukeRepository::recover_pending_interactions_for_guilds(self, guild_ids)
+        BlameLukeRepository::recover_pending_interactions(self, guild_ids)
             .map_err(|error| error.to_string())
     }
 }
@@ -347,23 +348,13 @@ impl InteractionHandler for BlameLukeHandler {
 }
 
 impl BlameLukeHandler {
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn launcher(
         &self,
         guild_id: Option<u64>,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         if guild_id.is_none() {
-            return responder
-                .respond(InteractionResponse::message(GUILD_ONLY_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, GUILD_ONLY_MESSAGE).await;
         }
         let embed = InteractionEmbed::titled("Ministry of Accountability")
             .description(
@@ -374,15 +365,14 @@ impl BlameLukeHandler {
         let button = InteractionButton::new(BLAME_LUKE_COMPONENT_ID, "Blame Luke")
             .style(InteractionButtonStyle::Danger)
             .emoji("📌");
-        responder
-            .respond(
-                InteractionResponse::message("")
-                    .without_mentions()
-                    .embed(embed)
-                    .action_row(InteractionActionRow::buttons(vec![button])),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message("")
+                .without_mentions()
+                .embed(embed)
+                .action_row(InteractionActionRow::buttons(vec![button])),
+        )
+        .await
     }
 
     async fn investigate(
@@ -395,10 +385,7 @@ impl BlameLukeHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let Some(guild_id) = guild_id else {
-            return responder
-                .respond(InteractionResponse::message(GUILD_ONLY_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, GUILD_ONLY_MESSAGE).await;
         };
         let user_id = signed_id(user_id, "user")?;
         let guild_id = signed_id(guild_id, "guild")?;
@@ -510,17 +497,11 @@ impl BlameLukeHandler {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(message)) => {
                 error!(user_id, guild_id, %message, "failed to render Blame Luke apparatus");
-                return responder
-                    .followup(InteractionResponse::message(RENDER_ERROR))
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup(&responder, InteractionResponse::message(RENDER_ERROR)).await;
             }
             Err(join_error) => {
                 error!(user_id, guild_id, %join_error, "Blame Luke render task failed");
-                return responder
-                    .followup(InteractionResponse::message(RENDER_ERROR))
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup(&responder, InteractionResponse::message(RENDER_ERROR)).await;
             }
         };
 
@@ -553,7 +534,7 @@ impl BlameLukeHandler {
             | BlameLukeOperationOutcome::AlreadyRefunded => return Ok(()),
         }
 
-        let rendered_name = self.render_player_name(user_id, guild_id).await;
+        let rendered_name = self.player_names.player_name(guild_id, user_id);
         let response = InteractionResponse::message("")
             .without_mentions()
             .embed(
@@ -602,26 +583,6 @@ impl BlameLukeHandler {
             }
         }
     }
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .respond(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string().into())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string().into())
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

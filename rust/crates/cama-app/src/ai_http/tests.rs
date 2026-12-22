@@ -113,6 +113,13 @@ fn request(credential: &str) -> ProviderRequest {
     }
 }
 
+fn endpoint(url: String) -> OpenAiCompatibleEndpoint {
+    OpenAiCompatibleEndpoint {
+        url,
+        ..OpenAiCompatibleEndpoint::for_provider(ProviderName::Groq).expect("a known provider")
+    }
+}
+
 #[test]
 fn production_endpoints_are_provider_specific_and_unknown_is_rejected() {
     assert_eq!(
@@ -141,9 +148,7 @@ fn completion_sends_bearer_auth_bare_model_messages_and_supported_options() {
         serde_json::to_vec(&response).expect("response JSON"),
         Duration::ZERO,
     );
-    let provider =
-        OpenAiCompatibleProvider::new(OpenAiCompatibleEndpoint::custom(ProviderName::Groq, url))
-            .expect("provider");
+    let provider = OpenAiCompatibleProvider::new(endpoint(url)).expect("provider");
     let result = provider
         .complete(request("super-secret"))
         .expect("completion");
@@ -183,9 +188,7 @@ fn tools_and_required_choice_round_trip_structured_arguments() {
         serde_json::to_vec(&response).expect("response JSON"),
         Duration::ZERO,
     );
-    let provider =
-        OpenAiCompatibleProvider::new(OpenAiCompatibleEndpoint::custom(ProviderName::Groq, url))
-            .expect("provider");
+    let provider = OpenAiCompatibleProvider::new(endpoint(url)).expect("provider");
     let mut request = request("key");
     request.operation = AiOperation::ToolCall;
     request.tools = vec![ToolDefinition::sql()];
@@ -342,11 +345,7 @@ fn status_codes_are_typed_without_leaking_response_bodies_or_credentials() {
             b"{\"error\":\"provider echoed super-secret\"}".to_vec(),
             Duration::ZERO,
         );
-        let provider = OpenAiCompatibleProvider::new(OpenAiCompatibleEndpoint::custom(
-            ProviderName::Groq,
-            url,
-        ))
-        .expect("provider");
+        let provider = OpenAiCompatibleProvider::new(endpoint(url)).expect("provider");
         let error = provider
             .complete(request("super-secret"))
             .expect_err("status rejected");
@@ -359,9 +358,7 @@ fn status_codes_are_typed_without_leaking_response_bodies_or_credentials() {
 #[test]
 fn malformed_and_oversized_responses_fail_closed() {
     let (url, _received, server) = scripted_server("200 OK", b"not-json".to_vec(), Duration::ZERO);
-    let provider =
-        OpenAiCompatibleProvider::new(OpenAiCompatibleEndpoint::custom(ProviderName::Groq, url))
-            .expect("provider");
+    let provider = OpenAiCompatibleProvider::new(endpoint(url)).expect("provider");
     assert_eq!(
         provider
             .complete(request("key"))
@@ -376,7 +373,7 @@ fn malformed_and_oversized_responses_fail_closed() {
         br#"{"choices":[{"message":{"content":"large"}}]}"#.to_vec(),
         Duration::ZERO,
     );
-    let mut endpoint = OpenAiCompatibleEndpoint::custom(ProviderName::Groq, url);
+    let mut endpoint = endpoint(url);
     endpoint.max_response_bytes = 8;
     let provider = OpenAiCompatibleProvider::new(endpoint).expect("provider");
     assert_eq!(
@@ -397,9 +394,7 @@ fn hard_timeout_is_classified_and_credential_debug_is_redacted() {
         serde_json::to_vec(&response).expect("response JSON"),
         Duration::from_millis(200),
     );
-    let provider =
-        OpenAiCompatibleProvider::new(OpenAiCompatibleEndpoint::custom(ProviderName::Groq, url))
-            .expect("provider");
+    let provider = OpenAiCompatibleProvider::new(endpoint(url)).expect("provider");
     let mut request = request("super-secret");
     request.timeout = Duration::from_millis(30);
     assert!(!format!("{request:?}").contains("super-secret"));

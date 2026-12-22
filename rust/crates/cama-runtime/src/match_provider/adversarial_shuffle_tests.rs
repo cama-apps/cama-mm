@@ -18,7 +18,7 @@ async fn completed_shuffle_displays_open_betting_in_every_published_copy() {
         .unwrap()
         .unwrap()
         .0;
-    assert!(!prepared.pending.state.betting_open(unix_seconds()));
+    assert!(!prepared.pending.state.betting_open(unix_now()));
     f.provider
         .handler
         .finalize_shuffle(
@@ -30,7 +30,7 @@ async fn completed_shuffle_displays_open_betting_in_every_published_copy() {
         .await
         .unwrap();
     let saved = repo.pending_match(GUILD, id).unwrap().unwrap();
-    assert!(saved.state.betting_open(unix_seconds()));
+    assert!(saved.state.betting_open(unix_now()));
     let edits = discord.message_edits();
     for (channel, message) in [
         (
@@ -103,7 +103,7 @@ async fn seed_failure_compensates_pending_and_first_game_claim() {
             excluded_conditional_ids: Vec::new(),
             lobby_wait_minutes: HashMap::new(),
             rating_system: "glicko".into(),
-            shuffle_timestamp: unix_seconds(),
+            shuffle_timestamp: unix_now(),
             is_bomb_pot: false,
             dota_hosting: DotaHostingOptions::default(),
         });
@@ -143,7 +143,7 @@ async fn seed_failure_compensates_pending_and_first_game_claim() {
 #[tokio::test]
 async fn interrupted_preparing_setup_is_refunded_once_after_lease() {
     let f = MatchRuntimeFixture::new();
-    let p = f.pending(unix_seconds() + 120);
+    let p = f.pending(unix_now() + 120);
     let repo = PendingMatchRepository::new(f.database.path());
     let pending = repo
         .mutate_pending_match(GUILD, p.pending_match_id, |s| {
@@ -247,7 +247,7 @@ async fn partial_publication_retries_missing_destination_without_repeating_saved
     let saved = repo.pending_match(GUILD, id).unwrap().unwrap();
     assert!(saved.state.shuffle_message_id.is_some());
     assert!(saved.state.cmd_shuffle_message_id.is_none());
-    assert!(!saved.state.betting_open(unix_seconds()));
+    assert!(!saved.state.betting_open(unix_now()));
     discord.failed_send_channels.lock().unwrap().clear();
     f.provider
         .handler
@@ -311,7 +311,7 @@ async fn thread_publication_recovery_does_not_repeat_saved_embed_or_player_ping(
 #[tokio::test]
 async fn stale_preparing_snapshot_cannot_abort_an_already_prepared_shuffle() {
     let f = MatchRuntimeFixture::new();
-    let pending = f.pending(unix_seconds() + 120);
+    let pending = f.pending(unix_now() + 120);
     let repo = PendingMatchRepository::new(f.database.path());
     let stale = repo
         .mutate_pending_match(GUILD, pending.pending_match_id, |s| {
@@ -344,7 +344,7 @@ async fn stale_preparing_snapshot_cannot_abort_an_already_prepared_shuffle() {
 #[tokio::test]
 async fn busy_bot_shuffle_result_explains_manual_creation_and_recording() {
     let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_seconds() + 120);
+    let mut pending = fixture.pending(unix_now() + 120);
     pending
         .state
         .extra

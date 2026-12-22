@@ -457,9 +457,7 @@ fn test_hero_armor_at_level1() {
 
 #[test]
 fn test_loaders_release_database_connections() {
-    let mut registry = registry();
-    registry.clear_caches();
-    let before = registry.source().checked_out();
+    let registry = registry();
 
     registry.load_heroes().unwrap();
     registry.load_abilities().unwrap();
@@ -467,7 +465,7 @@ fn test_loaders_release_database_connections() {
     registry.load_voicelines().unwrap();
     registry.load_facets().unwrap();
 
-    assert_eq!(registry.source().checked_out(), before);
+    assert_eq!(registry.source.checked_out(), 0);
 }
 
 #[test]
@@ -519,34 +517,4 @@ fn test_get_hero_by_id() {
 fn test_get_hero_by_id_missing() {
     let registry = registry();
     assert_eq!(registry.get_hero_by_id(999_999).unwrap(), None);
-}
-
-#[test]
-fn test_redacts_full_name() {
-    let result = redact_hero_name(Some("Anti-Mage is a powerful hero"), "Anti-Mage");
-    assert!(!result.contains("Anti-Mage"));
-    assert!(result.contains("???"));
-}
-
-#[test]
-fn test_redacts_name_parts() {
-    let result = redact_hero_name(Some("The Phantom Assassin strikes"), "Phantom Assassin");
-    assert!(!result.contains("Phantom"));
-    assert!(!result.contains("Assassin"));
-}
-
-#[test]
-fn test_does_not_redact_short_words() {
-    let result = redact_hero_name(Some("The io of the game"), "Io");
-    assert!(result.contains("game"));
-}
-
-#[test]
-fn test_empty_text() {
-    assert_eq!(redact_hero_name(Some(""), "Hero"), "");
-}
-
-#[test]
-fn test_none_text() {
-    assert_eq!(redact_hero_name(None, "Hero"), "");
 }

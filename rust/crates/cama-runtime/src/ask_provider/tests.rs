@@ -4,13 +4,29 @@ use cama_app::ai_services::{
     AIService, AiProvider, ProviderConfig, ProviderCredential, ProviderError, ProviderLoader,
     ProviderRequest, ProviderResponse, QueryResult, SQL_TOOL_NAME, ToolCall, Value,
 };
-use cama_app::ask::RecordingQueryPort;
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
 
 use super::*;
 use crate::registration::InteractionResponseError;
 use crate::{InteractionOption, Registry};
+
+#[derive(Default)]
+struct RecordingQueryPort {
+    calls: Mutex<Vec<(i64, String, i64)>>,
+    result: Mutex<QueryResult>,
+}
+
+impl AskQueryPort for RecordingQueryPort {
+    fn query(&self, guild_id: i64, question: &str, asker_discord_id: i64) -> QueryResult {
+        self.calls.lock().expect("query calls").push((
+            guild_id,
+            question.to_owned(),
+            asker_discord_id,
+        ));
+        self.result.lock().expect("query result").clone()
+    }
+}
 
 #[derive(Default)]
 struct RecordingResponder {

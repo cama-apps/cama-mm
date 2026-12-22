@@ -8,13 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cama_db::vanity_tax_repository::VanityTaxRepository;
+use cama_domain::clock::unix_now;
 use thiserror::Error;
 
-pub const DEFAULT_VANITY_TAX_BASIS_POINTS: i64 = 3_000;
-pub const DEFAULT_VANITY_TAX_RATE: f64 = DEFAULT_VANITY_TAX_BASIS_POINTS as f64 / 10_000.0;
+pub const DEFAULT_VANITY_TAX_RATE: f64 = 0.3;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VanityMember {
@@ -31,25 +32,13 @@ pub enum VanityEligibility {
     Unknown,
 }
 
-impl VanityEligibility {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ManualTaxation => "manual_taxation",
-            Self::Taxable => "taxable",
-            Self::NicknameExemption => "nickname_exemption",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum VanityTaxServiceError {
     #[error("vanity-tax persistence failed: {0}")]
     Persistence(String),
 }
 
-pub trait VanityTaxPersistence: Send + Sync {
+trait VanityTaxPersistence: Send + Sync {
     fn get_enforcements(&self, guild_id: i64) -> Result<BTreeSet<i64>, VanityTaxServiceError>;
 
     fn set_enforcement(
@@ -74,7 +63,7 @@ impl VanityTaxPersistence for VanityTaxRepository {
         enforced: bool,
         actor_id: i64,
     ) -> Result<BTreeSet<i64>, VanityTaxServiceError> {
-        self.set_vanity_tax_enforcement(Some(guild_id), discord_id, enforced, actor_id)
+        self.set_vanity_tax_enforcement(Some(guild_id), discord_id, enforced, actor_id, unix_now())
             .map_err(|error| VanityTaxServiceError::Persistence(error.to_string()))
     }
 }
@@ -89,7 +78,7 @@ struct VanityCache {
 }
 
 pub struct VanityTaxService {
-    repository: Option<Arc<dyn VanityTaxPersistence>>,
+    repository: Arc<dyn VanityTaxPersistence>,
     rate: f64,
     cache: Mutex<VanityCache>,
     io_lock: Mutex<()>,
@@ -99,45 +88,30 @@ impl fmt::Debug for VanityTaxService {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("VanityTaxService")
-            .field("has_repository", &self.repository.is_some())
             .field("rate", &self.rate)
             .finish_non_exhaustive()
     }
 }
 
-impl Default for VanityTaxService {
-    fn default() -> Self {
-        Self::in_memory()
-    }
-}
-
 impl VanityTaxService {
+    /// `rate` is the taxed fraction of profit, at most one half.
     #[must_use]
-    pub fn in_memory() -> Self {
-        Self::with_rate_fraction(None, DEFAULT_VANITY_TAX_RATE)
+    pub fn new(database_path: impl AsRef<Path>, rate: f64) -> Self {
+        Self::with_persistence(Arc::new(VanityTaxRepository::new(database_path)), rate)
     }
 
-    #[must_use]
-    pub fn persistent(repository: Arc<dyn VanityTaxPersistence>) -> Self {
-        Self::with_rate_fraction(Some(repository), DEFAULT_VANITY_TAX_RATE)
-    }
-
-    /// Configure the exact Python floating-point vanity-tax rate.
-    #[must_use]
-    pub fn with_rate_fraction(
-        repository: Option<Arc<dyn VanityTaxPersistence>>,
-        rate: f64,
-    ) -> Self {
+    fn with_persistence(repository: Arc<dyn VanityTaxPersistence>, rate: f64) -> Self {
         Self {
             repository,
-            rate: if rate.is_nan() {
-                0.5
-            } else {
-                rate.clamp(0.0, 0.5)
-            },
+            rate: rate.clamp(0.0, 0.5),
             cache: Mutex::new(VanityCache::default()),
             io_lock: Mutex::new(()),
         }
+    }
+
+    #[must_use]
+    pub const fn rate(&self) -> f64 {
+        self.rate
     }
 
     /// Begin a Discord member snapshot and return its monotonic generation.
@@ -157,11 +131,13 @@ impl VanityTaxService {
         generation
     }
 
+    /// Publish the member snapshot begun as `generation`. Returns `false`, and
+    /// changes nothing, when a newer refresh has begun since.
     pub fn refresh_guild(
         &self,
         guild_id: i64,
         members: &[VanityMember],
-        generation: Option<u64>,
+        generation: u64,
     ) -> Result<bool, VanityTaxServiceError> {
         let mut known = members
             .iter()
@@ -173,48 +149,11 @@ impl VanityTaxService {
             .map(|member| member.discord_id)
             .collect::<BTreeSet<_>>();
 
-        if let Some(repository) = &self.repository {
-            let _io = self.io_lock.lock().expect("vanity-tax I/O mutex poisoned");
-            let manual = repository.get_enforcements(guild_id)?;
-            Ok(self.store_refresh(
-                guild_id,
-                &mut known,
-                &mut nickname_taxable,
-                manual,
-                generation,
-            ))
-        } else {
-            let manual = self
-                .cache
-                .lock()
-                .expect("vanity-tax cache mutex poisoned")
-                .manual_taxable
-                .get(&guild_id)
-                .cloned()
-                .unwrap_or_default();
-            Ok(self.store_refresh(
-                guild_id,
-                &mut known,
-                &mut nickname_taxable,
-                manual,
-                generation,
-            ))
-        }
-    }
-
-    fn store_refresh(
-        &self,
-        guild_id: i64,
-        known: &mut BTreeSet<i64>,
-        nickname_taxable: &mut BTreeSet<i64>,
-        manual_taxable: BTreeSet<i64>,
-        generation: Option<u64>,
-    ) -> bool {
+        let _io = self.io_lock.lock().expect("vanity-tax I/O mutex poisoned");
+        let manual_taxable = self.repository.get_enforcements(guild_id)?;
         let mut cache = self.cache.lock().expect("vanity-tax cache mutex poisoned");
-        if generation.is_some_and(|candidate| {
-            cache.refresh_generation.get(&guild_id).copied() != Some(candidate)
-        }) {
-            return false;
+        if cache.refresh_generation.get(&guild_id) != Some(&generation) {
+            return Ok(false);
         }
 
         let mutated = cache.mutated_members.remove(&guild_id).unwrap_or_default();
@@ -239,12 +178,10 @@ impl VanityTaxService {
                 }
             }
         }
-        cache.known.insert(guild_id, known.clone());
-        cache
-            .nickname_taxable
-            .insert(guild_id, nickname_taxable.clone());
+        cache.known.insert(guild_id, known);
+        cache.nickname_taxable.insert(guild_id, nickname_taxable);
         cache.manual_taxable.insert(guild_id, manual_taxable);
-        true
+        Ok(true)
     }
 
     pub fn update_member(&self, guild_id: i64, discord_id: i64, nickname: Option<&str>) {
@@ -285,19 +222,12 @@ impl VanityTaxService {
         enforced: bool,
         actor_id: i64,
     ) -> Result<(), VanityTaxServiceError> {
-        let manual = if let Some(repository) = &self.repository {
-            let _io = self.io_lock.lock().expect("vanity-tax I/O mutex poisoned");
-            repository.set_enforcement(guild_id, discord_id, enforced, actor_id)?
-        } else {
-            let mut cache = self.cache.lock().expect("vanity-tax cache mutex poisoned");
-            let manual = cache.manual_taxable.entry(guild_id).or_default();
-            if enforced {
-                manual.insert(discord_id);
-            } else {
-                manual.remove(&discord_id);
-            }
-            return Ok(());
-        };
+        // Held until the cache is written, so concurrent writes publish their
+        // rosters in the order they were committed.
+        let _io = self.io_lock.lock().expect("vanity-tax I/O mutex poisoned");
+        let manual = self
+            .repository
+            .set_enforcement(guild_id, discord_id, enforced, actor_id)?;
         self.cache
             .lock()
             .expect("vanity-tax cache mutex poisoned")
@@ -307,10 +237,7 @@ impl VanityTaxService {
     }
 
     #[must_use]
-    pub fn eligibility_status(&self, guild_id: Option<i64>, discord_id: i64) -> VanityEligibility {
-        let Some(guild_id) = guild_id else {
-            return VanityEligibility::Unknown;
-        };
+    pub fn eligibility_status(&self, guild_id: i64, discord_id: i64) -> VanityEligibility {
         let cache = self.cache.lock().expect("vanity-tax cache mutex poisoned");
         if cache
             .manual_taxable
@@ -338,15 +265,7 @@ impl VanityTaxService {
     }
 
     #[must_use]
-    pub fn is_manually_taxed(&self, guild_id: Option<i64>, discord_id: i64) -> bool {
-        self.eligibility_status(guild_id, discord_id) == VanityEligibility::ManualTaxation
-    }
-
-    #[must_use]
-    pub fn taxable_ids(&self, guild_id: Option<i64>) -> BTreeSet<i64> {
-        let Some(guild_id) = guild_id else {
-            return BTreeSet::new();
-        };
+    pub fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
         let cache = self.cache.lock().expect("vanity-tax cache mutex poisoned");
         cache
             .nickname_taxable
@@ -359,11 +278,13 @@ impl VanityTaxService {
     }
 
     #[must_use]
-    pub fn calculate_tax(&self, discord_id: i64, guild_id: Option<i64>, profit: i64) -> i64 {
-        if profit <= 0 || !self.taxable_ids(guild_id).contains(&discord_id) {
-            return 0;
+    pub fn calculate_tax(&self, discord_id: i64, guild_id: i64, profit: i64) -> i64 {
+        match self.eligibility_status(guild_id, discord_id) {
+            VanityEligibility::ManualTaxation | VanityEligibility::Taxable => {
+                (profit.max(0) as f64 * self.rate) as i64
+            }
+            VanityEligibility::NicknameExemption | VanityEligibility::Unknown => 0,
         }
-        (profit as f64 * self.rate) as i64
     }
 }
 

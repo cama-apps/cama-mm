@@ -70,13 +70,6 @@ pub struct Game {
     pub day_number: u8,
     pub winner: Option<Winner>,
     pub entry_fee: i64,
-    pub status: GameStatus,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GameStatus {
-    Active,
-    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

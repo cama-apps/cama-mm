@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value as JsonValue;
 use thiserror::Error;
@@ -42,8 +43,6 @@ pub struct BulkSteamIdLinkResult {
 
 #[derive(Debug, Error)]
 pub enum OpenDotaPlayerRepositoryError {
-    #[error("player {discord_id} does not exist")]
-    MissingPlayer { discord_id: i64 },
     #[error("Steam ID {steam_id} is already linked to another player ({owner_id})")]
     SteamIdAlreadyLinked { steam_id: i64, owner_id: i64 },
     #[error(
@@ -64,14 +63,6 @@ impl OpenDotaPlayerRepository {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-        }
-    }
-
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
         }
     }
 
@@ -140,6 +131,7 @@ impl OpenDotaPlayerRepository {
         steam_identity::steam_ids_bulk(&connection, discord_ids, guild_id).map_err(Into::into)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Atomically update the compatibility column and global primary junction.
     ///
     /// This intentionally mirrors Python's cross-guild primary-account model:
@@ -161,7 +153,7 @@ impl OpenDotaPlayerRepository {
         )?;
         if players == 0 {
             transaction.rollback()?;
-            return Err(OpenDotaPlayerRepositoryError::MissingPlayer { discord_id });
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         transaction.execute(
             "UPDATE player_steam_ids SET is_primary=0 WHERE discord_id=?1",
@@ -433,7 +425,7 @@ impl OpenDotaPlayerRepository {
                  JOIN player_steam_ids psi ON p.discord_id=psi.discord_id
                  WHERE psi.steam_id=?1 AND p.guild_id=?2
                  ORDER BY p.discord_id LIMIT 1",
-                params![steam_id, Self::normalize_guild_id(guild_id)],
+                params![steam_id, normalize_guild_id(guild_id)],
                 player_from_row,
             )
             .optional()
@@ -446,7 +438,7 @@ impl OpenDotaPlayerRepository {
         steam_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<SteamLinkedPlayer>, OpenDotaPlayerRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let linked = self.get_player_by_any_steam_id(steam_id, Some(guild_id))?;
         if linked.is_some() {
             return Ok(linked);

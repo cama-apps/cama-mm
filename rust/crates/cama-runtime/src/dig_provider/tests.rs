@@ -2,12 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::neon::NeonDesk;
+use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
+use crate::test_support::{RecordingDiscord, initialize_test_database as initialize_or_migrate};
 use async_trait::async_trait;
 use cama_app::dig_media_runtime::DigMediaRuntime;
 use cama_app::dig_runtime::{DEFAULT_DIG_ASSET_ROOT, DigRuntimeService};
 use cama_app::dig_runtime::{DigRuntimeConfig, DigRuntimeDeliverySnapshot, DigRuntimeOutcome};
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions, VanityMember};
+use cama_app::neon_degen::NeonConfig;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use rusqlite::{Connection, params};
 use tempfile::{NamedTempFile, tempdir};
@@ -17,7 +20,7 @@ use super::{
     DigAbandonViewAdmission, DigBonusDispatchPort, DigBossNeonVictory, DigChannelSnapshot,
     DigDiscordPort, DigEventPendingDeliveryQuery, DigPrestigeViewAdmission, DigPublicHistory,
     DigPublicHistoryMessage, DigPublicSendFailure, DigRegistrationProvider,
-    DigRuntimeBloodPactSnapshot, DigRuntimeFlavorSnapshot, JOPACOIN_EMOTE,
+    DigRuntimeBloodPactSnapshot, DigRuntimeFlavorSnapshot, DigRuntimePorts, JOPACOIN_EMOTE,
 };
 use crate::application_config::ApplicationConfig;
 use crate::discord_transport::{
@@ -354,8 +357,12 @@ fn chained_result_contains_playable_followup_buttons() {
         "INSERT INTO tunnels (discord_id,guild_id,depth,prestige_level,luminosity,prestige_perks,boss_progress) VALUES (?1,?2,200,9,100,'[]','{}')",
         params![USER as i64, GUILD as i64],
     ).unwrap();
-    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite(database.path())
-        .resolve_event(cama_app::dig_runtime::DigRuntimeEventRequest {
+    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
+        database.path(),
+        cama_app::dig_runtime::DigRuntimeConfig::default(),
+    )
+    .resolve_event_with_delivery(
+        cama_app::dig_runtime::DigRuntimeEventRequest {
             discord_id: USER as i64,
             guild_id: GUILD as i64,
             event_id: "hollow_court_overture",
@@ -363,8 +370,15 @@ fn chained_result_contains_playable_followup_buttons() {
             event_key: "chain-ui",
             now: super::unix_now(),
             chained: false,
-        })
-        .unwrap();
+        },
+        cama_app::dig_event_runtime::DigEventDeliveryContext::new(
+            USER as i64,
+            GUILD as i64,
+            1,
+            CHANNEL as i64,
+        ),
+    )
+    .unwrap();
     let response = super::event_resolution_response(
         &outcome,
         &provider.handler.state.view_nonce,
@@ -397,25 +411,28 @@ async fn player_backlog_recovers_pending_event_without_repaying_actor() {
         params![USER as i64, GUILD as i64],
     ).unwrap();
     let now = super::unix_now();
-    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite(database.path())
-        .resolve_event_with_delivery(
-            cama_app::dig_runtime::DigRuntimeEventRequest {
-                discord_id: USER as i64,
-                guild_id: GUILD as i64,
-                event_id: "underground_stream",
-                choice: "safe",
-                event_key: "pending-player-event",
-                now,
-                chained: false,
-            },
-            cama_app::dig_event_runtime::DigEventDeliveryContext::new(
-                USER as i64,
-                GUILD as i64,
-                903,
-                CHANNEL as i64,
-            ),
-        )
-        .unwrap();
+    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
+        database.path(),
+        cama_app::dig_runtime::DigRuntimeConfig::default(),
+    )
+    .resolve_event_with_delivery(
+        cama_app::dig_runtime::DigRuntimeEventRequest {
+            discord_id: USER as i64,
+            guild_id: GUILD as i64,
+            event_id: "underground_stream",
+            choice: "safe",
+            event_key: "pending-player-event",
+            now,
+            chained: false,
+        },
+        cama_app::dig_event_runtime::DigEventDeliveryContext::new(
+            USER as i64,
+            GUILD as i64,
+            903,
+            CHANNEL as i64,
+        ),
+    )
+    .unwrap();
     connection.execute("UPDATE dig_actions SET detail=json_set(detail, '$.event_delivery.state','pending', '$.event_delivery.outcome.action_id',NULL) WHERE id=?1", [outcome.action_id.unwrap()]).unwrap();
     assert_eq!(
         provider
@@ -445,28 +462,8 @@ async fn player_backlog_recovers_pending_event_without_repaying_actor() {
     assert_eq!(discord.public.lock().unwrap().len(), 1);
 }
 
-fn persistent_vanity_tax(
-    database_path: impl AsRef<std::path::Path>,
-) -> Arc<cama_app::service_container::PersistentVanityTaxService> {
-    persistent_vanity_tax_with_rate(database_path, 0.10)
-}
-
-fn persistent_vanity_tax_with_rate(
-    database_path: impl AsRef<std::path::Path>,
-    rate: f64,
-) -> Arc<cama_app::service_container::PersistentVanityTaxService> {
-    let options = ServiceContainerOptions {
-        vanity_tax_rate: rate,
-        ..ServiceContainerOptions::default()
-    };
-    let mut container = ServiceContainer::new(database_path, options);
-    container.initialize();
-    Arc::clone(
-        &container
-            .components()
-            .expect("vanity-tax service components")
-            .vanity_tax_service,
-    )
+fn persistent_vanity_tax(database_path: impl AsRef<std::path::Path>) -> Arc<VanityTaxService> {
+    Arc::new(VanityTaxService::new(database_path, 0.10))
 }
 
 #[test]
@@ -474,14 +471,18 @@ fn production_constructor_owns_media_and_fails_closed_on_schema_admission() {
     let admitted = NamedTempFile::new().expect("admitted provider database");
     initialize_or_migrate(admitted.path()).expect("admit canonical schema");
     let vanity_tax = persistent_vanity_tax(admitted.path());
+    let ports = |vanity_tax| DigRuntimePorts {
+        discord: Arc::new(TestDiscord::default()),
+        reminder_hooks: None,
+        ai_service: None,
+        neon: quiet_neon(admitted.path()),
+        vanity_tax: Some(vanity_tax),
+        bonus_dispatcher: Some(Arc::new(RecordingBonusDispatcher::default())),
+    };
     let provider = DigRegistrationProvider::production(
         admitted.path(),
         &config(),
-        Arc::clone(&vanity_tax),
-        Arc::new(TestDiscord::default()),
-        None,
-        None,
-        Arc::new(RecordingBonusDispatcher::default()),
+        ports(Arc::clone(&vanity_tax)),
     )
     .expect("production constructor admits canonical schema");
     let mut registry = crate::registration::RegistryBuilder::default();
@@ -493,11 +494,7 @@ fn production_constructor_owns_media_and_fails_closed_on_schema_admission() {
     let result = DigRegistrationProvider::production(
         missing_directory.path().join("not-created.db"),
         &config(),
-        vanity_tax,
-        Arc::new(TestDiscord::default()),
-        None,
-        None,
-        Arc::new(RecordingBonusDispatcher::default()),
+        ports(vanity_tax),
     );
     assert!(matches!(
         result,
@@ -1076,25 +1073,21 @@ async fn production_runtime_injects_shared_vanity_tax_into_live_dig() {
         .expect("normal Dig tunnel");
     pin_deterministic_weather(&connection, now);
     drop(connection);
-    let vanity_tax = persistent_vanity_tax_with_rate(database.path(), 1.0);
-    vanity_tax
-        .refresh_guild(
-            GUILD as i64,
-            &[VanityMember {
-                discord_id: USER as i64,
-                nickname: None,
-            }],
-        )
-        .expect("refresh taxable Dig member");
-    let provider = DigRegistrationProvider::with_media_ai_and_vanity(
+    let vanity_tax = Arc::new(VanityTaxService::new(database.path(), 0.5));
+    vanity_tax.update_member(GUILD as i64, USER as i64, None);
+    let provider = DigRegistrationProvider::with_ports(
         database.path(),
         &config(),
-        discord,
-        None,
         Arc::clone(&base.handler.state.media),
-        None,
-        Some(vanity_tax),
         0,
+        DigRuntimePorts {
+            discord,
+            reminder_hooks: None,
+            ai_service: None,
+            neon: quiet_neon(database.path()),
+            vanity_tax: Some(vanity_tax),
+            bonus_dispatcher: None,
+        },
     )
     .expect("provider with shared vanity tax");
     let execution = provider
@@ -1263,7 +1256,7 @@ async fn schedule_dig_reminder_is_a_noop_without_a_reminder_service() {
     assert!(provider.handler.state.reminder_hooks.is_none());
     provider
         .handler
-        .reconcile_dig_reminder(USER as i64, GUILD as i64, super::unix_now())
+        .rearm_dig_reminder(USER as i64, GUILD as i64)
         .await;
 }
 
@@ -1275,7 +1268,6 @@ async fn failed_reminder_reconciliation_does_not_interrupt_a_committed_dig() {
     let reminder = crate::reminder_provider::tests::test_provider(
         invalid_store.path(),
         Arc::new(crate::reminder_provider::tests::MockDiscord::default()),
-        Default::default(),
     );
     let provider = DigRegistrationProvider::with_media(
         database.path(),
@@ -1304,7 +1296,7 @@ async fn failed_reminder_reconciliation_does_not_interrupt_a_committed_dig() {
     assert!(execution.outcome.success);
     provider
         .handler
-        .reconcile_dig_reminder(USER as i64, GUILD as i64, super::unix_now())
+        .rearm_dig_reminder(USER as i64, GUILD as i64)
         .await;
 }
 
@@ -1333,7 +1325,6 @@ async fn resolved_boss_reconciles_the_dig_reminder_callback() {
     let reminder = crate::reminder_provider::tests::test_provider(
         database.path(),
         Arc::new(crate::reminder_provider::tests::MockDiscord::default()),
-        Default::default(),
     );
     let provider = DigRegistrationProvider::with_media(
         database.path(),
@@ -1344,11 +1335,11 @@ async fn resolved_boss_reconciles_the_dig_reminder_callback() {
     );
     provider
         .handler
-        .reconcile_resolved_boss(USER as i64, GUILD as i64, now)
+        .rearm_dig_reminder(USER as i64, GUILD as i64)
         .await;
     let key = cama_app::reminders::ReminderTaskKey::new(
-        cama_app::reminders::UserId::new(USER as i64),
-        cama_app::reminders::GuildId::new(GUILD as i64),
+        cama_domain::guild::UserId(USER as i64),
+        cama_domain::guild::GuildId(GUILD as i64),
         cama_app::reminders::ReminderKind::Dig,
     );
     let task = reminder
@@ -2249,7 +2240,6 @@ fn rust_deployment_retains_authored_dig_assets_at_the_runtime_root() {
 
 struct TestDiscord {
     public: StdMutex<Vec<InteractionResponse>>,
-    temporary: StdMutex<Vec<(i64, Duration, InteractionResponse)>>,
     reactions: StdMutex<Vec<(i64, u64, String)>>,
     public_history: StdMutex<Vec<DigPublicHistoryMessage>>,
     message_channels: StdMutex<BTreeMap<u64, i64>>,
@@ -2264,14 +2254,12 @@ struct TestDiscord {
     gamba: bool,
     gamba_checks: StdMutex<usize>,
     avatar_url: Option<String>,
-    lifecycle: Option<Arc<StdMutex<Vec<&'static str>>>>,
 }
 
 impl Default for TestDiscord {
     fn default() -> Self {
         Self {
             public: StdMutex::new(Vec::new()),
-            temporary: StdMutex::new(Vec::new()),
             reactions: StdMutex::new(Vec::new()),
             public_history: StdMutex::new(Vec::new()),
             message_channels: StdMutex::new(BTreeMap::new()),
@@ -2286,7 +2274,6 @@ impl Default for TestDiscord {
             gamba: true,
             gamba_checks: StdMutex::new(0),
             avatar_url: None,
-            lifecycle: None,
         }
     }
 }
@@ -2342,18 +2329,6 @@ impl TestDiscord {
             .reject_un_nonnced_public_send
             .lock()
             .expect("un-nonced send fault") = true;
-    }
-
-    fn allow_un_nonnced_public_send(&self) {
-        *self
-            .reject_un_nonnced_public_send
-            .lock()
-            .expect("un-nonced send fault") = false;
-    }
-
-    fn with_lifecycle(mut self, lifecycle: Arc<StdMutex<Vec<&'static str>>>) -> Self {
-        self.lifecycle = Some(lifecycle);
-        self
     }
 }
 
@@ -2426,26 +2401,6 @@ impl DigDiscordPort for TestDiscord {
         }
         self.public.lock().expect("public responses").push(response);
         Ok(())
-    }
-
-    async fn dig_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String> {
-        let result = self.dig_send_public(channel_id, response.clone()).await;
-        if result.is_ok() {
-            if let Some(lifecycle) = &self.lifecycle {
-                lifecycle.lock().expect("lifecycle log").push("temporary");
-            }
-            self.temporary.lock().expect("temporary responses").push((
-                channel_id,
-                delete_after,
-                response,
-            ));
-        }
-        result
     }
 
     async fn dig_send_public_once(
@@ -2596,13 +2551,15 @@ struct TestResponder {
     message_edits: StdMutex<Vec<(InteractionMessageReceipt, InteractionResponse)>>,
     autocompletes: StdMutex<Vec<Vec<CommandOptionChoice>>>,
     modals: StdMutex<Vec<InteractionModal>>,
-    lifecycle: Option<Arc<StdMutex<Vec<&'static str>>>>,
+    neon_channel: Option<Arc<RecordingDiscord>>,
+    neon_lines_before_followups: StdMutex<Vec<usize>>,
 }
 
 impl TestResponder {
-    fn with_lifecycle(lifecycle: Arc<StdMutex<Vec<&'static str>>>) -> Self {
+    /// Note how many Neon lines were posted before each followup.
+    fn watching(neon_channel: Arc<RecordingDiscord>) -> Self {
         Self {
-            lifecycle: Some(lifecycle),
+            neon_channel: Some(neon_channel),
             ..Self::default()
         }
     }
@@ -2625,8 +2582,11 @@ impl InteractionResponder for TestResponder {
         response: InteractionResponse,
     ) -> Result<(), InteractionResponseError> {
         self.followups.lock().expect("followups").push(response);
-        if let Some(lifecycle) = &self.lifecycle {
-            lifecycle.lock().expect("lifecycle log").push("followup");
+        if let Some(channel) = &self.neon_channel {
+            self.neon_lines_before_followups
+                .lock()
+                .expect("Neon order")
+                .push(channel.sent().len());
         }
         Ok(())
     }
@@ -2852,17 +2812,6 @@ fn config() -> ApplicationConfig {
     .expect("provider test config")
 }
 
-fn neon_config(chance: &str) -> ApplicationConfig {
-    ApplicationConfig::from_lookup(|name| match name {
-        "DISCORD_BOT_TOKEN" => Some("dig-provider-test-token".to_owned()),
-        "NEON_DEGEN_ENABLED" => Some("true".to_owned()),
-        "DIG_LLM_ENABLED" => Some("false".to_owned()),
-        "NEON_DIG_CHANCE" => Some(chance.to_owned()),
-        _ => None,
-    })
-    .expect("Neon provider test config")
-}
-
 fn fixture() -> (NamedTempFile, DigRegistrationProvider, Arc<TestDiscord>) {
     fixture_with_discord(Arc::new(TestDiscord::default()))
 }
@@ -2877,6 +2826,56 @@ fn fixture_with_discord_and_config(
     discord: Arc<TestDiscord>,
     config: ApplicationConfig,
 ) -> (NamedTempFile, DigRegistrationProvider, Arc<TestDiscord>) {
+    let database = fixture_database();
+    let provider = DigRegistrationProvider::with_media(
+        database.path(),
+        &config,
+        discord.clone(),
+        None,
+        fixture_media(),
+    );
+    (database, provider, discord)
+}
+
+/// A fixture whose Neon desk is on, has no cooldown and posts to the returned
+/// channel double.
+fn fixture_with_neon() -> (
+    NamedTempFile,
+    DigRegistrationProvider,
+    Arc<NeonDesk>,
+    Arc<RecordingDiscord>,
+) {
+    let database = fixture_database();
+    let channel = Arc::new(RecordingDiscord::default());
+    let neon = Arc::new(NeonDesk::new(
+        database.path(),
+        NeonConfig {
+            cooldown_seconds: 0,
+            ..NeonConfig::default()
+        },
+        channel.clone(),
+        None,
+    ));
+    let provider = DigRegistrationProvider::with_ports(
+        database.path(),
+        &config(),
+        fixture_media(),
+        0,
+        DigRuntimePorts {
+            discord: Arc::new(TestDiscord::default()),
+            reminder_hooks: None,
+            ai_service: None,
+            neon: Arc::clone(&neon),
+            vanity_tax: None,
+            bonus_dispatcher: None,
+        },
+    )
+    .expect("provider with Neon");
+    (database, provider, neon, channel)
+}
+
+/// A migrated database with one registered player.
+fn fixture_database() -> NamedTempFile {
     let database = NamedTempFile::new().expect("temporary database");
     initialize_or_migrate(database.path()).expect("canonical schema");
     PlayerRepository::new(database.path())
@@ -2893,18 +2892,19 @@ fn fixture_with_discord_and_config(
             params![500_i64, USER as i64, GUILD as i64],
         )
         .expect("seed balance");
+    database
+}
+
+fn fixture_media() -> Arc<DigMediaRuntime> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .map(|ancestor| ancestor.join("assets/dig"))
         .find(|candidate| candidate.is_dir())
         .expect("repository Dig asset tree");
-    let media = Arc::new(DigMediaRuntime::production(&DigRuntimeConfig {
+    Arc::new(DigMediaRuntime::production(&DigRuntimeConfig {
         asset_root: root,
         ..DigRuntimeConfig::default()
-    }));
-    let provider =
-        DigRegistrationProvider::with_media(database.path(), &config, discord.clone(), None, media);
-    (database, provider, discord)
+    }))
 }
 
 fn hook_outcome() -> DigRuntimeOutcome {
@@ -2944,7 +2944,6 @@ fn hook_outcome() -> DigRuntimeOutcome {
         pet_dig_bonus: 0,
         pet_name: None,
         forced_event_consumed: false,
-        relic_trim_notice: false,
         weather: None,
         active_curse: None,
         streak_charm_used: false,
@@ -3057,17 +3056,13 @@ fn post_result_reactions_match_python_result_shapes() {
 #[tokio::test]
 async fn catastrophic_flame_is_claimed_once_and_never_blocks_dig_delivery() {
     let (_database, provider, discord) = fixture();
-    let mut outcome = hook_outcome();
-    outcome.cave_in = true;
-    outcome.cave_in_detail =
-        Some(serde_json::json!({"type": "catastrophic", "block_loss": 10}).to_string());
     provider
         .handler
-        .post_catastrophic_flame(11, USER as i64, GUILD as i64, &outcome, CHANNEL as i64)
+        .post_catastrophic_flame(11, USER as i64, GUILD as i64, 90, CHANNEL as i64)
         .await;
     provider
         .handler
-        .post_catastrophic_flame(11, USER as i64, GUILD as i64, &outcome, CHANNEL as i64)
+        .post_catastrophic_flame(11, USER as i64, GUILD as i64, 90, CHANNEL as i64)
         .await;
     assert_eq!(discord.public.lock().expect("public responses").len(), 1);
 }
@@ -3075,16 +3070,13 @@ async fn catastrophic_flame_is_claimed_once_and_never_blocks_dig_delivery() {
 #[tokio::test]
 async fn catastrophic_flame_transport_error_keeps_terminal_claim() {
     let (_database, provider, discord) = fixture();
-    let mut outcome = hook_outcome();
-    outcome.cave_in = true;
-    outcome.cave_in_detail = Some(serde_json::json!({"type": "catastrophic"}).to_string());
     *discord
         .reject_un_nonnced_public_send
         .lock()
         .expect("send fault") = true;
     provider
         .handler
-        .post_catastrophic_flame(12, USER as i64, GUILD as i64, &outcome, CHANNEL as i64)
+        .post_catastrophic_flame(12, USER as i64, GUILD as i64, 90, CHANNEL as i64)
         .await;
     *discord
         .reject_un_nonnced_public_send
@@ -3092,7 +3084,7 @@ async fn catastrophic_flame_transport_error_keeps_terminal_claim() {
         .expect("send fault") = false;
     provider
         .handler
-        .post_catastrophic_flame(12, USER as i64, GUILD as i64, &outcome, CHANNEL as i64)
+        .post_catastrophic_flame(12, USER as i64, GUILD as i64, 90, CHANNEL as i64)
         .await;
     assert!(
         discord.public.lock().expect("public responses").is_empty(),
@@ -3104,7 +3096,7 @@ async fn catastrophic_flame_transport_error_keeps_terminal_claim() {
 async fn dig_bonus_roll_and_dispatch_are_stable_across_provider_retry() {
     let (_database, provider, _discord) = fixture();
     let dispatcher = Arc::new(RecordingBonusDispatcher::default());
-    provider.set_bonus_dispatcher(dispatcher.clone());
+    let provider = provider.with_bonus_dispatcher(dispatcher.clone());
     let action_id = (1_i64..10_000)
         .find(|action_id| {
             cama_app::dig_bonus_events::pick_dig_bonus(super::deterministic_dig_bonus_roll(
@@ -3143,7 +3135,7 @@ async fn dig_bonus_roll_and_dispatch_are_stable_across_provider_retry() {
 async fn ambiguous_bonus_dispatch_keeps_claim_terminal_across_retry() {
     let (_database, provider, _discord) = fixture();
     let dispatcher = Arc::new(FailingBonusDispatcher::default());
-    provider.set_bonus_dispatcher(dispatcher.clone());
+    let provider = provider.with_bonus_dispatcher(dispatcher.clone());
     let action_id = (1_i64..10_000)
         .find(|action_id| {
             cama_app::dig_bonus_events::pick_dig_bonus(super::deterministic_dig_bonus_roll(
@@ -6148,7 +6140,6 @@ fn paid_prompt_is_tokenized_owner_bound_one_shot_and_exactly_formatted() {
         pet_dig_bonus: 0,
         pet_name: None,
         forced_event_consumed: false,
-        relic_trim_notice: false,
         weather: None,
         active_curse: None,
         streak_charm_used: false,
@@ -6780,15 +6771,8 @@ async fn prestige_preview_selection_restart_and_forgery_use_atomic_app_service()
 }
 
 #[tokio::test]
-async fn live_prestige_provider_attaches_pinnacle_gif_through_temporary_send() {
-    let config = ApplicationConfig::from_lookup(|name| match name {
-        "DISCORD_BOT_TOKEN" => Some("dig-provider-neon-test-token".to_owned()),
-        "NEON_DEGEN_ENABLED" => Some("true".to_owned()),
-        _ => None,
-    })
-    .expect("Neon-enabled provider test config");
-    let (database, provider, discord) =
-        fixture_with_discord_and_config(Arc::new(TestDiscord::default()), config);
+async fn ascending_posts_the_pinnacle_animation() {
+    let (database, provider, neon, channel) = fixture_with_neon();
     let mut progress = serde_json::Map::new();
     for boundary in cama_app::dig_bosses::BOSS_BOUNDARIES {
         progress.insert(
@@ -6816,17 +6800,7 @@ async fn live_prestige_provider_attaches_pinnacle_gif_through_temporary_send() {
         )
         .expect("seed live Neon prestige tunnel");
 
-    // Make the service's production provider call deterministic while
-    // retaining the real SeededDigNeonRandom and cooldown implementation.
-    {
-        let mut neon = provider
-            .handler
-            .state
-            .neon
-            .lock()
-            .expect("Neon service lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(1);
-    }
+    queue_neon_rolls(&neon, vec![0.0]).await;
 
     let preview_responder = Arc::new(TestResponder::default());
     provider
@@ -6852,18 +6826,11 @@ async fn live_prestige_provider_attaches_pinnacle_gif_through_temporary_send() {
         .await
         .expect("live Neon prestige selection");
 
-    // The component handler above is the real production path:
-    // prestige_neon_response -> dig_neon_response ->
-    // DigDiscordPort::dig_send_temporary. TestDiscord retains temporary
-    // messages, allowing the attachment and lifecycle boundary to be
-    // asserted without a Discord network dependency.
-    let public = discord.public.lock().expect("live Neon public responses");
-    let neon_response = public
-        .iter()
-        .find(|response| !response.attachments.is_empty())
-        .expect("live prestige path sends a Neon attachment");
-    assert_eq!(neon_response.attachments.len(), 1);
-    let attachment = &neon_response.attachments[0];
+    let lines = channel.sent();
+    assert_eq!(lines.len(), 1);
+    let attachments = &lines[0].1.response.attachments;
+    assert_eq!(attachments.len(), 1);
+    let attachment = &attachments[0];
     assert_eq!(attachment.filename, "jopat_terminal.gif");
     let media = cama_app::dig_assets::inspect_media(&attachment.bytes)
         .expect("live provider attachment is valid media");
@@ -6872,264 +6839,78 @@ async fn live_prestige_provider_attaches_pinnacle_gif_through_temporary_send() {
     assert_eq!(media.frame_count, 30);
 }
 
-#[tokio::test]
-async fn boss_neon_live_transport_is_time_limited_and_idempotent() {
-    let lifecycle = Arc::new(StdMutex::new(Vec::new()));
-    let discord = Arc::new(TestDiscord::default().with_lifecycle(Arc::clone(&lifecycle)));
-    let (database, provider, discord) =
-        fixture_with_discord_and_config(discord, neon_config("0.30"));
-    {
-        let mut neon = provider
-            .handler
-            .state
-            .neon
-            .lock()
-            .expect("Neon service lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(1);
-    }
-
-    // The real provider transport path is used here; the primary result
-    // follow-up is accepted before the best-effort temporary Neon hook.
-    let responder = TestResponder::with_lifecycle(Arc::clone(&lifecycle));
-    responder
-        .followup(InteractionResponse::message("primary boss result"))
-        .await
-        .expect("primary follow-up");
-    provider
-        .handler
-        .post_boss_neon(
-            Some(8801),
-            USER as i64,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(DigBossNeonVictory {
-                boss_name: "Grothak".to_owned(),
-                boundary: 100,
-                layer_name: "Stone".to_owned(),
-                jc_delta: 500,
-                gear_drop: false,
-                trophy_relic_drop: false,
-            }),
-        )
-        .await;
-    assert_eq!(
-        *lifecycle.lock().expect("lifecycle log"),
-        vec!["followup", "temporary"]
-    );
-    {
-        let temporary = discord.temporary.lock().expect("temporary Neon sends");
-        assert_eq!(temporary.len(), 1);
-        assert_eq!(temporary[0].0, CHANNEL as i64);
-        assert_eq!(temporary[0].1, Duration::from_secs(60));
-        assert_eq!(temporary[0].2.attachments.len(), 1);
-    }
-
-    PlayerRepository::new(database.path())
-        .add(&NewPlayer::new(
-            USER as i64 + 1,
-            "dig-pinnacle-neon-miner",
-            Some(GUILD as i64),
-        ))
-        .expect("register Pinnacle Neon miner");
-    {
-        let mut neon = provider
-            .handler
-            .state
-            .neon
-            .lock()
-            .expect("Pinnacle Neon lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(1);
-    }
-    provider
-        .handler
-        .post_boss_neon(
-            Some(8804),
-            USER as i64 + 1,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(DigBossNeonVictory {
-                boss_name: "The Crowned Hunger".to_owned(),
-                boundary: cama_app::dig_bosses::PINNACLE_DEPTH.into(),
-                layer_name: "The Pinnacle".to_owned(),
-                jc_delta: 500,
-                gear_drop: false,
-                trophy_relic_drop: false,
-            }),
-        )
-        .await;
-    {
-        let temporary = discord.temporary.lock().expect("Pinnacle temporary send");
-        assert_eq!(temporary.len(), 2);
-        let pinnacle_media =
-            cama_app::dig_assets::inspect_media(&temporary[1].2.attachments[0].bytes)
-                .expect("Pinnacle Neon GIF");
-        assert_eq!((pinnacle_media.width, pinnacle_media.height), (320, 180));
-    }
-
-    // A retry of the same resolved action is suppressed by the durable
-    // one-time claim, even though the provider process is still alive.
-    provider
-        .handler
-        .post_boss_neon(
-            Some(8801),
-            USER as i64,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(DigBossNeonVictory {
-                boss_name: "Grothak".to_owned(),
-                boundary: 100,
-                layer_name: "Stone".to_owned(),
-                jc_delta: 500,
-                gear_drop: false,
-                trophy_relic_drop: false,
-            }),
-        )
-        .await;
-    assert_eq!(
-        discord
-            .temporary
-            .lock()
-            .expect("duplicate Neon sends")
-            .len(),
-        2
-    );
-    assert_eq!(
-        Connection::open(database.path())
-            .expect("Neon claim database")
-            .query_row(
-                "SELECT COUNT(*) FROM neon_events
-                 WHERE discord_id=?1 AND guild_id=?2 AND event_type=?3",
-                params![USER as i64, GUILD as i64, "dig:8801:boss_neon"],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("boss Neon claim"),
-        1
-    );
-}
-
-#[tokio::test]
-async fn boss_neon_miss_and_delivery_failure_remain_terminal() {
-    let discord = Arc::new(TestDiscord::default());
-    let (_database, provider, discord) =
-        fixture_with_discord_and_config(discord, neon_config("0.0"));
-    {
-        let mut neon = provider
-            .handler
-            .state
-            .neon
-            .lock()
-            .expect("Neon service lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(0x1234_5678_9abc_def0);
-    }
-    let victory = DigBossNeonVictory {
-        boss_name: "Grothak".to_owned(),
-        boundary: 100,
-        layer_name: "Stone".to_owned(),
+fn boss_victory(boss_name: &str, boundary: i64) -> Option<DigBossNeonVictory> {
+    Some(DigBossNeonVictory {
+        boss_name: boss_name.to_owned(),
+        boundary,
         jc_delta: 500,
         gear_drop: false,
         trophy_relic_drop: false,
-    };
-    provider
-        .handler
-        .post_boss_neon(
-            Some(8802),
-            USER as i64,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(victory.clone()),
-        )
-        .await;
-    assert!(discord.temporary.lock().expect("miss sends").is_empty());
-    {
-        let mut neon = provider
-            .handler
-            .state
-            .neon
-            .lock()
-            .expect("Neon service lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(1);
-    }
-    provider
-        .handler
-        .post_boss_neon(
-            Some(8802),
-            USER as i64,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(victory.clone()),
-        )
-        .await;
-    assert!(
-        discord
-            .temporary
-            .lock()
-            .expect("miss retry sends")
-            .is_empty(),
-        "miss claim prevents a retry reroll"
-    );
+    })
+}
 
-    let failed_discord = Arc::new(TestDiscord::default());
-    failed_discord.reject_un_nonnced_public_send();
-    let (failed_database, failed_provider, failed_discord) =
-        fixture_with_discord_and_config(failed_discord, neon_config("0.30"));
-    {
-        let mut neon = failed_provider
+#[tokio::test]
+async fn a_boss_line_is_posted_at_most_once_per_action() {
+    let (database, provider, neon, channel) = fixture_with_neon();
+    let pinnacle = cama_app::dig_bosses::PINNACLE_DEPTH.into();
+    for (action_id, victory) in [
+        (8_801, boss_victory("Grothak", 100)),
+        (8_804, boss_victory("The Crowned Hunger", pinnacle)),
+        (8_801, boss_victory("Grothak", 100)),
+    ] {
+        queue_neon_rolls(&neon, vec![0.0]).await;
+        provider
             .handler
-            .state
-            .neon
-            .lock()
-            .expect("failed Neon service lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(1);
-    }
-    failed_provider
-        .handler
-        .post_boss_neon(
-            Some(8803),
-            USER as i64,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(victory.clone()),
-        )
-        .await;
-    failed_discord.allow_un_nonnced_public_send();
-    failed_provider
-        .handler
-        .post_boss_neon(
-            Some(8803),
-            USER as i64,
-            GUILD as i64,
-            Some(CHANNEL as i64),
-            Some(victory),
-        )
-        .await;
-    assert!(
-        failed_discord
-            .temporary
-            .lock()
-            .expect("failed retry sends")
-            .is_empty(),
-        "delivery failure remains at-most-once"
-    );
-    assert_eq!(
-        Connection::open(failed_database.path())
-            .expect("failed Neon claim database")
-            .query_row(
-                "SELECT COUNT(*) FROM neon_events
-                 WHERE discord_id=?1 AND guild_id=?2 AND event_type=?3",
-                params![USER as i64, GUILD as i64, "dig:8803:boss_neon"],
-                |row| row.get::<_, i64>(0),
+            .post_boss_neon(
+                Some(action_id),
+                USER as i64,
+                GUILD as i64,
+                Some(CHANNEL as i64),
+                victory,
             )
-            .expect("failed boss Neon claim"),
-        1
-    );
+            .await;
+    }
+
+    let lines = channel.sent();
+    assert_eq!(lines.len(), 2, "the repeated action stays silent");
+    assert!(lines.iter().all(|(channel_id, _)| *channel_id == CHANNEL));
+    let media = cama_app::dig_assets::inspect_media(&lines[1].1.response.attachments[0].bytes)
+        .expect("Pinnacle animation");
+    assert_eq!((media.width, media.height), (320, 180));
+    let claims: i64 = Connection::open(database.path())
+        .expect("Neon claim database")
+        .query_row(
+            "SELECT COUNT(*) FROM neon_events
+             WHERE discord_id=?1 AND guild_id=?2 AND event_type='dig:8801:boss_neon'",
+            params![USER as i64, GUILD as i64],
+            |row| row.get(0),
+        )
+        .expect("boss Neon claim");
+    assert_eq!(claims, 1);
+}
+
+#[tokio::test]
+async fn a_boss_line_that_missed_its_roll_is_not_rolled_again() {
+    let (_database, provider, neon, channel) = fixture_with_neon();
+    for roll in [1.0, 0.0] {
+        queue_neon_rolls(&neon, vec![roll]).await;
+        provider
+            .handler
+            .post_boss_neon(
+                Some(8_802),
+                USER as i64,
+                GUILD as i64,
+                Some(CHANNEL as i64),
+                boss_victory("Grothak", 100),
+            )
+            .await;
+    }
+    assert!(channel.sent().is_empty());
 }
 
 #[tokio::test]
 async fn boss_default_risk_and_resume_live_path_sends_neon_after_primary_result() {
-    let lifecycle = Arc::new(StdMutex::new(Vec::new()));
-    let discord = Arc::new(TestDiscord::default().with_lifecycle(Arc::clone(&lifecycle)));
-    let (database, provider, discord) =
-        fixture_with_discord_and_config(discord, neon_config("0.30"));
+    let (database, provider, neon, channel) = fixture_with_neon();
     Connection::open(database.path())
         .expect("live boss fixture DB")
         .execute(
@@ -7145,12 +6926,9 @@ async fn boss_default_risk_and_resume_live_path_sends_neon_after_primary_result(
         )
         .expect("live boss tunnel");
     provider.handler.state.boss_entropy.reseed(1);
-    {
-        let mut neon = provider.handler.state.neon.lock().expect("live Neon lock");
-        *neon.random_mut() = cama_app::dig_neon::SeededDigNeonRandom::new(1);
-    }
+    queue_neon_rolls(&neon, vec![0.0]).await;
 
-    let mut response = Arc::new(TestResponder::with_lifecycle(Arc::clone(&lifecycle)));
+    let mut response = Arc::new(TestResponder::watching(Arc::clone(&channel)));
     provider
         .handler
         .handle(
@@ -7179,7 +6957,7 @@ async fn boss_default_risk_and_resume_live_path_sends_neon_after_primary_result(
         let Some(next) = next else {
             break;
         };
-        response = Arc::new(TestResponder::with_lifecycle(Arc::clone(&lifecycle)));
+        response = Arc::new(TestResponder::watching(Arc::clone(&channel)));
         provider
             .handler
             .handle(component_request(next, Vec::new()), response.clone())
@@ -7187,14 +6965,14 @@ async fn boss_default_risk_and_resume_live_path_sends_neon_after_primary_result(
             .expect("live boss resume path");
     }
 
-    let temporary = discord.temporary.lock().expect("live boss Neon sends");
-    assert_eq!(temporary.len(), 1, "only terminal win emits Neon");
-    assert_eq!(temporary[0].1, Duration::from_secs(60));
-    assert_eq!(temporary[0].2.attachments.len(), 1);
-    let log = lifecycle.lock().expect("live lifecycle ordering");
-    let primary = log.iter().position(|event| *event == "followup");
-    let neon = log.iter().position(|event| *event == "temporary");
-    assert!(primary.is_some_and(|index| neon.is_some_and(|neon| index < neon)));
+    let lines = channel.sent();
+    assert_eq!(lines.len(), 1, "only the terminal win has a line");
+    assert_eq!(lines[0].1.response.attachments.len(), 1);
+    let before = response
+        .neon_lines_before_followups
+        .lock()
+        .expect("Neon order");
+    assert_eq!(before.first(), Some(&0), "the result comes first");
 }
 
 /// Python's victory embed carried the new junction (`add_route_choice_fields`
@@ -7473,7 +7251,6 @@ fn rendered_media_keeps_stats_and_event_ui_separate_with_exact_attachments() {
         pet_dig_bonus: 0,
         pet_name: None,
         forced_event_consumed: false,
-        relic_trim_notice: false,
         weather: Some(cama_app::dig_runtime::DigRuntimeWeatherInfo {
             name: "Earthworm Migration".to_owned(),
             description: "Worms churn the soil. Digging is easy, but they ate all the coins."
@@ -7606,7 +7383,6 @@ fn event_prompt_applies_durable_darkness_and_reading_the_stone_policy() {
         pet_dig_bonus: 0,
         pet_name: None,
         forced_event_consumed: false,
-        relic_trim_notice: false,
         weather: None,
         active_curse: None,
         streak_charm_used: false,
@@ -7817,7 +7593,7 @@ fn live_buy_autocomplete_values(query: &str) -> BTreeSet<String> {
                 assert!(!name.trim().is_empty());
                 value
             }
-            CommandOptionChoice::Integer { .. } | CommandOptionChoice::Number { .. } => {
+            CommandOptionChoice::Integer { .. } => {
                 panic!("Dig buy choices must be strings")
             }
         })
@@ -10059,7 +9835,6 @@ fn recycling_picker_offers_every_recipe_in_a_large_inventory() {
         relics: Vec::new(),
         relic_cap: 1,
         balance: 0,
-        trim_notice: false,
     };
     let mut expected = BTreeMap::new();
     for artifact in cama_app::dig_loot::artifact_catalog()
@@ -10484,7 +10259,7 @@ fn bonus_selecting_action_id(from: i64) -> i64 {
 async fn dig_bonus_never_rolls_for_a_blocked_or_first_dig() {
     let (_database, provider, _discord) = fixture();
     let dispatcher = Arc::new(RecordingBonusDispatcher::default());
-    provider.set_bonus_dispatcher(dispatcher.clone());
+    let provider = provider.with_bonus_dispatcher(dispatcher.clone());
     for (success, first_dig) in [(false, false), (true, true)] {
         let mut outcome = hook_outcome();
         outcome.action_id = Some(bonus_selecting_action_id(1));
@@ -10507,7 +10282,7 @@ async fn dig_bonus_never_rolls_for_a_blocked_or_first_dig() {
 #[tokio::test]
 async fn failed_bonus_dispatch_says_the_reward_may_already_be_recorded() {
     let (_database, provider, _discord) = fixture();
-    provider.set_bonus_dispatcher(Arc::new(FailingBonusDispatcher::default()));
+    let provider = provider.with_bonus_dispatcher(Arc::new(FailingBonusDispatcher::default()));
     let mut outcome = hook_outcome();
     outcome.action_id = Some(bonus_selecting_action_id(1));
     let responder = Arc::new(TestResponder::default());
@@ -10590,7 +10365,7 @@ async fn dig_bonus_runs_only_after_the_dig_result_is_delivered() {
         discord: discord.clone(),
         delivered_before_bonus: StdMutex::new(Vec::new()),
     });
-    provider.set_bonus_dispatcher(dispatcher.clone());
+    let provider = provider.with_bonus_dispatcher(dispatcher.clone());
 
     provider
         .handler

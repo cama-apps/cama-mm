@@ -60,49 +60,6 @@ impl SqliteDigRuntimeStore {
     }
 }
 
-fn set_runtime_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    set_runtime_ledger_context_source(
-        transaction,
-        "dig",
-        actor_id,
-        related_type,
-        related_id,
-        reason,
-        metadata,
-    )
-}
-
-fn set_runtime_ledger_context_source(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: i64,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    dig_runtime_store::set_ledger_context(
-        transaction,
-        source,
-        actor_id,
-        related_type,
-        related_id,
-        reason,
-        metadata,
-    )
-}
-
-fn clear_runtime_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    dig_runtime_store::clear_ledger_context(transaction)
-}
-
 fn runtime_ledger_reason(action_type: &str, delta: i64) -> &'static str {
     match (action_type, delta.signum()) {
         ("dig" | "paid_dig", 1) => "dig credit",
@@ -113,61 +70,14 @@ fn runtime_ledger_reason(action_type: &str, delta: i64) -> &'static str {
     }
 }
 
-fn event_actor_snapshot(
-    snapshot: &DigRuntimeSnapshot,
-    depth: i64,
-    luminosity: i64,
-) -> DigEventActorSnapshot {
-    let tunnel = snapshot.tunnel.as_ref().expect("event actor needs tunnel");
-    DigEventActorSnapshot {
-        key: DigEventActorKey {
-            discord_id: tunnel.discord_id,
-            guild_id: Some(tunnel.guild_id),
-        },
-        depth,
-        luminosity,
-        stat_survival: tunnel.stat_survival,
-        prestige_level: tunnel.prestige_level,
-        prestige_perks_json: tunnel.prestige_perks.clone(),
-        boss_progress_json: tunnel.boss_progress.clone(),
-        streak_days: tunnel.streak_days,
-        temp_buff_json: tunnel.temp_buffs.clone(),
-        temp_curse_json: tunnel.temp_curses.clone(),
-        balance: snapshot.balance,
-        inventory_count: snapshot.inventory.len(),
-        owned_gear: snapshot
-            .gear
-            .iter()
-            .filter_map(|piece| piece.item_id.clone())
-            .collect(),
-        equipped_gear: snapshot
-            .gear
-            .iter()
-            .filter(|piece| piece.equipped && piece.durability > 0)
-            .filter_map(|piece| piece.item_id.clone())
-            .collect(),
-        owned_artifacts: snapshot
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.artifact_id.clone())
-            .collect(),
-        equipped_relics: snapshot
-            .artifacts
-            .iter()
-            .filter(|artifact| artifact.is_relic && artifact.equipped)
-            .map(|artifact| artifact.artifact_id.clone())
-            .collect(),
-    }
-}
-
-impl DigRuntimeStore for SqliteDigRuntimeStore {
-    fn snapshot(
+impl SqliteDigRuntimeStore {
+    pub(crate) fn snapshot(
         &self,
         discord_id: i64,
         guild_id: i64,
     ) -> Result<DigRuntimeSnapshot, DigRuntimeStoreError> {
         let connection = self.connection()?;
-        let player = dig_runtime_store::player_balance(&connection, discord_id, guild_id)?;
+        let player = cama_db::balances::player_balance(&connection, discord_id, guild_id)?;
         let Some(balance) = player else {
             return Ok(DigRuntimeSnapshot {
                 registered: false,
@@ -195,20 +105,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         })
     }
 
-    fn event_actor_snapshot(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<DigEventActorSnapshot>, DigRuntimeStoreError> {
-        DigEventRuntimeRepository::new(&self.path)
-            .actor_snapshot_for_event(DigEventActorKey {
-                discord_id,
-                guild_id: Some(guild_id),
-            })
-            .map_err(|error| DigRuntimeStoreError::Event(error.to_string()))
-    }
-
-    fn event_quest_snapshot(
+    pub(crate) fn event_quest_snapshot(
         &self,
         discord_id: i64,
         guild_id: i64,
@@ -225,7 +122,11 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .map_err(|error| DigRuntimeStoreError::Event(error.to_string()))
     }
 
-    fn helltide_tax(&self, guild_id: i64, now: i64) -> Result<i64, DigRuntimeStoreError> {
+    pub(crate) fn helltide_tax(
+        &self,
+        guild_id: i64,
+        now: i64,
+    ) -> Result<i64, DigRuntimeStoreError> {
         let modifier = DigGuildModifierRepository::new(&self.path)
             .get_active(Some(guild_id), now)
             .map_err(|error| DigRuntimeStoreError::Event(error.to_string()))?
@@ -243,7 +144,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .unwrap_or(0))
     }
 
-    fn adjust_daily_reward(
+    pub(crate) fn adjust_daily_reward(
         &self,
         guild_id: i64,
         amount: i64,
@@ -261,7 +162,9 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         Ok((adjusted, multiplier))
     }
 
-    fn daily_reward_multiplier(
+    /// The daily economy multiplier. Normal digs ask for it only after their
+    /// structural payout (milestones, streak, central scale) is assembled.
+    pub(crate) fn daily_reward_multiplier(
         &self,
         guild_id: i64,
         now: i64,
@@ -273,28 +176,16 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         Ok(effects.reward_multiplier.max(0.0))
     }
 
-    fn mana_effects(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        mana_day: &str,
-    ) -> Result<ManaEffects, DigRuntimeStoreError> {
-        // Python treats a failed mana lookup as one neutral request-local
-        // snapshot; it must not turn an otherwise valid Dig into an error or
-        // retry the repository later in the same action.
-        let row = match ManaRepository::new(&self.path).get_mana(discord_id, Some(guild_id)) {
-            Ok(row) => row,
-            Err(_) => return Ok(ManaEffects::default()),
-        };
-        let Some(row) = row.filter(|row| row.assigned_date == mana_day && !row.consumed_today)
-        else {
-            return Ok(ManaEffects::default());
-        };
-        let color = color_for_land(&row.current_land);
-        Ok(ManaEffects::for_color(color, Some(&row.current_land)))
+    /// Resolve one immutable mana snapshot for the whole dig, so every cost,
+    /// cooldown, hazard, yield and tax rule sees the same daily assignment.
+    pub(crate) fn mana_effects(&self, discord_id: i64, guild_id: i64, now: i64) -> ManaEffects {
+        // A failed lookup means no mana for this dig, not a failed dig.
+        ManaRepository::new(&self.path)
+            .active_effects(discord_id, Some(guild_id), now)
+            .unwrap_or_default()
     }
 
-    fn bankruptcy_penalty_games(
+    pub(crate) fn bankruptcy_penalty_games(
         &self,
         discord_id: i64,
         guild_id: i64,
@@ -304,7 +195,9 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .map_err(|error| DigRuntimeStoreError::Event(error.to_string()))
     }
 
-    fn credit_plains_tithe(
+    /// Credit the Plains tithe to the reserve before the dig commits. The
+    /// tithe leaves the payout only when this succeeds.
+    pub(crate) fn credit_plains_tithe(
         &self,
         discord_id: i64,
         guild_id: i64,
@@ -315,21 +208,18 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         if total_jc <= 0 || tithe <= 0 {
             return Ok(None);
         }
-        let context = LedgerContext {
-            source: Some("dig".to_owned()),
-            actor_id: Some(discord_id),
-            related_type: Some("plains_tithe".to_owned()),
-            related_id: Some(event_key.to_owned()),
-            reason: Some("dig plains tithe reserve credit".to_owned()),
-            metadata: Some(serde_json::json!({"total_jc": total_jc, "tithe": tithe}).to_string()),
-        };
+        let context = LedgerContext::new("dig", "dig plains tithe reserve credit")
+            .actor(discord_id)
+            .related("plains_tithe", event_key)
+            .metadata(serde_json::json!({"total_jc": total_jc, "tithe": tithe}).to_string());
         LoanRepository::new(&self.path)
             .add_to_nonprofit_fund_once(Some(guild_id), tithe, &context)
             .map(|receipt| Some(receipt.amount))
             .map_err(|error| DigRuntimeStoreError::Event(error.to_string()))
     }
 
-    fn overgrowth_active(
+    /// Whether the player has an unspent Overgrowth charge.
+    pub(crate) fn overgrowth_active(
         &self,
         discord_id: i64,
         guild_id: i64,
@@ -343,7 +233,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .any(|buff| buff.data.charges_remaining.unwrap_or(0) > 0))
     }
 
-    fn auto_buy_items(
+    pub(crate) fn auto_buy_items(
         &self,
         request: AutoBuyRequest<'_>,
     ) -> Result<Vec<cama_db::dig_inventory_repository::AutoBuyItemOutcome>, DigRuntimeStoreError>
@@ -353,7 +243,10 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .map_err(|error| DigRuntimeStoreError::Inventory(error.to_string()))
     }
 
-    fn claim_slow_drip(
+    /// Claim the Slow Drip relic's payout. The daily-cap claim and the wallet
+    /// credit commit together, so a failed credit consumes no idle time. The
+    /// payout stays even when the dig itself is then refused.
+    pub(crate) fn claim_slow_drip(
         &self,
         snapshot: &DigRuntimeSnapshot,
         now: i64,
@@ -457,7 +350,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 "claimed_at": claim.claimed_at,
             })
             .to_string();
-            let balance = dig_runtime_store::player_balance(
+            let balance = cama_db::balances::player_balance(
                 &transaction,
                 tunnel.discord_id,
                 tunnel.guild_id,
@@ -466,14 +359,11 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             let balance_after = balance
                 .checked_add(claim.credit_jc)
                 .ok_or(DigRuntimeStoreError::Conflict)?;
-            set_runtime_ledger_context(
-                &transaction,
-                tunnel.discord_id,
-                "slow_drip",
-                &claim.claim_date,
-                "slow drip credit",
-                &metadata,
-            )?;
+            LedgerContext::new("dig", "slow drip credit")
+                .actor(tunnel.discord_id)
+                .related("slow_drip", &claim.claim_date)
+                .metadata(&metadata)
+                .set(&transaction)?;
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
                 balance_after,
@@ -481,7 +371,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 tunnel.guild_id,
                 balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
@@ -490,63 +380,8 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         Ok(Some(claim))
     }
 
-    fn canonical_event_id(
-        &self,
-        snapshot: &DigRuntimeSnapshot,
-        now: i64,
-        in_boss: bool,
-        entropy_seed: u64,
-    ) -> Result<Option<String>, DigRuntimeStoreError> {
-        let Some(tunnel) = snapshot.tunnel.as_ref() else {
-            return Ok(None);
-        };
-        let actor = event_actor_snapshot(snapshot, tunnel.depth, tunnel.luminosity);
-        let quest = DigEventRuntimeRepository::new(&self.path)
-            .quest_snapshot(
-                DigEventActorKey {
-                    discord_id: tunnel.discord_id,
-                    guild_id: Some(tunnel.guild_id),
-                },
-                now,
-            )
-            .map_err(|error| DigRuntimeStoreError::Event(error.to_string()))?;
-        let service = crate::dig_event_runtime::DigEventRuntimeService::sqlite(&self.path);
-        let mut entropy = SeededLootEntropy::new(entropy_seed);
-        Ok(service
-            .roll_event_for_snapshot(&actor, &quest, true, in_boss, &mut entropy)
-            .map(|event| event.event_id))
-    }
-
-    fn canonical_event_id_for_snapshot(
-        &self,
-        request: DigRuntimeCanonicalEventRequest<'_>,
-    ) -> Result<Option<String>, DigRuntimeStoreError> {
-        let Some(_tunnel) = request.snapshot.tunnel.as_ref() else {
-            return Ok(None);
-        };
-        let actor = event_actor_snapshot(request.snapshot, request.depth, request.luminosity);
-        let mut entropy = crate::dig_loot::ScriptedLootEntropy::new(
-            [f64::from_bits(request.selection_roll_bits)],
-            [],
-        );
-        let service = crate::dig_event_runtime::DigEventRuntimeService::sqlite(&self.path);
-        Ok(service
-            .roll_event_for_snapshot_with_modifiers(
-                crate::dig_event_runtime::CanonicalEventRollInput {
-                    snapshot: &actor,
-                    quest_snapshot: request.quest,
-                    include_quest_events: true,
-                    in_boss: request.in_boss,
-                    void_bait_active: request.void_bait_active,
-                    rare_event_multiplier: request.rare_event_multiplier,
-                    legendary_event_multiplier: request.legendary_event_multiplier,
-                },
-                &mut entropy,
-            )
-            .map(|event| event.event_id))
-    }
-
-    fn preview_pet_dig_work(
+    /// The settled, bounded pet work offered to one dig.
+    pub(crate) fn preview_pet_dig_work(
         &self,
         discord_id: i64,
         guild_id: i64,
@@ -567,33 +402,23 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             },
             entropy_secret,
         );
-        SqlitePetCommandService::new(
+        PetService::new(
             &self.path,
             SeededPetRandom::new(entropy_seed),
-            SystemPetClock,
+            SystemClock,
             decay_per_day,
         )
-        .service_mut()
         .preview_dig_work(discord_id, Some(guild_id), now)
         .map_err(|error| DigRuntimeStoreError::Pet(error.to_string()))
     }
 
-    fn commit_with_delivery(
-        &self,
-        mut request: DigRuntimeCommit,
-        draft: DigRuntimeDeliveryDraft,
-    ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError> {
-        request.delivery_draft = Some(draft);
-        self.commit(request)
-    }
-
-    fn commit(
+    pub(crate) fn commit(
         &self,
         request: DigRuntimeCommit,
     ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let player_balance = dig_runtime_store::player_balance(
+        let player_balance = cama_db::balances::player_balance(
             &transaction,
             request
                 .next
@@ -705,14 +530,11 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             balance_after_cost = balance_after_cost
                 .checked_sub(balance_cost)
                 .ok_or(DigRuntimeStoreError::InsufficientFunds)?;
-            set_runtime_ledger_context(
-                &transaction,
-                discord_id,
-                &request.action_type,
-                &request.action_type,
-                "paid dig cost",
-                &request.detail,
-            )?;
+            LedgerContext::new("dig", "paid dig cost")
+                .actor(discord_id)
+                .related(&request.action_type, &request.action_type)
+                .metadata(&request.detail)
+                .set(&transaction)?;
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
                 balance_after_cost,
@@ -720,7 +542,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 guild_id,
                 request.expected.balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
@@ -738,14 +560,14 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .saturating_add(low_priority_tax);
         let gross_balance = balance_after_cost.saturating_add(gross_reward_delta);
         if gross_reward_delta != 0 {
-            set_runtime_ledger_context(
-                &transaction,
-                discord_id,
-                &request.action_type,
-                &request.action_type,
+            LedgerContext::new(
+                "dig",
                 runtime_ledger_reason(&request.action_type, gross_reward_delta),
-                &request.detail,
-            )?;
+            )
+            .actor(discord_id)
+            .related(&request.action_type, &request.action_type)
+            .metadata(&request.detail)
+            .set(&transaction)?;
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
                 gross_balance,
@@ -753,22 +575,18 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 guild_id,
                 balance_after_cost,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
         }
         let mut withheld_balance = gross_balance;
         if vanity_tax != 0 {
-            set_runtime_ledger_context_source(
-                &transaction,
-                "vanity_tax",
-                discord_id,
-                &request.action_type,
-                &request.action_type,
-                "vanity tax on JC profit",
-                &request.detail,
-            )?;
+            LedgerContext::new("vanity_tax", "vanity tax on JC profit")
+                .actor(discord_id)
+                .related(&request.action_type, &request.action_type)
+                .metadata(&request.detail)
+                .set(&transaction)?;
             let next_balance = withheld_balance.saturating_sub(vanity_tax);
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
@@ -777,22 +595,18 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 guild_id,
                 withheld_balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
             withheld_balance = next_balance;
         }
         if low_priority_tax != 0 {
-            set_runtime_ledger_context_source(
-                &transaction,
-                "low_priority_tax",
-                discord_id,
-                &request.action_type,
-                &request.action_type,
-                "low priority tax on JC profit",
-                &request.detail,
-            )?;
+            LedgerContext::new("low_priority_tax", "low priority tax on JC profit")
+                .actor(discord_id)
+                .related(&request.action_type, &request.action_type)
+                .metadata(&request.detail)
+                .set(&transaction)?;
             let next_balance = withheld_balance.saturating_sub(low_priority_tax);
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
@@ -801,7 +615,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 guild_id,
                 withheld_balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
@@ -845,14 +659,14 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             &request.detail,
             request.now,
         )?;
-        if let Some(mut draft) = request.delivery_draft {
+        if let Some(mut draft) = request.delivery {
             draft.outcome.action_id = Some(action_id);
             if let Some(delivery) = build_delivery_snapshot(
                 &draft.outcome,
-                draft.discord_id,
-                draft.guild_id,
+                discord_id,
+                guild_id,
                 draft.context,
-                draft.committed_at,
+                request.now,
             ) {
                 let mut detail_value = serde_json::from_str::<Value>(&request.detail)
                     .map_err(|_| DigRuntimeStoreError::InvalidJson("dig action detail"))?;
@@ -877,13 +691,11 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         Ok(DigRuntimeCommitReceipt {
             balance_after: request.next.balance,
             action_id,
-            inserted_item_ids: Vec::new(),
-            inserted_artifact_ids: Vec::new(),
-            inserted_gear_ids: Vec::new(),
         })
     }
 
-    fn ensure_weather(
+    /// The two weather rows of a game date, rolled on first use.
+    pub(crate) fn ensure_weather(
         &self,
         guild_id: i64,
         game_date: &str,
@@ -895,46 +707,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .map_err(|error| DigRuntimeStoreError::Weather(error.to_string()))
     }
 
-    fn attach_delivery(
-        &self,
-        delivery: &DigRuntimeDeliverySnapshot,
-    ) -> Result<(), DigRuntimeStoreError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let detail = dig_runtime_store::dig_action_detail_for_actor(
-            &transaction,
-            delivery.action_id,
-            delivery.discord_id,
-            delivery.guild_id,
-        )?
-        .ok_or(DigRuntimeStoreError::StateConflict)?;
-        let mut value = detail
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        let object = value
-            .as_object_mut()
-            .ok_or(DigRuntimeStoreError::InvalidJson("dig action detail"))?;
-        object.insert(
-            "delivery".to_owned(),
-            serde_json::to_value(delivery)
-                .map_err(|_| DigRuntimeStoreError::InvalidJson("delivery"))?,
-        );
-        let changed = dig_runtime_store::update_dig_action_detail_for_actor(
-            &transaction,
-            &value.to_string(),
-            delivery.action_id,
-            delivery.discord_id,
-            delivery.guild_id,
-        )?;
-        if changed != 1 {
-            return Err(DigRuntimeStoreError::StateConflict);
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    fn pending_deliveries(
+    pub(crate) fn pending_deliveries(
         &self,
         query: DigRuntimePendingDeliveryQuery,
     ) -> Result<Vec<DigRuntimeDeliverySnapshot>, DigRuntimeStoreError> {
@@ -966,7 +739,9 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         Ok(deliveries)
     }
 
-    fn delivery(
+    /// One delivery projection as currently stored, or `None` when the action
+    /// has none.
+    pub(crate) fn delivery(
         &self,
         action_id: i64,
     ) -> Result<Option<DigRuntimeDeliverySnapshot>, DigRuntimeStoreError> {
@@ -985,7 +760,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
             .map_err(|_| DigRuntimeStoreError::InvalidJson("delivery"))
     }
 
-    fn mark_delivery_delivered(
+    pub(crate) fn mark_delivery_delivered(
         &self,
         request: DigRuntimeMarkDelivered,
     ) -> Result<bool, DigRuntimeStoreError> {
@@ -1033,7 +808,10 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         Ok(true)
     }
 
-    fn rebind_pending_delivery_channel(
+    /// Move one still-pending delivery part to a fallback channel. This commits
+    /// before Discord is called, so recovery sees the same channel even if the
+    /// process dies between the send and the delivered receipt.
+    pub(crate) fn rebind_pending_delivery_channel(
         &self,
         request: DigRuntimeRebindDeliveryChannel,
     ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
@@ -1048,7 +826,10 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         })
     }
 
-    fn retire_delivery(
+    /// Close a pending delivery without posting it. Refused while the Blood
+    /// Pact effect is still pending, so a retired row never hides an unsettled
+    /// skim.
+    pub(crate) fn retire_delivery(
         &self,
         request: DigRuntimeRetireDelivery,
     ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
@@ -1076,7 +857,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
         })
     }
 
-    fn finalize_delivery(
+    pub(crate) fn finalize_delivery(
         &self,
         request: DigRuntimeFinalizeDelivery,
     ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
@@ -1093,14 +874,15 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 delivery.render.kind = DigRuntimeRenderKind::Normal;
                 delivery.render.title =
                     super::delivery::standard_result_title(&delivery.outcome, delivery.action_id);
-                delivery.render.boss_boundary_copy = None;
             }
             delivery.render.flavor_narrative = delivery.flavor.narrative().map(str::to_owned);
             Ok(())
         })
     }
 
-    fn settle_blood_pact_delivery(
+    /// Settle the Blood Pact effect exactly once, before the caller finalizes
+    /// flavor or renders the message.
+    pub(crate) fn settle_blood_pact_delivery(
         &self,
         request: DigRuntimeSettleBloodPact,
         minigame_jc_delta_scale: f64,
@@ -1140,11 +922,7 @@ impl DigRuntimeStore for SqliteDigRuntimeStore {
                 "dig-blood-pact:{}:{}",
                 pending.action_id, pending.discord_id
             );
-            let mana_date = mana_day_label_at(request.occurred_at).ok_or_else(|| {
-                DigRuntimeStoreError::BloodPact(
-                    "timestamp is outside the supported range".to_owned(),
-                )
-            })?;
+            let mana_date = mana_day_label_at(request.occurred_at);
             let mut settlement_request = DigBloodPactSettlementRequest::with_default_scale(
                 pending.discord_id,
                 pending.guild_id,

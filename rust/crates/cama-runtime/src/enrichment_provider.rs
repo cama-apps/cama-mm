@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::blocking::blocking;
+use crate::replies::{followup, followup_ephemeral, respond};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::draft_analysis::{DraftAnalysisService, DraftPredictionPort};
@@ -26,8 +28,7 @@ use cama_app::match_discovery::{
     BatchDiscoveryResult, DiscoveryConfig, DiscoveryResult, DiscoveryStatus, DraftEnrichmentPort,
     EnrichMatchRequest, EnrichmentSource, InternalMatchId, MatchDiscoveryService,
     MatchEnrichmentService, OpenDotaDiscoveryPort, OpenDotaMatchDetails, OpenSkillEnrichmentPort,
-    OpenSkillEnrichmentResult, PlayerSteamIdPort, REQUIRED_DISCOVERY_ROSTER_MATCHES, SteamId,
-    SystemDiscoveryClock,
+    OpenSkillEnrichmentResult, PlayerSteamIdPort, SteamId, SystemDiscoveryClock,
 };
 use cama_app::opendota_http::{OpenDotaHttpClient, OpenDotaQuotaSnapshot, OpenDotaRuntimeServices};
 use cama_app::opendota_player_service::{OpenDotaPlayerApiPort, did_win};
@@ -44,10 +45,12 @@ use cama_db::match_draft::{MatchDraftAnalysis, MatchDraftRepository};
 use cama_db::match_recording_repository::MatchRecordingRepository;
 use cama_db::opendota_player::OpenDotaPlayerRepository;
 use cama_db::pairings_repository::{PairingsRepository, PairingsService};
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError};
+use cama_domain::permissions::manages_guild;
 use rusqlite::types::Value;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -60,16 +63,14 @@ use crate::embed_colors::{DISCORD_BLUE, DISCORD_GREEN, DISCORD_GREYPLE, DISCORD_
 use crate::ids::signed_id;
 use crate::option_ext::{boolean_option, integer_option, user_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionAttachment, InteractionButton, InteractionButtonStyle,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionValue,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionAttachment, InteractionButton, InteractionButtonStyle, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 use cama_domain::formatting::escape_discord_text;
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const GUILD_ONLY: &str = "This command can only be used in a server.";
 const ADMIN_ONLY: &str = "This command is admin-only.";
 const COMPONENT_PREFIX: &str = "enrichment:";
@@ -232,7 +233,6 @@ impl EnrichmentRegistrationProvider {
                 MatchRecordingRepository::new(path),
                 Some(replay.clone()),
             )
-            .with_minimum_roster_matches(REQUIRED_DISCOVERY_ROSTER_MATCHES)
             .with_draft_analysis(draft_analysis.clone())
         };
         let discovery = MatchDiscoveryService::new(
@@ -245,7 +245,6 @@ impl EnrichmentRegistrationProvider {
         .with_config(DiscoveryConfig {
             minimum_players_with_steam_id: 5,
             // Match identity is never configurable below a complete 5v5 roster.
-            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             time_window_seconds: config.values.enrichment_discovery_time_window,
             // OpenDota accepts a bounded `limit` on this endpoint. The
             // transport projects only match_id/start_time, so looking farther
@@ -428,34 +427,22 @@ fn enrich_subcommands() -> Vec<CommandOptionSpec> {
 }
 
 fn matches_subcommands() -> Vec<CommandOptionSpec> {
-    let mut draft_view = CommandOptionSpec::new(
+    let draft_view = CommandOptionSpec::new(
         "view",
         "Browse matches or rank drafters",
         CommandOptionKind::String,
-    );
-    draft_view.choices = [
+    )
+    .string_choices([
         ("Matches", "matches"),
         ("Most successful drafters", "best_drafters"),
         ("Least successful drafters", "worst_drafters"),
-    ]
-    .into_iter()
-    .map(|(name, value)| CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
-    .collect();
-    let mut draft_sort =
-        CommandOptionSpec::new("sort", "Order the draft history", CommandOptionKind::String);
-    draft_sort.choices = [
-        ("All matches — newest first", "recent"),
-        ("Most imbalanced drafts", "imbalance"),
-    ]
-    .into_iter()
-    .map(|(name, value)| CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
-    .collect();
+    ]);
+    let draft_sort =
+        CommandOptionSpec::new("sort", "Order the draft history", CommandOptionKind::String)
+            .string_choices([
+                ("All matches — newest first", "recent"),
+                ("Most imbalanced drafts", "imbalance"),
+            ]);
     let mut draft_page = CommandOptionSpec::new(
         "page",
         "Page to show (default 1)",
@@ -550,7 +537,7 @@ impl OpenSkillEnrichmentPort for ConfiguredOpenSkillReplay {
     fn update_openskill_ratings_for_match(
         &self,
         match_id: cama_app::match_discovery::InternalMatchId,
-        guild_id: Option<cama_app::dedicated_lobby_channel::GuildId>,
+        guild_id: Option<cama_domain::guild::GuildId>,
     ) -> Result<OpenSkillEnrichmentResult, cama_app::match_discovery::DiscoveryPortError> {
         let guild_id = guild_id.map(|guild_id| guild_id.0);
         let (participants, with_fantasy) = self
@@ -659,7 +646,7 @@ impl DraftEnrichmentPort for RuntimeDraftAnalysis {
         match_id: i64,
         guild_id: i64,
         details: &OpenDotaMatchDetails,
-        links: &BTreeMap<cama_app::dedicated_lobby_channel::UserId, Vec<SteamId>>,
+        links: &BTreeMap<cama_domain::guild::UserId, Vec<SteamId>>,
     ) -> Result<(), String> {
         let result = self.0.enrich(match_id, guild_id, details, links);
         if let Err(error) = &result {
@@ -706,7 +693,7 @@ fn refresh_linked_match(
     enrichment.enrich_match(EnrichMatchRequest {
         internal_match_id: cama_app::match_discovery::InternalMatchId(match_id),
         valve_match_id: cama_app::match_discovery::ValveMatchId(valve_match_id),
-        guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+        guild_id: Some(cama_domain::guild::GuildId(guild_id)),
         source: existing_source
             .as_deref()
             .and_then(EnrichmentSource::from_stored)
@@ -750,13 +737,14 @@ impl RecordedMatchDiscovery for EnrichmentHandler {
         match_id: i64,
     ) -> Result<RecordedMatchDiscoveryOutcome, String> {
         let guild_config = self.guild_config.clone();
-        let enabled = run_blocking(move || guild_config.get_auto_enrich(guild_id)).await?;
+        let enabled =
+            blocking("enrichment", move || guild_config.get_auto_enrich(guild_id)).await?;
         if !enabled {
             return Ok(RecordedMatchDiscoveryOutcome::Disabled);
         }
 
         let matches = self.matches.clone();
-        let known = run_blocking(move || {
+        let known = blocking("enrichment", move || {
             let row = matches
                 .get_match(match_id, Some(guild_id))
                 .map_err(|e| e.to_string())?;
@@ -776,10 +764,10 @@ impl RecordedMatchDiscovery for EnrichmentHandler {
         for delay in &self.enrichment_retry_delays {
             tokio::time::sleep(*delay).await;
             let discovery = Arc::clone(&self.discovery);
-            let result = run_blocking(move || {
+            let result = blocking("enrichment", move || {
                 Ok::<_, String>(discovery.discover_match(
                     InternalMatchId(match_id),
-                    Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+                    Some(cama_domain::guild::GuildId(guild_id)),
                     false,
                 ))
             })
@@ -890,13 +878,6 @@ struct CommandContext {
 }
 
 impl EnrichmentHandler {
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn recorded_match_discovery_response(
         &self,
         guild_id: i64,
@@ -912,7 +893,7 @@ impl EnrichmentHandler {
         let match_id = result.match_id.0;
         let confidence_percent = result.confidence.unwrap_or_default() * 100.0;
         let valve_match_id = result.valve_match_id.map(|id| id.0);
-        run_blocking(move || {
+        blocking("enrichment", move || {
             let match_data = matches
                 .get_match(match_id, Some(guild_id))
                 .map_err(|error| error.to_string())?;
@@ -967,10 +948,7 @@ impl EnrichmentHandler {
     }
 
     fn is_admin(&self, context: &CommandContext) -> bool {
-        self.admin_user_ids.contains(&context.user_id)
-            || context.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.admin_user_ids.contains(&context.user_id) || manages_guild(context.member_permissions)
     }
 
     async fn require_guild(
@@ -979,11 +957,9 @@ impl EnrichmentHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<Option<i64>, InteractionHandlerError> {
         let Some(guild_id) = context.guild_id else {
-            respond_initial(
-                responder,
-                InteractionResponse::message(GUILD_ONLY).ephemeral(),
-            )
-            .await?;
+            responder
+                .respond(InteractionResponse::message(GUILD_ONLY).ephemeral())
+                .await?;
             return Ok(None);
         };
         Ok(Some(guild_id))
@@ -997,11 +973,9 @@ impl EnrichmentHandler {
         if self.is_admin(context) {
             Ok(true)
         } else {
-            respond_initial(
-                responder,
-                InteractionResponse::message(ADMIN_ONLY).ephemeral(),
-            )
-            .await?;
+            responder
+                .respond(InteractionResponse::message(ADMIN_ONLY).ephemeral())
+                .await?;
             Ok(false)
         }
     }
@@ -1016,8 +990,7 @@ impl EnrichmentHandler {
         }
         responder
             .followup(InteractionResponse::message(opendota_quota_stop_message(&quota)).ephemeral())
-            .await
-            .map_err(response_error)?;
+            .await?;
         Ok(true)
     }
 
@@ -1039,18 +1012,16 @@ impl EnrichmentHandler {
             return Ok(());
         }
         let repository = self.guild_config.clone();
-        run_blocking(move || repository.set_league_id(guild_id, league_id))
-            .await
-            .map_err(InteractionHandlerError::from)?;
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "League ID set to **{league_id}** for this server."
-                ))
-                .ephemeral(),
-            )
-            .await
-            .map_err(response_error)
+        blocking("enrichment", move || {
+            repository.set_league_id(guild_id, league_id)
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
+        followup_ephemeral(
+            &responder,
+            format!("League ID set to **{league_id}** for this server."),
+        )
+        .await
     }
 
     async fn handle_config(
@@ -1065,7 +1036,7 @@ impl EnrichmentHandler {
             return Ok(());
         }
         let repository = self.guild_config.clone();
-        let config = run_blocking(move || repository.get_config(guild_id))
+        let config = blocking("enrichment", move || repository.get_config(guild_id))
             .await
             .map_err(InteractionHandlerError::from)?;
         let response = if let Some(config) = config {
@@ -1084,10 +1055,7 @@ impl EnrichmentHandler {
         } else {
             "No configuration set for this server.\nUse `/setleague` to configure.".to_owned()
         };
-        responder
-            .followup(InteractionResponse::message(response).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, response).await
     }
 
     async fn handle_backfill(
@@ -1102,7 +1070,7 @@ impl EnrichmentHandler {
             return Ok(());
         }
         let enrichment = Arc::clone(&self.enrichment);
-        let result = run_blocking(move || enrichment.backfill_steam_ids())
+        let result = blocking("enrichment", move || enrichment.backfill_steam_ids())
             .await
             .map_err(InteractionHandlerError::from)?;
         let mut content = format!(
@@ -1115,10 +1083,7 @@ impl EnrichmentHandler {
                 result.players_failed.len()
             ));
         }
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, content).await
     }
 
     async fn handle_wipe_all(
@@ -1136,22 +1101,23 @@ impl EnrichmentHandler {
             return Ok(());
         }
         let repository = self.administrative.clone();
-        let count = run_blocking(move || repository.get_enriched_count(Some(guild_id)))
-            .await
-            .map_err(InteractionHandlerError::from)?;
+        let count = blocking("enrichment", move || {
+            repository.get_enriched_count(Some(guild_id))
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
         let content = if count == 0 {
             "No enrichments to wipe.".to_owned()
         } else {
             let repository = self.administrative.clone();
-            let wiped = run_blocking(move || repository.wipe_all_enrichments(Some(guild_id)))
-                .await
-                .map_err(InteractionHandlerError::from)?;
+            let wiped = blocking("enrichment", move || {
+                repository.wipe_all_enrichments(Some(guild_id))
+            })
+            .await
+            .map_err(InteractionHandlerError::from)?;
             format!("Wiped {wiped} enrichments. Run `/enrich discover` to re-enrich.")
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, content).await
     }
 
     async fn handle_wipe_match(
@@ -1170,18 +1136,17 @@ impl EnrichmentHandler {
         }
         let repository = self.administrative.clone();
         let guild_id = context.guild_id;
-        let wiped = run_blocking(move || repository.wipe_match_enrichment(match_id, guild_id))
-            .await
-            .map_err(InteractionHandlerError::from)?;
+        let wiped = blocking("enrichment", move || {
+            repository.wipe_match_enrichment(match_id, guild_id)
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
         let content = if wiped {
             format!("Wiped enrichment data for match #{match_id}.")
         } else {
             format!("Match #{match_id} not found.")
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, content).await
     }
 
     async fn handle_rebuild_pairings(
@@ -1197,27 +1162,22 @@ impl EnrichmentHandler {
         }
         let pairings = self.pairings.clone();
         let guild_id = context.guild_id;
-        match run_blocking(move || pairings.rebuild_all_pairings(guild_id)).await {
-            Ok(count) => responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "Rebuilt pairwise statistics. {count} pairings calculated from match history."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error),
+        match blocking("enrichment", move || {
+            pairings.rebuild_all_pairings(guild_id)
+        })
+        .await
+        {
+            Ok(count) => followup_ephemeral(
+                &responder,
+                format!(
+                    "Rebuilt pairwise statistics. {count} pairings calculated from match history."
+                ),
+            )
+            .await,
             Err(message) => {
                 error!(%message, "error rebuilding pairings");
-                responder
-                    .followup(
-                        InteractionResponse::message(format!(
-                            "Error rebuilding pairings: {message}"
-                        ))
-                        .ephemeral(),
-                    )
+                followup_ephemeral(&responder, format!("Error rebuilding pairings: {message}"))
                     .await
-                    .map_err(response_error)
             }
         }
     }
@@ -1284,114 +1244,119 @@ impl EnrichmentHandler {
         let opendota = Arc::clone(&self.opendota);
         let hero_catalog = Arc::clone(&self.hero_catalog);
         let player_names = Arc::clone(&self.player_names);
-        let response = run_blocking(move || -> Result<InteractionResponse, String> {
-            let selected = if let Some(match_id) = requested_internal {
-                matches
-                    .get_match(match_id, Some(guild_id))
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("Match #{match_id} not found."))
-            } else {
-                let recent = matches
-                    .get_most_recent_match(Some(guild_id))
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "No matches found in the database.".to_owned())?;
-                matches
-                    .get_match(recent.match_id, Some(guild_id))
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| "No matches found in the database.".to_owned())
-            };
-            let selected = match selected {
-                Ok(selected) => selected,
-                Err(message) => return Ok(InteractionResponse::message(message).ephemeral()),
-            };
-            let internal_match_id = selected.match_id;
-            let valve_match_id = requested_valve.or(selected.valve_match_id);
-            let Some(valve_match_id) = valve_match_id else {
-                return Ok(InteractionResponse::message(format!(
-                    "Match #{internal_match_id} needs a Dota 2 match ID to enrich.\n\
+        let response = blocking(
+            "enrichment",
+            move || -> Result<InteractionResponse, String> {
+                let selected = if let Some(match_id) = requested_internal {
+                    matches
+                        .get_match(match_id, Some(guild_id))
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| format!("Match #{match_id} not found."))
+                } else {
+                    let recent = matches
+                        .get_most_recent_match(Some(guild_id))
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "No matches found in the database.".to_owned())?;
+                    matches
+                        .get_match(recent.match_id, Some(guild_id))
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "No matches found in the database.".to_owned())
+                };
+                let selected = match selected {
+                    Ok(selected) => selected,
+                    Err(message) => return Ok(InteractionResponse::message(message).ephemeral()),
+                };
+                let internal_match_id = selected.match_id;
+                let valve_match_id = requested_valve.or(selected.valve_match_id);
+                let Some(valve_match_id) = valve_match_id else {
+                    return Ok(InteractionResponse::message(format!(
+                        "Match #{internal_match_id} needs a Dota 2 match ID to enrich.\n\
                          Use: `/enrich match valve_match_id:<DOTA_MATCH_ID>`\n\n\
                          You can find the match ID on Dotabuff or in the Dota 2 client."
-                ))
-                .ephemeral());
-            };
+                    ))
+                    .ephemeral());
+                };
 
-            let result = enrichment.enrich_match(EnrichMatchRequest {
-                internal_match_id: cama_app::match_discovery::InternalMatchId(internal_match_id),
-                valve_match_id: cama_app::match_discovery::ValveMatchId(valve_match_id),
-                guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
-                source: EnrichmentSource::Manual,
-                confidence: None,
-                skip_validation: force,
-                opendota_match_data: None,
-            });
-            if !result.success {
-                let mut message = format!(
-                    "Enrichment failed: {}",
-                    result.error.as_deref().unwrap_or("Unknown error")
-                );
-                if !force && result.validation_error.is_some() {
-                    message.push_str(
+                let result = enrichment.enrich_match(EnrichMatchRequest {
+                    internal_match_id: cama_app::match_discovery::InternalMatchId(
+                        internal_match_id,
+                    ),
+                    valve_match_id: cama_app::match_discovery::ValveMatchId(valve_match_id),
+                    guild_id: Some(cama_domain::guild::GuildId(guild_id)),
+                    source: EnrichmentSource::Manual,
+                    confidence: None,
+                    skip_validation: force,
+                    opendota_match_data: None,
+                });
+                if !result.success {
+                    let mut message = format!(
+                        "Enrichment failed: {}",
+                        result.error.as_deref().unwrap_or("Unknown error")
+                    );
+                    if !force && result.validation_error.is_some() {
+                        message.push_str(
                         "\nRe-run with `force:True` to bypass roster validation for this match.",
                     );
+                    }
+                    return Ok(InteractionResponse::message(message).ephemeral());
                 }
-                return Ok(InteractionResponse::message(message).ephemeral());
-            }
 
-            let match_data = matches
-                .get_match(internal_match_id, Some(guild_id))
-                .map_err(|error| error.to_string())?;
-            let participants = matches
-                .get_match_participants(internal_match_id, Some(guild_id))
-                .map_err(|error| error.to_string())?;
-            if let Some(match_data) = match_data
-                && !participants.is_empty()
-            {
-                let embed = build_match_embed(
-                    &match_data,
-                    &participants,
-                    &bankruptcy,
-                    &drafts,
-                    &opendota,
-                    &hero_catalog,
-                    player_names.as_ref(),
-                );
-                let mut note = format!("Enriched {}/10 players", result.players_enriched);
-                if !result.players_not_found.is_empty() {
-                    note.push_str(&format!(
-                        " ({} missing steam_id)",
-                        result.players_not_found.len()
-                    ));
+                let match_data = matches
+                    .get_match(internal_match_id, Some(guild_id))
+                    .map_err(|error| error.to_string())?;
+                let participants = matches
+                    .get_match_participants(internal_match_id, Some(guild_id))
+                    .map_err(|error| error.to_string())?;
+                if let Some(match_data) = match_data
+                    && !participants.is_empty()
+                {
+                    let embed = build_match_embed(
+                        &match_data,
+                        &participants,
+                        &bankruptcy,
+                        &drafts,
+                        &opendota,
+                        &hero_catalog,
+                        player_names.as_ref(),
+                    );
+                    let mut note = format!("Enriched {}/10 players", result.players_enriched);
+                    if !result.players_not_found.is_empty() {
+                        note.push_str(&format!(
+                            " ({} missing steam_id)",
+                            result.players_not_found.len()
+                        ));
+                    }
+                    return Ok(InteractionResponse::message(note).embed(embed).ephemeral());
                 }
-                return Ok(InteractionResponse::message(note).embed(embed).ephemeral());
-            }
 
-            let duration_minutes = result.duration_seconds / 60;
-            let duration_seconds = result.duration_seconds % 60;
-            let winner = if result.radiant_win {
-                "Radiant"
-            } else {
-                "Dire"
-            };
-            let mut content = format!(
-                "Match #{internal_match_id} enriched successfully!\n\n\
+                let duration_minutes = result.duration_seconds / 60;
+                let duration_seconds = result.duration_seconds % 60;
+                let winner = if result.radiant_win {
+                    "Radiant"
+                } else {
+                    "Dire"
+                };
+                let mut content = format!(
+                    "Match #{internal_match_id} enriched successfully!\n\n\
                  **Dota 2 Match ID:** {valve_match_id}\n\
                  **Duration:** {duration_minutes}:{duration_seconds:02}\n\
                  **Score:** Radiant {} - {} Dire\n\
                  **Winner:** {winner}\n\
                  **Players enriched:** {}/10",
-                result.radiant_score, result.dire_score, result.players_enriched
-            );
-            if !result.players_not_found.is_empty() {
-                content.push_str(&format!(
-                    "\n\n*{} players not matched (missing steam_id)*",
-                    result.players_not_found.len()
-                ));
-            }
-            Ok(InteractionResponse::message(content).ephemeral())
-        })
+                    result.radiant_score, result.dire_score, result.players_enriched
+                );
+                if !result.players_not_found.is_empty() {
+                    content.push_str(&format!(
+                        "\n\n*{} players not matched (missing steam_id)*",
+                        result.players_not_found.len()
+                    ));
+                }
+                Ok(InteractionResponse::message(content).ephemeral())
+            },
+        )
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 
     async fn handle_discover(
@@ -1438,14 +1403,13 @@ impl EnrichmentHandler {
                 ))
                 .ephemeral(),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
         let discovery = Arc::clone(&self.discovery);
-        let result = run_blocking(move || {
-            Ok::<_, String>(discovery.discover_all_matches(
-                Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
-                dry_run,
-            ))
+        let result = blocking("enrichment", move || {
+            Ok::<_, String>(
+                discovery
+                    .discover_all_matches(Some(cama_domain::guild::GuildId(guild_id)), dry_run),
+            )
         })
         .await
         .map_err(InteractionHandlerError::from)?;
@@ -1454,7 +1418,7 @@ impl EnrichmentHandler {
                 InteractionResponse::message(format_discovery(&result, dry_run)).ephemeral(),
             )
             .await
-            .map_err(response_error)
+            .map_err(Into::into)
     }
 
     /// Re-enrich matches whose stored payload predates OpenDota parsing the
@@ -1482,24 +1446,14 @@ impl EnrichmentHandler {
             None
         } else {
             let Some(guard) = try_claim_parsed_refresh(&self.parsed_refresh_running) else {
-                return responder
-                    .followup(
-                        InteractionResponse::message(
-                            "A parsed-stats refresh is already running. Let it finish before starting another one.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(response_error);
+                return followup_ephemeral(&responder, "A parsed-stats refresh is already running. Let it finish before starting another one.").await;
             };
             Some(guard)
         };
 
         let matches = self.matches.clone();
-        let mut candidates = run_blocking(move || {
-            matches
-                .matches_missing_parsed_stats(Some(guild_id), MAX_TOTAL + 1)
-                .map_err(|error| error.to_string())
+        let mut candidates = blocking("enrichment", move || {
+            matches.matches_missing_parsed_stats(Some(guild_id), MAX_TOTAL + 1)
         })
         .await
         .map_err(InteractionHandlerError::from)?;
@@ -1507,15 +1461,7 @@ impl EnrichmentHandler {
         candidates.truncate(MAX_TOTAL);
 
         if candidates.is_empty() {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "No matches are missing parsed stats. Every enriched match already has lane and farm data.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, "No matches are missing parsed stats. Every enriched match already has lane and farm data.").await;
         }
 
         if dry_run {
@@ -1532,10 +1478,7 @@ impl EnrichmentHandler {
                     "At least one additional match is queued beyond the {MAX_TOTAL} match safety limit."
                 ));
             }
-            return responder
-                .followup(InteractionResponse::message(lines.join("\n")).ephemeral())
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, lines.join("\n")).await;
         }
 
         responder
@@ -1547,8 +1490,7 @@ impl EnrichmentHandler {
                 ))
                 .ephemeral(),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
 
         let mut processed = 0_usize;
         let mut refreshed = 0_usize;
@@ -1568,7 +1510,7 @@ impl EnrichmentHandler {
                 chunk_errors,
                 chunk_processed,
                 chunk_quota_stopped,
-            ) = run_blocking(move || {
+            ) = blocking("enrichment", move || {
                 let mut chunk_refreshed = 0_usize;
                 let mut chunk_partials = Vec::new();
                 let mut chunk_errors = Vec::new();
@@ -1679,12 +1621,7 @@ impl EnrichmentHandler {
 
         if processed == 0 && quota_stopped {
             let quota = self.opendota.quota_snapshot().await;
-            return responder
-                .followup(
-                    InteractionResponse::message(opendota_quota_stop_message(&quota)).ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, opendota_quota_stop_message(&quota)).await;
         }
 
         let mut lines = vec![
@@ -1736,10 +1673,7 @@ impl EnrichmentHandler {
                     .map(|(match_id, error)| format!("  #{match_id}: {error}")),
             );
         }
-        responder
-            .followup(InteractionResponse::message(lines.join("\n")).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, lines.join("\n")).await
     }
 
     async fn handle_refill_fantasy(
@@ -1749,20 +1683,17 @@ impl EnrichmentHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let matches = self.matches.clone();
-        let candidates =
-            run_blocking(move || matches.get_matches_without_fantasy_data(Some(guild_id), 100))
-                .await
-                .map_err(InteractionHandlerError::from)?;
+        let candidates = blocking("enrichment", move || {
+            matches.get_matches_without_fantasy_data(Some(guild_id), 100)
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
         if candidates.is_empty() {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "No matches need fantasy data refill. All enriched matches have fantasy points.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(
+                &responder,
+                "No matches need fantasy data refill. All enriched matches have fantasy points.",
+            )
+            .await;
         }
 
         responder
@@ -1778,13 +1709,12 @@ impl EnrichmentHandler {
                 ))
                 .ephemeral(),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
 
         let enrichment = Arc::clone(&self.enrichment);
         let opendota = Arc::clone(&self.opendota);
         let candidate_count = candidates.len();
-        let (refilled, errors, processed, quota_stopped) = run_blocking(move || {
+        let (refilled, errors, processed, quota_stopped) = blocking("enrichment", move || {
             let mut refilled = Vec::new();
             let mut errors = Vec::new();
             let mut processed = 0_usize;
@@ -1809,7 +1739,7 @@ impl EnrichmentHandler {
                     valve_match_id: cama_app::match_discovery::ValveMatchId(
                         candidate.valve_match_id,
                     ),
-                    guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+                    guild_id: Some(cama_domain::guild::GuildId(guild_id)),
                     source: EnrichmentSource::Manual,
                     confidence: None,
                     skip_validation: true,
@@ -1869,7 +1799,7 @@ impl EnrichmentHandler {
         responder
             .edit_original(InteractionResponse::message(lines.join("\n")).ephemeral())
             .await
-            .map_err(response_error)
+            .map_err(Into::into)
     }
 }
 
@@ -1891,7 +1821,7 @@ impl EnrichmentHandler {
             || (context.user_id, context.user_display_name.clone(), false),
             |user| (user.id, user.readable_display_name(), true),
         );
-        let target_name = self.render_player_name(target_id, guild_id).await;
+        let target_name = self.player_names.player_name(guild_id, target_id);
         let limit = integer_option(options, "limit").unwrap_or(5).clamp(1, 10);
         let players = self.players.clone();
         let matches = self.matches.clone();
@@ -1899,7 +1829,7 @@ impl EnrichmentHandler {
         let opendota = Arc::clone(&self.opendota);
         let hero_catalog = Arc::clone(&self.hero_catalog);
         let player_names = Arc::clone(&self.player_names);
-        let response = run_blocking(move || {
+        let response = blocking("enrichment", move || {
             if !players
                 .exists(target_id, Some(guild_id))
                 .map_err(|error| error.to_string())?
@@ -2024,7 +1954,7 @@ impl EnrichmentHandler {
         })
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 
     async fn handle_recent(
@@ -2040,7 +1970,7 @@ impl EnrichmentHandler {
             .map(|user| (user.id, user.readable_display_name()))
             .unwrap_or((context.user_id, context.user_display_name));
         let target_name = match context.guild_id {
-            Some(guild_id) => self.render_player_name(target_id, guild_id).await,
+            Some(guild_id) => self.player_names.player_name(guild_id, target_id),
             None => readable_player_name(&payload_name)
                 .unwrap_or(UNKNOWN_PLAYER)
                 .to_owned(),
@@ -2050,7 +1980,7 @@ impl EnrichmentHandler {
         let steam = self.steam.clone();
         let api = self.opendota.player_api();
         let opendota = Arc::clone(&self.opendota);
-        let response = run_blocking(move || {
+        let response = blocking("enrichment", move || {
             let steam_id = steam
                 .get_steam_id(target_id)
                 .map_err(|error| error.to_string())?;
@@ -2107,7 +2037,7 @@ impl EnrichmentHandler {
                 )
             }
         };
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 }
 
@@ -2133,7 +2063,7 @@ impl EnrichmentHandler {
             || (context.user_id, context.user_display_name.clone(), false),
             |user| (user.id, user.readable_display_name(), true),
         );
-        let target_name = self.render_player_name(target_id, guild_id).await;
+        let target_name = self.player_names.player_name(guild_id, target_id);
         let matches = self.matches.clone();
         let bankruptcy = self.bankruptcy.clone();
         let drafts = self.drafts.clone();
@@ -2141,7 +2071,7 @@ impl EnrichmentHandler {
         let hero_catalog = Arc::clone(&self.hero_catalog);
         let player_names = Arc::clone(&self.player_names);
         let timeout_seconds = i64::try_from(self.match_view_timeout.as_secs()).unwrap_or(i64::MAX);
-        let response = run_blocking(move || {
+        let response = blocking("enrichment", move || {
             let match_data = if let Some(match_id) = explicit_match_id {
                 let selected = matches
                     .get_match(match_id, Some(guild_id))
@@ -2262,10 +2192,7 @@ impl EnrichmentHandler {
         .await
         .map_err(InteractionHandlerError::from)?;
         let timeout_response = disabled_component_response(&response);
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(response_error)?;
+        let receipt = responder.followup_with_receipt(response).await?;
         if let (Some(receipt), Some(timeout_response)) = (receipt, timeout_response) {
             let responder = Arc::clone(&responder);
             let timeout = self.match_view_timeout;
@@ -2299,7 +2226,7 @@ impl EnrichmentHandler {
             .map(|id| signed_id(id, "guild"))
             .transpose()?;
         if interaction_guild_id != Some(route.guild_id) {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message("This match view belongs to another server.")
                     .ephemeral(),
@@ -2307,7 +2234,7 @@ impl EnrichmentHandler {
             .await;
         }
         if unix_now() >= route.expires_at {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message("This match view has expired.").ephemeral(),
             )
@@ -2321,7 +2248,7 @@ impl EnrichmentHandler {
             // blocking thread that loads the data rather than on the async
             // worker driving this component.
             let matches = self.matches.clone();
-            let rendered = run_blocking(move || {
+            let rendered = blocking("enrichment", move || {
                 let data = matches.get_enrichment_data(route.match_id, Some(route.guild_id))?;
                 let advantage = data.as_ref().map(advantage_data).unwrap_or_default();
                 Ok::<_, cama_db::core_repositories::CoreRepositoryError>(
@@ -2332,7 +2259,7 @@ impl EnrichmentHandler {
             .await
             .map_err(InteractionHandlerError::from)?;
             let Some(image) = rendered else {
-                return respond_initial(&responder, InteractionResponse::message("Gold/XP timeline data is not available yet. Try again later, or reopen `/matches view` after this view expires.").ephemeral()).await;
+                return respond(&responder, InteractionResponse::message("Gold/XP timeline data is not available yet. Try again later, or reopen `/matches view` after this view expires.").ephemeral()).await;
             };
             return responder
                 .update(
@@ -2355,7 +2282,7 @@ impl EnrichmentHandler {
                         )),
                 )
                 .await
-                .map_err(response_error);
+                .map_err(Into::into);
         }
 
         let matches = self.matches.clone();
@@ -2364,7 +2291,7 @@ impl EnrichmentHandler {
         let opendota = Arc::clone(&self.opendota);
         let hero_catalog = Arc::clone(&self.hero_catalog);
         let player_names = Arc::clone(&self.player_names);
-        let response = run_blocking(move || {
+        let response = blocking("enrichment", move || {
             let match_data = matches
                 .get_match(route.match_id, Some(route.guild_id))
                 .map_err(|error| error.to_string())?
@@ -2394,7 +2321,7 @@ impl EnrichmentHandler {
         })
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder.update(response).await.map_err(response_error)
+        responder.update(response).await.map_err(Into::into)
     }
 }
 
@@ -2478,29 +2405,6 @@ async fn defer(responder: &Arc<dyn InteractionResponder>, ephemeral: bool) -> bo
             false
         }
     }
-}
-
-async fn respond_initial(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder.respond(response).await.map_err(response_error)
-}
-
-fn response_error(error: crate::registration::InteractionResponseError) -> InteractionHandlerError {
-    error.to_string().into()
-}
-
-async fn run_blocking<T, E, F>(operation: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce() -> Result<T, E> + Send + 'static,
-{
-    crate::ids::blocking("enrichment blocking", move || {
-        operation().map_err(|error| error.to_string())
-    })
-    .await
 }
 
 fn format_discovery(result: &BatchDiscoveryResult, dry_run: bool) -> String {
@@ -2993,12 +2897,6 @@ fn json_number_array(value: Option<&EnrichmentJsonValue>) -> Vec<f64> {
             _ => None,
         })
         .collect()
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

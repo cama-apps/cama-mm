@@ -1,5 +1,7 @@
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
+use cama_domain::permissions::ADMINISTRATOR_PERMISSION;
+
 use super::*;
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
 use cama_app::trivia_questions::{AbilityData, HeroData, ItemData};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -34,7 +36,7 @@ impl MigratedFixture {
                 params![FLOW_USER, FLOW_GUILD],
             )
             .expect("seed registered player");
-        let now = unix_timestamp().expect("fixture timestamp");
+        let now = unix_now();
         connection
             .execute(
                 "INSERT INTO pets (
@@ -70,28 +72,15 @@ impl MigratedFixture {
             .expect("read trivia player balance")
     }
 
-    fn vanity_tax(&self) -> Arc<PersistentVanityTaxService> {
-        self.vanity_tax_at_rate(ServiceContainerOptions::default().vanity_tax_rate)
+    fn vanity_tax(&self) -> Arc<VanityTaxService> {
+        self.vanity_tax_at_rate(DEFAULT_VANITY_TAX_RATE)
     }
 
     /// A trivia streak bonus is one or two JC, so the production ten percent
     /// rate truncates to zero. Profit-tax tests raise the rate instead of
     /// inflating the bonus, which mana effects would make date-dependent.
-    fn vanity_tax_at_rate(&self, rate: f64) -> Arc<PersistentVanityTaxService> {
-        let mut container = ServiceContainer::new(
-            &self.path,
-            ServiceContainerOptions {
-                vanity_tax_rate: rate,
-                ..ServiceContainerOptions::default()
-            },
-        );
-        container.initialize();
-        Arc::clone(
-            &container
-                .components()
-                .expect("resolve service container")
-                .vanity_tax_service,
-        )
+    fn vanity_tax_at_rate(&self, rate: f64) -> Arc<VanityTaxService> {
+        Arc::new(VanityTaxService::new(&self.path, rate))
     }
 }
 
@@ -364,7 +353,8 @@ fn trivia_command() -> InteractionRequest {
 
 #[tokio::test]
 async fn trivia_start_schedules_the_opted_in_players_claimed_cooldown() {
-    use cama_app::reminders::{GuildId, ReminderKind, ReminderTaskKey, UserId};
+    use cama_app::reminders::{ReminderKind, ReminderTaskKey};
+    use cama_domain::guild::{GuildId, UserId};
     for is_admin in [false, true] {
         let fixture = MigratedFixture::new();
         fixture.connection().execute(
@@ -375,7 +365,7 @@ async fn trivia_start_schedules_the_opted_in_players_claimed_cooldown() {
         let hooks = crate::ReminderRegistrationProvider::new(
             &fixture.path,
             &config,
-            Arc::new(crate::SerenityDiscordTransport::new()),
+            Arc::new(crate::SerenityDiscordTransport::default()),
         )
         .hooks();
         let cache = tempfile::tempdir().unwrap();
@@ -412,8 +402,8 @@ async fn trivia_start_schedules_the_opted_in_players_claimed_cooldown() {
         assert_eq!(claimed.is_some(), !is_admin);
         let scheduled = hooks
             .test_task_snapshot(ReminderTaskKey::new(
-                UserId::new(FLOW_USER),
-                GuildId::new(FLOW_GUILD),
+                UserId(FLOW_USER),
+                GuildId(FLOW_GUILD),
                 ReminderKind::Trivia,
             ))
             .unwrap();
@@ -458,18 +448,6 @@ fn payout_breakpoints_match_python() {
     assert_eq!(streak_bonus_for_streak(6), 1);
     assert_eq!(streak_bonus_for_streak(10), 2);
     assert_eq!(streak_bonus_for_streak(14), 1);
-}
-
-#[test]
-fn pacific_mana_day_rolls_at_four_even_across_dst() {
-    let before = chrono::DateTime::parse_from_rfc3339("2026-07-18T10:59:00Z")
-        .expect("valid timestamp")
-        .timestamp();
-    let after = chrono::DateTime::parse_from_rfc3339("2026-07-18T11:00:00Z")
-        .expect("valid timestamp")
-        .timestamp();
-    assert_eq!(pacific_mana_day(before).as_deref(), Ok("2026-07-17"));
-    assert_eq!(pacific_mana_day(after).as_deref(), Ok("2026-07-18"));
 }
 
 #[test]
@@ -1023,7 +1001,7 @@ fn taxed_flow_provider(
     fixture: &MigratedFixture,
     cache_root: &Path,
     config: &ApplicationConfig,
-    vanity_tax: Arc<PersistentVanityTaxService>,
+    vanity_tax: Arc<VanityTaxService>,
 ) -> TriviaRegistrationProvider {
     TriviaRegistrationProvider::from_catalog(
         &fixture.path,
@@ -1394,7 +1372,7 @@ fn recording_image_server(
     let base = format!("http://{}", listener.local_addr().expect("server address"));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
-    let body = cama_app::png_encoder::encode_rgba_png(1, 1, &[255, 0, 0, 255]);
+    let body = cama_app::png_codec::encode_rgba_png(1, 1, &[255, 0, 0, 255]);
     let handle = std::thread::spawn(move || {
         for _ in 0..count {
             let (mut stream, _) = listener.accept().expect("accept image request");

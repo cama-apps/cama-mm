@@ -8,8 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -17,6 +18,7 @@ use crate::open_runtime_connection;
 use crate::predictions_repository::{CONTRACT_VALUE, ContractSide, NewLevel};
 use cama_db_core::profit_deductions::{ProfitDeductionPolicy, compute_profit_deductions};
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 
 pub const BASIS_POINTS: i64 = 10_000;
 
@@ -108,21 +110,6 @@ pub struct RollbackResult {
     pub current_price: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct UserOrderbookStats {
-    pub realized_pnl: i64,
-    pub wins: i64,
-    pub losses: i64,
-    pub resolved_markets: i64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PnlHistoryPoint {
-    pub prediction_id: i64,
-    pub settle_time: i64,
-    pub delta: i64,
-}
-
 #[derive(Debug, Error)]
 pub enum PredictionResolutionError {
     #[error("Prediction not found.")]
@@ -151,8 +138,6 @@ pub enum PredictionResolutionError {
     InvalidLevel,
     #[error("prediction resolution arithmetic overflowed")]
     ArithmeticOverflow,
-    #[error("system clock is before the Unix epoch")]
-    ClockBeforeUnixEpoch,
     #[error("prediction resolution SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -170,35 +155,6 @@ impl PredictionResolutionRepository {
         }
     }
 
-    /// Atomically lock expired open markets for one guild, newest first.
-    pub fn lock_expired_predictions(
-        &self,
-        guild_id: i64,
-        now: i64,
-    ) -> Result<Vec<i64>, PredictionResolutionError> {
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prediction_ids = {
-            let mut statement = transaction.prepare(
-                "SELECT prediction_id FROM predictions
-                 WHERE guild_id=?1 AND status='open' AND closes_at<=?2
-                 ORDER BY created_at DESC",
-            )?;
-            statement
-                .query_map(params![guild_id, now], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        if !prediction_ids.is_empty() {
-            transaction.execute(
-                "UPDATE predictions SET status='locked'
-                 WHERE guild_id=?1 AND status='open' AND closes_at<=?2",
-                params![guild_id, now],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(prediction_ids)
-    }
-
     pub fn settle_orderbook(
         &self,
         prediction_id: i64,
@@ -213,7 +169,7 @@ impl PredictionResolutionRepository {
             outcome,
             resolved_by,
             adjustments,
-            unix_timestamp()?,
+            unix_now(),
         )
     }
 
@@ -441,7 +397,7 @@ impl PredictionResolutionRepository {
              SET status='resolved',outcome=?1,resolved_at=?2,resolved_by=?3,lp_pnl=?4
              WHERE prediction_id=?5",
             params![
-                side_name(outcome),
+                outcome.as_str(),
                 now,
                 resolved_by,
                 new_lp_pnl,
@@ -470,13 +426,7 @@ impl PredictionResolutionRepository {
         levels: &[NewLevel],
         rolled_back_by: Option<i64>,
     ) -> Result<RollbackResult, PredictionResolutionError> {
-        self.rollback_orderbook_at(
-            prediction_id,
-            guild_id,
-            levels,
-            rolled_back_by,
-            unix_timestamp()?,
-        )
+        self.rollback_orderbook_at(prediction_id, guild_id, levels, rolled_back_by, unix_now())
     }
 
     pub fn rollback_orderbook_at(
@@ -775,66 +725,6 @@ impl PredictionResolutionRepository {
             current_price,
         })
     }
-
-    pub fn user_orderbook_stats(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<UserOrderbookStats, PredictionResolutionError> {
-        let history = self.player_pnl_history(discord_id, guild_id)?;
-        let mut stats = UserOrderbookStats {
-            resolved_markets: i64::try_from(history.len())
-                .map_err(|_| PredictionResolutionError::ArithmeticOverflow)?,
-            ..UserOrderbookStats::default()
-        };
-        for point in history {
-            stats.realized_pnl = stats
-                .realized_pnl
-                .checked_add(point.delta)
-                .ok_or(PredictionResolutionError::ArithmeticOverflow)?;
-            if point.delta > 0 {
-                stats.wins += 1;
-            } else if point.delta < 0 {
-                stats.losses += 1;
-            }
-        }
-        Ok(stats)
-    }
-
-    pub fn player_pnl_history(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Vec<PnlHistoryPoint>, PredictionResolutionError> {
-        let connection = open_runtime_connection(&self.path)?;
-        let mut statement = connection.prepare(PNL_HISTORY_SQL)?;
-        let rows = statement.query_map(params![discord_id, guild_id], |row| {
-            let outcome: String = row.get(2)?;
-            let yes_contracts: i64 = row.get(3)?;
-            let no_contracts: i64 = row.get(4)?;
-            let cost: i64 = row.get(5)?;
-            let penalty: i64 = row.get(6)?;
-            let vanity_tax: i64 = row.get(7)?;
-            let settlement_count: i64 = row.get(8)?;
-            let credited: i64 = row.get(9)?;
-            let won = if outcome == "yes" {
-                yes_contracts
-            } else {
-                no_contracts
-            };
-            let payout = if settlement_count > 0 {
-                credited
-            } else {
-                won * CONTRACT_VALUE - penalty - vanity_tax
-            };
-            Ok(PnlHistoryPoint {
-                prediction_id: row.get(0)?,
-                settle_time: row.get(1)?,
-                delta: payout - cost,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
 }
 
 /// Shared with `predictions_repository::player_pnl_history` so the profile
@@ -1045,58 +935,23 @@ fn update_player_with_context(
     transaction: &Transaction<'_>,
     mutation: LedgeredBalanceMutation<'_>,
 ) -> Result<(), PredictionResolutionError> {
-    set_ledger_context(
-        transaction,
-        mutation.source,
-        mutation.actor_id,
-        mutation.prediction_id,
-        mutation.reason,
-        mutation.metadata,
-    )?;
+    LedgerContext::new(mutation.source, mutation.reason)
+        .actor(mutation.actor_id)
+        .related("prediction", mutation.prediction_id)
+        .metadata(mutation.metadata)
+        .set(transaction)?;
     let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
              updated_at=CURRENT_TIMESTAMP
          WHERE discord_id=?2 AND guild_id=?3",
         params![mutation.delta, mutation.discord_id, mutation.guild_id],
     );
-    let cleared = clear_ledger_context(transaction);
+    let cleared = ledger::clear(transaction);
     let changed = changed?;
     cleared?;
     if changed != 1 {
         return Err(PredictionResolutionError::WinningPlayerNotFound);
     }
-    Ok(())
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: Option<i64>,
-    prediction_id: i64,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,?1,?2,'prediction',?3,?4,?5)
-         ON CONFLICT(id) DO UPDATE SET source=excluded.source,
-             actor_id=excluded.actor_id,related_type=excluded.related_type,
-             related_id=excluded.related_id,reason=excluded.reason,
-             metadata=excluded.metadata",
-        params![
-            source,
-            actor_id,
-            prediction_id.to_string(),
-            reason,
-            metadata
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
     Ok(())
 }
 
@@ -1161,14 +1016,7 @@ fn player_balance(
     guild_id: i64,
     discord_id: i64,
 ) -> Result<i64, PredictionResolutionError> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
+    balances::player_balance(transaction, discord_id, guild_id)?
         .ok_or(PredictionResolutionError::WinningPlayerNotFound)
 }
 
@@ -1189,7 +1037,7 @@ fn settlement_metadata(
          \"bankruptcy_penalty\":{bankruptcy_penalty},\"vanity_tax\":{vanity_tax},\
          \"low_priority_tax\":{low_priority_tax},\
          \"winning_contracts\":{winning_contracts}}}",
-        side_name(outcome)
+        outcome.as_str()
     )
 }
 
@@ -1233,27 +1081,12 @@ fn multiply_bps_round_ties_even(value: i64, bps: i64) -> Result<i64, PredictionR
     Ok(rounded as i64)
 }
 
-const fn side_name(side: ContractSide) -> &'static str {
-    match side {
-        ContractSide::Yes => "yes",
-        ContractSide::No => "no",
-    }
-}
-
 fn parse_side(value: Option<&str>) -> Result<ContractSide, PredictionResolutionError> {
     match value {
         Some("yes") => Ok(ContractSide::Yes),
         Some("no") => Ok(ContractSide::No),
         _ => Err(PredictionResolutionError::MissingOutcome),
     }
-}
-
-fn unix_timestamp() -> Result<i64, PredictionResolutionError> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| PredictionResolutionError::ClockBeforeUnixEpoch)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| PredictionResolutionError::ArithmeticOverflow)
 }
 
 #[cfg(test)]

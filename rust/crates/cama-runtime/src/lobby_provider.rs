@@ -8,50 +8,53 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
 use cama_app::curfew_service::CurfewService;
-use cama_app::dedicated_lobby_channel::{
-    ChannelId as AppChannelId, GuildId as AppGuildId, LobbyMessageIds, LobbyScope,
-    MessageId as AppMessageId, UserId as AppUserId,
-};
 use cama_app::draft::DraftStateManager;
-use cama_app::embeds::{LobbyKind, LobbyPlayer};
+use cama_app::embeds::LobbyPlayer;
 use cama_app::lobby_runtime::{
-    AMBIGUOUS_LOBBY_MESSAGE, AllowedMentions, LobbyCommandRuntime, LobbyRuntimeTransport,
-    ResetLobbyOutcome, ResetLobbyRequest, ResetPendingMatchPort, ScopedPendingMatch,
-    format_lobby_labels,
+    LobbyCommandRuntime, LobbyRuntimeTransport, ResetLobbyOutcome, ResetLobbyRequest,
+    ResetPendingMatchPort, ScopedPendingMatch, format_lobby_labels,
 };
 use cama_app::lobby_service::{
-    DOTA_BET_SEED_AMOUNT, FirstGamePoolPreviewPort, FirstGamePoolPreviews, JoinContext,
-    JoinFailure, LOWSKILL_RATING_CUTOFF, LobbyCreationError, LobbyModerationPort,
-    LobbyPersistencePort, LobbyPlayerPort, LobbyRestriction, LobbyService, LobbySnapshot,
-    PendingMatchPort, PendingMatchState, SystemLobbyClock,
+    FirstGamePoolPreviewPort, FirstGamePoolPreviews, JoinContext, JoinFailure, LobbyCreationError,
+    LobbyMessageIds, LobbyModerationPort, LobbyPersistencePort, LobbyPlayerPort, LobbyRestriction,
+    LobbyScope, LobbyService, LobbySnapshot, PendingMatchPort, PendingMatchState, SystemLobbyClock,
 };
-use cama_app::moderation::{ModerationService, RecordKick};
+use cama_app::moderation::{
+    ModerationService, RecordKick, suspension_scope_label, suspension_terms,
+};
 use cama_app::readycheck::{
-    CommitPublicationResult, ExistingMessageState, MINIMUM_READYCHECK_PLAYERS, PublicationMode,
-    READYCHECK_SWEEP_SECONDS, ReadinessGroup, ReadyLobby, ReadycheckCommandFailure,
-    ReadycheckCommandPlan, ReadycheckCommandRequest, ReadycheckGeneration, ReadycheckPlayerData,
-    ReadycheckService, ReadycheckTransportOperation, ready_announcement, readycheck_description,
+    CommitPublicationResult, MINIMUM_READYCHECK_PLAYERS, READYCHECK_SWEEP_SECONDS, ReadinessGroup,
+    ReadycheckCommandFailure, ReadycheckCommandPlan, ReadycheckCommandRequest,
+    ReadycheckGeneration, ReadycheckPermit, ReadycheckPlayerData, ReadycheckPublication,
+    ReadycheckService, ready_announcement, readycheck_description,
 };
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::curfew::CurfewRepository;
 use cama_db::dota_bet_seed_repository::DotaBetSeedRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
-use cama_db::moderation::{
-    ModerationRepository, ModerationSource, SuspensionCompletion, SuspensionScope,
-};
+use cama_db::moderation::{ModerationRepository, ModerationSource};
 use cama_db::pending_lobby::PendingLobbyRepository;
 use cama_db::readycheck_repository::{
     PersistedLobbyState, ReadycheckPrunedNotice, ReadycheckRepository,
 };
+use cama_domain::clock::unix_now_precise;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LOWSKILL_RATING_CUTOFF, LobbyKind};
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::formatting::{
     JOPACOIN_EMOJI_ID, JOPACOIN_EMOTE, escape_discord_text, format_duration_short,
 };
+use cama_domain::guild::{
+    ChannelId as AppChannelId, GuildId as AppGuildId, MessageId as AppMessageId,
+    UserId as AppUserId,
+};
+use cama_domain::permissions::manages_guild;
 use cama_domain::rate_limiter::RateLimiter;
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -66,18 +69,19 @@ use crate::first_game_pool_worker::FirstGamePoolDisplayPort;
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
+use crate::option_ext::{lobby_choice_option, selected_lobby};
 use crate::push_notification_provider::PushNotificationHooks;
 use crate::raw_reactions::{RawReactionEvent, RawReactionKind, RawReactionObserver};
 use crate::readycheck_sweep_worker::ReadycheckSweepPort;
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
-    RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionOption, InteractionRequest, InteractionResponder,
+    InteractionResponse, InteractionValue, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 use crate::runtime_ports::{
-    AdminLobbyControl, AdminLobbyEjectionRequest, AdminLobbyEjectionResult, AdminLobbyScope,
+    AdminLobbyControl, AdminLobbyEjectionRequest, AdminLobbyEjectionResult,
 };
 pub use crate::runtime_ports::{
     ConfirmedLobbyJoin, LobbyGambaSpectator, LobbyJoinObserver, MatchLobbySnapshot,
@@ -94,8 +98,6 @@ const READYCHECK_SHUFFLED_FOOTER: &str = "Shuffled — reactions no longer count
 const BELL_EMOJI: &str = "🔔";
 const CLIPBOARD_EMOJI: &str = "📋";
 const SPECTATOR_EMOJI: &str = "📻";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const RECONCILE_ATTEMPTS: usize = 3;
 const LOBBY_MEMBERSHIP_RATE_LIMIT: usize = 3;
 const LOBBY_MEMBERSHIP_RATE_LIMIT_WINDOW: u64 = 30;
@@ -322,12 +324,8 @@ impl LobbyModerationPort for SqliteLobbyModeration {
         scope: LobbyScope,
         now: i64,
     ) -> Result<Option<LobbyRestriction>, String> {
-        let kind = match scope.kind {
-            LobbyKind::Open => SuspensionScope::Open,
-            LobbyKind::LowSkill => SuspensionScope::Lowskill,
-        };
         if let Some(suspension) = ModerationService::new(self.repository.clone())
-            .get_active_suspension(player_id.0, Some(scope.guild_id.0), Some(kind), now)
+            .get_active_suspension(player_id.0, Some(scope.guild_id.0), Some(scope.kind), now)
             .map_err(|error| format!("{error:?}"))?
         {
             return Ok(Some(suspension.into()));
@@ -355,16 +353,12 @@ impl LobbyModerationPort for SqliteLobbyModeration {
             .repository
             .list_suspensions(Some(scope.guild_id.0), true)
             .map_err(|error| error.to_string())?;
-        let kind = match scope.kind {
-            LobbyKind::Open => SuspensionScope::Open,
-            LobbyKind::LowSkill => SuspensionScope::Lowskill,
-        };
         for record in active
             .into_iter()
             .filter(|record| player_ids.contains(&AppUserId(record.discord_id)))
         {
             if record.is_active_at(now) {
-                if record.applies_to(Some(kind)) {
+                if record.scope.covers(scope.kind) {
                     return Ok(true);
                 }
             } else if self
@@ -436,34 +430,20 @@ impl ResetPendingMatchPort for SqlitePendingMatches {
         guild_id: AppGuildId,
     ) -> Result<Vec<ScopedPendingMatch>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || repository.all_for_guild(guild_id.0))
-            .await
-            .map_err(|error| error.to_string())?
-            .map(|pending| {
-                pending
-                    .into_iter()
-                    .map(|pending| ScopedPendingMatch {
-                        lobby_kind: pending.lobby_kind.as_deref().and_then(parse_lobby_kind),
-                        shuffle_message_jump_url: pending.shuffle_message_jump_url,
-                    })
-                    .collect()
-            })
-            .map_err(|error| error.to_string())
-    }
-}
-
-pub(crate) fn parse_lobby_kind(value: &str) -> Option<LobbyKind> {
-    match value {
-        "open" => Some(LobbyKind::Open),
-        "lowskill" => Some(LobbyKind::LowSkill),
-        _ => None,
-    }
-}
-
-fn lobby_kind_value(kind: LobbyKind) -> &'static str {
-    match kind {
-        LobbyKind::Open => "open",
-        LobbyKind::LowSkill => "lowskill",
+        offload("pending matches", move || {
+            repository.all_for_guild(guild_id.0)
+        })
+        .await?
+        .map(|pending| {
+            pending
+                .into_iter()
+                .map(|pending| ScopedPendingMatch {
+                    lobby_kind: pending.lobby_kind,
+                    shuffle_message_jump_url: pending.shuffle_message_jump_url,
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -493,7 +473,7 @@ fn lobby_button_id(scope: LobbyScope, action: LobbyButtonAction) -> String {
         "{LOBBY_BUTTON_PREFIX}{}:{}:{}",
         action.as_str(),
         scope.guild_id.0,
-        lobby_kind_value(scope.kind)
+        scope.kind.as_str()
     )
 }
 
@@ -506,7 +486,7 @@ fn parse_lobby_button_id(custom_id: &str) -> Option<(LobbyButtonAction, LobbySco
         _ => return None,
     };
     let guild_id: i64 = parts.next()?.parse().ok()?;
-    let kind = parse_lobby_kind(parts.next()?)?;
+    let kind = LobbyKind::parse(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -541,49 +521,12 @@ fn private_suspension_message(restriction: &LobbyRestriction) -> String {
             );
         }
     };
-    let scope = match suspension.scope {
-        SuspensionScope::All => "all matchmaking lobbies",
-        SuspensionScope::Open => LobbyKind::Open.label(),
-        SuspensionScope::Lowskill => LobbyKind::LowSkill.label(),
-    };
-    let mut terms = Vec::new();
-    if let Some(expires_at) = suspension.expires_at {
-        terms.push(format!("until <t:{expires_at}:F> (<t:{expires_at}:R>)"));
-    }
-    if let Some(matches_remaining) = suspension.matches_remaining {
-        let noun = if matches_remaining == 1 {
-            "match"
-        } else {
-            "matches"
-        };
-        terms.push(format!("{matches_remaining} completed {noun} remaining"));
-    }
-    let terms = if terms.is_empty() {
-        "temporarily".to_owned()
-    } else {
-        terms.join(if suspension.completion == SuspensionCompletion::Either {
-            " or "
-        } else {
-            " and "
-        })
-    };
+    let scope = suspension_scope_label(suspension.scope);
+    let terms = suspension_terms(suspension);
     format!(
         "You are suspended from {scope} {terms}. Reason: {}",
         suspension.reason
     )
-}
-
-fn to_ready_lobby(lobby: &LobbySnapshot) -> ReadyLobby {
-    ReadyLobby {
-        scope: lobby.scope,
-        created_by: lobby.created_by.unwrap_or(AppUserId(0)),
-        created_at: chrono::DateTime::from_timestamp_nanos(lobby.created_at_ns).to_rfc3339(),
-        players: lobby.players.clone(),
-        legacy_conditional_players: BTreeSet::new(),
-        player_join_times: lobby.player_join_times.clone(),
-        status: cama_app::readycheck::LobbyStatus::Open,
-        thread_id: lobby.message_ids.thread_id,
-    }
 }
 
 fn interaction_embed(embed: EmbedModel) -> InteractionEmbed {
@@ -678,7 +621,7 @@ impl LobbyRuntimeState {
         guild_id: AppGuildId,
         user_id: AppUserId,
     ) -> Result<LobbyMembershipRateLimitDecision, String> {
-        let at = unix_time_now();
+        let at = unix_now_precise();
         let decision = self
             .membership_rate_limiter
             .lock()
@@ -736,12 +679,7 @@ struct RuntimeFirstGamePoolPreviews {
 }
 
 impl RuntimeFirstGamePoolPreviews {
-    fn load(
-        &self,
-        guild_id: AppGuildId,
-        _regular_seed_amount: i64,
-        game_date: &str,
-    ) -> Result<FirstGamePoolPreviews, String> {
+    fn load(&self, guild_id: AppGuildId, game_date: &str) -> Result<FirstGamePoolPreviews, String> {
         self.repository
             .first_game_player_pool_previews(Some(guild_id.0), Some(game_date), self.daily_amount)
             .map(|balances| FirstGamePoolPreviews {
@@ -753,34 +691,22 @@ impl RuntimeFirstGamePoolPreviews {
 }
 
 impl FirstGamePoolPreviewPort for RuntimeFirstGamePoolPreviews {
-    fn first_game_pool_previews(
-        &self,
-        guild_id: AppGuildId,
-        regular_seed_amount: i64,
-    ) -> FirstGamePoolPreviews {
-        self.load(
-            guild_id,
-            regular_seed_amount,
-            &cama_domain::game_date::get_game_date(),
-        )
-        .unwrap_or_else(|error| {
-            warn!(%error, guild_id = guild_id.0, "first-game pool preview read failed");
-            FirstGamePoolPreviews {
-                open: 0,
-                low_skill: 0,
-            }
-        })
+    fn first_game_pool_previews(&self, guild_id: AppGuildId) -> FirstGamePoolPreviews {
+        self.load(guild_id, &cama_domain::game_date::get_game_date())
+            .unwrap_or_else(|error| {
+                warn!(%error, guild_id = guild_id.0, "first-game pool preview read failed");
+                FirstGamePoolPreviews {
+                    open: 0,
+                    low_skill: 0,
+                }
+            })
     }
 }
 
 struct LoadedFirstGamePoolPreviews(FirstGamePoolPreviews);
 
 impl FirstGamePoolPreviewPort for LoadedFirstGamePoolPreviews {
-    fn first_game_pool_previews(
-        &self,
-        _guild_id: AppGuildId,
-        _regular_seed_amount: i64,
-    ) -> FirstGamePoolPreviews {
+    fn first_game_pool_previews(&self, _guild_id: AppGuildId) -> FirstGamePoolPreviews {
         self.0
     }
 }
@@ -829,7 +755,7 @@ impl LobbyRuntimeState {
         BTreeMap<AppUserId, ReadycheckPlayerData>,
         BTreeSet<AppUserId>,
     ) {
-        let now = unix_time_now();
+        let now = unix_now_precise();
         let guild_names = resolve_guild_player_names(
             self.transport.as_ref(),
             u64::try_from(lobby.scope.guild_id.0).ok(),
@@ -926,14 +852,10 @@ impl LobbyRuntimeState {
         &self,
     ) -> Result<Vec<ReadycheckPrunedNotice>, String> {
         let persistence = Arc::clone(&self.readycheck_persistence);
-        let listing = tokio::task::spawn_blocking(move || {
-            persistence
-                .repository
-                .pending_pruned_notices()
-                .map_err(|error| error.to_string())
+        let listing = blocking("pending readycheck pruned notices", move || {
+            persistence.repository.pending_pruned_notices()
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await?;
         for key in &listing.skipped_keys {
             warn!(%key, "skipping undecodable ready-check removal notice");
         }
@@ -1030,14 +952,15 @@ impl LobbyRuntimeState {
         scope: LobbyScope,
     ) -> Result<(), String> {
         let persistence = Arc::clone(&self.readycheck_persistence);
-        let listing = tokio::task::spawn_blocking(move || {
-            persistence
-                .repository
-                .pending_pruned_notices_for(scope.lobby_id(), scope.guild_id.0)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        let listing = blocking(
+            "publish pending readycheck pruned notices for scope",
+            move || {
+                persistence
+                    .repository
+                    .pending_pruned_notices_for(scope.lobby_id(), scope.guild_id.0)
+            },
+        )
+        .await?;
         for key in &listing.skipped_keys {
             warn!(%key, ?scope, "skipping undecodable ready-check removal notice");
         }
@@ -1110,19 +1033,15 @@ impl LobbyRuntimeState {
                 debug!(%error, ?scope, user_id, "readycheck roster reaction cleanup failed");
             }
         }
-        if self
+        if !self
             .readychecks
-            .update_readycheck_data(scope, lobby_ids, player_data, previous.message_id)
-            .is_none()
+            .update_readycheck_data(scope, player_data, previous.message_id)
         {
             return;
         }
         for player_id in auto_confirm {
-            self.readychecks.auto_confirm_readycheck_player(
-                scope,
-                player_id,
-                Some(previous.message_id),
-            );
+            self.readychecks
+                .auto_confirm_readycheck_player(scope, player_id, previous.message_id);
         }
         let Some(generation) = self.readychecks.readycheck_generation(scope) else {
             return;
@@ -1288,7 +1207,7 @@ impl LobbyRuntimeState {
                 channel_id,
                 DiscordMessage::mentioning(
                     InteractionResponse::message(content)
-                        .with_user_mentions(confirmed.iter().copied().collect()),
+                        .with_user_mentions(confirmed.iter().copied()),
                     confirmed,
                 ),
             )
@@ -1302,7 +1221,8 @@ impl LobbyRuntimeState {
 
     fn sync_ready_lobby(&self, scope: LobbyScope) {
         if let Some(lobby) = self.service.get_lobby(scope) {
-            self.readychecks.put_lobby(to_ready_lobby(&lobby));
+            self.readychecks
+                .put_lobby(scope, lobby.players, lobby.message_ids.thread_id);
         } else {
             self.readychecks.reset_lobby(scope);
         }
@@ -1361,15 +1281,14 @@ impl LobbyRuntimeState {
             .player_name_overrides(scope.guild_id, &lobby.players)
             .await;
         let lobby_for_embed = lobby.clone();
-        let embed = tokio::task::spawn_blocking(move || {
+        let embed = offload("lobby display render", move || {
             interaction_embed(service.build_lobby_embed_with_name_overrides(
                 &lobby_for_embed,
                 Some(&previews),
                 Some(&name_overrides),
             ))
         })
-        .await
-        .map_err(|error| format!("lobby display render task failed: {error}"))?;
+        .await?;
         self.publish_lobby_display(
             &lobby,
             DiscordMessage::silent(lobby_display_response(scope, embed)),
@@ -1469,11 +1388,10 @@ impl LobbyRuntimeState {
         ));
         let service = Arc::clone(&self.service);
         let scope = lobby.scope;
-        let saved =
-            tokio::task::spawn_blocking(move || service.try_set_lobby_message_ids(scope, ids))
-                .await
-                .map_err(|error| format!("thread lobby persistence task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let saved = blocking("thread lobby persistence", move || {
+            service.set_lobby_message_ids(scope, ids)
+        })
+        .await?;
         if !saved {
             let _ = self
                 .transport
@@ -1615,11 +1533,7 @@ impl AdminLobbyControl for LobbyAdminControl {
             .service
             .get_lobby_kinds_for_player(player_id, guild_id)
             .into_iter()
-            .filter(|kind| match request.scope {
-                AdminLobbyScope::All => true,
-                AdminLobbyScope::Open => *kind == LobbyKind::Open,
-                AdminLobbyScope::Lowskill => *kind == LobbyKind::LowSkill,
-            })
+            .filter(|kind| request.scope.covers(*kind))
             .collect::<Vec<_>>();
         let mut result = AdminLobbyEjectionResult {
             applicable_lobbies: kinds.iter().map(|kind| kind.label().to_owned()).collect(),
@@ -1630,12 +1544,10 @@ impl AdminLobbyControl for LobbyAdminControl {
             let operation_lock = self.state.commands.scope_operation_lock(scope);
             let _guard = operation_lock.lock().await;
             let state = Arc::clone(&self.state);
-            let removed = tokio::task::spawn_blocking(move || {
-                state.service.try_leave_lobby(player_id, scope)
+            let removed = blocking("suspension lobby", move || {
+                state.service.leave_lobby(player_id, scope)
             })
-            .await
-            .map_err(|error| format!("suspension lobby task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             if !removed {
                 continue;
             }
@@ -1756,12 +1668,8 @@ impl MatchLobbyPort {
         let draft = handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lobby_kind = match draft.lobby_kind {
-            cama_app::draft::LobbyKind::Open => LobbyKind::Open,
-            cama_app::draft::LobbyKind::LowSkill => LobbyKind::LowSkill,
-        };
         Some(MatchActiveDraft {
-            lobby_kind,
+            lobby_kind: draft.lobby_kind,
             captain_ids: [draft.captain1_id, draft.captain2_id]
                 .into_iter()
                 .flatten()
@@ -1779,7 +1687,7 @@ impl MatchLobbyPort {
         let lobby = self.clone();
         let ids = player_ids.clone();
         let pending = pending.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("reserve new match players", move || {
             if !lobby.reserve_players_blocking(guild_id, lobby_kind, &ids) {
                 return Ok(NewMatchReservation::Unavailable);
             }
@@ -1798,8 +1706,7 @@ impl MatchLobbyPort {
                 })
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
 
     // Rehydrate a previously reserved draft pool without applying new-match admission.
@@ -1864,14 +1771,10 @@ impl MatchLobbyPort {
         let scope = LobbyScope::new(AppGuildId(guild_id), other_kind);
         let player_ids = matched_player_ids.iter().copied().map(AppUserId).collect();
         let state = Arc::clone(&self.state);
-        let removed = tokio::task::spawn_blocking(move || {
-            state
-                .service
-                .try_remove_players_from_lobby(&player_ids, scope)
+        let removed = blocking("sibling lobby eviction", move || {
+            state.service.remove_players_from_lobby(&player_ids, scope)
         })
-        .await
-        .map_err(|error| format!("sibling lobby eviction task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if removed.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -1914,10 +1817,7 @@ impl MatchLobbyPort {
             warn!(%error, ?scope, "failed to retire shuffled lobby controls");
         }
         let state = Arc::clone(&self.state);
-        let reset = tokio::task::spawn_blocking(move || state.service.try_reset_lobby(scope))
-            .await
-            .map_err(|error| format!("lobby reset task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let reset = blocking("lobby reset", move || state.service.reset_lobby(scope)).await?;
         if !reset {
             return Ok(false);
         }
@@ -1992,7 +1892,7 @@ impl FirstGamePoolDisplayPort for FirstGamePoolLobbyDisplay {
                 .player_name_overrides(guild_id, &player_ids)
                 .await;
             let state = Arc::clone(&self.state);
-            let prepared = tokio::task::spawn_blocking(move || {
+            let prepared = offload("first-game lobby render", move || {
                 let Some(lobby) = state.service.get_lobby(scope) else {
                     return Ok(None);
                 };
@@ -2000,11 +1900,11 @@ impl FirstGamePoolDisplayPort for FirstGamePoolLobbyDisplay {
                 {
                     return Ok(None);
                 }
-                let previews = LoadedFirstGamePoolPreviews(state.first_game_previews.load(
-                    guild_id,
-                    DOTA_BET_SEED_AMOUNT,
-                    &cama_domain::game_date::get_game_date(),
-                )?);
+                let previews = LoadedFirstGamePoolPreviews(
+                    state
+                        .first_game_previews
+                        .load(guild_id, &cama_domain::game_date::get_game_date())?,
+                );
                 let embed = interaction_embed(state.service.build_lobby_embed_with_name_overrides(
                     &lobby,
                     Some(&previews),
@@ -2015,13 +1915,12 @@ impl FirstGamePoolDisplayPort for FirstGamePoolLobbyDisplay {
                     DiscordMessage::silent(lobby_display_response(scope, embed)),
                 )))
             })
-            .await
-            .map_err(|error| format!("first-game lobby render task failed: {error}"))??;
+            .await??;
             let Some((lobby, message)) = prepared else {
                 continue;
             };
             if let Err(error) = self.state.publish_lobby_display(&lobby, message).await {
-                failures.push(format!("{}: {error}", lobby_kind_value(kind)));
+                failures.push(format!("{}: {error}", kind.as_str()));
             }
         }
         if failures.is_empty() {
@@ -2084,7 +1983,7 @@ struct ReadycheckSweep {
 #[async_trait]
 impl ReadycheckSweepPort for ReadycheckSweep {
     async fn sweep_due_readychecks(&self) -> usize {
-        self.handler.sweep_due_readychecks(unix_time_now()).await
+        self.handler.sweep_due_readychecks(unix_now_precise()).await
     }
 }
 
@@ -2116,7 +2015,7 @@ impl LobbyRegistrationProvider {
         let commands = Arc::new(LobbyCommandRuntime::new(Arc::clone(&service)));
         let readychecks = ReadycheckService::new();
         for lobby in service.open_lobbies() {
-            readychecks.put_lobby(to_ready_lobby(&lobby));
+            readychecks.put_lobby(lobby.scope, lobby.players, lobby.message_ids.thread_id);
         }
         let first_game_previews = RuntimeFirstGamePoolPreviews {
             repository: DotaBetSeedRepository::new(database_path),
@@ -2260,19 +2159,18 @@ impl RegistrationProvider for LobbyRegistrationProvider {
             options: vec![lobby_option()],
             handler: self.handler.clone(),
         })?;
-        let mut player = CommandOptionSpec::new(
+        let player = CommandOptionSpec::new(
             "player",
             "The player to kick from every lobby they are in",
             CommandOptionKind::User,
-        );
-        player.required = true;
-        let mut reason = CommandOptionSpec::new(
+        )
+        .required(true);
+        let reason = CommandOptionSpec::new(
             "reason",
             "Optional reason shown privately to the player and admins",
             CommandOptionKind::String,
-        );
-        reason.min_length = Some(3);
-        reason.max_length = Some(300);
+        )
+        .length(3, 300);
         registry.command(CommandSpec {
             name: "kick".to_owned(),
             description: "Kick a player from every lobby they're in (Admin or lobby creator only)"
@@ -2312,21 +2210,6 @@ impl RegistrationProvider for LobbyRegistrationProvider {
             handler: self.handler.clone(),
         })
     }
-}
-
-pub(crate) fn lobby_choice_option(description: &str) -> CommandOptionSpec {
-    let mut option = CommandOptionSpec::new("lobby", description, CommandOptionKind::String);
-    option.choices = vec![
-        CommandOptionChoice::String {
-            name: "🍽️ All You Can Feed".to_owned(),
-            value: "open".to_owned(),
-        },
-        CommandOptionChoice::String {
-            name: "🧀 Whine & Cheese".to_owned(),
-            value: "lowskill".to_owned(),
-        },
-    ];
-    option
 }
 
 struct LobbyInteractionHandler {
@@ -2424,10 +2307,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let Some((guild_id, channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -2435,7 +2315,7 @@ impl LobbyInteractionHandler {
         let kind = match self.state.commands.select_readycheck_lobby(
             command.user_id,
             guild_id,
-            selected_lobby_kind(&command.options),
+            selected_lobby(&command.options)?,
         ) {
             Ok(kind) => kind,
             Err(cama_app::lobby_runtime::LobbySelectionError::Ambiguous) => {
@@ -2467,17 +2347,16 @@ impl LobbyInteractionHandler {
                         .map(|user_id| format!("<@{user_id}>"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    return responder
-                        .followup(
-                            InteractionResponse::message(format!(
-                                "⚔️ **{} ready check!** {tags}\n[React in the lobby thread]({})",
-                                kind.label(),
-                                result.jump_url
-                            ))
-                            .with_user_mentions(mention_ids),
-                        )
-                        .await
-                        .map_err(|error| error.to_string().into());
+                    return followup(
+                        &responder,
+                        InteractionResponse::message(format!(
+                            "⚔️ **{} ready check!** {tags}\n[React in the lobby thread]({})",
+                            kind.label(),
+                            result.jump_url
+                        ))
+                        .with_user_mentions(mention_ids),
+                    )
+                    .await;
                 }
                 let verb = if result.is_refresh {
                     "refreshed"
@@ -2522,8 +2401,8 @@ impl LobbyInteractionHandler {
             ))?;
         let (player_data, mentionable) = self.state.classify_readycheck_players(&lobby).await;
         let existing_generation = self.state.readychecks.readycheck_generation(scope);
-        let existing_message = if let Some(generation) = &existing_generation {
-            match self
+        let message_available = match existing_generation {
+            Some(generation) => self
                 .state
                 .transport
                 .fetch_message(
@@ -2531,36 +2410,31 @@ impl LobbyInteractionHandler {
                     to_u64(generation.message_id.0).map_err(ReadycheckRunError::Transport)?,
                 )
                 .await
-            {
-                Ok(Some(_)) => ExistingMessageState::Available,
-                Ok(None) => ExistingMessageState::Missing,
-                Err(error) => {
+                .unwrap_or_else(|error| {
                     warn!(%error, ?scope, "readycheck predecessor availability unknown");
-                    ExistingMessageState::Unknown
-                }
-            }
-        } else {
-            ExistingMessageState::Missing
+                    None
+                })
+                .is_some(),
+            None => false,
         };
         let plan = self
             .state
             .readychecks
             .prepare_command(
                 ReadycheckCommandRequest {
-                    guild_id: Some(scope.guild_id),
-                    kind: scope.kind,
+                    scope,
                     invoker_id,
-                    invocation_channel_id,
-                    now: unix_time_now(),
                     confirm_invoker,
-                    existing_message,
+                    message_available,
                     minimum_players: self.state.config.min_readycheck_players,
+                    now: unix_now_precise(),
                 },
                 player_data.clone(),
             )
             .map_err(ReadycheckRunError::Policy)?;
         let result = self
             .execute_readycheck_plan(
+                scope,
                 plan,
                 player_data,
                 mentionable,
@@ -2656,18 +2530,16 @@ impl LobbyInteractionHandler {
         } else {
             let state = Arc::clone(&self.state);
             let unconfirmed = sweep.unconfirmed.clone();
-            tokio::task::spawn_blocking(move || {
+            blocking("sweep due readycheck", move || {
                 state
                     .service
-                    .try_remove_players_from_lobby_with_readycheck_notice(
+                    .remove_players_from_lobby_with_readycheck_notice(
                         &unconfirmed,
                         scope,
                         sweep.channel_id,
                     )
             })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?
+            .await?
         };
         if let Some(generation) = self
             .state
@@ -2700,177 +2572,162 @@ impl LobbyInteractionHandler {
         Ok(removed.len())
     }
 
-    /// Runs the plan and guarantees the publication permit is released.
+    /// Publish the ready check and ping whoever still has to confirm.
     ///
-    /// `prepare_command` reserves the permit before any transport work, and
-    /// every later `/readycheck` for the scope fails with `PublicationInFlight`
-    /// until it is cleared. Any error escaping the plan -- a failed lobby
-    /// display sync, a missing thread, an ID conversion -- would otherwise
-    /// wedge the scope until a lobby reset or a bot restart, so the abort is
-    /// applied here rather than at individual failure sites.
+    /// Every later `/readycheck` for the lobby fails with `PublicationInFlight`
+    /// while a permit is held, so any error while posting gives it back.
     async fn execute_readycheck_plan(
         &self,
+        scope: LobbyScope,
         plan: ReadycheckCommandPlan,
         player_data: BTreeMap<AppUserId, ReadycheckPlayerData>,
         mentionable: BTreeSet<AppUserId>,
         invocation_channel_id: AppChannelId,
         mirror_invocation: bool,
     ) -> Result<ReadycheckRunResult, ReadycheckRunError> {
-        let permit = plan.permit.clone();
-        let result = self
-            .run_readycheck_plan(
-                plan,
-                player_data,
-                mentionable,
-                invocation_channel_id,
-                mirror_invocation,
-            )
-            .await;
-        if let (Err(_), Some(permit)) = (&result, &permit) {
-            // A committed permit no longer matches the pending token, so this
-            // is a no-op once publication has succeeded.
-            self.state.readychecks.abort_publication(permit);
-        }
-        result
-    }
-
-    async fn run_readycheck_plan(
-        &self,
-        plan: ReadycheckCommandPlan,
-        player_data: BTreeMap<AppUserId, ReadycheckPlayerData>,
-        mentionable: BTreeSet<AppUserId>,
-        invocation_channel_id: AppChannelId,
-        mirror_invocation: bool,
-    ) -> Result<ReadycheckRunResult, ReadycheckRunError> {
-        for operation in &plan.transport.operations {
-            match operation {
-                ReadycheckTransportOperation::DeleteReadycheck {
-                    channel_id,
-                    message_id,
-                    ..
-                } => {
-                    let _ = self
-                        .state
-                        .transport
-                        .delete_message(
-                            to_u64(channel_id.0).map_err(ReadycheckRunError::Transport)?,
-                            to_u64(message_id.0).map_err(ReadycheckRunError::Transport)?,
-                        )
-                        .await;
+        let mention_ids = plan
+            .mention_ids
+            .intersection(&mentionable)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let (posted, is_refresh) = match plan.publication {
+            ReadycheckPublication::Refresh {
+                departed_confirmations,
+            } => (
+                self.refresh_readycheck(scope, departed_confirmations)
+                    .await?,
+                true,
+            ),
+            ReadycheckPublication::Post {
+                permit,
+                thread_id,
+                stale_message,
+            } => {
+                let posted = self
+                    .post_readycheck(
+                        scope,
+                        permit.clone(),
+                        thread_id,
+                        stale_message,
+                        player_data,
+                        &plan.mention_ids,
+                    )
+                    .await;
+                if posted.is_err() {
+                    self.state.readychecks.abort_publication(&permit);
                 }
-                ReadycheckTransportOperation::RemoveDepartedReaction {
-                    channel_id,
-                    message_id,
-                    player_id,
-                    emoji,
-                    ..
-                } => {
-                    let _ = self
-                        .state
-                        .transport
-                        .remove_reaction(
-                            to_u64(channel_id.0).map_err(ReadycheckRunError::Transport)?,
-                            to_u64(message_id.0).map_err(ReadycheckRunError::Transport)?,
-                            &DiscordEmoji::unicode(*emoji),
-                            to_u64(player_id.0).map_err(ReadycheckRunError::Transport)?,
-                        )
-                        .await;
-                }
-                _ => {}
+                (posted?, false)
             }
-        }
-
-        if plan.mode == PublicationMode::Refresh {
-            let generation = self
-                .state
-                .readychecks
-                .readycheck_generation(plan.scope)
-                .ok_or_else(|| {
-                    ReadycheckRunError::Transport("readycheck generation disappeared".to_owned())
-                })?;
-            let embed = readycheck_embed(
-                plan.scope.kind,
-                &generation.player_data,
-                &generation.reacted,
-                self.state.config.ready_threshold,
-            );
-            self.state
-                .transport
-                .edit_message(
-                    to_u64(generation.channel_id.0).map_err(ReadycheckRunError::Transport)?,
-                    to_u64(generation.message_id.0).map_err(ReadycheckRunError::Transport)?,
-                    DiscordMessage::silent(InteractionResponse::message("").embed(embed))
-                        .preserving_content(),
-                )
-                .await
-                .map_err(ReadycheckRunError::Transport)?;
+        };
+        self.publish_readycheck_ping(scope.kind, posted.channel_id, &mention_ids, None)
+            .await?;
+        if mirror_invocation && invocation_channel_id != posted.channel_id {
             self.publish_readycheck_ping(
-                plan.scope.kind,
-                generation.channel_id,
-                &plan.mention_ids,
-                &mentionable,
-                None,
+                scope.kind,
+                invocation_channel_id,
+                &mention_ids,
+                Some(&posted.jump_url),
             )
             .await?;
-            let jump_url = discord_jump_url(
-                plan.scope.guild_id,
+        }
+        self.state
+            .notify_readycheck_completion(scope, posted.message_id)
+            .await;
+        Ok(ReadycheckRunResult {
+            jump_url: posted.jump_url,
+            is_refresh,
+            mention_ids,
+            readycheck_channel_id: posted.channel_id,
+        })
+    }
+
+    /// Repaint the current ready check in place.
+    async fn refresh_readycheck(
+        &self,
+        scope: LobbyScope,
+        departed_confirmations: BTreeSet<AppUserId>,
+    ) -> Result<PostedReadycheck, ReadycheckRunError> {
+        let generation = self
+            .state
+            .readychecks
+            .readycheck_generation(scope)
+            .ok_or_else(|| {
+                ReadycheckRunError::Transport("readycheck generation disappeared".to_owned())
+            })?;
+        let channel_id = to_u64(generation.channel_id.0).map_err(ReadycheckRunError::Transport)?;
+        let message_id = to_u64(generation.message_id.0).map_err(ReadycheckRunError::Transport)?;
+        for player_id in departed_confirmations {
+            let _ = self
+                .state
+                .transport
+                .remove_reaction(
+                    channel_id,
+                    message_id,
+                    &DiscordEmoji::unicode(READY_EMOJI),
+                    to_u64(player_id.0).map_err(ReadycheckRunError::Transport)?,
+                )
+                .await;
+        }
+        let embed = readycheck_embed(
+            scope.kind,
+            &generation.player_data,
+            &generation.reacted,
+            self.state.config.ready_threshold,
+        );
+        self.state
+            .transport
+            .edit_message(
+                channel_id,
+                message_id,
+                DiscordMessage::silent(InteractionResponse::message("").embed(embed))
+                    .preserving_content(),
+            )
+            .await
+            .map_err(ReadycheckRunError::Transport)?;
+        Ok(PostedReadycheck {
+            jump_url: discord_jump_url(
+                scope.guild_id,
                 generation.channel_id,
                 generation.message_id,
             )
-            .map_err(ReadycheckRunError::Transport)?;
-            if mirror_invocation
-                && invocation_channel_id != generation.channel_id
-                && !plan.mention_ids.is_empty()
-            {
-                self.publish_readycheck_ping(
-                    plan.scope.kind,
-                    invocation_channel_id,
-                    &plan.mention_ids,
-                    &mentionable,
-                    Some(&jump_url),
-                )
-                .await?;
-            }
-            self.state
-                .notify_readycheck_completion(plan.scope, generation.message_id)
-                .await;
-            return Ok(ReadycheckRunResult {
-                jump_url,
-                is_refresh: true,
-                mention_ids: plan
-                    .mention_ids
-                    .intersection(&mentionable)
-                    .copied()
-                    .collect(),
-                readycheck_channel_id: generation.channel_id,
-            });
-        }
+            .map_err(ReadycheckRunError::Transport)?,
+            channel_id: generation.channel_id,
+            message_id: generation.message_id,
+        })
+    }
 
-        let permit = plan.permit.clone().ok_or_else(|| {
-            ReadycheckRunError::Transport("new readycheck plan has no permit".to_owned())
-        })?;
-        let lobby = self.state.service.get_lobby(plan.scope).ok_or_else(|| {
-            ReadycheckRunError::Transport("lobby disappeared during readycheck".to_owned())
-        })?;
-        let thread_id = lobby
-            .message_ids
-            .thread_id
-            .ok_or(ReadycheckRunError::Policy(
-                ReadycheckCommandFailure::NoThread,
-            ))?;
-        let mut initial_reacted = BTreeSet::new();
-        for player_id in player_data.keys() {
-            if !plan.mention_ids.contains(player_id) {
-                initial_reacted.insert(*player_id);
-            }
+    /// Post a new ready check in the lobby thread, replacing an outdated one.
+    async fn post_readycheck(
+        &self,
+        scope: LobbyScope,
+        permit: ReadycheckPermit,
+        thread_id: AppChannelId,
+        stale_message: Option<(AppChannelId, AppMessageId)>,
+        player_data: BTreeMap<AppUserId, ReadycheckPlayerData>,
+        mention_ids: &BTreeSet<AppUserId>,
+    ) -> Result<PostedReadycheck, ReadycheckRunError> {
+        if let Some((channel_id, message_id)) = stale_message {
+            let _ = self
+                .state
+                .transport
+                .delete_message(
+                    to_u64(channel_id.0).map_err(ReadycheckRunError::Transport)?,
+                    to_u64(message_id.0).map_err(ReadycheckRunError::Transport)?,
+                )
+                .await;
         }
+        let confirmed = player_data
+            .keys()
+            .copied()
+            .filter(|player_id| !mention_ids.contains(player_id))
+            .collect();
         let embed = readycheck_embed(
-            plan.scope.kind,
+            scope.kind,
             &player_data,
-            &initial_reacted,
+            &confirmed,
             self.state.config.ready_threshold,
         );
-        let receipt = match self
+        let receipt = self
             .state
             .transport
             .send_message(
@@ -2878,10 +2735,7 @@ impl LobbyInteractionHandler {
                 DiscordMessage::silent(InteractionResponse::message("").embed(embed)),
             )
             .await
-        {
-            Ok(receipt) => receipt,
-            Err(error) => return Err(ReadycheckRunError::Transport(error)),
-        };
+            .map_err(ReadycheckRunError::Transport)?;
         let message_id = AppMessageId(i64::try_from(receipt.message_id).map_err(|_| {
             ReadycheckRunError::Transport("readycheck message id overflow".to_owned())
         })?);
@@ -2893,7 +2747,7 @@ impl LobbyInteractionHandler {
             message_id,
             channel_id,
             player_data,
-            unix_time_now(),
+            unix_now_precise(),
         ) != CommitPublicationResult::Applied
         {
             let _ = self
@@ -2914,37 +2768,10 @@ impl LobbyInteractionHandler {
                 &DiscordEmoji::unicode(READY_EMOJI),
             )
             .await;
-        self.publish_readycheck_ping(
-            plan.scope.kind,
-            channel_id,
-            &plan.mention_ids,
-            &mentionable,
-            None,
-        )
-        .await?;
-        if mirror_invocation && invocation_channel_id != channel_id && !plan.mention_ids.is_empty()
-        {
-            self.publish_readycheck_ping(
-                plan.scope.kind,
-                invocation_channel_id,
-                &plan.mention_ids,
-                &mentionable,
-                Some(&receipt.jump_url),
-            )
-            .await?;
-        }
-        self.state
-            .notify_readycheck_completion(plan.scope, message_id)
-            .await;
-        Ok(ReadycheckRunResult {
+        Ok(PostedReadycheck {
             jump_url: receipt.jump_url,
-            is_refresh: false,
-            mention_ids: plan
-                .mention_ids
-                .intersection(&mentionable)
-                .copied()
-                .collect(),
-            readycheck_channel_id: channel_id,
+            channel_id,
+            message_id,
         })
     }
 
@@ -2953,11 +2780,10 @@ impl LobbyInteractionHandler {
         kind: LobbyKind,
         channel_id: AppChannelId,
         mention_ids: &BTreeSet<AppUserId>,
-        mentionable: &BTreeSet<AppUserId>,
         jump_url: Option<&str>,
     ) -> Result<(), ReadycheckRunError> {
         let users = mention_ids
-            .intersection(mentionable)
+            .iter()
             .filter_map(|player_id| u64::try_from(player_id.0).ok())
             .collect::<BTreeSet<_>>();
         if users.is_empty() {
@@ -2980,10 +2806,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, _channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3050,12 +2873,10 @@ impl LobbyInteractionHandler {
             let operation_lock = self.state.commands.scope_operation_lock(scope);
             let _guard = operation_lock.lock().await;
             let state = Arc::clone(&self.state);
-            let removed = tokio::task::spawn_blocking(move || {
-                state.service.try_leave_lobby(target_id, scope)
+            let removed = blocking("handle kick", move || {
+                state.service.leave_lobby(target_id, scope)
             })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            .await?;
             if !removed {
                 continue;
             }
@@ -3121,10 +2942,7 @@ impl LobbyInteractionHandler {
             let target_id = target_id.0;
             let guild_id = guild_id.0;
             let actor_id = command.user_id.0;
-            let lobby_kind = match kind {
-                LobbyKind::Open => SuspensionScope::Open,
-                LobbyKind::LowSkill => SuspensionScope::Lowskill,
-            };
+            let lobby_kind = *kind;
             let source = if is_admin {
                 ModerationSource::Admin
             } else {
@@ -3138,7 +2956,7 @@ impl LobbyInteractionHandler {
                     lobby_kind,
                     reason: audit_reason.as_deref(),
                     source,
-                    now: unix_time_now() as i64,
+                    now: unix_now_precise() as i64,
                 })
             })
             .await
@@ -3156,10 +2974,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3168,7 +2983,7 @@ impl LobbyInteractionHandler {
             guild_id,
             user_id: command.user_id,
             is_admin: self.is_admin(&command),
-            explicit_kind: selected_lobby_kind(&command.options),
+            explicit_kind: selected_lobby(&command.options)?,
             interaction_channel_id: channel_id,
         };
         let transport = InteractionLobbyTransport {
@@ -3212,9 +3027,7 @@ impl LobbyInteractionHandler {
             .config
             .admin_user_ids
             .contains(&u64::try_from(command.user_id.0).unwrap_or_default())
-            || command.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            || manages_guild(command.member_permissions)
     }
 
     async fn handle_lobby(
@@ -3226,10 +3039,7 @@ impl LobbyInteractionHandler {
         // thread are the public announcement, then seat the caller exactly
         // like `/join`. Everything the command itself says is private, so a
         // curfew or suspension refusal never reaches the channel.
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3245,7 +3055,7 @@ impl LobbyInteractionHandler {
             player: &player,
             display_name: &command.user_display_name,
         };
-        let kind = selected_lobby_kind(&command.options).unwrap_or(LobbyKind::Open);
+        let kind = selected_lobby(&command.options)?.unwrap_or_default();
         let scope = LobbyScope::new(guild_id, kind);
         let operation_lock = self.state.commands.scope_operation_lock(scope);
         let _guard = operation_lock.lock().await;
@@ -3291,13 +3101,12 @@ impl LobbyInteractionHandler {
             None
         };
         let state = Arc::clone(&self.state);
-        let lobby = tokio::task::spawn_blocking(move || {
+        let lobby = offload("handle lobby", move || {
             state
                 .service
                 .get_or_create_lobby(Some(command.user_id), scope)
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         let lobby = match lobby {
             Ok(lobby) => lobby,
             Err(LobbyCreationError::RatingTooHigh) => {
@@ -3351,15 +3160,14 @@ impl LobbyInteractionHandler {
         let name_overrides = state
             .player_name_overrides(scope.guild_id, &lobby.players)
             .await;
-        let embed = tokio::task::spawn_blocking(move || {
+        let embed = offload("handle lobby", move || {
             interaction_embed(state.service.build_lobby_embed_with_name_overrides(
                 &lobby_for_embed,
                 Some(&state.first_game_previews),
                 Some(&name_overrides),
             ))
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         let configured_channel = match kind {
             LobbyKind::LowSkill => self
                 .state
@@ -3428,10 +3236,10 @@ impl LobbyInteractionHandler {
             origin_channel_id: Some(channel_id),
         };
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || state.service.try_set_lobby_message_ids(scope, ids))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+        blocking("handle lobby", move || {
+            state.service.set_lobby_message_ids(scope, ids)
+        })
+        .await?;
         self.state.sync_ready_lobby(scope);
 
         for result in [
@@ -3498,15 +3306,12 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, _channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
         };
-        let kind = selected_lobby_kind(&command.options).unwrap_or(LobbyKind::Open);
+        let kind = selected_lobby(&command.options)?.unwrap_or_default();
         let scope = LobbyScope::new(guild_id, kind);
         self.join_lobby_for_user(
             scope,
@@ -3562,7 +3367,15 @@ impl LobbyInteractionHandler {
             SeatOutcome::Refused { warning, .. } => followup_ephemeral(&responder, &warning).await,
             SeatOutcome::Joined { event } => {
                 if button_source.is_none() {
-                    followup_ephemeral(&responder, &format!("✅ Joined {}!", scope.kind.label()))
+                    responder
+                        .followup(
+                            InteractionResponse::message(format!(
+                                "✅ Joined {}!",
+                                scope.kind.label()
+                            ))
+                            .ephemeral()
+                            .without_mentions(),
+                        )
                         .await?;
                 }
                 if let Some(event) = event {
@@ -3592,10 +3405,7 @@ impl LobbyInteractionHandler {
                 value: user_id.to_string(),
             }
         })?);
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some(source) = responder
             .component_message_id()
             .and_then(|id| i64::try_from(id).ok())
@@ -3650,10 +3460,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, _channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3713,10 +3520,9 @@ impl LobbyInteractionHandler {
                 .await;
             }
             let state = Arc::clone(&self.state);
-            let removal = tokio::task::spawn_blocking(move || {
-                state.service.try_leave_lobby(player_id, scope)
-            })
-            .await;
+            let removal =
+                tokio::task::spawn_blocking(move || state.service.leave_lobby(player_id, scope))
+                    .await;
             let removed = match removal {
                 Ok(Ok(removed)) => removed,
                 Ok(Err(error)) => {
@@ -3779,9 +3585,8 @@ impl LobbyInteractionHandler {
         guild_id: AppGuildId,
     ) -> Result<Option<cama_domain::player::Player>, InteractionHandlerError> {
         let players = self.state.players.clone();
-        tokio::task::spawn_blocking(move || players.player(player_id, guild_id))
-            .await
-            .map_err(|error| error.to_string())?
+        offload("load player", move || players.player(player_id, guild_id))
+            .await?
             .map_err(InteractionHandlerError::from)
     }
 
@@ -3799,7 +3604,7 @@ impl LobbyInteractionHandler {
         let signed_user_id = player_id.0;
         // Both reads are blocking SQLite and this runs on every join surface
         // — keep the whole lookup inside the one blocking task.
-        let resolved = tokio::task::spawn_blocking(move || {
+        let resolved = blocking("curfew lookup", move || {
             let active_window =
                 curfew.active_window(signed_user_id, signed_guild_id, chrono::Utc::now())?;
             let general_timezone = match active_window {
@@ -3810,9 +3615,7 @@ impl LobbyInteractionHandler {
             };
             Ok::<_, cama_app::curfew_service::CurfewServiceError>((active_window, general_timezone))
         })
-        .await
-        .map_err(|error| format!("curfew lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let (active_window, general_timezone) = resolved;
         let Some(window) = active_window else {
             return Ok(None);
@@ -3836,11 +3639,15 @@ impl LobbyInteractionHandler {
             .await?
             .filter(cama_domain::player::Player::has_dota_rating);
         if player.is_none() {
-            followup_ephemeral(
-                responder,
-                "❌ You're not registered! Use `/player register` first.",
-            )
-            .await?;
+            responder
+                .followup(
+                    InteractionResponse::message(
+                        "❌ You're not registered! Use `/player register` first.",
+                    )
+                    .ephemeral()
+                    .without_mentions(),
+                )
+                .await?;
         }
         Ok(player)
     }
@@ -4241,6 +4048,13 @@ fn membership_rate_limit_message(retry_after_seconds: u64) -> String {
     format!("Slow down! Try joining or leaving again in {retry_after_seconds}s.")
 }
 
+/// Where a ready check can be seen.
+struct PostedReadycheck {
+    channel_id: AppChannelId,
+    message_id: AppMessageId,
+    jump_url: String,
+}
+
 struct ReadycheckRunResult {
     jump_url: String,
     is_refresh: bool,
@@ -4255,7 +4069,6 @@ enum ReadycheckRunError {
 
 fn readycheck_failure_message(failure: ReadycheckCommandFailure) -> String {
     match failure {
-        ReadycheckCommandFailure::NoGuild => "❌ Ready checks can only run in a server.".to_owned(),
         ReadycheckCommandFailure::NoLobby => {
             "❌ Ready check failed — make sure a lobby exists, then try again.".to_owned()
         }
@@ -4301,7 +4114,7 @@ fn readycheck_ping_message(
         content.push_str(&format!("\n[React in the lobby thread]({url})"));
     }
     DiscordMessage::mentioning(
-        InteractionResponse::message(content).with_user_mentions(users.iter().copied().collect()),
+        InteractionResponse::message(content).with_user_mentions(users.iter().copied()),
         users,
     )
 }
@@ -4326,7 +4139,7 @@ fn readycheck_pruned_players_message(
         kind.display_name()
     );
     DiscordMessage::mentioning(
-        InteractionResponse::message(content).with_user_mentions(users.iter().copied().collect()),
+        InteractionResponse::message(content).with_user_mentions(users.iter().copied()),
         users.clone(),
     )
 }
@@ -4337,7 +4150,7 @@ fn readycheck_embed(
     reacted: &BTreeSet<AppUserId>,
     ready_threshold: usize,
 ) -> InteractionEmbed {
-    let now = unix_time_now();
+    let now = unix_now_precise();
     let mut active = Vec::new();
     let mut afk = Vec::new();
     for (player_id, player) in player_data {
@@ -4422,25 +4235,8 @@ fn discord_jump_url(
     ))
 }
 
-fn unix_time_now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |duration| duration.as_secs_f64())
-}
-
 fn guild_channel(command: &CommandContext) -> Option<(AppGuildId, AppChannelId)> {
     Some((command.guild_id?, command.channel_id?))
-}
-
-fn selected_lobby_kind(options: &[InteractionOption]) -> Option<LobbyKind> {
-    options.iter().find_map(|option| {
-        (option.name == "lobby")
-            .then_some(&option.value)
-            .and_then(|value| match value {
-                InteractionValue::String(value) => parse_lobby_kind(value),
-                _ => None,
-            })
-    })
 }
 
 fn selected_string<'a>(options: &'a [InteractionOption], name: &str) -> Option<&'a str> {
@@ -4481,20 +4277,6 @@ fn selected_user(
             }),
         })
         .transpose()
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string().into())
 }
 
 struct InteractionLobbyTransport {
@@ -4550,21 +4332,8 @@ impl LobbyRuntimeTransport for InteractionLobbyTransport {
             .await
     }
 
-    async fn respond_ephemerally(
-        &self,
-        content: &str,
-        allowed_mentions: AllowedMentions,
-    ) -> Result<(), String> {
-        let response = match allowed_mentions {
-            AllowedMentions::None => InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-            AllowedMentions::Default => InteractionResponse::message(content).ephemeral(),
-        };
-        self.responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+    async fn respond_ephemerally(&self, content: &str) -> Result<(), String> {
+        followup_ephemeral(&self.responder, content).await
     }
 }
 
@@ -4736,7 +4505,7 @@ impl GatewayEventObserver for LobbyGatewayObserver {
             .into_iter()
             .map(|(scope, message)| ReadyRecoveryFailure {
                 guild_id: u64::try_from(scope.guild_id.0).unwrap_or_default(),
-                message: format!("{}: {message}", lobby_kind_value(scope.kind)),
+                message: format!("{}: {message}", scope.kind.as_str()),
             })
             .collect::<Vec<_>>();
         failures.extend(notice_failures);
@@ -4784,13 +4553,13 @@ impl RawReactionObserver for LobbyRawReactionObserver {
                 RawReactionKind::Add => self.state.readychecks.add_readycheck_reaction(
                     scope,
                     player_id,
-                    Some(message_id),
+                    message_id,
+                    unix_now_precise(),
                 ),
-                RawReactionKind::Remove => self.state.readychecks.remove_readycheck_reaction(
-                    scope,
-                    player_id,
-                    Some(message_id),
-                ),
+                RawReactionKind::Remove => self
+                    .state
+                    .readychecks
+                    .remove_readycheck_reaction(scope, player_id, message_id),
             };
             if changed && let Some(generation) = self.state.readychecks.readycheck_generation(scope)
             {
@@ -4846,7 +4615,7 @@ impl RawReactionObserver for LobbyRawReactionObserver {
             // The lobby closes after shuffling, but its radio remains the
             // subscription control for the resulting match. Interest is not
             // admission: the worker excludes the finalized playing roster.
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
+            offload("observe", move || -> Result<(), String> {
                 let permitted = if open_lobby {
                     true
                 } else {
@@ -4909,8 +4678,7 @@ impl RawReactionObserver for LobbyRawReactionObserver {
                 }
                 Ok(())
             })
-            .await
-            .map_err(|e| e.to_string())??;
+            .await??;
             return Ok(());
         }
 

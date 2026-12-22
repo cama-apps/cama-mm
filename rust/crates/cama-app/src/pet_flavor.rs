@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+use cama_domain::clock::SharedClock;
 use cama_domain::pet::{Pet, PetStage, PetStatus, SPECIES, get_accessory, get_species};
 use cama_domain::pet_evolution::{PetCalling, PetInstinct, calling_profile, instinct_label};
 
@@ -109,26 +110,8 @@ pub trait FlavorDataPort: Send + Sync {
     ) -> Result<Vec<LedgerEntry>, String>;
 }
 
-pub trait FlavorClock: Send + Sync {
-    fn now(&self) -> i64;
-}
-
 pub trait FlavorRng: Send {
     fn choose_index(&mut self, len: usize) -> usize;
-}
-
-#[derive(Debug, Default)]
-pub struct RoundRobinRng {
-    next: usize,
-}
-
-impl FlavorRng for RoundRobinRng {
-    fn choose_index(&mut self, len: usize) -> usize {
-        assert!(len != 0, "cannot choose from an empty flavor collection");
-        let selected = self.next % len;
-        self.next = self.next.wrapping_add(1);
-        selected
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +232,7 @@ pub struct PetFlavorService {
     ai: Option<Arc<dyn LlmPort>>,
     guild_ai: Option<Arc<dyn GuildAiPort>>,
     data: Option<Arc<dyn FlavorDataPort>>,
-    clock: Arc<dyn FlavorClock>,
+    clock: SharedClock,
     rng: Mutex<Box<dyn FlavorRng>>,
     state: Mutex<ServiceState>,
     provider_slots: ProviderSlots,
@@ -261,7 +244,7 @@ impl PetFlavorService {
         ai: Option<Arc<dyn LlmPort>>,
         guild_ai: Option<Arc<dyn GuildAiPort>>,
         data: Option<Arc<dyn FlavorDataPort>>,
-        clock: Arc<dyn FlavorClock>,
+        clock: SharedClock,
         rng: Box<dyn FlavorRng>,
     ) -> Self {
         Self {
@@ -566,7 +549,7 @@ impl PetFlavorService {
             let species = get_species(&pet.species);
             facts.push(format!("Revealed species: {}", species.display_name));
             facts.push(format!("Species tier: {}", species.tier.as_str()));
-            if let Some(calling) = pet.evolution_calling.as_deref().and_then(parse_calling) {
+            if let Some(calling) = pet.evolution_calling.as_deref().and_then(PetCalling::parse) {
                 let profile = calling_profile(calling);
                 facts.push(format!("Calling: {}", profile.label));
                 facts.push(format!("Calling personality: {}", profile.blurb));
@@ -637,7 +620,7 @@ impl PetFlavorService {
                 sanitize_prompt_value(pet.death_cause.as_deref().unwrap_or("unknown"))
             ));
         } else if event == PetFlavorEvent::Evolved {
-            if let Some(calling) = pet.evolution_calling.as_deref().and_then(parse_calling) {
+            if let Some(calling) = pet.evolution_calling.as_deref().and_then(PetCalling::parse) {
                 let profile = calling_profile(calling);
                 facts.push(format!("Calling: {}", profile.label));
                 facts.push(format!("Calling personality: {}", profile.blurb));
@@ -648,7 +631,7 @@ impl PetFlavorService {
             ]
             .into_iter()
             .flatten()
-            .filter_map(parse_instinct)
+            .filter_map(PetInstinct::parse)
             .map(instinct_label)
             .collect::<Vec<_>>();
             facts.push(format!(
@@ -1059,20 +1042,9 @@ fn source_category(value: &str) -> &'static str {
     }
 }
 
-fn parse_calling(value: &str) -> Option<PetCalling> {
-    PetCalling::ALL
-        .into_iter()
-        .find(|calling| calling.as_str() == value)
-}
-
-fn parse_instinct(value: &str) -> Option<PetInstinct> {
-    PetInstinct::ALL
-        .into_iter()
-        .find(|instinct| instinct.as_str() == value)
-}
-
 #[cfg(test)]
 mod tests {
+    use cama_domain::clock::Clock;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::thread;
@@ -1084,6 +1056,19 @@ mod tests {
 
     const T0: i64 = 1_800_000_000;
     const DAY: i64 = 86_400;
+
+    #[derive(Debug, Default)]
+    struct RoundRobinRng {
+        next: usize,
+    }
+
+    impl FlavorRng for RoundRobinRng {
+        fn choose_index(&mut self, len: usize) -> usize {
+            let selected = self.next % len;
+            self.next = self.next.wrapping_add(1);
+            selected
+        }
+    }
 
     #[derive(Debug)]
     struct TestClock {
@@ -1102,7 +1087,7 @@ mod tests {
         }
     }
 
-    impl FlavorClock for TestClock {
+    impl Clock for TestClock {
         fn now(&self) -> i64 {
             self.now.load(Ordering::SeqCst)
         }

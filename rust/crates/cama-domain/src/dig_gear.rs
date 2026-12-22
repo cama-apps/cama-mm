@@ -1065,50 +1065,6 @@ pub struct CombatStats {
     pub crit_bonus: i32,
 }
 
-impl CombatStats {
-    #[must_use]
-    pub const fn cautious() -> Self {
-        Self {
-            player_hp: 5,
-            boss_hp: 4,
-            player_hit: 0.60,
-            player_dmg: 1,
-            boss_hit: 0.30,
-            boss_dmg: 1,
-            crit_chance: 0.0,
-            crit_bonus: 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn bold() -> Self {
-        Self {
-            player_hp: 3,
-            boss_hp: 5,
-            player_hit: 0.42,
-            player_dmg: 2,
-            boss_hit: 0.45,
-            boss_dmg: 1,
-            crit_chance: 0.15,
-            crit_bonus: 1,
-        }
-    }
-
-    #[must_use]
-    pub const fn reckless() -> Self {
-        Self {
-            player_hp: 2,
-            boss_hp: 6,
-            player_hit: 0.18,
-            player_dmg: 3,
-            boss_hit: 0.60,
-            boss_dmg: 1,
-            crit_chance: 0.30,
-            crit_bonus: 1,
-        }
-    }
-}
-
 #[must_use]
 pub fn apply_gear_to_combat(base: CombatStats, loadout: &GearLoadout) -> CombatStats {
     let modifiers = loadout.combat_modifiers();
@@ -1142,8 +1098,6 @@ pub struct Tunnel {
     pub max_depth: i64,
     pub prestige_level: i32,
     pub pickaxe_tier: u8,
-    pub relic_trim_notice: bool,
-    pub cavein_free_streak: i32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1158,35 +1112,20 @@ pub struct Artifact {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreError {
-    UniqueEquippedSlot,
-    ForcedInsertFailure,
     MissingGear,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct GearStore {
     next_gear_id: i64,
-    next_artifact_id: i64,
     clock: i64,
     pieces: Vec<GearPiece>,
     tunnels: BTreeMap<(i64, i64), Tunnel>,
     balances: BTreeMap<(i64, i64), i64>,
     artifacts: Vec<Artifact>,
-    pub bulk_repair_calls: usize,
-    pub fail_next_shop_insert: bool,
 }
 
 impl GearStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            next_gear_id: 1,
-            next_artifact_id: 1,
-            clock: 1,
-            ..Self::default()
-        }
-    }
-
     /// Rehydrate one player's aggregate from a repository snapshot while
     /// preserving database row identities for guarded write-back.
     #[must_use]
@@ -1202,19 +1141,15 @@ impl GearStore {
         pieces: Vec<GearPiece>,
         artifacts: Vec<Artifact>,
         next_gear_id: i64,
-        next_artifact_id: i64,
         clock: i64,
     ) -> Self {
         Self {
             next_gear_id,
-            next_artifact_id,
             clock,
             pieces,
             tunnels: BTreeMap::from([((discord_id, guild_id), tunnel)]),
             balances: BTreeMap::from([((discord_id, guild_id), balance)]),
             artifacts,
-            bulk_repair_calls: 0,
-            fail_next_shop_insert: false,
         }
     }
 
@@ -1238,26 +1173,6 @@ impl GearStore {
             .collect()
     }
 
-    pub fn create_tunnel(&mut self, discord_id: i64, guild_id: i64) -> i64 {
-        self.tunnels.entry((discord_id, guild_id)).or_default();
-        let starter = self.add_gear(
-            discord_id,
-            guild_id,
-            GearSlot::Weapon,
-            0,
-            Some(GEAR_MAX_DURABILITY),
-            "starter",
-            None,
-        );
-        self.equip_gear(starter, discord_id, guild_id, GearSlot::Weapon)
-            .expect("new tunnel has no conflicting weapon");
-        starter
-    }
-
-    pub fn set_tunnel(&mut self, discord_id: i64, guild_id: i64, tunnel: Tunnel) {
-        self.tunnels.insert((discord_id, guild_id), tunnel);
-    }
-
     #[must_use]
     pub fn tunnel(&self, discord_id: i64, guild_id: i64) -> Option<&Tunnel> {
         self.tunnels.get(&(discord_id, guild_id))
@@ -1267,20 +1182,12 @@ impl GearStore {
         self.tunnels.get_mut(&(discord_id, guild_id))
     }
 
-    pub fn set_balance(&mut self, discord_id: i64, guild_id: i64, balance: i64) {
-        self.balances.insert((discord_id, guild_id), balance);
-    }
-
     #[must_use]
     pub fn balance(&self, discord_id: i64, guild_id: i64) -> i64 {
         self.balances
             .get(&(discord_id, guild_id))
             .copied()
             .unwrap_or(0)
-    }
-
-    pub fn add_balance(&mut self, discord_id: i64, guild_id: i64, delta: i64) {
-        *self.balances.entry((discord_id, guild_id)).or_default() += delta;
     }
 
     pub fn try_debit(&mut self, discord_id: i64, guild_id: i64, amount: i64) -> bool {
@@ -1396,7 +1303,6 @@ impl GearStore {
         if repairs.is_empty() {
             return 0;
         }
-        self.bulk_repair_calls += 1;
         let mut changed = 0;
         for &(gear_id, durability) in repairs {
             if let Some(piece) = self.gear_by_id_mut(gear_id) {
@@ -1407,47 +1313,17 @@ impl GearStore {
         changed
     }
 
-    pub fn atomic_purchase_gear(
+    /// Debit `cost` and add the piece, or return `None` when the balance is short.
+    pub fn purchase_gear(
         &mut self,
         discord_id: i64,
         guild_id: i64,
         cost: i64,
         slot: GearSlot,
         tier: u8,
-    ) -> Result<Option<i64>, StoreError> {
-        if self.balance(discord_id, guild_id) < cost {
-            return Ok(None);
-        }
-        let old_balance = self.balance(discord_id, guild_id);
-        let _ = self.try_debit(discord_id, guild_id, cost);
-        if self.fail_next_shop_insert {
-            self.fail_next_shop_insert = false;
-            self.set_balance(discord_id, guild_id, old_balance);
-            return Err(StoreError::ForcedInsertFailure);
-        }
-        Ok(Some(self.add_gear(
-            discord_id, guild_id, slot, tier, None, "shop", None,
-        )))
-    }
-
-    pub fn add_artifact(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-        artifact_id: &str,
-        is_relic: bool,
-    ) -> i64 {
-        let id = self.next_artifact_id;
-        self.next_artifact_id += 1;
-        self.artifacts.push(Artifact {
-            id,
-            discord_id,
-            guild_id,
-            artifact_id: artifact_id.to_owned(),
-            is_relic,
-            equipped: false,
-        });
-        id
+    ) -> Option<i64> {
+        self.try_debit(discord_id, guild_id, cost)
+            .then(|| self.add_gear(discord_id, guild_id, slot, tier, None, "shop", None))
     }
 
     #[must_use]
@@ -1488,58 +1364,10 @@ impl ActionResult {
         }
     }
 
-    fn error(message: impl Into<String>) -> Self {
+    pub fn error(message: impl Into<String>) -> Self {
         Self {
             error: Some(message.into()),
             ..Self::default()
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GearDrop {
-    pub gear_id: i64,
-    pub slot: GearSlot,
-    pub tier: u8,
-    pub name: &'static str,
-}
-
-pub trait GearRng {
-    fn random(&mut self) -> f64;
-    fn choose_slot(&mut self) -> GearSlot;
-}
-
-#[derive(Clone, Debug)]
-pub struct LcgRng {
-    state: u64,
-}
-
-impl LcgRng {
-    #[must_use]
-    pub const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next(&mut self) -> u64 {
-        self.state = self
-            .state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        self.state
-    }
-}
-
-impl GearRng for LcgRng {
-    fn random(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / ((1_u64 << 53) as f64)
-    }
-
-    fn choose_slot(&mut self) -> GearSlot {
-        match self.next() % 4 {
-            0 => GearSlot::Weapon,
-            1 => GearSlot::Armor,
-            2 => GearSlot::Boots,
-            _ => GearSlot::Amulet,
         }
     }
 }
@@ -1550,43 +1378,6 @@ pub struct GearService {
 }
 
 impl GearService {
-    #[must_use]
-    pub fn fixture() -> Self {
-        let mut store = GearStore::new();
-        store.create_tunnel(111, 0);
-        store.set_balance(111, 0, 5_000);
-        if let Some(tunnel) = store.tunnel_mut(111, 0) {
-            tunnel.depth = 100;
-            tunnel.max_depth = 100;
-            tunnel.prestige_level = 1;
-        }
-        Self { store }
-    }
-
-    #[must_use]
-    pub fn loadout(&self, discord_id: i64, guild_id: i64) -> GearLoadout {
-        let equipped = self.store.equipped_gear(discord_id, guild_id);
-        let relics = self
-            .store
-            .artifacts(discord_id, guild_id)
-            .into_iter()
-            .filter(|artifact| artifact.is_relic && artifact.equipped)
-            .map(|artifact| artifact.artifact_id.clone())
-            .collect();
-        GearLoadout {
-            weapon: equipped
-                .get(&GearSlot::Weapon)
-                .map(|piece| (*piece).clone()),
-            armor: equipped.get(&GearSlot::Armor).map(|piece| (*piece).clone()),
-            boots: equipped.get(&GearSlot::Boots).map(|piece| (*piece).clone()),
-            amulet: equipped
-                .get(&GearSlot::Amulet)
-                .map(|piece| (*piece).clone()),
-            ring: equipped.get(&GearSlot::Ring).map(|piece| (*piece).clone()),
-            relics,
-        }
-    }
-
     pub fn equip_gear(&mut self, discord_id: i64, guild_id: i64, gear_id: i64) -> ActionResult {
         let Some(row) = self.store.gear_by_id(gear_id).cloned() else {
             return ActionResult::error("That gear piece doesn't exist.");
@@ -1711,56 +1502,55 @@ impl GearService {
         guild_id: i64,
         slot: &str,
         tier: i32,
-    ) -> Result<ActionResult, StoreError> {
+    ) -> ActionResult {
         let Some(slot) = GearSlot::parse(slot) else {
-            return Ok(ActionResult::error("Invalid gear slot."));
+            return ActionResult::error("Invalid gear slot.");
         };
         let Some(table) = tier_table(slot) else {
-            return Ok(ActionResult::error("Invalid gear tier."));
+            return ActionResult::error("Invalid gear tier.");
         };
         let Ok(index) = usize::try_from(tier) else {
-            return Ok(ActionResult::error("Invalid gear tier."));
+            return ActionResult::error("Invalid gear tier.");
         };
         let Some(definition) = table.get(index) else {
-            return Ok(ActionResult::error("Invalid gear tier."));
+            return ActionResult::error("Invalid gear tier.");
         };
         let Some(tunnel) = self.store.tunnel(discord_id, guild_id) else {
-            return Ok(ActionResult::error("You don't have a tunnel."));
+            return ActionResult::error("You don't have a tunnel.");
         };
         let persistent_depth = tunnel.depth.max(tunnel.max_depth);
         if persistent_depth < definition.depth_required {
-            return Ok(ActionResult::error(format!(
+            return ActionResult::error(format!(
                 "{} requires depth {}.",
                 definition.name, definition.depth_required
-            )));
+            ));
         }
         if tunnel.prestige_level < definition.prestige_required {
-            return Ok(ActionResult::error(format!(
+            return ActionResult::error(format!(
                 "{} requires prestige {}.",
                 definition.name, definition.prestige_required
-            )));
+            ));
         }
-        let Some(gear_id) = self.store.atomic_purchase_gear(
+        let Some(gear_id) = self.store.purchase_gear(
             discord_id,
             guild_id,
             definition.shop_price,
             slot,
             definition.tier,
-        )?
-        else {
-            return Ok(ActionResult::error(format!(
+        ) else {
+            return ActionResult::error(format!(
                 "{} costs {} JC; you have {}.",
                 definition.name,
                 definition.shop_price,
                 self.store.balance(discord_id, guild_id)
-            )));
+            ));
         };
-        Ok(ActionResult {
+        ActionResult {
             gear_id: Some(gear_id),
             slot: Some(slot),
             cost: definition.shop_price,
             ..ActionResult::ok()
-        })
+        }
     }
 
     #[must_use]
@@ -1836,76 +1626,6 @@ impl GearService {
         self.store.set_artifact_equipped(artifact_db_id, false);
         ActionResult::ok()
     }
-
-    pub fn pop_relic_trim_notice(&mut self, discord_id: i64, guild_id: i64) -> bool {
-        let Some(tunnel) = self.store.tunnel_mut(discord_id, guild_id) else {
-            return false;
-        };
-        if !tunnel.relic_trim_notice {
-            return false;
-        }
-        tunnel.relic_trim_notice = false;
-        true
-    }
-
-    pub fn apply_dig_outcome(&mut self, discord_id: i64, guild_id: i64, cave_in: bool) {
-        if let Some(tunnel) = self.store.tunnel_mut(discord_id, guild_id) {
-            tunnel.cavein_free_streak = if cave_in {
-                0
-            } else {
-                tunnel.cavein_free_streak + 1
-            };
-        }
-    }
-
-    #[must_use]
-    pub fn active_pickaxe_tier(&self, discord_id: i64, guild_id: i64) -> u8 {
-        let equipped = self.store.equipped_gear(discord_id, guild_id);
-        if let Some(weapon) = equipped.get(&GearSlot::Weapon) {
-            return if weapon.durability > 0 {
-                weapon.tier
-            } else {
-                0
-            };
-        }
-        self.store
-            .tunnel(discord_id, guild_id)
-            .map_or(0, |tunnel| tunnel.pickaxe_tier)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PickaxeData {
-    pub name: &'static str,
-    pub advance_bonus: i32,
-    pub cave_in_reduction: f64,
-    pub loot_bonus: i32,
-}
-
-impl From<&GearDefinition> for PickaxeData {
-    fn from(definition: &GearDefinition) -> Self {
-        Self {
-            name: definition.name,
-            advance_bonus: definition.advance_bonus,
-            cave_in_reduction: definition.cave_in_reduction,
-            loot_bonus: definition.loot_bonus,
-        }
-    }
-}
-
-fn python_round(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        let floor_i64 = floor as i64;
-        if floor_i64 % 2 == 0 {
-            floor_i64
-        } else {
-            floor_i64 + 1
-        }
-    } else {
-        value.round() as i64
-    }
 }
 
 #[must_use]
@@ -1928,7 +1648,7 @@ pub fn repair_cost(
         };
         (definition.shop_price, GEAR_MAX_DURABILITY)
     };
-    let full_cost = python_round(repair_value as f64 * GEAR_REPAIR_COST_PCT);
+    let full_cost = (repair_value as f64 * GEAR_REPAIR_COST_PCT).round_ties_even() as i64;
     let full_cost = if item_id.is_none() {
         // Acquisition stays a progression sink; regular upkeep levels off at high tiers.
         full_cost.min(GEAR_REGULAR_REPAIR_COST_CAP)

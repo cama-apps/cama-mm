@@ -51,15 +51,6 @@ impl OpenAiCompatibleEndpoint {
         })
     }
 
-    #[must_use]
-    pub fn custom(provider: ProviderName, url: impl Into<String>) -> Self {
-        Self {
-            provider,
-            url: url.into(),
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-        }
-    }
-
     fn wire_model<'a>(&self, model: &'a str) -> &'a str {
         let expected_prefix = format!("{}/", self.provider.as_str());
         model.strip_prefix(&expected_prefix).unwrap_or(model)

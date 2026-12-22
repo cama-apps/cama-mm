@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::wrapped_media::{
     WrappedArtwork, WrappedLayout, WrappedRenderedMedia, WrappedRow, WrappedSlideData,
@@ -438,25 +439,15 @@ impl WrappedHandler {
             return Err("wrapped command received non-command request".into());
         };
         if self.on_cooldown(user_id)? {
-            return responder
-                .respond(
-                    InteractionResponse::message(
-                        "❌ An error occurred while processing your command. Please try again.",
-                    )
-                    .ephemeral()
-                    .without_mentions(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                "❌ An error occurred while processing your command. Please try again.",
+            )
+            .await;
         }
         let Some(guild_id) = guild_id else {
-            return responder
-                .respond(
-                    InteractionResponse::message("This command can only be used in a server.")
-                        .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(&responder, "This command can only be used in a server.")
+                .await;
         };
         if let Err(error) = responder.defer(false).await {
             warn!(%error, "unable to defer /wrapped interaction");
@@ -519,13 +510,8 @@ impl WrappedHandler {
             }
         };
         if slides.is_empty() {
-            return responder
-                .followup(
-                    InteractionResponse::message(format!("No match data found for {year}."))
-                        .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, format!("No match data found for {year}."))
+                .await;
         }
         let (mut details, mut slides): (Vec<_>, Vec<_>) = slides
             .into_iter()
@@ -572,7 +558,7 @@ impl WrappedHandler {
                     .lock()
                     .map_err(|_| InteractionHandlerError::from("wrapped session lock poisoned"))?
                     .remove(&session_id);
-                return Err(response_error(error));
+                return Err(error.into());
             }
         };
         session.lock().await.expires_at = tokio::time::Instant::now() + self.timeout;
@@ -602,39 +588,21 @@ impl WrappedHandler {
             .get(&session_id)
             .cloned();
         let Some(session) = session else {
-            return responder
-                .respond(
-                    InteractionResponse::message("This wrapped has expired.")
-                        .ephemeral()
-                        .without_mentions(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(&responder, "This wrapped has expired.").await;
         };
         // Acknowledge before waiting behind another click's render or delivery.
-        responder.defer(false).await.map_err(response_error)?;
+        responder.defer(false).await?;
         let mut session = session.lock().await;
         let now = tokio::time::Instant::now();
         if session.expires_at <= now || Some(session.guild_id) != guild_id {
-            return responder
-                .followup(
-                    InteractionResponse::message("This wrapped has expired.")
-                        .ephemeral()
-                        .without_mentions(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, "This wrapped has expired.").await;
         }
         if session.owner_id != user_id {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "Only the person who started this Wrapped can use its buttons.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(
+                &responder,
+                "Only the person who started this Wrapped can use its buttons.",
+            )
+            .await;
         }
         session.expires_at = now + self.timeout;
         let mut showing_details = session.showing_details;
@@ -669,7 +637,7 @@ impl WrappedHandler {
             StoryDirection::Details => session.current,
             StoryDirection::Share => {
                 if let Some(reply) = self.share_recap(&mut session, &responder).await? {
-                    return responder.followup(reply).await.map_err(response_error);
+                    return followup(&responder, reply).await;
                 }
                 session.current
             }
@@ -697,21 +665,11 @@ impl WrappedHandler {
                 }
                 Ok(Err(error)) => {
                     warn!(%error, session_id, target, "wrapped slide render failed");
-                    return responder
-                        .followup(
-                            InteractionResponse::message("Could not create this card.").ephemeral(),
-                        )
-                        .await
-                        .map_err(response_error);
+                    return followup_ephemeral(&responder, "Could not create this card.").await;
                 }
                 Err(error) => {
                     warn!(%error, session_id, target, "wrapped slide task failed");
-                    return responder
-                        .followup(
-                            InteractionResponse::message("Could not create this card.").ephemeral(),
-                        )
-                        .await
-                        .map_err(response_error);
+                    return followup_ephemeral(&responder, "Could not create this card.").await;
                 }
             }
         };
@@ -725,7 +683,7 @@ impl WrappedHandler {
         );
         // Keep delivery ordered with navigation and only advance after Discord
         // accepts the page. A failed edit leaves the displayed state intact.
-        responder.update(response).await.map_err(response_error)?;
+        responder.update(response).await?;
         session.current = target;
         session.showing_details = showing_details;
         session.animated = animated;
@@ -772,8 +730,7 @@ impl WrappedHandler {
                     .without_mentions()
                     .attachment(InteractionAttachment::bytes("cama_wrapped.png", png)),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
         session.shared = true;
         Ok(None)
     }
@@ -905,21 +862,10 @@ fn parse_component(custom_id: &str) -> Result<(u64, StoryDirection), Interaction
     Ok((session_id, direction))
 }
 
-fn response_error(error: crate::registration::InteractionResponseError) -> InteractionHandlerError {
-    error.to_string().into()
-}
-
 async fn wrapped_failure(
     responder: &Arc<dyn InteractionResponder>,
 ) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(
-            InteractionResponse::message("Could not create your Wrapped. Try again later.")
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(response_error)
+    followup_ephemeral(responder, "Could not create your Wrapped. Try again later.").await
 }
 
 fn story_response(

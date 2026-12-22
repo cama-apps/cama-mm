@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -208,19 +210,6 @@ impl DeadlockBettingRepository {
         Ok(statement
             .query_map(params![guild_id, discord_id, active_only], wager_row)?
             .collect::<std::result::Result<_, _>>()?)
-    }
-    /// Test fixture: read the deadlock betting seed balance.
-    #[cfg(test)]
-    pub(crate) fn seed_balance(&self, guild_id: i64) -> Result<i64> {
-        Ok(self
-            .connection()?
-            .query_row(
-                "SELECT balance FROM deadlock_betting_funds WHERE guild_id=?1",
-                [guild_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
     }
     /// Setup is one transaction: funding, participant blinds, opted-in
     /// investments, then opted-in spectator liquidity. No public bet can see
@@ -571,7 +560,6 @@ impl DeadlockBettingRepository {
                     *id,
                     *gross,
                     "deadlock_payout",
-                    now,
                 )?;
             }
             for (kind, amount) in [
@@ -580,7 +568,7 @@ impl DeadlockBettingRepository {
                 ("low_priority_tax", low_priority),
             ] {
                 if amount > 0 {
-                    wallet_delta(&tx, &current.market_id, guild_id, *id, -amount, kind, now)?;
+                    wallet_delta(&tx, &current.market_id, guild_id, *id, -amount, kind)?;
                     receipt(
                         &tx,
                         &current.market_id,
@@ -644,13 +632,11 @@ impl DeadlockBettingRepository {
         let collected = i64::try_from((i128::from(funded_pool) - paid).max(0) + withheld)
             .map_err(|_| invalid("Nonprofit proceeds overflow"))?;
         if collected > 0 {
-            tx.execute(
-                "INSERT OR REPLACE INTO economy_ledger_context(id,source,related_type,related_id,reason)
-                 VALUES (1,'deadlock_settlement','deadlock_market',?1,'unpaid pool and wager deductions')",
-                [&current.market_id],
-            )?;
-            cama_db_core::credit_nonprofit(&tx, guild_id, collected)?;
-            tx.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
+            LedgerContext::new("deadlock_settlement", "unpaid pool and wager deductions")
+                .related("deadlock_market", &current.market_id)
+                .set(&tx)?;
+            balances::credit_nonprofit(&tx, guild_id, collected)?;
+            ledger::clear(&tx)?;
         }
         receipt(
             &tx,
@@ -713,7 +699,6 @@ impl DeadlockBettingRepository {
                 *id,
                 *amount,
                 "deadlock_refund",
-                now,
             )?;
         }
         fund_credit(&tx, guild_id, current.seed)?;
@@ -914,7 +899,6 @@ impl DeadlockBettingRepository {
             discord_id,
             -amount,
             "deadlock_seed_contribution",
-            now,
         )?;
         fund_credit(&tx, guild_id, amount)?;
         tx.execute("INSERT INTO deadlock_economic_receipts(receipt_id,market_id,guild_id,discord_id,kind,amount,created_at) VALUES(?1,?1,?2,?3,'seed_contribution',?4,?5)",params![key,guild_id,discord_id,amount,now])?;
@@ -953,13 +937,7 @@ fn participant_side(market: &DeadlockMarket, id: i64) -> Option<i64> {
     }
 }
 fn balance(connection: &Connection, guild: i64, id: i64) -> Result<i64> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players WHERE guild_id=?1 AND discord_id=?2",
-            params![guild, id],
-            |r| r.get(0),
-        )
-        .optional()?
+    balances::player_balance(connection, id, guild)?
         .ok_or_else(|| invalid("Player has no wallet in this guild"))
 }
 fn market(connection: &Connection, guild: i64, id: i64) -> Result<Option<DeadlockMarket>> {
@@ -1134,7 +1112,6 @@ fn place(
         request.discord_id,
         -stake,
         "deadlock_bet",
-        request.now,
     )?;
     tx.execute("INSERT INTO deadlock_wagers(market_id,guild_id,discord_id,side,amount,leverage,effective_stake,request_key,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![market.market_id,request.guild_id,request.discord_id,request.side,request.amount,request.leverage,stake,request.request_key,kind,request.now])?;
     let wager_id = tx.last_insert_rowid();
@@ -1148,7 +1125,6 @@ fn place(
                 request.discord_id,
                 request.green_mana_bonus,
                 "mana_reward",
-                request.now,
             )?;
             receipt(
                 tx,
@@ -1182,14 +1158,15 @@ fn wallet_delta(
     id: i64,
     delta: i64,
     source: &str,
-    _now: i64,
 ) -> Result<()> {
     let next = balance(tx, guild, id)?
         .checked_add(delta)
         .ok_or_else(|| invalid("Wallet overflow"))?;
-    tx.execute("INSERT OR REPLACE INTO economy_ledger_context(id,source,related_type,related_id,reason) VALUES(1,?1,'deadlock_market',?2,?1)",params![source,market])?;
+    LedgerContext::new(source, source)
+        .related("deadlock_market", market)
+        .set(tx)?;
     tx.execute("UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP WHERE guild_id=?2 AND discord_id=?3",params![next,guild,id])?;
-    tx.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
+    ledger::clear(tx)?;
     Ok(())
 }
 fn fund_credit(tx: &Transaction<'_>, guild: i64, amount: i64) -> Result<()> {
@@ -1531,7 +1508,16 @@ mod tests {
         record(&repo, 1);
         repo.settle_recorded(1, 1, 30).unwrap();
         repo.settle_recorded(1, 1, 31).unwrap();
-        assert_eq!(repo.seed_balance(1).unwrap(), 0);
+        let seed: i64 = repo
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(balance), 0) FROM deadlock_betting_funds WHERE guild_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seed, 0);
         let loans = crate::loan_repository::LoanRepository::new(&repo.path);
         assert_eq!(loans.get_nonprofit_fund(Some(1)).unwrap(), 25);
         assert_eq!(loans.get_nonprofit_fund(Some(2)).unwrap(), 0);

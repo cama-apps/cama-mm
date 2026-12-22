@@ -1,3 +1,4 @@
+use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -8,6 +9,7 @@ use cama_db::prediction_worker_repository::{
 };
 use cama_db::predictions_repository::{NewLevel, PredictionRepository};
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
+use cama_domain::clock::Clock;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -69,8 +71,8 @@ impl FixedClock {
     }
 }
 
-impl PredictionClock for FixedClock {
-    fn now_seconds(&self) -> i64 {
+impl Clock for FixedClock {
+    fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -790,8 +792,8 @@ async fn refresh_trade_summary_is_live_and_not_acknowledged_when_thread_send_fai
     assert_eq!(pings, "<@77>");
     assert!(!text.contains("<@"), "{text}");
     assert_eq!(
-        summary.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([77]))
+        summary.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([77]))
     );
     assert_eq!(fixture.pending_refreshes(), 2);
 }
@@ -885,7 +887,10 @@ async fn digest_resolves_question_players_without_exposing_unknown_ids() {
         value.contains("@Server Nick @Unknown player team make playoffs"),
         "{value}"
     );
-    assert_eq!(sends[0].1.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        sends[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
 }
 
 #[tokio::test]

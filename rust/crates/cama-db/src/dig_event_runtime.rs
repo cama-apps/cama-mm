@@ -10,6 +10,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use thiserror::Error;
@@ -423,14 +426,6 @@ impl DigEventRuntimeRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -471,7 +466,7 @@ impl DigEventRuntimeRepository {
         actor_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<DigPendingEvent>, DigEventRuntimeRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection
             .query_row(
@@ -568,11 +563,7 @@ impl DigEventRuntimeRepository {
               WHERE actor_id=?1 AND guild_id=?2 AND action_type='event'
                 AND json_valid(detail) AND json_extract(detail, '$.event_key')=?3
               ORDER BY id LIMIT 1",
-                params![
-                    key.discord_id,
-                    Self::normalize_guild_id(key.guild_id),
-                    event_key
-                ],
+                params![key.discord_id, normalize_guild_id(key.guild_id), event_key],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?;
@@ -598,7 +589,7 @@ impl DigEventRuntimeRepository {
         requested_choice: &str,
         proposed: JsonValue,
     ) -> Result<Option<JsonValue>, DigEventRuntimeRepositoryError> {
-        let guild_id = Self::normalize_guild_id(key.guild_id);
+        let guild_id = normalize_guild_id(key.guild_id);
         let claim_key = event_effect_claim_key(key.discord_id, event_key);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -671,7 +662,7 @@ impl DigEventRuntimeRepository {
         let connection = self.connection()?;
         Ok(find_splash_action(
             &connection,
-            Self::normalize_guild_id(key.guild_id),
+            normalize_guild_id(key.guild_id),
             key.discord_id,
             "event_modifier",
             &format!("{event_key}:modifier"),
@@ -689,7 +680,7 @@ impl DigEventRuntimeRepository {
                AND NOT EXISTS(SELECT 1 FROM players p JOIN tunnels t USING(guild_id,discord_id)
                               WHERE p.guild_id=?1 AND p.discord_id=?3)",
             params![
-                Self::normalize_guild_id(key.guild_id),
+                normalize_guild_id(key.guild_id),
                 event_effect_claim_key(key.discord_id, event_key),
                 key.discord_id
             ],
@@ -724,90 +715,6 @@ impl DigEventRuntimeRepository {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?)
-    }
-
-    /// Attach the immutable event-result delivery projection to an already
-    /// committed event action. Repeating the same projection is idempotent;
-    /// attempting to replace it is rejected.
-    pub fn attach_event_delivery(
-        &self,
-        action_id: i64,
-        draft: DigEventDeliveryDraft<'_>,
-    ) -> Result<DigEventDeliverySnapshot, DigEventRuntimeRepositoryError> {
-        if draft.source_key.trim().is_empty() {
-            return Err(DigEventRuntimeRepositoryError::EmptyDeliverySourceKey);
-        }
-        let outcome = serde_json::from_str::<JsonValue>(draft.outcome_json)?;
-        if !outcome.is_object() {
-            return Err(DigEventRuntimeRepositoryError::MalformedDelivery);
-        }
-        let outcome_json = outcome.to_string();
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = transaction
-            .query_row(
-                "SELECT actor_id, guild_id, detail
-                   FROM dig_actions
-                  WHERE id=?1 AND actor_id=?2 AND guild_id=?3
-                    AND action_type='event'",
-                params![action_id, draft.discord_id, draft.guild_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((discord_id, guild_id, detail)) = row else {
-            return Err(DigEventRuntimeRepositoryError::MalformedDelivery);
-        };
-        let mut value = detail
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<JsonValue>(raw).ok())
-            .ok_or(DigEventRuntimeRepositoryError::InvalidDetail)?;
-        let object = value
-            .as_object_mut()
-            .ok_or(DigEventRuntimeRepositoryError::InvalidDetail)?;
-        if let Some(existing) = object.get("event_delivery") {
-            let existing = event_delivery_from_value(action_id, existing)?;
-            if existing.discord_id != discord_id
-                || existing.guild_id != guild_id
-                || existing.source_key != draft.source_key
-                || existing.interaction_id != draft.interaction_id
-                || existing.channel_id != draft.channel_id
-                || existing.committed_at != draft.committed_at
-                || existing.outcome_json != outcome_json
-            {
-                return Err(DigEventRuntimeRepositoryError::IdempotencyConflict);
-            }
-            transaction.commit()?;
-            return Ok(existing);
-        }
-        let delivery = event_delivery_json_with_state(
-            DigEventDeliveryDraft {
-                source_key: draft.source_key,
-                discord_id,
-                guild_id,
-                interaction_id: draft.interaction_id,
-                channel_id: draft.channel_id,
-                committed_at: draft.committed_at,
-                outcome_json: &outcome_json,
-            },
-            DigEventDeliveryState::Ready,
-        )?;
-        object.insert("event_delivery".to_owned(), delivery.clone());
-        let changed = transaction.execute(
-            "UPDATE dig_actions SET detail=?1
-              WHERE id=?2 AND actor_id=?3 AND guild_id=?4 AND action_type='event'",
-            params![value.to_string(), action_id, discord_id, guild_id,],
-        )?;
-        if changed != 1 {
-            return Err(DigEventRuntimeRepositoryError::MalformedDelivery);
-        }
-        transaction.commit()?;
-        event_delivery_from_value(action_id, &delivery)
     }
 
     /// Return unresolved event-result deliveries for READY recovery.  Only
@@ -1065,7 +972,7 @@ impl DigEventRuntimeRepository {
         now: i64,
     ) -> Result<DigEventQuestReceipt, DigEventRuntimeRepositoryError> {
         validate_quest_mutation(mutation)?;
-        let guild_id = Self::normalize_guild_id(key.guild_id);
+        let guild_id = normalize_guild_id(key.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = query_quest_snapshot(&transaction, key, now)?;
@@ -1151,7 +1058,7 @@ impl DigEventRuntimeRepository {
         {
             return Err(DigEventRuntimeRepositoryError::InvalidDetail);
         }
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((expires_at, modifier_id)) = transaction
@@ -1241,7 +1148,7 @@ impl DigEventRuntimeRepository {
         if request.gross_jc <= 0 || request.net_jc <= 0 {
             return Err(DigEventRuntimeRepositoryError::InvalidFinaleJc);
         }
-        let guild_id = Self::normalize_guild_id(request.key.guild_id);
+        let guild_id = normalize_guild_id(request.key.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(receipt) = duplicate_finale_receipt(
@@ -1254,8 +1161,9 @@ impl DigEventRuntimeRepository {
             transaction.commit()?;
             return Ok(receipt);
         }
-        let balance_before = query_balance(&transaction, request.key.discord_id, guild_id)?
-            .ok_or(DigEventRuntimeRepositoryError::MissingFinalePlayer)?;
+        let balance_before =
+            balances::player_balance(&transaction, request.key.discord_id, guild_id)?
+                .ok_or(DigEventRuntimeRepositoryError::MissingFinalePlayer)?;
         let balance_after = balance_before
             .checked_add(request.net_jc)
             .ok_or(DigEventRuntimeRepositoryError::ArithmeticOverflow)?;
@@ -1268,18 +1176,17 @@ impl DigEventRuntimeRepository {
             Some(balance_after),
             None,
         )?;
-        set_finale_ledger_context(
-            &transaction,
-            request.key.discord_id,
-            request.quest_id,
-            &detail,
-        )?;
+        LedgerContext::new("dig", "dig quest finale credit")
+            .actor(request.key.discord_id)
+            .related("quest_finale", request.quest_id)
+            .metadata(&detail)
+            .set(&transaction)?;
         transaction.execute(
             "UPDATE players SET jopacoin_balance=?1, updated_at=CURRENT_TIMESTAMP
               WHERE discord_id=?2 AND guild_id=?3",
             params![balance_after, request.key.discord_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         let action_id = insert_splash_action(
             &transaction,
             guild_id,
@@ -1316,11 +1223,7 @@ impl DigEventRuntimeRepository {
               WHERE a.actor_id=?1 AND a.guild_id=?2 AND a.action_type='quest_finale_relic'
                 AND json_valid(a.detail) AND json_extract(a.detail, '$.event_key')=?3
               ORDER BY a.id LIMIT 1",
-                params![
-                    key.discord_id,
-                    Self::normalize_guild_id(key.guild_id),
-                    event_key
-                ],
+                params![key.discord_id, normalize_guild_id(key.guild_id), event_key],
                 |row| {
                     Ok(DigEventFinaleRelicSnapshot {
                         artifact_id: row.get(0)?,
@@ -1343,7 +1246,7 @@ impl DigEventRuntimeRepository {
         if request.artifact_id.trim().is_empty() {
             return Err(DigEventRuntimeRepositoryError::EmptyRewardId);
         }
-        let guild_id = Self::normalize_guild_id(request.key.guild_id);
+        let guild_id = normalize_guild_id(request.key.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(receipt) = duplicate_finale_receipt(
@@ -1426,7 +1329,7 @@ impl DigEventRuntimeRepository {
             curse_after.as_deref(),
             balance_after,
         );
-        let guild_id = Self::normalize_guild_id(request.expected.key.guild_id);
+        let guild_id = normalize_guild_id(request.expected.key.guild_id);
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1485,7 +1388,18 @@ impl DigEventRuntimeRepository {
             .ok_or(DigEventRuntimeRepositoryError::ArithmeticOverflow)?
             .max(0);
         if request.balance_delta != 0 || reserve_credit > 0 {
-            set_ledger_context(&transaction, request, &detail)?;
+            let reason = if request.balance_delta > 0 {
+                "dig event credit"
+            } else if request.balance_delta < 0 {
+                "dig event debit"
+            } else {
+                "dig event balance change"
+            };
+            LedgerContext::new("dig", reason)
+                .actor(request.expected.key.discord_id)
+                .related("event", request.event_id)
+                .metadata(&detail)
+                .set(&transaction)?;
             let changed = transaction.execute(
                 "UPDATE players
                     SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
@@ -1502,8 +1416,8 @@ impl DigEventRuntimeRepository {
                 transaction.rollback()?;
                 return Ok(DigEventSettlementOutcome::Conflict);
             }
-            cama_db_core::credit_nonprofit(&transaction, guild_id, reserve_credit)?;
-            clear_ledger_context(&transaction)?;
+            balances::credit_nonprofit(&transaction, guild_id, reserve_credit)?;
+            ledger::clear(&transaction)?;
         }
 
         let tunnel_changed = transaction.execute(
@@ -1572,7 +1486,7 @@ impl DigEventRuntimeRepository {
         request: DigSplashGrantRequest<'_>,
     ) -> Result<DigSplashVictimReceipt, DigEventRuntimeRepositoryError> {
         validate_splash_common(request.event_key, request.amount, request.detail_json)?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let detail = splash_detail(
             request.detail_json,
             request.event_key,
@@ -1594,7 +1508,7 @@ impl DigEventRuntimeRepository {
             )
             .optional()?
         {
-            let balance = query_balance(&transaction, request.victim_id, guild_id)?;
+            let balance = balances::player_balance(&transaction, request.victim_id, guild_id)?;
             transaction.commit()?;
             return Ok(DigSplashVictimReceipt {
                 amount,
@@ -1604,25 +1518,23 @@ impl DigEventRuntimeRepository {
                 applied_now: false,
             });
         }
-        let balance_before = query_balance(&transaction, request.victim_id, guild_id)?
+        let balance_before = balances::player_balance(&transaction, request.victim_id, guild_id)?
             .ok_or(DigEventRuntimeRepositoryError::MissingSplashVictim)?;
         let balance_after = balance_before
             .checked_add(request.amount)
             .ok_or(DigEventRuntimeRepositoryError::ArithmeticOverflow)?;
-        set_splash_ledger_context(
-            &transaction,
-            request.digger_id,
-            request.event_name,
-            "dig splash victim grant",
-            &detail,
-        )?;
+        LedgerContext::new("dig", "dig splash victim grant")
+            .actor(request.digger_id)
+            .related("splash_victim", request.event_name)
+            .metadata(&detail)
+            .set(&transaction)?;
         transaction.execute(
             "UPDATE players
                 SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
               WHERE discord_id = ?2 AND guild_id = ?3",
             params![balance_after, request.victim_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         let victim_action_id = insert_splash_action(
             &transaction,
             guild_id,
@@ -1663,7 +1575,7 @@ impl DigEventRuntimeRepository {
         guild_id: Option<i64>,
         event_key: &str,
     ) -> Result<Vec<i64>, DigEventRuntimeRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let prefix = format!("{event_key}:splash:");
         let connection = self.connection()?;
         let mut statement = connection.prepare(
@@ -1701,7 +1613,7 @@ impl DigEventRuntimeRepository {
         if !matches!(request.mode, "burn" | "steal") {
             return Err(DigEventRuntimeRepositoryError::InvalidSplashMode);
         }
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let detail = splash_detail(
             request.detail_json,
             request.event_key,
@@ -1826,7 +1738,7 @@ fn validate_event_delivery_draft(
         return Err(DigEventRuntimeRepositoryError::EmptyDeliverySourceKey);
     }
     if draft.discord_id != expected_key.discord_id
-        || draft.guild_id != DigEventRuntimeRepository::normalize_guild_id(expected_key.guild_id)
+        || draft.guild_id != normalize_guild_id(expected_key.guild_id)
     {
         return Err(DigEventRuntimeRepositoryError::IdempotencyConflict);
     }
@@ -2075,23 +1987,6 @@ fn duplicate_finale_receipt(
     }))
 }
 
-fn set_finale_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    quest_id: &str,
-    detail: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id,source,actor_id,related_type,related_id,reason,metadata
-         ) VALUES (1,'dig',?1,'quest_finale',?2,
-                   'dig quest finale credit',?3)",
-        params![actor_id, quest_id, detail],
-    )?;
-    Ok(())
-}
-
 fn splash_detail(
     detail_json: &str,
     event_key: &str,
@@ -2113,21 +2008,6 @@ fn splash_detail(
         detail.insert("gross_jc".to_owned(), JsonValue::from(gross_jc));
     }
     Ok(JsonValue::Object(detail).to_string())
-}
-
-fn query_balance(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0) FROM players
-              WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
 }
 
 fn find_splash_action(
@@ -2177,23 +2057,6 @@ fn insert_splash_action(
         ],
     )?;
     Ok(transaction.last_insert_rowid())
-}
-
-fn set_splash_ledger_context(
-    transaction: &Transaction<'_>,
-    digger_id: i64,
-    event_name: &str,
-    reason: &str,
-    detail: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'dig', ?1, 'splash_victim', ?2, ?3, ?4)",
-        params![digger_id, event_name, reason, detail],
-    )?;
-    Ok(())
 }
 
 fn validate_request(
@@ -2413,7 +2276,7 @@ fn insert_reward(
         return Ok(None);
     };
     let discord_id = request.expected.key.discord_id;
-    let guild_id = DigEventRuntimeRepository::normalize_guild_id(request.expected.key.guild_id);
+    let guild_id = normalize_guild_id(request.expected.key.guild_id);
     match reward {
         DigEventReward::Gear {
             item_id,
@@ -2482,7 +2345,7 @@ fn query_actor_snapshot(
     key: DigEventActorKey,
     reward_plan: DigEventRewardQueryPlan,
 ) -> Result<Option<DigEventActorSnapshot>, rusqlite::Error> {
-    let guild_id = DigEventRuntimeRepository::normalize_guild_id(key.guild_id);
+    let guild_id = normalize_guild_id(key.guild_id);
     let inventory_count_projection = if reward_plan.inventory_count {
         "(SELECT COUNT(*) FROM dig_inventory AS i
                       WHERE i.discord_id = t.discord_id AND i.guild_id = t.guild_id)"
@@ -2597,7 +2460,7 @@ fn query_reward_snapshot(
     key: DigEventActorKey,
     plan: DigEventRewardQueryPlan,
 ) -> Result<DigEventRewardSnapshot, rusqlite::Error> {
-    let guild_id = DigEventRuntimeRepository::normalize_guild_id(key.guild_id);
+    let guild_id = normalize_guild_id(key.guild_id);
     let inventory_count = if plan.inventory_count {
         let count = connection.query_row(
             "SELECT COUNT(*) FROM dig_inventory
@@ -2694,7 +2557,7 @@ fn query_quest_snapshot(
     key: DigEventActorKey,
     now: i64,
 ) -> Result<DigEventQuestSnapshot, rusqlite::Error> {
-    let guild_id = DigEventRuntimeRepository::normalize_guild_id(key.guild_id);
+    let guild_id = normalize_guild_id(key.guild_id);
     let state = connection
         .query_row(
             "SELECT active_quest_id, active_quest_step, completed_quests
@@ -2776,38 +2639,6 @@ fn query_owned_ids(
     let mut statement = connection.prepare(sql)?;
     let rows = statement.query_map(params![discord_id, guild_id], |row| row.get(0))?;
     rows.collect()
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    request: AtomicDigEventSettlement<'_>,
-    detail: &str,
-) -> Result<(), rusqlite::Error> {
-    let reason = if request.balance_delta > 0 {
-        "dig event credit"
-    } else if request.balance_delta < 0 {
-        "dig event debit"
-    } else {
-        "dig event balance change"
-    };
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'dig', ?1, 'event', ?2, ?3, ?4)",
-        params![
-            request.expected.key.discord_id,
-            request.event_id,
-            reason,
-            detail,
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 fn tunnel_exists(

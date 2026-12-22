@@ -50,8 +50,8 @@ impl FakeClock {
     }
 }
 
-impl OpenDotaPlayerClock for FakeClock {
-    fn now_seconds(&self) -> i64 {
+impl Clock for FakeClock {
+    fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -144,7 +144,6 @@ impl Default for FakeApi {
             state: Arc::new(Mutex::new(FakeApiState {
                 identity: Some(PlayerIdentity {
                     persona_name: Some("TestPlayer".to_owned()),
-                    avatar: None,
                     rank_tier: Some(55),
                     mmr_estimate: Some(4_500),
                 }),
@@ -265,19 +264,18 @@ impl OpenDotaPlayerApiPort for FakeApi {
     }
 }
 
-type TestService = OpenDotaPlayerService<FakePlayer, FakeApi, FakeClock, RecordedHeroCatalog>;
+type TestService = OpenDotaPlayerService<FakePlayer, FakeApi, FakeClock>;
 
 fn service(player: FakePlayer, api: FakeApi, clock: FakeClock) -> TestService {
     OpenDotaPlayerService::new(player, api, clock, catalog())
 }
 
-fn catalog() -> RecordedHeroCatalog {
-    RecordedHeroCatalog::new(BTreeMap::from([
+fn catalog() -> BTreeMap<i64, HeroMetadata> {
+    BTreeMap::from([
         (
             1,
             HeroMetadata {
                 name: "Anti-Mage".to_owned(),
-                attribute: HeroAttribute::Agility,
                 role_weights: BTreeMap::from([
                     ("Carry".to_owned(), 3.0),
                     ("Escape".to_owned(), 3.0),
@@ -289,7 +287,6 @@ fn catalog() -> RecordedHeroCatalog {
             2,
             HeroMetadata {
                 name: "Axe".to_owned(),
-                attribute: HeroAttribute::Strength,
                 role_weights: BTreeMap::new(),
             },
         ),
@@ -297,7 +294,6 @@ fn catalog() -> RecordedHeroCatalog {
             3,
             HeroMetadata {
                 name: "Bane".to_owned(),
-                attribute: HeroAttribute::Intelligence,
                 role_weights: BTreeMap::new(),
             },
         ),
@@ -305,7 +301,6 @@ fn catalog() -> RecordedHeroCatalog {
             5,
             HeroMetadata {
                 name: "Crystal Maiden".to_owned(),
-                attribute: HeroAttribute::Intelligence,
                 role_weights: BTreeMap::from([
                     ("Support".to_owned(), 3.0),
                     ("Disabler".to_owned(), 2.0),
@@ -317,7 +312,6 @@ fn catalog() -> RecordedHeroCatalog {
             14,
             HeroMetadata {
                 name: "Pudge".to_owned(),
-                attribute: HeroAttribute::Strength,
                 role_weights: BTreeMap::new(),
             },
         ),
@@ -325,11 +319,10 @@ fn catalog() -> RecordedHeroCatalog {
             138,
             HeroMetadata {
                 name: "Muerta".to_owned(),
-                attribute: HeroAttribute::Universal,
                 role_weights: BTreeMap::new(),
             },
         ),
-    ]))
+    ])
 }
 
 fn match_row(
@@ -352,133 +345,70 @@ fn match_row(
     }
 }
 
-fn profile_request(steam_id: Option<SteamId>) -> ProfileRequest {
-    ProfileRequest {
-        steam_id,
-        ..ProfileRequest::new(USER)
+impl TestService {
+    /// The profile half of the Dota tab, given one already fetched match.
+    fn profile(&self, steam_id: SteamId) -> Arc<PlayerProfile> {
+        let matches = MatchPromise::default();
+        matches
+            .complete(vec![match_row(1, Some(1), 0, true)])
+            .expect("match sample");
+        self.player_profile(USER, steam_id, &matches)
+            .expect("profile lookup")
+            .expect("profile")
     }
 }
 
 #[test]
-fn test_get_player_profile_no_steam_id() {
-    let service = service(
-        FakePlayer::new(None),
-        FakeApi::default(),
-        FakeClock::new(1_000),
-    );
-    assert_eq!(
-        service
-            .get_player_profile(ProfileRequest::new(USER))
-            .expect("profile"),
-        None
-    );
-}
-
-#[test]
-fn test_get_player_profile_cached() {
-    let api = FakeApi::default();
-    let service = service(
-        FakePlayer::new(Some(STEAM)),
-        api.clone(),
-        FakeClock::new(1_000),
-    );
-    let first = service
-        .get_player_profile(ProfileRequest::new(USER))
-        .expect("first")
-        .expect("profile");
-    api.set_wins(999);
-    let second = service
-        .get_player_profile(ProfileRequest::new(USER))
-        .expect("cached")
-        .expect("profile");
-    assert!(Arc::ptr_eq(&first, &second));
-    assert_eq!(second.steam_id, STEAM);
-    assert_eq!(second.wins, 100);
-    assert_eq!(api.component_calls(), 1);
-}
-
-#[test]
-fn test_get_player_profile_cache_expired() {
-    let api = FakeApi::default();
-    let clock = FakeClock::new(1_000);
-    let service = service(FakePlayer::new(Some(STEAM)), api.clone(), clock.clone());
-    service
-        .get_player_profile(ProfileRequest::new(USER))
-        .expect("prime cache");
-    api.set_wins(150);
-    clock.set(1_000 + CACHE_TTL_SECONDS + 100);
-    let refreshed = service
-        .get_player_profile(ProfileRequest::new(USER))
-        .expect("refresh")
-        .expect("profile");
-    assert_eq!(refreshed.wins, 150);
-    assert_eq!(api.component_calls(), 2);
-}
-
-#[test]
-fn test_get_player_profile_force_refresh() {
-    let api = FakeApi::default();
-    let service = service(
-        FakePlayer::new(Some(STEAM)),
-        api.clone(),
-        FakeClock::new(1_000),
-    );
-    service
-        .get_player_profile(ProfileRequest::new(USER))
-        .expect("prime cache");
-    api.set_wins(200);
-    let refreshed = service
-        .get_player_profile(ProfileRequest {
-            force_refresh: true,
-            ..ProfileRequest::new(USER)
-        })
-        .expect("refresh")
-        .expect("profile");
-    assert_eq!(refreshed.wins, 200);
-}
-
-#[test]
-fn test_profile_cache_is_not_reused_after_steam_account_changes() {
+fn a_player_without_a_steam_account_gets_an_empty_tab() {
     let api = FakeApi::default();
     let service = service(FakePlayer::new(None), api.clone(), FakeClock::new(1_000));
-    let first = service
-        .get_player_profile(profile_request(Some(SteamId(111))))
-        .expect("first")
-        .expect("profile");
-    api.set_wins(20);
-    let second = service
-        .get_player_profile(profile_request(Some(SteamId(222))))
-        .expect("second")
-        .expect("profile");
-    assert_eq!(first.steam_id, SteamId(111));
-    assert_eq!(second.steam_id, SteamId(222));
-    assert_eq!(second.wins, 20);
+    let tab = service.get_dota_tab_stats(USER, 50, None).expect("tab");
+    assert_eq!(*tab, DotaTabStats::default());
+    assert_eq!(api.component_calls(), 0);
+}
+
+#[test]
+fn a_profile_is_cached_for_an_hour() {
+    let api = FakeApi::default();
+    let clock = FakeClock::new(1_000);
+    let service = service(FakePlayer::new(None), api.clone(), clock.clone());
+    let first = service.profile(STEAM);
+    api.set_wins(150);
+    let cached = service.profile(STEAM);
+    assert!(Arc::ptr_eq(&first, &cached));
+    assert_eq!((cached.steam_id, cached.wins), (STEAM, 100));
+    assert_eq!(api.component_calls(), 1);
+    clock.set(1_000 + CACHE_TTL_SECONDS);
+    assert_eq!(service.profile(STEAM).wins, 150);
     assert_eq!(api.component_calls(), 2);
 }
 
 #[test]
-fn test_concurrent_profile_cache_misses_share_one_refresh() {
+fn a_profile_is_not_reused_after_the_steam_account_changes() {
+    let api = FakeApi::default();
+    let service = service(FakePlayer::new(None), api.clone(), FakeClock::new(1_000));
+    assert_eq!(service.profile(SteamId(111)).steam_id, SteamId(111));
+    api.set_wins(20);
+    let second = service.profile(SteamId(222));
+    assert_eq!((second.steam_id, second.wins), (SteamId(222), 20));
+    assert_eq!(api.component_calls(), 2);
+}
+
+#[test]
+fn concurrent_profile_misses_share_one_refresh() {
     let (api, gate) = FakeApi::default().with_identity_gate();
     let service = Arc::new(service(
         FakePlayer::new(None),
         api.clone(),
         FakeClock::new(1_000),
     ));
-    let leader_service = Arc::clone(&service);
-    let leader = thread::spawn(move || {
-        leader_service
-            .get_player_profile(profile_request(Some(STEAM)))
-            .expect("leader")
-            .expect("profile")
-    });
+    let spawn = || {
+        let service = Arc::clone(&service);
+        thread::spawn(move || service.profile(STEAM))
+    };
+    let leader = spawn();
     gate.wait_started();
-    let follower_service = Arc::clone(&service);
-    let follower = thread::spawn(move || {
-        follower_service
-            .get_player_profile(profile_request(Some(STEAM)))
-            .expect("follower")
-            .expect("profile")
-    });
+    let follower = spawn();
     thread::sleep(Duration::from_millis(10));
     gate.release();
     let leader = leader.join().expect("leader thread");
@@ -488,21 +418,14 @@ fn test_concurrent_profile_cache_misses_share_one_refresh() {
 }
 
 #[test]
-fn test_profile_components_are_fetched_in_parallel_and_reuse_match_sample() {
+fn profile_parts_are_fetched_in_parallel_and_reuse_the_match_sample() {
     let (api, probe) = FakeApi::default().with_probe(4);
     let service = service(FakePlayer::new(None), api.clone(), FakeClock::new(1_000));
-    let recent = vec![match_row(1, Some(1), 0, true)];
-    let profile = service
-        .get_player_profile(ProfileRequest {
-            recent_matches: Some(recent),
-            ..profile_request(Some(STEAM))
-        })
-        .expect("profile")
-        .expect("profile data");
+    let profile = service.profile(STEAM);
     assert_eq!(probe.max_active(), 4);
     assert_eq!(api.projected_calls(), 0);
     assert_eq!(profile.recent_matches[0].match_id, Some(ValveMatchId(77)));
-    assert_eq!(profile.last_match_id, Some(ValveMatchId(77)));
+    assert_eq!(profile.recent_matches[0].hero_name, "Anti-Mage");
 }
 
 #[test]
@@ -523,76 +446,6 @@ fn test_did_win_radiant() {
 fn test_did_win_dire() {
     assert!(did_win(&match_row(1, None, 128, false)));
     assert!(!did_win(&match_row(1, None, 128, true)));
-}
-
-#[test]
-fn test_format_profile_embed_no_profile() {
-    let service = service(
-        FakePlayer::new(None),
-        FakeApi::default(),
-        FakeClock::new(1_000),
-    );
-    assert_eq!(
-        service
-            .format_profile_embed(USER, "TestUser")
-            .expect("embed"),
-        None
-    );
-}
-
-#[test]
-fn test_format_profile_embed_success() {
-    let service = service(
-        FakePlayer::new(Some(STEAM)),
-        FakeApi::default(),
-        FakeClock::new(1_000),
-    );
-    let embed = service
-        .format_profile_embed(USER, "TestUser")
-        .expect("embed")
-        .expect("embed plan");
-    assert_eq!(embed.title, "Profile: TestUser");
-    assert!(embed.fields.len() >= 4);
-    assert_eq!(embed.last_match_id, Some(ValveMatchId(77)));
-}
-
-#[test]
-fn test_calc_attribute_distribution_empty() {
-    let service = service(
-        FakePlayer::new(None),
-        FakeApi::default(),
-        FakeClock::new(1_000),
-    );
-    assert_eq!(
-        service.calculate_attribute_distribution(&[]),
-        BTreeMap::from([
-            ("agi".to_owned(), 0.0),
-            ("all".to_owned(), 0.0),
-            ("int".to_owned(), 0.0),
-            ("str".to_owned(), 0.0),
-        ])
-    );
-}
-
-#[test]
-fn test_calc_attribute_distribution_with_data() {
-    let service = service(
-        FakePlayer::new(None),
-        FakeApi::default(),
-        FakeClock::new(1_000),
-    );
-    let matches = [
-        match_row(1, None, 0, true),
-        match_row(1, None, 0, true),
-        match_row(2, None, 0, true),
-        match_row(3, None, 0, true),
-        match_row(138, None, 0, true),
-    ];
-    let result = service.calculate_attribute_distribution(&matches);
-    assert_eq!(result["agi"], 40.0);
-    assert_eq!(result["str"], 20.0);
-    assert_eq!(result["int"], 20.0);
-    assert_eq!(result["all"], 20.0);
 }
 
 #[test]
@@ -638,70 +491,7 @@ fn test_calc_lane_distribution_with_roaming() {
 }
 
 #[test]
-fn test_dotabase_role_weights_use_bundled_hero_data() {
-    // Recorded from the immutable Dotabase hero-ID catalog. Only the two role
-    // rows pinned by the canonical test need full role payloads here; the
-    // runtime catalog remains a port rather than a dependency on that package.
-    let mut rows = (1..=114)
-        .filter(|id| !matches!(id, 1 | 5 | 24))
-        .map(|id| RecordedHeroRow {
-            id,
-            name: "Recorded Hero",
-            primary_attribute: "universal",
-            roles: "",
-            role_levels: "",
-        })
-        .collect::<Vec<_>>();
-    rows.extend([
-        RecordedHeroRow {
-            id: 1,
-            name: "Anti-Mage",
-            primary_attribute: "agility",
-            roles: "Carry|Escape|Nuker",
-            role_levels: "3|3|1",
-        },
-        RecordedHeroRow {
-            id: 5,
-            name: "Crystal Maiden",
-            primary_attribute: "intelligence",
-            roles: "Support|Disabler|Nuker",
-            role_levels: "3|2|2",
-        },
-    ]);
-    let catalog = RecordedHeroCatalog::from_rows(&rows)
-        .heroes()
-        .expect("recorded bundled catalog");
-    assert!(catalog.len() > 100);
-    assert_eq!(
-        catalog[&1].role_weights,
-        BTreeMap::from([
-            ("Carry".to_owned(), 3.0),
-            ("Escape".to_owned(), 3.0),
-            ("Nuker".to_owned(), 1.0),
-        ])
-    );
-    assert_eq!(
-        catalog[&5].role_weights,
-        BTreeMap::from([
-            ("Support".to_owned(), 3.0),
-            ("Disabler".to_owned(), 2.0),
-            ("Nuker".to_owned(), 2.0),
-        ])
-    );
-}
-
-#[test]
-fn test_get_full_stats_no_steam_id() {
-    let service = service(
-        FakePlayer::new(None),
-        FakeApi::default(),
-        FakeClock::new(1_000),
-    );
-    assert_eq!(service.get_full_stats(USER, 100).expect("stats"), None);
-}
-
-#[test]
-fn test_get_full_stats_success() {
+fn full_stats_combine_the_account_record_with_the_match_sample() {
     let api = FakeApi::default();
     api.set_wins(500);
     {
@@ -713,14 +503,11 @@ fn test_get_full_stats_success() {
         ];
     }
     let service = service(FakePlayer::new(Some(STEAM)), api, FakeClock::new(1_000));
-    let result = service
-        .get_full_stats(USER, 100)
-        .expect("stats")
-        .expect("full stats");
+    let tab = service.get_dota_tab_stats(USER, 100, None).expect("tab");
+    let result = tab.full_stats.as_ref().expect("full stats");
     assert_eq!(result.steam_id, STEAM);
     assert_eq!(result.total_wins, 500);
     assert_eq!(result.total_losses, 400);
-    assert_eq!(result.attribute_distribution["str"], 50.0);
     assert_eq!(result.lane_distribution["Safe Lane"], 50.0);
     assert_eq!(result.lane_parsed_count, 2);
     assert_eq!(result.top_heroes.len(), 1);
@@ -735,12 +522,11 @@ fn test_get_dota_tab_stats_reuses_matches_for_roles_and_lanes() {
         match_row(1, Some(1), 0, false),
         match_row(5, Some(2), 128, false),
     ]);
-    let custom_catalog = RecordedHeroCatalog::new(BTreeMap::from([
+    let custom_catalog = BTreeMap::from([
         (
             1,
             HeroMetadata {
                 name: "Anti-Mage".to_owned(),
-                attribute: HeroAttribute::Agility,
                 role_weights: BTreeMap::from([
                     ("Carry".to_owned(), 3.0),
                     ("Escape".to_owned(), 1.0),
@@ -751,11 +537,10 @@ fn test_get_dota_tab_stats_reuses_matches_for_roles_and_lanes() {
             5,
             HeroMetadata {
                 name: "Crystal Maiden".to_owned(),
-                attribute: HeroAttribute::Intelligence,
                 role_weights: BTreeMap::from([("Support".to_owned(), 2.0)]),
             },
         ),
-    ]));
+    ]);
     let service = OpenDotaPlayerService::new(
         player.clone(),
         api.clone(),
@@ -824,41 +609,6 @@ fn test_get_dota_tab_stats_caches_complete_result() {
 }
 
 #[test]
-fn test_hero_attributes_use_bundled_data_without_http() {
-    let rows = [
-        RecordedHeroRow {
-            id: 1,
-            name: "Anti-Mage",
-            primary_attribute: "agility",
-            roles: "Carry",
-            role_levels: "3",
-        },
-        RecordedHeroRow {
-            id: 2,
-            name: "Universal Fixture",
-            primary_attribute: "universal",
-            roles: "Support",
-            role_levels: "1",
-        },
-    ];
-    let api = FakeApi::default();
-    let service = OpenDotaPlayerService::new(
-        FakePlayer::new(None),
-        api.clone(),
-        FakeClock::new(1_000),
-        RecordedHeroCatalog::from_rows(&rows),
-    );
-    let result = service.calculate_attribute_distribution(&[
-        match_row(1, None, 0, true),
-        match_row(2, None, 0, true),
-    ]);
-    assert_eq!(result["agi"], 50.0);
-    assert_eq!(result["all"], 50.0);
-    assert_eq!(api.component_calls(), 0);
-    assert_eq!(api.projected_calls(), 0);
-}
-
-#[test]
 fn test_get_dota_tab_stats_preserves_roles_when_profile_is_unavailable() {
     let player = FakePlayer::new(Some(STEAM));
     let api = FakeApi::default();
@@ -867,14 +617,13 @@ fn test_get_dota_tab_stats_preserves_roles_when_profile_is_unavailable() {
         match_row(5, Some(1), 0, true),
         match_row(5, Some(2), 0, true),
     ]);
-    let custom_catalog = RecordedHeroCatalog::new(BTreeMap::from([(
+    let custom_catalog = BTreeMap::from([(
         5,
         HeroMetadata {
             name: "Crystal Maiden".to_owned(),
-            attribute: HeroAttribute::Intelligence,
             role_weights: BTreeMap::from([("Support".to_owned(), 3.0), ("Nuker".to_owned(), 1.0)]),
         },
-    )]));
+    )]);
     let service = OpenDotaPlayerService::new(
         player.clone(),
         api.clone(),

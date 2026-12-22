@@ -8,6 +8,19 @@ use cama_domain::wrapped_distinct::{
 
 use super::*;
 
+const PEOPLE_KINDS: [&str; 4] = ["duo", "cursed_duo", "nemesis", "punching_bag"];
+
+/// `pet_lost` and `cave_in` are the Press F cards.
+const SIDE_GAME_KEYS: [&str; 7] = [
+    "gamba_up",
+    "gamba_down",
+    "dig",
+    "cave_in",
+    "pet",
+    "pet_lost",
+    "mafia",
+];
+
 const TIERS: [Tier; 3] = [Tier::Extreme, Tier::Strong, Tier::Notable];
 
 /// Metrics in the core themes (Combat, Farm, Clutch, Chaos, Heroes), which

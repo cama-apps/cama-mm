@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::rating::cap_glicko_rd;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -98,25 +99,8 @@ impl RegistrationRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
-    }
-
-    pub fn set_roles_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        roles: &[String],
-    ) -> Result<SetRolesOutcome, RegistrationRepositoryError> {
-        self.set_lobby_roles_atomic(discord_id, guild_id, roles, None)
     }
 
     pub fn set_lobby_roles_atomic(
@@ -126,7 +110,7 @@ impl RegistrationRepository {
         roles: &[String],
         lobby: Option<LobbyKind>,
     ) -> Result<SetRolesOutcome, RegistrationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let encoded = encode_roles(roles);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -152,24 +136,6 @@ impl RegistrationRepository {
         Ok(SetRolesOutcome::Updated(roles.to_vec()))
     }
 
-    pub fn get_roles(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Vec<String>>, RegistrationRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT preferred_roles FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map(|row| row.map(|raw| raw.map_or_else(Vec::new, |raw| decode_roles(&raw))))
-            .map_err(Into::into)
-    }
-
     /// Atomically create the guild player row and globally unique primary link.
     pub fn register_player_atomic(
         &self,
@@ -181,7 +147,7 @@ impl RegistrationRepository {
             ));
         }
         validate_steam_id(request.steam_id)?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -284,7 +250,7 @@ impl RegistrationRepository {
         connection
             .query_row(
                 "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |_| Ok(()),
             )
             .optional()
@@ -298,7 +264,7 @@ impl RegistrationRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, RegistrationRepositoryError> {
-        Ok(self.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2 AND (initial_mmr IS NOT NULL OR current_mmr IS NOT NULL OR glicko_rating IS NOT NULL OR os_mu IS NOT NULL))",params![discord_id,Self::normalize_guild_id(guild_id)],|r|r.get(0))?)
+        Ok(self.connection()?.query_row("SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2 AND (initial_mmr IS NOT NULL OR current_mmr IS NOT NULL OR glicko_rating IS NOT NULL OR os_mu IS NOT NULL))",params![discord_id,normalize_guild_id(guild_id)],|r|r.get(0))?)
     }
 
     pub fn player_preferences(
@@ -310,7 +276,7 @@ impl RegistrationRepository {
             .query_row(
                 "SELECT COALESCE(exclusion_count,0)
                  FROM players WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| {
                     Ok(RegistrationPlayerPreferences {
                         exclusion_count: row.get(0)?,
@@ -406,7 +372,7 @@ impl RegistrationRepository {
         timezone: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<Vec<String>>, RegistrationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(previous) = transaction
@@ -446,7 +412,7 @@ impl RegistrationRepository {
             .connection()?
             .query_row(
                 "SELECT timezone FROM players WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()?
@@ -466,7 +432,7 @@ impl RegistrationRepository {
         let updated = self.connection()?.execute(
             "UPDATE players SET dota_play_hours=?1,updated_at=CURRENT_TIMESTAMP
              WHERE discord_id=?2 AND guild_id=?3",
-            params![serialized, discord_id, Self::normalize_guild_id(guild_id)],
+            params![serialized, discord_id, normalize_guild_id(guild_id)],
         )?;
         Ok(updated == 1)
     }
@@ -482,7 +448,7 @@ impl RegistrationRepository {
             .connection()?
             .query_row(
                 "SELECT dota_play_hours FROM players WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()?
@@ -500,7 +466,7 @@ impl RegistrationRepository {
         let mut statement = connection.prepare(
             "SELECT timezone, dota_play_hours FROM players WHERE guild_id=?1 AND discord_id>0",
         )?;
-        let rows = statement.query_map(params![Self::normalize_guild_id(guild_id)], |row| {
+        let rows = statement.query_map(params![normalize_guild_id(guild_id)], |row| {
             let timezone: Option<String> = row.get(0)?;
             let hours_text: Option<String> = row.get(1)?;
             Ok((timezone, hours_text))
@@ -592,10 +558,6 @@ fn validate_steam_id(steam_id: i64) -> Result<(), RegistrationRepositoryError> {
 // from `core_repositories`' codec for the same column.
 fn encode_roles(roles: &[String]) -> String {
     serde_json::to_string(roles).unwrap_or_else(|_| "[]".to_owned())
-}
-
-fn decode_roles(raw: &str) -> Vec<String> {
-    serde_json::from_str(raw).unwrap_or_default()
 }
 
 #[cfg(test)]

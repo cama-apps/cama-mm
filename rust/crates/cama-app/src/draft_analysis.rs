@@ -7,9 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cama_db::match_draft::{MatchDraftAnalysis, MatchDraftRepository};
 use cama_domain::draft_analysis::draft_winner;
 
-use crate::dedicated_lobby_channel::UserId;
 use crate::draft_analysis_http::{BatruDraftClient, HeroDraft};
 use crate::match_discovery::{OpenDotaMatchDetails, SteamId};
+use cama_domain::guild::UserId;
 
 pub trait DraftPredictionPort: Send + Sync {
     fn predict(&self, draft: &HeroDraft) -> Result<i64, String>;
@@ -275,8 +275,10 @@ mod tests {
                 result: Mutex::new(Ok(6_166)),
             });
             let service = DraftAnalysisService::new(repo.clone(), predictor.clone());
-            let mut details =
-                OpenDotaMatchDetails::roster(ValveMatchId(100), (1001..=1010).map(SteamId));
+            let mut details = crate::match_discovery::tests::roster(
+                ValveMatchId(100),
+                (1001..=1010).map(SteamId),
+            );
             for (index, player) in details.players.iter_mut().enumerate() {
                 player.stats.hero_id = i64::try_from(index + 1).unwrap();
             }

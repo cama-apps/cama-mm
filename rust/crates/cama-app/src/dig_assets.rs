@@ -12,8 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-#[path = "dig_assets/authored_asset_manifest.rs"]
-pub mod authored_asset_manifest;
+use crate::dig_bosses::{boss_by_id, pinnacle_by_id};
 
 /// Discord's per-file limit used by the Python dig asset loader.
 pub const MAX_FILE_SIZE: usize = 8 * 1024 * 1024;
@@ -22,8 +21,6 @@ pub const PHASE_THREE_LIMIT: usize = 750 * 1024;
 pub const SCENE_SIZE: (u32, u32) = (320, 180);
 pub const LAYER_THUMBNAIL_SIZE: (u32, u32) = (128, 128);
 pub const PINNACLE_SIZE: (u32, u32) = (512, 288);
-#[cfg(test)]
-pub const EVENT_ASSET_SIZE: (u32, u32) = (1024, 576);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MediaFormat {
@@ -360,6 +357,15 @@ pub const LAYER_PALETTES: [LayerPalette; 8] = [
     },
 ];
 
+/// The palette of the named layer, or the first layer's for an unknown name.
+#[must_use]
+pub fn layer_palette(layer_name: &str) -> &'static LayerPalette {
+    LAYER_PALETTES
+        .iter()
+        .find(|palette| palette.name == layer_name)
+        .unwrap_or(&LAYER_PALETTES[0])
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PinnacleTheme {
     pub boss_id: &'static str,
@@ -440,41 +446,6 @@ pub const EVENT_SCENE_IDS: [&str; 27] = [
     "the_eye_opens",
 ];
 
-#[cfg(test)]
-pub const ROGUELIKE_EVENT_ASSET_IDS: [&str; 18] = [
-    "collapsed_armory",
-    "dead_prospectors_pack",
-    "spore_debt",
-    "clockwork_toll",
-    "collectors_roots",
-    "hungry_beacon",
-    "abandoned_forge",
-    "salted_threshold",
-    "frayed_lifeline",
-    "quartermaster_s_niche",
-    "collapsed_armory_cache",
-    "relic_bearing_strata",
-    "prospector_s_last_pack",
-    "song_below_stone",
-    "first_descent_cartography",
-    "surveyors_cairn",
-    "ruinwager_vault",
-    "red_thread_shrine",
-];
-
-#[cfg(test)]
-pub const PRESSURE_EVENT_ASSET_IDS: [&str; 3] = [
-    "second_life_ledger",
-    "twin_scar_altar",
-    "ember_clearinghouse",
-];
-
-#[cfg(test)]
-pub const NEW_PRESTIGE_TWO_BOSS_IDS: [&str; 3] =
-    ["cairn_general", "brass_croupier", "saltveil_commodore"];
-#[cfg(test)]
-pub const NEW_PINNACLE_BOSS_IDS: [&str; 3] = ["bastion_below", "pale_surveyor", "lantern_engine"];
-
 #[must_use]
 pub fn has_event_scene(event_id: &str) -> bool {
     EVENT_SCENE_IDS.contains(&event_id)
@@ -495,75 +466,16 @@ pub fn layer_slug(layer_name: &str) -> Option<&'static str> {
     }
 }
 
+/// The file-name stem of a boss's art. Three bosses keep a shorter name.
 #[must_use]
 pub fn boss_slug(boss_id: &str) -> Option<&'static str> {
     match boss_id {
-        "grothak" => Some("grothak"),
-        "crystalia" => Some("crystalia"),
         "magmus_rex" => Some("magmus"),
-        "void_warden" => Some("void_warden"),
         "sporeling_sovereign" => Some("sporeling"),
-        "chronofrost" => Some("chronofrost"),
         "nameless_depth" => Some("nameless"),
-        "last_conductor" => Some("last_conductor"),
-        "neon_bailiff" => Some("neon_bailiff"),
-        "hollow_cantor" => Some("hollow_cantor"),
-        "pudge" | "ogre_magi" | "crystal_maiden" | "tusk" | "lina" | "doom" | "spectre"
-        | "void_spirit" | "treant_protector" | "broodmother" | "faceless_void" | "weaver"
-        | "oracle" | "terrorblade" | "aegis_warden" | "cairn_general" | "heartspire"
-        | "brass_croupier" | "emberwright" | "saltveil_commodore" | "xalatath" | "lilith"
-        | "underlord" | "blightcoil" | "rimebound_king" | "spineback" | "forgotten_king"
-        | "hollowforged" | "first_digger" | "bastion_below" | "pale_surveyor"
-        | "lantern_engine" => Some(match boss_id {
-            "pudge" => "pudge",
-            "ogre_magi" => "ogre_magi",
-            "crystal_maiden" => "crystal_maiden",
-            "tusk" => "tusk",
-            "lina" => "lina",
-            "doom" => "doom",
-            "spectre" => "spectre",
-            "void_spirit" => "void_spirit",
-            "treant_protector" => "treant_protector",
-            "broodmother" => "broodmother",
-            "faceless_void" => "faceless_void",
-            "weaver" => "weaver",
-            "oracle" => "oracle",
-            "terrorblade" => "terrorblade",
-            "aegis_warden" => "aegis_warden",
-            "cairn_general" => "cairn_general",
-            "heartspire" => "heartspire",
-            "brass_croupier" => "brass_croupier",
-            "emberwright" => "emberwright",
-            "saltveil_commodore" => "saltveil_commodore",
-            "xalatath" => "xalatath",
-            "lilith" => "lilith",
-            "underlord" => "underlord",
-            "blightcoil" => "blightcoil",
-            "rimebound_king" => "rimebound_king",
-            "spineback" => "spineback",
-            "forgotten_king" => "forgotten_king",
-            "hollowforged" => "hollowforged",
-            "first_digger" => "first_digger",
-            "bastion_below" => "bastion_below",
-            "pale_surveyor" => "pale_surveyor",
-            "lantern_engine" => "lantern_engine",
-            _ => unreachable!("outer boss-id match guarantees this arm"),
-        }),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub const fn legacy_boss_id(depth: i32) -> Option<&'static str> {
-    match depth {
-        25 => Some("grothak"),
-        50 => Some("crystalia"),
-        75 => Some("magmus_rex"),
-        100 => Some("void_warden"),
-        150 => Some("sporeling_sovereign"),
-        200 => Some("chronofrost"),
-        275 => Some("nameless_depth"),
-        _ => None,
+        _ => boss_by_id(boss_id)
+            .map(|boss| boss.boss_id)
+            .or_else(|| pinnacle_by_id(boss_id).map(|boss| boss.boss_id)),
     }
 }
 
@@ -581,21 +493,6 @@ impl BossScene {
             Self::Encounter => "encounter",
             Self::Victory => "victory",
             Self::Defeat => "defeat",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BossIdentity<'a> {
-    Id(&'a str),
-    LegacyDepth(i32),
-}
-
-impl<'a> BossIdentity<'a> {
-    fn boss_id(self) -> Option<&'a str> {
-        match self {
-            Self::Id(value) => Some(value),
-            Self::LegacyDepth(depth) => legacy_boss_id(depth),
         }
     }
 }
@@ -823,11 +720,10 @@ impl DigAssetService {
     #[must_use]
     pub fn get_boss_art(
         &self,
-        identity: BossIdentity<'_>,
+        boss_id: &str,
         scene: BossScene,
         layer_name: &str,
     ) -> Option<Attachment> {
-        let boss_id = identity.boss_id()?;
         let slug = boss_slug(boss_id)?;
         let base_name = format!("{slug}_{}", scene.as_str());
         if let Some(asset) = self.find_asset(Path::new("bosses"), &base_name)
@@ -890,7 +786,7 @@ impl DigAssetService {
     }
 
     fn static_encounter(&self, boss_id: &str, layer_name: &str) -> Option<Attachment> {
-        self.get_boss_art(BossIdentity::Id(boss_id), BossScene::Encounter, layer_name)
+        self.get_boss_art(boss_id, BossScene::Encounter, layer_name)
     }
 
     #[must_use]
@@ -1010,22 +906,6 @@ impl DigAssetService {
             state.inflight.len(),
         )
     }
-}
-
-/// Audit that every application boss definition has an asset slug.
-#[cfg(any(test, feature = "test-support"))]
-#[must_use]
-pub fn boss_ids_missing_asset_slugs() -> std::collections::BTreeSet<&'static str> {
-    crate::dig_bosses::BOSSES
-        .iter()
-        .map(|boss| boss.boss_id)
-        .chain(
-            crate::dig_bosses::PINNACLE_BOSSES
-                .iter()
-                .map(|boss| boss.boss_id),
-        )
-        .filter(|boss_id| boss_slug(boss_id).is_none())
-        .collect()
 }
 
 #[cfg(test)]

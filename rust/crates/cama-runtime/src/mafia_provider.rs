@@ -5,9 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::application_config::ApplicationConfig;
+use crate::blocking::blocking;
 use crate::discord_transport::{
     DiscordMessage, DiscordTransport, GuildPlayerNameDirectory, cached_guild_player_names,
     resolve_guild_player_names,
@@ -24,11 +25,12 @@ use crate::registration::{
     InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
     RegistrationProvider, RegistryBuilder,
 };
+use crate::replies::{followup_ephemeral, respond, respond_ephemeral};
 use crate::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 use async_trait::async_trait;
 use cama_app::mafia_flavor::MafiaFlavorService;
 use cama_app::mafia_service::{compute_payouts, role_counts};
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::mafia_repository::{
@@ -37,8 +39,10 @@ use cama_db::mafia_repository::{
     MafiaWinner, ThreadIds,
 };
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
 use cama_domain::game_date::{game_date_for_timestamp, get_game_date, weekday_of_game_date};
+use cama_domain::permissions::manages_guild;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -56,8 +60,6 @@ const TWIST_PROBABILITY: f64 = 0.30;
 const ENTRY_FEE: i64 = 8;
 const MVP_BONUS: i64 = 20;
 const MAX_PAYOUT: i64 = 50;
-const ADMINISTRATOR: u64 = 1 << 3;
-const MANAGE_GUILD: u64 = 1 << 5;
 const REMINDER_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Mafia-specific Discord operations kept outside the command policy.
@@ -228,7 +230,7 @@ impl MafiaRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<std::path::Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn DiscordTransport>,
     ) -> Self {
         let mafia_discord: Arc<dyn MafiaDiscordPort> = Arc::new(DefaultMafiaDiscordPort {
@@ -241,7 +243,7 @@ impl MafiaRegistrationProvider {
     pub fn new_with_mafia_port(
         database_path: impl AsRef<std::path::Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn DiscordTransport>,
         mafia_discord: Arc<dyn MafiaDiscordPort>,
     ) -> Self {
@@ -350,7 +352,7 @@ struct MafiaInteractionHandler {
     players: PlayerRepository,
     database_path: std::path::PathBuf,
     flavor: MafiaFlavorService,
-    vanity_tax: Arc<PersistentVanityTaxService>,
+    vanity_tax: Arc<VanityTaxService>,
     bankruptcy_penalty: BankruptcyPenaltyPolicy,
     vanity_tax_rate: f64,
     low_priority_tax_rate: f64,
@@ -524,9 +526,7 @@ impl InteractionHandler for MafiaInteractionHandler {
             InteractionRequest::Component { custom_id, .. }
                 if custom_id.starts_with(COMPONENT_PREFIX) =>
             {
-                respond_ephemeral(&responder, "This Mafia control is no longer active.")
-                    .await
-                    .map_err(|error| error.to_string().into())
+                respond_ephemeral(&responder, "This Mafia control is no longer active.").await
             }
             InteractionRequest::Component { .. } => {
                 Err("mafia handler received an unknown component route".into())
@@ -579,8 +579,7 @@ impl MafiaInteractionHandler {
     ) -> Result<(), InteractionHandlerError> {
         let Some(guild_id) = context.guild_id else {
             return respond_ephemeral(&responder, "This command can only be used in a server.")
-                .await
-                .map_err(|error| error.to_string().into());
+                .await;
         };
         let (channel_allowed, routed_channel) = self
             .channel_gate(guild_id, context.channel_id)
@@ -589,7 +588,7 @@ impl MafiaInteractionHandler {
         if !channel_allowed {
             let repository = self.repository.clone();
             let actor = context.actor_id;
-            let _ = blocking(move || {
+            let _ = blocking("Mafia", move || {
                 repository
                     .charge_channel_penalty(Some(guild_id), actor)
                     .map_err(to_string)
@@ -609,14 +608,7 @@ impl MafiaInteractionHandler {
                     channel_id
                 ),
             );
-            return responder
-                .respond(
-                    InteractionResponse::message(text)
-                        .ephemeral()
-                        .without_mentions(),
-                )
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, text).await;
         }
         let (subcommand, leaf_options) = leaf_command(options)?;
         match subcommand.as_str() {
@@ -629,9 +621,9 @@ impl MafiaInteractionHandler {
             }
             "join" => self.join(&context, guild_id, responder).await,
             "remind" => self.remind(&context, guild_id, responder).await,
-            "status" => self.status(&context, guild_id, responder).await,
+            "status" => self.status(guild_id, responder).await,
             "history" => self.history(&context, guild_id, responder).await,
-            "leaderboard" => self.leaderboard(&context, guild_id, responder).await,
+            "leaderboard" => self.leaderboard(guild_id, responder).await,
             "info" => self.info(responder).await,
             "optout" => self.optout(&context, guild_id, responder).await,
             "optin" => self.optin(&context, guild_id, responder).await,
@@ -688,10 +680,7 @@ impl MafiaInteractionHandler {
     }
 
     fn is_admin(&self, context: &CommandContext) -> bool {
-        self.admin_user_ids.contains(&context.actor_id)
-            || context
-                .permissions
-                .is_some_and(|bits| bits & (ADMINISTRATOR | MANAGE_GUILD) != 0)
+        self.admin_user_ids.contains(&context.actor_id) || manages_guild(context.permissions)
     }
 
     fn allow_reminder(&self, actor_id: i64) -> bool {
@@ -718,7 +707,7 @@ impl MafiaInteractionHandler {
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        let value = blocking(move || {
+        let value = blocking("Mafia", move || {
             let Some(game) = repository
                 .get_active_game(Some(guild_id))
                 .map_err(to_string)?
@@ -744,11 +733,13 @@ impl MafiaInteractionHandler {
             } else {
                 Vec::new()
             };
-            Ok(players
-                .iter()
-                .find(|player| player.discord_id == actor)
-                .cloned()
-                .map(|player| (game, player, players, investigations)))
+            Ok::<_, String>(
+                players
+                    .iter()
+                    .find(|player| player.discord_id == actor)
+                    .cloned()
+                    .map(|player| (game, player, players, investigations)),
+            )
         })
         .await
         .map_err(InteractionHandlerError::from)?;
@@ -757,8 +748,7 @@ impl MafiaInteractionHandler {
                 &responder,
                 "You're not in today's mafia game (or no game is active).",
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         };
         let titles = self.titles(guild_id, actor).await?;
         let names = self.cached_player_names(
@@ -768,21 +758,20 @@ impl MafiaInteractionHandler {
                 .map(|player| player.discord_id)
                 .collect::<Vec<_>>(),
         );
-        responder
-            .respond(
-                InteractionResponse::message("")
-                    .ephemeral()
-                    .embed(role_embed(
-                        &game,
-                        &player,
-                        &players,
-                        &investigations,
-                        &titles,
-                        &names,
-                    )),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message("")
+                .ephemeral()
+                .embed(role_embed(
+                    &game,
+                    &player,
+                    &players,
+                    &investigations,
+                    &titles,
+                    &names,
+                )),
+        )
+        .await
     }
 
     async fn act(
@@ -795,16 +784,17 @@ impl MafiaInteractionHandler {
         let target = user_option(options, "target")?.ok_or("/mafia act requires target")?;
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        let reply = blocking(move || submit_night_action(&repository, guild_id, actor, target))
-            .await
-            .map_err(InteractionHandlerError::from)?;
+        let reply = blocking("Mafia", move || {
+            submit_night_action(&repository, guild_id, actor, target)
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
         if !reply.ok {
             return respond_ephemeral(
                 &responder,
                 reply.error.as_deref().unwrap_or("Action rejected."),
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         }
         let name = mafia_name(&self.cached_player_names(guild_id, &[target]), target);
         let text = match (reply.action_type, reply.result) {
@@ -820,14 +810,7 @@ impl MafiaInteractionHandler {
             ),
             _ => format!("🔪 Kill vote registered for {name}."),
         };
-        responder
-            .respond(
-                InteractionResponse::message(text)
-                    .ephemeral()
-                    .without_mentions(),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond_ephemeral(&responder, text).await
     }
 
     async fn vote(
@@ -840,16 +823,17 @@ impl MafiaInteractionHandler {
         let target = user_option(options, "target")?.ok_or("/mafia vote requires target")?;
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        let reply = blocking(move || submit_day_vote(&repository, guild_id, actor, target))
-            .await
-            .map_err(InteractionHandlerError::from)?;
+        let reply = blocking("Mafia", move || {
+            submit_day_vote(&repository, guild_id, actor, target)
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
         if !reply.ok {
             return respond_ephemeral(
                 &responder,
                 reply.error.as_deref().unwrap_or("Vote rejected."),
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         }
         let verb = if reply.changed {
             "changed to"
@@ -857,16 +841,9 @@ impl MafiaInteractionHandler {
             "locked in for"
         };
         let name = mafia_name(&self.cached_player_names(guild_id, &[target]), target);
-        responder
-            .respond(
-                InteractionResponse::message(format!(
+        respond_ephemeral(&responder, format!(
                     "🗳️ Vote {verb} {name}. You can change it until dusk; tallies stay hidden until then."
-                ))
-                .ephemeral()
-                .without_mentions(),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+                )).await
     }
 
     async fn bounty(
@@ -880,28 +857,22 @@ impl MafiaInteractionHandler {
         let repository = self.repository.clone();
         let actor = context.actor_id;
         let max_debt = self.max_debt;
-        let reply = blocking(move || submit_bounty(&repository, guild_id, actor, target, max_debt))
-            .await
-            .map_err(InteractionHandlerError::from)?;
+        let reply = blocking("Mafia", move || {
+            submit_bounty(&repository, guild_id, actor, target, max_debt)
+        })
+        .await
+        .map_err(InteractionHandlerError::from)?;
         if !reply.ok {
             return respond_ephemeral(
                 &responder,
                 reply.error.as_deref().unwrap_or("Bounty rejected."),
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         }
         let name = mafia_name(&self.cached_player_names(guild_id, &[target]), target);
-        responder
-            .respond(
-                InteractionResponse::message(format!(
+        respond_ephemeral(&responder, format!(
                     "🎯 Bounty placed: 1 {JOPACOIN_EMOTE} on {name}. If the town lynches them today and they bleed mafia red, the contributors split the bounty (up to the number still alive)."
-                ))
-                .ephemeral()
-                .without_mentions(),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+                )).await
     }
 
     async fn join(
@@ -913,7 +884,7 @@ impl MafiaInteractionHandler {
         let players = self.players.clone();
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        let joined = blocking(move || {
+        let joined = blocking("Mafia", move || {
             if players
                 .get_by_id(actor, Some(guild_id))
                 .map_err(to_string)?
@@ -927,7 +898,7 @@ impl MafiaInteractionHandler {
             repository
                 .set_optout(Some(guild_id), actor, false)
                 .map_err(to_string)?;
-            Ok(true)
+            Ok::<_, String>(true)
         })
         .await
         .map_err(InteractionHandlerError::from)?;
@@ -936,9 +907,7 @@ impl MafiaInteractionHandler {
         } else {
             "You need to be registered before joining Mafia."
         };
-        respond_ephemeral(&responder, text)
-            .await
-            .map_err(|error| error.to_string().into())
+        respond_ephemeral(&responder, text).await
     }
 
     async fn remind(
@@ -952,11 +921,10 @@ impl MafiaInteractionHandler {
                 &responder,
                 "This reminder is cooling down. Try again in a minute.",
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         }
         let repository = self.repository.clone();
-        let snapshot = blocking(move || {
+        let snapshot = blocking("Mafia", move || {
             let Some(game) = repository
                 .get_active_game(Some(guild_id))
                 .map_err(to_string)?
@@ -965,22 +933,19 @@ impl MafiaInteractionHandler {
             };
             let players = repository.get_players(game.game_id).map_err(to_string)?;
             let missing = missing_players(&repository, &game, &players).map_err(to_string)?;
-            Ok(Some((game, missing)))
+            Ok::<_, String>(Some((game, missing)))
         })
         .await
         .map_err(InteractionHandlerError::from)?;
         let Some((game, missing)) = snapshot else {
-            return respond_ephemeral(&responder, "No game is waiting on anyone right now.")
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, "No game is waiting on anyone right now.").await;
         };
         if missing.is_empty() {
             return respond_ephemeral(
                 &responder,
                 "Everyone's already acted — the phase will resolve shortly.",
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         }
         let waiting_ids = missing.iter().take(25).copied().collect::<Vec<_>>();
         let names = self.cached_player_names(guild_id, &waiting_ids);
@@ -999,36 +964,33 @@ impl MafiaInteractionHandler {
         } else {
             "cast your vote with `/mafia vote`"
         };
-        responder
-            .respond(
-                InteractionResponse::message(format!(
-                    "⏰ {} — the game is waiting on you. Please {}.\n{}",
-                    waiting, verb, mentions
-                ))
-                .with_user_mentions(
-                    missing
-                        .iter()
-                        .take(25)
-                        .filter_map(|id| u64::try_from(*id).ok())
-                        .collect(),
-                ),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message(format!(
+                "⏰ {} — the game is waiting on you. Please {}.\n{}",
+                waiting, verb, mentions
+            ))
+            .with_user_mentions(
+                missing
+                    .iter()
+                    .take(25)
+                    .filter_map(|id| u64::try_from(*id).ok()),
+            ),
+        )
+        .await
     }
 
     async fn status(
         &self,
-        _context: &CommandContext,
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
-        let status = blocking(move || public_status(&repository, guild_id))
+        let status = blocking("Mafia", move || public_status(&repository, guild_id))
             .await
             .map_err(InteractionHandlerError::from)?;
         let Some((game, alive, deaths, voted, voters)) = status else {
-            return respond_ephemeral(&responder, "No Mafia game is active. Use `/mafia join` to queue for the next roster; it starts once at least 5 eligible players are queued.").await.map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, "No Mafia game is active. Use `/mafia join` to queue for the next roster; it starts once at least 5 eligible players are queued.").await;
         };
         let mut embed = InteractionEmbed::titled(format!(
             "Cama Mafia #{} — {}",
@@ -1066,10 +1028,11 @@ impl MafiaInteractionHandler {
                 false,
             );
         }
-        responder
-            .respond(InteractionResponse::message("").ephemeral().embed(embed))
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message("").ephemeral().embed(embed),
+        )
+        .await
     }
 
     async fn history(
@@ -1080,7 +1043,7 @@ impl MafiaInteractionHandler {
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        let rows = blocking(move || {
+        let rows = blocking("Mafia", move || {
             repository
                 .get_player_history(actor, Some(guild_id), 10)
                 .map_err(to_string)
@@ -1088,30 +1051,26 @@ impl MafiaInteractionHandler {
         .await
         .map_err(InteractionHandlerError::from)?;
         if rows.is_empty() {
-            return respond_ephemeral(&responder, "No mafia history yet.")
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, "No mafia history yet.").await;
         }
-        responder
-            .respond(
-                InteractionResponse::message("").ephemeral().embed(
-                    InteractionEmbed::titled("Your Mafia History")
-                        .description(rows.iter().map(history_line).collect::<Vec<_>>().join("\n"))
-                        .color(0x5865F2),
-                ),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message("").ephemeral().embed(
+                InteractionEmbed::titled("Your Mafia History")
+                    .description(rows.iter().map(history_line).collect::<Vec<_>>().join("\n"))
+                    .color(0x5865F2),
+            ),
+        )
+        .await
     }
 
     async fn leaderboard(
         &self,
-        _context: &CommandContext,
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
-        let rows = blocking(move || {
+        let rows = blocking("Mafia", move || {
             repository
                 .get_leaderboard(Some(guild_id), 20)
                 .map_err(to_string)
@@ -1119,9 +1078,7 @@ impl MafiaInteractionHandler {
         .await
         .map_err(InteractionHandlerError::from)?;
         if rows.is_empty() {
-            return respond_ephemeral(&responder, "No resolved mafia games yet.")
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, "No resolved mafia games yet.").await;
         }
         let names = self.cached_player_names(
             guild_id,
@@ -1145,16 +1102,15 @@ impl MafiaInteractionHandler {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        responder
-            .respond(
-                InteractionResponse::message("").ephemeral().embed(
-                    InteractionEmbed::titled("Mafia Leaderboard")
-                        .description(text)
-                        .color(0xF1C40F),
-                ),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message("").ephemeral().embed(
+                InteractionEmbed::titled("Mafia Leaderboard")
+                    .description(text)
+                    .color(0xF1C40F),
+            ),
+        )
+        .await
     }
 
     async fn info(
@@ -1162,14 +1118,13 @@ impl MafiaInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let text = mafia_info_text();
-        responder
-            .respond(
-                InteractionResponse::message("")
-                    .ephemeral()
-                    .embed(InteractionEmbed::titled("Cama Mafia — Rules").description(text)),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        respond(
+            &responder,
+            InteractionResponse::message("")
+                .ephemeral()
+                .embed(InteractionEmbed::titled("Cama Mafia — Rules").description(text)),
+        )
+        .await
     }
 
     async fn optout(
@@ -1180,14 +1135,14 @@ impl MafiaInteractionHandler {
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        blocking(move || {
+        blocking("Mafia", move || {
             repository
                 .set_optout(Some(guild_id), actor, true)
                 .map_err(to_string)
         })
         .await
         .map_err(InteractionHandlerError::from)?;
-        respond_ephemeral(&responder, "You're opted out. Mafia won't wait for or remind you, and any next-game signup was cancelled. Use `/mafia optin` to resume.").await.map_err(|error| error.to_string().into())
+        respond_ephemeral(&responder, "You're opted out. Mafia won't wait for or remind you, and any next-game signup was cancelled. Use `/mafia optin` to resume.").await
     }
 
     async fn optin(
@@ -1198,7 +1153,7 @@ impl MafiaInteractionHandler {
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
         let actor = context.actor_id;
-        blocking(move || {
+        blocking("Mafia", move || {
             repository
                 .set_optout(Some(guild_id), actor, false)
                 .map_err(to_string)
@@ -1210,7 +1165,6 @@ impl MafiaInteractionHandler {
             "Welcome back. Use `/mafia join` if you want a seat in the next game.",
         )
         .await
-        .map_err(|error| error.to_string().into())
     }
 
     async fn handle_admin(
@@ -1225,22 +1179,19 @@ impl MafiaInteractionHandler {
                 &responder,
                 "❌ Admin only (Administrator or Manage Server).",
             )
-            .await
-            .map_err(|error| error.to_string().into());
+            .await;
         }
         let (command, _) = leaf_command(options)?;
         match command.as_str() {
             "start" => {
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let repository = self.repository.clone();
                 let max_debt = self.max_debt;
-                let game =
-                    blocking(move || start_game(&repository, guild_id, max_debt, unix_now()))
-                        .await
-                        .map_err(InteractionHandlerError::from)?;
+                let game = blocking("Mafia", move || {
+                    start_game(&repository, guild_id, max_debt, unix_now())
+                })
+                .await
+                .map_err(InteractionHandlerError::from)?;
                 if let Some(game) = game.as_ref() {
                     self.post_setup(game)
                         .await
@@ -1258,23 +1209,17 @@ impl MafiaInteractionHandler {
                         )
                     },
                 );
-                responder
-                    .followup(InteractionResponse::message(text).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string().into())
+                followup_ephemeral(&responder, text).await
             }
             "stop" => {
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let repository = self.repository.clone();
                 let bankruptcy_penalty = self.bankruptcy_penalty;
                 let vanity_tax_rate = self.vanity_tax_rate;
                 let vanity_taxable_ids = self.vanity_tax.taxable_ids(guild_id);
                 let low_priority_tax_rate = self.low_priority_tax_rate;
                 let database_path = self.database_path.clone();
-                let summary = blocking(move || {
+                let summary = blocking("Mafia", move || {
                     let low_priority_taxable_ids = LowPriorityRepository::new(&database_path)
                         .active_taxable_ids(Some(guild_id))
                         .map_err(to_string)?;
@@ -1292,7 +1237,7 @@ impl MafiaInteractionHandler {
                 .map_err(InteractionHandlerError::from)?;
                 if summary.resolved {
                     let repository = self.repository.clone();
-                    if let Some(game) = blocking(move || {
+                    if let Some(game) = blocking("Mafia", move || {
                         repository
                             .get_game_by_id(summary.game_id)
                             .map_err(to_string)
@@ -1308,18 +1253,12 @@ impl MafiaInteractionHandler {
                     || "No active game to stop.".to_owned(),
                     |winner| format!("🛑 Stopped & resolved — **{}** wins.", winner.as_str()),
                 );
-                responder
-                    .followup(InteractionResponse::message(text).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string().into())
+                followup_ephemeral(&responder, text).await
             }
             "abort" => {
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let repository = self.repository.clone();
-                let current_game = blocking({
+                let current_game = blocking("Mafia", {
                     let repository = repository.clone();
                     move || {
                         repository
@@ -1329,7 +1268,7 @@ impl MafiaInteractionHandler {
                 })
                 .await
                 .map_err(InteractionHandlerError::from)?;
-                let result = blocking(move || {
+                let result = blocking("Mafia", move || {
                     let Some(game) = repository
                         .get_active_game(Some(guild_id))
                         .map_err(to_string)?
@@ -1375,10 +1314,7 @@ impl MafiaInteractionHandler {
                 } else {
                     "No active game to abort.".to_owned()
                 };
-                responder
-                    .followup(InteractionResponse::message(text).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string().into())
+                followup_ephemeral(&responder, text).await
             }
             _ => Err(format!("unknown Mafia admin subcommand {:?}", command).into()),
         }
@@ -1390,7 +1326,7 @@ impl MafiaInteractionHandler {
         actor: i64,
     ) -> Result<Vec<String>, InteractionHandlerError> {
         let repository = self.repository.clone();
-        let stats = blocking(move || {
+        let stats = blocking("Mafia", move || {
             repository
                 .compute_player_stats(Some(guild_id), actor)
                 .map_err(to_string)
@@ -1426,7 +1362,7 @@ impl MafiaInteractionHandler {
             // so never make this scan conditional on there being no active
             // game.
             let repository = self.repository.clone();
-            match blocking(move || {
+            match blocking("Mafia", move || {
                 repository
                     .get_unannounced_resolved_games(Some(guild_id))
                     .map_err(to_string)
@@ -1451,7 +1387,7 @@ impl MafiaInteractionHandler {
                 }),
             }
             let repository = self.repository.clone();
-            let active = blocking(move || {
+            let active = blocking("Mafia", move || {
                 repository
                     .get_active_game(Some(guild_id))
                     .map_err(to_string)
@@ -1492,7 +1428,7 @@ impl MafiaInteractionHandler {
         self.post_setup(game).await?;
         let repository = self.repository.clone();
         let game_id = game.game_id;
-        let current = blocking(move || {
+        let current = blocking("Mafia", move || {
             repository
                 .get_game_by_id(game_id)
                 .map_err(to_string)
@@ -1518,7 +1454,10 @@ impl MafiaInteractionHandler {
         }
         let repository = self.repository.clone();
         let game = game.clone();
-        blocking(move || reconstruct_resolution_summary(&repository, &game)).await
+        blocking("Mafia", move || {
+            reconstruct_resolution_summary(&repository, &game)
+        })
+        .await
     }
 
     async fn reconcile_day_surfaces(&self, game: &MafiaGame) -> Result<(), String> {
@@ -1540,7 +1479,7 @@ impl MafiaInteractionHandler {
             let thread_id = i64::try_from(thread_id)
                 .map_err(|_| "Town Square thread id is outside SQLite range")?;
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .set_thread_ids(
                         game_id,
@@ -1554,20 +1493,17 @@ impl MafiaInteractionHandler {
             .await?;
         }
         let repository = self.repository.clone();
-        let players = blocking(move || repository.get_players(game_id).map_err(to_string)).await?;
-        self.sync_graveyard(
-            game,
-            public_channel,
-            unsigned_id(parent_message_id, "Mafia parent message")?,
-            &players,
-        )
+        let players = blocking("Mafia", move || {
+            repository.get_players(game_id).map_err(to_string)
+        })
         .await?;
+        self.sync_graveyard(game, public_channel, &players).await?;
         self.post_standings(game).await
     }
 
     async fn tick_guild(&self, guild_id: i64) -> Result<(), String> {
         let repository = self.repository.clone();
-        let game = blocking(move || {
+        let game = blocking("Mafia", move || {
             repository
                 .get_active_game(Some(guild_id))
                 .map_err(to_string)
@@ -1576,8 +1512,10 @@ impl MafiaInteractionHandler {
         let Some(game) = game else {
             let repository = self.repository.clone();
             let max_debt = self.max_debt;
-            if let Some(game) =
-                blocking(move || start_game(&repository, guild_id, max_debt, unix_now())).await?
+            if let Some(game) = blocking("Mafia", move || {
+                start_game(&repository, guild_id, max_debt, unix_now())
+            })
+            .await?
                 && let Err(error) = self.post_setup(&game).await
             {
                 warn!(guild_id, %error, "Mafia setup announcement failed; READY will retry");
@@ -1588,10 +1526,12 @@ impl MafiaInteractionHandler {
         if game.phase == MafiaPhase::Night {
             let repository = self.repository.clone();
             let phase_game = game.clone();
-            let ready = blocking(move || phase_ready(&repository, &phase_game, true)).await?;
+            let ready =
+                blocking("Mafia", move || phase_ready(&repository, &phase_game, true)).await?;
             if ready || elapsed >= NIGHT_SECONDS {
                 let repository = self.repository.clone();
-                let summary = blocking(move || resolve_night(&repository, guild_id)).await?;
+                let summary =
+                    blocking("Mafia", move || resolve_night(&repository, guild_id)).await?;
                 if summary.resolved {
                     self.post_dawn(&game, &summary).await?;
                 }
@@ -1601,7 +1541,10 @@ impl MafiaInteractionHandler {
         } else if game.phase == MafiaPhase::Day {
             let repository = self.repository.clone();
             let phase_game = game.clone();
-            let ready = blocking(move || phase_ready(&repository, &phase_game, false)).await?;
+            let ready = blocking("Mafia", move || {
+                phase_ready(&repository, &phase_game, false)
+            })
+            .await?;
             if ready || elapsed >= DAY_SECONDS {
                 let repository = self.repository.clone();
                 let bankruptcy_penalty = self.bankruptcy_penalty;
@@ -1609,7 +1552,7 @@ impl MafiaInteractionHandler {
                 let vanity_taxable_ids = self.vanity_tax.taxable_ids(guild_id);
                 let low_priority_tax_rate = self.low_priority_tax_rate;
                 let database_path = self.database_path.clone();
-                let summary = blocking(move || {
+                let summary = blocking("Mafia", move || {
                     let low_priority_taxable_ids = LowPriorityRepository::new(&database_path)
                         .active_taxable_ids(Some(guild_id))
                         .map_err(to_string)?;
@@ -1633,7 +1576,7 @@ impl MafiaInteractionHandler {
                         }
                         let repository = self.repository.clone();
                         let max_debt = self.max_debt;
-                        if let Some(next_game) = blocking(move || {
+                        if let Some(next_game) = blocking("Mafia", move || {
                             start_game(&repository, guild_id, max_debt, unix_now())
                         })
                         .await?
@@ -1655,7 +1598,7 @@ impl MafiaInteractionHandler {
         let repository = self.repository.clone();
         let game_id = game.game_id;
         let fallback_game = game.clone();
-        let game = blocking(move || {
+        let game = blocking("Mafia", move || {
             repository
                 .get_game_by_id(game_id)
                 .map_err(to_string)
@@ -1664,7 +1607,10 @@ impl MafiaInteractionHandler {
         .await?;
         let repository = self.repository.clone();
         let game_id = game.game_id;
-        let players = blocking(move || repository.get_players(game_id).map_err(to_string)).await?;
+        let players = blocking("Mafia", move || {
+            repository.get_players(game_id).map_err(to_string)
+        })
+        .await?;
         let mafia_players = players
             .iter()
             .filter(|player| player.role == MafiaRole::Mafia)
@@ -1725,7 +1671,7 @@ impl MafiaInteractionHandler {
                 .collect::<BTreeSet<_>>();
             let response = InteractionResponse::message("")
                 .embed(embed)
-                .with_user_mentions(ids.iter().copied().collect());
+                .with_user_mentions(ids.iter().copied());
             let receipt = self
                 .discord
                 .send_message(public_channel, DiscordMessage::mentioning(response, ids))
@@ -1733,7 +1679,7 @@ impl MafiaInteractionHandler {
             let setup_message_id =
                 i64::try_from(receipt.message_id).map_err(|_| "message id overflow")?;
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .set_thread_ids(
                         game_id,
@@ -1762,7 +1708,7 @@ impl MafiaInteractionHandler {
                 let thread_id_i64 =
                     i64::try_from(created).map_err(|_| "Mafia thread id overflow")?;
                 let repository = self.repository.clone();
-                blocking(move || {
+                blocking("Mafia", move || {
                     repository
                         .set_thread_ids(
                             game_id,
@@ -1836,7 +1782,7 @@ impl MafiaInteractionHandler {
                 let message_id =
                     i64::try_from(message_id).map_err(|_| "Mafia intro message id overflow")?;
                 let repository = self.repository.clone();
-                blocking(move || {
+                blocking("Mafia", move || {
                     repository
                         .set_thread_ids(
                             game_id,
@@ -1860,7 +1806,7 @@ impl MafiaInteractionHandler {
         let repository = self.repository.clone();
         let fallback_game = game.clone();
         let game_id = game.game_id;
-        let game = blocking(move || {
+        let game = blocking("Mafia", move || {
             repository
                 .get_game_by_id(game_id)
                 .map_err(to_string)
@@ -1868,8 +1814,10 @@ impl MafiaInteractionHandler {
         })
         .await?;
         let repository = self.repository.clone();
-        let players =
-            blocking(move || repository.get_players(game.game_id).map_err(to_string)).await?;
+        let players = blocking("Mafia", move || {
+            repository.get_players(game.game_id).map_err(to_string)
+        })
+        .await?;
         let alive = players
             .iter()
             .filter(|player| player.is_alive)
@@ -1932,7 +1880,7 @@ impl MafiaInteractionHandler {
             .collect::<BTreeSet<_>>();
         let response = InteractionResponse::message("")
             .embed(embed)
-            .with_user_mentions(mention_ids.iter().copied().collect());
+            .with_user_mentions(mention_ids.iter().copied());
         let channel_id = self.public_channel_id(game.guild_id).await?;
         if let Some(message_id) = game.standings_message_id
             && self
@@ -1962,7 +1910,7 @@ impl MafiaInteractionHandler {
         let standings_message_id =
             i64::try_from(receipt.message_id).map_err(|_| "standings message id overflow")?;
         let repository = self.repository.clone();
-        blocking(move || {
+        blocking("Mafia", move || {
             repository
                 .set_thread_ids(
                     game.game_id,
@@ -1980,7 +1928,7 @@ impl MafiaInteractionHandler {
         let repository = self.repository.clone();
         let fallback_game = game.clone();
         let game_id = game.game_id;
-        let current_game = blocking(move || {
+        let current_game = blocking("Mafia", move || {
             repository
                 .get_game_by_id(game_id)
                 .map_err(to_string)
@@ -1988,7 +1936,10 @@ impl MafiaInteractionHandler {
         })
         .await?;
         let repository = self.repository.clone();
-        let players = blocking(move || repository.get_players(game_id).map_err(to_string)).await?;
+        let players = blocking("Mafia", move || {
+            repository.get_players(game_id).map_err(to_string)
+        })
+        .await?;
         let by_id = players
             .iter()
             .map(|p| (p.discord_id, p))
@@ -2027,7 +1978,7 @@ impl MafiaInteractionHandler {
         let content = with_ping_line(&description, &living_mentions, summary.revived_id);
         let public_channel = self.public_channel_id(current_game.guild_id).await?;
         let response = InteractionResponse::message(content)
-            .with_user_mentions(living_mentions.iter().copied().collect());
+            .with_user_mentions(living_mentions.iter().copied());
         let response = response.embed(
             InteractionEmbed::titled(format!(
                 "☀️ Day {} dawns — Cama Mafia #{}",
@@ -2070,7 +2021,7 @@ impl MafiaInteractionHandler {
         {
             let thread_id = i64::try_from(thread_id).map_err(|_| "Town Square id overflow")?;
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .set_thread_ids(
                         game_id,
@@ -2083,7 +2034,7 @@ impl MafiaInteractionHandler {
             })
             .await?;
         }
-        self.sync_graveyard(&current_game, public_channel, receipt.message_id, &players)
+        self.sync_graveyard(&current_game, public_channel, &players)
             .await?;
         self.post_standings(&current_game).await
     }
@@ -2092,7 +2043,6 @@ impl MafiaInteractionHandler {
         &self,
         game: &MafiaGame,
         public_channel: u64,
-        _parent_message_id: u64,
         players: &[MafiaPlayer],
     ) -> Result<(), String> {
         let game_id = game.game_id;
@@ -2123,7 +2073,7 @@ impl MafiaInteractionHandler {
             let thread_id_i64 =
                 i64::try_from(thread_id).map_err(|_| "Mafia graveyard thread id overflow")?;
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .set_thread_ids(
                         game_id,
@@ -2153,7 +2103,7 @@ impl MafiaInteractionHandler {
             let message_id = i64::try_from(message_id)
                 .map_err(|_| "Mafia graveyard intro message id overflow")?;
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .set_thread_ids(
                         game_id,
@@ -2173,7 +2123,7 @@ impl MafiaInteractionHandler {
         let repository = self.repository.clone();
         let fallback_game = game.clone();
         let game_id = game.game_id;
-        let current_game = blocking(move || {
+        let current_game = blocking("Mafia", move || {
             repository
                 .get_game_by_id(game_id)
                 .map_err(to_string)
@@ -2181,7 +2131,10 @@ impl MafiaInteractionHandler {
         })
         .await?;
         let repository = self.repository.clone();
-        let players = blocking(move || repository.get_players(game_id).map_err(to_string)).await?;
+        let players = blocking("Mafia", move || {
+            repository.get_players(game_id).map_err(to_string)
+        })
+        .await?;
         let names = self
             .player_names(
                 current_game.guild_id,
@@ -2255,7 +2208,7 @@ impl MafiaInteractionHandler {
                 .flat_map(|(actor, target)| [*actor, *target]),
         );
         let response = InteractionResponse::message(content)
-            .with_user_mentions(living_mentions.iter().copied().collect())
+            .with_user_mentions(living_mentions.iter().copied())
             .embed(
                 InteractionEmbed::titled(format!(
                     "🌙 Night {} falls — Cama Mafia #{}",
@@ -2285,7 +2238,7 @@ impl MafiaInteractionHandler {
         let repository = self.repository.clone();
         let fallback_game = game.clone();
         let game_id = game.game_id;
-        let current_game = blocking(move || {
+        let current_game = blocking("Mafia", move || {
             repository
                 .get_game_by_id(game_id)
                 .map_err(to_string)
@@ -2326,7 +2279,7 @@ impl MafiaInteractionHandler {
             let payload = serde_json::to_string(&ResolutionReceipt::from_summary(summary))
                 .map_err(|error| format!("serialize Mafia resolution receipt: {error}"))?;
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .set_resolution_summary(game_id, &payload)
                     .map_err(to_string)
@@ -2336,7 +2289,10 @@ impl MafiaInteractionHandler {
         };
         let winner = summary.winner.unwrap_or(MafiaWinner::None);
         let repository = self.repository.clone();
-        let players = blocking(move || repository.get_players(game_id).map_err(to_string)).await?;
+        let players = blocking("Mafia", move || {
+            repository.get_players(game_id).map_err(to_string)
+        })
+        .await?;
         let by_id = players
             .iter()
             .map(|player| (player.discord_id, player))
@@ -2442,7 +2398,7 @@ impl MafiaInteractionHandler {
                 .chain(summary.vote_breakdown.keys().copied()),
         );
         let response = InteractionResponse::message(content)
-            .with_user_mentions(winning_mentions.iter().copied().collect())
+            .with_user_mentions(winning_mentions.iter().copied())
             .embed(
                 InteractionEmbed::titled(format!(
                     "🏁 Cama Mafia #{} — {} wins",
@@ -2467,7 +2423,7 @@ impl MafiaInteractionHandler {
         let resolution_message_id =
             i64::try_from(receipt.message_id).map_err(|_| "resolution message id overflow")?;
         let repository = self.repository.clone();
-        blocking(move || {
+        blocking("Mafia", move || {
             repository
                 .set_resolution_message_id(game_id, resolution_message_id)
                 .map_err(to_string)
@@ -2506,7 +2462,7 @@ impl MafiaInteractionHandler {
         };
         let repository = self.repository.clone();
         let game_snapshot = game.clone();
-        let missing = blocking(move || {
+        let missing = blocking("Mafia", move || {
             let players = repository
                 .get_players(game_snapshot.game_id)
                 .map_err(to_string)?;
@@ -2520,7 +2476,7 @@ impl MafiaInteractionHandler {
         let game_id = game.game_id;
         let day_number = game.day_number;
         let phase = game.phase;
-        if !blocking(move || {
+        if !blocking("Mafia", move || {
             repository
                 .claim_phase_reminder(Some(guild_id), game_id, day_number, phase)
                 .map_err(to_string)
@@ -2535,7 +2491,7 @@ impl MafiaInteractionHandler {
         // recipients after claiming, exactly as Python does, and release the
         // claim on every no-send path.
         let repository = self.repository.clone();
-        let current = match blocking(move || {
+        let current = match blocking("Mafia", move || {
             repository
                 .get_active_game(Some(guild_id))
                 .map_err(to_string)
@@ -2551,7 +2507,7 @@ impl MafiaInteractionHandler {
             }
             Ok(_) => {
                 let repository = self.repository.clone();
-                blocking(move || {
+                blocking("Mafia", move || {
                     repository
                         .release_phase_reminder(Some(guild_id), game_id, day_number, phase)
                         .map_err(to_string)
@@ -2561,7 +2517,7 @@ impl MafiaInteractionHandler {
             }
             Err(error) => {
                 let repository = self.repository.clone();
-                blocking(move || {
+                blocking("Mafia", move || {
                     repository
                         .release_phase_reminder(Some(guild_id), game_id, day_number, phase)
                         .map_err(to_string)
@@ -2572,7 +2528,7 @@ impl MafiaInteractionHandler {
         };
         let repository = self.repository.clone();
         let current_for_missing = current.clone();
-        let current_missing = blocking(move || {
+        let current_missing = blocking("Mafia", move || {
             let players = repository
                 .get_players(current_for_missing.game_id)
                 .map_err(to_string)?;
@@ -2583,7 +2539,7 @@ impl MafiaInteractionHandler {
             Ok(missing) if !missing.is_empty() => missing,
             Ok(_) => {
                 let repository = self.repository.clone();
-                blocking(move || {
+                blocking("Mafia", move || {
                     repository
                         .release_phase_reminder(Some(guild_id), game_id, day_number, phase)
                         .map_err(to_string)
@@ -2593,7 +2549,7 @@ impl MafiaInteractionHandler {
             }
             Err(error) => {
                 let repository = self.repository.clone();
-                blocking(move || {
+                blocking("Mafia", move || {
                     repository
                         .release_phase_reminder(Some(guild_id), game_id, day_number, phase)
                         .map_err(to_string)
@@ -2637,8 +2593,7 @@ impl MafiaInteractionHandler {
             missing
                 .iter()
                 .take(25)
-                .filter_map(|id| u64::try_from(*id).ok())
-                .collect(),
+                .filter_map(|id| u64::try_from(*id).ok()),
         );
         if self
             .discord
@@ -2647,7 +2602,7 @@ impl MafiaInteractionHandler {
             .is_err()
         {
             let repository = self.repository.clone();
-            blocking(move || {
+            blocking("Mafia", move || {
                 repository
                     .release_phase_reminder(Some(guild_id), game_id, day_number, phase)
                     .map_err(to_string)
@@ -2658,23 +2613,8 @@ impl MafiaInteractionHandler {
     }
 }
 
-async fn blocking<T, F>(operation: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    crate::ids::blocking("Mafia SQLite", operation).await
-}
-
 fn to_string(error: impl std::fmt::Display) -> String {
     error.to_string()
-}
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or_default()
 }
 fn reject(text: &str) -> ActionReply {
     ActionReply {
@@ -2682,19 +2622,6 @@ fn reject(text: &str) -> ActionReply {
         ..ActionReply::default()
     }
 }
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    text: &str,
-) -> Result<(), crate::registration::InteractionResponseError> {
-    responder
-        .respond(
-            InteractionResponse::message(text)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-}
-
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {
     let option = options
         .iter()
@@ -3035,7 +2962,6 @@ fn app_game(game: &MafiaGame) -> cama_app::mafia_service::Game {
         day_number: u8::try_from(game.day_number).unwrap_or_default(),
         winner: game.winner.map(app_winner),
         entry_fee: game.entry_fee,
-        status: cama_app::mafia_service::GameStatus::Active,
     }
 }
 fn parse_winner(value: &str) -> Result<MafiaWinner, String> {

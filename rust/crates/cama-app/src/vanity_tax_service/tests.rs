@@ -11,6 +11,20 @@ use super::*;
 
 const GUILD: i64 = 123;
 
+impl VanityTaxService {
+    fn persistent(repository: Arc<dyn VanityTaxPersistence>) -> Self {
+        Self::with_persistence(repository, DEFAULT_VANITY_TAX_RATE)
+    }
+
+    fn in_memory() -> Self {
+        Self::persistent(Arc::new(MemoryPersistence::default()))
+    }
+
+    fn refresh(&self, members: &[VanityMember]) -> Result<bool, VanityTaxServiceError> {
+        self.refresh_guild(GUILD, members, self.begin_refresh(GUILD))
+    }
+}
+
 fn member(discord_id: i64, nickname: Option<&str>) -> VanityMember {
     VanityMember {
         discord_id,
@@ -165,49 +179,41 @@ fn sqlite_repository() -> (NamedTempFile, Arc<VanityTaxRepository>) {
 fn test_refresh_taxes_only_members_without_server_nicknames() {
     let service = VanityTaxService::in_memory();
     service
-        .refresh_guild(
-            GUILD,
-            &[member(1, None), member(2, Some("Real Name"))],
-            None,
-        )
+        .refresh(&[member(1, None), member(2, Some("Real Name"))])
         .expect("refresh guild");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 199), 59);
-    assert_eq!(service.calculate_tax(2, Some(GUILD), 199), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, 199), 59);
+    assert_eq!(service.calculate_tax(2, GUILD, 199), 0);
 }
 
 #[test]
 fn test_global_display_name_does_not_exempt_without_server_nickname() {
     let service = VanityTaxService::in_memory();
-    service
-        .refresh_guild(GUILD, &[member(1, None)], None)
-        .expect("refresh guild");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 100), 30);
+    service.refresh(&[member(1, None)]).expect("refresh guild");
+    assert_eq!(service.calculate_tax(1, GUILD, 100), 30);
 }
 
 #[test]
 fn test_member_updates_toggle_taxability_and_removal_fails_open() {
     let service = VanityTaxService::in_memory();
-    service
-        .refresh_guild(GUILD, &[member(1, None)], None)
-        .expect("refresh guild");
+    service.refresh(&[member(1, None)]).expect("refresh guild");
     service.update_member(GUILD, 1, Some("Real Name"));
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 0);
     service.update_member(GUILD, 1, None);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 150);
     service.remove_member(GUILD, 1);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 0);
 }
 
 #[test]
 fn test_failed_enforcement_refresh_keeps_guild_eligibility_unknown() {
     let service = VanityTaxService::persistent(Arc::new(MemoryPersistence::failing()));
     let error = service
-        .refresh_guild(GUILD, &[member(1, None)], None)
+        .refresh(&[member(1, None)])
         .expect_err("refresh must fail");
     assert!(error.to_string().contains("database unavailable"));
-    assert!(service.taxable_ids(Some(GUILD)).is_empty());
+    assert!(service.taxable_ids(GUILD).is_empty());
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::Unknown
     );
 }
@@ -217,33 +223,36 @@ fn test_manual_taxation_persists_and_overrides_server_nickname() {
     let (_file, repository) = sqlite_repository();
     let service = VanityTaxService::persistent(repository.clone());
     service
-        .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+        .refresh(&[member(1, Some("Skater"))])
         .expect("initial refresh");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 0);
     service
         .set_manual_taxation(GUILD, 1, true, 99)
         .expect("enforce taxation");
-    assert!(service.is_manually_taxed(Some(GUILD), 1));
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 150);
 
     let reloaded = VanityTaxService::persistent(repository.clone());
     reloaded
-        .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+        .refresh(&[member(1, Some("Skater"))])
         .expect("reload refresh");
-    assert_eq!(reloaded.calculate_tax(1, Some(GUILD), 500), 150);
+    assert_eq!(reloaded.calculate_tax(1, GUILD, 500), 150);
     reloaded
-        .refresh_guild(GUILD + 1, &[member(1, Some("Skater"))], None)
+        .refresh_guild(
+            GUILD + 1,
+            &[member(1, Some("Skater"))],
+            reloaded.begin_refresh(GUILD + 1),
+        )
         .expect("other guild refresh");
-    assert_eq!(reloaded.calculate_tax(1, Some(GUILD + 1), 500), 0);
+    assert_eq!(reloaded.calculate_tax(1, GUILD + 1, 500), 0);
     reloaded
         .set_manual_taxation(GUILD, 1, false, 100)
         .expect("clear taxation");
 
     let cleared = VanityTaxService::persistent(repository);
     cleared
-        .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+        .refresh(&[member(1, Some("Skater"))])
         .expect("cleared refresh");
-    assert_eq!(cleared.calculate_tax(1, Some(GUILD), 500), 0);
+    assert_eq!(cleared.calculate_tax(1, GUILD, 500), 0);
 }
 
 #[test]
@@ -259,10 +268,9 @@ fn test_enforcement_migration_does_not_reinterpret_legacy_exemptions() {
         .expect("insert historical exemption");
     let service = VanityTaxService::persistent(repository);
     service
-        .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+        .refresh(&[member(1, Some("Skater"))])
         .expect("refresh final schema");
-    assert!(!service.is_manually_taxed(Some(GUILD), 1));
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 0);
 }
 
 #[test]
@@ -270,56 +278,52 @@ fn test_committed_manual_taxation_updates_cache_without_repository_reload() {
     let repository = Arc::new(MemoryPersistence::fail_after_first_read());
     let service = VanityTaxService::persistent(repository.clone());
     service
-        .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+        .refresh(&[member(1, Some("Skater"))])
         .expect("initial read");
     service
         .set_manual_taxation(GUILD, 1, true, 99)
         .expect("persist enforcement without reload");
     assert_eq!(repository.reads.load(Ordering::SeqCst), 1);
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::ManualTaxation
     );
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 150);
 }
 
 #[test]
 fn test_eligibility_status_distinguishes_every_cached_state() {
     let service = VanityTaxService::in_memory();
     service
-        .refresh_guild(
-            GUILD,
-            &[member(1, None), member(2, Some("Real Name"))],
-            None,
-        )
+        .refresh(&[member(1, None), member(2, Some("Real Name"))])
         .expect("refresh guild");
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::Taxable
     );
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 2),
+        service.eligibility_status(GUILD, 2),
         VanityEligibility::NicknameExemption
     );
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 3),
+        service.eligibility_status(GUILD, 3),
         VanityEligibility::Unknown
     );
     service
         .set_manual_taxation(GUILD, 2, true, 99)
         .expect("manual taxation");
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 2),
+        service.eligibility_status(GUILD, 2),
         VanityEligibility::ManualTaxation
     );
     service.update_member(GUILD, 3, None);
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 3),
+        service.eligibility_status(GUILD, 3),
         VanityEligibility::Taxable
     );
     service.remove_member(GUILD, 3);
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 3),
+        service.eligibility_status(GUILD, 3),
         VanityEligibility::Unknown
     );
 }
@@ -328,11 +332,7 @@ fn test_eligibility_status_distinguishes_every_cached_state() {
 fn test_concurrent_manual_taxations_do_not_lose_cached_members() {
     let service = Arc::new(VanityTaxService::in_memory());
     service
-        .refresh_guild(
-            GUILD,
-            &[member(1, Some("one")), member(2, Some("two"))],
-            None,
-        )
+        .refresh(&[member(1, Some("one")), member(2, Some("two"))])
         .expect("refresh guild");
     let start = Arc::new(Barrier::new(3));
     let handles = [1, 2].map(|discord_id| {
@@ -349,7 +349,7 @@ fn test_concurrent_manual_taxations_do_not_lose_cached_members() {
     for handle in handles {
         handle.join().expect("taxation worker");
     }
-    assert_eq!(service.taxable_ids(Some(GUILD)), BTreeSet::from([1, 2]));
+    assert_eq!(service.taxable_ids(GUILD), BTreeSet::from([1, 2]));
 }
 
 #[test]
@@ -357,11 +357,7 @@ fn test_concurrent_persisted_taxations_do_not_lose_members() {
     let (_file, repository) = sqlite_repository();
     let service = Arc::new(VanityTaxService::persistent(repository.clone()));
     service
-        .refresh_guild(
-            GUILD,
-            &[member(1, Some("one")), member(2, Some("two"))],
-            None,
-        )
+        .refresh(&[member(1, Some("one")), member(2, Some("two"))])
         .expect("refresh guild");
     let start = Arc::new(Barrier::new(3));
     let handles = [1, 2].map(|discord_id| {
@@ -378,16 +374,12 @@ fn test_concurrent_persisted_taxations_do_not_lose_members() {
     for handle in handles {
         handle.join().expect("taxation worker");
     }
-    assert_eq!(service.taxable_ids(Some(GUILD)), BTreeSet::from([1, 2]));
+    assert_eq!(service.taxable_ids(GUILD), BTreeSet::from([1, 2]));
     let reloaded = VanityTaxService::persistent(repository);
     reloaded
-        .refresh_guild(
-            GUILD,
-            &[member(1, Some("one")), member(2, Some("two"))],
-            None,
-        )
+        .refresh(&[member(1, Some("one")), member(2, Some("two"))])
         .expect("reload persisted taxation");
-    assert_eq!(reloaded.taxable_ids(Some(GUILD)), BTreeSet::from([1, 2]));
+    assert_eq!(reloaded.taxable_ids(GUILD), BTreeSet::from([1, 2]));
 }
 
 #[test]
@@ -397,7 +389,7 @@ fn test_enforcement_started_during_refresh_wins_cache_publication() {
     let refresh_service = service.clone();
     let refresh = thread::spawn(move || {
         refresh_service
-            .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+            .refresh(&[member(1, Some("Skater"))])
             .expect("refresh guild");
     });
     repository.wait_for_read();
@@ -411,10 +403,10 @@ fn test_enforcement_started_during_refresh_wins_cache_publication() {
     refresh.join().expect("refresh worker");
     write.join().expect("write worker");
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::ManualTaxation
     );
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 500), 150);
+    assert_eq!(service.calculate_tax(1, GUILD, 500), 150);
 }
 
 #[test]
@@ -424,7 +416,7 @@ fn test_repository_io_runs_outside_shared_cache_lock() {
     let refresh_service = service.clone();
     let refresh = thread::spawn(move || {
         refresh_service
-            .refresh_guild(GUILD, &[member(1, Some("Skater"))], None)
+            .refresh(&[member(1, Some("Skater"))])
             .expect("refresh guild");
     });
     repository.wait_for_read();
@@ -432,7 +424,7 @@ fn test_repository_io_runs_outside_shared_cache_lock() {
     let probe_service = service.clone();
     let probe = thread::spawn(move || {
         sender
-            .send(probe_service.eligibility_status(Some(GUILD), 1))
+            .send(probe_service.eligibility_status(GUILD, 1))
             .expect("send probe result");
     });
     assert_eq!(
@@ -453,7 +445,7 @@ fn test_refresh_does_not_clobber_member_events_landing_mid_refresh() {
     let refresh_service = service.clone();
     let refresh = thread::spawn(move || {
         refresh_service
-            .refresh_guild(GUILD, &[member(1, None), member(2, None)], None)
+            .refresh(&[member(1, None), member(2, None)])
             .expect("refresh guild");
     });
     repository.wait_for_read();
@@ -463,15 +455,15 @@ fn test_refresh_does_not_clobber_member_events_landing_mid_refresh() {
     repository.release();
     refresh.join().expect("refresh worker");
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::NicknameExemption
     );
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 2),
+        service.eligibility_status(GUILD, 2),
         VanityEligibility::Unknown
     );
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 3),
+        service.eligibility_status(GUILD, 3),
         VanityEligibility::Taxable
     );
 }
@@ -480,23 +472,23 @@ fn test_refresh_does_not_clobber_member_events_landing_mid_refresh() {
 fn test_begin_refresh_lets_the_fresh_snapshot_repair_missed_events() {
     let service = VanityTaxService::in_memory();
     service
-        .refresh_guild(GUILD, &[member(1, None), member(2, None)], None)
+        .refresh(&[member(1, None), member(2, None)])
         .expect("initial refresh");
     service.update_member(GUILD, 1, None);
     service.update_member(GUILD, 2, None);
     let generation = service.begin_refresh(GUILD);
     service
-        .refresh_guild(GUILD, &[member(1, Some("Real Name"))], Some(generation))
+        .refresh_guild(GUILD, &[member(1, Some("Real Name"))], generation)
         .expect("authoritative refresh");
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::NicknameExemption
     );
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 2),
+        service.eligibility_status(GUILD, 2),
         VanityEligibility::Unknown
     );
-    assert!(service.taxable_ids(Some(GUILD)).is_empty());
+    assert!(service.taxable_ids(GUILD).is_empty());
 }
 
 #[test]
@@ -507,17 +499,17 @@ fn test_superseded_refresh_generation_does_not_clobber_the_newer_store() {
     service.update_member(GUILD, 1, Some("Real Name"));
     assert!(
         !service
-            .refresh_guild(GUILD, &[member(1, None)], Some(first))
+            .refresh_guild(GUILD, &[member(1, None)], first)
             .expect("discard stale refresh")
     );
-    assert!(service.taxable_ids(Some(GUILD)).is_empty());
+    assert!(service.taxable_ids(GUILD).is_empty());
     assert!(
         service
-            .refresh_guild(GUILD, &[member(1, None)], Some(second))
+            .refresh_guild(GUILD, &[member(1, None)], second)
             .expect("store current refresh")
     );
     assert_eq!(
-        service.eligibility_status(Some(GUILD), 1),
+        service.eligibility_status(GUILD, 1),
         VanityEligibility::NicknameExemption
     );
 }
@@ -525,15 +517,20 @@ fn test_superseded_refresh_generation_does_not_clobber_the_newer_store() {
 #[test]
 fn test_tax_floors_default_rate_and_ignores_unknown_or_nonpositive_profit() {
     let service = VanityTaxService::in_memory();
-    service
-        .refresh_guild(GUILD, &[member(1, None)], None)
-        .expect("refresh guild");
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 3), 0);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 99), 29);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 100), 30);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), 0), 0);
-    assert_eq!(service.calculate_tax(1, Some(GUILD), -100), 0);
-    assert_eq!(service.calculate_tax(999, Some(GUILD), 1_000), 0);
-    assert_eq!(service.calculate_tax(1, Some(999), 1_000), 0);
-    assert_eq!(service.calculate_tax(1, None, 1_000), 0);
+    service.refresh(&[member(1, None)]).expect("refresh guild");
+    assert_eq!(service.calculate_tax(1, GUILD, 3), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, 99), 29);
+    assert_eq!(service.calculate_tax(1, GUILD, 100), 30);
+    assert_eq!(service.calculate_tax(1, GUILD, 0), 0);
+    assert_eq!(service.calculate_tax(1, GUILD, -100), 0);
+    assert_eq!(service.calculate_tax(999, GUILD, 1_000), 0);
+    assert_eq!(service.calculate_tax(1, 999, 1_000), 0);
+}
+
+#[test]
+fn test_configured_rate_is_not_rounded_to_basis_points() {
+    let service =
+        VanityTaxService::with_persistence(Arc::new(MemoryPersistence::default()), 0.123_456);
+    service.update_member(GUILD, 1, None);
+    assert_eq!(service.calculate_tax(1, GUILD, 10_000), 1_234);
 }

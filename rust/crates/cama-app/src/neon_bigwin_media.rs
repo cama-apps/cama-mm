@@ -8,10 +8,10 @@
 use std::borrow::Cow;
 
 use cama_domain::formatting::format_grouped;
+use cama_domain::pixel_font;
 use gif::{Encoder, Frame, Repeat};
 use thiserror::Error;
 
-use crate::dig_neon::{BigWinFlavor, BigWinSource};
 use crate::neon_degen::GifAsset;
 
 pub const BIG_WIN_WIDTH: u16 = 400;
@@ -56,6 +56,18 @@ const PALETTE: &[u8] = &[
     0, 75, 75, // scanline dim cyan
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BigWinSource {
+    Match,
+    Prediction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BigWinFlavor {
+    TopDog,
+    Underdog,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BigWinScene {
     pub source_line: &'static str,
@@ -74,18 +86,14 @@ impl BigWinScene {
         let source_line = match source {
             BigWinSource::Match => "MATCH SETTLED",
             BigWinSource::Prediction => "MARKET RESOLVED",
-            BigWinSource::Gamba => "TABLE PAYS OUT",
         };
         let (banner, accent) = match flavor {
-            BigWinFlavor::BigWin => ("PAYOUT CONFIRMED", NEON_GREEN),
             BigWinFlavor::TopDog => ("TOP OF THE BOOK", NEON_CYAN),
             BigWinFlavor::Underdog => ("FADE THE PUBLIC", NEON_YELLOW),
         };
-        let kind = match (source, flavor) {
-            (BigWinSource::Match, BigWinFlavor::BigWin) => "bigwin_match",
-            (BigWinSource::Prediction, BigWinFlavor::TopDog) => "bigwin_prediction",
-            (BigWinSource::Gamba, BigWinFlavor::Underdog) => "bigwin_gamba",
-            _ => "bigwin",
+        let kind = match source {
+            BigWinSource::Match => "bigwin",
+            BigWinSource::Prediction => "bigwin_prediction",
         };
         Self {
             source_line,
@@ -144,7 +152,6 @@ pub fn render_big_win(
         kind: scene.kind,
         bytes,
         frame_durations_ms: durations,
-        shared_palette: true,
     })
 }
 
@@ -260,60 +267,34 @@ impl Canvas {
     }
 
     fn text_centered(&mut self, text: &str, y: i32, color: u8, scale: i32, bold: bool) {
-        let width = text_width(text, scale);
+        let width = pixel_font::text_width(text, scale);
         let x = (i32::from(BIG_WIN_WIDTH) - width) / 2;
         self.text(text, x, y, color, scale, bold);
     }
 
     fn text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        let advance = 6 * scale;
-        for (index, character) in text.chars().enumerate() {
-            let offset = i32::try_from(index)
-                .unwrap_or(i32::MAX)
-                .saturating_mul(advance);
-            self.glyph(character, x.saturating_add(offset), y, color, scale, bold);
-        }
-    }
-
-    fn glyph(&mut self, character: char, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        let rows = glyph_rows(character);
         let glow = match color {
-            NEON_GREEN | NEON_YELLOW => GREEN_GLOW,
-            NEON_CYAN => DIM_CYAN,
-            _ => color,
+            NEON_GREEN | NEON_YELLOW => Some(GREEN_GLOW),
+            NEON_CYAN => Some(DIM_CYAN),
+            _ => None,
         };
-        if matches!(color, NEON_GREEN | NEON_CYAN | NEON_YELLOW) {
+        if let Some(glow) = glow {
             for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                self.glyph_pixels(rows, x + dx, y + dy, glow, scale, bold);
+                self.flat_text(text, x + dx, y + dy, glow, scale, bold);
             }
         }
-        self.glyph_pixels(rows, x, y, color, scale, bold);
+        self.flat_text(text, x, y, color, scale, bold);
     }
 
-    fn glyph_pixels(&mut self, rows: [u8; 7], x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        for (row, bits) in rows.into_iter().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let base_x = x + column * scale;
-                let base_y = y + i32::try_from(row).unwrap_or_default() * scale;
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        self.set(base_x + dx, base_y + dy, color);
-                    }
-                    if bold {
-                        self.set(base_x + scale, base_y + dy, color);
-                    }
+    fn flat_text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
+        for (left, top) in pixel_font::cells(text, x, y, scale) {
+            for y in top..top + scale {
+                for x in left..left + scale + i32::from(bold) {
+                    self.set(x, y, color);
                 }
             }
         }
     }
-}
-
-fn text_width(text: &str, scale: i32) -> i32 {
-    let glyphs = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
-    glyphs.saturating_mul(6 * scale).saturating_sub(scale)
 }
 
 fn apply_scanlines(pixels: &mut [u8]) {
@@ -379,64 +360,6 @@ impl TinyRandom {
 
     fn bounded(&mut self, bound: u32) -> u32 {
         if bound == 0 { 0 } else { self.next() % bound }
-    }
-}
-
-// Compact 5x7 terminal glyphs. Lowercase intentionally shares uppercase
-// outlines, matching the all-caps CRT aesthetic while retaining punctuation,
-// digits, and a visible fallback for arbitrary player names.
-#[allow(clippy::too_many_lines)]
-fn glyph_rows(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
-        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
-        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
-        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
-        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
-        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
-        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a],
-        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-        '1' => [0x04, 0x0c, 0x14, 0x04, 0x04, 0x04, 0x1f],
-        '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-        '3' => [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
-        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-        '5' => [0x1f, 0x10, 0x10, 0x1e, 0x01, 0x01, 0x1e],
-        '6' => [0x0e, 0x10, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e],
-        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        '=' => [0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
-        '<' => [0x01, 0x02, 0x04, 0x08, 0x04, 0x02, 0x01],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x08],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
-        ' ' => [0; 7],
-        _ => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
     }
 }
 

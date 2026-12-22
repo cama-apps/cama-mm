@@ -141,6 +141,27 @@ pub fn next_game_day_start_ts(timestamp: i64) -> Result<i64, GameDateError> {
     game_day_start_ts(timestamp).map(|start| start.saturating_add(GAME_DAY_SECONDS))
 }
 
+/// Check that `date` is a `YYYY-MM-DD` game date.
+pub fn validate_game_date(date: &str) -> Result<(), GameDateError> {
+    NaiveDate::parse_from_str(date, DATE_FORMAT)?;
+    Ok(())
+}
+
+/// The game dates after `last` up to and including `target`, or `target` alone
+/// when no date has been processed yet.
+pub fn game_dates_through(last: Option<&str>, target: &str) -> Result<Vec<String>, GameDateError> {
+    let target = NaiveDate::parse_from_str(target, DATE_FORMAT)?;
+    let first = match last {
+        Some(last) => NaiveDate::parse_from_str(last, DATE_FORMAT)? + TimeDelta::days(1),
+        None => target,
+    };
+    Ok(first
+        .iter_days()
+        .take_while(|date| *date <= target)
+        .map(|date| date.format(DATE_FORMAT).to_string())
+        .collect())
+}
+
 /// Return the weekday for a game-date string (`Monday = 0`, `Sunday = 6`).
 pub fn weekday_of_game_date(date: &str) -> Result<u32, GameDateError> {
     Ok(NaiveDate::parse_from_str(date, DATE_FORMAT)?
@@ -195,7 +216,29 @@ fn timestamp_to_utc(timestamp: f64) -> Option<DateTime<Utc>> {
 mod tests {
     use chrono::{TimeZone, Timelike};
 
-    use super::{fixed_pst, game_date_for, is_wednesday_date, next_game_day_start_ts};
+    use super::{
+        fixed_pst, game_date_for, game_dates_through, is_wednesday_date, next_game_day_start_ts,
+        validate_game_date,
+    };
+
+    #[test]
+    fn game_dates_run_from_the_day_after_the_last_one() {
+        assert_eq!(
+            game_dates_through(Some("2028-02-27"), "2028-03-01").expect("valid dates"),
+            ["2028-02-28", "2028-02-29", "2028-03-01"]
+        );
+        assert_eq!(
+            game_dates_through(None, "2026-12-31").expect("valid date"),
+            ["2026-12-31"]
+        );
+        assert!(
+            game_dates_through(Some("2027-01-01"), "2027-01-01")
+                .expect("valid dates")
+                .is_empty()
+        );
+        assert!(game_dates_through(None, "2026-02-30").is_err());
+        assert!(validate_game_date("2026-13-01").is_err());
+    }
 
     #[test]
     fn test_game_date_boundary_is_dst_stable_across_march_transition() {

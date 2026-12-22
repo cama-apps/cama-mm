@@ -8,18 +8,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cama_app::ai_http::production_ai_service_from_settings;
-use cama_app::draft::{DraftStateManager, SqliteDraftStatePersistence};
-use cama_app::service_container::ServiceContainer;
+use cama_app::draft::DraftStateManager;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::{
     audit_database,
     schema_manager::{MigrationSettings, initialize_or_migrate_with_settings},
 };
-use cama_runtime::discord_transport::DiscordGuildPlayerNameResolver;
+use cama_runtime::discord_transport::{DiscordGuildPlayerNameResolver, GuildPlayerNameResolver};
 use cama_runtime::gateway::{GatewayError, GatewaySession};
 use cama_runtime::gateway_events::GatewayEventObserver;
 use cama_runtime::herogrid_provider::HeroGridRegistrationProvider;
-use cama_runtime::inventory;
 use cama_runtime::match_provider::production_betting_flavor;
+use cama_runtime::neon::NeonDesk;
 use cama_runtime::player_name_archive::PlayerNameArchive;
 use cama_runtime::registration::InteractionResponseError;
 use cama_runtime::runtime_cli::{
@@ -29,7 +29,7 @@ use cama_runtime::{
     AdminMatchCorrectionRuntime, AdminRegistrationProvider, AdminRuntimePorts,
     AdvancedStatsRegistrationProvider, ApplicationConfig, AskRegistrationProvider,
     BlameLukeRegistrationProvider, CommandSpec, DigBonusRuntime, DigRegistrationProvider,
-    DiscordToken, DotaInfoRegistrationProvider, DraftRegistrationProvider,
+    DigRuntimePorts, DiscordToken, DotaInfoRegistrationProvider, DraftRegistrationProvider,
     DuelRegistrationProvider, EnrichmentRegistrationProvider, GatewayEventObservers,
     GatewaySessionEnd, GatewayTransport, GlobalInteractionHooks, HealthReporter,
     InfoRegistrationProvider, InteractionAllowedMentions, InteractionHandler,
@@ -38,19 +38,19 @@ use cama_runtime::{
     ManaRegistrationProvider, MatchRegistrationProvider, PetRegistrationProvider,
     PlayerRegistrationProvider, PlayerTriviaRegistrationProvider, PredictionRegistrationProvider,
     PredictionRuntimePorts, ProfileRegistrationProvider, PushNotificationRegistrationProvider,
-    RatingAnalysisRegistrationProvider, RawReactionObservers, RegistryBuilder,
-    ReminderRegistrationProvider, Runtime, RuntimeConfig, ScoutRegistrationProvider,
-    SerenityDiscordTransport, SerenityGateway, ShopRegistrationProvider, SqliteDatabaseInitializer,
-    SurveyRegistrationProvider, TaxRegistrationProvider, TriviaRegistrationProvider, UsageMonitor,
-    VanityTaxGatewayObserver, WrappedRegistrationProvider, check_health, curfew_sweep_worker_spec,
-    dig_weather_worker_spec, duel_challenges_worker_spec, economy_events_worker_spec,
-    first_game_pool_worker_spec, mana_auto_assign_worker_spec, manashop_debt_worker_spec,
-    pet_sweep_worker_spec_with_ai, prediction_digest_worker_spec, prediction_refresh_worker_spec,
-    readycheck_sweep_worker_spec, validate_production_registry,
+    RatingAnalysisRegistrationProvider, RawReactionObservers, RegistrationProvider,
+    RegistryBuilder, ReminderRegistrationProvider, Runtime, RuntimeConfig,
+    ScoutRegistrationProvider, SerenityDiscordTransport, SerenityGateway, ShopRegistrationProvider,
+    SqliteDatabaseInitializer, SurveyRegistrationProvider, TaxRegistrationProvider,
+    TriviaRegistrationProvider, UsageMonitor, VanityTaxGatewayObserver,
+    WrappedRegistrationProvider, check_health, curfew_sweep_worker_spec, dig_weather_worker_spec,
+    duel_challenges_worker_spec, economy_events_worker_spec, first_game_pool_worker_spec,
+    mana_auto_assign_worker_spec, manashop_debt_worker_spec, pet_sweep_worker_spec,
+    prediction_digest_worker_spec, prediction_refresh_worker_spec, readycheck_sweep_worker_spec,
+    validate_production_registry,
 };
 use cama_runtime::{
-    BettingRegistrationProvider, BettingRuntimeConfig, match_post_match_debrief_port,
-    match_wager_refresh_port,
+    BettingRegistrationProvider, match_post_match_debrief_port, match_wager_refresh_port,
 };
 use rusqlite::Connection;
 use tokio::sync::oneshot;
@@ -143,10 +143,6 @@ async fn main() -> ExitCode {
         Ok(Command::DatabaseAdmit { path, source }) => run_db_admit(path, source),
         Ok(Command::HealthCheck { path, maximum_age }) => run_health_check(path, maximum_age),
         Ok(Command::HealthSmoke { path }) => run_health_smoke(path).await,
-        Ok(Command::Inventory) => {
-            print_inventory();
-            ExitCode::SUCCESS
-        }
         Ok(Command::CatalogCheck { path }) => run_catalog_check(path),
         Err(message) => {
             eprintln!("{message}");
@@ -210,13 +206,9 @@ impl InteractionHandler for HealthSmokeCommand {
             ))
         })??;
         responder
-            .respond(
-                InteractionResponse::message(HEALTH_SMOKE_RESPONSE)
-                    .ephemeral()
-                    .without_mentions(),
-            )
+            .respond(InteractionResponse::message(HEALTH_SMOKE_RESPONSE).ephemeral())
             .await
-            .map_err(|error| InteractionHandlerError::Handler(error.to_string()))
+            .map_err(Into::into)
     }
 }
 
@@ -615,9 +607,6 @@ async fn run_serve() -> ExitCode {
         }
     };
 
-    // Construct the same typed service graph before connecting. Concrete
-    // command providers attach these components to `RegistryBuilder` as each
-    // production interaction adapter is ported.
     let production_ai_service = match application_config
         .llm
         .selected_api_key
@@ -639,20 +628,12 @@ async fn run_serve() -> ExitCode {
         },
         None => None,
     };
-    let mut service_options =
-        application_config.service_container_options(Some(Arc::clone(&opendota)));
-    service_options.production_ai_service = production_ai_service.clone();
-    let mut service_container = ServiceContainer::new(&config.db_path, service_options);
-    service_container.initialize();
-    let vanity_tax_service = match service_container.components() {
-        Ok(components) => Arc::clone(&components.vanity_tax_service),
-        Err(error) => {
-            error!(%error, "could not resolve vanity-tax runtime service");
-            return ExitCode::from(1);
-        }
-    };
+    let vanity_tax_service = Arc::new(VanityTaxService::new(
+        &config.db_path,
+        application_config.values.vanity_tax_rate,
+    ));
     let archive_path = config.db_path.clone();
-    let player_names =
+    let name_archive =
         match tokio::task::spawn_blocking(move || PlayerNameArchive::load(archive_path))
             .await
             .map_err(|error| error.to_string())
@@ -666,8 +647,17 @@ async fn run_serve() -> ExitCode {
         };
     let discord_transport = Arc::new(
         SerenityDiscordTransport::with_gamba_channel_id(application_config.channels.gamba)
-            .with_player_name_archive(player_names),
+            .with_player_name_archive(name_archive),
     );
+    let player_names: Arc<dyn GuildPlayerNameResolver> = Arc::new(
+        DiscordGuildPlayerNameResolver::new(discord_transport.clone()),
+    );
+    let neon = Arc::new(NeonDesk::new(
+        &config.db_path,
+        application_config.neon(),
+        discord_transport.clone(),
+        production_ai_service.clone(),
+    ));
     let draft_states = Arc::new(DraftStateManager::default());
     let lobby_provider = match LobbyRegistrationProvider::new(
         &config.db_path,
@@ -692,6 +682,7 @@ async fn run_serve() -> ExitCode {
         Arc::clone(&opendota),
         discord_transport.clone(),
         &application_config,
+        Arc::clone(&neon),
     );
     let dota_info_provider = match DotaInfoRegistrationProvider::production_with_recent(
         &config.db_path,
@@ -708,9 +699,7 @@ async fn run_serve() -> ExitCode {
         &application_config,
         Arc::clone(&opendota),
     ) {
-        Ok(provider) => provider.with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        ))),
+        Ok(provider) => provider.with_player_names(Arc::clone(&player_names)),
         Err(error) => {
             error!(%error, "enrichment runtime construction refused startup");
             return ExitCode::from(1);
@@ -748,11 +737,12 @@ async fn run_serve() -> ExitCode {
     } else {
         None
     };
-    let betting_provider = BettingRegistrationProvider::with_runtime_config_and_vanity_tax(
-        config.db_path.clone(),
-        BettingRuntimeConfig::from_application_config(&application_config),
+    let betting_provider = BettingRegistrationProvider::new(
+        &config.db_path,
+        &application_config,
         discord_transport.clone(),
-        vanity_tax_service.clone() as Arc<dyn cama_runtime::betting_provider::BettingVanityTaxPort>,
+        Arc::clone(&vanity_tax_service),
+        Arc::clone(&neon),
     );
     betting_provider.set_wager_refresh_port(match_wager_refresh_port(match_provider.clone()));
     if let Err(error) = match_provider
@@ -765,9 +755,7 @@ async fn run_serve() -> ExitCode {
         &config.db_path,
         &application_config,
         production_ai_service.clone(),
-        Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        )),
+        Arc::clone(&player_names),
     )) {
         error!(%error, "match/betting flavor composition refused startup");
         return ExitCode::from(1);
@@ -788,31 +776,15 @@ async fn run_serve() -> ExitCode {
         error!(%error, "queue hype composition refused startup");
         return ExitCode::from(1);
     }
-    if let Some(neon_llm) = cama_runtime::neon_llm::NeonLlm::production(
-        &config.db_path,
-        production_ai_service.clone(),
-        Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        )),
-    ) && let Err(error) = betting_provider
-        .attach_neon_llm(neon_llm.clone())
-        .and_then(|()| registration_provider.attach_neon_llm(neon_llm))
-    {
-        error!(%error, "Neon model composition refused startup");
-        return ExitCode::from(1);
-    }
-    let draft_provider = match DraftRegistrationProvider::new_with_reminder_scheduler_and_neon(
+    let draft_provider = match DraftRegistrationProvider::new(
         &config.db_path,
         &application_config,
         lobby_provider.match_lobby_port(),
         Arc::clone(&draft_states),
         discord_transport.clone(),
         Arc::new(match_provider.clone()),
-        registration_provider.draft_neon_observer(),
-    )
-    .and_then(|provider| {
-        provider.with_persistence(Arc::new(SqliteDraftStatePersistence::new(&config.db_path)))
-    }) {
+        Arc::clone(&neon),
+    ) {
         Ok(provider) => provider,
         Err(error) => {
             error!(%error, "draft runtime construction refused startup");
@@ -873,9 +845,7 @@ async fn run_serve() -> ExitCode {
         production_ai_service.clone(),
         Some(Arc::clone(&vanity_tax_service)),
     )
-    .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-        discord_transport.clone(),
-    )));
+    .with_player_names(Arc::clone(&player_names));
     let duel_provider = DuelRegistrationProvider::new(
         &config.db_path,
         &application_config,
@@ -898,12 +868,10 @@ async fn run_serve() -> ExitCode {
             market_discord: discord_transport.clone(),
             gamba_guilds: discord_transport.clone(),
             discord: discord_transport.clone(),
-            ai: production_ai_service.clone(),
+            neon: Arc::clone(&neon),
         },
     )
-    .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-        discord_transport.clone(),
-    )));
+    .with_player_names(Arc::clone(&player_names));
     let trivia_provider = match TriviaRegistrationProvider::new(
         &config.db_path,
         &application_config,
@@ -911,9 +879,7 @@ async fn run_serve() -> ExitCode {
         discord_transport.clone(),
         Some(reminder_provider.hooks()),
     ) {
-        Ok(provider) => provider.with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        ))),
+        Ok(provider) => provider.with_player_names(Arc::clone(&player_names)),
         Err(error) => {
             error!(%error, "trivia runtime construction refused startup");
             return ExitCode::from(1);
@@ -935,28 +901,27 @@ async fn run_serve() -> ExitCode {
         usage_monitor.clone(),
         production_ai_service.is_some(),
     );
-    let dig_bonus_runtime = DigBonusRuntime::from_application_config(
+    let dig_bonus_runtime = DigBonusRuntime::new(
         &config.db_path,
         &application_config,
         trivia_provider.catalog(),
         betting_provider.clone(),
         discord_transport.clone(),
     )
-    .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-        discord_transport.clone(),
-    )));
+    .with_player_names(Arc::clone(&player_names));
     let dig_provider = match DigRegistrationProvider::production(
         &config.db_path,
         &application_config,
-        Arc::clone(&vanity_tax_service),
-        discord_transport.clone(),
-        Some(reminder_provider.hooks()),
-        production_ai_service.clone(),
-        Arc::new(dig_bonus_runtime.clone()),
+        DigRuntimePorts {
+            discord: discord_transport.clone(),
+            reminder_hooks: Some(reminder_provider.hooks()),
+            ai_service: production_ai_service.clone(),
+            neon: Arc::clone(&neon),
+            vanity_tax: Some(Arc::clone(&vanity_tax_service)),
+            bonus_dispatcher: Some(Arc::new(dig_bonus_runtime.clone())),
+        },
     ) {
-        Ok(provider) => provider.with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        ))),
+        Ok(provider) => provider.with_player_names(Arc::clone(&player_names)),
         Err(error) => {
             error!(%error, "Dig runtime construction refused startup");
             return ExitCode::from(1);
@@ -967,23 +932,15 @@ async fn run_serve() -> ExitCode {
             .previous_heartbeat_unix_ms()
             .and_then(|millis| i64::try_from(millis / 1000).ok()),
     );
-    let mana_provider = ManaRegistrationProvider::new(
-        &config.db_path,
-        &application_config,
-        discord_transport.clone(),
-    )
-    .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-        discord_transport.clone(),
-    )));
+    let mana_provider = ManaRegistrationProvider::new(&config.db_path, discord_transport.clone())
+        .with_player_names(Arc::clone(&player_names));
     let player_trivia_provider = PlayerTriviaRegistrationProvider::new(
         &config.db_path,
         &application_config,
         Arc::clone(&vanity_tax_service),
         discord_transport.clone(),
     )
-    .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-        discord_transport.clone(),
-    )));
+    .with_player_names(Arc::clone(&player_names));
     let info_provider = InfoRegistrationProvider::new(
         &config.db_path,
         &application_config,
@@ -991,32 +948,24 @@ async fn run_serve() -> ExitCode {
     );
     let rating_analysis_provider =
         match RatingAnalysisRegistrationProvider::new(&config.db_path, &application_config) {
-            Ok(provider) => provider.with_player_names(Arc::new(
-                DiscordGuildPlayerNameResolver::new(discord_transport.clone()),
-            )),
+            Ok(provider) => provider.with_player_names(Arc::clone(&player_names)),
             Err(error) => {
                 error!(%error, "rating-analysis runtime construction refused startup");
                 return ExitCode::from(1);
             }
         };
     let blame_luke_provider = BlameLukeRegistrationProvider::new(&config.db_path)
-        .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        )));
+        .with_player_names(Arc::clone(&player_names));
     let tax_provider = TaxRegistrationProvider::new(
         &config.db_path,
         &application_config,
         Arc::clone(&vanity_tax_service),
     )
-    .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-        discord_transport.clone(),
-    )));
+    .with_player_names(Arc::clone(&player_names));
     let scout_provider = match ScoutRegistrationProvider::new(
         &config.db_path,
         Arc::clone(&draft_states),
-        Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        )),
+        Arc::clone(&player_names),
         discord_transport.clone(),
     ) {
         Ok(provider) => provider,
@@ -1035,10 +984,9 @@ async fn run_serve() -> ExitCode {
         &application_config,
         discord_transport.clone(),
         production_ai_service.clone(),
+        neon,
     ) {
-        Ok(provider) => provider.with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        ))),
+        Ok(provider) => provider.with_player_names(Arc::clone(&player_names)),
         Err(error) => {
             error!(%error, "Shop runtime construction refused startup");
             return ExitCode::from(1);
@@ -1083,124 +1031,64 @@ async fn run_serve() -> ExitCode {
         RawReactionObservers::new(vec![lobby_provider.raw_reaction_observer()]);
     let global_interaction_hooks = GlobalInteractionHooks::new(usage_monitor);
 
+    let herogrid_provider =
+        HeroGridRegistrationProvider::new(&config.db_path, Arc::clone(&draft_states))
+            .with_player_names(Arc::clone(&player_names));
+    let profile_provider = ProfileRegistrationProvider::new(&config.db_path, Arc::clone(&opendota))
+        .with_player_names(Arc::clone(&player_names));
+    let advanced_stats_provider =
+        AdvancedStatsRegistrationProvider::new(&config.db_path).with_player_names(player_names);
+    let ask_provider = production_ai_service.as_ref().map(|ai_service| {
+        AskRegistrationProvider::new(
+            &config.db_path,
+            Arc::clone(ai_service),
+            application_config.values.ai_features_enabled,
+            application_config.values.ai_rate_limit_requests,
+            application_config.values.ai_rate_limit_window,
+        )
+    });
+    let mut providers: Vec<(&str, &dyn RegistrationProvider)> = vec![
+        ("Hero Grid", &herogrid_provider),
+        ("Scout", &scout_provider),
+        ("Wrapped", &wrapped_provider),
+        ("Shop", &shop_provider),
+        ("survey", &survey_provider),
+        ("player registration", &registration_provider),
+        ("profile", &profile_provider),
+        ("Dota information", &dota_info_provider),
+        ("enrichment", &enrichment_provider),
+        ("reminder", &reminder_provider),
+        ("push notification", &push_notification_provider),
+        ("Pet", &pet_provider),
+        ("duel", &duel_provider),
+        ("Mafia", &mafia_provider),
+        ("prediction", &prediction_provider),
+        ("trivia", &trivia_provider),
+        ("Dig bonus", &dig_bonus_runtime),
+        ("Dig", &dig_provider),
+        ("mana", &mana_provider),
+        ("Player Trivia", &player_trivia_provider),
+        ("information", &info_provider),
+        ("rating analysis", &rating_analysis_provider),
+        ("Blame Luke", &blame_luke_provider),
+        ("Tax Man", &tax_provider),
+        ("advanced statistics", &advanced_stats_provider),
+        ("lobby", &lobby_provider),
+        ("draft", &draft_provider),
+        ("admin", &admin_provider),
+    ];
+    if let Some(ask) = &ask_provider {
+        providers.push(("ask", ask));
+    }
+    if let Some(deadlock) = &deadlock_provider {
+        providers.push(("Deadlock", deadlock));
+    }
     let mut registry = RegistryBuilder::default();
-    if let Err(error) = registry.add_provider(
-        &HeroGridRegistrationProvider::new(&config.db_path, Arc::clone(&draft_states))
-            .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-                discord_transport.clone(),
-            ))),
-    ) {
-        error!(%error, "could not register Hero Grid command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&scout_provider) {
-        error!(%error, "could not register Scout command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&wrapped_provider) {
-        error!(%error, "could not register Wrapped command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&shop_provider) {
-        error!(%error, "could not register Shop command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&survey_provider) {
-        error!(%error, "could not register survey command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&registration_provider) {
-        error!(%error, "could not register player registration command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(
-        &ProfileRegistrationProvider::new(&config.db_path, Arc::clone(&opendota))
-            .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-                discord_transport.clone(),
-            ))),
-    ) {
-        error!(%error, "could not register profile command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&dota_info_provider) {
-        error!(%error, "could not register Dota information command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&enrichment_provider) {
-        error!(%error, "could not register enrichment command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&reminder_provider) {
-        error!(%error, "could not register reminder command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&push_notification_provider) {
-        error!(%error, "could not register push notification command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&pet_provider) {
-        error!(%error, "could not register conditional Pet command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&duel_provider) {
-        error!(%error, "could not register duel command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&mafia_provider) {
-        error!(%error, "could not register Mafia command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&prediction_provider) {
-        error!(%error, "could not register prediction command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&trivia_provider) {
-        error!(%error, "could not register trivia command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&dig_bonus_runtime) {
-        error!(%error, "could not register Dig bonus component provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&dig_provider) {
-        error!(%error, "could not register Dig command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&mana_provider) {
-        error!(%error, "could not register mana command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&player_trivia_provider) {
-        error!(%error, "could not register Player Trivia command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&info_provider) {
-        error!(%error, "could not register information command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&rating_analysis_provider) {
-        error!(%error, "could not register rating-analysis command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&blame_luke_provider) {
-        error!(%error, "could not register Blame Luke command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&tax_provider) {
-        error!(%error, "could not register Tax Man command provider");
-        return ExitCode::from(1);
-    }
-    let advanced_stats_provider = AdvancedStatsRegistrationProvider::new(&config.db_path)
-        .with_player_names(Arc::new(DiscordGuildPlayerNameResolver::new(
-            discord_transport.clone(),
-        )));
-    if let Err(error) = registry.add_provider(&advanced_stats_provider) {
-        error!(%error, "could not register advanced-statistics command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&lobby_provider) {
-        error!(%error, "could not register lobby command provider");
-        return ExitCode::from(1);
+    for (name, provider) in providers {
+        if let Err(error) = registry.add_provider(provider) {
+            error!(%error, provider = name, "could not register commands");
+            return ExitCode::from(1);
+        }
     }
     let match_registration = match &deadlock_provider {
         Some(deadlock) => match_provider.register_with_deadlock(&mut registry, deadlock.handler()),
@@ -1219,36 +1107,6 @@ async fn run_serve() -> ExitCode {
     if let Err(error) = betting_registration {
         error!(%error, "could not register betting command provider");
         return ExitCode::from(1);
-    }
-    if let Some(deadlock) = &deadlock_provider
-        && let Err(error) = registry.add_provider(deadlock)
-    {
-        error!(%error,"could not register Deadlock commands");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&draft_provider) {
-        error!(%error, "could not register draft command provider");
-        return ExitCode::from(1);
-    }
-    if let Err(error) = registry.add_provider(&admin_provider) {
-        error!(%error, "could not register admin command provider");
-        return ExitCode::from(1);
-    }
-    if let Some(ai_service) = production_ai_service.as_ref() {
-        let ask_provider = AskRegistrationProvider::new(
-            &config.db_path,
-            Arc::clone(ai_service),
-            application_config.values.ai_features_enabled,
-            application_config.values.ai_rate_limit_requests,
-            application_config.values.ai_rate_limit_window,
-        );
-        if let Err(error) = registry.add_provider(&ask_provider) {
-            error!(%error, "could not register ask command provider");
-            return ExitCode::from(1);
-        }
-    }
-    if inventory::global_command_sync_allowed(inventory::required_count()) {
-        registry.enable_global_command_sync();
     }
     let registry = registry.build();
     if let Err(error) =
@@ -1314,7 +1172,7 @@ async fn run_serve() -> ExitCode {
     let survey_recovery_worker = survey_provider.recovery_worker_spec();
     let mafia_phase_worker = mafia_provider.worker_spec(discord_transport.clone());
     let betting_view_timeout_worker = betting_provider.timeout_worker();
-    let pet_sweep_worker = pet_sweep_worker_spec_with_ai(
+    let pet_sweep_worker = pet_sweep_worker_spec(
         &config.db_path,
         &application_config,
         discord_transport.clone(),
@@ -1354,7 +1212,6 @@ async fn run_serve() -> ExitCode {
         git_sha = %env::var("GIT_SHA").unwrap_or_else(|_| "unknown".to_owned()),
         db_path = %config.db_path.display(),
         registered_commands = registry.commands().len(),
-        required_cutover_items = inventory::required_count(),
         "starting Rust Discord runtime"
     );
     let mut runtime = Runtime::new(
@@ -1574,29 +1431,6 @@ fn run_db_admit(path: PathBuf, source: PathBuf) -> ExitCode {
             eprintln!("incompatible: {issue}");
         }
         ExitCode::from(2)
-    }
-}
-
-fn print_inventory() {
-    println!(
-        "wired={} required={}",
-        inventory::wired_count(),
-        inventory::required_count()
-    );
-    for (category, items) in [
-        ("extension", inventory::PYTHON_EXTENSIONS),
-        ("gateway-event", inventory::PYTHON_GATEWAY_EVENTS),
-        ("ready-recovery", inventory::PYTHON_READY_RECOVERY_ACTIONS),
-        ("background-task", inventory::PYTHON_BACKGROUND_TASKS),
-        ("external-provider", inventory::EXTERNAL_PROVIDERS),
-        ("configuration", inventory::CONFIGURATION_DOMAINS),
-    ] {
-        for item in items {
-            println!(
-                "{category}\t{:?}\t{}\t{}",
-                item.status, item.python_name, item.rust_boundary
-            );
-        }
     }
 }
 

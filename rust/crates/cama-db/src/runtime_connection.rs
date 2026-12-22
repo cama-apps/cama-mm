@@ -93,14 +93,6 @@ impl RuntimeConnectionReuse {
             });
         Self { path }
     }
-
-    /// Idle connections currently kept for this database.
-    #[must_use]
-    pub fn idle_connections(&self) -> usize {
-        registry()
-            .get(&self.path)
-            .map_or(0, |registration| registration.pool.idle().len())
-    }
 }
 
 impl Drop for RuntimeConnectionReuse {
@@ -224,6 +216,15 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
+
+    impl RuntimeConnectionReuse {
+        /// Idle connections currently kept for this database.
+        fn idle_connections(&self) -> usize {
+            registry()
+                .get(&self.path)
+                .map_or(0, |registration| registration.pool.idle().len())
+        }
+    }
 
     fn database() -> NamedTempFile {
         let file = NamedTempFile::new().expect("temporary database");

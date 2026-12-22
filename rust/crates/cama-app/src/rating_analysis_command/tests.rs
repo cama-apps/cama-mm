@@ -259,10 +259,11 @@ fn test_non_admin_blocked() {
             .as_deref()
             .is_some_and(|content| content.contains("admin-only"))
     );
-    assert!(command.match_port().backfill_calls.is_empty());
+    assert!(command.matches.backfill_calls.is_empty());
     assert!(
         command
-            .comparison_port()
+            .comparisons
+            .as_ref()
             .expect("configured comparison")
             .summary_calls
             .is_empty()
@@ -299,7 +300,7 @@ fn test_backfill_success_renders_summary() {
 
     let plan = command.execute(&input("backfill"));
 
-    assert_eq!(command.match_port().backfill_calls, [(Some(12_345), true)]);
+    assert_eq!(command.matches.backfill_calls, [(Some(12_345), true)]);
     assert_eq!(plan.deliveries.len(), 2);
     let embed = last_embed(&plan);
     assert_eq!(embed.title.as_deref(), Some("OpenSkill Backfill Complete"));
@@ -386,7 +387,11 @@ fn test_compare_error_payload_handled() {
             .is_some_and(|content| content.contains("Insufficient data"))
     );
     assert_eq!(
-        command.comparison_port().expect("comparison").summary_calls,
+        command
+            .comparisons
+            .as_ref()
+            .expect("comparison")
+            .summary_calls,
         [Some(12_345)]
     );
 }
@@ -413,7 +418,7 @@ fn test_compare_renders_summary_and_chart() {
             .map(|attachment| attachment.filename.as_str()),
         Some("comparison.png")
     );
-    assert_eq!(command.drawing_port().comparison_calls, 1);
+    assert_eq!(command.drawing.comparison_calls, 1);
 }
 
 #[test]
@@ -507,7 +512,7 @@ fn test_calibration_renders_chart() {
             .map(|attachment| attachment.filename.as_str()),
         Some("calibration.png")
     );
-    assert_eq!(command.drawing_port().calibration_calls, 1);
+    assert_eq!(command.drawing.calibration_calls, 1);
 }
 
 #[test]
@@ -528,7 +533,7 @@ fn test_trend_requires_at_least_20_matches() {
             .as_deref()
             .is_some_and(|content| content.contains("20 matches"))
     );
-    assert!(command.drawing_port().trend_calls.is_empty());
+    assert!(command.drawing.trend_calls.is_empty());
 }
 
 #[test]
@@ -553,7 +558,7 @@ fn test_trend_renders_chart_with_enough_matches() {
             .map(|attachment| attachment.filename.as_str()),
         Some("trend.png")
     );
-    assert_eq!(command.drawing_port().trend_calls, [20]);
+    assert_eq!(command.drawing.trend_calls, [20]);
 }
 
 #[test]
@@ -568,7 +573,7 @@ fn test_unregistered_target() {
         last_delivery(&plan).content.as_deref(),
         Some("Ghost is not registered.")
     );
-    assert!(command.player_port().rating_calls.is_empty());
+    assert!(command.players.rating_calls.is_empty());
 }
 
 #[test]
@@ -619,7 +624,7 @@ fn test_player_with_openskill_data_calibrated() {
     assert!(!history.contains("+1.50"));
     assert!(history.contains("(perf×1.500)"));
     assert!(history.contains("(streak W3×1.20)"));
-    assert_eq!(command.match_port().history_calls, [(42, Some(12_345), 5)]);
+    assert_eq!(command.matches.history_calls, [(42, Some(12_345), 5)]);
 }
 
 struct SpyMath {
@@ -668,10 +673,7 @@ fn test_player_uses_canonical_calibration_helper() {
     let plan = command.execute(&request);
 
     assert!(field(last_embed(&plan), "Calibrated").contains("Yes"));
-    assert_eq!(
-        command.math_port().calibration_calls.borrow().as_slice(),
-        &[6.0]
-    );
+    assert_eq!(command.math.calibration_calls.borrow().as_slice(), &[6.0]);
 }
 
 #[test]
@@ -735,5 +737,5 @@ fn test_player_defaults_to_invoker() {
             .as_deref()
             .is_some_and(|title| title.contains("Admin"))
     );
-    assert_eq!(command.player_port().player_calls, [(1, Some(12_345))]);
+    assert_eq!(command.players.player_calls, [(1, Some(12_345))]);
 }

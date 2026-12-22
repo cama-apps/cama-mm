@@ -24,8 +24,10 @@ impl DeadlockHandler {
         let lobby_lock = self.lobby_lock(guild);
         let _guard = lobby_lock.lock().await;
         let repo = DeadlockRepository::new(&self.path);
-        let previous =
-            blocking(move || repo.lobby_publication(guild).map_err(|e| e.to_string())).await?;
+        let previous = blocking("Deadlock", move || {
+            repo.lobby_publication(guild).map_err(|e| e.to_string())
+        })
+        .await?;
         self.resolve_lobby_channel(guild, previous.map(|p| p.channel_id as u64))
             .await
     }
@@ -38,7 +40,7 @@ impl DeadlockHandler {
         let guild = context.guild;
         let channel_id = positive_id(channel)?;
         let lookup = repo.clone();
-        if blocking(move || {
+        if blocking("Deadlock", move || {
             lookup
                 .is_match_channel(guild, channel_id)
                 .map_err(|e| e.to_string())
@@ -61,7 +63,7 @@ impl DeadlockHandler {
         let Some(parent) = parent.map(positive_id).transpose()? else {
             return Ok(false);
         };
-        blocking(move || {
+        blocking("Deadlock", move || {
             repo.is_match_channel(guild, parent)
                 .map_err(|e| e.to_string())
         })
@@ -79,8 +81,10 @@ impl DeadlockHandler {
         let _guard = lobby_lock.lock().await;
         let repo = DeadlockRepository::new(&self.path);
         let lookup = repo.clone();
-        let previous =
-            blocking(move || lookup.lobby_publication(guild).map_err(|e| e.to_string())).await?;
+        let previous = blocking("Deadlock", move || {
+            lookup.lobby_publication(guild).map_err(|e| e.to_string())
+        })
+        .await?;
         let channel = self
             .resolve_lobby_channel(guild, previous.as_ref().map(|p| p.channel_id as u64))
             .await?;
@@ -104,9 +108,9 @@ impl DeadlockHandler {
                 .remove(&guild);
         }
         let prepare = repo.clone();
-        let mut publication = blocking(move || {
+        let mut publication = blocking("Deadlock", move || {
             prepare
-                .prepare_lobby_publication(guild, channel as i64, format, now())
+                .prepare_lobby_publication(guild, channel as i64, format, unix_now())
                 .map_err(|e| e.to_string())
         })
         .await?;
@@ -118,12 +122,12 @@ impl DeadlockHandler {
             } else {
                 let replace = repo.clone();
                 let missing = publication.clone();
-                publication = blocking(move || {
+                publication = blocking("Deadlock", move || {
                     replace
-                        .replace_missing_lobby_message(guild, &missing, now())
+                        .replace_missing_lobby_message(guild, &missing, unix_now())
                         .map_err(|e| e.to_string())?;
                     replace
-                        .prepare_lobby_publication(guild, channel as i64, format, now())
+                        .prepare_lobby_publication(guild, channel as i64, format, unix_now())
                         .map_err(|e| e.to_string())
                 })
                 .await?;
@@ -187,8 +191,8 @@ impl DeadlockHandler {
         }
         let saved = publication.clone();
         let message = positive_id(receipt.message_id)?;
-        blocking(move || {
-            repo.save_lobby_message(guild, &saved, message, now())
+        blocking("Deadlock", move || {
+            repo.save_lobby_message(guild, &saved, message, unix_now())
                 .map_err(|e| e.to_string())
         })
         .await?;
@@ -243,7 +247,11 @@ impl GatewayEventObserver for DeadlockLobbyObserver {
         }
         let user = positive_id(member.user_id)?;
         let repo = DeadlockRepository::new(&self.handler.path);
-        if blocking(move || repo.is_queued(guild, user).map_err(|e| e.to_string())).await? {
+        if blocking("Deadlock", move || {
+            repo.is_queued(guild, user).map_err(|e| e.to_string())
+        })
+        .await?
+        {
             self.handler.publish_lobby(guild, None).await?;
         }
         Ok(())
@@ -253,7 +261,11 @@ impl GatewayEventObserver for DeadlockLobbyObserver {
         if self.handler.config.allows(guild) {
             let user = positive_id(user_id)?;
             let repo = DeadlockRepository::new(&self.handler.path);
-            if blocking(move || repo.queue_leave(guild, user).map_err(|e| e.to_string())).await? {
+            if blocking("Deadlock", move || {
+                repo.queue_leave(guild, user).map_err(|e| e.to_string())
+            })
+            .await?
+            {
                 self.handler.publish_lobby(guild, None).await?;
             }
         }

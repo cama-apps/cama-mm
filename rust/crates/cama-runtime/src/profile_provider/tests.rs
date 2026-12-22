@@ -470,13 +470,26 @@ fn balance_history_snapshot_reads_the_production_adapter_from_an_existing_schema
     let database = migrated_player_fixture();
     insert_economy_chart_fixture(&database);
 
-    let snapshot = read_balance_history_snapshot(database.path(), 100, 42)
-        .expect("production balance-history snapshot");
+    let history = BalanceHistoryService::new(
+        profile_balance_history::SqliteBalanceHistoryPort::new(database.path()),
+    )
+    .get_balance_event_series(100, 42);
 
-    assert_eq!(snapshot.event_count, 2);
-    assert_eq!(snapshot.source_event_counts.get("bonus"), Some(&2));
-    assert_eq!(snapshot.source_totals.get("bonus"), Some(&15));
-    assert_eq!(snapshot.source_event_counts.values().sum::<usize>(), 2);
+    assert_eq!(history.series.len(), 2);
+    assert!(
+        history
+            .series
+            .iter()
+            .all(|point| point.event.source == "bonus")
+    );
+    assert_eq!(
+        history
+            .series
+            .iter()
+            .map(|point| point.event.delta)
+            .sum::<i64>(),
+        15
+    );
 }
 
 fn insert_heroes_chart_fixture(database: &NamedTempFile) {
@@ -1320,9 +1333,15 @@ async fn sixth_profile_command_is_rejected_privately_before_defer() {
     assert_eq!(captured.followups.len(), 5);
     assert_eq!(captured.immediate.len(), 1);
     assert!(captured.immediate[0].ephemeral);
-    assert_eq!(
-        captured.immediate[0].content,
-        "⏳ Please wait 30s before using `/profile` again."
+    // The first five commands take a moment, so the wait may be under 30 seconds.
+    let notice = &captured.immediate[0].content;
+    let seconds = notice
+        .strip_prefix("⏳ Please wait ")
+        .and_then(|rest| rest.strip_suffix("s before using `/profile` again."))
+        .and_then(|seconds| seconds.parse::<u64>().ok());
+    assert!(
+        seconds.is_some_and(|seconds| (1..=30).contains(&seconds)),
+        "{notice}"
     );
 }
 
@@ -1343,7 +1362,19 @@ async fn profile_view_expires_deletes_message_and_rejects_late_buttons() {
         .handle(command_request(100, Vec::new()), responder.clone())
         .await
         .expect("profile command");
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while responder
+            .captured
+            .lock()
+            .expect("captures")
+            .deleted
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the expired view is deleted");
     registry
         .component_handler("profile:1:overview")
         .expect("profile component handler")
@@ -1365,6 +1396,7 @@ async fn profile_view_expires_deletes_message_and_rejects_late_buttons() {
         Some(
             &InteractionResponse::message("This profile view has expired. Run `/profile` again.")
                 .ephemeral()
+                .without_mentions()
         )
     );
 }
@@ -1807,13 +1839,7 @@ fn test_predictions_tab_open_position() {
     let database = migrated_player_fixture();
     let (repository, prediction_id) = insert_profile_prediction(&database, "Will it rain?");
     let receipt = repository
-        .buy_contracts_atomic_with_max(
-            prediction_id,
-            100,
-            ContractSide::Yes,
-            3,
-            cama_db::predictions_repository::MAX_CONTRACTS_PER_TRADE,
-        )
+        .buy_contracts_atomic_with_max(prediction_id, 100, ContractSide::Yes, 3, 1_000)
         .expect("buy profile prediction contracts");
     let page = prediction_page(&database);
 
@@ -1839,13 +1865,7 @@ fn test_predictions_tab_resolved_win() {
     let database = migrated_player_fixture();
     let (repository, prediction_id) = insert_profile_prediction(&database, "Will it snow?");
     let receipt = repository
-        .buy_contracts_atomic_with_max(
-            prediction_id,
-            100,
-            ContractSide::Yes,
-            3,
-            cama_db::predictions_repository::MAX_CONTRACTS_PER_TRADE,
-        )
+        .buy_contracts_atomic_with_max(prediction_id, 100, ContractSide::Yes, 3, 1_000)
         .expect("buy winning prediction contracts");
     PredictionResolutionRepository::new(database.path())
         .settle_orderbook(
@@ -1873,13 +1893,7 @@ fn test_predictions_tab_resolved_loss() {
     let database = migrated_player_fixture();
     let (repository, prediction_id) = insert_profile_prediction(&database, "Will it hail?");
     let receipt = repository
-        .buy_contracts_atomic_with_max(
-            prediction_id,
-            100,
-            ContractSide::Yes,
-            3,
-            cama_db::predictions_repository::MAX_CONTRACTS_PER_TRADE,
-        )
+        .buy_contracts_atomic_with_max(prediction_id, 100, ContractSide::Yes, 3, 1_000)
         .expect("buy losing prediction contracts");
     PredictionResolutionRepository::new(database.path())
         .settle_orderbook(

@@ -11,14 +11,22 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
-use cama_app::player_trivia_service as app;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::player_trivia_service::{PlayerLabels, PlayerTriviaService};
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::loan_repository::LoanRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
-use cama_db::player_trivia as db;
+use cama_db::player_trivia::{
+    PlayerTriviaQuestion, PlayerTriviaRepository, PlayerTriviaRepositoryError,
+    StoredPlayerTriviaSession,
+};
+use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
+use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -38,9 +46,6 @@ use crate::registration::{
 const COMPONENT_PREFIX: &str = "player_trivia:";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
 const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
-const JOPACOIN_EMOTE: &str = "<:jopacoin:954159801049440297>";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const COMMAND_RATE_LIMIT: Duration = Duration::from_secs(5);
 const OPTION_LABELS: [&str; 4] = ["A", "B", "C", "D"];
 
@@ -84,18 +89,22 @@ impl PlayerTriviaRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn PlayerTriviaDiscordPort>,
     ) -> Self {
-        let repository =
-            RuntimePlayerTriviaRepository::new(database_path.as_ref(), config, vanity_tax);
-        let service = Arc::new(app::PlayerTriviaService::new(Arc::new(repository.clone())));
+        let repository = PlayerTriviaRepository::new(database_path.as_ref());
+        let service = Arc::new(PlayerTriviaService::new(Arc::new(repository.clone())));
         let event_config = EconomyEventsWorkerConfig::from_application_config(config).event;
         Self {
             handler: Arc::new(PlayerTriviaInteractionHandler {
                 state: Arc::new(PlayerTriviaRuntimeState {
                     player_names: Arc::new(DiscordIdPlayerNameResolver),
                     repository,
+                    profit_deductions: ProfitDeductionSource::from_config(
+                        config,
+                        database_path.as_ref().to_path_buf(),
+                        Some(vanity_tax),
+                    ),
                     service,
                     penalties: LoanRepository::new(database_path.as_ref()),
                     pets: PetEvolutionRepository::new(database_path.as_ref()),
@@ -178,8 +187,9 @@ type PlayerLocks = BTreeMap<(i64, i64), Weak<tokio::sync::Mutex<()>>>;
 
 struct PlayerTriviaRuntimeState {
     player_names: Arc<dyn GuildPlayerNameResolver>,
-    repository: RuntimePlayerTriviaRepository,
-    service: Arc<app::PlayerTriviaService<RuntimePlayerTriviaRepository>>,
+    repository: PlayerTriviaRepository,
+    profit_deductions: ProfitDeductionSource,
+    service: Arc<PlayerTriviaService>,
     penalties: LoanRepository,
     pets: PetEvolutionRepository,
     economy_events: Arc<SqliteEconomyEventService>,
@@ -235,6 +245,17 @@ impl PlayerTriviaRuntimeState {
         Ok(lock)
     }
 
+    /// Run one repository call on the blocking pool.
+    async fn stored<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&PlayerTriviaRepository) -> Result<T, PlayerTriviaRepositoryError>
+        + Send
+        + 'static,
+    ) -> Result<T, String> {
+        let repository = self.repository.clone();
+        blocking("player-trivia storage", move || call(&repository)).await
+    }
+
     async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
         self.player_names
             .resolve_names(guild_id, &[user_id])
@@ -284,14 +305,9 @@ impl PlayerTriviaRuntimeState {
             return Ok(());
         }
 
-        let repository = self.repository.clone();
-        let registered = tokio::task::spawn_blocking(move || {
-            repository
-                .player_exists(user_id, guild_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia registration task failed: {error}"))??;
+        let registered = self
+            .stored(move |repository| repository.player_exists(user_id, guild_id))
+            .await?;
         if !registered {
             return respond_ephemeral(
                 &responder,
@@ -301,15 +317,10 @@ impl PlayerTriviaRuntimeState {
         }
 
         let _guard = self.player_lock(user_id, guild_id)?.lock_owned().await;
-        let now = unix_timestamp()?;
-        let repository = self.repository.clone();
-        let active = tokio::task::spawn_blocking(move || {
-            repository
-                .active_session_for_player(user_id, guild_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia active-session task failed: {error}"))??;
+        let now = unix_now();
+        let active = self
+            .stored(move |repository| repository.active_session_for_player(user_id, guild_id))
+            .await?;
         if let Some(active) = active {
             let deadline = active.answer_deadline_ms(duration_seconds(self.config.answer_timeout));
             if unix_milliseconds()? < deadline {
@@ -319,17 +330,18 @@ impl PlayerTriviaRuntimeState {
                 )
                 .await;
             }
-            let repository = self.repository.clone();
             let session_id = active.session_id;
             if let Some(question) = active.next_question() {
                 let question_number = question.question_number;
-                let changed = tokio::task::spawn_blocking(move || {
-                    repository
-                        .timeout_session_if_question_unanswered(session_id, question_number, now)
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(|error| format!("player-trivia stale-session task failed: {error}"))??;
+                let changed = self
+                    .stored(move |repository| {
+                        repository.timeout_session_if_question_unanswered(
+                            session_id,
+                            question_number,
+                            now,
+                        )
+                    })
+                    .await?;
                 if !changed {
                     return respond_ephemeral(
                         &responder,
@@ -341,14 +353,9 @@ impl PlayerTriviaRuntimeState {
         }
 
         let is_admin = self.is_admin(user_id, member_permissions);
-        let repository = self.repository.clone();
-        let last_started = tokio::task::spawn_blocking(move || {
-            repository
-                .get_last_session_started(user_id, guild_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia cooldown task failed: {error}"))??;
+        let last_started = self
+            .stored(move |repository| repository.get_last_session_started(user_id, guild_id))
+            .await?;
         if !is_admin
             && last_started
                 .is_some_and(|last| now.saturating_sub(last) < self.config.cooldown_seconds)
@@ -376,13 +383,10 @@ impl PlayerTriviaRuntimeState {
             });
         let service = Arc::clone(&self.service);
         let roster_members = member_ids.clone();
-        let roster = tokio::task::spawn_blocking(move || {
-            service
-                .eligible_player_ids(guild_id, roster_members.as_ref())
-                .map_err(|error| error.to_string())
+        let roster = blocking("player-trivia roster", move || {
+            service.eligible_player_ids(guild_id, roster_members.as_ref())
         })
-        .await
-        .map_err(|error| format!("player-trivia roster task failed: {error}"))?;
+        .await;
         // Questions store their player names, so resolve them live (fetching
         // members the gateway cache misses) before the set is generated.
         let names = match roster {
@@ -395,7 +399,7 @@ impl PlayerTriviaRuntimeState {
                             .cached_name(*player_id)
                             .map(|name| (*player_id, name))
                     })
-                    .collect::<app::PlayerLabels>()
+                    .collect::<PlayerLabels>()
             }
             Err(error) => {
                 warn!(guild_id, %error, "failed to load the player-trivia roster");
@@ -410,21 +414,18 @@ impl PlayerTriviaRuntimeState {
         let count = self.config.question_count;
         let include_spicy = self.config.include_spicy;
         let recent_days = self.config.recent_days;
-        let questions = match tokio::task::spawn_blocking(move || {
-            service
-                .generate_questions(
-                    user_id,
-                    guild_id,
-                    member_ids.as_ref(),
-                    &names,
-                    count,
-                    include_spicy,
-                    recent_days,
-                )
-                .map_err(|error| error.to_string())
+        let questions = match blocking("player-trivia generation", move || {
+            service.generate_questions(
+                user_id,
+                guild_id,
+                member_ids.as_ref(),
+                &names,
+                count,
+                include_spicy,
+                recent_days,
+            )
         })
         .await
-        .map_err(|error| format!("player-trivia generation task failed: {error}"))?
         {
             Ok(questions) => questions,
             Err(error) => {
@@ -436,8 +437,7 @@ impl PlayerTriviaRuntimeState {
                 .await;
             }
         };
-        let valid = questions.iter().all(valid_question);
-        if questions.len() < self.config.question_count || !valid {
+        if questions.len() < self.config.question_count {
             return followup_ephemeral(
                 &responder,
                 format!(
@@ -447,32 +447,22 @@ impl PlayerTriviaRuntimeState {
             )
             .await;
         }
-        let questions = questions
-            .into_iter()
-            .take(self.config.question_count)
-            .collect::<Vec<_>>();
-        let service = Arc::clone(&self.service);
         let frozen = questions.clone();
         let cooldown = self.config.cooldown_seconds;
-        let now = unix_timestamp()?;
-        let session_id = match tokio::task::spawn_blocking(move || {
-            service
-                .try_start_session(user_id, guild_id, &frozen, now, cooldown, is_admin)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia session-start task failed: {error}"))?
+        let now = unix_now();
+        let session_id = match self
+            .stored(move |repository| {
+                repository.try_start_session(user_id, guild_id, &frozen, now, cooldown, is_admin)
+            })
+            .await
         {
             Ok(Some(session_id)) => session_id,
             Ok(None) => {
-                let repository = self.repository.clone();
-                let last = tokio::task::spawn_blocking(move || {
-                    repository
-                        .get_last_session_started(user_id, guild_id)
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(|error| format!("player-trivia race cooldown task failed: {error}"))??;
+                let last = self
+                    .stored(move |repository| {
+                        repository.get_last_session_started(user_id, guild_id)
+                    })
+                    .await?;
                 let unlock = last
                     .unwrap_or(now)
                     .saturating_add(self.config.cooldown_seconds);
@@ -518,11 +508,9 @@ impl PlayerTriviaRuntimeState {
         let receipt = match responder.followup_with_receipt(response).await {
             Ok(Some(receipt)) => receipt,
             Ok(None) | Err(_) => {
-                let repository = self.repository.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    repository.cancel_session_if_unanswered(session_id)
-                })
-                .await;
+                let _ = self
+                    .stored(move |repository| repository.cancel_session_if_unanswered(session_id))
+                    .await;
                 return Ok(());
             }
         };
@@ -558,19 +546,11 @@ impl PlayerTriviaRuntimeState {
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let received_at_ms = unix_milliseconds()?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let _guard = self.player_lock(user_id, guild_id)?.lock_owned().await;
-        let repository = self.repository.clone();
-        let session = tokio::task::spawn_blocking(move || {
-            repository
-                .get_session(parsed.session_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia component session task failed: {error}"))??;
+        let session = self
+            .stored(move |repository| repository.get_session(parsed.session_id))
+            .await?;
         let Some(session) = session else {
             return followup_ephemeral(&responder, "That player-trivia session no longer exists.")
                 .await;
@@ -589,22 +569,22 @@ impl PlayerTriviaRuntimeState {
         let deadline = session.answer_deadline_ms(duration_seconds(self.config.answer_timeout));
         self.abort_timeout(session.session_id, question.question_number)?;
         let user_display_name = self.render_player_name(user_id, guild_id).await;
-        let question_for_display = convert_stored_question(&question.question);
         let avatar = self
             .discord
             .player_trivia_user_avatar_url(user_id, guild_id)
             .await
             .unwrap_or(None);
         if received_at_ms >= deadline {
-            let repository = self.repository.clone();
             let session_id = session.session_id;
-            let changed = tokio::task::spawn_blocking(move || {
-                repository
-                    .timeout_session_if_question_unanswered(session_id, parsed.question_number, now)
-                    .map_err(|error| error.to_string())
-            })
-            .await
-            .map_err(|error| format!("player-trivia timeout task failed: {error}"))??;
+            let changed = self
+                .stored(move |repository| {
+                    repository.timeout_session_if_question_unanswered(
+                        session_id,
+                        parsed.question_number,
+                        now,
+                    )
+                })
+                .await?;
             if !changed {
                 return Ok(());
             }
@@ -614,10 +594,10 @@ impl PlayerTriviaRuntimeState {
                     &session,
                     &user_display_name,
                     avatar.as_deref(),
-                    Some(answer_result(&question_for_display, false, 0, 0)),
+                    Some(answer_result(&question.question, false, 0, 0)),
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
 
         let scaled = scale_minigame_jc_delta(
@@ -627,35 +607,39 @@ impl PlayerTriviaRuntimeState {
         .max(0);
         // adjust_reward_at reads SQLite, so it belongs on a blocking thread.
         let events = Arc::clone(&self.economy_events);
-        let reward =
-            tokio::task::spawn_blocking(move || events.adjust_reward_at(guild_id, scaled, now))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_or_else(
-                    |error| {
-                        warn!(guild_id, %error, "failed to apply daily player-trivia reward event");
-                        scaled
-                    },
-                    |reward| reward.max(0),
-                );
-        let repository = self.repository.clone();
-        let settlement = tokio::task::spawn_blocking(move || {
-            repository.settle_answer(
-                guild_id,
-                parsed.session_id,
-                parsed.question_number,
-                parsed.selected_index,
-                reward,
-                now,
-            )
+        let reward = offload("component", move || {
+            events.adjust_reward_at(guild_id, scaled, now)
         })
-        .await
-        .map_err(|error| format!("player-trivia settlement task failed: {error}"));
+        .await?
+        .map_or_else(
+            |error| {
+                warn!(guild_id, %error, "failed to apply daily player-trivia reward event");
+                scaled
+            },
+            |reward| reward.max(0),
+        );
+        let repository = self.repository.clone();
+        let profit_deductions = self.profit_deductions.clone();
+        // Both taxable rosters are SQLite reads, so they resolve in here too.
+        let settlement = blocking("player-trivia settlement", move || {
+            let policy = profit_deductions.resolve(guild_id)?;
+            repository
+                .settle_answer(
+                    parsed.session_id,
+                    parsed.question_number,
+                    parsed.selected_index,
+                    reward,
+                    now,
+                    &policy.as_policy(),
+                )
+                .map_err(|error| error.to_string())
+        })
+        .await;
         let settlement = match settlement {
-            Ok(Ok(Some(settlement))) => settlement,
+            Ok(Some(settlement)) => settlement,
             // The winning answer or timeout owns the board edit.
-            Ok(Ok(None)) => return Ok(()),
-            Ok(Err(error)) | Err(error) => {
+            Ok(None) => return Ok(()),
+            Err(error) => {
                 warn!(session_id = session.session_id, %error, "failed to settle player-trivia answer");
                 self.finish_interrupted(session.session_id, now).await;
                 return responder
@@ -670,7 +654,7 @@ impl PlayerTriviaRuntimeState {
                         ),
                     ))
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
         };
 
@@ -696,7 +680,7 @@ impl PlayerTriviaRuntimeState {
         }
 
         let previous = answer_result(
-            &question_for_display,
+            &question.question,
             settlement.is_correct,
             settlement.reward,
             settlement.withheld,
@@ -715,25 +699,19 @@ impl PlayerTriviaRuntimeState {
                     Some(previous),
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
 
-        let repository = self.repository.clone();
-        let refreshed = tokio::task::spawn_blocking(move || {
-            repository
-                .get_session(parsed.session_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia refresh task failed: {error}"))??
-        .ok_or_else(|| "player-trivia session disappeared after settlement".to_owned())?;
+        let refreshed = self
+            .stored(move |repository| repository.get_session(parsed.session_id))
+            .await?
+            .ok_or_else(|| "player-trivia session disappeared after settlement".to_owned())?;
         let next = refreshed
             .next_question()
             .ok_or_else(|| "player-trivia session has no next frozen question".to_owned())?;
-        let next_question = convert_stored_question(&next.question);
         let response = question_response(
             refreshed.session_id,
-            &next_question,
+            &next.question,
             next.question_number,
             refreshed.questions.len(),
             refreshed.score,
@@ -743,10 +721,7 @@ impl PlayerTriviaRuntimeState {
             Some(previous),
             self.config.answer_timeout,
         );
-        responder
-            .update(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.update(response).await?;
         self.arm_timeout(
             refreshed.session_id,
             next.question_number,
@@ -776,23 +751,24 @@ impl PlayerTriviaRuntimeState {
             return Ok(true);
         }
         let penalties = self.penalties.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking("player-trivia gamba penalty", move || {
             penalties
                 .charge_gamba_channel_penalty_atomic(user_id, Some(guild_id))
                 .map(|_| ())
-                .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("player-trivia gamba penalty task failed: {error}"))??;
-        respond_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
+        .await?;
+        responder
+            .respond(
+                InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(false)
     }
 
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.config.admin_user_ids.contains(&user_id)
-            || permissions.is_some_and(|value| {
-                value & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
     }
 
     fn take_command_rate_limit(&self, user_id: i64) -> Result<Option<f64>, String> {
@@ -833,13 +809,11 @@ impl PlayerTriviaRuntimeState {
     ) -> Result<(), String> {
         let deadline_ms = unix_milliseconds()?
             .saturating_add(duration_seconds(self.config.answer_timeout).saturating_mul(1_000));
-        let repository = self.repository.inner.clone();
-        let persisted = tokio::task::spawn_blocking(move || {
-            repository.mark_question_published(session_id, question_number, deadline_ms)
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result.map_err(|error| error.to_string()));
+        let persisted = self
+            .stored(move |repository| {
+                repository.mark_question_published(session_id, question_number, deadline_ms)
+            })
+            .await;
         if let Err(error) = persisted {
             // The controls are already visible. Keep their timeout running.
             warn!(session_id,question_number,%error,"could not persist player-trivia answer deadline");
@@ -882,15 +856,10 @@ impl PlayerTriviaRuntimeState {
         avatar: Option<&str>,
         target: TimeoutTarget,
     ) -> Result<(), String> {
-        let repository = self.repository.clone();
-        let now = unix_timestamp()?;
-        let session = tokio::task::spawn_blocking(move || {
-            repository
-                .get_session(session_id)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia timeout read task failed: {error}"))??;
+        let now = unix_now();
+        let session = self
+            .stored(move |repository| repository.get_session(session_id))
+            .await?;
         let Some(session) = session else {
             return Ok(());
         };
@@ -906,24 +875,20 @@ impl PlayerTriviaRuntimeState {
         if session.status != "active" || question.question_number != question_number {
             return Ok(());
         }
-        let repository = self.repository.clone();
-        let changed = tokio::task::spawn_blocking(move || {
-            repository
-                .timeout_session_if_question_unanswered(session_id, question_number, now)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("player-trivia timeout write task failed: {error}"))??;
+        let changed = self
+            .stored(move |repository| {
+                repository.timeout_session_if_question_unanswered(session_id, question_number, now)
+            })
+            .await?;
         if !changed {
             return Ok(());
         }
-        let question = convert_stored_question(&question.question);
         let response = summary_response(
             "Player Trivia — Time's up!",
             &session,
             user_display_name,
             avatar,
-            Some(answer_result(&question, false, 0, 0)),
+            Some(answer_result(&question.question, false, 0, 0)),
         );
         match target {
             TimeoutTarget::Receipt(receipt) => self
@@ -931,19 +896,16 @@ impl PlayerTriviaRuntimeState {
                 .edit_player_trivia_message(receipt, response)
                 .await
                 .map_err(|error| error.to_string()),
-            TimeoutTarget::Responder(responder) => responder
-                .update(response)
-                .await
-                .map_err(|error| error.to_string()),
+            TimeoutTarget::Responder(responder) => {
+                responder.update(response).await.map_err(Into::into)
+            }
         }
     }
 
     async fn finish_interrupted(&self, session_id: i64, now: i64) {
-        let repository = self.repository.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            repository.finish_session(session_id, "error", now)
-        })
-        .await;
+        let _ = self
+            .stored(move |repository| repository.finish_session(session_id, "error", now))
+            .await;
     }
 }
 
@@ -983,21 +945,10 @@ fn parse_component(custom_id: &str) -> Result<ParsedComponent, String> {
     })
 }
 
-fn valid_question(question: &app::PlayerTriviaQuestion) -> bool {
-    question.correct_index < 4
-        && question
-            .options
-            .iter()
-            .map(|value| value.as_str())
-            .collect::<BTreeSet<_>>()
-            .len()
-            == 4
-}
-
 #[allow(clippy::too_many_arguments)]
 fn question_response(
     session_id: i64,
-    question: &app::PlayerTriviaQuestion,
+    question: &PlayerTriviaQuestion,
     question_number: i64,
     question_count: usize,
     score: i64,
@@ -1055,7 +1006,7 @@ fn question_response(
 }
 
 fn answer_result(
-    question: &app::PlayerTriviaQuestion,
+    question: &PlayerTriviaQuestion,
     is_correct: bool,
     reward: i64,
     withheld: i64,
@@ -1081,7 +1032,7 @@ fn answer_result(
 
 fn summary_response(
     title: &str,
-    session: &db::StoredPlayerTriviaSession,
+    session: &StoredPlayerTriviaSession,
     user_display_name: &str,
     avatar: Option<&str>,
     last_result: Option<String>,
@@ -1111,470 +1062,6 @@ fn summary_response(
         .embed(embed)
 }
 
-#[derive(Clone, Debug)]
-struct RuntimePlayerTriviaRepository {
-    inner: db::PlayerTriviaRepository,
-    profit_deductions: ProfitDeductionSource,
-}
-
-impl RuntimePlayerTriviaRepository {
-    fn new(
-        path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
-    ) -> Self {
-        Self {
-            inner: db::PlayerTriviaRepository::new(path.as_ref()),
-            profit_deductions: ProfitDeductionSource::from_config(
-                config,
-                path.as_ref().to_path_buf(),
-                Some(vanity_tax),
-            ),
-        }
-    }
-
-    fn player_exists(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<bool, db::PlayerTriviaRepositoryError> {
-        self.inner.player_exists(user_id, guild_id)
-    }
-
-    fn get_last_session_started(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<i64>, db::PlayerTriviaRepositoryError> {
-        self.inner.get_last_session_started(user_id, guild_id)
-    }
-
-    fn active_session_for_player(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<db::StoredPlayerTriviaSession>, db::PlayerTriviaRepositoryError> {
-        self.inner.active_session_for_player(user_id, guild_id)
-    }
-
-    fn get_session(
-        &self,
-        session_id: i64,
-    ) -> Result<Option<db::StoredPlayerTriviaSession>, db::PlayerTriviaRepositoryError> {
-        self.inner.get_session(session_id)
-    }
-
-    fn finish_session(
-        &self,
-        session_id: i64,
-        status: &str,
-        now: i64,
-    ) -> Result<bool, db::PlayerTriviaRepositoryError> {
-        self.inner.finish_session(session_id, status, now)
-    }
-
-    fn timeout_session_if_question_unanswered(
-        &self,
-        session_id: i64,
-        question_number: i64,
-        now: i64,
-    ) -> Result<bool, db::PlayerTriviaRepositoryError> {
-        self.inner
-            .timeout_session_if_question_unanswered(session_id, question_number, now)
-    }
-
-    /// Settle inside a blocking task: both taxable rosters are SQLite reads.
-    fn settle_answer(
-        &self,
-        guild_id: i64,
-        session_id: i64,
-        question_number: i64,
-        selected_index: usize,
-        reward: i64,
-        now: i64,
-    ) -> Result<Option<db::PlayerTriviaSettlement>, String> {
-        let policy = self.profit_deductions.resolve(guild_id)?;
-        self.inner
-            .settle_answer(
-                session_id,
-                question_number,
-                selected_index,
-                reward,
-                now,
-                &policy.as_policy(),
-            )
-            .map_err(|error| error.to_string())
-    }
-
-    fn cancel_session_if_unanswered(
-        &self,
-        session_id: i64,
-    ) -> Result<bool, db::PlayerTriviaRepositoryError> {
-        self.inner.cancel_session_if_unanswered(session_id)
-    }
-}
-
-impl app::PlayerTriviaSnapshotRepository for RuntimePlayerTriviaRepository {
-    fn load_snapshot(&self, guild_id: i64) -> Result<app::PlayerTriviaSnapshot, String> {
-        self.inner
-            .load_snapshot(guild_id)
-            .map(convert_snapshot)
-            .map_err(|error| error.to_string())
-    }
-
-    fn recent_question_keys(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        since: i64,
-    ) -> Result<Vec<String>, String> {
-        self.inner
-            .recent_question_keys(discord_id, guild_id, since)
-            .map_err(|error| error.to_string())
-    }
-}
-
-impl app::PlayerTriviaSessionRepository for RuntimePlayerTriviaRepository {
-    type StartResult = Option<i64>;
-    type AnswerResult = Option<db::PlayerTriviaSettlement>;
-    type FinishResult = bool;
-    type CancelResult = bool;
-
-    fn try_start_session(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        questions: &[app::PlayerTriviaQuestionRecord],
-        now: i64,
-        cooldown_seconds: i64,
-        bypass: bool,
-    ) -> Result<Self::StartResult, String> {
-        let questions = questions
-            .iter()
-            .map(convert_question_record)
-            .collect::<Vec<_>>();
-        self.inner
-            .try_start_session(
-                discord_id,
-                guild_id,
-                &questions,
-                now,
-                cooldown_seconds,
-                bypass,
-            )
-            .map_err(|error| error.to_string())
-    }
-
-    fn settle_answer(
-        &self,
-        guild_id: i64,
-        session_id: i64,
-        question_number: i64,
-        selected_index: usize,
-        reward: i64,
-        answered_at: i64,
-    ) -> Result<Self::AnswerResult, String> {
-        Self::settle_answer(
-            self,
-            guild_id,
-            session_id,
-            question_number,
-            selected_index,
-            reward,
-            answered_at,
-        )
-    }
-
-    fn finish_session(
-        &self,
-        session_id: i64,
-        status: &str,
-        completed_at: i64,
-    ) -> Result<Self::FinishResult, String> {
-        self.inner
-            .finish_session(session_id, status, completed_at)
-            .map_err(|error| error.to_string())
-    }
-
-    fn cancel_session_if_unanswered(&self, session_id: i64) -> Result<Self::CancelResult, String> {
-        self.inner
-            .cancel_session_if_unanswered(session_id)
-            .map_err(|error| error.to_string())
-    }
-}
-
-fn convert_question_record(
-    value: &app::PlayerTriviaQuestionRecord,
-) -> db::PlayerTriviaQuestionRecord {
-    db::PlayerTriviaQuestionRecord {
-        question_key: value.question_key.clone(),
-        category: value.category.clone(),
-        question_text: value.question_text.clone(),
-        options: value.options.clone(),
-        correct_index: value.correct_index,
-        explanation: value.explanation.clone(),
-        spicy: value.spicy,
-    }
-}
-
-fn convert_stored_question(value: &db::PlayerTriviaQuestion) -> app::PlayerTriviaQuestion {
-    app::PlayerTriviaQuestion::new(
-        value.key.clone(),
-        value.category.clone(),
-        value.text.clone(),
-        value.options.clone(),
-        value.correct_index,
-        value.explanation.clone(),
-        value.spicy,
-    )
-    .expect("stored player-trivia questions were validated on persistence")
-}
-
-fn convert_snapshot(value: db::PlayerTriviaSnapshot) -> app::PlayerTriviaSnapshot {
-    app::PlayerTriviaSnapshot {
-        players: value
-            .players
-            .into_iter()
-            .map(|row| app::PlayerTriviaPlayer {
-                discord_id: row.discord_id,
-                username: row.username,
-                wins: row.wins,
-                losses: row.losses,
-                balance: row.balance,
-                lowest_balance_ever: row.lowest_balance_ever,
-                glicko_rating: row.glicko_rating,
-                glicko_rd: row.glicko_rd,
-                openskill_mu: row.openskill_mu,
-                openskill_sigma: row.openskill_sigma,
-                last_match_unix: row.last_match_unix,
-            })
-            .collect(),
-        participants: value
-            .participants
-            .into_iter()
-            .map(|row| app::ParticipantRow {
-                discord_id: row.discord_id,
-                match_id: row.match_id,
-                match_time: row.match_time,
-                hero_id: row.hero_id,
-                won: row.won,
-                kills: row.kills,
-                assists: row.assists,
-                gpm: row.gpm,
-                hero_damage: row.hero_damage,
-                tower_damage: row.tower_damage,
-                fantasy_points: row.fantasy_points,
-                lane_role: row.lane_role,
-            })
-            .collect(),
-        ratings: value
-            .ratings
-            .into_iter()
-            .map(|row| app::RatingRow {
-                discord_id: row.discord_id,
-                rating: row.rating,
-                rating_before: row.rating_before,
-            })
-            .collect(),
-        pairings: value
-            .pairings
-            .into_iter()
-            .map(|row| app::PairingRow {
-                player1_id: row.player1_id,
-                player2_id: row.player2_id,
-                games_together: row.games_together,
-                wins_together: row.wins_together,
-                games_against: row.games_against,
-                player1_wins_against: row.player1_wins_against,
-            })
-            .collect(),
-        tips: value
-            .tips
-            .into_iter()
-            .map(|row| app::TipRow {
-                sender_id: row.sender_id,
-                recipient_id: row.recipient_id,
-                amount: row.amount,
-            })
-            .collect(),
-        wheel_spins: value
-            .wheel_spins
-            .into_iter()
-            .map(|row| app::WheelSpinRow {
-                spin_id: row.spin_id,
-                discord_id: row.discord_id,
-                spin_time: row.spin_time,
-                outcome_code: row.outcome_code,
-            })
-            .collect(),
-        double_spins: value
-            .double_spins
-            .into_iter()
-            .map(|row| app::DoubleSpinRow {
-                discord_id: row.discord_id,
-                won: row.won,
-            })
-            .collect(),
-        trivia_sessions: value
-            .trivia_sessions
-            .into_iter()
-            .map(|row| app::TriviaHistoryRow {
-                discord_id: row.discord_id,
-                streak: row.streak,
-                jc_earned: row.jc_earned,
-            })
-            .collect(),
-        tunnels: value
-            .tunnels
-            .into_iter()
-            .map(|row| app::TunnelRow {
-                discord_id: row.discord_id,
-                total_digs: row.total_digs,
-                max_depth: row.max_depth,
-                total_jc_earned: row.total_jc_earned,
-                prestige_level: row.prestige_level,
-                best_run_score: row.best_run_score,
-                pickaxe_tier: row.pickaxe_tier,
-                stat_strength: row.stat_strength,
-                stat_smarts: row.stat_smarts,
-                stat_stamina: row.stat_stamina,
-                stat_survival: row.stat_survival,
-            })
-            .collect(),
-        bankruptcies: value
-            .bankruptcies
-            .into_iter()
-            .map(|row| app::BankruptcyRow {
-                discord_id: row.discord_id,
-                bankruptcy_count: row.bankruptcy_count,
-            })
-            .collect(),
-        disbursement_votes: value
-            .disbursement_votes
-            .into_iter()
-            .map(|row| app::DisbursementVoteRow {
-                proposal_id: row.proposal_id,
-                discord_id: row.discord_id,
-                vote_method: row.vote_method,
-                proposal_outcome: row.proposal_outcome,
-                finalized_at: row.finalized_at,
-            })
-            .collect(),
-        prediction_positions: value
-            .prediction_positions
-            .into_iter()
-            .map(|row| app::PredictionPositionRow {
-                prediction_id: row.prediction_id,
-                discord_id: row.discord_id,
-                status: row.status,
-                outcome: row.outcome,
-                yes_contracts: row.yes_contracts,
-                yes_cost_basis_total: row.yes_cost_basis_total,
-                no_contracts: row.no_contracts,
-                no_cost_basis_total: row.no_cost_basis_total,
-                bankruptcy_penalty: row.bankruptcy_penalty,
-                vanity_tax: row.vanity_tax,
-                low_priority_tax: row.low_priority_tax,
-                question: row.question,
-            })
-            .collect(),
-        prediction_trades: value
-            .prediction_trades
-            .into_iter()
-            .map(|row| app::PredictionTradeRow {
-                prediction_id: row.prediction_id,
-                discord_id: row.discord_id,
-                contracts: row.contracts,
-                status: row.status,
-            })
-            .collect(),
-        bets: value
-            .bets
-            .into_iter()
-            .map(|row| app::SettledBetRow {
-                bet_id: row.bet_id,
-                discord_id: row.discord_id,
-                match_id: row.match_id,
-                team_bet_on: row.team_bet_on,
-                winning_team: row.winning_team,
-                amount: row.amount,
-                leverage: row.leverage,
-                effective_bet: row.effective_bet,
-                payout: row.payout,
-                settlement_vanity_tax: row.settlement_vanity_tax,
-                settlement_low_priority_tax: row.settlement_low_priority_tax,
-                settlement_bankruptcy_penalty: row.settlement_bankruptcy_penalty,
-            })
-            .collect(),
-        dig_artifacts: value
-            .dig_artifacts
-            .into_iter()
-            .map(|row| app::DigArtifactRow {
-                discord_id: row.discord_id,
-                is_relic: row.is_relic,
-            })
-            .collect(),
-        dig_achievements: value
-            .dig_achievements
-            .into_iter()
-            .map(|row| app::DigAchievementRow {
-                discord_id: row.discord_id,
-            })
-            .collect(),
-        dig_actions: value
-            .dig_actions
-            .into_iter()
-            .map(|row| app::DigActionRow {
-                actor_id: row.actor_id,
-                action_type: row.action_type,
-                depth_before: row.depth_before,
-                depth_after: row.depth_after,
-            })
-            .collect(),
-        mafia_games: value
-            .mafia_games
-            .into_iter()
-            .map(|row| app::MafiaGameRow {
-                game_id: row.game_id,
-                phase: row.phase,
-                status: row.status,
-                winner: row.winner,
-                mvp_id: row.mvp_id,
-            })
-            .collect(),
-        mafia_players: value
-            .mafia_players
-            .into_iter()
-            .map(|row| app::MafiaPlayerRow {
-                game_id: row.game_id,
-                discord_id: row.discord_id,
-                role: row.role,
-            })
-            .collect(),
-        mafia_actions: value
-            .mafia_actions
-            .into_iter()
-            .map(|row| app::MafiaActionRow {
-                game_id: row.game_id,
-                actor_id: row.actor_id,
-                action_type: row.action_type,
-            })
-            .collect(),
-        recalibrations: value
-            .recalibrations
-            .into_iter()
-            .map(|row| app::RecalibrationRow {
-                discord_id: row.discord_id,
-                total_recalibrations: row.total_recalibrations,
-            })
-            .collect(),
-    }
-}
-
-fn unix_timestamp() -> Result<i64, String> {
-    Ok(unix_milliseconds()? / 1_000)
-}
-
 fn unix_milliseconds() -> Result<i64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1584,34 +1071,6 @@ fn unix_milliseconds() -> Result<i64, String> {
 
 fn duration_seconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .followup(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

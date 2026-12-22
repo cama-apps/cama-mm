@@ -131,13 +131,16 @@ fn test_delivery_claim_failure_retry_and_stale_recovery() {
             false,
         )
         .unwrap();
-    let first = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let first = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_failed(first.recipient_id, first.attempt_count, "Forbidden")
         .unwrap();
     clock.fetch_add(31, Ordering::SeqCst);
     let ambiguous = repository
-        .list_unconfirmed_deliveries(None, 300, 30)
+        .list_unconfirmed_deliveries(10, None, 300, 30)
         .unwrap();
     assert_eq!(ambiguous.len(), 1);
     assert!(
@@ -151,16 +154,22 @@ fn test_delivery_claim_failure_retry_and_stale_recovery() {
             .unwrap(),
         1
     );
-    let retried = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let retried = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(retried.recipient_id, retried.attempt_count, 6001, 7001)
         .unwrap();
-    let second = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let second = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     clock.fetch_add(301, Ordering::SeqCst);
-    assert_eq!(repository.recover_stale_deliveries(300).unwrap(), 0);
+    assert_eq!(repository.recover_stale_deliveries(10, 300).unwrap(), 0);
     assert_eq!(
         repository
-            .list_unconfirmed_deliveries(None, 300, 30)
+            .list_unconfirmed_deliveries(10, None, 300, 30)
             .unwrap()
             .iter()
             .map(|row| row.recipient_id)
@@ -209,7 +218,7 @@ fn test_atomic_progress_submission_and_anonymous_submitted_only_results() {
             false,
         )
         .unwrap();
-    for recipient in repository.claim_deliveries(2, 300).unwrap() {
+    for recipient in repository.claim_deliveries(10, None, 2, 300).unwrap() {
         repository
             .mark_delivery_sent(
                 recipient.recipient_id,
@@ -287,7 +296,10 @@ fn test_submit_is_atomic_under_duplicate_concurrent_interactions() {
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(
             recipient.recipient_id,
@@ -421,7 +433,10 @@ fn answer_validation_fixture(
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(recipient.recipient_id, recipient.attempt_count, 501, 601)
         .unwrap();
@@ -540,7 +555,10 @@ fn test_required_question_cannot_be_skipped_but_optional_can() {
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(recipient.recipient_id, recipient.attempt_count, 501, 601)
         .unwrap();
@@ -590,7 +608,10 @@ fn test_unchecked_legacy_pending_attempt_cannot_be_claimed() {
         )
         .unwrap();
     clock.store(1_000, Ordering::SeqCst);
-    let first = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let first = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     let connection = repository.connection().unwrap();
     connection
         .execute(
@@ -600,9 +621,14 @@ fn test_unchecked_legacy_pending_attempt_cannot_be_claimed() {
             [first.recipient_id],
         )
         .unwrap();
-    assert!(repository.claim_deliveries(25, 300).unwrap().is_empty());
+    assert!(
+        repository
+            .claim_deliveries(10, None, 25, 300)
+            .unwrap()
+            .is_empty()
+    );
     let unconfirmed = repository
-        .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 300, 0)
+        .list_unconfirmed_deliveries(10, Some(survey.survey_id), 300, 0)
         .unwrap();
     assert_eq!(unconfirmed[0].recipient_id, first.recipient_id);
 }
@@ -630,7 +656,10 @@ fn test_retry_intent_waits_for_receipt_grace_then_queues_automatically() {
         )
         .unwrap();
     clock.store(1_000, Ordering::SeqCst);
-    let claim = repository.claim_deliveries(25, 300).unwrap().remove(0);
+    let claim = repository
+        .claim_deliveries(10, None, 25, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_failed(claim.recipient_id, claim.attempt_count, "Forbidden")
         .unwrap();
@@ -640,17 +669,22 @@ fn test_retry_intent_waits_for_receipt_grace_then_queues_automatically() {
             .unwrap(),
         1
     );
-    assert!(repository.claim_deliveries(25, 300).unwrap().is_empty());
+    assert!(
+        repository
+            .claim_deliveries(10, None, 25, 300)
+            .unwrap()
+            .is_empty()
+    );
     clock.store(1_029, Ordering::SeqCst);
     assert!(
         repository
-            .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 300, 30)
+            .list_unconfirmed_deliveries(10, Some(survey.survey_id), 300, 30)
             .unwrap()
             .is_empty()
     );
     clock.store(1_030, Ordering::SeqCst);
     let eligible = repository
-        .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 300, 30)
+        .list_unconfirmed_deliveries(10, Some(survey.survey_id), 300, 30)
         .unwrap();
     assert_eq!(eligible.len(), 1);
     assert!(
@@ -658,8 +692,11 @@ fn test_retry_intent_waits_for_receipt_grace_then_queues_automatically() {
             .mark_delivery_receipt_checked(&eligible[0])
             .unwrap()
     );
-    assert_eq!(repository.queue_requested_delivery_retries().unwrap(), 1);
-    let retried = repository.claim_deliveries(25, 300).unwrap().remove(0);
+    assert_eq!(repository.queue_requested_delivery_retries(10).unwrap(), 1);
+    let retried = repository
+        .claim_deliveries(10, None, 25, 300)
+        .unwrap()
+        .remove(0);
     assert_eq!(retried.recipient_id, claim.recipient_id);
     assert_eq!(retried.attempt_count, 2);
 }
@@ -689,7 +726,10 @@ fn test_close_clears_retry_intent_and_closed_campaign_cannot_be_queued() {
         )
         .unwrap();
     clock.store(1_000, Ordering::SeqCst);
-    let claim = repository.claim_deliveries(25, 300).unwrap().remove(0);
+    let claim = repository
+        .claim_deliveries(10, None, 25, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_failed(claim.recipient_id, claim.attempt_count, "Forbidden")
         .unwrap();
@@ -702,15 +742,20 @@ fn test_close_clears_retry_intent_and_closed_campaign_cannot_be_queued() {
     repository.close_survey(10, survey.survey_id).unwrap();
     clock.store(1_030, Ordering::SeqCst);
     let failed = repository
-        .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 300, 30)
+        .list_unconfirmed_deliveries(10, Some(survey.survey_id), 300, 30)
         .unwrap();
     assert!(
         repository
             .mark_delivery_receipt_checked(&failed[0])
             .unwrap()
     );
-    assert_eq!(repository.queue_requested_delivery_retries().unwrap(), 0);
-    assert!(repository.claim_deliveries(25, 300).unwrap().is_empty());
+    assert_eq!(repository.queue_requested_delivery_retries(10).unwrap(), 0);
+    assert!(
+        repository
+            .claim_deliveries(10, None, 25, 300)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -738,10 +783,13 @@ fn test_close_atomically_fails_a_receipt_checked_sending_attempt() {
         )
         .unwrap();
     clock.store(1_000, Ordering::SeqCst);
-    let claim = repository.claim_deliveries(25, 300).unwrap().remove(0);
+    let claim = repository
+        .claim_deliveries(10, None, 25, 300)
+        .unwrap()
+        .remove(0);
     clock.store(1_300, Ordering::SeqCst);
     let snapshot = repository
-        .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 300, 30)
+        .list_unconfirmed_deliveries(10, Some(survey.survey_id), 300, 30)
         .unwrap();
     assert!(
         repository
@@ -760,7 +808,7 @@ fn test_close_atomically_fails_a_receipt_checked_sending_attempt() {
     assert_eq!(session.recipient.claimed_at, None);
     assert!(
         repository
-            .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 300, 30)
+            .list_unconfirmed_deliveries(10, Some(survey.survey_id), 300, 30)
             .unwrap()
             .is_empty()
     );
@@ -790,7 +838,10 @@ fn test_closed_survey_recovers_a_dm_receipt_before_finalizing_controls() {
             false,
         )
         .unwrap();
-    let claim = repository.claim_deliveries(25, 300).unwrap().remove(0);
+    let claim = repository
+        .claim_deliveries(10, None, 25, 300)
+        .unwrap()
+        .remove(0);
     assert_eq!(
         repository
             .close_survey(10, survey.survey_id)
@@ -799,14 +850,16 @@ fn test_closed_survey_recovers_a_dm_receipt_before_finalizing_controls() {
         SurveyStatus::Closed
     );
     let unconfirmed = repository
-        .list_unconfirmed_deliveries(Some((10, survey.survey_id)), 0, 30)
+        .list_unconfirmed_deliveries(10, Some(survey.survey_id), 0, 30)
         .unwrap();
     assert_eq!(unconfirmed[0].recipient_id, claim.recipient_id);
     let reconciled = repository
         .reconcile_delivery_sent(claim.recipient_id, claim.attempt_count, 501, 601)
         .unwrap();
     assert_eq!(reconciled.delivery_status, SurveyDeliveryStatus::Sent);
-    let sessions = repository.list_recoverable_response_sessions().unwrap();
+    let sessions = repository
+        .list_recoverable_response_sessions(10, None)
+        .unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].survey.status, SurveyStatus::Closed);
     assert_eq!(sessions[0].recipient.dm_message_id, Some(601));
@@ -841,7 +894,10 @@ fn test_answer_is_idempotent_under_duplicate_concurrent_interactions() {
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(recipient.recipient_id, recipient.attempt_count, 501, 601)
         .unwrap();
@@ -905,7 +961,10 @@ fn test_review_edit_selection_persists_and_blocks_submit_until_summary() {
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(
             recipient.recipient_id,
@@ -960,7 +1019,7 @@ fn test_review_edit_selection_persists_and_blocks_submit_until_summary() {
     assert!(repository.submit_response(survey.survey_id, 101).unwrap());
     assert_eq!(
         repository
-            .list_recoverable_response_sessions()
+            .list_recoverable_response_sessions(10, None)
             .unwrap()
             .len(),
         1
@@ -977,7 +1036,7 @@ fn test_review_edit_selection_persists_and_blocks_submit_until_summary() {
     );
     assert!(
         repository
-            .list_recoverable_response_sessions()
+            .list_recoverable_response_sessions(10, None)
             .unwrap()
             .is_empty()
     );
@@ -1003,7 +1062,10 @@ fn test_answer_membership_is_checked_in_the_atomic_repository_write() {
     repository
         .open_survey(10, first.survey_id, &[101], SurveyTargetType::Member, false)
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(recipient.recipient_id, recipient.attempt_count, 501, 601)
         .unwrap();
@@ -1050,7 +1112,10 @@ fn test_response_session_reads_recipient_and_answers_from_one_snapshot() {
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(recipient.recipient_id, recipient.attempt_count, 501, 601)
         .unwrap();
@@ -1097,7 +1162,10 @@ fn test_open_results_metrics_and_answers_share_one_snapshot() {
             false,
         )
         .unwrap();
-    let recipient = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let recipient = repository
+        .claim_deliveries(10, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(recipient.recipient_id, recipient.attempt_count, 501, 601)
         .unwrap();

@@ -1,8 +1,9 @@
 //! Guild and Discord identifiers shared by persistence and Discord-facing code.
 
+use std::collections::HashSet;
 use std::fmt;
 
-/// Normalize a missing guild identifier to the sentinel used by the Python DB contract.
+/// The stored guild ID: `0` stands for direct messages.
 #[must_use]
 pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
     match guild_id {
@@ -38,25 +39,6 @@ impl GuildId {
     /// The direct-message/global scope persisted as guild `0`.
     pub const DIRECT_MESSAGE: Self = Self(0);
 
-    #[must_use]
-    pub const fn new(value: i64) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn value(self) -> i64 {
-        self.0
-    }
-
-    /// Normalize an optional guild to the direct-message scope.
-    #[must_use]
-    pub const fn normalize(value: Option<Self>) -> Self {
-        match value {
-            Some(guild_id) => guild_id,
-            None => Self::DIRECT_MESSAGE,
-        }
-    }
-
     /// Normalize an optional raw guild ID to the direct-message scope.
     #[must_use]
     pub const fn from_optional(value: Option<i64>) -> Self {
@@ -64,12 +46,31 @@ impl GuildId {
     }
 }
 
+/// A Discord user stored as SQLite's signed `INTEGER`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct UserId(pub i64);
+
+/// A Discord channel or thread.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ChannelId(pub i64);
+
+/// A Discord message.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MessageId(pub i64);
+
 impl TryFrom<u64> for GuildId {
     type Error = DiscordIdOutOfRange;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
         signed_discord_id(value).map(Self)
     }
+}
+
+/// The distinct IDs in the order they first appear.
+#[must_use]
+pub fn unique_ids(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
 #[cfg(test)]
@@ -89,50 +90,12 @@ mod tests {
     }
 
     #[test]
-    fn test_guild_id_normalizes_missing_guilds_to_direct_message_scope() {
-        assert_eq!(GuildId::normalize(None), GuildId::DIRECT_MESSAGE);
-        assert_eq!(GuildId::normalize(Some(GuildId(7))), GuildId(7));
-        assert_eq!(GuildId::from_optional(None), GuildId(0));
-        assert_eq!(GuildId::from_optional(Some(9)).value(), 9);
+    fn a_missing_guild_is_stored_as_direct_messages() {
+        assert_eq!(normalize_guild_id(None), 0);
+        assert_eq!(normalize_guild_id(Some(0)), 0);
+        assert_eq!(normalize_guild_id(Some(i64::MAX)), i64::MAX);
+        assert_eq!(GuildId::from_optional(None), GuildId::DIRECT_MESSAGE);
+        assert_eq!(GuildId::from_optional(Some(9)), GuildId(9));
         assert_eq!(GuildId::default(), GuildId::DIRECT_MESSAGE);
-    }
-
-    #[test]
-    fn test_returns_guild_id_unchanged() {
-        assert_eq!(normalize_guild_id(Some(123_456_789)), 123_456_789);
-        assert_eq!(normalize_guild_id(Some(1)), 1);
-    }
-
-    #[test]
-    fn test_none_returns_zero() {
-        assert_eq!(normalize_guild_id(None), 0);
-    }
-
-    #[test]
-    fn test_guild_none_returns_zero() {
-        assert_eq!(normalize_guild_id(None), 0);
-    }
-
-    #[test]
-    fn test_zero_returns_zero() {
-        assert_eq!(normalize_guild_id(Some(0)), 0);
-    }
-
-    #[test]
-    fn test_guild_zero_returns_zero() {
-        assert_eq!(normalize_guild_id(Some(0)), 0);
-    }
-
-    #[test]
-    fn test_positive_id_unchanged() {
-        assert_eq!(normalize_guild_id(Some(123_456_789)), 123_456_789);
-    }
-
-    #[test]
-    fn test_large_discord_id() {
-        assert_eq!(
-            normalize_guild_id(Some(1_234_567_890_123_456_789)),
-            1_234_567_890_123_456_789
-        );
     }
 }

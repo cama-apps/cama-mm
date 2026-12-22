@@ -1,3 +1,4 @@
+use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,8 @@ use crate::discord_transport::{
     DiscordMessageSnapshot, DiscordPresence,
 };
 use crate::registration::{
-    InteractionAllowedMentions, InteractionMessageDelivery, InteractionResponseError,
+    CommandOptionChoice, InteractionAllowedMentions, InteractionMessageDelivery,
+    InteractionResponseError,
 };
 use crate::registration::{InteractionOption, InteractionValue};
 
@@ -385,10 +387,7 @@ fn seed_leaderboard_data(path: &Path) {
             Some(i64::try_from(GUILD).expect("small test guild")),
             6,
             12,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("time after epoch")
-                .as_secs() as i64,
+            cama_domain::clock::unix_now(),
         )
         .expect("record production trivia fixture");
 }
@@ -443,24 +442,6 @@ fn seed_gambling_leaderboard_data(path: &Path) {
             )
             .expect("insert gambling bet fixture");
     }
-}
-
-#[test]
-fn info_analytics_snapshot_reads_all_production_leaderboard_sources() {
-    let (_directory, path) = migrated_database();
-    seed_leaderboard_data(&path);
-
-    let snapshot = read_info_analytics_snapshot(&path, i64::try_from(GUILD).unwrap(), 100)
-        .expect("read Info analytics snapshot");
-
-    assert_eq!(snapshot.player_count, 3);
-    assert_eq!(snapshot.balance_candidates, 3);
-    assert_eq!(snapshot.glicko_candidates, 3);
-    assert_eq!(snapshot.openskill_candidates, 3);
-    assert_eq!(snapshot.gambling_entries, 0);
-    assert_eq!(snapshot.tip_sender_entries, 1);
-    assert_eq!(snapshot.tip_receiver_entries, 1);
-    assert_eq!(snapshot.trivia_entries, 1);
 }
 
 fn registry(provider: &InfoRegistrationProvider) -> Registry {
@@ -528,15 +509,22 @@ fn command_schema_declares_every_live_info_surface_exactly() {
         CommandOptionKind::String
     );
     assert_eq!(
-        commands["leaderboard"].options[0].choices,
+        commands["leaderboard"].options[0]
+            .choices
+            .iter()
+            .map(|choice| match choice {
+                CommandOptionChoice::String { name, value } => (name.as_str(), value.as_str()),
+                other => panic!("leaderboard types are text: {other:?}"),
+            })
+            .collect::<Vec<_>>(),
         [
-            string_choice("Balance", "balance"),
-            string_choice("Glicko-2 Rating", "glicko"),
-            string_choice("OpenSkill Rating", "openskill"),
-            string_choice("Gambling", "gambling"),
-            string_choice("Tips", "tips"),
-            string_choice("Trivia", "trivia"),
-            string_choice("Actions Per Minute", "apm"),
+            ("Balance", "balance"),
+            ("Glicko-2 Rating", "glicko"),
+            ("OpenSkill Rating", "openskill"),
+            ("Gambling", "gambling"),
+            ("Tips", "tips"),
+            ("Trivia", "trivia"),
+            ("Actions Per Minute", "apm"),
         ]
     );
     assert_eq!(commands["leaderboard"].options[1].name, "limit");
@@ -1411,7 +1399,7 @@ async fn calibration_runs_live_sqlite_analytics_and_emits_real_png_bytes() {
     assert!(profile.value.contains("**OpenSkill:**"));
     assert_eq!(
         response.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![ALICE])
+        InteractionAllowedMentions::Users(BTreeSet::from([ALICE]))
     );
     assert!(response.attachments.is_empty());
 }

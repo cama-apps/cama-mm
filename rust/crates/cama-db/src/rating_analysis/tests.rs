@@ -1,5 +1,5 @@
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillConfig};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::TempDir;
 
 use super::*;
@@ -22,6 +22,18 @@ fn connection(path: &Path) -> Connection {
         .pragma_update(None, "foreign_keys", false)
         .unwrap();
     connection
+}
+
+impl RatingAnalysisRepository {
+    fn pending_replay_reason(&self, guild_id: Option<i64>) -> rusqlite::Result<Option<String>> {
+        connection(&self.path)
+            .query_row(
+                "SELECT reason FROM openskill_replay_jobs WHERE guild_id=?1",
+                [normalize_guild_id(guild_id)],
+                |row| row.get(0),
+            )
+            .optional()
+    }
 }
 
 fn seed_players(connection: &Connection, guild_id: i64, ids: &[i64], initial_mmr: i64) {

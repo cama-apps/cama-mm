@@ -10,24 +10,29 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::hero_lookup::hero_render_url;
-use cama_app::mana_effects_service::{ManaRecord, effects_from_record};
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::reminders::ReminderKind;
 use cama_app::trivia_data::TriviaDataRegistry;
 use cama_app::trivia_image_cache::{
     CachedTriviaImage, TriviaCacheWarmReport, TriviaImageCache, TriviaImageCacheError,
     production_trivia_cache_path,
 };
 use cama_app::trivia_questions::{TriviaCatalog, TriviaQuestion, TriviaRandom, generate_question};
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
+use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize};
 use cama_domain::mana::ManaEffects;
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinHandle;
@@ -37,7 +42,6 @@ use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResol
 use crate::economy_events_worker::EconomyEventsWorkerConfig;
 use crate::gateway_events::{GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryReport};
 use crate::ids::signed_id;
-use crate::match_provider::pacific_mana_day;
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
@@ -51,9 +55,6 @@ use crate::{ApplicationConfig, ReminderHooks};
 const COMPONENT_PREFIX: &str = "trivia_";
 const CACHE_OBSERVER_NAME: &str = "trivia-image-cache";
 const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
-const JOPACOIN_EMOTE: &str = "<:jopacoin:954159801049440297>";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const QUESTION_GENERATION_RETRIES: usize = 15;
 const COMMAND_RATE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -128,7 +129,7 @@ impl TriviaRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn TriviaDiscordPort>,
         reminder_hooks: Option<ReminderHooks>,
     ) -> Result<Self, String> {
@@ -148,7 +149,7 @@ impl TriviaRegistrationProvider {
         dotabase_path: impl AsRef<Path>,
         cache_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn TriviaDiscordPort>,
         reminder_hooks: Option<ReminderHooks>,
     ) -> Result<Self, String> {
@@ -169,7 +170,7 @@ impl TriviaRegistrationProvider {
         catalog: TriviaCatalog,
         image_cache: TriviaImageCache,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn TriviaDiscordPort>,
         reminder_hooks: Option<ReminderHooks>,
     ) -> Result<Self, String> {
@@ -408,13 +409,6 @@ impl InteractionHandler for TriviaInteractionHandler {
 }
 
 impl TriviaRuntimeState {
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn start_command(
         self: &Arc<Self>,
         request: InteractionRequest,
@@ -439,10 +433,7 @@ impl TriviaRuntimeState {
 
         // Slash commands get no automatic acknowledgement: defer before the
         // channel lookup, balance read, and cooldown claim below.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         if let Some(retry_after) = self.take_command_rate_limit(user_id)? {
             return followup_ephemeral(
                 &responder,
@@ -472,14 +463,12 @@ impl TriviaRuntimeState {
         }
 
         let trivia = self.trivia.clone();
-        let registered = tokio::task::spawn_blocking(move || {
+        let registered = blocking("trivia registration lookup", move || {
             trivia
                 .get_balance(user_id, Some(guild_id))
                 .map(|balance| balance.is_some())
-                .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("trivia registration lookup task failed: {error}"))??;
+        .await?;
         if !registered {
             return followup_ephemeral(
                 &responder,
@@ -489,26 +478,20 @@ impl TriviaRuntimeState {
         }
 
         let is_admin = self.is_admin(user_id, member_permissions);
-        let now = unix_timestamp()?;
+        let now = unix_now();
         if !is_admin {
             let trivia = self.trivia.clone();
             let cooldown = self.config.cooldown_seconds;
-            let claimed = tokio::task::spawn_blocking(move || {
-                trivia
-                    .try_claim_trivia_session(user_id, Some(guild_id), now, cooldown)
-                    .map_err(|error| error.to_string())
+            let claimed = blocking("trivia cooldown claim", move || {
+                trivia.try_claim_trivia_session(user_id, Some(guild_id), now, cooldown)
             })
-            .await
-            .map_err(|error| format!("trivia cooldown claim task failed: {error}"))??;
+            .await?;
             if !claimed {
                 let trivia = self.trivia.clone();
-                let last = tokio::task::spawn_blocking(move || {
-                    trivia
-                        .get_last_trivia_session(user_id, Some(guild_id))
-                        .map_err(|error| error.to_string())
+                let last = blocking("trivia cooldown read", move || {
+                    trivia.get_last_trivia_session(user_id, Some(guild_id))
                 })
-                .await
-                .map_err(|error| format!("trivia cooldown read task failed: {error}"))??;
+                .await?;
                 let message = last.map_or_else(
                     || "Trivia is on cooldown.".to_owned(),
                     |last| {
@@ -524,14 +507,14 @@ impl TriviaRuntimeState {
             }
             if let Some(reminders) = &self.reminder_hooks
                 && let Err(error) = reminders
-                    .schedule_trivia(user_id, guild_id, now + self.config.cooldown_seconds)
+                    .rearm(user_id, guild_id, ReminderKind::Trivia)
                     .await
             {
                 warn!(user_id, guild_id, %error, "failed to schedule trivia cooldown reminder");
             }
         }
 
-        let user_display_name = self.render_player_name(user_id, guild_id).await;
+        let user_display_name = self.player_names.player_name(guild_id, user_id);
 
         let placeholder = TriviaQuestion {
             text: String::new(),
@@ -595,8 +578,7 @@ impl TriviaRuntimeState {
                     )
                     .ephemeral(),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             self.end_session(user_id, guild_id).await;
             return Ok(());
         };
@@ -612,8 +594,7 @@ impl TriviaRuntimeState {
         );
         let receipt = responder
             .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .ok_or_else(|| "trivia follow-up did not return a message receipt".to_owned())?;
         {
             let mut sessions = self.sessions_lock()?;
@@ -657,19 +638,13 @@ impl TriviaRuntimeState {
         }
         let (target_id, _target_name) = user_option(&options)?;
         let guild_id = guild_id.map_or(Ok(0), |value| signed_id(value, "guild"))?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let trivia = self.trivia.clone();
-        let reset = tokio::task::spawn_blocking(move || {
-            trivia
-                .reset_trivia_cooldown(target_id, Some(guild_id))
-                .map_err(|error| error.to_string())
+        let reset = blocking("trivia cooldown reset", move || {
+            trivia.reset_trivia_cooldown(target_id, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("trivia cooldown reset task failed: {error}"))??;
-        let target_name = self.render_player_name(target_id, guild_id).await;
+        .await?;
+        let target_name = self.player_names.player_name(guild_id, target_id);
         let message = if reset {
             format!("Trivia cooldown reset for **{target_name}**.")
         } else {
@@ -723,10 +698,7 @@ impl TriviaRuntimeState {
                 .await;
         };
         let Some(snapshot) = snapshot else {
-            responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.defer(false).await?;
             return Ok(());
         };
 
@@ -752,10 +724,10 @@ impl TriviaRuntimeState {
     ) -> Result<(), String> {
         let pets = self.pets.clone();
         let source_key = format!("trivia-answer:{interaction_id}");
-        let occurred_at = unix_timestamp()?;
+        let occurred_at = unix_now();
         // Pet credit is a side benefit of answering; losing it must not cost
         // the player their run.
-        if let Err(error) = tokio::task::spawn_blocking(move || {
+        if let Err(error) = blocking("trivia pet-activity", move || {
             pets.record_activity(
                 parsed.user_id,
                 Some(guild_id),
@@ -763,11 +735,8 @@ impl TriviaRuntimeState {
                 &source_key,
                 occurred_at,
             )
-            .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| format!("trivia pet-activity task failed: {error}"))
-        .and_then(|result| result)
         {
             warn!(
                 user_id = parsed.user_id,
@@ -793,11 +762,10 @@ impl TriviaRuntimeState {
         let question_number = snapshot.current.number;
         let category = snapshot.current.question.category;
         let prior_streak = snapshot.streak;
-        let award = tokio::task::spawn_blocking(move || {
+        let award = offload("trivia reward", move || {
             state.calculate_and_credit_award(user_id, guild_id, prior_streak + 1, question_number)
         })
-        .await
-        .map_err(|error| format!("trivia reward task failed: {error}"))?;
+        .await?;
         snapshot.streak += 1;
         snapshot.total_jc += award;
         snapshot.recent_categories.push(category);
@@ -940,7 +908,7 @@ impl TriviaRuntimeState {
             return 0;
         }
         let scaled = scale_minigame_jc_delta(gross as f64, self.config.minigame_scale);
-        let now = unix_timestamp().unwrap_or_default();
+        let now = unix_now();
         let gross = match self.economy_events.adjust_reward_at(guild_id, scaled, now) {
             Ok(adjusted) => adjusted,
             Err(error) => {
@@ -973,23 +941,9 @@ impl TriviaRuntimeState {
     }
 
     fn active_mana_effects(&self, user_id: i64, guild_id: i64) -> Result<ManaEffects, String> {
-        let row = self
-            .mana
-            .get_mana(user_id, Some(guild_id))
-            .map_err(|error| error.to_string())?;
-        let record = row.map(|row| ManaRecord {
-            discord_id: user_id,
-            guild_id,
-            land: Some(row.current_land.clone()),
-            color: cama_app::mana_effects_service::color_for_land(&row.current_land)
-                .map(str::to_owned),
-            assigned_date: row.assigned_date,
-            consumed: row.consumed_today,
-        });
-        Ok(
-            effects_from_record(record.as_ref(), &pacific_mana_day(unix_timestamp()?)?)
-                .into_inner(),
-        )
+        self.mana
+            .active_effects(user_id, Some(guild_id), unix_now())
+            .map_err(|error| error.to_string())
     }
 
     async fn prepare_question(
@@ -998,7 +952,7 @@ impl TriviaRuntimeState {
         recent_categories: Vec<&'static str>,
     ) -> Result<Option<PreparedRuntimeQuestion>, String> {
         let state = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        offload("trivia question preparation", move || {
             let question = {
                 let mut random = state
                     .random
@@ -1026,8 +980,7 @@ impl TriviaRuntimeState {
                 PreparedRuntimeQuestion { question, image }
             }))
         })
-        .await
-        .map_err(|error| format!("trivia question preparation task failed: {error}"))?
+        .await?
     }
 
     fn arm_timeout(
@@ -1120,7 +1073,7 @@ impl TriviaRuntimeState {
         let trivia = self.trivia.clone();
         let streak = session.streak;
         let total_jc = session.total_jc;
-        let played_at = unix_timestamp().unwrap_or_default();
+        let played_at = unix_now();
         match tokio::task::spawn_blocking(move || {
             // Removing the in-memory session must not let recovery run ahead of
             // this blocking write, even if the caller or timeout task is cancelled.
@@ -1160,15 +1113,18 @@ impl TriviaRuntimeState {
             players.collect_channel_penalty(user_id, guild_id, "trivia")
         })
         .await;
-        followup_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
+        responder
+            .followup(
+                InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(false)
     }
 
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.config.admin_user_ids.contains(&user_id)
-            || permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
     }
 
     fn session_is_active(&self, user_id: i64, guild_id: i64) -> Result<bool, String> {
@@ -1438,43 +1394,6 @@ const fn difficulty_color(difficulty: &str) -> u32 {
 
 fn option_label(index: usize) -> char {
     ['A', 'B', 'C', 'D'].get(index).copied().unwrap_or('?')
-}
-
-fn capitalize(value: &str) -> String {
-    let mut characters = value.chars();
-    characters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(characters).collect()
-    })
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-fn unix_timestamp() -> Result<i64, String> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is before the Unix epoch".to_owned())
-        .and_then(|duration| {
-            i64::try_from(duration.as_secs())
-                .map_err(|_| "system clock exceeds SQLite INTEGER".to_owned())
-        })
 }
 
 struct TriviaImageCacheWarmObserver {

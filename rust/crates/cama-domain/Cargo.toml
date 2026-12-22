@@ -4,6 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Fixtures and validators shared with downstream crates' tests.
+test-support = []
+
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
@@ -11,6 +15,7 @@ fastrand.workspace = true
 libm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

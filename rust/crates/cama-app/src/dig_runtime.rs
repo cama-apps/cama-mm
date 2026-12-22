@@ -3,8 +3,7 @@
 //! The Discord provider must not reproduce Dig mechanics or issue a handful
 //! of unrelated SQLite writes.  This module is the application boundary for
 //! that workflow: it admits a player, applies the existing Dig policy graph,
-//! stages loot through [`crate::dig_loot::DigLootService`], and hands one
-//! compare-and-swap commit to a migrated-database store.
+//! and hands one compare-and-swap commit to a migrated-database store.
 //!
 //! The store is deliberately a small port.  The SQLite implementation below
 //! is useful in production and in migrated-database tests, while the in-memory
@@ -18,20 +17,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
-use cama_db::dig_event_runtime::{
-    DigEventActorKey, DigEventActorSnapshot, DigEventQuestSnapshot, DigEventRuntimeRepository,
-};
+use cama_db::dig_event_runtime::{DigEventActorKey, DigEventRuntimeRepository};
 use cama_db::dig_guild_modifiers::DigGuildModifierRepository;
 use cama_db::dig_inventory_repository::{AutoBuyRequest, AutoBuySelection, DigInventoryRepository};
 use cama_db::dig_runtime_store;
 use cama_db::dig_weather::{DigWeatherEntry, DigWeatherRepository, weather_by_id};
-use cama_db::loan_repository::{LedgerContext, LoanRepository};
+use cama_db::ledger::{self, LedgerContext};
+use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::manashop_rework_repository::ManashopRepository;
+use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::SystemClock;
 use cama_domain::dig_cave_in::{
     CAVE_IN_BLOCK_LOSS_RANGES, CAVE_IN_CATASTROPHIC_GEAR_TICKS, CAVE_IN_CATASTROPHIC_MEDICAL_BILL,
     CAVE_IN_CATASTROPHIC_MILESTONE_STEP, CAVE_IN_CATASTROPHIC_STUN_DIGS_RANGE,
@@ -45,19 +45,19 @@ use cama_domain::game_date::game_date_for_timestamp;
 use cama_domain::mana::{ManaEffects, mana_day_label_at, weather_combo_modifiers};
 use cama_domain::pet::{PetDigWork, PetDigWorkClaim};
 use chrono::NaiveDate;
-use rusqlite::{Transaction, TransactionBehavior};
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 use crate::dig_loot::{
-    CanonicalEventResolution, CaveInChanceRequest, DigLootModifiers, DigLootService, InventoryItem,
-    LootEntropy, LootRepository, RepositoryError, SeededLootEntropy, TunnelLootState, consumable,
-    is_boss_prep_item, is_dig_consumable,
+    CanonicalEventRollContext, CaveInChanceRequest, LootEntropy, SeededLootEntropy, consumable,
+    roll_canonical_event,
 };
 use crate::dig_prestige4_content::{
     ArtifactRollPlan, Prestige4Entropy, artifact_rate_modifier, roll_artifact_stage,
 };
+use crate::dig_quest_policy::eligible_quest_event_ids;
 use crate::dig_relic_rework::{
     LanternStubRestoreInput, RelicEntropy, RelicSet, YieldContext, apply_lantern_stub_restore,
     is_first_dig_of_day, post_pinnacle_decay_factor, relic_aware_paid_cost,
@@ -68,9 +68,9 @@ use crate::dig_routes::{
     route_by_id, route_effect, route_status,
 };
 use crate::dig_service::{
-    DIG_REWARD_BASIS_POINTS, DIG_YIELD_MULTIPLIER_SCALE, DigOutcomeInput, DigProfitPolicy,
-    MinerAllocation, TunnelState, apply_boss_gate, apply_dig_outcome, apply_first_dig,
-    boss_rest_pending_from_json, clear_boss_rest_json, cooldown_remaining,
+    DIG_REWARD_BASIS_POINTS, DIG_YIELD_MULTIPLIER_SCALE, DigOutcomeInput, FIRST_DIG_ADVANCE_RANGE,
+    FIRST_DIG_JC_RANGE, MinerAllocation, TunnelState, apply_boss_gate, apply_dig_outcome,
+    apply_first_dig, boss_rest_pending_from_json, clear_boss_rest_json, cooldown_remaining,
     defeated_boundaries_from_json, effective_dig_cooldown, layer_at, next_undefeated_boss,
     paid_dig_cost, scale_dig_minigame_jc, scale_dig_yield_once,
 };
@@ -81,11 +81,8 @@ use crate::dig_tunnels::{
 };
 use crate::economy_event_service::EconomyEventConfig;
 use crate::economy_event_sqlite::SqliteEconomyEventService;
-use crate::mana_effects_service::color_for_land;
-use crate::pet::{SeededPetRandom, SystemPetClock};
-use crate::pet_sqlite::SqlitePetCommandService;
-use crate::service_container::PersistentVanityTaxService;
-use crate::vanity_tax_service::VanityTaxService;
+use crate::pet::{PetService, SeededPetRandom};
+use crate::profit_tax::{NoProfitTax, ProfitTax};
 
 /// Production image root used by the Rust deployment. The Docker image must
 /// copy the authored `assets/dig` tree here; procedural rendering is only the
@@ -153,10 +150,8 @@ pub const fn deep_luminosity_drain_bonus(depth: i64) -> i64 {
 #[derive(Clone, Debug)]
 pub struct DigRuntimeConfig {
     pub asset_root: PathBuf,
-    pub require_authored_assets: bool,
     pub minigame_jc_delta_scale: f64,
-    /// Basis points withheld from Dig profit per outstanding penalty game.
-    pub bankruptcy_penalty_bps_per_game: i64,
+    pub bankruptcy: BankruptcyPenaltyPolicy,
     pub economy_event: EconomyEventConfig,
     /// Pet dig work is settled lazily from the persisted hunger/work anchors.
     /// Keeping the decay policy on the runtime config makes the dig aggregate
@@ -177,9 +172,8 @@ impl Default for DigRuntimeConfig {
     fn default() -> Self {
         Self {
             asset_root: PathBuf::from(DEFAULT_DIG_ASSET_ROOT),
-            require_authored_assets: false,
             minigame_jc_delta_scale: 1.0,
-            bankruptcy_penalty_bps_per_game: 0,
+            bankruptcy: BankruptcyPenaltyPolicy { rate_per_game: 0.0 },
             economy_event: EconomyEventConfig::default(),
             pet_decay_per_day: cama_domain::pet::DEFAULT_HUNGER_DECAY_PER_DAY,
             entropy_secret: 0,
@@ -221,11 +215,7 @@ impl DigRuntimeConfig {
 
     #[must_use]
     pub fn with_bankruptcy_penalty_rate_per_game(mut self, rate_per_game: f64) -> Self {
-        self.bankruptcy_penalty_bps_per_game = if rate_per_game.is_finite() {
-            (rate_per_game.clamp(0.0, 1.0) * DIG_REWARD_BASIS_POINTS as f64).round() as i64
-        } else {
-            0
-        };
+        self.bankruptcy = BankruptcyPenaltyPolicy { rate_per_game };
         self
     }
 }
@@ -292,42 +282,6 @@ pub struct DigSlowDripClaim {
     pub claimed_at: i64,
 }
 
-/// Request-local inputs for one canonical event selection after the Dig
-/// advance/boss gate. Keeping these values together prevents the runtime
-/// store seam from dropping post-gate depth, live Void Bait, or ascension
-/// rarity modifiers.
-#[derive(Clone, Copy, Debug)]
-pub struct DigRuntimeCanonicalEventRequest<'a> {
-    pub snapshot: &'a DigRuntimeSnapshot,
-    pub quest: &'a DigEventQuestSnapshot,
-    pub depth: i64,
-    pub luminosity: i64,
-    pub in_boss: bool,
-    pub void_bait_active: bool,
-    pub rare_event_multiplier: f64,
-    pub legendary_event_multiplier: f64,
-    pub selection_roll_bits: u64,
-}
-
-impl DigRuntimeSnapshot {
-    #[must_use]
-    pub fn fresh(discord_id: i64, guild_id: i64, balance: i64, _now: i64) -> Self {
-        Self {
-            registered: true,
-            balance,
-            tunnel: Some(DigRuntimeTunnel::new(
-                discord_id,
-                guild_id,
-                DigTunnelNamingService::default().generate_tunnel_name(),
-            )),
-            inventory: Vec::new(),
-            artifacts: Vec::new(),
-            gear: Vec::new(),
-            weather: Vec::new(),
-        }
-    }
-}
-
 /// Version fields used to reject duplicate Discord clicks and stale views.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DigRuntimeVersion {
@@ -364,7 +318,9 @@ impl From<&DigRuntimeSnapshot> for DigRuntimeVersion {
 pub struct DigRuntimeCommit {
     pub expected: DigRuntimeVersion,
     pub next: DigRuntimeSnapshot,
-    pub delivery_draft: Option<DigRuntimeDeliveryDraft>,
+    /// The Discord projection stored with the action, for recovery after a
+    /// restart.
+    pub delivery: Option<DigRuntimeDeliveryDraft>,
     pub consumed_item_ids: Vec<i64>,
     /// Optimistic pet work settlement.  The claim is applied in the same
     /// SQLite transaction as the tunnel, wallet, inventory, and audit rows so
@@ -395,11 +351,6 @@ pub struct DigRuntimeCommit {
 pub struct DigRuntimeCommitReceipt {
     pub balance_after: i64,
     pub action_id: i64,
-    /// Maps staged local identifiers to SQLite identifiers. A stage must not
-    /// guess global AUTOINCREMENT values (another miner may own the next id).
-    pub inserted_item_ids: Vec<(i64, i64)>,
-    pub inserted_artifact_ids: Vec<(i64, i64)>,
-    pub inserted_gear_ids: Vec<(i64, i64)>,
 }
 
 /// Persistence errors are intentionally typed so provider code can distinguish
@@ -420,8 +371,6 @@ pub enum DigRuntimeStoreError {
     InvalidJson(&'static str),
     #[error("SQLite Dig operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("in-memory Dig store lock is poisoned")]
-    Poisoned,
     #[error("Dig weather setup failed: {0}")]
     Weather(String),
     #[error("Dig inventory operation failed: {0}")]
@@ -440,275 +389,9 @@ pub enum DigRuntimeStoreError {
     BloodPact(String),
 }
 
-/// The only persistence seam used by the Dig application workflow.
-pub trait DigRuntimeStore: Send + Sync {
-    fn snapshot(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<DigRuntimeSnapshot, DigRuntimeStoreError>;
-
-    fn commit(
-        &self,
-        request: DigRuntimeCommit,
-    ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError>;
-
-    /// Commit a Dig and its immutable Discord projection. Production SQLite
-    /// overrides this to keep the action and outbox in one transaction;
-    /// lightweight stores retain the older commit-then-attach compatibility
-    /// path.
-    fn commit_with_delivery(
-        &self,
-        request: DigRuntimeCommit,
-        draft: DigRuntimeDeliveryDraft,
-    ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError> {
-        let receipt = self.commit(request)?;
-        let mut outcome = draft.outcome;
-        outcome.action_id = Some(receipt.action_id);
-        if let Some(delivery) = build_delivery_snapshot(
-            &outcome,
-            draft.discord_id,
-            draft.guild_id,
-            draft.context,
-            draft.committed_at,
-        ) {
-            self.attach_delivery(&delivery)?;
-        }
-        Ok(receipt)
-    }
-
-    /// Return a settled, bounded pet-work offer for one dig.  Non-SQLite
-    /// stores may omit pet integration by keeping the default `None`.
-    fn preview_pet_dig_work(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-        _now: i64,
-        _decay_per_day: i64,
-        _entropy_secret: u64,
-    ) -> Result<Option<PetDigWork>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    /// Ensure and return the two persisted weather rows for a game date. The
-    /// default keeps deterministic non-SQLite tests independent of weather;
-    /// production SQLite adapters override it with the canonical repository.
-    fn ensure_weather(
-        &self,
-        _guild_id: i64,
-        _game_date: &str,
-        _now: i64,
-    ) -> Result<Vec<DigRuntimeWeather>, DigRuntimeStoreError> {
-        Ok(Vec::new())
-    }
-
-    fn event_actor_snapshot(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-    ) -> Result<Option<DigEventActorSnapshot>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    fn event_quest_snapshot(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-        _now: i64,
-    ) -> Result<cama_db::dig_event_runtime::DigEventQuestSnapshot, DigRuntimeStoreError> {
-        Ok(cama_db::dig_event_runtime::DigEventQuestSnapshot::default())
-    }
-
-    fn helltide_tax(&self, _guild_id: i64, _now: i64) -> Result<i64, DigRuntimeStoreError> {
-        Ok(0)
-    }
-
-    fn adjust_daily_reward(
-        &self,
-        _guild_id: i64,
-        amount: i64,
-        _now: i64,
-        _economy_config: &EconomyEventConfig,
-    ) -> Result<(i64, f64), DigRuntimeStoreError> {
-        Ok((amount, 1.0))
-    }
-
-    /// Read the active daily-economy multiplier without applying it to a
-    /// partial roll.  Normal Digs must query this only after their structural
-    /// payout (milestones/streak/central scale) has been assembled.
-    fn daily_reward_multiplier(
-        &self,
-        _guild_id: i64,
-        _now: i64,
-        _economy_config: &EconomyEventConfig,
-    ) -> Result<f64, DigRuntimeStoreError> {
-        Ok(1.0)
-    }
-
-    /// Resolve one immutable Mana snapshot for the whole admitted Dig.
-    /// Every paid-cost, cooldown, hazard, yield, and tax policy reuses this
-    /// value so a request cannot observe two different daily assignments.
-    /// `_mana_day` is the `cama_domain::mana` day label, not the game day.
-    fn mana_effects(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-        _mana_day: &str,
-    ) -> Result<ManaEffects, DigRuntimeStoreError> {
-        Ok(ManaEffects::default())
-    }
-
-    fn bankruptcy_penalty_games(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-    ) -> Result<i64, DigRuntimeStoreError> {
-        Ok(0)
-    }
-
-    /// Credit a successfully computed Plains tithe before the actor's Dig
-    /// commit. Python keeps this as a separate fail-soft reserve boundary and
-    /// subtracts the tithe from payout only when this call succeeds.
-    fn credit_plains_tithe(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-        _total_jc: i64,
-        _tithe: i64,
-        _event_key: &str,
-    ) -> Result<Option<i64>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    /// Whether the player has an unspent Overgrowth charge at this instant.
-    fn overgrowth_active(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-        _now: i64,
-    ) -> Result<bool, DigRuntimeStoreError> {
-        Ok(false)
-    }
-
-    fn auto_buy_items(
-        &self,
-        _request: AutoBuyRequest<'_>,
-    ) -> Result<Vec<cama_db::dig_inventory_repository::AutoBuyItemOutcome>, DigRuntimeStoreError>
-    {
-        Ok(Vec::new())
-    }
-
-    /// Claim a relic-backed Slow Drip payout at the command boundary. The
-    /// gross daily-cap claim and the wallet credit commit together, so a
-    /// failed credit consumes no idle time.  The pending Dig itself may
-    /// subsequently be rejected (cooldown, cap, or boss), but the
-    /// already-claimed payout remains durable.
-    fn claim_slow_drip(
-        &self,
-        _snapshot: &DigRuntimeSnapshot,
-        _now: i64,
-        _economy_config: &EconomyEventConfig,
-    ) -> Result<Option<DigSlowDripClaim>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    fn canonical_event_id(
-        &self,
-        _snapshot: &DigRuntimeSnapshot,
-        _now: i64,
-        _in_boss: bool,
-        _entropy_seed: u64,
-    ) -> Result<Option<String>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    /// Pick one canonical event from the already-loaded Dig stage.  The
-    /// caller supplies the post-boss-gate depth/luminosity and the one
-    /// selection draw so the repository never re-reads the tunnel or owns a
-    /// second RNG stream.
-    fn canonical_event_id_for_snapshot(
-        &self,
-        _request: DigRuntimeCanonicalEventRequest<'_>,
-    ) -> Result<Option<String>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    /// Attach the immutable public-delivery projection to the committed
-    /// action.  SQLite overrides this with a compare-by-action-id update;
-    /// lightweight policy stores may leave the outbox inert.
-    fn attach_delivery(
-        &self,
-        _delivery: &DigRuntimeDeliverySnapshot,
-    ) -> Result<(), DigRuntimeStoreError> {
-        Ok(())
-    }
-
-    fn pending_deliveries(
-        &self,
-        _query: DigRuntimePendingDeliveryQuery,
-    ) -> Result<Vec<DigRuntimeDeliverySnapshot>, DigRuntimeStoreError> {
-        Ok(Vec::new())
-    }
-
-    /// Read one delivery projection as currently stored, or `None` when the
-    /// action has no projection. Lightweight stores keep no outbox.
-    fn delivery(
-        &self,
-        _action_id: i64,
-    ) -> Result<Option<DigRuntimeDeliverySnapshot>, DigRuntimeStoreError> {
-        Ok(None)
-    }
-
-    fn mark_delivery_delivered(
-        &self,
-        _request: DigRuntimeMarkDelivered,
-    ) -> Result<bool, DigRuntimeStoreError> {
-        Ok(false)
-    }
-
-    /// Atomically move one still-pending delivery part to a fallback channel.
-    /// This must commit before Discord is called so READY recovery observes
-    /// the same channel even if the process dies after Discord accepts the
-    /// fallback send but before the delivered receipt CAS.
-    fn rebind_pending_delivery_channel(
-        &self,
-        _request: DigRuntimeRebindDeliveryChannel,
-    ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
-        Err(DigRuntimeStoreError::StateConflict)
-    }
-
-    fn finalize_delivery(
-        &self,
-        _request: DigRuntimeFinalizeDelivery,
-    ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
-        Err(DigRuntimeStoreError::StateConflict)
-    }
-
-    /// Close a pending delivery without posting it. Refused while the Blood
-    /// Pact effect is still pending, so a retired row never hides an unsettled
-    /// skim.
-    fn retire_delivery(
-        &self,
-        _request: DigRuntimeRetireDelivery,
-    ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
-        Err(DigRuntimeStoreError::StateConflict)
-    }
-
-    /// Settle the durable post-Dig Blood Pact effect before the delivery
-    /// caller finalizes flavor or renders the message.  SQLite owns the
-    /// exact-once repository boundary; lightweight stores leave the snapshot
-    /// unchanged because they have no durable hostile-loss ledger.
-    fn settle_blood_pact_delivery(
-        &self,
-        _request: DigRuntimeSettleBloodPact,
-        _minigame_jc_delta_scale: f64,
-    ) -> Result<DigRuntimeDeliverySnapshot, DigRuntimeStoreError> {
-        Err(DigRuntimeStoreError::StateConflict)
-    }
-}
-
 mod delivery;
 mod effects;
+mod loot;
 mod store;
 
 use delivery::build_delivery_snapshot;
@@ -716,13 +399,13 @@ pub use delivery::{
     DigAdminMutationOutcome, DigRuntimeActionResult, DigRuntimeBloodPactSnapshot,
     DigRuntimeBossRenderSnapshot, DigRuntimeDeliveryContext, DigRuntimeDeliveryDraft,
     DigRuntimeDeliveryPart, DigRuntimeDeliveryRetirement, DigRuntimeDeliverySnapshot,
-    DigRuntimeEventKind, DigRuntimeEventOutcome, DigRuntimeEventRenderSnapshot,
-    DigRuntimeEventRequest, DigRuntimeExecution, DigRuntimeFinalizeDelivery,
-    DigRuntimeFlavorSnapshot, DigRuntimeFlexData, DigRuntimeHallOfFameRow,
-    DigRuntimeLeaderboardRow, DigRuntimeMarkDelivered, DigRuntimePendingDeliveryCursor,
-    DigRuntimePendingDeliveryQuery, DigRuntimeRebindDeliveryChannel, DigRuntimeRenderKind,
-    DigRuntimeRenderSnapshot, DigRuntimeRetireDelivery, DigRuntimeSettleBloodPact,
-    DigRuntimeTunnelInfo, DigRuntimeWeatherInfo, DigRuntimeWeatherPresentation,
+    DigRuntimeEventKind, DigRuntimeEventRenderSnapshot, DigRuntimeEventRequest,
+    DigRuntimeExecution, DigRuntimeFinalizeDelivery, DigRuntimeFlavorSnapshot, DigRuntimeFlexData,
+    DigRuntimeHallOfFameRow, DigRuntimeLeaderboardRow, DigRuntimeMarkDelivered,
+    DigRuntimePendingDeliveryCursor, DigRuntimePendingDeliveryQuery,
+    DigRuntimeRebindDeliveryChannel, DigRuntimeRenderKind, DigRuntimeRenderSnapshot,
+    DigRuntimeRetireDelivery, DigRuntimeSettleBloodPact, DigRuntimeTunnelInfo,
+    DigRuntimeWeatherInfo, DigRuntimeWeatherPresentation,
 };
 use effects::{
     CaveInLootRng, DigPrestige4Entropy, LootRelicEntropy, active_buff_effects,
@@ -732,231 +415,8 @@ use effects::{
     weather_effects,
 };
 pub use effects::{DigWeatherEffects, apply_cave_in_gear_ticks, catastrophic_cave_in_depth};
+use loot::{LootModifiers, roll_loot};
 pub use store::SqliteDigRuntimeStore;
-
-/// A deterministic stage implementing the existing loot repository contract.
-/// It never writes SQLite; the outer application service owns the final CAS.
-#[derive(Clone, Debug)]
-pub struct DigRuntimeLootRepository {
-    snapshot: DigRuntimeSnapshot,
-}
-
-impl DigRuntimeLootRepository {
-    #[must_use]
-    pub const fn new(snapshot: DigRuntimeSnapshot) -> Self {
-        Self { snapshot }
-    }
-
-    #[must_use]
-    pub const fn snapshot(&self) -> &DigRuntimeSnapshot {
-        &self.snapshot
-    }
-}
-
-fn static_item(item_type: &str) -> Option<&'static str> {
-    crate::dig_loot::consumable(item_type).map(|definition| definition.id)
-}
-
-impl LootRepository for DigRuntimeLootRepository {
-    fn has_tunnel(&self, _discord_id: i64, _guild_id: i64) -> bool {
-        self.snapshot.tunnel.is_some()
-    }
-
-    fn tunnel(&self, _discord_id: i64, _guild_id: i64) -> Option<TunnelLootState> {
-        self.snapshot.tunnel.as_ref().map(|tunnel| TunnelLootState {
-            depth: tunnel.depth,
-            luminosity: tunnel.luminosity,
-            injured: injury_reduces_advance(tunnel.injury_state.as_deref()),
-            hard_hat_charges: tunnel.hard_hat_charges,
-            reinforced_until: tunnel.reinforced_until,
-            void_bait_digs: tunnel.void_bait_digs,
-            sonar_skip_pending: tunnel.sonar_skip_pending,
-            grappling_hook_charges: tunnel.grappling_hook_charges,
-            temp_buff: tunnel.temp_buffs.clone(),
-        })
-    }
-
-    fn set_tunnel(&mut self, _discord_id: i64, _guild_id: i64, tunnel: TunnelLootState) {
-        if let Some(current) = self.snapshot.tunnel.as_mut() {
-            current.depth = tunnel.depth;
-            current.luminosity = tunnel.luminosity;
-            current.hard_hat_charges = tunnel.hard_hat_charges;
-            current.reinforced_until = tunnel.reinforced_until;
-            current.void_bait_digs = tunnel.void_bait_digs;
-            current.sonar_skip_pending = tunnel.sonar_skip_pending;
-            current.grappling_hook_charges = tunnel.grappling_hook_charges;
-            current.temp_buffs = tunnel.temp_buff;
-        }
-    }
-
-    fn balance(&self, _discord_id: i64, _guild_id: i64) -> i64 {
-        self.snapshot.balance
-    }
-
-    fn inventory(&self, discord_id: i64, guild_id: i64) -> Vec<InventoryItem> {
-        self.snapshot
-            .inventory
-            .iter()
-            .filter_map(|item| {
-                Some(InventoryItem {
-                    id: item.id,
-                    discord_id,
-                    guild_id,
-                    item_type: static_item(&item.item_type)?,
-                    queued: item.queued,
-                })
-            })
-            .collect()
-    }
-
-    fn atomic_buy_item(
-        &mut self,
-        discord_id: i64,
-        _guild_id: i64,
-        item_type: &'static str,
-        cost: i64,
-        queued: bool,
-    ) -> Result<i64, RepositoryError> {
-        if self.snapshot.balance < cost {
-            return Err(RepositoryError::InsufficientFunds);
-        }
-        let id = self
-            .snapshot
-            .inventory
-            .iter()
-            .map(|item| item.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        self.snapshot.balance -= cost;
-        self.snapshot.inventory.push(DigRuntimeInventoryItem {
-            id,
-            item_type: item_type.to_owned(),
-            queued,
-        });
-        let _ = discord_id;
-        Ok(id)
-    }
-
-    fn queue_item(
-        &mut self,
-        _discord_id: i64,
-        _guild_id: i64,
-        item_id: i64,
-    ) -> Result<(), RepositoryError> {
-        let Some(item_type) = self
-            .snapshot
-            .inventory
-            .iter()
-            .find(|item| item.id == item_id)
-            .map(|item| item.item_type.clone())
-        else {
-            return Err(RepositoryError::MissingItem);
-        };
-        if self
-            .snapshot
-            .inventory
-            .iter()
-            .any(|item| item.queued && item.item_type == item_type)
-        {
-            return Err(RepositoryError::MissingItem);
-        }
-        if let Some(item) = self
-            .snapshot
-            .inventory
-            .iter_mut()
-            .find(|item| item.id == item_id)
-        {
-            item.queued = true;
-            Ok(())
-        } else {
-            Err(RepositoryError::MissingItem)
-        }
-    }
-
-    fn atomic_commit_dig(
-        &mut self,
-        _discord_id: i64,
-        _guild_id: i64,
-        tunnel: TunnelLootState,
-        consumed_item_ids: &[i64],
-    ) -> Result<(), RepositoryError> {
-        if consumed_item_ids.iter().any(|item_id| {
-            !self
-                .snapshot
-                .inventory
-                .iter()
-                .any(|item| item.id == *item_id && item.queued)
-        }) {
-            return Err(RepositoryError::MissingItem);
-        }
-        self.snapshot
-            .inventory
-            .retain(|item| !consumed_item_ids.contains(&item.id));
-        self.set_tunnel(0, 0, tunnel);
-        Ok(())
-    }
-
-    fn add_artifact(
-        &mut self,
-        discord_id: i64,
-        _guild_id: i64,
-        artifact_id: &str,
-        is_relic: bool,
-    ) -> Result<i64, RepositoryError> {
-        let id = self
-            .snapshot
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        self.snapshot.artifacts.push(DigRuntimeArtifact {
-            id,
-            artifact_id: artifact_id.to_owned(),
-            is_relic,
-            equipped: false,
-        });
-        let _ = discord_id;
-        Ok(id)
-    }
-
-    fn artifacts(&self, discord_id: i64, guild_id: i64) -> Vec<cama_domain::dig_gear::Artifact> {
-        self.snapshot
-            .artifacts
-            .iter()
-            .map(|artifact| cama_domain::dig_gear::Artifact {
-                id: artifact.id,
-                discord_id,
-                guild_id,
-                artifact_id: artifact.artifact_id.clone(),
-                is_relic: artifact.is_relic,
-                equipped: artifact.equipped,
-            })
-            .collect()
-    }
-
-    fn atomic_gift_relic(
-        &mut self,
-        _giver_id: i64,
-        receiver_id: i64,
-        _guild_id: i64,
-        artifact_db_id: i64,
-    ) -> Result<(), RepositoryError> {
-        let Some(artifact) = self
-            .snapshot
-            .artifacts
-            .iter_mut()
-            .find(|artifact| artifact.id == artifact_db_id && artifact.is_relic)
-        else {
-            return Err(RepositoryError::InvalidArtifact);
-        };
-        artifact.equipped = false;
-        let _ = receiver_id;
-        Ok(())
-    }
-}
 
 /// Request to execute one real or paid Dig.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1024,7 +484,6 @@ pub struct DigRuntimeOutcome {
     pub pet_dig_bonus: i64,
     pub pet_name: Option<String>,
     pub forced_event_consumed: bool,
-    pub relic_trim_notice: bool,
     /// The authored weather affecting the layer reached by this Dig.  The
     /// first Dig intentionally has no weather: Python lazily rolls the daily
     /// forecast only once the main Dig path is admitted.
@@ -1148,7 +607,6 @@ impl DigRuntimeOutcome {
             pet_dig_bonus: 0,
             pet_name: None,
             forced_event_consumed: false,
-            relic_trim_notice: false,
             weather: None,
             active_curse: None,
             streak_charm_used: false,
@@ -1157,73 +615,29 @@ impl DigRuntimeOutcome {
     }
 }
 
-/// Application seam for the gateway-maintained vanity-tax policy.
-///
-/// The default runtime is deliberately a no-op so existing deployments and
-/// non-Discord callers retain the current economy until a provider injects the
-/// shared eligibility service with [`DigRuntimeService::with_vanity_tax`].
-pub trait DigRuntimeVanityTaxPort: Send + Sync + std::fmt::Debug {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64;
-}
-
-impl DigRuntimeVanityTaxPort for VanityTaxService {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.calculate_tax(discord_id, Some(guild_id), gross_profit)
-    }
-}
-
-impl DigRuntimeVanityTaxPort for PersistentVanityTaxService {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.calculate_tax(discord_id, guild_id, gross_profit)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoDigRuntimeVanityTax;
-
-impl DigRuntimeVanityTaxPort for NoDigRuntimeVanityTax {
-    fn calculate_tax(&self, _discord_id: i64, _guild_id: i64, _gross_profit: i64) -> i64 {
-        0
-    }
-}
-
-/// Application seam for the persisted active-low-priority tax policy.
-///
-/// This mirrors [`DigRuntimeVanityTaxPort`] as a separately accounted sink:
-/// the default runtime is a no-op so non-Discord callers retain the current
-/// economy until a provider injects the guild's active low-priority roster
-/// with [`DigRuntimeService::with_low_priority_tax`].
-pub trait DigRuntimeLowPriorityTaxPort: Send + Sync + std::fmt::Debug {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoDigRuntimeLowPriorityTax;
-
-impl DigRuntimeLowPriorityTaxPort for NoDigRuntimeLowPriorityTax {
-    fn calculate_tax(&self, _discord_id: i64, _guild_id: i64, _gross_profit: i64) -> i64 {
-        0
-    }
-}
-
 /// Full application orchestration for a Dig request.
 #[derive(Clone, Debug)]
-pub struct DigRuntimeService<S = SqliteDigRuntimeStore> {
-    store: S,
+pub struct DigRuntimeService {
+    store: SqliteDigRuntimeStore,
     config: DigRuntimeConfig,
-    vanity_tax: Arc<dyn DigRuntimeVanityTaxPort>,
-    low_priority_tax: Arc<dyn DigRuntimeLowPriorityTaxPort>,
+    vanity_tax: Arc<dyn ProfitTax>,
+    low_priority_tax: Arc<dyn ProfitTax>,
 }
 
-impl DigRuntimeService<SqliteDigRuntimeStore> {
+impl DigRuntimeService {
     #[must_use]
     pub fn sqlite(path: impl AsRef<Path>) -> Self {
-        Self::new(SqliteDigRuntimeStore::new(path))
+        Self::sqlite_with_config(path, DigRuntimeConfig::default())
     }
 
     #[must_use]
     pub fn sqlite_with_config(path: impl AsRef<Path>, config: DigRuntimeConfig) -> Self {
-        Self::with_config(SqliteDigRuntimeStore::new(path), config)
+        Self {
+            store: SqliteDigRuntimeStore::new(path),
+            config,
+            vanity_tax: Arc::new(NoProfitTax),
+            low_priority_tax: Arc::new(NoProfitTax),
+        }
     }
 
     pub fn tunnel_info(
@@ -1343,17 +757,13 @@ impl DigRuntimeService<SqliteDigRuntimeStore> {
     ) -> Result<(), DigRuntimeStoreError> {
         let mut connection = self.store.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        dig_runtime_store::set_ledger_context(
-            &transaction,
-            "dig",
-            discord_id,
-            "dig_wrong_channel",
-            "dig_wrong_channel",
-            "wrong channel penalty",
-            "{}",
-        )?;
+        LedgerContext::new("dig", "wrong channel penalty")
+            .actor(discord_id)
+            .related("dig_wrong_channel", "dig_wrong_channel")
+            .metadata("{}")
+            .set(&transaction)?;
         dig_runtime_store::debit_player_balance(&transaction, amount, discord_id, guild_id)?;
-        dig_runtime_store::clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -1426,50 +836,17 @@ impl DigRuntimeService<SqliteDigRuntimeStore> {
             DigAdminMutationOutcome::MissingTunnel
         })
     }
-}
-
-impl<S> DigRuntimeService<S>
-where
-    S: DigRuntimeStore,
-{
-    #[must_use]
-    pub fn new(store: S) -> Self {
-        Self::with_config(store, DigRuntimeConfig::default())
-    }
 
     #[must_use]
-    pub fn with_config(store: S, config: DigRuntimeConfig) -> Self {
-        Self {
-            store,
-            config,
-            vanity_tax: Arc::new(NoDigRuntimeVanityTax),
-            low_priority_tax: Arc::new(NoDigRuntimeLowPriorityTax),
-        }
-    }
-
-    #[must_use]
-    pub fn with_vanity_tax(mut self, vanity_tax: Arc<dyn DigRuntimeVanityTaxPort>) -> Self {
+    pub fn with_vanity_tax(mut self, vanity_tax: Arc<dyn ProfitTax>) -> Self {
         self.vanity_tax = vanity_tax;
         self
     }
 
     #[must_use]
-    pub fn with_low_priority_tax(
-        mut self,
-        low_priority_tax: Arc<dyn DigRuntimeLowPriorityTaxPort>,
-    ) -> Self {
+    pub fn with_low_priority_tax(mut self, low_priority_tax: Arc<dyn ProfitTax>) -> Self {
         self.low_priority_tax = low_priority_tax;
         self
-    }
-
-    #[must_use]
-    pub const fn store(&self) -> &S {
-        &self.store
-    }
-
-    #[must_use]
-    pub const fn config(&self) -> &DigRuntimeConfig {
-        &self.config
     }
 
     /// Read one aggregate snapshot for transport projections and component
@@ -1491,7 +868,7 @@ where
         request: DigRuntimeRequest,
         context: DigRuntimeDeliveryContext,
     ) -> Result<DigRuntimeExecution, DigRuntimeStoreError> {
-        let outcome = self.dig_inner(request, Some(context.clone()))?;
+        let outcome = self.dig(request, &context)?;
         let delivery = outcome
             .success
             .then(|| {
@@ -1505,33 +882,6 @@ where
             })
             .flatten();
         Ok(DigRuntimeExecution { outcome, delivery })
-    }
-
-    fn commit_dig(
-        &self,
-        request: DigRuntimeCommit,
-        outcome: DigRuntimeOutcome,
-        context: Option<&DigRuntimeDeliveryContext>,
-    ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError> {
-        let Some(context) = context else {
-            return self.store.commit(request);
-        };
-        let (discord_id, guild_id) = request
-            .next
-            .tunnel
-            .as_ref()
-            .map_or((0, 0), |tunnel| (tunnel.discord_id, tunnel.guild_id));
-        let committed_at = request.now;
-        self.store.commit_with_delivery(
-            request,
-            DigRuntimeDeliveryDraft {
-                discord_id,
-                guild_id,
-                outcome,
-                context: context.clone(),
-                committed_at,
-            },
-        )
     }
 
     pub fn pending_deliveries(
@@ -1587,17 +937,10 @@ where
             .settle_blood_pact_delivery(request, self.config.minigame_jc_delta_scale)
     }
 
-    pub fn dig(
+    fn dig(
         &self,
         request: DigRuntimeRequest,
-    ) -> Result<DigRuntimeOutcome, DigRuntimeStoreError> {
-        self.dig_inner(request, None)
-    }
-
-    fn dig_inner(
-        &self,
-        request: DigRuntimeRequest,
-        delivery_context: Option<DigRuntimeDeliveryContext>,
+        context: &DigRuntimeDeliveryContext,
     ) -> Result<DigRuntimeOutcome, DigRuntimeStoreError> {
         let mut snapshot = self.store.snapshot(request.discord_id, request.guild_id)?;
         if !snapshot.registered {
@@ -1675,7 +1018,6 @@ where
                 pet_dig_bonus: 0,
                 pet_name: None,
                 forced_event_consumed: false,
-                relic_trim_notice: false,
                 weather: None,
                 active_curse: None,
                 streak_charm_used: false,
@@ -1768,7 +1110,6 @@ where
                 pet_dig_bonus: 0,
                 pet_name: None,
                 forced_event_consumed: false,
-                relic_trim_notice: false,
                 weather: None,
                 active_curse: None,
                 streak_charm_used: false,
@@ -1787,11 +1128,8 @@ where
         let mana_effects = if first_dig {
             ManaEffects::default()
         } else {
-            // Mana is assigned on the daylight-saving 4 AM Los Angeles day,
-            // not the fixed UTC-8 game day used for Dig's own daily limits.
-            let mana_day = mana_day_label_at(now).unwrap_or_else(|| "unknown".to_owned());
             self.store
-                .mana_effects(request.discord_id, request.guild_id, &mana_day)?
+                .mana_effects(request.discord_id, request.guild_id, now)
         };
         let paid_count = if tunnel.paid_dig_date.as_deref() == Some(today.as_str()) {
             usize::try_from(tunnel.paid_digs_today.max(0)).unwrap_or(usize::MAX)
@@ -1937,8 +1275,10 @@ where
 
         if first_dig {
             let mut entropy = SeededLootEntropy::new(seed_for(request, self.config.entropy_secret));
-            let advance = entropy.advance(3, 7);
-            let jc_roll = entropy.advance(1, 5);
+            let (minimum, maximum) = FIRST_DIG_ADVANCE_RANGE;
+            let rolled_advance = entropy.advance(minimum, maximum);
+            let (minimum, maximum) = FIRST_DIG_JC_RANGE;
+            let jc_roll = entropy.advance(minimum, maximum);
             let scaled_jc = scale_dig_minigame_jc(
                 jc_roll,
                 multiplier_millionths(self.config.minigame_jc_delta_scale),
@@ -1950,19 +1290,19 @@ where
                 &self.config.economy_event,
             )?;
             let mut state = tunnel_state(&current, None);
-            let mut first = apply_first_dig(&mut state, advance, jc_roll, daily_adjusted_jc, now);
+            let jc_earned = apply_first_dig(&mut state, rolled_advance, daily_adjusted_jc, now);
             let requested_pet_blocks = pet_work.as_ref().map_or(0, |work| work.available_blocks());
-            let gated_base = apply_boss_gate(0, first.advance, &state.defeated_bosses);
+            let gated_base = apply_boss_gate(0, rolled_advance, &state.defeated_bosses);
             let gated_total = apply_boss_gate(
                 0,
-                first.advance.saturating_add(requested_pet_blocks),
+                rolled_advance.saturating_add(requested_pet_blocks),
                 &state.defeated_bosses,
             );
             let pet_dig_bonus = gated_total
                 .advance
                 .saturating_sub(gated_base.advance)
                 .min(requested_pet_blocks);
-            first.advance = gated_total.advance;
+            let advance = gated_total.advance;
             state.depth = gated_total.depth_after;
             state.max_depth = state.max_depth.max(gated_total.depth_after);
             if let Some(next_tunnel) = current.tunnel.as_mut() {
@@ -1972,43 +1312,15 @@ where
             let pet_work_claim = pet_work
                 .as_ref()
                 .and_then(|work| work.claim(pet_dig_bonus).ok());
-            let next = apply_state(&current, state, &today, false, first.jc_earned);
-            let commit = DigRuntimeCommit {
-                expected: DigRuntimeVersion::from(&snapshot),
-                next,
-                delivery_draft: None,
-                consumed_item_ids: Vec::new(),
-                pet_work_claim,
-                consume_overgrowth: false,
-                depth_before: 0,
-                depth_after: first.advance,
-                jc_delta: first.jc_earned,
-                vanity_tax: 0,
-                low_priority_tax: 0,
-                balance_cost: 0,
-                action_type: "dig".to_owned(),
-                detail: serde_json::json!({
-                    "first_dig": true,
-                    "gross_jc": daily_adjusted_jc,
-                    "minigame_scaled_jc": scaled_jc,
-                    "economy_adjusted_jc": daily_adjusted_jc,
-                    "economy_reward_multiplier": economy_multiplier,
-                    "vanity_tax": 0,
-                    "low_priority_tax": 0,
-                    "pet_dig_bonus": pet_dig_bonus,
-                    "boss_boundary": gated_total.boss_encounter,
-                })
-                .to_string(),
-                now,
-            };
-            let balance_after = commit.next.balance;
+            let next = apply_state(&current, state, &today, false, jc_earned);
+            let balance_after = next.balance;
             let mut first_outcome = DigRuntimeOutcome {
                 success: true,
                 error: None,
                 depth_before: 0,
-                depth_after: first.advance,
-                advance: first.advance,
-                jc_earned: first.jc_earned,
+                depth_after: advance,
+                advance,
+                jc_earned,
                 vanity_tax: 0,
                 low_priority_tax: 0,
                 balance_after,
@@ -2054,14 +1366,42 @@ where
                 pet_dig_bonus,
                 pet_name,
                 forced_event_consumed: false,
-                relic_trim_notice: false,
                 weather: None,
                 active_curse: None,
                 streak_charm_used: false,
                 auto_purchases: Vec::new(),
             };
-            let receipt =
-                self.commit_dig(commit, first_outcome.clone(), delivery_context.as_ref())?;
+            let receipt = self.store.commit(DigRuntimeCommit {
+                expected: DigRuntimeVersion::from(&snapshot),
+                next,
+                delivery: Some(DigRuntimeDeliveryDraft {
+                    outcome: first_outcome.clone(),
+                    context: context.clone(),
+                }),
+                consumed_item_ids: Vec::new(),
+                pet_work_claim,
+                consume_overgrowth: false,
+                depth_before: 0,
+                depth_after: advance,
+                jc_delta: jc_earned,
+                vanity_tax: 0,
+                low_priority_tax: 0,
+                balance_cost: 0,
+                action_type: "dig".to_owned(),
+                detail: serde_json::json!({
+                    "first_dig": true,
+                    "gross_jc": daily_adjusted_jc,
+                    "minigame_scaled_jc": scaled_jc,
+                    "economy_adjusted_jc": daily_adjusted_jc,
+                    "economy_reward_multiplier": economy_multiplier,
+                    "vanity_tax": 0,
+                    "low_priority_tax": 0,
+                    "pet_dig_bonus": pet_dig_bonus,
+                    "boss_boundary": gated_total.boss_encounter,
+                })
+                .to_string(),
+                now,
+            })?;
             first_outcome.balance_after = receipt.balance_after;
             first_outcome.action_id = Some(receipt.action_id);
             return Ok(first_outcome);
@@ -2140,12 +1480,9 @@ where
             .and_then(|effect| effect.boolean())
             .unwrap_or(false)
             && tunnel.thick_skin_date.as_deref() != Some(today.as_str());
-        // The cave probability is evaluated after Python's complete
-        // luminosity pipeline. Project that value before entering the loot
-        // stage (which owns the first entropy draw) and apply the same value
-        // again below when the staged tunnel is settled.
-        let projected_luminosity = {
-            let layer = layer_at(depth_before);
+        let layer = layer_at(depth_before);
+        // The cave-in chance reads the light left after every drain and restore.
+        let (settled_luminosity, luminosity_drained, lantern_stub_date) = {
             let mut base_drain = layer.luminosity_drain;
             if active_pickaxe_tier >= 6 {
                 base_drain = base_drain.saturating_sub(base_drain / 4);
@@ -2198,16 +1535,16 @@ where
                 let restored = ((drained as f64 * reduction) as i64).max(1).min(drained);
                 luminosity = (luminosity + restored).min(LUMINOSITY_MAX);
             }
-            luminosity
+            (luminosity, drained, lantern_stub.lantern_stub_date)
         };
-        let cave_in_policy = CaveInChanceRequest {
-            base_layer: layer_at(depth_before).cave_in_chance,
+        let cave_in = CaveInChanceRequest {
+            base_layer: layer.cave_in_chance,
             route_bonus: route_number("cave_in_bonus"),
             ascension_bonus: ascension_number("cave_in_bonus"),
             curse_bonus: curse_fx.cave_in_bonus,
             weather_bonus: cave_weather_bonus,
             corruption_bonus,
-            luminosity: projected_luminosity,
+            luminosity: settled_luminosity,
             dark_adaptation: prestige_perks.iter().any(|perk| perk == "dark_adaptation"),
             dark_sight: mutation_fx
                 .get("ignore_luminosity_cave_in")
@@ -2229,15 +1566,19 @@ where
             mana_hazard_modifier,
             thick_skin,
         };
-        let loot_modifiers = DigLootModifiers {
-            cave_in_chance_bonus: route_number("cave_in_bonus")
-                + cave_weather_bonus
-                + ascension_number("cave_in_bonus")
-                + curse_fx.cave_in_bonus
-                - gear_fx.cave_in_reduction,
-            cave_in_chance_multiplier: crate::dig_service::prestige_cave_in_multiplier(
-                tunnel.prestige_level,
-            ),
+        let loot_modifiers = LootModifiers {
+            cave_in,
+            advance_min: layer
+                .advance_range
+                .0
+                .saturating_add(round_prestige_perk_bonus_half_up(
+                    perk_fx.get("advance_min_bonus").copied().unwrap_or(0.0),
+                )),
+            advance_max: active_route
+                .and_then(|route| route_effect(route, "advance_max_penalty"))
+                .map_or(layer.advance_range.1, |penalty| {
+                    (layer.advance_range.1 - penalty as i64).max(1)
+                }),
             advance_bonus: route_number("advance_bonus") as i64
                 + weather_fx.advance_bonus
                 + curse_fx.advance_bonus
@@ -2245,152 +1586,46 @@ where
                 + buff_fx.advance_bonus
                 // Pathfinder's Spur: +1 advance in the deep layers.
                 + i64::from(depth_before >= 150 && relics.contains("pathfinders_spur"))
-                + if layer_at(depth_before).name == "The Hollow" {
+                + if layer.name == "The Hollow" {
                     perk_fx.get("hollow_advance_bonus").copied().unwrap_or(0.0) as i64
                 } else {
                     0
                 },
-            advance_min: Some(layer_at(depth_before).advance_range.0.saturating_add(
-                round_prestige_perk_bonus_half_up(
-                    perk_fx.get("advance_min_bonus").copied().unwrap_or(0.0),
-                ),
-            )),
-            advance_max: active_route
-                .and_then(|route| route_effect(route, "advance_max_penalty"))
-                .map(|penalty| (layer_at(depth_before).advance_range.1 - penalty as i64).max(1)),
-            event_chance_multiplier: event_chance_factor(
-                ascension_number("event_chance_multiplier"),
-                weather_fx.event_chance_multiplier,
-                route_event_delta,
-            )
-            .max(0.0),
-            luminosity_drain_multiplier: (1.0 + route_luminosity_delta).max(0.0),
-            luminosity_drain_bonus: deep_luminosity_drain_bonus(depth_before),
-            luminosity_pickaxe_reduction: active_pickaxe_tier >= 6,
-            injury_reduces_advance,
-            jc_multiplier: (1.0 + weather_fx.jc_multiplier + ascension_number("jc_multiplier")
-                - ascension_number("jc_layer_penalty"))
-            .max(0.0),
-            jc_bonus: weather_fx.jc_bonus + gear_fx.loot_bonus + curse_fx.jc_bonus,
-            // Ordinary artifacts are settled below, after the cave branch
-            // has established the final depth. Keep the loot-stage carrier
-            // neutral so it cannot consume a pre-cave artifact roll.
-            artifact_multiplier: 1.0,
-            cave_in_loss_bonus: if storm_hazard_negated {
-                0
-            } else {
-                weather_fx.cave_in_loss_bonus + route_number("cave_in_loss_bonus") as i64
-            },
-            cave_in_loss_cap: effective_cave_in_loss_cap(&[
-                weather_fx.cave_in_loss_cap,
-                active_route
-                    .and_then(|route| route_effect(route, "cave_in_loss_cap"))
-                    .map(|value| value as i64),
-            ]),
-            cave_in_policy: Some(cave_in_policy),
-            defer_event_selection: true,
+            halve_advance: injury_reduces_advance,
         };
-        let sonar_skip_active_this_dig = tunnel.sonar_skip_pending;
-        let mut consumed_item_ids = current
-            .inventory
-            .iter()
-            .filter(|item| {
-                item.queued
-                    && is_dig_consumable(&item.item_type)
-                    && !is_boss_prep_item(&item.item_type)
-            })
-            .map(|item| item.id)
-            .collect::<Vec<_>>();
-        let mut loot = DigLootService::new(DigRuntimeLootRepository::new(current.clone()), entropy);
-        let mut loot_outcome =
-            loot.dig_with_modifiers(request.discord_id, request.guild_id, now, loot_modifiers);
-        if !loot_outcome.success {
-            return Ok(DigRuntimeOutcome::blocked(
-                &current,
-                loot_outcome
-                    .error
-                    .unwrap_or_else(|| "Dig did not commit.".to_owned()),
-                paid_cost,
-                cooldown,
-            ));
-        }
-        // The loot stage has now performed the ordinary refill-aware drain.
-        // Apply the remaining Python hooks in their authored order against
-        // the same staged tunnel: queued torch, Spore Cloak, ascension and
-        // weather extra drain, curse drain, Lantern Stub, then Deep Sight.
-        let mut staged = loot.repository().snapshot().clone();
-        let luminosity_before_drain = tunnel.luminosity;
-        let mut luminosity_drained = staged.tunnel.as_ref().map_or(0, |next_tunnel| {
-            luminosity_before_drain
-                .saturating_sub(next_tunnel.luminosity)
-                .max(0)
-        });
-        let has_torch = loot_outcome.items_used.contains(&"torch");
+        let event_chance_multiplier = event_chance_factor(
+            ascension_number("event_chance_multiplier"),
+            weather_fx.event_chance_multiplier,
+            route_event_delta,
+        )
+        .max(0.0);
+        let environment_yield_multiplier =
+            (1.0 + weather_fx.jc_multiplier + ascension_number("jc_multiplier")
+                - ascension_number("jc_layer_penalty"))
+            .max(0.0);
+        let yield_bonus = weather_fx.jc_bonus + gear_fx.loot_bonus + curse_fx.jc_bonus;
+        let cave_in_loss_bonus = if storm_hazard_negated {
+            0
+        } else {
+            weather_fx.cave_in_loss_bonus + route_number("cave_in_loss_bonus") as i64
+        };
+        let cave_in_loss_cap = effective_cave_in_loss_cap(&[
+            weather_fx.cave_in_loss_cap,
+            active_route
+                .and_then(|route| route_effect(route, "cave_in_loss_cap"))
+                .map(|value| value as i64),
+        ]);
+        let mut staged = current.clone();
+        let loot = roll_loot(&mut staged, &loot_modifiers, now, &mut entropy);
+        let mut consumed_item_ids = loot.consumed_item_ids;
         if let Some(next_tunnel) = staged.tunnel.as_mut() {
-            if has_torch {
-                next_tunnel.luminosity = (next_tunnel.luminosity + 50).min(LUMINOSITY_MAX);
-            }
-            if relics.contains("spore_cloak") && luminosity_drained > 0 {
-                let restored = luminosity_drained / 2;
-                next_tunnel.luminosity = (next_tunnel.luminosity + restored).min(LUMINOSITY_MAX);
-                luminosity_drained = luminosity_drained.saturating_sub(restored);
-            }
-            let apply_extra_drain = |luminosity: &mut i64, drained: &mut i64, multiplier: f64| {
-                if multiplier > 0.0 && *drained > 0 {
-                    let extra = (*drained as f64 * multiplier) as i64;
-                    *luminosity = luminosity.saturating_sub(extra).max(0);
-                    *drained = drained.saturating_add(extra);
-                }
-            };
-            apply_extra_drain(
-                &mut next_tunnel.luminosity,
-                &mut luminosity_drained,
-                ascension_number("luminosity_drain_multiplier"),
-            );
-            apply_extra_drain(
-                &mut next_tunnel.luminosity,
-                &mut luminosity_drained,
-                weather_fx.luminosity_drain_multiplier,
-            );
-            if curse_fx.luminosity_drain > 0 {
-                next_tunnel.luminosity = next_tunnel
-                    .luminosity
-                    .saturating_sub(curse_fx.luminosity_drain)
-                    .max(0);
-                luminosity_drained = luminosity_drained.saturating_add(curse_fx.luminosity_drain);
-            }
-            let lantern_stub = apply_lantern_stub_restore(
-                &relics,
-                LanternStubRestoreInput {
-                    luminosity_after: next_tunnel.luminosity,
-                    last_dig_at: tunnel.last_dig_at,
-                    lantern_stub_date: next_tunnel.lantern_stub_date.as_deref(),
-                    today: &today,
-                },
-            );
-            next_tunnel.luminosity = lantern_stub.luminosity_after;
-            if lantern_stub.lantern_stub_date.is_some() {
-                next_tunnel.lantern_stub_date = lantern_stub.lantern_stub_date;
-            }
-            let reduction = perk_fx
-                .get("luminosity_drain_reduction")
-                .copied()
-                .unwrap_or(0.0);
-            if reduction > 0.0 && luminosity_drained > 0 {
-                let restored = ((luminosity_drained as f64 * reduction) as i64)
-                    .max(1)
-                    .min(luminosity_drained);
-                next_tunnel.luminosity = (next_tunnel.luminosity + restored).min(LUMINOSITY_MAX);
-            }
-            // Hard Hat is deliberately last in Python's luminosity pipeline:
-            // the ten-point protection cost follows ordinary drain, Torch,
-            // Spore Cloak, ascension/weather/curse drains, Lantern Stub, and
-            // Deep Sight restoration.
-            if loot_outcome.hard_hat_absorbed {
-                next_tunnel.luminosity = next_tunnel.luminosity.saturating_sub(10).max(0);
+            // A Hard Hat's cost follows every other drain and restore.
+            let hard_hat_cost = if loot.hard_hat_absorbed { 10 } else { 0 };
+            next_tunnel.luminosity = (settled_luminosity - hard_hat_cost).max(0);
+            if lantern_stub_date.is_some() {
+                next_tunnel.lantern_stub_date = lantern_stub_date;
             }
         }
-        let layer = layer_at(depth_before);
         let helltide_tax = self.store.helltide_tax(request.guild_id, now)?.max(0);
         let economy_multiplier = self.store.daily_reward_multiplier(
             request.guild_id,
@@ -2408,19 +1643,15 @@ where
             next_daily_streak(&tunnel, &today, streak_charm_id.is_some());
         let streak_reward = crate::dig_service::streak_bonus(streak_days);
         let next_cavein_free_streak = tunnel.cavein_free_streak.max(0).saturating_add(1);
-        let mut gross_jc = 0_i64;
-        let mut yield_multiplier_millionths = DIG_YIELD_MULTIPLIER_SCALE;
-        let mut pre_cap_jc = None;
-        if !loot_outcome.cave_in {
-            gross_jc = loot
-                .entropy_mut()
-                .advance(layer.jc_range.0, layer.jc_range.1);
+        let mut reward_jc = 0_i64;
+        if !loot.cave_in {
+            let gross_jc = entropy.advance(layer.jc_range.0, layer.jc_range.1);
             let luminosity_after = staged
                 .tunnel
                 .as_ref()
                 .map_or(LUMINOSITY_MAX, |next_tunnel| next_tunnel.luminosity);
             let relic_yield_multiplier = {
-                let mut entropy = LootRelicEntropy(loot.entropy_mut());
+                let mut entropy = LootRelicEntropy(&mut entropy);
                 relic_jc_yield_multiplier(
                     &relics,
                     YieldContext {
@@ -2433,28 +1664,33 @@ where
                     &mut entropy,
                 )
             };
-            let preview_state = tunnel_state(&staged, paid_charge_active.then_some(paid_cost));
+            let defeated_bosses = staged
+                .tunnel
+                .as_ref()
+                .map(|next_tunnel| defeated_boundaries_from_json(&next_tunnel.boss_progress))
+                .unwrap_or_default();
             let requested_pet_blocks = pet_work.as_ref().map_or(0, |work| work.available_blocks());
             let projected_depth = apply_boss_gate(
                 depth_before,
-                loot_outcome.advance.saturating_add(requested_pet_blocks),
-                &preview_state.defeated_bosses,
+                loot.advance.saturating_add(requested_pet_blocks),
+                &defeated_bosses,
             )
             .depth_after;
-            let composed_multiplier = loot_modifiers.jc_multiplier
+            let composed_multiplier = environment_yield_multiplier
                 * relic_yield_multiplier
                 * mana_weather_combo.yield_mult
                 * luminosity_jc_multiplier(luminosity_after)
                 * post_pinnacle_decay_factor(projected_depth, &relics);
-            yield_multiplier_millionths = multiplier_millionths(composed_multiplier);
-            let buff_multiplier_millionths = multiplier_millionths(buff_fx.yield_multiplier);
             let perk_flat =
                 round_prestige_perk_bonus_half_up(perk_fx.get("jc_bonus").copied().unwrap_or(0.0));
             let mut base_jc = scale_dig_yield_once(
                 gross_jc,
-                &[yield_multiplier_millionths, buff_multiplier_millionths],
+                &[
+                    multiplier_millionths(composed_multiplier),
+                    multiplier_millionths(buff_fx.yield_multiplier),
+                ],
             )
-            .saturating_add(loot_modifiers.jc_bonus)
+            .saturating_add(yield_bonus)
             .saturating_add(i64::from(relics.contains("magma_heart")))
             .saturating_add(perk_flat);
             let corruption_number = |key: &str| {
@@ -2487,36 +1723,31 @@ where
                 .and_then(|effect| effect.number())
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
-            if zero_chance > 0.0 && loot.entropy_mut().unit() < zero_chance {
+            if zero_chance > 0.0 && entropy.unit() < zero_chance {
                 base_jc = 0;
             } else {
                 base_jc = base_jc.max(0);
             }
-            base_jc = apply_mana_base_yield(base_jc, &mana_effects, loot.entropy_mut());
+            base_jc = apply_mana_base_yield(base_jc, &mana_effects, &mut entropy);
             if relics.contains("prospectors_streak") {
                 base_jc = base_jc.saturating_add(next_cavein_free_streak.min(20));
             }
-            pre_cap_jc = Some(base_jc);
+            reward_jc = base_jc;
         }
         let mut cave_in_grappling_absorbed = false;
-        let mut cave_reward_gross = 0_i64;
-        let cave_loss = if loot_outcome.cave_in {
+        let cave_loss = if loot.cave_in {
             let (minimum, maximum) = CAVE_IN_BLOCK_LOSS_RANGES[cave_in_band(depth_before)];
-            let rolled = loot
-                .entropy_mut()
-                .advance(i64::from(minimum), i64::from(maximum));
-            let mut loss = rolled
-                .saturating_add(loot_modifiers.cave_in_loss_bonus)
-                .saturating_add(
-                    mutation_fx
-                        .get("cave_in_loss_bonus")
-                        .and_then(|effect| effect.number())
-                        .unwrap_or(0.0) as i64,
-                );
+            let rolled = entropy.advance(i64::from(minimum), i64::from(maximum));
+            let mut loss = rolled.saturating_add(cave_in_loss_bonus).saturating_add(
+                mutation_fx
+                    .get("cave_in_loss_bonus")
+                    .and_then(|effect| effect.number())
+                    .unwrap_or(0.0) as i64,
+            );
             // Weather/route caps apply before player reductions; this is
             // intentionally not folded into the domain's old reinforcement
             // helper, which applied the cap too early.
-            if let Some(cap) = loot_modifiers.cave_in_loss_cap {
+            if let Some(cap) = cave_in_loss_cap {
                 loss = loss.min(cap.max(0));
             }
             if let Some(&reduction) = perk_fx.get("cave_in_loss_reduction")
@@ -2534,7 +1765,7 @@ where
                 .get("cave_in_loot_chance")
                 .and_then(|effect| effect.number())
                 .unwrap_or(0.0);
-            if loot_chance > 0.0 && loot.entropy_mut().unit() < loot_chance {
+            if loot_chance > 0.0 && entropy.unit() < loot_chance {
                 let minimum = mutation_fx
                     .get("cave_in_loot_min")
                     .and_then(|effect| effect.number())
@@ -2543,14 +1774,11 @@ where
                     .get("cave_in_loot_max")
                     .and_then(|effect| effect.number())
                     .unwrap_or(3.0) as i64;
-                cave_reward_gross = cave_reward_gross.saturating_add(
-                    loot.entropy_mut()
-                        .advance(minimum.max(0), maximum.max(minimum)),
-                );
+                reward_jc = entropy.advance(minimum.max(0), maximum.max(minimum));
             }
             let loss_before_save = loss;
             if loss_before_save > 0 && relics.contains("gamblers_charm") {
-                cave_reward_gross = cave_reward_gross.saturating_add((loss_before_save / 2).max(1));
+                reward_jc = reward_jc.saturating_add((loss_before_save / 2).max(1));
             }
             if staged
                 .tunnel
@@ -2570,7 +1798,7 @@ where
         let mut cave_in_medical_requested = 0_i64;
         let mut catastrophic_depth_after = None;
         let mut catastrophic_cave_in = false;
-        if loot_outcome.cave_in {
+        if loot.cave_in {
             let band = cave_in_band(depth_before);
             let injury_bonus = mutation_fx
                 .get("injury_duration_bonus")
@@ -2591,7 +1819,7 @@ where
                     .as_ref()
                     .is_some_and(|next_tunnel| next_tunnel.hard_hat_charges > 0),
             );
-            let mut cave_rng = CaveInLootRng(loot.entropy_mut());
+            let mut cave_rng = CaveInLootRng(&mut entropy);
             let catastrophic =
                 !cave_in_grappling_absorbed && roll_catastrophic_cave_in(band, &mut cave_rng);
             if cave_in_grappling_absorbed {
@@ -2612,7 +1840,7 @@ where
                     depth_before,
                     cave_loss,
                     effective_cave_in_loss_cap(&[
-                        loot_modifiers.cave_in_loss_cap,
+                        cave_in_loss_cap,
                         (tunnel.reinforced_until > now).then_some(8),
                     ]),
                     insured,
@@ -2803,41 +2031,31 @@ where
                 }
             }
         }
-        if loot_outcome.items_used.contains(&"reinforcement")
-            && let Some(next_tunnel) = staged.tunnel.as_mut()
-        {
-            next_tunnel.reinforced_until = next_tunnel
-                .reinforced_until
-                .max(now.saturating_add(crate::dig_loot::REINFORCEMENT_SECONDS));
-        }
         let balance_before_outcome = staged.balance;
         let mut state = tunnel_state(&staged, paid_charge_active.then_some(paid_cost));
         state.depth = depth_before;
-        let bankruptcy_penalty_games = if loot_outcome.cave_in {
-            0
+        let bankruptcy_withheld_rate = if loot.cave_in {
+            0.0
         } else {
-            self.store
-                .bankruptcy_penalty_games(request.discord_id, request.guild_id)?
+            self.config.bankruptcy.withheld_rate(
+                self.store
+                    .bankruptcy_penalty_games(request.discord_id, request.guild_id)?,
+            )
         };
         let mut outcome_input = DigOutcomeInput {
-            advance: loot_outcome.advance,
-            gross_jc: if loot_outcome.cave_in {
-                cave_reward_gross
-            } else {
-                gross_jc
-            },
-            cave_in: loot_outcome.cave_in,
+            advance: loot.advance,
+            base_jc: reward_jc,
+            cave_in: loot.cave_in,
             cave_in_loss: cave_loss,
-            dynamite: loot_outcome.items_used.contains(&"dynamite"),
-            depth_charge: loot_outcome.items_used.contains(&"depth_charge"),
+            dynamite: loot.items_used.contains(&"dynamite"),
+            depth_charge: loot.items_used.contains(&"depth_charge"),
             authored_event: request.forced_event,
-            yield_buff_multiplier_millionths: (!loot_outcome.cave_in)
-                .then(|| multiplier_millionths(buff_fx.yield_multiplier)),
-            yield_multiplier_millionths: (!loot_outcome.cave_in)
-                .then_some(yield_multiplier_millionths),
-            pre_cap_jc,
+            yield_buff_multiplier_millionths: if loot.cave_in {
+                DIG_YIELD_MULTIPLIER_SCALE
+            } else {
+                multiplier_millionths(buff_fx.yield_multiplier)
+            },
             economy_reward_multiplier_basis_points: economy_multiplier_basis_points,
-            economy_before_positive_scale: loot_outcome.cave_in,
             minigame_jc_delta_scale_millionths: multiplier_millionths(
                 self.config.minigame_jc_delta_scale,
             ),
@@ -2853,15 +2071,10 @@ where
             )),
             overgrowth_bonus: i64::from(overgrowth_active).saturating_mul(10),
             helltide_tax,
-            profit_policy: DigProfitPolicy {
-                bankruptcy_penalty_bps_per_game: self.config.bankruptcy_penalty_bps_per_game,
-                bankruptcy_penalty_games_remaining: bankruptcy_penalty_games,
-                vanity_tax_basis_points: 0,
-                low_priority_tax_basis_points: 0,
-            },
-            ..DigOutcomeInput::default()
+            mana_yield_tax: 0,
+            bankruptcy_withheld_rate,
         };
-        if !loot_outcome.cave_in
+        if !loot.cave_in
             && (mana_effects.plains_tithe_rate > 0.0 || mana_effects.blue_tax_rate > 0.0)
         {
             let mut preview_state = state.clone();
@@ -2870,19 +2083,7 @@ where
             let mut modified = total_jc;
             if mana_effects.plains_tithe_rate > 0.0 && modified > 0 {
                 let tithe = proportional_mana_yield_tax(modified, mana_effects.plains_tithe_rate);
-                let event_key = delivery_context.as_ref().map_or_else(
-                    || {
-                        format!(
-                            "dig-request:{}:{}:{}:{}:{}",
-                            request.guild_id,
-                            request.discord_id,
-                            request.now,
-                            u8::from(request.paid),
-                            u8::from(request.forced_event),
-                        )
-                    },
-                    |context| format!("dig-interaction:{}", context.interaction_id),
-                );
+                let event_key = format!("dig-interaction:{}", context.interaction_id);
                 let credited = self
                     .store
                     .credit_plains_tithe(
@@ -2956,7 +2157,7 @@ where
                 let candidate = apply_dig_outcome(
                     &mut candidate_state,
                     DigOutcomeInput {
-                        advance: loot_outcome.advance.saturating_add(blocks),
+                        advance: loot.advance.saturating_add(blocks),
                         // The normal cap applies to the base roll before
                         // Python adds pet work.  Mark this candidate as an
                         // already-capped application so pet blocks are not
@@ -2984,6 +2185,7 @@ where
         // the reward after Mana and Helltide withholding but before profit
         // policies, reconstructed as net + bankruptcy withholding; this is
         // deliberately independent of bankruptcy and is skipped for cave-ins.
+        let (mut vanity_tax, mut low_priority_tax) = (0, 0);
         if !outcome.cave_in {
             let vanity_tax_basis = outcome
                 .jc_earned
@@ -2993,7 +2195,7 @@ where
             // bankruptcy penalty has already reduced. Clamping to the basis
             // alone would debit the wallet whenever the configured keep rate
             // leaves less in hand than the tax.
-            let vanity_tax = self
+            vanity_tax = self
                 .vanity_tax
                 .calculate_tax(request.discord_id, request.guild_id, vanity_tax_basis)
                 .max(0)
@@ -3007,7 +2209,7 @@ where
             // digger be debited more than they earned. Trim the low-priority
             // share, so a taxed reward may fall to zero but never becomes a
             // wallet debit.
-            let low_priority_tax = self
+            low_priority_tax = self
                 .low_priority_tax
                 .calculate_tax(request.discord_id, request.guild_id, vanity_tax_basis)
                 .max(0)
@@ -3016,8 +2218,6 @@ where
             if withheld > 0 {
                 state.balance = state.balance.saturating_sub(withheld);
                 outcome.jc_earned = outcome.jc_earned.saturating_sub(withheld);
-                outcome.vanity_tax = vanity_tax;
-                outcome.low_priority_tax = low_priority_tax;
             }
         }
         let wallet_reward_delta = state
@@ -3084,7 +2284,7 @@ where
                 .iter()
                 .map(|artifact| artifact.artifact_id.clone())
                 .collect::<BTreeSet<_>>();
-            let mut entropy = DigPrestige4Entropy(loot.entropy_mut());
+            let mut entropy = DigPrestige4Entropy(&mut entropy);
             if let Some(stage) = roll_artifact_stage(
                 ArtifactRollPlan {
                     depth: outcome.depth_after,
@@ -3171,12 +2371,10 @@ where
         // Canonical event selection is deliberately late: Python rolls the
         // gate after the post-boss `new_depth` is known, and the selected
         // catalog event sees that same depth, luminosity, quest snapshot, and
-        // boss flag.  The loot stage already consumed exactly one gate draw;
-        // only a passing gate (or Sonar preview/forced selection) consumes a
-        // catalog-selection draw from that same entropy stream.
+        // boss flag. The loot rolls already drew the gate; only a passing or
+        // forced gate draws the selection.
         let void_bait_charge_used = !outcome.cave_in
-            && (tunnel.void_bait_digs > 0 || loot_outcome.items_used.contains(&"void_bait"));
-        let event_roll = loot_outcome.event_roll_bits.map(f64::from_bits);
+            && (tunnel.void_bait_digs > 0 || loot.items_used.contains(&"void_bait"));
         let event_luminosity = staged
             .tunnel
             .as_ref()
@@ -3197,7 +2395,7 @@ where
             "The Hollow" => 0.45,
             _ => 0.22,
         } * luminosity_event_multiplier
-            * loot_modifiers.event_chance_multiplier.max(0.0)
+            * event_chance_multiplier
             * (1.0
                 + mutation_fx
                     .get("event_chance_bonus")
@@ -3212,62 +2410,43 @@ where
             event_gate_chance = 1.0;
         }
         let event_gate_passed = !outcome.cave_in
-            && (request.forced_event || event_roll.is_some_and(|roll| roll < event_gate_chance));
-        let needs_event_selection = event_gate_passed || loot_outcome.event_preview_included;
-        let mut selected_event = None;
-        let mut preview_event = None;
-        if needs_event_selection && staged.tunnel.is_some() {
-            let quest =
-                self.store
-                    .event_quest_snapshot(request.discord_id, request.guild_id, now)?;
-            let in_boss = outcome.boss_encounter.is_some();
-            let rare_multiplier = ascension_number("rare_event_multiplier");
-            let legendary_multiplier = ascension_number("legendary_event_multiplier");
-            if event_gate_passed {
-                selected_event = self.store.canonical_event_id_for_snapshot(
-                    DigRuntimeCanonicalEventRequest {
-                        snapshot: &staged,
-                        quest: &quest,
-                        depth: outcome.depth_after,
-                        luminosity: event_luminosity,
-                        in_boss,
-                        void_bait_active: void_bait_charge_used,
-                        rare_event_multiplier: rare_multiplier,
-                        legendary_event_multiplier: legendary_multiplier,
-                        selection_roll_bits: loot.entropy_mut().unit().to_bits(),
-                    },
-                )?;
-            }
-            if loot_outcome.event_preview_included {
-                preview_event = self.store.canonical_event_id_for_snapshot(
-                    DigRuntimeCanonicalEventRequest {
-                        snapshot: &staged,
-                        quest: &quest,
-                        depth: outcome.depth_after,
-                        luminosity: event_luminosity,
-                        in_boss,
-                        void_bait_active: void_bait_charge_used,
-                        rare_event_multiplier: rare_multiplier,
-                        legendary_event_multiplier: legendary_multiplier,
-                        selection_roll_bits: loot.entropy_mut().unit().to_bits(),
-                    },
-                )?;
-            }
+            && (request.forced_event
+                || loot.event_roll.is_some_and(|roll| roll < event_gate_chance));
+        let mut event_id = None;
+        if event_gate_passed {
+            // A boss fight holds quest events back.
+            let eligible_quest_ids = if outcome.boss_encounter.is_some() {
+                BTreeSet::new()
+            } else {
+                let quest =
+                    self.store
+                        .event_quest_snapshot(request.discord_id, request.guild_id, now)?;
+                eligible_quest_event_ids(&quest, outcome.depth_after, tunnel.prestige_level)
+            };
+            event_id = roll_canonical_event(
+                CanonicalEventRollContext {
+                    depth: outcome.depth_after,
+                    luminosity: event_luminosity,
+                    prestige_level: tunnel.prestige_level,
+                    eligible_quest_ids: &eligible_quest_ids,
+                    void_bait_active: void_bait_charge_used,
+                    rare_event_multiplier: ascension_number("rare_event_multiplier"),
+                    legendary_event_multiplier: ascension_number("legendary_event_multiplier"),
+                },
+                entropy.unit(),
+            )
+            .map(|event| event.id.clone());
         }
-        loot_outcome.event = selected_event;
-        if sonar_skip_active_this_dig && loot_outcome.event.is_some() {
-            loot_outcome.sonar_skipped = true;
-            loot_outcome.event_preview = loot_outcome.event.clone().or(preview_event);
-            loot_outcome.event = None;
-            if !loot_outcome.event_preview_included
+        // A Sonar Pulse from an earlier dig lets this event pass by. Using
+        // another one now keeps the next event covered too.
+        if tunnel.sonar_skip_pending && event_id.is_some() {
+            event_id = None;
+            if !loot.items_used.contains(&"sonar_pulse")
                 && let Some(next_tunnel) = staged.tunnel.as_mut()
             {
                 next_tunnel.sonar_skip_pending = false;
             }
-        } else if loot_outcome.event_preview_included {
-            loot_outcome.event_preview = preview_event;
         }
-        let event_id = loot_outcome.event.clone();
         if let Some(tunnel) = staged.tunnel.as_mut()
             && event_id.is_some()
         {
@@ -3288,15 +2467,15 @@ where
             "cave_in_detail": cave_in_detail_value.clone(),
             "event": event_id.clone(),
             "artifact": artifact_id.clone(),
-            "items_used": loot_outcome.items_used,
+            "items_used": loot.items_used,
             "paid": paid_charge_active,
             "pet_dig_bonus": pet_dig_bonus,
             "mana_yield_tax": outcome.mana_yield_tax,
             "mana_paid_cave_refund": mana_paid_cave_refund,
             "helltide_tax": helltide_tax,
             "bankruptcy_penalty": outcome.bankruptcy_penalty,
-            "vanity_tax": outcome.vanity_tax,
-            "low_priority_tax": outcome.low_priority_tax,
+            "vanity_tax": vanity_tax,
+            "low_priority_tax": low_priority_tax,
             // Python's audit contract names the pre-positive-scale authored
             // payout as gross.  Keep the economy-adjusted/post-scale bucket
             // separate so live Dig can prove the sink ordering without
@@ -3322,7 +2501,7 @@ where
             })),
         })
         .to_string();
-        let items_used = loot_outcome
+        let items_used = loot
             .items_used
             .iter()
             .map(|item| (*item).to_owned())
@@ -3332,37 +2511,6 @@ where
             .tunnel
             .as_ref()
             .map_or(LUMINOSITY_MAX, |next_tunnel| next_tunnel.luminosity);
-        let commit = DigRuntimeCommit {
-            expected: DigRuntimeVersion::from(&snapshot),
-            next: staged,
-            delivery_draft: None,
-            consumed_item_ids: consumed_item_ids.clone(),
-            pet_work_claim,
-            consume_overgrowth: overgrowth_active,
-            depth_before,
-            depth_after: outcome.depth_after,
-            jc_delta: if outcome.cave_in {
-                wallet_reward_delta
-            } else {
-                outcome
-                    .jc_earned
-                    .saturating_sub(if paid_charge_active { paid_cost } else { 0 })
-            },
-            vanity_tax: if outcome.cave_in {
-                0
-            } else {
-                outcome.vanity_tax
-            },
-            low_priority_tax: if outcome.cave_in {
-                0
-            } else {
-                outcome.low_priority_tax
-            },
-            balance_cost: if paid_charge_active { paid_cost } else { 0 },
-            action_type: "dig".to_owned(),
-            detail,
-            now,
-        };
         let mut runtime_outcome = DigRuntimeOutcome {
             success: true,
             error: None,
@@ -3374,16 +2522,8 @@ where
             } else {
                 outcome.jc_earned
             },
-            vanity_tax: if outcome.cave_in {
-                0
-            } else {
-                outcome.vanity_tax
-            },
-            low_priority_tax: if outcome.cave_in {
-                0
-            } else {
-                outcome.low_priority_tax
-            },
+            vanity_tax,
+            low_priority_tax,
             balance_after,
             tunnel_name: tunnel.tunnel_name.clone(),
             milestone_bonus: outcome.milestone_bonus,
@@ -3414,14 +2554,13 @@ where
             cooldown_remaining: 0,
             paid_dig_available: false,
             items_used,
-            consumed_item_ids,
+            consumed_item_ids: consumed_item_ids.clone(),
             action_id: None,
             route_choice_required: false,
             pickaxe_tier,
             pet_dig_bonus,
             pet_name,
             forced_event_consumed,
-            relic_trim_notice: false,
             weather: weather.and_then(|weather| {
                 weather_by_id(&weather.weather_id).map(|definition| DigRuntimeWeatherInfo {
                     name: definition.name.to_owned(),
@@ -3441,8 +2580,32 @@ where
                 })
                 .collect(),
         };
-        let receipt =
-            self.commit_dig(commit, runtime_outcome.clone(), delivery_context.as_ref())?;
+        let receipt = self.store.commit(DigRuntimeCommit {
+            expected: DigRuntimeVersion::from(&snapshot),
+            next: staged,
+            delivery: Some(DigRuntimeDeliveryDraft {
+                outcome: runtime_outcome.clone(),
+                context: context.clone(),
+            }),
+            consumed_item_ids,
+            pet_work_claim,
+            consume_overgrowth: overgrowth_active,
+            depth_before,
+            depth_after: outcome.depth_after,
+            jc_delta: if outcome.cave_in {
+                wallet_reward_delta
+            } else {
+                outcome
+                    .jc_earned
+                    .saturating_sub(if paid_charge_active { paid_cost } else { 0 })
+            },
+            vanity_tax,
+            low_priority_tax,
+            balance_cost: if paid_charge_active { paid_cost } else { 0 },
+            action_type: "dig".to_owned(),
+            detail,
+            now,
+        })?;
         runtime_outcome.balance_after = receipt.balance_after;
         runtime_outcome.action_id = Some(receipt.action_id);
         Ok(runtime_outcome)
@@ -3501,7 +2664,7 @@ where
         let receipt = self.store.commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: None,
             consume_overgrowth: false,
@@ -3526,26 +2689,6 @@ where
             balance_after: receipt.balance_after,
             action_id: Some(receipt.action_id),
         })
-    }
-
-    pub fn relic_autocomplete(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Vec<String>, DigRuntimeStoreError> {
-        let snapshot = self.store.snapshot(discord_id, guild_id)?;
-        if !snapshot.registered || snapshot.tunnel.is_none() {
-            return Ok(Vec::new());
-        }
-        let loot = DigLootService::new(
-            DigRuntimeLootRepository::new(snapshot),
-            SeededLootEntropy::new(0),
-        );
-        Ok(loot
-            .relic_autocomplete(discord_id, guild_id)
-            .into_iter()
-            .map(|choice| choice.value)
-            .collect())
     }
 }
 
@@ -3618,16 +2761,6 @@ fn parked_boss_boundary(tunnel: &DigRuntimeTunnel) -> Option<i64> {
         tunnel.depth,
         &defeated_boundaries_from_json(&tunnel.boss_progress),
     )
-}
-
-fn injury_reduces_advance(raw: Option<&str>) -> bool {
-    let Some(raw) = raw else {
-        return false;
-    };
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
-        .is_some_and(|kind| kind == "reduced_advance")
 }
 
 /// Consume one admitted Dig from the persisted injury state.  This is staged
@@ -3715,39 +2848,15 @@ fn tunnel_state(snapshot: &DigRuntimeSnapshot, paid_cost: Option<i64>) -> Tunnel
     let defeated_bosses = defeated_boundaries_from_json(&tunnel.boss_progress);
     let boss_resting = next_undefeated_boss(&defeated_bosses)
         .is_some_and(|boundary| boss_rest_pending_from_json(&tunnel.boss_progress, boundary));
-    let artifacts = snapshot
-        .artifacts
-        .iter()
-        .filter(|artifact| artifact.is_relic)
-        .filter_map(|artifact| {
-            crate::dig_loot::artifact_catalog()
-                .into_iter()
-                .find(|definition| definition.id == artifact.artifact_id)
-                .map(|definition| definition.id)
-        })
-        .collect();
     TunnelState {
         depth: tunnel.depth,
         max_depth: tunnel.max_depth,
         balance: snapshot.balance.saturating_sub(paid_cost.unwrap_or(0)),
         total_digs: tunnel.total_digs,
         last_dig_at: tunnel.last_dig_at,
-        luminosity: tunnel.luminosity,
         stats: miner_allocation(tunnel),
-        paid_digs_today: usize::try_from(tunnel.paid_digs_today.max(0)).unwrap_or_default(),
-        paid_dig_day: None,
-        queued_consumables: snapshot
-            .inventory
-            .iter()
-            .filter(|item| item.queued)
-            .filter_map(|item| static_item(&item.item_type))
-            .collect(),
-        boss_preparation: Vec::new(),
-        artifacts,
-        awarded_bosses: BTreeSet::new(),
         defeated_bosses,
         boss_resting,
-        buff: None,
     }
 }
 
@@ -3765,7 +2874,6 @@ fn apply_state(
         tunnel.max_depth = state.max_depth;
         tunnel.total_digs = state.total_digs;
         tunnel.last_dig_at = state.last_dig_at;
-        tunnel.luminosity = state.luminosity;
         // Any committed Dig is the breather after a boss action.
         if let Some(cleared) = clear_boss_rest_json(&tunnel.boss_progress) {
             tunnel.boss_progress = cleared;
@@ -3784,75 +2892,6 @@ fn apply_state(
         }
     }
     next
-}
-
-/// A lock-backed store for deterministic application tests.
-#[derive(Clone, Debug, Default)]
-pub struct InMemoryDigRuntimeStore {
-    snapshot: Arc<Mutex<Option<DigRuntimeSnapshot>>>,
-    next_action_id: Arc<Mutex<i64>>,
-}
-
-impl InMemoryDigRuntimeStore {
-    #[must_use]
-    pub fn new(snapshot: DigRuntimeSnapshot) -> Self {
-        Self {
-            snapshot: Arc::new(Mutex::new(Some(snapshot))),
-            next_action_id: Arc::new(Mutex::new(1)),
-        }
-    }
-
-    #[must_use]
-    pub fn current(&self) -> Option<DigRuntimeSnapshot> {
-        self.snapshot
-            .lock()
-            .ok()
-            .and_then(|snapshot| snapshot.clone())
-    }
-}
-
-impl DigRuntimeStore for InMemoryDigRuntimeStore {
-    fn snapshot(
-        &self,
-        _discord_id: i64,
-        _guild_id: i64,
-    ) -> Result<DigRuntimeSnapshot, DigRuntimeStoreError> {
-        self.snapshot
-            .lock()
-            .map_err(|_| DigRuntimeStoreError::Poisoned)?
-            .clone()
-            .ok_or(DigRuntimeStoreError::MissingPlayer)
-    }
-
-    fn commit(
-        &self,
-        request: DigRuntimeCommit,
-    ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError> {
-        let mut snapshot = self
-            .snapshot
-            .lock()
-            .map_err(|_| DigRuntimeStoreError::Poisoned)?;
-        let current = snapshot
-            .as_ref()
-            .ok_or(DigRuntimeStoreError::MissingPlayer)?;
-        if DigRuntimeVersion::from(current) != request.expected {
-            return Err(DigRuntimeStoreError::Conflict);
-        }
-        *snapshot = Some(request.next.clone());
-        let mut action_id = self
-            .next_action_id
-            .lock()
-            .map_err(|_| DigRuntimeStoreError::Poisoned)?;
-        let receipt = DigRuntimeCommitReceipt {
-            balance_after: request.next.balance,
-            action_id: *action_id,
-            inserted_item_ids: Vec::new(),
-            inserted_artifact_ids: Vec::new(),
-            inserted_gear_ids: Vec::new(),
-        };
-        *action_id = action_id.saturating_add(1);
-        Ok(receipt)
-    }
 }
 
 #[cfg(test)]

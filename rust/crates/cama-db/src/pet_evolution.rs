@@ -15,8 +15,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[cfg(test)]
-use cama_domain::pet::ADULT_AGE_SECONDS;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet_evolution::{
     ActivityRule, EvolutionDecision, InstinctScores, PetActivity, PetInstinct,
 };
@@ -28,33 +27,10 @@ use crate::open_runtime_connection;
 const DAILY_INSTINCT_CAP: i64 = 3;
 const DAY_SECONDS: i64 = 86_400;
 
-/// Evolution timestamps assigned when Python creates a new pet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EvolutionWindow {
-    pub started_at: i64,
-    pub due_at: i64,
-}
-
-#[cfg(test)]
-/// Return the exact hatch-to-adulthood score window used by pet adoption.
-pub fn adoption_evolution_window(
-    hatched_at: i64,
-) -> Result<EvolutionWindow, PetEvolutionRepositoryError> {
-    let due_at = hatched_at
-        .checked_add(ADULT_AGE_SECONDS)
-        .ok_or(PetEvolutionRepositoryError::TimestampOverflow)?;
-    Ok(EvolutionWindow {
-        started_at: hatched_at,
-        due_at,
-    })
-}
-
 #[derive(Debug, Error)]
 pub enum PetEvolutionRepositoryError {
     #[error("source_key must not be empty")]
     EmptySourceKey,
-    #[error("pet evolution timestamp exceeds SQLite's signed integer range")]
-    TimestampOverflow,
     #[error("unknown pet instinct persisted by Python: {0:?}")]
     UnknownInstinct(String),
     #[error("pet-evolution SQLite operation failed: {0}")]
@@ -83,15 +59,6 @@ impl PetEvolutionRepository {
         }
     }
 
-    /// Convert Python's nullable guild convention to its persisted sentinel.
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -113,7 +80,7 @@ impl PetEvolutionRepository {
             return Err(PetEvolutionRepositoryError::EmptySourceKey);
         }
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let rule = cama_domain::pet_evolution::activity_rule(activity);
 
         // Most actions have no upbringing pet. Match Python by keeping all
@@ -195,7 +162,7 @@ impl PetEvolutionRepository {
         guild_id: Option<i64>,
     ) -> Result<InstinctScores, PetEvolutionRepositoryError> {
         let connection = self.connection()?;
-        scores(&connection, pet_id, Self::normalize_guild_id(guild_id))
+        scores(&connection, pet_id, normalize_guild_id(guild_id))
     }
 
     /// Return a bounded, indexed batch of unresolved pets whose window is due.
@@ -231,7 +198,7 @@ impl PetEvolutionRepository {
     where
         F: FnOnce(&InstinctScores) -> EvolutionDecision,
     {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let eligible = transaction
@@ -310,10 +277,10 @@ impl PetEvolutionRepository {
                AND evolution_calling IS NOT NULL
              ORDER BY evolution_calling",
         )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| row.get::<_, String>(0),
-        )?;
+        let rows = statement
+            .query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
+                row.get::<_, String>(0)
+            })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -330,7 +297,7 @@ impl PetEvolutionRepository {
              SET evolution_announced_at = ?1
              WHERE pet_id = ?2 AND guild_id = ?3
                AND evolved_at IS NOT NULL",
-            params![announced_at, pet_id, Self::normalize_guild_id(guild_id)],
+            params![announced_at, pet_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -518,7 +485,7 @@ mod tests {
     use rusqlite::{Connection, OptionalExtension, params};
     use tempfile::NamedTempFile;
 
-    use super::{PetEvolutionRepository, adoption_evolution_window};
+    use super::PetEvolutionRepository;
     use crate::test_support::FastTestDatabase;
 
     const T0: i64 = 1_800_000_000;
@@ -818,14 +785,10 @@ mod tests {
         #[test]
         fn test_new_adoption_scores_from_hatch_until_normal_adulthood() {
             let hatched_at = T0 + DAY;
-            let window = adoption_evolution_window(hatched_at).unwrap();
-            assert_eq!(window.started_at, hatched_at);
-            assert_eq!(window.due_at, hatched_at + ADULT_AGE_SECONDS);
-
             let fixture = Fixture::new();
             let pet_id = fixture.insert_pet(PetSeed {
-                start: window.started_at,
-                due: window.due_at,
+                start: hatched_at,
+                due: hatched_at + ADULT_AGE_SECONDS,
                 ..PetSeed::default()
             });
             let stored = fixture

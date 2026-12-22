@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::sql::placeholders;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 const CHUNK_SIZE: usize = 900;
@@ -111,12 +112,6 @@ pub fn steam_ids_bulk(
         }
     }
     Ok(result)
-}
-
-fn placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 #[cfg(test)]

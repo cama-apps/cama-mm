@@ -10,7 +10,6 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::player::{OPENSKILL_DISPLAY_SCALE, Player};
@@ -206,116 +205,34 @@ impl RoleAssignmentProvider for GlobalRoleAssignmentProvider {
     }
 }
 
-#[derive(Default)]
-struct DiagnosticCounters {
-    role_cache_requests: AtomicUsize,
-    rd_priority_calls: AtomicUsize,
-    fixed_splits_evaluated: AtomicUsize,
-    pool_matchups_evaluated: AtomicUsize,
-    pool_signatures_built: AtomicUsize,
-    pool_matchups_materialized: AtomicUsize,
-    draft_pool_scores_evaluated: AtomicUsize,
-    role_metrics_built: AtomicUsize,
-    player_value_reads: AtomicUsize,
-    team_summaries_built: AtomicUsize,
-    unconstrained_score_calls: AtomicUsize,
-    constrained_score_calls: AtomicUsize,
-    constraint_penalty_calls: AtomicUsize,
-    branch_matchups_evaluated: AtomicUsize,
-    branch_player_selections_pruned: AtomicUsize,
-    branch_team_splits_pruned: AtomicUsize,
-    fixed_team1_keys: Mutex<Vec<Vec<usize>>>,
-    team_summary_keys: Mutex<Vec<Vec<usize>>>,
+/// Search-work counters that let unit tests pin the optimizations.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct ShufflerDiagnostics {
+    rd_priority_calls: usize,
+    fixed_splits_evaluated: usize,
+    pool_matchups_evaluated: usize,
+    pool_signatures_built: usize,
+    pool_matchups_materialized: usize,
+    role_metrics_built: usize,
+    player_value_reads: usize,
+    team_summaries_built: usize,
+    unconstrained_score_calls: usize,
+    constrained_score_calls: usize,
+    constraint_penalty_calls: usize,
+    branch_matchups_evaluated: usize,
+    fixed_team1_keys: Vec<Vec<usize>>,
+    team_summary_keys: Vec<Vec<usize>>,
 }
 
-/// Read-only instrumentation snapshot used to pin optimization behavior.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ShufflerDiagnostics {
-    pub role_cache_requests: usize,
-    pub rd_priority_calls: usize,
-    pub fixed_splits_evaluated: usize,
-    pub pool_matchups_evaluated: usize,
-    pub pool_signatures_built: usize,
-    pub pool_matchups_materialized: usize,
-    pub draft_pool_scores_evaluated: usize,
-    pub role_metrics_built: usize,
-    pub player_value_reads: usize,
-    pub team_summaries_built: usize,
-    pub unconstrained_score_calls: usize,
-    pub constrained_score_calls: usize,
-    pub constraint_penalty_calls: usize,
-    pub branch_matchups_evaluated: usize,
-    pub branch_player_selections_pruned: usize,
-    pub branch_team_splits_pruned: usize,
-    /// Recorded only in this crate's unit tests; empty in production.
-    pub fixed_team1_keys: Vec<Vec<usize>>,
-    /// Recorded only in this crate's unit tests; empty in production.
-    pub team_summary_keys: Vec<Vec<usize>>,
-}
-
-impl DiagnosticCounters {
-    fn snapshot(&self) -> ShufflerDiagnostics {
-        let load = |counter: &AtomicUsize| counter.load(AtomicOrdering::Relaxed);
-        ShufflerDiagnostics {
-            role_cache_requests: load(&self.role_cache_requests),
-            rd_priority_calls: load(&self.rd_priority_calls),
-            fixed_splits_evaluated: load(&self.fixed_splits_evaluated),
-            pool_matchups_evaluated: load(&self.pool_matchups_evaluated),
-            pool_signatures_built: load(&self.pool_signatures_built),
-            pool_matchups_materialized: load(&self.pool_matchups_materialized),
-            draft_pool_scores_evaluated: load(&self.draft_pool_scores_evaluated),
-            role_metrics_built: load(&self.role_metrics_built),
-            player_value_reads: load(&self.player_value_reads),
-            team_summaries_built: load(&self.team_summaries_built),
-            unconstrained_score_calls: load(&self.unconstrained_score_calls),
-            constrained_score_calls: load(&self.constrained_score_calls),
-            constraint_penalty_calls: load(&self.constraint_penalty_calls),
-            branch_matchups_evaluated: load(&self.branch_matchups_evaluated),
-            branch_player_selections_pruned: load(&self.branch_player_selections_pruned),
-            branch_team_splits_pruned: load(&self.branch_team_splits_pruned),
-            fixed_team1_keys: self
-                .fixed_team1_keys
-                .lock()
-                .expect("diagnostics mutex was poisoned")
-                .clone(),
-            team_summary_keys: self
-                .team_summary_keys
-                .lock()
-                .expect("diagnostics mutex was poisoned")
-                .clone(),
+/// Count search work in unit tests; expands to nothing in other builds.
+macro_rules! count {
+    ($shuffler:ident.$counter:ident) => {
+        #[cfg(test)]
+        {
+            $shuffler.record(|diagnostics| diagnostics.$counter += 1);
         }
-    }
-
-    fn reset(&self) {
-        for counter in [
-            &self.role_cache_requests,
-            &self.rd_priority_calls,
-            &self.fixed_splits_evaluated,
-            &self.pool_matchups_evaluated,
-            &self.pool_signatures_built,
-            &self.pool_matchups_materialized,
-            &self.draft_pool_scores_evaluated,
-            &self.role_metrics_built,
-            &self.player_value_reads,
-            &self.team_summaries_built,
-            &self.unconstrained_score_calls,
-            &self.constrained_score_calls,
-            &self.constraint_penalty_calls,
-            &self.branch_matchups_evaluated,
-            &self.branch_player_selections_pruned,
-            &self.branch_team_splits_pruned,
-        ] {
-            counter.store(0, AtomicOrdering::Relaxed);
-        }
-        self.fixed_team1_keys
-            .lock()
-            .expect("diagnostics mutex was poisoned")
-            .clear();
-        self.team_summary_keys
-            .lock()
-            .expect("diagnostics mutex was poisoned")
-            .clear();
-    }
+    };
 }
 
 /// Avoid/deal/low-priority constraints for one shuffle.
@@ -372,30 +289,6 @@ impl Default for BranchSearchOptions {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PoolSignature(pub Vec<String>, pub Vec<String>, pub Vec<String>);
 
-/// Numeric score override for deterministic pool-selection instrumentation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PoolScoreOverride {
-    pub total_score: f64,
-    pub value_diff: f64,
-    pub total_off_roles: usize,
-    pub signature: Option<PoolSignature>,
-}
-
-/// Loggable components for a fully evaluated pool matchup.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PoolLogEntry {
-    pub total_score: f64,
-    pub value_diff: f64,
-    pub off_role_penalty: f64,
-    pub parity_penalty: f64,
-    pub exclusion_penalty: f64,
-    pub team1_value: f64,
-    pub team2_value: f64,
-    pub team1_off_roles: usize,
-    pub team2_off_roles: usize,
-    pub excluded_names: Vec<String>,
-}
-
 /// One materialized split inside a pool selection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PoolMatchup {
@@ -404,7 +297,8 @@ pub struct PoolMatchup {
     pub total_score: f64,
     pub value_diff: f64,
     pub total_off_roles: usize,
-    pub log_entry: PoolLogEntry,
+    pub team1_value: f64,
+    pub team2_value: f64,
 }
 
 /// A successful pool shuffle.
@@ -421,16 +315,6 @@ pub struct PoolResult {
     pub team2_value: f64,
 }
 
-/// The Python Draft command's eight-player non-captain pool result.
-/// Captains are scored separately from the selected pool and are therefore
-/// intentionally not repeated in either player vector.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DraftPoolResult {
-    pub selected_players: Vec<Player>,
-    pub excluded_players: Vec<Player>,
-    pub pool_score: f64,
-}
-
 /// A greedy upper-bound result used by the 14-player search.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GreedyResult {
@@ -443,7 +327,6 @@ pub struct GreedyResult {
 /// Balanced team-selection and role-assignment policy.
 pub struct BalancedShuffler {
     pub use_glicko: bool,
-    pub consider_roles: bool,
     pub use_openskill: bool,
     pub use_jopacoin: bool,
     pub off_role_multiplier: f64,
@@ -458,43 +341,18 @@ pub struct BalancedShuffler {
     pub package_deal_split_penalty: f64,
     pub rating_spread_multiplier: f64,
     role_assignment_provider: Arc<dyn RoleAssignmentProvider>,
-    diagnostics: Arc<DiagnosticCounters>,
+    #[cfg(test)]
+    diagnostics: Mutex<ShufflerDiagnostics>,
     /// Uniformly selects among equally-scored ten-player matchups, mirroring
     /// Python's `random.choice(best_matchups)`. Injectable so tests stay
     /// deterministic; the default draws real entropy.
     tie_breaker: Arc<dyn Fn(usize) -> usize + Send + Sync>,
 }
 
-impl Clone for BalancedShuffler {
-    fn clone(&self) -> Self {
-        Self {
-            use_glicko: self.use_glicko,
-            consider_roles: self.consider_roles,
-            use_openskill: self.use_openskill,
-            use_jopacoin: self.use_jopacoin,
-            off_role_multiplier: self.off_role_multiplier,
-            off_role_flat_value_penalty: self.off_role_flat_value_penalty,
-            off_role_flat_penalty: self.off_role_flat_penalty,
-            role_matchup_delta_weight: self.role_matchup_delta_weight,
-            exclusion_penalty_weight: self.exclusion_penalty_weight,
-            rd_priority_weight: self.rd_priority_weight,
-            recent_match_penalty_weight: self.recent_match_penalty_weight,
-            soft_avoid_penalty: self.soft_avoid_penalty,
-            package_deal_penalty: self.package_deal_penalty,
-            package_deal_split_penalty: self.package_deal_split_penalty,
-            rating_spread_multiplier: self.rating_spread_multiplier,
-            role_assignment_provider: Arc::clone(&self.role_assignment_provider),
-            diagnostics: Arc::new(DiagnosticCounters::default()),
-            tie_breaker: Arc::clone(&self.tie_breaker),
-        }
-    }
-}
-
 impl Default for BalancedShuffler {
     fn default() -> Self {
         Self {
             use_glicko: true,
-            consider_roles: true,
             use_openskill: false,
             use_jopacoin: false,
             off_role_multiplier: 0.98,
@@ -509,7 +367,8 @@ impl Default for BalancedShuffler {
             package_deal_split_penalty: 120.0,
             rating_spread_multiplier: 0.22,
             role_assignment_provider: Arc::new(GlobalRoleAssignmentProvider),
-            diagnostics: Arc::new(DiagnosticCounters::default()),
+            #[cfg(test)]
+            diagnostics: Mutex::default(),
             tie_breaker: Arc::new(|count| {
                 if count <= 1 {
                     0
@@ -568,7 +427,6 @@ struct RoleScorePolicy {
 }
 
 struct RosterPenalties {
-    exclusion: f64,
     combo: f64,
     recent: f64,
     grouping_lower_bound: f64,
@@ -580,56 +438,18 @@ struct PoolSelection<'a> {
     excluded_players: Vec<&'a Player>,
     excluded_names: Vec<String>,
     recent_penalty: f64,
-    exclusion_penalty: f64,
     combo_penalty: f64,
     rd_priority: f64,
     preselection_score: f64,
 }
 
 impl BalancedShuffler {
-    /// Replace the process-wide role cache with an injected provider.
-    #[must_use]
-    pub fn with_role_assignment_provider(
-        mut self,
-        provider: Arc<dyn RoleAssignmentProvider>,
-    ) -> Self {
-        self.role_assignment_provider = provider;
-        self
-    }
-
-    /// Replace the tied-matchup selector. Tests inject `|_| 0` to pin the
-    /// pre-randomization first-split behavior.
-    #[must_use]
-    pub fn with_tie_breaker(
-        mut self,
-        tie_breaker: Arc<dyn Fn(usize) -> usize + Send + Sync>,
-    ) -> Self {
-        self.tie_breaker = tie_breaker;
-        self
-    }
-
-    /// Return accumulated diagnostics without changing search behavior.
-    #[must_use]
-    pub fn diagnostics(&self) -> ShufflerDiagnostics {
-        self.diagnostics.snapshot()
-    }
-
-    /// Reset instrumentation while retaining configuration and injected caches.
-    pub fn reset_diagnostics(&self) {
-        self.diagnostics.reset();
-    }
-
-    /// Read role assignments through the configured immutable cache.
-    #[must_use]
-    pub fn get_cached_role_assignments(&self, players: &[Player]) -> Arc<Vec<RoleAssignment>> {
-        let refs: Vec<&Player> = players.iter().collect();
-        self.cached_role_assignments(&refs)
+    #[cfg(test)]
+    fn record(&self, update: impl FnOnce(&mut ShufflerDiagnostics)) {
+        update(&mut self.diagnostics.lock().expect("diagnostics mutex"));
     }
 
     fn cached_role_assignments(&self, players: &[&Player]) -> Arc<Vec<RoleAssignment>> {
-        self.diagnostics
-            .role_cache_requests
-            .fetch_add(1, AtomicOrdering::Relaxed);
         let key: Vec<Vec<String>> = players
             .iter()
             .map(|player| player.preferred_roles.clone().unwrap_or_default())
@@ -677,9 +497,7 @@ impl BalancedShuffler {
     /// Active rating system uncertainty bonus.
     #[must_use]
     pub fn calculate_rd_priority(&self, players: &[&Player]) -> f64 {
-        self.diagnostics
-            .rd_priority_calls
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.rd_priority_calls);
         if self.rd_priority_weight <= 0.0 {
             return 0.0;
         }
@@ -706,9 +524,7 @@ impl BalancedShuffler {
         avoids: Option<&[SoftAvoid]>,
         low_priority_ids: Option<&HashSet<i64>>,
     ) -> f64 {
-        self.diagnostics
-            .constraint_penalty_calls
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.constraint_penalty_calls);
         avoids.map_or(0.0, |items| {
             items
                 .iter()
@@ -745,9 +561,7 @@ impl BalancedShuffler {
         deals: Option<&[PackageDeal]>,
         low_priority_ids: Option<&HashSet<i64>>,
     ) -> f64 {
-        self.diagnostics
-            .constraint_penalty_calls
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.constraint_penalty_calls);
         deals.map_or(0.0, |items| {
             items
                 .iter()
@@ -858,9 +672,7 @@ impl BalancedShuffler {
         if let Some(value) = context.player_values.get(&key) {
             return *value;
         }
-        self.diagnostics
-            .player_value_reads
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.player_value_reads);
         let value = player.get_value(self.use_glicko, self.use_openskill, self.use_jopacoin);
         context.player_values.insert(key, value);
         value
@@ -872,9 +684,7 @@ impl BalancedShuffler {
         roles: &RoleAssignment,
         values: &[f64],
     ) -> RoleAssignmentMetrics {
-        self.diagnostics
-            .role_metrics_built
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.role_metrics_built);
         let mut team_value = 0.0;
         let mut off_role_count = 0;
         let mut role_values = [0.0; 5];
@@ -959,15 +769,9 @@ impl BalancedShuffler {
             return summary.clone();
         }
 
-        self.diagnostics
-            .team_summaries_built
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.team_summaries_built);
         #[cfg(test)]
-        self.diagnostics
-            .team_summary_keys
-            .lock()
-            .expect("diagnostics mutex was poisoned")
-            .push(player_keys(players));
+        self.record(|diagnostics| diagnostics.team_summary_keys.push(player_keys(players)));
         let metrics = self.team_role_metrics(players, max_assignments, context);
         let finite =
             !metrics.is_empty() && metrics.iter().all(|metric| metric.team_value.is_finite());
@@ -1036,9 +840,7 @@ impl BalancedShuffler {
         rd_priority: f64,
         value_diff_weight: f64,
     ) -> ScoredRoles {
-        self.diagnostics
-            .unconstrained_score_calls
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.unconstrained_score_calls);
         self.best_role_pair(
             team1_metrics,
             team2_metrics,
@@ -1126,9 +928,7 @@ impl BalancedShuffler {
             return best;
         }
 
-        self.diagnostics
-            .constrained_score_calls
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.constrained_score_calls);
         let avoid_penalty = self.calculate_soft_avoid_penalty(
             &team1_ids,
             &team2_ids,
@@ -1141,9 +941,7 @@ impl BalancedShuffler {
             constraints.deals,
             constraints.low_priority_ids,
         );
-        self.diagnostics
-            .constraint_penalty_calls
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.constraint_penalty_calls);
 
         self.best_role_pair(
             &team1_metrics,
@@ -1152,41 +950,6 @@ impl BalancedShuffler {
             policy.value_diff_weight,
             |score| score + avoid_penalty + deal_penalty + low_priority_team_adjustment,
         )
-    }
-
-    /// Score a fixed five-versus-five matchup without constructing teams.
-    pub fn score_role_assignments_for_matchup(
-        &self,
-        team1_players: &[Player],
-        team2_players: &[Player],
-        max_assignments: usize,
-        constraints: ShuffleConstraints<'_>,
-    ) -> Result<(Option<RoleAssignment>, Option<RoleAssignment>, f64), ShufflerError> {
-        ensure_five(team1_players)?;
-        ensure_five(team2_players)?;
-        let refs1: Vec<&Player> = team1_players.iter().collect();
-        let refs2: Vec<&Player> = team2_players.iter().collect();
-        let best = self.score_role_refs(
-            &refs1,
-            &refs2,
-            max_assignments,
-            constraints,
-            &mut ScoringContext::default(),
-            RoleScorePolicy {
-                rd_priority: None,
-                value_diff_weight: ADJUSTED_VALUE_DIFF_WEIGHT,
-            },
-        );
-        let (first, second) = best
-            .pair
-            .map(|[first, second]| {
-                (
-                    (*first.role_assignments).clone(),
-                    (*second.role_assignments).clone(),
-                )
-            })
-            .unzip();
-        Ok((first, second, best.score))
     }
 
     fn optimize_refs(
@@ -1240,44 +1003,6 @@ impl BalancedShuffler {
         })
     }
 
-    /// Materialize the best roles for a fixed matchup.
-    pub fn optimize_role_assignments_for_matchup(
-        &self,
-        team1_players: &[Player],
-        team2_players: &[Player],
-        max_assignments: usize,
-        constraints: ShuffleConstraints<'_>,
-    ) -> Result<(Team, Team, f64), ShufflerError> {
-        ensure_five(team1_players)?;
-        ensure_five(team2_players)?;
-        let refs1: Vec<&Player> = team1_players.iter().collect();
-        let refs2: Vec<&Player> = team2_players.iter().collect();
-        let scored = self.optimize_refs(
-            &refs1,
-            &refs2,
-            max_assignments,
-            constraints,
-            &mut ScoringContext::default(),
-            None,
-        )?;
-        Ok((scored.team1, scored.team2, scored.score))
-    }
-
-    /// Shuffle exactly ten players using all 126 unordered splits.
-    pub fn shuffle(&self, players: &[Player]) -> Result<(Team, Team), ShufflerError> {
-        self.shuffle_with_constraints(players, ShuffleConstraints::default())
-    }
-
-    /// Shuffle ten players with avoid/deal/low-priority constraints.
-    pub fn shuffle_with_constraints(
-        &self,
-        players: &[Player],
-        constraints: ShuffleConstraints<'_>,
-    ) -> Result<(Team, Team), ShufflerError> {
-        self.shuffle_with_constraints_scored(players, constraints)
-            .map(|scored| (scored.team1, scored.team2))
-    }
-
     fn shuffle_with_constraints_scored(
         &self,
         players: &[Player],
@@ -1302,15 +1027,9 @@ impl BalancedShuffler {
         for &(team1_indices, team2_indices) in splits {
             let team1_refs = pick_refs(&refs, &team1_indices);
             let team2_refs = pick_refs(&refs, &team2_indices);
-            self.diagnostics
-                .fixed_splits_evaluated
-                .fetch_add(1, AtomicOrdering::Relaxed);
+            count!(self.fixed_splits_evaluated);
             #[cfg(test)]
-            self.diagnostics
-                .fixed_team1_keys
-                .lock()
-                .expect("diagnostics mutex was poisoned")
-                .push(player_keys(&team1_refs));
+            self.record(|diagnostics| diagnostics.fixed_team1_keys.push(player_keys(&team1_refs)));
             let scored = self.score_role_refs(
                 &team1_refs,
                 &team2_refs,
@@ -1341,354 +1060,6 @@ impl BalancedShuffler {
             best,
             &mut context,
         )
-    }
-
-    /// Score a Draft command's eight non-captain pool without materializing
-    /// discarded teams.  Captains distinguish the two sides, so all 70
-    /// `C(8, 4)` candidate splits are evaluated, matching Python's
-    /// `_score_draft_pool` helper and its three-role-assignment budget.
-    pub fn score_draft_pool(
-        &self,
-        captain_a: &Player,
-        captain_b: &Player,
-        pool: &[Player],
-    ) -> Result<f64, ShufflerError> {
-        if pool.len() != 8 {
-            return Err(ShufflerError::IncorrectPlayerCount {
-                expected: 8,
-                actual: pool.len(),
-            });
-        }
-        self.score_draft_pool_refs(captain_a, captain_b, pool, &mut ScoringContext::default())
-    }
-
-    /// Select exactly eight non-captains for Draft.  The routing and penalty
-    /// semantics are intentionally the Python counterparts: eight candidates
-    /// score directly, nine through twelve enumerate every pool, and larger
-    /// pools use [`Self::select_draft_pool_beam`].
-    pub fn select_draft_pool(
-        &self,
-        captain_a: &Player,
-        captain_b: &Player,
-        candidates: &[Player],
-        exclusion_counts: Option<&HashMap<i64, f64>>,
-        recent_match_ids: Option<&HashSet<i64>>,
-    ) -> Result<DraftPoolResult, ShufflerError> {
-        if candidates.len() < 8 {
-            return Err(ShufflerError::TooFewPoolPlayers {
-                minimum: 8,
-                actual: candidates.len(),
-            });
-        }
-        if candidates.len() == 8 {
-            let mut context = ScoringContext::default();
-            let best_split_score =
-                self.score_draft_pool_refs(captain_a, captain_b, candidates, &mut context)?;
-            let recent_penalty = roster_recent_penalty(
-                candidates,
-                recent_match_ids,
-                self.recent_match_penalty_weight,
-            );
-            return Ok(DraftPoolResult {
-                selected_players: candidates.to_vec(),
-                excluded_players: Vec::new(),
-                pool_score: best_split_score + recent_penalty,
-            });
-        }
-        if candidates.len() > 12 {
-            return self.select_draft_pool_beam(
-                captain_a,
-                captain_b,
-                candidates,
-                exclusion_counts,
-                recent_match_ids,
-            );
-        }
-
-        let mut context = ScoringContext::default();
-        let mut best_score = f64::INFINITY;
-        let mut best_selected = Vec::new();
-        let mut best_excluded = Vec::new();
-        for selected_indices in combinations(candidates.len(), 8) {
-            let selected = selected_indices
-                .iter()
-                .map(|index| &candidates[*index])
-                .collect::<Vec<_>>();
-            let selected_set: HashSet<usize> = selected_indices.iter().copied().collect();
-            let excluded = candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(index, player)| (!selected_set.contains(&index)).then_some(player))
-                .collect::<Vec<_>>();
-            let best_split_score =
-                self.score_draft_pool_ref_slice(captain_a, captain_b, &selected, &mut context)?;
-            let exclusion_penalty = roster_exclusion_penalty(
-                excluded.iter().copied(),
-                exclusion_counts,
-                self.exclusion_penalty_weight,
-            );
-            let recent_penalty = roster_recent_penalty(
-                selected.iter().copied(),
-                recent_match_ids,
-                self.recent_match_penalty_weight,
-            );
-            let score = best_split_score + exclusion_penalty + recent_penalty;
-            if score < best_score {
-                best_score = score;
-                best_selected = selected.into_iter().cloned().collect();
-                best_excluded = excluded.into_iter().cloned().collect();
-            }
-        }
-        if best_selected.is_empty() {
-            return Err(ShufflerError::NoMatchupEvaluated);
-        }
-        Ok(DraftPoolResult {
-            selected_players: best_selected,
-            excluded_players: best_excluded,
-            pool_score: best_score,
-        })
-    }
-
-    /// Beam-search counterpart of Python's Draft pool selector.  It keeps the
-    /// same 35/8/150/5 controls, stable candidate order, single-player swaps,
-    /// score memoization, and early exits.
-    pub fn select_draft_pool_beam(
-        &self,
-        captain_a: &Player,
-        captain_b: &Player,
-        candidates: &[Player],
-        exclusion_counts: Option<&HashMap<i64, f64>>,
-        recent_match_ids: Option<&HashSet<i64>>,
-    ) -> Result<DraftPoolResult, ShufflerError> {
-        if candidates.len() < 8 {
-            return Err(ShufflerError::TooFewPoolPlayers {
-                minimum: 8,
-                actual: candidates.len(),
-            });
-        }
-        let mut context = ScoringContext::default();
-        let mut sorted_indices: Vec<usize> = (0..candidates.len()).collect();
-        sorted_indices.sort_by(|left, right| {
-            self.player_value(&candidates[*right], &mut context)
-                .total_cmp(&self.player_value(&candidates[*left], &mut context))
-        });
-        let initial_pool = sorted_indices[..8].to_vec();
-        let initial_excluded = sorted_indices[8..].to_vec();
-        let initial_score = self.score_draft_pool_selection(
-            captain_a,
-            captain_b,
-            candidates,
-            &initial_pool,
-            &initial_excluded,
-            exclusion_counts,
-            recent_match_ids,
-            &mut context,
-        )?;
-        const EARLY_EXIT_THRESHOLD: f64 = 150.0;
-        if initial_score < EARLY_EXIT_THRESHOLD {
-            return Ok(draft_pool_result_from_indices(
-                candidates,
-                &initial_pool,
-                &initial_excluded,
-                initial_score,
-            ));
-        }
-
-        type BeamEntry = (Vec<usize>, Vec<usize>, f64);
-        let mut current_beams: Vec<BeamEntry> = vec![(
-            initial_pool.clone(),
-            initial_excluded.clone(),
-            initial_score,
-        )];
-        let mut best_pool = initial_pool;
-        let mut best_excluded = initial_excluded;
-        let mut best_score = initial_score;
-        let mut score_cache: HashMap<Vec<usize>, f64> = HashMap::new();
-        score_cache.insert(draft_pool_key(&best_pool), initial_score);
-        let mut stagnant_iterations = 0;
-
-        for _iteration in 0..35 {
-            let mut neighbors: Vec<BeamEntry> = Vec::new();
-            let mut seen_pools: HashSet<Vec<usize>> = HashSet::new();
-            for (pool, _ignored_excluded, _score) in &current_beams {
-                let pool_set: HashSet<usize> = pool.iter().copied().collect();
-                let outside = (0..candidates.len())
-                    .filter(|index| !pool_set.contains(index))
-                    .collect::<Vec<_>>();
-                for remove_at in 0..pool.len() {
-                    for in_index in &outside {
-                        let mut new_pool = pool.clone();
-                        new_pool[remove_at] = *in_index;
-                        let key = draft_pool_key(&new_pool);
-                        if !seen_pools.insert(key.clone()) {
-                            continue;
-                        }
-                        let new_excluded = (0..candidates.len())
-                            .filter(|index| !new_pool.contains(index))
-                            .collect::<Vec<_>>();
-                        let score = if let Some(score) = score_cache.get(&key) {
-                            *score
-                        } else {
-                            let score = self.score_draft_pool_selection(
-                                captain_a,
-                                captain_b,
-                                candidates,
-                                &new_pool,
-                                &new_excluded,
-                                exclusion_counts,
-                                recent_match_ids,
-                                &mut context,
-                            )?;
-                            score_cache.insert(key, score);
-                            score
-                        };
-                        if score < EARLY_EXIT_THRESHOLD {
-                            return Ok(draft_pool_result_from_indices(
-                                candidates,
-                                &new_pool,
-                                &new_excluded,
-                                score,
-                            ));
-                        }
-                        neighbors.push((new_pool, new_excluded, score));
-                    }
-                }
-            }
-            if neighbors.is_empty() {
-                break;
-            }
-            neighbors.sort_by(|left, right| left.2.total_cmp(&right.2));
-            neighbors.truncate(8);
-            current_beams = neighbors;
-            if current_beams[0].2 < best_score {
-                best_pool = current_beams[0].0.clone();
-                best_excluded = current_beams[0].1.clone();
-                best_score = current_beams[0].2;
-                stagnant_iterations = 0;
-            } else {
-                stagnant_iterations += 1;
-                if stagnant_iterations >= 5 {
-                    break;
-                }
-            }
-        }
-        Ok(draft_pool_result_from_indices(
-            candidates,
-            &best_pool,
-            &best_excluded,
-            best_score,
-        ))
-    }
-
-    fn score_draft_pool_refs(
-        &self,
-        captain_a: &Player,
-        captain_b: &Player,
-        pool: &[Player],
-        context: &mut ScoringContext,
-    ) -> Result<f64, ShufflerError> {
-        if pool.len() != 8 {
-            return Err(ShufflerError::IncorrectPlayerCount {
-                expected: 8,
-                actual: pool.len(),
-            });
-        }
-        let pool_refs = pool.iter().collect::<Vec<_>>();
-        self.score_draft_pool_ref_slice(captain_a, captain_b, &pool_refs, context)
-    }
-
-    fn score_draft_pool_ref_slice(
-        &self,
-        captain_a: &Player,
-        captain_b: &Player,
-        pool_refs: &[&Player],
-        context: &mut ScoringContext,
-    ) -> Result<f64, ShufflerError> {
-        if pool_refs.len() != 8 {
-            return Err(ShufflerError::IncorrectPlayerCount {
-                expected: 8,
-                actual: pool_refs.len(),
-            });
-        }
-        let mut all_players = vec![captain_a, captain_b];
-        all_players.extend(pool_refs.iter().copied());
-        let rd_priority = self.calculate_rd_priority(&all_players);
-        let mut best_score = f64::INFINITY;
-        for (team_a_indices, team_b_indices) in draft_pool_splits() {
-            let mut team_a = vec![captain_a];
-            team_a.extend(team_a_indices.iter().map(|index| pool_refs[*index]));
-            let mut team_b = vec![captain_b];
-            team_b.extend(team_b_indices.iter().map(|index| pool_refs[*index]));
-            let best = self.score_role_refs(
-                &team_a,
-                &team_b,
-                3,
-                ShuffleConstraints::default(),
-                context,
-                RoleScorePolicy {
-                    rd_priority: Some(rd_priority),
-                    value_diff_weight: ADJUSTED_VALUE_DIFF_WEIGHT,
-                },
-            );
-            if best.score < best_score {
-                best_score = best.score;
-            }
-        }
-        Ok(best_score)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn score_draft_pool_selection(
-        &self,
-        captain_a: &Player,
-        captain_b: &Player,
-        candidates: &[Player],
-        selected_indices: &[usize],
-        excluded_indices: &[usize],
-        exclusion_counts: Option<&HashMap<i64, f64>>,
-        recent_match_ids: Option<&HashSet<i64>>,
-        context: &mut ScoringContext,
-    ) -> Result<f64, ShufflerError> {
-        self.diagnostics
-            .draft_pool_scores_evaluated
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        let selected = selected_indices
-            .iter()
-            .map(|index| &candidates[*index])
-            .collect::<Vec<_>>();
-        let best_split_score =
-            self.score_draft_pool_ref_slice(captain_a, captain_b, &selected, context)?;
-        let excluded = excluded_indices
-            .iter()
-            .map(|index| &candidates[*index])
-            .collect::<Vec<_>>();
-        Ok(best_split_score
-            + roster_exclusion_penalty(
-                excluded.iter().copied(),
-                exclusion_counts,
-                self.exclusion_penalty_weight,
-            )
-            + roster_recent_penalty(
-                selected.iter().copied(),
-                recent_match_ids,
-                self.recent_match_penalty_weight,
-            ))
-    }
-
-    /// Greedy snake-draft upper bound used by branch-and-bound.
-    pub fn greedy_shuffle(
-        &self,
-        players: &[Player],
-        options: PoolOptions<'_>,
-    ) -> Result<GreedyResult, ShufflerError> {
-        if players.len() < 10 {
-            return Err(ShufflerError::TooFewPoolPlayers {
-                minimum: 10,
-                actual: players.len(),
-            });
-        }
-        let refs: Vec<&Player> = players.iter().collect();
-        self.greedy_refs(&refs, options, &mut ScoringContext::default())
     }
 
     fn greedy_refs(
@@ -1780,35 +1151,6 @@ impl BalancedShuffler {
         players: &[Player],
         options: PoolOptions<'_>,
     ) -> Result<PoolResult, ShufflerError> {
-        self.shuffle_from_pool_impl(players, options, &mut |_, _, _| None)
-    }
-
-    /// Pool shuffle with a deterministic numeric/signature override hook.
-    ///
-    /// Returning `None` evaluates the real optimizer.  Returning `Some` is
-    /// useful for pinning hot-path comparison behavior independently of score
-    /// arithmetic; production callers should use [`Self::shuffle_from_pool`].
-    pub fn shuffle_from_pool_with_score_hook<F>(
-        &self,
-        players: &[Player],
-        options: PoolOptions<'_>,
-        hook: &mut F,
-    ) -> Result<PoolResult, ShufflerError>
-    where
-        F: FnMut(usize, &[&Player], &[&Player]) -> Option<PoolScoreOverride>,
-    {
-        self.shuffle_from_pool_impl(players, options, hook)
-    }
-
-    fn shuffle_from_pool_impl<F>(
-        &self,
-        players: &[Player],
-        options: PoolOptions<'_>,
-        hook: &mut F,
-    ) -> Result<PoolResult, ShufflerError>
-    where
-        F: FnMut(usize, &[&Player], &[&Player]) -> Option<PoolScoreOverride>,
-    {
         if players.len() < 10 {
             return Err(ShufflerError::TooFewPoolPlayers {
                 minimum: 10,
@@ -1870,27 +1212,16 @@ impl BalancedShuffler {
         let mut best_matchup: Option<PoolMatchup> = None;
         let mut best_excluded: Vec<Player> = Vec::new();
         let mut best_signature: Option<PoolSignature> = None;
-        let mut evaluation_index = 0;
         for selection in selections {
             for &(team1_indices, team2_indices) in unique_team_splits() {
                 let team1_refs = pick_refs(&selection.selected_players, &team1_indices);
                 let team2_refs = pick_refs(&selection.selected_players, &team2_indices);
-                self.diagnostics
-                    .pool_matchups_evaluated
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                let override_score = hook(evaluation_index, &team1_refs, &team2_refs);
-                evaluation_index += 1;
+                count!(self.pool_matchups_evaluated);
                 // Score from cached metrics first; only a split that beats the
                 // current best is materialized into owned teams, as in the
                 // branch-and-bound search.
                 let mut materialized = None;
-                let current_prefix = if let Some(override_score) = &override_score {
-                    (
-                        override_score.total_score,
-                        override_score.value_diff,
-                        override_score.total_off_roles,
-                    )
-                } else if let Some(prefix) = self.pool_split_prefix(
+                let current_prefix = if let Some(prefix) = self.pool_split_prefix(
                     &team1_refs,
                     &team2_refs,
                     selection.combo_penalty,
@@ -1925,15 +1256,9 @@ impl BalancedShuffler {
                 if numeric_prefix_cmp(current_prefix, best_prefix) == Ordering::Greater {
                     continue;
                 }
-                self.diagnostics
-                    .pool_signatures_built
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                let signature = override_score
-                    .as_ref()
-                    .and_then(|override_score| override_score.signature.clone())
-                    .unwrap_or_else(|| {
-                        pool_signature_refs(&team1_refs, &team2_refs, &selection.excluded_names)
-                    });
+                count!(self.pool_signatures_built);
+                let signature =
+                    pool_signature_refs(&team1_refs, &team2_refs, &selection.excluded_names);
                 if !pool_candidate_is_better(
                     current_prefix,
                     &signature,
@@ -1942,16 +1267,9 @@ impl BalancedShuffler {
                 ) {
                     continue;
                 }
-                let matchup = match (materialized, &override_score) {
-                    (Some(matchup), _) => matchup,
-                    (None, Some(override_score)) => materialize_override_matchup(
-                        &team1_refs,
-                        &team2_refs,
-                        &selection.excluded_names,
-                        selection.exclusion_penalty,
-                        override_score,
-                    )?,
-                    (None, None) => self.materialize_pool_matchup(
+                let matchup = match materialized {
+                    Some(matchup) => matchup,
+                    None => self.materialize_pool_matchup(
                         &team1_refs,
                         &team2_refs,
                         &selection,
@@ -1975,8 +1293,8 @@ impl BalancedShuffler {
             team2: best.team2,
             excluded: best_excluded,
             score: best.total_score,
-            team1_value: best.log_entry.team1_value,
-            team2_value: best.log_entry.team2_value,
+            team1_value: best.team1_value,
+            team2_value: best.team2_value,
         })
     }
 
@@ -2014,7 +1332,6 @@ impl BalancedShuffler {
             - Self::calculate_lobby_rating_bonus(values)
             - Self::calculate_lobby_wait_bonus(selected, options.lobby_wait_minutes);
         RosterPenalties {
-            exclusion,
             combo,
             recent,
             grouping_lower_bound: Self::low_priority_team_adjustment_lower_bound(
@@ -2080,43 +1397,10 @@ impl BalancedShuffler {
             excluded_players,
             excluded_names,
             recent_penalty: penalties.recent,
-            exclusion_penalty: penalties.exclusion,
             combo_penalty: penalties.combo,
             rd_priority,
             preselection_score,
         }
-    }
-
-    /// Fully score and materialize one pool split.
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_pool_matchup(
-        &self,
-        team1_players: &[Player],
-        team2_players: &[Player],
-        combo_penalty: f64,
-        exclusion_penalty: f64,
-        excluded_names: &[String],
-        recent_penalty: f64,
-        rd_priority: f64,
-        max_assignments: usize,
-        constraints: ShuffleConstraints<'_>,
-    ) -> Result<PoolMatchup, ShufflerError> {
-        ensure_five(team1_players)?;
-        ensure_five(team2_players)?;
-        let refs1: Vec<&Player> = team1_players.iter().collect();
-        let refs2: Vec<&Player> = team2_players.iter().collect();
-        self.evaluate_pool_matchup_refs(
-            &refs1,
-            &refs2,
-            combo_penalty,
-            exclusion_penalty,
-            excluded_names,
-            recent_penalty,
-            rd_priority,
-            max_assignments,
-            constraints,
-            &mut ScoringContext::default(),
-        )
     }
 
     /// The `(total_score, value_diff, total_off_roles)` ordering prefix that
@@ -2162,15 +1446,11 @@ impl BalancedShuffler {
         constraints: ShuffleConstraints<'_>,
         context: &mut ScoringContext,
     ) -> Result<PoolMatchup, ShufflerError> {
-        self.diagnostics
-            .pool_matchups_materialized
-            .fetch_add(1, AtomicOrdering::Relaxed);
+        count!(self.pool_matchups_materialized);
         self.evaluate_pool_matchup_refs(
             team1_players,
             team2_players,
             selection.combo_penalty,
-            selection.exclusion_penalty,
-            &selection.excluded_names,
             selection.recent_penalty,
             selection.rd_priority,
             3,
@@ -2185,8 +1465,6 @@ impl BalancedShuffler {
         team1_players: &[&Player],
         team2_players: &[&Player],
         combo_penalty: f64,
-        exclusion_penalty: f64,
-        excluded_names: &[String],
         recent_penalty: f64,
         rd_priority: f64,
         max_assignments: usize,
@@ -2204,31 +1482,14 @@ impl BalancedShuffler {
         let value_diff = (scored.team1_metrics.team_value - scored.team2_metrics.team_value).abs();
         let total_off_roles =
             scored.team1_metrics.off_role_count + scored.team2_metrics.off_role_count;
-        let off_role_penalty = total_off_roles as f64 * self.off_role_flat_penalty;
-        let matchup = role_matchup_delta_from_values(
-            &scored.team1_metrics.role_values,
-            &scored.team2_metrics.role_values,
-        );
-        let parity_penalty = matchup * self.role_matchup_delta_weight;
-        let total_score = scored.score + combo_penalty + recent_penalty;
         Ok(PoolMatchup {
             team1: scored.team1,
             team2: scored.team2,
-            total_score,
+            total_score: scored.score + combo_penalty + recent_penalty,
             value_diff,
             total_off_roles,
-            log_entry: PoolLogEntry {
-                total_score,
-                value_diff,
-                off_role_penalty,
-                parity_penalty,
-                exclusion_penalty,
-                team1_value: scored.team1_metrics.team_value,
-                team2_value: scored.team2_metrics.team_value,
-                team1_off_roles: scored.team1_metrics.off_role_count,
-                team2_off_roles: scored.team2_metrics.off_role_count,
-                excluded_names: excluded_names.to_vec(),
-            },
+            team1_value: scored.team1_metrics.team_value,
+            team2_value: scored.team2_metrics.team_value,
         })
     }
 
@@ -2321,17 +1582,11 @@ impl BalancedShuffler {
             let rd_priority = self.calculate_rd_priority(&selected);
             let combo_lower_bound = combo_penalty - rd_priority + penalties.grouping_lower_bound;
             if base_terms_nonnegative && recent_nonnegative && combo_lower_bound >= best_score {
-                self.diagnostics
-                    .branch_player_selections_pruned
-                    .fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
             let recent_penalty = penalties.recent;
             let lower_bound = recent_penalty + combo_lower_bound;
             if base_terms_nonnegative && lower_bound >= best_score {
-                self.diagnostics
-                    .branch_team_splits_pruned
-                    .fetch_add(126, AtomicOrdering::Relaxed);
                 continue;
             }
 
@@ -2386,9 +1641,6 @@ impl BalancedShuffler {
                             + recent_penalty
                             + combo_penalty;
                         if split_lower_bound.is_finite() && split_lower_bound >= best_score {
-                            self.diagnostics
-                                .branch_team_splits_pruned
-                                .fetch_add(1, AtomicOrdering::Relaxed);
                             continue;
                         }
                     }
@@ -2420,9 +1672,6 @@ impl BalancedShuffler {
                             + combo_penalty
                             + low_priority_team_adjustment;
                         if split_lower_bound.is_finite() && split_lower_bound >= best_score {
-                            self.diagnostics
-                                .branch_team_splits_pruned
-                                .fetch_add(1, AtomicOrdering::Relaxed);
                             continue;
                         }
                     }
@@ -2447,9 +1696,7 @@ impl BalancedShuffler {
                         },
                     )
                 };
-                self.diagnostics
-                    .branch_matchups_evaluated
-                    .fetch_add(1, AtomicOrdering::Relaxed);
+                count!(self.branch_matchups_evaluated);
                 let total_score = best.score + recent_penalty + combo_penalty;
                 if total_score >= best_score {
                     continue;
@@ -2475,17 +1722,6 @@ impl BalancedShuffler {
             }
         }
         Ok(best_result)
-    }
-}
-
-fn ensure_five(players: &[Player]) -> Result<(), ShufflerError> {
-    if players.len() == 5 {
-        Ok(())
-    } else {
-        Err(ShufflerError::IncorrectPlayerCount {
-            expected: 5,
-            actual: players.len(),
-        })
     }
 }
 
@@ -2566,49 +1802,6 @@ fn unique_team_splits() -> &'static [([usize; 5], [usize; 5])] {
             })
             .collect()
     })
-}
-
-fn draft_pool_splits() -> &'static [(Vec<usize>, Vec<usize>)] {
-    static SPLITS: OnceLock<Vec<(Vec<usize>, Vec<usize>)>> = OnceLock::new();
-    SPLITS.get_or_init(|| {
-        combinations(8, 4)
-            .into_iter()
-            .map(|team_a| {
-                let team_a_set: HashSet<usize> = team_a.iter().copied().collect();
-                let team_b = (0..8)
-                    .filter(|index| !team_a_set.contains(index))
-                    .collect::<Vec<_>>();
-                (team_a, team_b)
-            })
-            .collect()
-    })
-}
-
-/// Candidate indices identify a pool within one search, even when two
-/// candidates share a display name.
-fn draft_pool_key(selected_indices: &[usize]) -> Vec<usize> {
-    let mut key = selected_indices.to_vec();
-    key.sort_unstable();
-    key
-}
-
-fn draft_pool_result_from_indices(
-    candidates: &[Player],
-    selected_indices: &[usize],
-    excluded_indices: &[usize],
-    pool_score: f64,
-) -> DraftPoolResult {
-    DraftPoolResult {
-        selected_players: selected_indices
-            .iter()
-            .map(|index| candidates[*index].clone())
-            .collect(),
-        excluded_players: excluded_indices
-            .iter()
-            .map(|index| candidates[*index].clone())
-            .collect(),
-        pool_score,
-    }
 }
 
 fn roster_exclusion_penalty<'a, I>(
@@ -2760,62 +1953,186 @@ fn pool_candidate_is_better(
     }
 }
 
-fn materialize_override_matchup(
-    team1_players: &[&Player],
-    team2_players: &[&Player],
-    excluded_names: &[String],
-    exclusion_penalty: f64,
-    score: &PoolScoreOverride,
-) -> Result<PoolMatchup, ShufflerError> {
-    let roles = default_role_assignment().to_vec();
-    let team1 = Team::new(
-        team1_players
-            .iter()
-            .map(|player| (*player).clone())
-            .collect(),
-        Some(roles.clone()),
-    )?;
-    let team2 = Team::new(
-        team2_players
-            .iter()
-            .map(|player| (*player).clone())
-            .collect(),
-        Some(roles),
-    )?;
-    Ok(PoolMatchup {
-        team1,
-        team2,
-        total_score: score.total_score,
-        value_diff: score.value_diff,
-        total_off_roles: score.total_off_roles,
-        log_entry: PoolLogEntry {
-            total_score: score.total_score,
-            value_diff: score.value_diff,
-            off_role_penalty: 0.0,
-            parity_penalty: 0.0,
-            exclusion_penalty,
-            team1_value: 0.0,
-            team2_value: 0.0,
-            team1_off_roles: 0,
-            team2_off_roles: 0,
-            excluded_names: excluded_names.to_vec(),
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-    use std::sync::{Arc, Mutex};
+    use super::*;
+    use crate::player::apply_role_factor;
 
-    use super::{
-        BalancedShuffler, BranchSearchOptions, LOW_PRIORITY_GOODNESS_PENALTY, PackageDeal,
-        PoolOptions, PoolResult, PoolScoreOverride, PoolSignature, RoleAssignment,
-        RoleAssignmentProvider, ShuffleConstraints, SoftAvoid, SplitMix64, default_role_assignment,
-    };
-    use crate::player::Player;
-    use crate::team::Team;
-    use crate::team_balancing::TeamBalancingService;
+    impl BalancedShuffler {
+        fn diagnostics(&self) -> ShufflerDiagnostics {
+            self.diagnostics.lock().expect("diagnostics mutex").clone()
+        }
+
+        fn reset_diagnostics(&self) {
+            self.record(|diagnostics| *diagnostics = ShufflerDiagnostics::default());
+        }
+
+        /// Replace the process-wide role cache with an injected provider.
+        fn with_role_assignment_provider(
+            mut self,
+            provider: Arc<dyn RoleAssignmentProvider>,
+        ) -> Self {
+            self.role_assignment_provider = provider;
+            self
+        }
+
+        /// Replace the tied-matchup selector. Tests inject `|_| 0` to pin the
+        /// pre-randomization first-split behavior.
+        fn with_tie_breaker(
+            mut self,
+            tie_breaker: Arc<dyn Fn(usize) -> usize + Send + Sync>,
+        ) -> Self {
+            self.tie_breaker = tie_breaker;
+            self
+        }
+
+        /// Shuffle exactly ten players using all 126 unordered splits.
+        fn shuffle(&self, players: &[Player]) -> Result<(Team, Team), ShufflerError> {
+            self.shuffle_with_constraints(players, ShuffleConstraints::default())
+        }
+
+        /// Shuffle ten players with avoid/deal/low-priority constraints.
+        fn shuffle_with_constraints(
+            &self,
+            players: &[Player],
+            constraints: ShuffleConstraints<'_>,
+        ) -> Result<(Team, Team), ShufflerError> {
+            self.shuffle_with_constraints_scored(players, constraints)
+                .map(|scored| (scored.team1, scored.team2))
+        }
+
+        /// Greedy snake-draft upper bound used by branch-and-bound.
+        fn greedy_shuffle(
+            &self,
+            players: &[Player],
+            options: PoolOptions<'_>,
+        ) -> Result<GreedyResult, ShufflerError> {
+            if players.len() < 10 {
+                return Err(ShufflerError::TooFewPoolPlayers {
+                    minimum: 10,
+                    actual: players.len(),
+                });
+            }
+            let refs: Vec<&Player> = players.iter().collect();
+            self.greedy_refs(&refs, options, &mut ScoringContext::default())
+        }
+
+        /// Score a fixed five-versus-five matchup without constructing teams.
+        fn score_role_assignments_for_matchup(
+            &self,
+            team1_players: &[Player],
+            team2_players: &[Player],
+            max_assignments: usize,
+            constraints: ShuffleConstraints<'_>,
+        ) -> Result<(Option<RoleAssignment>, Option<RoleAssignment>, f64), ShufflerError> {
+            let refs1: Vec<&Player> = team1_players.iter().collect();
+            let refs2: Vec<&Player> = team2_players.iter().collect();
+            let best = self.score_role_refs(
+                &refs1,
+                &refs2,
+                max_assignments,
+                constraints,
+                &mut ScoringContext::default(),
+                RoleScorePolicy {
+                    rd_priority: None,
+                    value_diff_weight: ADJUSTED_VALUE_DIFF_WEIGHT,
+                },
+            );
+            let (first, second) = best
+                .pair
+                .map(|[first, second]| {
+                    (
+                        (*first.role_assignments).clone(),
+                        (*second.role_assignments).clone(),
+                    )
+                })
+                .unzip();
+            Ok((first, second, best.score))
+        }
+
+        /// Materialize the best roles for a fixed matchup.
+        fn optimize_role_assignments_for_matchup(
+            &self,
+            team1_players: &[Player],
+            team2_players: &[Player],
+            max_assignments: usize,
+            constraints: ShuffleConstraints<'_>,
+        ) -> Result<(Team, Team, f64), ShufflerError> {
+            let refs1: Vec<&Player> = team1_players.iter().collect();
+            let refs2: Vec<&Player> = team2_players.iter().collect();
+            let scored = self.optimize_refs(
+                &refs1,
+                &refs2,
+                max_assignments,
+                constraints,
+                &mut ScoringContext::default(),
+                None,
+            )?;
+            Ok((scored.team1, scored.team2, scored.score))
+        }
+
+        /// Fully score and materialize one pool split.
+        #[allow(clippy::too_many_arguments)]
+        fn evaluate_pool_matchup(
+            &self,
+            team1_players: &[Player],
+            team2_players: &[Player],
+            combo_penalty: f64,
+            recent_penalty: f64,
+            rd_priority: f64,
+            max_assignments: usize,
+            constraints: ShuffleConstraints<'_>,
+        ) -> Result<PoolMatchup, ShufflerError> {
+            let refs1: Vec<&Player> = team1_players.iter().collect();
+            let refs2: Vec<&Player> = team2_players.iter().collect();
+            self.evaluate_pool_matchup_refs(
+                &refs1,
+                &refs2,
+                combo_penalty,
+                recent_penalty,
+                rd_priority,
+                max_assignments,
+                constraints,
+                &mut ScoringContext::default(),
+            )
+        }
+    }
+
+    /// Each player with their assigned role and whether they prefer it.
+    fn assigned(team: &Team) -> impl Iterator<Item = (&Player, &String, bool)> {
+        let roles = team.role_assignments.as_ref().expect("roles assigned");
+        team.players.iter().zip(roles).map(|(player, role)| {
+            let preferred = player.preferred_roles.as_deref().unwrap_or_default();
+            (player, role, preferred.contains(role))
+        })
+    }
+
+    fn off_role_count(team: &Team) -> usize {
+        assigned(team).filter(|(_, _, on_role)| !on_role).count()
+    }
+
+    /// A team's value worked out player by player, without the search caches.
+    fn team_value(shuffler: &BalancedShuffler, team: &Team) -> f64 {
+        assigned(team)
+            .map(|(player, role, on_role)| {
+                let base = player.get_value(
+                    shuffler.use_glicko,
+                    shuffler.use_openskill,
+                    shuffler.use_jopacoin,
+                );
+                let value = apply_role_factor(base, player.role_factor_for(role));
+                if on_role {
+                    value
+                } else {
+                    calculate_off_role_value(
+                        value,
+                        shuffler.off_role_multiplier,
+                        shuffler.off_role_flat_value_penalty,
+                    )
+                }
+            })
+            .sum()
+    }
 
     fn approx(left: f64, right: f64) {
         assert!(
@@ -3875,8 +3192,6 @@ mod tests {
                 &team2,
                 combo_penalty,
                 0.0,
-                &[],
-                0.0,
                 0.0,
                 1,
                 ShuffleConstraints::default(),
@@ -3982,18 +3297,15 @@ mod tests {
             avoider_discord_id: 1000,
             avoided_discord_id: 1001,
         }];
-        let (team1, team2) = BalancedShuffler {
-            consider_roles: false,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_with_constraints(
-            &players,
-            ShuffleConstraints {
-                avoids: Some(&avoids),
-                ..ShuffleConstraints::default()
-            },
-        )
-        .expect("avoid-constrained shuffle succeeds");
+        let (team1, team2) = BalancedShuffler::default()
+            .shuffle_with_constraints(
+                &players,
+                ShuffleConstraints {
+                    avoids: Some(&avoids),
+                    ..ShuffleConstraints::default()
+                },
+            )
+            .expect("avoid-constrained shuffle succeeds");
         assert_eq!(team1.players.len(), 5);
         assert_eq!(team2.players.len(), 5);
     }
@@ -4005,21 +3317,18 @@ mod tests {
             avoider_discord_id: 1000,
             avoided_discord_id: 1001,
         }];
-        let result = BalancedShuffler {
-            consider_roles: false,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_from_pool(
-            &players,
-            PoolOptions {
-                constraints: ShuffleConstraints {
-                    avoids: Some(&avoids),
-                    ..ShuffleConstraints::default()
+        let result = BalancedShuffler::default()
+            .shuffle_from_pool(
+                &players,
+                PoolOptions {
+                    constraints: ShuffleConstraints {
+                        avoids: Some(&avoids),
+                        ..ShuffleConstraints::default()
+                    },
+                    ..PoolOptions::default()
                 },
-                ..PoolOptions::default()
-            },
-        )
-        .expect("avoid-constrained pool shuffle succeeds");
+            )
+            .expect("avoid-constrained pool shuffle succeeds");
         assert_eq!(result.team1.players.len(), 5);
         assert_eq!(result.team2.players.len(), 5);
         assert_eq!(result.excluded.len(), 4);
@@ -4033,7 +3342,6 @@ mod tests {
             avoided_discord_id: 1001,
         }];
         let (team1, team2) = BalancedShuffler {
-            consider_roles: false,
             rd_priority_weight: 0.0,
             soft_avoid_penalty: 10_000.0,
             ..BalancedShuffler::default()
@@ -4072,7 +3380,6 @@ mod tests {
             avoided_discord_id: 1001,
         }];
         let shuffler = BalancedShuffler {
-            consider_roles: false,
             rd_priority_weight: 0.0,
             // Doubled avoidance must outweigh the 200-rating split at the current parity weight.
             soft_avoid_penalty: 600.0,
@@ -4124,7 +3431,6 @@ mod tests {
     fn test_spread_penalty_calculation() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         approx(
@@ -4137,7 +3443,6 @@ mod tests {
     fn test_spread_penalty_zero_when_equal() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(
@@ -4150,7 +3455,6 @@ mod tests {
     fn test_spread_penalty_single_player() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(shuffler.calculate_rating_spread_penalty(&[1_500.0]), 0.0);
@@ -4160,7 +3464,6 @@ mod tests {
     fn test_spread_penalty_empty() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(shuffler.calculate_rating_spread_penalty(&[]), 0.0);
@@ -4170,7 +3473,6 @@ mod tests {
     fn test_custom_multiplier() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             rating_spread_multiplier: 0.2,
             ..BalancedShuffler::default()
         };
@@ -4184,7 +3486,6 @@ mod tests {
     fn test_default_multiplier_from_config() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(shuffler.rating_spread_multiplier, 0.22);
@@ -4209,7 +3510,6 @@ mod tests {
 
         let result = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             rating_spread_multiplier: 1.0,
             ..BalancedShuffler::default()
         }
@@ -4874,7 +4174,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_cached_role_assignments_reuses_immutable_cache_value() {
+    fn test_cached_role_assignments_reuse_immutable_cache_value() {
         let players: Vec<Player> = (0..5)
             .map(|index| {
                 player(
@@ -4896,8 +4196,9 @@ mod tests {
             value: Arc::clone(&expected),
         });
         let shuffler = BalancedShuffler::default().with_role_assignment_provider(provider.clone());
-        let first = shuffler.get_cached_role_assignments(&players);
-        let second = shuffler.get_cached_role_assignments(&players);
+        let refs: Vec<&Player> = players.iter().collect();
+        let first = shuffler.cached_role_assignments(&refs);
+        let second = shuffler.cached_role_assignments(&refs);
         assert!(Arc::ptr_eq(&first, &expected));
         assert!(Arc::ptr_eq(&second, &expected));
         let calls = provider.calls.lock().expect("recording provider mutex");
@@ -5110,13 +4411,8 @@ mod tests {
             .map(|player| player.name.clone())
             .collect();
         assert_eq!(all_names, names(&players));
-        let value1 = team1
-            .get_team_value(false, 1.0, false, false)
-            .expect("roles assigned");
-        let value2 = team2
-            .get_team_value(false, 1.0, false, false)
-            .expect("roles assigned");
-        assert!((value1 - value2).abs() <= 100.0);
+        let value_diff = team_value(&shuffler, &team1) - team_value(&shuffler, &team2);
+        assert!(value_diff.abs() <= 100.0);
     }
 
     #[test]
@@ -5216,78 +4512,21 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_signature_only_built_for_numeric_improvements() {
-        let players: Vec<Player> = (0..11)
-            .map(|index| full_flex_player(format!("Player{index}"), 1_500 + index, index + 1))
-            .collect();
-        let shuffler = configured_mmr_shuffler();
-        let prefixes = [(30.0, 3.0, 1), (40.0, 1.0, 0), (20.0, 10.0, 2)];
-        let expected = Arc::new(Mutex::new(Vec::<String>::new()));
-        let expected_hook = Arc::clone(&expected);
-        let mut hook = move |index: usize, team1: &[&Player], _team2: &[&Player]| {
-            let (score, diff, off) = prefixes.get(index).copied().unwrap_or((50.0, 0.0, 0));
-            if index == 2 {
-                *expected_hook.lock().expect("expected mutex") =
-                    team1.iter().map(|player| player.name.clone()).collect();
-            }
-            Some(PoolScoreOverride {
-                total_score: score,
-                value_diff: diff,
-                total_off_roles: off,
-                signature: None,
-            })
+    fn test_pool_candidates_rank_by_numbers_then_signature() {
+        let signature = |name: &str| PoolSignature(vec![name.to_owned()], Vec::new(), Vec::new());
+        let (early, late) = (signature("a"), signature("z"));
+        let best = (20.0, 10.0, 2);
+        let better = |candidate, name: &PoolSignature, best_name: &PoolSignature| {
+            super::pool_candidate_is_better(candidate, name, best, Some(best_name))
         };
-        let result = shuffler
-            .shuffle_from_pool_with_score_hook(&players, PoolOptions::default(), &mut hook)
-            .expect("hooked pool shuffle succeeds");
-        assert_eq!(shuffler.diagnostics().pool_signatures_built, 2);
-        assert_eq!(
-            team_names(&result.team1),
-            *expected.lock().expect("expected mutex")
-        );
-    }
 
-    #[test]
-    fn test_pool_signature_built_for_exact_numeric_tie() {
-        let players: Vec<Player> = (0..11)
-            .map(|index| full_flex_player(format!("Player{index}"), 1_500 + index, index + 1))
-            .collect();
-        let shuffler = configured_mmr_shuffler();
-        let expected = Arc::new(Mutex::new(Vec::<String>::new()));
-        let expected_hook = Arc::clone(&expected);
-        let mut hook = move |index: usize, team1: &[&Player], _team2: &[&Player]| {
-            if index == 1 {
-                *expected_hook.lock().expect("expected mutex") =
-                    team1.iter().map(|player| player.name.clone()).collect();
-            }
-            Some(if index < 2 {
-                PoolScoreOverride {
-                    total_score: 10.0,
-                    value_diff: 2.0,
-                    total_off_roles: 1,
-                    signature: Some(PoolSignature(
-                        vec![if index == 0 { "z" } else { "a" }.to_owned()],
-                        Vec::new(),
-                        Vec::new(),
-                    )),
-                }
-            } else {
-                PoolScoreOverride {
-                    total_score: 20.0,
-                    value_diff: 0.0,
-                    total_off_roles: 0,
-                    signature: None,
-                }
-            })
-        };
-        let result = shuffler
-            .shuffle_from_pool_with_score_hook(&players, PoolOptions::default(), &mut hook)
-            .expect("hooked pool shuffle succeeds");
-        assert_eq!(shuffler.diagnostics().pool_signatures_built, 2);
-        assert_eq!(
-            team_names(&result.team1),
-            *expected.lock().expect("expected mutex")
-        );
+        assert!(better((10.0, 99.0, 9), &late, &early));
+        assert!(better((20.0, 9.0, 9), &late, &early));
+        assert!(better((20.0, 10.0, 1), &late, &early));
+        assert!(!better((30.0, 0.0, 0), &early, &late));
+        assert!(better(best, &early, &late));
+        assert!(!better(best, &late, &early));
+        assert!(super::pool_candidate_is_better(best, &late, best, None));
     }
 
     #[test]
@@ -5321,11 +4560,7 @@ mod tests {
             ..BalancedShuffler::default()
         };
         let (team1, team2) = shuffler.shuffle(&players).expect("shuffle succeeds");
-        assert_eq!(
-            team1.get_off_role_count().expect("roles assigned")
-                + team2.get_off_role_count().expect("roles assigned"),
-            0
-        );
+        assert_eq!(off_role_count(&team1) + off_role_count(&team2), 0);
     }
 
     #[test]
@@ -5382,10 +4617,8 @@ mod tests {
                 .filter_map(|player| player.discord_id)
                 .collect::<HashSet<_>>()
         };
-        let off_roles = |result: &PoolResult| {
-            result.team1.get_off_role_count().expect("team 1 roles")
-                + result.team2.get_off_role_count().expect("team 2 roles")
-        };
+        let off_roles =
+            |result: &PoolResult| off_role_count(&result.team1) + off_role_count(&result.team2);
 
         assert_eq!(excluded_ids(&previous), HashSet::from([10]));
         assert_eq!(off_roles(&previous), 1);
@@ -5850,7 +5083,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_log_entry_uses_weighted_parity_penalty() {
+    fn test_pool_score_uses_weighted_parity_penalty() {
         let team1 = vec![
             player("RadiantCarry", 2_000, &["1"]),
             player("RadiantMid", 1_500, &["2"]),
@@ -5872,19 +5105,8 @@ mod tests {
             role_matchup_delta_weight: 0.5,
             ..BalancedShuffler::default()
         }
-        .evaluate_pool_matchup(
-            &team1,
-            &team2,
-            0.0,
-            0.0,
-            &[],
-            0.0,
-            0.0,
-            1,
-            no_rating_constraints(),
-        )
+        .evaluate_pool_matchup(&team1, &team2, 0.0, 0.0, 0.0, 1, no_rating_constraints())
         .expect("matchup evaluates");
-        approx(matchup.log_entry.parity_penalty, 350.0);
         approx(matchup.total_score, 920.0);
     }
 
@@ -5921,41 +5143,6 @@ mod tests {
             ),
             300.0
         );
-    }
-
-    #[test]
-    fn test_service_and_shuffler_metrics_helpers_agree() {
-        let (players1, players2) = role_delta_fixture();
-        let roles = Some(default_role_assignment().to_vec());
-        let team1 = Team::new(players1.clone(), roles.clone()).expect("team");
-        let team2 = Team::new(players2.clone(), roles).expect("team");
-        let service =
-            TeamBalancingService::new_with_off_role_value_penalty(false, 1.0, 100.0, 50.0, 1.0);
-        assert_eq!(
-            service
-                .calculate_role_matchup_delta(&team1, &team2, false, false)
-                .expect("roles assigned"),
-            500.0
-        );
-        let matchup = BalancedShuffler {
-            use_glicko: false,
-            off_role_multiplier: 1.0,
-            role_matchup_delta_weight: 1.0,
-            ..BalancedShuffler::default()
-        }
-        .evaluate_pool_matchup(
-            &players1,
-            &players2,
-            0.0,
-            0.0,
-            &[],
-            0.0,
-            0.0,
-            1,
-            no_rating_constraints(),
-        )
-        .expect("matchup evaluates");
-        approx(matchup.log_entry.parity_penalty, 500.0);
     }
 
     #[test]
@@ -6058,17 +5245,7 @@ mod tests {
                 (&result.team1, result.team1_value),
                 (&result.team2, result.team2_value),
             ] {
-                approx(
-                    value,
-                    team.get_team_value_with_off_role_value_penalty(
-                        shuffler.use_glicko,
-                        shuffler.off_role_multiplier,
-                        shuffler.use_openskill,
-                        shuffler.use_jopacoin,
-                        shuffler.off_role_flat_value_penalty,
-                    )
-                    .expect("roles assigned"),
-                );
+                approx(value, team_value(&shuffler, team));
             }
         }
     }
@@ -6395,7 +5572,7 @@ mod tests {
                 ..Player::new(format!("Fixed{index}"))
             })
             .collect();
-        let settings = BalancedShuffler {
+        let settings = || BalancedShuffler {
             off_role_multiplier: 1.0,
             off_role_flat_penalty: 0.0,
             role_matchup_delta_weight: 0.0,
@@ -6405,8 +5582,8 @@ mod tests {
             rating_spread_multiplier: 1e-6,
             ..BalancedShuffler::default()
         };
-        let reference_shuffler = settings.clone();
-        let optimized_shuffler = settings;
+        let reference_shuffler = settings();
+        let optimized_shuffler = settings();
         let reference = reference_shuffler
             .shuffle_branch_bound(
                 &players,
@@ -6810,450 +5987,13 @@ mod tests {
                 ..Player::new(format!("P{index}"))
             })
             .collect();
-        let (team1, team2) = BalancedShuffler {
+        let shuffler = BalancedShuffler {
             use_jopacoin: true,
             ..BalancedShuffler::default()
-        }
-        .shuffle(&players)
-        .expect("jopacoin shuffle");
-        let value1 = team1
-            .get_team_value(true, 0.9, false, true)
-            .expect("roles assigned");
-        let value2 = team2
-            .get_team_value(true, 0.9, false, true)
-            .expect("roles assigned");
-        assert!((value1 - value2).abs() <= 500.0);
-    }
-
-    fn draft_player(name: impl Into<String>, rating: f64) -> Player {
-        Player {
-            glicko_rating: Some(rating),
-            glicko_rd: Some(100.0),
-            preferred_roles: role_list(&["1", "2", "3", "4", "5"]),
-            ..Player::new(name)
-        }
-    }
-
-    fn draft_candidates(count: usize, start: f64, step: f64) -> Vec<Player> {
-        (0..count)
-            .map(|index| draft_player(format!("P{index}"), start + index as f64 * step))
-            .collect()
-    }
-
-    fn draft_captains(first: f64, second: f64) -> (Player, Player) {
-        (draft_player("CaptA", first), draft_player("CaptB", second))
-    }
-
-    #[test]
-    fn test_draft_rating_fallback_preserves_zero_and_defaults_only_none() {
-        let zero = Player {
-            glicko_rating: Some(0.0),
-            ..Player::new("Zero")
         };
-        let missing = Player::new("Missing");
-        assert_eq!(zero.get_value(true, false, false), 0.0);
-        assert_eq!(missing.get_value(true, false, false), 0.0);
-        assert_eq!(missing.glicko_rating.unwrap_or(1500.0), 1500.0);
-    }
-
-    #[test]
-    fn test_draft_score_returns_single_score() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let pool = draft_candidates(8, 1_500.0, 20.0);
-        let score = BalancedShuffler::default()
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("draft pool score");
-        assert!(score.is_finite());
-    }
-
-    #[test]
-    fn test_draft_score_uses_adjusted_value_difference_weight() {
-        let (captain_a, captain_b) = draft_captains(1_100.0, 1_000.0);
-        let pool = draft_candidates(8, 1_000.0, 0.0);
-        let shuffler = BalancedShuffler {
-            off_role_multiplier: 1.0,
-            off_role_flat_value_penalty: 0.0,
-            off_role_flat_penalty: 0.0,
-            role_matchup_delta_weight: 0.0,
-            rd_priority_weight: 0.0,
-            ..BalancedShuffler::default()
-        };
-
-        let score = shuffler
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("draft pool score");
-
-        approx(score, 570.0);
-    }
-
-    #[test]
-    fn test_draft_score_uses_shared_shuffle_role_weights() {
-        let (captain_a, captain_b) = draft_captains(1_800.0, 1_200.0);
-        let pool = draft_candidates(8, 1_300.0, 80.0);
-        let baseline = BalancedShuffler::default()
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("baseline draft pool score");
-        let normal_shuffle_tuning = BalancedShuffler {
-            off_role_flat_penalty: 10_000.0,
-            role_matchup_delta_weight: 2.0,
-            ..BalancedShuffler::default()
-        };
-
-        let tuned = normal_shuffle_tuning
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("draft score with normal-shuffle tuning");
-
-        assert!(tuned > baseline, "{tuned} <= {baseline}");
-    }
-
-    #[test]
-    fn test_draft_score_symmetric_captains_and_pool() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let pool = draft_candidates(8, 1_500.0, 0.0);
-        let score = BalancedShuffler::default()
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("symmetric draft pool score");
-        assert!(score.abs() < 250.0);
-    }
-
-    #[test]
-    fn test_draft_score_evaluates_all_splits() {
-        let (captain_a, captain_b) = draft_captains(1_800.0, 1_200.0);
-        let pool = draft_candidates(8, 1_300.0, 80.0);
-        let score = BalancedShuffler::default()
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("varied draft pool score");
-        assert!(score < 1_000.0);
-    }
-
-    #[test]
-    fn test_draft_score_does_not_materialize_discarded_teams() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let pool = draft_candidates(8, 1_400.0, 30.0);
-        let shuffler = BalancedShuffler::default();
-        let score = shuffler
-            .score_draft_pool(&captain_a, &captain_b, &pool)
-            .expect("score-only draft pool");
-        assert!(score.is_finite());
-        assert_eq!(shuffler.diagnostics().pool_matchups_evaluated, 0);
-    }
-
-    #[test]
-    fn test_draft_select_exactly_8_candidates_returns_all() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(8, 1_400.0, 30.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("eight-candidate draft pool");
-        assert_eq!(result.selected_players.len(), 8);
-        assert!(result.excluded_players.is_empty());
-        assert_eq!(names(&result.selected_players), names(&candidates));
-    }
-
-    #[test]
-    fn test_draft_select_fewer_than_8_raises_pool_error() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(7, 1_400.0, 30.0);
-        assert!(matches!(
-            BalancedShuffler::default().select_draft_pool(
-                &captain_a,
-                &captain_b,
-                &candidates,
-                None,
-                None
-            ),
-            Err(super::ShufflerError::TooFewPoolPlayers {
-                minimum: 8,
-                actual: 7
-            })
-        ));
-    }
-
-    #[test]
-    fn test_draft_select_10_candidates_selects_8_excludes_2() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(10, 1_300.0, 40.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("ten-candidate draft pool");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 2);
-        let mut all_names = names(&result.selected_players);
-        all_names.extend(names(&result.excluded_players));
-        assert_eq!(all_names.len(), 10);
-    }
-
-    #[test]
-    fn test_draft_select_12_candidates_selects_8_excludes_4() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(12, 1_300.0, 30.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("twelve-candidate draft pool");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 4);
-    }
-
-    #[test]
-    fn test_draft_select_pool_score_equals_best_split_for_8() {
-        let (captain_a, captain_b) = draft_captains(1_700.0, 1_400.0);
-        let candidates = draft_candidates(8, 1_300.0, 50.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("eight-candidate score");
-        let expected = shuffler
-            .score_draft_pool(&captain_a, &captain_b, &candidates)
-            .expect("direct score");
-        approx(result.pool_score, expected);
-    }
-
-    #[test]
-    fn test_draft_select_exclusion_penalty_keeps_frequently_excluded() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let candidates = with_discord_ids(draft_candidates(10, 1_500.0, 10.0));
-        let counts = HashMap::from([(id(&candidates[8]), 100.0), (id(&candidates[9]), 100.0)]);
-        let result = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, Some(&counts), None)
-            .expect("exclusion-aware draft pool");
-        let selected = names(&result.selected_players);
-        assert!(selected.contains(&candidates[8].name));
-        assert!(selected.contains(&candidates[9].name));
-    }
-
-    #[test]
-    fn test_draft_select_recent_match_penalty_affects_selection() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let candidates = with_discord_ids(draft_candidates(10, 1_500.0, 0.0));
-        let recent = candidates.iter().map(id).collect();
-        let shuffler = BalancedShuffler::default();
-        let with_recent = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, Some(&recent))
-            .expect("recent-aware draft pool");
-        let without_recent = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("baseline draft pool");
-        assert!(with_recent.pool_score >= without_recent.pool_score);
-    }
-
-    #[test]
-    fn test_draft_select_uses_shared_recent_match_penalty() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let candidates = with_discord_ids(draft_candidates(8, 1_500.0, 0.0));
-        let recent = HashSet::from([id(&candidates[0])]);
-        let shuffler = BalancedShuffler::default();
-        let baseline = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("baseline draft pool");
-        let with_recent = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, Some(&recent))
-            .expect("recent-aware draft pool");
-
-        approx(with_recent.pool_score - baseline.pool_score, 370.0);
-    }
-
-    #[test]
-    fn test_draft_select_result_is_draft_pool_result() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(8, 1_400.0, 30.0);
-        let result: super::DraftPoolResult = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("typed draft pool result");
-        assert!(result.pool_score.is_finite());
-    }
-
-    #[test]
-    fn test_draft_beam_search_quality_12_candidates() {
-        let (captain_a, captain_b) = draft_captains(1_700.0, 1_400.0);
-        let candidates = draft_candidates(12, 1_300.0, 50.0);
-        let shuffler = BalancedShuffler::default();
-        let exhaustive = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("exhaustive draft pool");
-        let beam = shuffler
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("beam draft pool");
-        // Allow up to 200 points of additional lane disparity in the beam approximation.
-        assert!(
-            beam.pool_score - exhaustive.pool_score <= 200.0 * shuffler.role_matchup_delta_weight
-        );
-    }
-
-    #[test]
-    fn test_draft_beam_search_varied_ratings() {
-        let (captain_a, captain_b) = draft_captains(1_800.0, 1_200.0);
-        let candidates = draft_candidates(15, 1_000.0, 100.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("varied beam draft pool");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 7);
-        assert!(result.pool_score < 2_000.0);
-    }
-
-    #[test]
-    fn test_draft_beam_search_respects_exclusion_counts() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let candidates = with_discord_ids(draft_candidates(15, 1_500.0, 10.0));
-        let counts = HashMap::from([
-            (id(&candidates[12]), 100.0),
-            (id(&candidates[13]), 100.0),
-            (id(&candidates[14]), 100.0),
-        ]);
-        let result = BalancedShuffler::default()
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, Some(&counts), None)
-            .expect("exclusion-aware beam draft pool");
-        let selected = names(&result.selected_players);
-        assert!(
-            [12, 13, 14]
-                .iter()
-                .filter(|index| selected.contains(&candidates[**index].name))
-                .count()
-                >= 2
-        );
-    }
-
-    #[test]
-    fn test_draft_beam_15_candidates_bounded_work() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(15, 1_400.0, 30.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("15-player beam");
-        assert_eq!(result.selected_players.len(), 8);
-        assert!(shuffler.diagnostics().draft_pool_scores_evaluated <= 1_000);
-    }
-
-    #[test]
-    fn test_draft_beam_18_candidates_bounded_work() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(18, 1_400.0, 25.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("18-player beam");
-        assert_eq!(result.selected_players.len(), 8);
-        assert!(shuffler.diagnostics().draft_pool_scores_evaluated <= 1_300);
-    }
-
-    #[test]
-    fn test_draft_beam_20_candidates_bounded_work() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(20, 1_400.0, 20.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("20-player beam");
-        assert_eq!(result.selected_players.len(), 8);
-        assert!(shuffler.diagnostics().draft_pool_scores_evaluated <= 1_600);
-    }
-
-    #[test]
-    fn test_draft_beam_24_candidates_bounded_work() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(24, 1_400.0, 15.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("24-player beam");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 16);
-        assert!(shuffler.diagnostics().draft_pool_scores_evaluated <= 2_600);
-    }
-
-    #[test]
-    fn test_draft_select_8_candidates_uses_direct_scoring() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(8, 1_400.0, 30.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("direct route");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(shuffler.diagnostics().draft_pool_scores_evaluated, 0);
-    }
-
-    #[test]
-    fn test_draft_select_12_candidates_uses_exhaustive() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(12, 1_400.0, 30.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("exhaustive route");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 4);
-    }
-
-    #[test]
-    fn test_draft_exhaustive_reuses_team_role_metrics() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(12, 1_400.0, 30.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("metric-cache route");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(shuffler.diagnostics().role_metrics_built, 2 * 495 * 3);
-    }
-
-    #[test]
-    fn test_draft_select_13_candidates_uses_beam() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(13, 1_400.0, 30.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("beam route");
-        assert_eq!(result.selected_players.len(), 8);
-        assert!(shuffler.diagnostics().draft_pool_scores_evaluated > 0);
-    }
-
-    #[test]
-    fn test_draft_select_9_candidates_uses_exhaustive_edge() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_550.0);
-        let candidates = draft_candidates(9, 1_400.0, 30.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool(&captain_a, &captain_b, &candidates, None, None)
-            .expect("nine-player exhaustive edge");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 1);
-    }
-
-    #[test]
-    fn test_draft_beam_identical_ratings() {
-        let (captain_a, captain_b) = draft_captains(1_500.0, 1_500.0);
-        let candidates = draft_candidates(15, 1_500.0, 0.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("identical-rating beam");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 7);
-        assert!(result.pool_score < 200.0);
-    }
-
-    #[test]
-    fn test_draft_beam_with_ties() {
-        let (captain_a, captain_b) = draft_captains(1_600.0, 1_600.0);
-        let candidates = draft_candidates(15, 1_500.0, 1.0);
-        let result = BalancedShuffler::default()
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("tied-rating beam");
-        assert_eq!(result.selected_players.len(), 8);
-        assert_eq!(result.excluded_players.len(), 7);
-        assert!(result.pool_score.is_finite());
-    }
-
-    #[test]
-    fn test_draft_beam_early_exit_with_balanced_pool() {
-        let (captain_a, captain_b) = draft_captains(1_500.0, 1_500.0);
-        let candidates = draft_candidates(15, 1_500.0, 0.0);
-        let shuffler = BalancedShuffler::default();
-        let result = shuffler
-            .select_draft_pool_beam(&captain_a, &captain_b, &candidates, None, None)
-            .expect("early-exit beam");
-        assert!(result.pool_score < 150.0);
-        assert_eq!(shuffler.diagnostics().draft_pool_scores_evaluated, 1);
+        let (team1, team2) = shuffler.shuffle(&players).expect("jopacoin shuffle");
+        let value_diff = team_value(&shuffler, &team1) - team_value(&shuffler, &team2);
+        assert!(value_diff.abs() <= 500.0);
     }
 
     #[test]

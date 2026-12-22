@@ -1624,7 +1624,7 @@ fn phase_two_skips_until_all_ten_fantasy_points_exist() {
     let result = replay
         .update_openskill_ratings_for_match(
             InternalMatchId(9),
-            Some(cama_app::dedicated_lobby_channel::GuildId(GUILD as i64)),
+            Some(cama_domain::guild::GuildId(GUILD as i64)),
         )
         .expect("missing fantasy is a successful no-op");
     assert_eq!(

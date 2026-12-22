@@ -1,8 +1,8 @@
 use std::convert::Infallible;
 
 use cama_db::dig_inventory_repository::{
-    AutoBuyItemOutcome, AutoBuyRequest, BuyInsuranceOutcome, BuyItemOutcome, BuyItemRequest,
-    InventoryItemRecord, QueueItemOutcome, SetTrapOutcome,
+    BuyInsuranceOutcome, BuyItemOutcome, BuyItemRequest, InventoryItemRecord, QueueItemOutcome,
+    SetTrapOutcome,
 };
 
 use super::{DigInventoryPort, DigInventoryService};
@@ -19,13 +19,6 @@ impl DigInventoryPort for ProjectionPort {
         panic!("validation should reject before persistence")
     }
 
-    fn ensure_auto_buy_items_atomic(
-        &self,
-        _request: AutoBuyRequest<'_>,
-    ) -> Result<Vec<AutoBuyItemOutcome>, Self::Error> {
-        panic!("not used by projection tests")
-    }
-
     fn queue_item_type_atomic(
         &self,
         _discord_id: i64,
@@ -33,15 +26,6 @@ impl DigInventoryPort for ProjectionPort {
         _item_type: &str,
     ) -> Result<QueueItemOutcome, Self::Error> {
         panic!("validation should reject before persistence")
-    }
-
-    fn queue_item_id_atomic(
-        &self,
-        _discord_id: i64,
-        _guild_id: Option<i64>,
-        _item_id: i64,
-    ) -> Result<QueueItemOutcome, Self::Error> {
-        panic!("not used by projection tests")
     }
 
     fn inventory_for_tunnel(

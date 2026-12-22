@@ -1,23 +1,20 @@
+use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cama_app::ai_services::Value as AiValue;
-use cama_app::pet::{Clock, SeededPetRandom};
-use cama_app::pet_commands::PetCommandService;
+use cama_app::pet::{PetService, SeededPetRandom};
 use cama_app::pet_flavor::LINE_TOOL_NAME;
-use cama_app::pet_sqlite::SqlitePetCommandService;
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_db::pet_brawl_repository::PetBrawlRepository;
 use cama_db::pet_eating_repository::{EatAdultPetRequest, PetEatingRepository};
 use cama_db::pet_repository::PetRepository;
-use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::pet::{ADULT_AGE_SECONDS, EGG_HATCH_SECONDS, Pet};
 use rusqlite::{Connection, params};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, watch};
 
-use crate::discord_transport::DiscordAllowedMentions;
 use crate::pet_death_delivery::DirectDeathDeliveryGuard;
 
 use super::*;
@@ -127,20 +124,10 @@ fn test_ai_service(provider: Arc<TestAiProvider>) -> Arc<AIService> {
     Arc::new(AIService::new(config, Arc::new(TestAiLoader(provider))))
 }
 
-#[derive(Clone, Copy)]
-struct FixedClock(i64);
-
-impl Clock for FixedClock {
-    fn now(&self) -> i64 {
-        self.0
-    }
-}
-
 #[derive(Default)]
 struct FakeReminders {
     enabled: Mutex<BTreeSet<(i64, i64)>>,
     rearmed: Mutex<Vec<(i64, i64)>>,
-    cancelled: Mutex<Vec<(i64, i64)>>,
 }
 
 impl FakeReminders {
@@ -166,14 +153,6 @@ impl PetSweepReminderPort for FakeReminders {
         self.rearmed
             .lock()
             .expect("rearmed reminders")
-            .push((user_id, guild_id));
-        Ok(())
-    }
-
-    async fn cancel_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        self.cancelled
-            .lock()
-            .expect("cancelled reminders")
             .push((user_id, guild_id));
         Ok(())
     }
@@ -347,10 +326,10 @@ fn add_player(path: &Path, user_id: i64) {
 
 fn adopt_and_resolve(path: &Path, user_id: i64, name: &str, adopted_at: i64, species: &str) -> Pet {
     add_player(path, user_id);
-    let mut service = SqlitePetCommandService::new(
+    let mut service = PetService::new(
         path,
         SeededPetRandom::new(user_id.unsigned_abs()),
-        FixedClock(adopted_at),
+        move || adopted_at,
         20,
     );
     let adopted = service
@@ -492,7 +471,7 @@ async fn stale_brawls_precede_hatch_delivery_and_authored_bytes_are_sent() {
     );
     assert!(descriptions.iter().all(|text| !text.contains("<@")));
     assert!(messages.iter().all(|(_, message)| {
-        message.allowed_mentions == DiscordAllowedMentions::Default
+        message.response.allowed_mentions == InteractionAllowedMentions::Default
             && message.response.attachments.len() == 1
             && message.response.attachments[0].bytes == authored
             && message.response.embeds[0]
@@ -566,13 +545,6 @@ async fn mixed_live_and_foreign_pet_state_fails_closed_before_mutation_or_delive
             .rearmed
             .lock()
             .expect("rearmed reminders")
-            .is_empty()
-    );
-    assert!(
-        reminders
-            .cancelled
-            .lock()
-            .expect("cancelled reminders")
             .is_empty()
     );
 }
@@ -758,9 +730,9 @@ async fn durable_eaten_death_survives_transient_then_forbidden_and_dms_opted_in_
     assert_eq!(pet_announcement_times(database.path(), pet.pet_id).1, None);
     assert!(
         reminders
-            .cancelled
+            .rearmed
             .lock()
-            .expect("cancellations")
+            .expect("rearmed reminders")
             .is_empty()
     );
     assert!(transient.dms().is_empty());
@@ -784,9 +756,9 @@ async fn durable_eaten_death_survives_transient_then_forbidden_and_dms_opted_in_
     );
     assert_eq!(
         reminders
-            .cancelled
+            .rearmed
             .lock()
-            .expect("cancellations")
+            .expect("rearmed reminders")
             .as_slice(),
         &[(pet.discord_id, GUILD)]
     );
@@ -861,9 +833,9 @@ async fn direct_eat_delivery_guard_suppresses_sweep_until_retry() {
     assert_eq!(pet_announcement_times(database.path(), pet.pet_id).1, None);
     assert!(
         reminders
-            .cancelled
+            .rearmed
             .lock()
-            .expect("cancellations")
+            .expect("rearmed reminders")
             .is_empty()
     );
 
@@ -984,9 +956,9 @@ async fn no_channel_death_marks_and_cancels_after_best_effort_native_tombstone_d
     );
     assert_eq!(
         reminders
-            .cancelled
+            .rearmed
             .lock()
-            .expect("cancellations")
+            .expect("rearmed reminders")
             .as_slice(),
         &[(pet.discord_id, GUILD)]
     );
@@ -1263,7 +1235,7 @@ fn production_spec_is_channel_gated_and_uses_exact_public_identity() {
     assert_eq!(enabled.values.pet_hunger_decay_per_day, 23);
     assert_eq!(PET_SWEEP_WORKER_NAME, "pet_sweep");
 
-    let discord = Arc::new(SerenityDiscordTransport::new());
+    let discord = Arc::new(SerenityDiscordTransport::default());
     let reminder_discord: Arc<dyn crate::discord_transport::DiscordTransport> = discord.clone();
     let reminders =
         crate::ReminderRegistrationProvider::new(database.path(), &enabled, reminder_discord);
@@ -1273,12 +1245,12 @@ fn production_spec_is_channel_gated_and_uses_exact_public_identity() {
             &disabled,
             Arc::clone(&discord),
             reminders.hooks(),
+            None,
         )
         .is_none()
     );
-    let spec =
-        pet_sweep_worker_spec_with_ai(database.path(), &enabled, discord, reminders.hooks(), None)
-            .expect("configured pet channel enables worker");
+    let spec = pet_sweep_worker_spec(database.path(), &enabled, discord, reminders.hooks(), None)
+        .expect("configured pet channel enables worker");
     assert_eq!(spec.name, PET_SWEEP_WORKER_NAME);
 }
 

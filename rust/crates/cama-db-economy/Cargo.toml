@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Fixtures shared with downstream crates' tests.
+test-support = ["cama-db-core/test-support"]
+
 [dependencies]
 cama-db-core = { path = "../cama-db-core" }
 cama-domain = { path = "../cama-domain" }
@@ -15,7 +19,8 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-cama-db-match = { path = "../cama-db-match" }
+cama-db-core = { path = "../cama-db-core", features = ["test-support"] }
+cama-db-match = { path = "../cama-db-match", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

@@ -46,7 +46,9 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+cama-app = { path = "../cama-app", features = ["test-support"] }
 cama-app-dig = { path = "../cama-app-dig", features = ["test-support"] }
+cama-db = { path = "../cama-db", features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

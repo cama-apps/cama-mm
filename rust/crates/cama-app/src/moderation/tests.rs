@@ -20,8 +20,6 @@ struct MemoryState {
     watermarks: BTreeMap<i64, i64>,
     next_event_id: i64,
     replace_before_next_close: Option<SaveSuspensionOwned>,
-    contract: ModerationSchemaContract,
-    low_priority: Option<LowPriorityMigrationState>,
 }
 
 #[derive(Clone, Debug)]
@@ -47,13 +45,6 @@ impl MemoryPort {
                 watermarks: BTreeMap::new(),
                 next_event_id: 1,
                 replace_before_next_close: None,
-                contract: complete_contract(),
-                low_priority: Some(LowPriorityMigrationState {
-                    wins_required: 3,
-                    wins_remaining: 2,
-                    start_pending_match_id: None,
-                    reason: Some("legacy".to_owned()),
-                }),
             })),
         }
     }
@@ -80,18 +71,6 @@ impl MemoryPort {
 
 impl ModerationPort for MemoryPort {
     type Error = Infallible;
-
-    fn schema_contract(&self) -> Result<ModerationSchemaContract, Self::Error> {
-        Ok(self.state().contract)
-    }
-
-    fn low_priority_migration_state(
-        &self,
-        _discord_id: i64,
-        _guild_id: Option<i64>,
-    ) -> Result<Option<LowPriorityMigrationState>, Self::Error> {
-        Ok(self.state().low_priority)
-    }
 
     fn suspension(
         &self,
@@ -255,101 +234,6 @@ impl ModerationPort for MemoryPort {
             },
         ))
     }
-
-    fn history(
-        &self,
-        guild_id: Option<i64>,
-        discord_id: Option<i64>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<ModerationEvent>, Self::Error> {
-        Ok(self
-            .state()
-            .events
-            .into_iter()
-            .rev()
-            .filter(|event| {
-                event.guild_id == guild_id.unwrap_or(0)
-                    && discord_id.is_none_or(|discord_id| event.discord_id == discord_id)
-            })
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect())
-    }
-
-    fn progress_completed_match(
-        &self,
-        completed: CompletedMatch<'_>,
-    ) -> Result<ProgressMatchOutcome, Self::Error> {
-        let guild_id = completed.guild_id.unwrap_or(0);
-        let mut state = self.state.lock().expect("memory moderation lock");
-        let keys = state
-            .suspensions
-            .iter()
-            .filter_map(|(key, suspension)| {
-                (suspension.guild_id == guild_id
-                    && suspension.active
-                    && suspension.matches_remaining.is_some_and(|value| value > 0)
-                    && completed.pending_match_id > suspension.pending_match_watermark
-                    && (suspension.scope == SuspensionScope::All
-                        || suspension.scope.name() == completed.lobby_kind)
-                    && !(suspension.completion == SuspensionCompletion::Either
-                        && suspension
-                            .expires_at
-                            .is_some_and(|expiry| expiry <= completed.recorded_at)))
-                .then_some(*key)
-            })
-            .collect::<Vec<_>>();
-        let mut progressed_discord_ids = Vec::new();
-        let mut completed_events = Vec::new();
-        for key in keys {
-            let suspension = state.suspensions.get_mut(&key).expect("candidate");
-            let remaining = suspension.matches_remaining.unwrap_or(0) - 1;
-            suspension.matches_remaining = Some(remaining);
-            suspension.revision += 1;
-            suspension.updated_at = completed.recorded_at;
-            let completes = remaining == 0
-                && (matches!(
-                    suspension.completion,
-                    SuspensionCompletion::Matches | SuspensionCompletion::Either
-                ) || (suspension.completion == SuspensionCompletion::Both
-                    && suspension
-                        .expires_at
-                        .is_some_and(|expiry| expiry <= completed.recorded_at)));
-            if completes {
-                suspension.active = false;
-            }
-            let snapshot = suspension.clone();
-            progressed_discord_ids.push(snapshot.discord_id);
-            if completes {
-                completed_events.push(push_event(
-                    &mut state,
-                    EventFields {
-                        guild_id,
-                        discord_id: snapshot.discord_id,
-                        event_type: ModerationEventType::Complete,
-                        source: ModerationSource::System,
-                        actor_id: None,
-                        reason: Some("Suspension requirements completed".to_owned()),
-                        scope: Some(snapshot.scope),
-                        completion: Some(snapshot.completion),
-                        expires_at: snapshot.expires_at,
-                        matches_required: snapshot.matches_required,
-                        matches_remaining: Some(0),
-                        pending_match_watermark: Some(snapshot.pending_match_watermark),
-                        wins_required: None,
-                        wins_remaining: None,
-                        match_id: Some(completed.match_id),
-                        now: completed.recorded_at,
-                    },
-                ));
-            }
-        }
-        Ok(ProgressMatchOutcome {
-            progressed_discord_ids,
-            completed_events,
-        })
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -370,6 +254,27 @@ struct EventFields {
     wins_remaining: Option<i64>,
     match_id: Option<i64>,
     now: i64,
+}
+
+impl ModerationService<MemoryPort> {
+    /// The most recent audit events first.
+    fn history(
+        &self,
+        guild_id: Option<i64>,
+        discord_id: Option<i64>,
+    ) -> Result<Vec<ModerationEvent>, Infallible> {
+        Ok(self
+            .port
+            .state()
+            .events
+            .into_iter()
+            .rev()
+            .filter(|event| {
+                event.guild_id == guild_id.unwrap_or(0)
+                    && discord_id.is_none_or(|discord_id| event.discord_id == discord_id)
+            })
+            .collect())
+    }
 }
 
 fn push_event(state: &mut MemoryState, fields: EventFields) -> ModerationEvent {
@@ -451,42 +356,6 @@ fn replace_direct(state: &mut MemoryState, replacement: SaveSuspensionOwned) {
     );
 }
 
-fn complete_contract() -> ModerationSchemaContract {
-    ModerationSchemaContract {
-        has_lobby_suspensions: true,
-        has_moderation_events: true,
-        matches_has_lobby_kind: true,
-        suspension_columns: [
-            "scope",
-            "completion",
-            "expires_at",
-            "matches_required",
-            "matches_remaining",
-            "pending_match_watermark",
-            "revision",
-            "active",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        event_columns: [
-            "matches_remaining",
-            "wins_required",
-            "wins_remaining",
-            "match_id",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
-        low_priority_columns: ["wins_required", "start_pending_match_id"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        append_only_update_trigger: true,
-        append_only_delete_trigger: true,
-    }
-}
-
 fn service() -> ModerationService<MemoryPort> {
     ModerationService::new(MemoryPort::new())
 }
@@ -515,20 +384,6 @@ fn assert_duration(text: &str, seconds: i64) {
 
 fn assert_invalid_duration(text: &str) {
     assert!(parse_duration_seconds(text).is_err());
-}
-
-#[test]
-fn test_low_priority_rebuild_preserves_legacy_progress() {
-    let service = service();
-    let state = service
-        .port()
-        .low_priority_migration_state(101, Some(77))
-        .expect("read")
-        .expect("legacy row");
-    assert_eq!(state.wins_required, 3);
-    assert_eq!(state.wins_remaining, 2);
-    assert_eq!(state.start_pending_match_id, None);
-    assert_eq!(state.reason.as_deref(), Some("legacy"));
 }
 
 #[test]
@@ -681,68 +536,17 @@ fn test_match_suspension_captures_watermark_and_filters_scope() {
     request.matches = Some(1);
     let created = service.create_suspension(request).expect("create");
     assert_eq!(created.pending_match_watermark, 40);
-    service
-        .port()
-        .progress_completed_match(CompletedMatch {
-            guild_id: Some(GUILD),
-            pending_match_id: 40,
-            lobby_kind: "open",
-            match_id: 1,
-            recorded_at: NOW,
-        })
-        .expect("grandfathered");
-    service
-        .port()
-        .progress_completed_match(CompletedMatch {
-            guild_id: Some(GUILD),
-            pending_match_id: 41,
-            lobby_kind: "lowskill",
-            match_id: 2,
-            recorded_at: NOW,
-        })
-        .expect("other scope");
     assert!(
         service
-            .get_active_suspension(102, Some(GUILD), Some(SuspensionScope::Lowskill), NOW)
+            .get_active_suspension(102, Some(GUILD), Some(LobbyKind::LowSkill), NOW)
             .expect("filtered")
             .is_none()
     );
-    let outcome = service
-        .port()
-        .progress_completed_match(CompletedMatch {
-            guild_id: Some(GUILD),
-            pending_match_id: 42,
-            lobby_kind: "open",
-            match_id: 77,
-            recorded_at: NOW,
-        })
-        .expect("progress");
-    assert_eq!(outcome.completed_events[0].match_id, Some(77));
     assert!(
         service
-            .get_active_suspension(102, Some(GUILD), None, NOW)
-            .expect("complete")
-            .is_none()
-    );
-    let retry = service
-        .port()
-        .progress_completed_match(CompletedMatch {
-            guild_id: Some(GUILD),
-            pending_match_id: 42,
-            lobby_kind: "open",
-            match_id: 77,
-            recorded_at: NOW,
-        })
-        .expect("idempotent completed-match retry");
-    assert!(retry.progressed_discord_ids.is_empty());
-    assert_eq!(
-        service
-            .history(Some(GUILD), Some(102))
-            .expect("completion history")
-            .into_iter()
-            .filter(|event| event.event_type == ModerationEventType::Complete)
-            .count(),
-        1
+            .get_active_suspension(102, Some(GUILD), Some(LobbyKind::Open), NOW)
+            .expect("in scope")
+            .is_some()
     );
 }
 
@@ -768,22 +572,6 @@ fn test_either_and_both_completion_semantics() {
             .get_active_suspension(202, Some(GUILD), None, NOW + 300)
             .expect("both")
             .is_some()
-    );
-    service
-        .port()
-        .progress_completed_match(CompletedMatch {
-            guild_id: Some(GUILD),
-            pending_match_id: 1,
-            lobby_kind: "open",
-            match_id: 8,
-            recorded_at: NOW + 300,
-        })
-        .expect("match");
-    assert!(
-        service
-            .get_active_suspension(202, Some(GUILD), None, NOW + 300)
-            .expect("complete")
-            .is_none()
     );
 }
 
@@ -910,7 +698,7 @@ fn test_list_history_kick_and_low_priority_audit_are_guild_scoped() {
             discord_id: 403,
             guild_id: Some(GUILD),
             actor_id: 901,
-            lobby_kind: SuspensionScope::Open,
+            lobby_kind: LobbyKind::Open,
             reason: Some("Removed"),
             source: ModerationSource::Creator,
             now: NOW,
@@ -960,18 +748,12 @@ fn test_list_history_kick_and_low_priority_audit_are_guild_scoped() {
         .expect("complete");
     assert_eq!(
         service
-            .list_active_suspensions(Some(GUILD), None, NOW)
+            .list_active_suspensions(Some(GUILD), NOW)
             .expect("list")
             .iter()
             .map(|state| state.discord_id)
             .collect::<Vec<_>>(),
         vec![401]
-    );
-    assert!(
-        service
-            .list_active_suspensions(Some(GUILD), Some(SuspensionScope::Open), NOW)
-            .expect("filtered")
-            .is_empty()
     );
     let ids = service
         .history(Some(GUILD), None)
@@ -984,24 +766,4 @@ fn test_list_history_kick_and_low_priority_audit_are_guild_scoped() {
     assert_eq!(lowprio[0].event_type, ModerationEventType::LowprioComplete);
     assert_eq!(lowprio[0].wins_remaining, Some(0));
     assert_eq!(lowprio[0].match_id, Some(77));
-}
-
-#[test]
-fn test_moderation_events_are_append_only() {
-    let service = service();
-    let event = service
-        .record_kick(RecordKick {
-            discord_id: 501,
-            guild_id: Some(GUILD),
-            actor_id: 900,
-            lobby_kind: SuspensionScope::Open,
-            reason: None,
-            source: ModerationSource::Admin,
-            now: NOW,
-        })
-        .expect("kick");
-    let detached = service.history(Some(GUILD), Some(501)).expect("history");
-    assert_eq!(detached[0], event);
-    assert!(service.port().state().contract.append_only_update_trigger);
-    assert!(service.port().state().contract.append_only_delete_trigger);
 }

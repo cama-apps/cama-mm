@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::replies::{followup, respond};
 use async_trait::async_trait;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::pairings_repository::{Pairing, PairingsRepository};
@@ -236,26 +237,6 @@ fn matchup_embed(
         "Never played against each other".to_owned()
     };
     embed.field("As Opponents", opponents, false)
-}
-
-async fn respond(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .respond(response)
-        .await
-        .map_err(|error| InteractionHandlerError::from(error.to_string()))
-}
-
-async fn followup(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| InteractionHandlerError::from(error.to_string()))
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

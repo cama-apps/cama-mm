@@ -1,9 +1,9 @@
 use super::*;
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordChannelName, DiscordEmoji, DiscordGuildMemberSnapshot,
-    DiscordMessageReceipt, DiscordMessageSnapshot,
+    DiscordChannelName, DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt,
+    DiscordMessageSnapshot,
 };
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -311,8 +311,6 @@ impl Fixture {
     fn new() -> Self {
         let file = NamedTempFile::new().unwrap();
         crate::test_support::initialize_test_database(file.path()).unwrap();
-        let mut container = ServiceContainer::new(file.path(), ServiceContainerOptions::default());
-        container.initialize();
         let app = ApplicationConfig::from_lookup(|key| match key {
             "DISCORD_BOT_TOKEN" => Some("test-token".into()),
             "ADMIN_USER_IDS" => Some("99".into()),
@@ -331,7 +329,7 @@ impl Fixture {
             config,
             &app,
             transport.clone(),
-            container.components().unwrap().vanity_tax_service.clone(),
+            Arc::new(VanityTaxService::new(file.path(), DEFAULT_VANITY_TAX_RATE)),
             None,
         )
         .unwrap();
@@ -375,10 +373,10 @@ impl Fixture {
                 }
             });
             self.repo()
-                .enroll(42, id, id, "Untrusted database display", &seeds, now())
+                .enroll(42, id, id, "Untrusted database display", &seeds, unix_now())
                 .unwrap();
-            self.repo().queue_join(42, id, now() + id).unwrap();
-            self.repo().ready(42, id, format, now()).unwrap();
+            self.repo().queue_join(42, id, unix_now() + id).unwrap();
+            self.repo().ready(42, id, format, unix_now()).unwrap();
         }
     }
     fn responder(&self) -> Arc<Responder> {
@@ -510,7 +508,7 @@ async fn restarted_provider_recovers_panel_and_refreshes_expired_readiness_and_n
         .unwrap()
         .execute(
             "UPDATE deadlock_queue SET ready_until=?1 WHERE guild_id=42",
-            [now() - 1],
+            [unix_now() - 1],
         )
         .unwrap();
     f.transport
@@ -857,9 +855,9 @@ async fn queue_database_read_occurs_after_defer_and_names_fail_closed() {
                 provenance: None,
                 source_at: None,
             });
-        repo.enroll(42, 123456789, 123456789, "<@123456789>", &seeds, now())
+        repo.enroll(42, 123456789, 123456789, "<@123456789>", &seeds, unix_now())
             .unwrap();
-        repo.queue_join(42, 123456789, now()).unwrap();
+        repo.queue_join(42, 123456789, unix_now()).unwrap();
     }));
     f.provider
         .handler
@@ -1237,7 +1235,8 @@ async fn ambiguous_publication_recovers_without_duplicate_match_messages_or_wage
             .lock()
             .unwrap()
             .iter()
-            .all(|(_, message)| message.allowed_mentions == DiscordAllowedMentions::None)
+            .all(|(_, message)| message.response.allowed_mentions
+                == InteractionAllowedMentions::None)
     );
     let connection = cama_db::open_runtime_connection(f.file.path()).unwrap();
     assert_eq!(

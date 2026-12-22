@@ -25,6 +25,15 @@ fn request(
     }
 }
 
+/// A renderer without a component pack, so every layer is drawn in code.
+fn procedural() -> HybridPetRenderer {
+    HybridPetRenderer::new("no-component-pack")
+}
+
+fn render_pet_card(request: &PetRenderRequest<'_>) -> RasterImage {
+    procedural().render(request)
+}
+
 fn assert_valid_card(image: &RasterImage) {
     let info = inspect_png(&image.encode_png()).expect("renderer must emit a valid PNG");
     assert_eq!((info.width, info.height), (CARD_WIDTH, CARD_HEIGHT));
@@ -325,7 +334,7 @@ mod test_pet_asset_loader {
 
     #[test]
     fn test_get_pet_card_procedural_fallback_filename() {
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
         let file = loader.get_pet_card(&request("common_cama", PetStage::Adult, PetMood::Happy, 3));
         assert_eq!(file.filename, "pet_common_cama_adult_happy.png");
         assert_valid_card(&decode_card_png(file.bytes()));
@@ -333,7 +342,7 @@ mod test_pet_asset_loader {
 
     #[test]
     fn test_get_pet_card_returns_fresh_file_objects() {
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
         let request = request("rama", PetStage::Baby, PetMood::Content, 9);
         let mut first = loader.get_pet_card(&request);
         let second = loader.get_pet_card(&request);
@@ -351,7 +360,7 @@ mod test_pet_asset_loader {
         let renderer = CountingRenderer {
             calls: Rc::clone(&calls),
         };
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, renderer);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), renderer);
         let request = PetRenderRequest {
             evolution: Some(EvolutionVisual {
                 calling: PetCalling::Prospector,
@@ -369,16 +378,24 @@ mod test_pet_asset_loader {
 
     #[test]
     fn test_get_egg_card_procedural_fallback() {
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
         let file = loader.get_egg_card(4);
         assert_eq!(file.filename, "pet_egg.png");
         assert_valid_card(&decode_card_png(file.bytes()));
     }
 
+    fn authored_png(image: RasterImage) -> AuthoredAsset {
+        AuthoredAsset {
+            bytes: image.encode_png(),
+            decoded: Some(image),
+            extension: "png".to_owned(),
+        }
+    }
+
     #[test]
     fn test_get_tombstone_card_procedural_fallback() {
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
-        let file = loader.get_tombstone_card("Fluffy", 4);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
+        let file = loader.get_tombstone_card("Fluffy");
         assert_eq!(file.filename, "pet_tombstone.png");
         assert_valid_card(&decode_card_png(file.bytes()));
     }
@@ -388,18 +405,18 @@ mod test_pet_asset_loader {
         let assets = MemoryAssets::default();
         assets.insert(
             "tombstone",
-            AuthoredAsset::png(RasterImage::solid_card(Rgba(150, 150, 160, 255))),
+            authored_png(RasterImage::solid_card(Rgba(150, 150, 160, 255))),
         );
-        let mut loader = PetAssetLoader::new(assets, ProceduralPetRenderer);
-        let alpha = loader.get_tombstone_card("Alpha", 1);
-        let beta = loader.get_tombstone_card("Beta", 2);
+        let mut loader = PetAssetLoader::new(assets, procedural());
+        let alpha = loader.get_tombstone_card("Alpha");
+        let beta = loader.get_tombstone_card("Beta");
         assert_ne!(alpha.bytes(), beta.bytes());
         assert_eq!(alpha.filename, "pet_tombstone.png");
     }
 
     #[test]
     fn test_get_versus_card_composes_two_renders() {
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
         let left = request("common_cama", PetStage::Adult, PetMood::Happy, 3);
         let mut right = request("rama", PetStage::Baby, PetMood::Happy, 7);
         right.accessory = Some("red_bow");
@@ -411,8 +428,8 @@ mod test_pet_asset_loader {
 
     #[test]
     fn test_get_altar_card_falls_back_to_tombstone() {
-        let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
-        let file = loader.get_altar_card("Fluffy", 4);
+        let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
+        let file = loader.get_altar_card("Fluffy");
         assert_eq!(file.filename, "pet_tombstone.png");
     }
 
@@ -421,10 +438,10 @@ mod test_pet_asset_loader {
         let assets = MemoryAssets::default();
         assets.insert(
             "altar",
-            AuthoredAsset::png(RasterImage::solid_card(Rgba(40, 20, 60, 255))),
+            authored_png(RasterImage::solid_card(Rgba(40, 20, 60, 255))),
         );
-        let mut loader = PetAssetLoader::new(assets, ProceduralPetRenderer);
-        let file = loader.get_altar_card("Fluffy", 4);
+        let mut loader = PetAssetLoader::new(assets, procedural());
+        let file = loader.get_altar_card("Fluffy");
         assert_eq!(file.filename, "pet_altar.png");
         assert_eq!(
             decode_card_png(file.bytes()).pixel(0, 0),
@@ -435,13 +452,13 @@ mod test_pet_asset_loader {
     #[test]
     fn test_get_versus_card_prefers_authored_overlay() {
         let assets = MemoryAssets::default();
-        let mut loader = PetAssetLoader::new(assets.clone(), ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(assets.clone(), procedural());
         let left = request("common_cama", PetStage::Adult, PetMood::Happy, 3);
         let right = request("rama", PetStage::Baby, PetMood::Happy, 7);
         let baseline = loader.get_versus_card(&left, &right);
         assets.insert(
             "versus_overlay",
-            AuthoredAsset::png(RasterImage::new(
+            authored_png(RasterImage::new(
                 VERSUS_WIDTH,
                 CARD_HEIGHT,
                 Rgba(255, 0, 0, 255),
@@ -476,9 +493,9 @@ mod test_pet_asset_loader {
                 extension: "gif".to_owned(),
             },
         );
-        let mut direct_loader = PetAssetLoader::new(direct_assets, ProceduralPetRenderer);
+        let mut direct_loader = PetAssetLoader::new(direct_assets, procedural());
         let egg = direct_loader.get_egg_card(4);
-        let altar = direct_loader.get_altar_card("Fluffy", 4);
+        let altar = direct_loader.get_altar_card("Fluffy");
         assert_eq!(egg.filename, "pet_egg.gif");
         assert_eq!(egg.bytes(), animated);
         assert_eq!(altar.filename, "pet_altar.gif");
@@ -493,8 +510,8 @@ mod test_pet_asset_loader {
                 extension: "gif".to_owned(),
             },
         );
-        let mut tombstone_loader = PetAssetLoader::new(tombstone_assets, ProceduralPetRenderer);
-        let tombstone = tombstone_loader.get_tombstone_card("Fluffy", 4);
+        let mut tombstone_loader = PetAssetLoader::new(tombstone_assets, procedural());
+        let tombstone = tombstone_loader.get_tombstone_card("Fluffy");
         let engraved = decode_png_raster(tombstone.bytes()).expect("engraved GIF first frame PNG");
         assert_eq!(tombstone.filename, "pet_tombstone.gif");
         assert_eq!(engraved.pixel(0, 0), Some(Rgba(255, 0, 0, 255)));
@@ -507,12 +524,12 @@ mod test_pet_asset_loader {
         let assets = MemoryAssets::default();
         let mut left = RasterImage::new(2, 1, Rgba(0, 0, 0, 255));
         left.pixels[4..8].copy_from_slice(&[255, 255, 255, 255]);
-        assets.insert("common_cama_adult_happy", AuthoredAsset::png(left));
+        assets.insert("common_cama_adult_happy", authored_png(left));
         assets.insert(
             "rama_baby_happy",
-            AuthoredAsset::png(RasterImage::solid_card(Rgba(20, 30, 40, 255))),
+            authored_png(RasterImage::solid_card(Rgba(20, 30, 40, 255))),
         );
-        let mut loader = PetAssetLoader::new(assets, ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(assets, procedural());
         let file = loader.get_versus_card(
             &request("common_cama", PetStage::Adult, PetMood::Happy, 3),
             &request("rama", PetStage::Baby, PetMood::Happy, 7),
@@ -533,8 +550,8 @@ mod test_pet_asset_loader {
         let assets = MemoryAssets::default();
         let mut overlay = RasterImage::new(2, 1, Rgba(0, 0, 0, 255));
         overlay.pixels[4..8].copy_from_slice(&[255, 255, 255, 255]);
-        assets.insert("versus_overlay", AuthoredAsset::png(overlay));
-        let mut loader = PetAssetLoader::new(assets, ProceduralPetRenderer);
+        assets.insert("versus_overlay", authored_png(overlay));
+        let mut loader = PetAssetLoader::new(assets, procedural());
         let file = loader.get_versus_card(
             &request("common_cama", PetStage::Adult, PetMood::Happy, 3),
             &request("rama", PetStage::Baby, PetMood::Happy, 7),
@@ -630,8 +647,8 @@ mod test_filesystem_pet_assets {
 
         let raw_tombstone = assets.load("tombstone").expect("authored tombstone");
         let raw_bytes = raw_tombstone.bytes.clone();
-        let mut loader = PetAssetLoader::new(assets, ProceduralPetRenderer);
-        let engraved = loader.get_tombstone_card("Blep", 7);
+        let mut loader = PetAssetLoader::new(assets, procedural());
+        let engraved = loader.get_tombstone_card("Blep");
         assert_eq!(engraved.filename, "pet_tombstone.png");
         assert_ne!(engraved.bytes(), raw_bytes);
         assert_eq!(
@@ -647,13 +664,13 @@ mod test_filesystem_pet_assets {
         let assets = FilesystemPetAssets::new(&pets);
         let expected_egg = std::fs::read(pets.join("egg.png")).expect("authored egg bytes");
         let expected_altar = std::fs::read(pets.join("altar.png")).expect("authored altar bytes");
-        let mut loader = PetAssetLoader::new(assets, ProceduralPetRenderer);
+        let mut loader = PetAssetLoader::new(assets, procedural());
 
         let egg = loader.get_egg_card(17);
         assert_eq!(egg.filename, "pet_egg.png");
         assert_eq!(egg.bytes(), expected_egg);
 
-        let altar = loader.get_altar_card("Blep", 17);
+        let altar = loader.get_altar_card("Blep");
         assert_eq!(altar.filename, "pet_altar.png");
         assert_eq!(altar.bytes(), expected_altar);
     }
@@ -1236,23 +1253,6 @@ mod hybrid_component_pack {
     }
 
     #[test]
-    fn test_manifest_token_tracks_component_set() {
-        let directory = tempfile::tempdir().expect("temporary components");
-        let mut renderer = HybridPetRenderer::new(directory.path());
-        let empty = renderer.manifest_token();
-        write_component(
-            directory.path(),
-            "adult",
-            "face",
-            "any_happy_01",
-            (224, 40, 288, 88),
-            MAGENTA,
-        );
-        renderer.clear_caches();
-        assert_ne!(renderer.manifest_token(), empty);
-    }
-
-    #[test]
     fn test_unreadable_component_falls_back_to_procedural() {
         let directory = tempfile::tempdir().expect("temporary components");
         let face = directory.path().join("adult/face/any_happy_01.png");
@@ -1502,9 +1502,9 @@ fn byte_cache_stays_inside_its_budget() {
     // Several cache keys include a pet's name, so the key space is unbounded in
     // a long-lived worker: without a cap the loader grows by roughly a megabyte
     // per distinct name for the life of the process.
-    let mut loader = PetAssetLoader::new(NoAuthoredPetAssets, ProceduralPetRenderer);
+    let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
     for index in 0..400 {
-        loader.get_tombstone_card(&format!("Departed {index}"), index);
+        loader.get_tombstone_card(&format!("Departed {index}"));
         assert!(
             loader.byte_cache_size <= PET_BYTE_CACHE_BUDGET,
             "cache grew to {} bytes at entry {index}",

@@ -8,6 +8,10 @@ license.workspace = true
 [lib]
 path = "../cama-db/src/lib.rs"
 
+[features]
+# Fixtures shared with downstream crates' tests.
+test-support = ["cama-domain/test-support"]
+
 [dependencies]
 cama-domain = { path = "../cama-domain" }
 chrono.workspace = true
@@ -17,8 +21,8 @@ serde_json = { version = "1.0.151", features = ["raw_value"] }
 thiserror.workspace = true
 
 [dev-dependencies]
-cama-db-match = { path = "../cama-db-match" }
-cama-db-platform = { path = "../cama-db-platform" }
+cama-db-match = { path = "../cama-db-match", features = ["test-support"] }
+cama-db-platform = { path = "../cama-db-platform", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

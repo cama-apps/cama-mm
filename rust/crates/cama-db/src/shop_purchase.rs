@@ -1,3 +1,5 @@
+use crate::balances;
+use crate::ledger::{self, LedgerContext};
 use rusqlite::{Transaction, params};
 
 /// Debit a funded shop purchase and attribute its ledger entry inside the
@@ -10,11 +12,9 @@ pub fn try_spend(
     source: &str,
     reason: &str,
 ) -> rusqlite::Result<bool> {
-    transaction.execute(
-        "INSERT OR REPLACE INTO economy_ledger_context(id,source,actor_id,reason)
-         VALUES(1,?1,?2,?3)",
-        params![source, discord_id, reason],
-    )?;
+    LedgerContext::new(source, reason)
+        .actor(discord_id)
+        .set(transaction)?;
     let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
              lowest_balance_ever=MIN(COALESCE(lowest_balance_ever,COALESCE(jopacoin_balance,0)-?1),
@@ -24,8 +24,8 @@ pub fn try_spend(
         params![cost, discord_id, guild_id],
     )?;
     if changed == 1 {
-        crate::credit_nonprofit(transaction, guild_id, cost)?;
+        balances::credit_nonprofit(transaction, guild_id, cost)?;
     }
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
+    ledger::clear(transaction)?;
     Ok(changed == 1)
 }

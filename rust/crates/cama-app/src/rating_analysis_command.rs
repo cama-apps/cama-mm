@@ -288,31 +288,6 @@ where
         }
     }
 
-    #[must_use]
-    pub const fn match_port(&self) -> &Matches {
-        &self.matches
-    }
-
-    #[must_use]
-    pub const fn player_port(&self) -> &Players {
-        &self.players
-    }
-
-    #[must_use]
-    pub const fn comparison_port(&self) -> Option<&Comparisons> {
-        self.comparisons.as_ref()
-    }
-
-    #[must_use]
-    pub const fn drawing_port(&self) -> &Drawing {
-        &self.drawing
-    }
-
-    #[must_use]
-    pub const fn math_port(&self) -> &Math {
-        &self.math
-    }
-
     /// Produce an ordered Discord delivery plan for one callback invocation.
     pub fn execute(&mut self, input: &RatingAnalysisInput) -> CommandPlan {
         if !input.admin_allowed {

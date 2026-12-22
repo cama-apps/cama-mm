@@ -1,5 +1,6 @@
 //! Load a persisted, match-bound graph. Clicking never contacts Steam or Valve.
 use super::*;
+use crate::replies::respond;
 use cama_app::drawing::draw_win_probability_graph;
 
 fn graph_values(raw: &str, valve_id: i64) -> Option<Vec<f64>> {
@@ -67,7 +68,7 @@ impl EnrichmentHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let matches = self.matches.clone();
-        let image = run_blocking(move || {
+        let image = blocking("enrichment", move || {
             Ok::<_, String>(
                 load_graph(&matches, route.guild_id, route.match_id)?
                     .and_then(|values| draw_win_probability_graph(&values, route.match_id))
@@ -77,7 +78,7 @@ impl EnrichmentHandler {
         .await
         .map_err(InteractionHandlerError::from)?;
         let Some(image) = image else {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message(
                     "The postgame win-probability graph is not available for this match yet.",
@@ -92,7 +93,7 @@ impl EnrichmentHandler {
                 .footer("Valve postgame history · ordered samples, not game-clock timestamps"))
             .attachment(InteractionAttachment::bytes("win-probability.png",image))
             .action_row(match_view_buttons(route.guild_id,route.match_id,route.expires_at,2)))
-            .await.map_err(response_error)
+            .await.map_err(Into::into)
     }
 }
 

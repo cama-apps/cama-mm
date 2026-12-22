@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::dig_assets::{
-    MAX_FILE_SIZE, MediaFormat, PixelMode, boss_ids_missing_asset_slugs, inspect_media,
-};
+use crate::dig_assets::{MAX_FILE_SIZE, MediaFormat, PixelMode, inspect_media};
 
 use super::*;
 
@@ -127,7 +125,7 @@ fn native_layer_boss_and_event_fallbacks_are_real_deterministic_media() {
     assert_eq!(layer.mode, PixelMode::Rgb);
 
     let boss = runtime
-        .boss_art(BossIdentity::Id("grothak"), BossScene::Encounter, "Dirt")
+        .boss_art("grothak", BossScene::Encounter, "Dirt")
         .expect("boss fallback");
     let boss_info = inspect_media(&boss.bytes).expect("boss PNG");
     assert_eq!((boss_info.width, boss_info.height), SCENE_SIZE);
@@ -356,8 +354,7 @@ fn dig_gif_uses_one_shared_palette_and_preserves_exact_timing_and_release_bounda
 }
 
 #[test]
-fn canonical_production_tree_covers_every_boss_slug_and_file_size_contract() {
-    assert!(boss_ids_missing_asset_slugs().is_empty());
+fn production_tree_covers_every_layer_and_pickaxe_within_the_size_limit() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .map(|ancestor| ancestor.join("assets/dig"))

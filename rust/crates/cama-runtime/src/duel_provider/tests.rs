@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -323,7 +322,7 @@ fn provider(path: &Path, discord: Arc<MockDiscord>) -> DuelRegistrationProvider 
 fn provider_with_vanity_tax(
     path: &Path,
     discord: Arc<MockDiscord>,
-    vanity_tax: Arc<PersistentVanityTaxService>,
+    vanity_tax: Arc<VanityTaxService>,
 ) -> DuelRegistrationProvider {
     DuelRegistrationProvider {
         handler: Arc::new(DuelInteractionHandler {
@@ -345,21 +344,8 @@ fn provider_with_vanity_tax(
     }
 }
 
-fn persistent_vanity_tax(path: &Path) -> Arc<PersistentVanityTaxService> {
-    let mut container = ServiceContainer::new(
-        path,
-        ServiceContainerOptions {
-            vanity_tax_rate: 0.10,
-            ..ServiceContainerOptions::default()
-        },
-    );
-    container.initialize();
-    Arc::clone(
-        &container
-            .components()
-            .expect("vanity-tax service components")
-            .vanity_tax_service,
-    )
+fn persistent_vanity_tax(path: &Path) -> Arc<VanityTaxService> {
+    Arc::new(VanityTaxService::new(path, 0.10))
 }
 
 fn registry(provider: &DuelRegistrationProvider) -> Registry {

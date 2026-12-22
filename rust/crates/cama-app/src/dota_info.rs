@@ -105,11 +105,6 @@ impl<S> DotaInfoService<S> {
             ability_choices: Mutex::new(None),
         }
     }
-
-    #[must_use]
-    pub const fn source(&self) -> &S {
-        &self.source
-    }
 }
 
 impl<S: DotaInfoSource> DotaInfoService<S> {

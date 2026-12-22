@@ -1,16 +1,8 @@
-//! Typed manashop buff policy and hostile-loss orchestration.
-//!
-//! This module is transport-neutral. Durable state is delegated to the existing-schema
-//! SQLite adapter, while protection and transfer effects are explicit ports so
-//! failed delivery can release reserved Blood Pact capacity.
-
-use std::collections::BTreeSet;
+//! The buffs each manashop item grants, applied inside its purchase.
 
 use cama_db::manashop_rework_repository::{
-    BuffData, BuffRecord, DarkBargainSettlement, GrantBuffRequest, ManashopBuffGrants,
-    ManashopRepository, ManashopRepositoryError,
+    BuffData, GrantBuffRequest, ManashopPurchaseEffects, ManashopRepositoryError,
 };
-use cama_domain::economy_scaling::DEFAULT_MINIGAME_JC_DELTA_SCALE;
 
 pub const HOURS: i64 = 3_600;
 
@@ -19,7 +11,6 @@ pub enum BuffType {
     Counterspell,
     Reprieve,
     Aegis,
-    FirstAegisToday,
     Overgrowth,
     Sanctuary,
     BloodPact,
@@ -33,7 +24,6 @@ impl BuffType {
             Self::Counterspell => "counterspell",
             Self::Reprieve => "reprieve",
             Self::Aegis => "aegis",
-            Self::FirstAegisToday => "first_aegis_today",
             Self::Overgrowth => "overgrowth",
             Self::Sanctuary => "sanctuary",
             Self::BloodPact => "blood_pact",
@@ -42,52 +32,15 @@ impl BuffType {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostileLossRequest {
-    pub target_id: i64,
-    pub guild_id: i64,
-    pub attempted_loss: i64,
-    pub kind: &'static str,
-    pub actor_id: i64,
-    pub event_key: String,
-    pub destination: &'static str,
-    pub recipient_id: i64,
-    pub clamp_to_balance: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HostileLossSettlement {
-    pub attempted_loss: i64,
-    pub absorbed_amount: i64,
-    pub applied_loss: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct BuffService<R = ManashopRepository> {
-    repository: R,
+pub struct BuffService<'a> {
+    effects: ManashopPurchaseEffects<'a>,
     now: i64,
-    minigame_scale: f64,
 }
 
-impl<R: ManashopBuffGrants> BuffService<R> {
+impl<'a> BuffService<'a> {
     #[must_use]
-    pub fn new(repository: R, now: i64) -> Self {
-        Self {
-            repository,
-            now,
-            minigame_scale: DEFAULT_MINIGAME_JC_DELTA_SCALE,
-        }
-    }
-
-    #[must_use]
-    pub fn with_minigame_scale(mut self, scale: f64) -> Self {
-        self.minigame_scale = scale;
-        self
-    }
-
-    #[must_use]
-    pub const fn repository(&self) -> &R {
-        &self.repository
+    pub const fn new(effects: ManashopPurchaseEffects<'a>, now: i64) -> Self {
+        Self { effects, now }
     }
 
     pub fn grant_counterspell(
@@ -157,7 +110,7 @@ impl<R: ManashopBuffGrants> BuffService<R> {
             charges_remaining: Some(10),
             ..BuffData::default()
         };
-        self.repository.refresh_buff_atomic(GrantBuffRequest {
+        self.effects.refresh_buff(GrantBuffRequest {
             discord_id,
             guild_id: Some(guild_id),
             buff_type: BuffType::Overgrowth.as_str(),
@@ -190,11 +143,8 @@ impl<R: ManashopBuffGrants> BuffService<R> {
         )
     }
 
-    /// Book the debt and credit the principal in one transaction.
-    ///
-    /// A player must never end up owing the bargain without having been paid
-    /// it: the default penalty (-1600 JC plus five bankruptcy games) is charged
-    /// off the debt buff alone.
+    /// A player who can't repay `amount_due` in a week pays 1,600 JC and plays
+    /// five bankruptcy games instead.
     pub fn grant_dark_bargain(
         &self,
         discord_id: i64,
@@ -209,7 +159,7 @@ impl<R: ManashopBuffGrants> BuffService<R> {
             default_penalty_games: Some(5),
             ..BuffData::default()
         };
-        self.repository.grant_dark_bargain_atomic(
+        self.effects.grant_dark_bargain(
             GrantBuffRequest {
                 discord_id,
                 guild_id: Some(guild_id),
@@ -232,7 +182,7 @@ impl<R: ManashopBuffGrants> BuffService<R> {
         target_id: Option<i64>,
         data: Option<&BuffData>,
     ) -> Result<i64, ManashopRepositoryError> {
-        self.repository.grant_buff(GrantBuffRequest {
+        self.effects.grant_buff(GrantBuffRequest {
             discord_id,
             guild_id: Some(guild_id),
             buff_type: buff_type.as_str(),
@@ -241,54 +191,6 @@ impl<R: ManashopBuffGrants> BuffService<R> {
             expires_at: self.now + hours * HOURS,
             data,
         })
-    }
-}
-
-impl BuffService<ManashopRepository> {
-    pub fn active_for(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        buff_type: BuffType,
-    ) -> Result<Vec<BuffRecord>, ManashopRepositoryError> {
-        self.repository
-            .active_for(discord_id, Some(guild_id), buff_type.as_str(), self.now)
-    }
-
-    pub fn blood_pact_skimmer(
-        &self,
-        target_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<BuffRecord>, ManashopRepositoryError> {
-        Ok(self
-            .repository
-            .active_targeted_at(
-                target_id,
-                Some(guild_id),
-                BuffType::BloodPact.as_str(),
-                self.now,
-            )?
-            .into_iter()
-            .next())
-    }
-
-    pub fn blood_pact_targets(
-        &self,
-        target_ids: &[i64],
-        guild_id: i64,
-    ) -> Result<BTreeSet<i64>, ManashopRepositoryError> {
-        self.repository.active_target_ids(
-            target_ids,
-            Some(guild_id),
-            BuffType::BloodPact.as_str(),
-            self.now,
-        )
-    }
-
-    pub fn settle_due_dark_bargains(
-        &self,
-    ) -> Result<Vec<DarkBargainSettlement>, ManashopRepositoryError> {
-        self.repository.settle_due_dark_bargains(self.now)
     }
 }
 

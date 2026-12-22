@@ -1178,7 +1178,7 @@ async fn migrated_sqlite_builds_personal_story_and_preserves_detailed_stats() {
     assert_eq!(wrapped_gamba.series, [0.0, 120.0, 20.0, 140.0]);
     // A profitable year is a Stonks card ending on the curve.
     assert_eq!(wrapped_gamba.layout, WrappedLayout::TwoBeat);
-    assert!(wrapped_gamba.theme.is_popoff_beat());
+    assert!(!wrapped_gamba.theme.is_roast_beat());
     let stonks = wrapped_gamba.beat.as_ref().expect("Stonks copy");
     assert_eq!(stonks.treatment, WrappedPunch::Stonks);
     assert_eq!(stonks.value, "+140 JC");
@@ -2438,7 +2438,6 @@ fn deck_has_two_beat_distinct_cards_for_an_active_player() {
         assert!(!beat.setup.is_empty(), "{beat:?}");
         assert!(!beat.punch.is_empty(), "{beat:?}");
         assert!(!beat.credit.is_empty(), "{beat:?}");
-        assert!(slide.theme.is_roast_beat() || slide.theme.is_popoff_beat());
         render_wrapped_slide(slide).expect("every distinct card renders");
     }
     // The thrown game plots its gold lead from the player's side.
@@ -2922,7 +2921,7 @@ fn record_cards_use_hero_portrait_and_render_and_credit_the_game() {
         "{}",
         cinema.credit
     );
-    assert!(records[0].theme.is_roast_beat() && records[1].theme.is_popoff_beat());
+    assert!(records[0].theme.is_roast_beat() && !records[1].theme.is_roast_beat());
     for (slide, beat) in records.iter().zip(&beats) {
         assert_eq!(slide.layout, WrappedLayout::TwoBeat);
         assert_eq!(slide.art_png.as_deref(), Some(render.as_slice()));
@@ -3154,7 +3153,7 @@ fn recap_badge_names_something_the_deck_showed() {
     let full = league_deck(&Fixture::league(12), &league_names());
     let credits = story_of(&full)
         .into_iter()
-        .filter(|slide| slide.kind == "story_distinct" && slide.theme.is_popoff_beat())
+        .filter(|slide| slide.kind == "story_distinct" && !slide.theme.is_roast_beat())
         .filter_map(|slide| slide.beat.as_ref().map(|beat| beat.credit.clone()))
         .collect::<Vec<_>>();
     let badge = &full.last().unwrap().badge;
@@ -3329,15 +3328,26 @@ fn hero_stories_wear_the_hero_render() {
 /// Game metadata and a warm icon cache for two heroes, Blink Dagger, Tango
 /// and every award icon.
 fn patch_chapter_art() -> (TempDir, ArtSources) {
-    use cama_app::trivia_data::{RawAbility, RawItem};
-
     let directory = tempfile::tempdir().unwrap();
     let dotabase = directory.path().join("dotabase.db");
-    Connection::open(&dotabase)
-        .unwrap()
+    let metadata = Connection::open(&dotabase).unwrap();
+    metadata
         .execute_batch(
             "CREATE TABLE heroes (
                  id INTEGER PRIMARY KEY,name TEXT,color TEXT,localized_name TEXT,roles TEXT
+             );
+             CREATE TABLE talents (ability_id INTEGER);
+             CREATE TABLE abilities (
+                 id INTEGER PRIMARY KEY,name TEXT,localized_name TEXT,hero_id INTEGER,
+                 damage_type TEXT,damage TEXT,cooldown TEXT,lore TEXT,
+                 scepter_upgrades INTEGER,scepter_description TEXT,
+                 shard_upgrades INTEGER,shard_description TEXT,innate INTEGER,
+                 icon TEXT,mana_cost TEXT
+             );
+             CREATE TABLE items (
+                 id INTEGER PRIMARY KEY,localized_name TEXT,cost INTEGER,lore TEXT,
+                 neutral_tier TEXT,icon TEXT,is_neutral_enhancement INTEGER,
+                 ability_special TEXT,cooldown TEXT,json_data TEXT
              );
              INSERT INTO heroes VALUES
                  (1,'npc_dota_hero_antimage','#784094','Anti-Mage','Carry'),
@@ -3356,41 +3366,37 @@ fn patch_chapter_art() -> (TempDir, ArtSources) {
             .map(|(_, icon, _)| (*icon, "Award Item", 3000))
             .filter(|(key, _, _)| !matches!(*key, "blink" | "tango")),
     );
-    let items = items
-        .into_iter()
-        .map(|(key, name, cost)| {
-            std::fs::write(cache.join(format!("items/{key}.png")), &icon).unwrap();
-            RawItem {
-                localized_name: Some(name.to_owned()),
-                cost: Some(cost),
-                icon_path: Some(format!("/panorama/images/items/{key}_png.png")),
-                ..RawItem::default()
-            }
-        })
-        .collect();
-    let abilities = [
+    for (key, name, cost) in items {
+        std::fs::write(cache.join(format!("items/{key}.png")), &icon).unwrap();
+        metadata
+            .execute(
+                "INSERT INTO items(localized_name,cost,icon) VALUES(?1,?2,?3)",
+                params![name, cost, format!("/panorama/images/items/{key}_png.png")],
+            )
+            .unwrap();
+    }
+    for (id, name, hero_id, slug) in [
         (10, "Mana Break", 1, "antimage_mana_break"),
         (11, "Blink", 1, "antimage_blink"),
         (20, "Battle Hunger", 2, "axe_battle_hunger"),
-    ]
-    .into_iter()
-    .map(|(id, name, hero_id, slug)| {
+    ] {
         std::fs::write(cache.join(format!("abilities/{slug}.png")), &icon).unwrap();
-        RawAbility {
-            id,
-            localized_name: Some(name.to_owned()),
-            hero_id: Some(hero_id),
-            icon_path: Some(format!("/panorama/images/spellicons/{slug}_png.png")),
-            ..RawAbility::default()
-        }
-    })
-    .collect();
+        metadata
+            .execute(
+                "INSERT INTO abilities(id,localized_name,hero_id,icon) VALUES(?1,?2,?3,?4)",
+                params![
+                    id,
+                    name,
+                    hero_id,
+                    format!("/panorama/images/spellicons/{slug}_png.png")
+                ],
+            )
+            .unwrap();
+    }
     std::fs::write(cache.join("heroes/antimage.png"), &icon).unwrap();
     let art = ArtSources::for_assets(&repository_assets())
         .with_hero_portraits(cama_app::hero_lookup::HeroLookup::new(&dotabase), cache)
-        .with_icons(cama_app::dota_icon_lookup::DotaIconLookup::from_rows(
-            items, abilities,
-        ));
+        .with_icons(cama_app::dota_icon_lookup::DotaIconLookup::new(&dotabase));
     (directory, art)
 }
 

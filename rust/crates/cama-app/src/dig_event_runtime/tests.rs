@@ -6,7 +6,6 @@ use cama_db::dig_event_runtime::{DigEventActorKey, DigEventRuntimeRepository};
 use cama_db::economy_event_repository::{
     EconomyEventRepository, EventDirection, EventDraft, EventEffects,
 };
-use cama_domain::dig_gear::{GearService, GearSlot};
 use rusqlite::{Connection, params};
 
 use super::*;
@@ -15,12 +14,35 @@ const ACTOR: i64 = 91_001;
 const GUILD: i64 = 42;
 const NOW: i64 = 1_700_000_000;
 
+impl DigEventRuntimeService {
+    /// Resolve an event whose result goes to a test channel.
+    fn resolve_event(
+        &self,
+        request: DigRuntimeEventRequest<'_>,
+    ) -> Result<DigEventRuntimeOutcome, DigEventRuntimeError> {
+        self.resolve_event_with_delivery(
+            request,
+            DigEventDeliveryContext::new(request.discord_id, request.guild_id, 88_001, 88_002),
+        )
+    }
+
+    /// Resolve a Dig action's event whose result goes to a test channel.
+    fn resolve_action_event(
+        &self,
+        request: DigEventActionRequest<'_>,
+    ) -> Result<DigEventRuntimeOutcome, DigEventRuntimeError> {
+        let context =
+            DigEventDeliveryContext::new(request.discord_id, request.guild_id, 88_001, 88_002);
+        self.resolve_action_event_with_delivery(request, context)
+    }
+}
+
 #[test]
 fn persisted_survival_changes_event_outcome_and_replay_keeps_the_result() {
     let fixture = Fixture::new();
     fixture.seed_actor(ACTOR, 100, 10, 0);
     let snapshot = fixture.snapshot();
-    let base_policy = event_policy(&snapshot, false, 1.0);
+    let base_policy = event_policy(&snapshot, false);
     let key = (0..10_000)
         .map(|index| format!("survival-event:{index}"))
         .find(|key| {
@@ -48,7 +70,7 @@ fn persisted_survival_changes_event_outcome_and_replay_keeps_the_result() {
             params![ACTOR, GUILD],
         )
         .unwrap();
-    assert_eq!(event_policy(&fixture.snapshot(), false, 1.0).survival, 20);
+    assert_eq!(event_policy(&fixture.snapshot(), false).survival, 20);
     let runtime = fixture.service();
     let outcome = runtime
         .resolve_event_with_delivery(
@@ -81,7 +103,7 @@ fn event_perk_bonuses_remain_bounded_for_legacy_duplicate_stacks() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let policy = event_policy(&snapshot, true, 1.0);
+    let policy = event_policy(&snapshot, true);
     assert_eq!(policy.risky_success_bonus, 0.25);
     assert_eq!(policy.expedition_reward_bonus, 2.5);
 }
@@ -231,13 +253,13 @@ fn event_service_keeps_live_runtime_config() {
     );
     let service =
         DigEventRuntimeService::sqlite_with_config(fixture.database.path(), config.clone());
-    assert_eq!(service.config().minigame_jc_delta_scale, 0.5);
+    assert_eq!(service.config.minigame_jc_delta_scale, 0.5);
     assert_eq!(
-        service.config().economy_event.normal_annual_rate,
+        service.config.economy_event.normal_annual_rate,
         config.economy_event.normal_annual_rate
     );
     assert_eq!(
-        service.config().economy_event.trigger_hour_local,
+        service.config.economy_event.trigger_hour_local,
         config.economy_event.trigger_hour_local
     );
 }
@@ -251,7 +273,7 @@ fn key_for_outcome(
     for index in 0..10_000 {
         let key = format!("event-test:{event_id}:{choice}:{index}");
         let event_request = request(event_id, choice, &key);
-        let policy = event_policy(snapshot, false, 1.0);
+        let policy = event_policy(snapshot, false);
         let mut entropy = SeededLootEntropy::new(event_seed(event_request, 0));
         let mut rolls = CanonicalEventRolls::default();
         if canonical_event_needs_cruel_echo_roll(event_id, choice, policy) {
@@ -280,7 +302,7 @@ fn event_cave_in_loses_depth_once_and_stops_at_zero() {
     ] {
         let fixture = Fixture::new();
         fixture.seed_actor(ACTOR, 100, depth, 0);
-        let policy = event_policy(&fixture.snapshot(), false, 1.0);
+        let policy = event_policy(&fixture.snapshot(), false);
         let key = (0..10_000)
             .map(|index| format!("event-cave:{depth}:{index}"))
             .find(|key| {
@@ -944,7 +966,7 @@ fn steal_recovery_does_not_double_credit_after_actor_commit_failure() {
         .execute("DROP TRIGGER reject_event_actor", [])
         .expect("remove actor failure");
 
-    let mut config = service.config().clone();
+    let mut config = service.config.clone();
     config.minigame_jc_delta_scale = 2.0;
     let restarted = DigEventRuntimeService::sqlite_with_config(fixture.database.path(), config);
     let recovered = restarted
@@ -974,7 +996,7 @@ fn concurrent_event_choices_only_apply_the_winning_branch() {
         .unwrap();
     let service = DigEventRuntimeService::sqlite_with_config(
         database.path(),
-        fixture.service().config().clone(),
+        fixture.service().config.clone(),
     );
     let start = std::sync::Barrier::new(2);
     let results = std::thread::scope(|scope| {
@@ -1089,7 +1111,7 @@ fn interrupted_event_finishes_the_original_two_grants() {
     let key = key_for_outcome(&fixture.snapshot(), "mapworks_drift", "risky", true);
     let event = request("mapworks_drift", "risky", &key);
     activate_double_reward(&fixture);
-    let mut config = fixture.service().config().clone();
+    let mut config = fixture.service().config.clone();
     config.economy_event.enabled = true;
     let service =
         DigEventRuntimeService::sqlite_with_config(fixture.database.path(), config.clone());
@@ -1226,7 +1248,7 @@ fn discord_event_recovery_finishes_an_accepted_choice_after_its_prompt_expires()
     );
     let restarted = DigEventRuntimeService::sqlite_with_config(
         fixture.database.path(),
-        service.config().clone().with_entropy_secret(82),
+        service.config.clone().with_entropy_secret(82),
     );
     restarted
         .recover_pending_event_effects(GUILD, Some(ACTOR + 1), 10)
@@ -1460,7 +1482,7 @@ fn burn_splash_scales_actor_payout_from_actual_destroyed_jc() {
     let retained = (splash.total_moved - resolution.jc).max(0);
     assert_eq!(reserve(), retained);
 
-    let mut config = service.config().clone();
+    let mut config = service.config.clone();
     config.minigame_jc_delta_scale = 2.0;
     let restarted = DigEventRuntimeService::sqlite_with_config(fixture.database.path(), config);
     let retry = restarted.resolve_event(event_request).expect("burn retry");
@@ -1596,40 +1618,6 @@ fn resolve_event_gear_grant_rolls_back_with_event_log_failure() {
         0
     );
     assert_eq!(fixture.balance(ACTOR), 100);
-}
-
-#[test]
-fn unique_gear_repair_preview_matches_prorated_debit() {
-    let mut service = GearService::fixture();
-    let gear_id = service.store.add_gear(
-        111,
-        0,
-        GearSlot::Weapon,
-        3,
-        Some(4),
-        "event:collapsed_armory",
-        Some("glassbreaker_pick"),
-    );
-    let preview = cama_domain::dig_gear::repair_cost(
-        GearSlot::Weapon,
-        3,
-        Some("glassbreaker_pick"),
-        4,
-        Some(8),
-    );
-    assert_eq!(preview, 5);
-    let result = service.repair_gear(111, 0, gear_id);
-    assert!(result.success);
-    assert_eq!(result.cost, preview);
-    assert_eq!(service.store.balance(111, 0), 5_000 - preview);
-    assert_eq!(
-        service
-            .store
-            .gear_by_id(gear_id)
-            .expect("repaired gear")
-            .durability,
-        8
-    );
 }
 
 #[test]
@@ -1855,6 +1843,50 @@ fn chained_event_is_playable_owned_durable_and_finishes_authored_story() {
 }
 
 #[test]
+fn only_a_desperate_win_starts_a_quest() {
+    for (choice, succeeded, next_step) in [
+        ("safe", true, None),
+        ("risky", true, None),
+        ("desperate", false, None),
+        ("desperate", true, Some(2)),
+    ] {
+        let fixture = Fixture::new();
+        fixture.seed_actor(ACTOR, 100, 25, 0);
+        let key = key_for_outcome(&fixture.snapshot(), "agh_s1", choice, succeeded);
+        let outcome = fixture
+            .service()
+            .resolve_event(request("agh_s1", choice, &key))
+            .expect("quest starter");
+        assert_eq!(outcome.resolution.expect("resolution").succeeded, succeeded);
+        let quest = DigEventRuntimeRepository::new(fixture.database.path())
+            .quest_snapshot(
+                DigEventActorKey {
+                    discord_id: ACTOR,
+                    guild_id: Some(GUILD),
+                },
+                NOW,
+            )
+            .expect("quest state");
+        assert_eq!(quest.active_quest_step, next_step, "{choice}: {succeeded}");
+    }
+}
+
+#[test]
+fn random_chains_never_reach_a_quest_event() {
+    for index in 0..1_000 {
+        let chained = canonical_chain_event(
+            "enchanting_table",
+            50,
+            7,
+            Some(0.0),
+            Some(f64::from(index) / 1_000.0),
+        )
+        .expect("a winning chain roll picks an event");
+        assert_eq!(chained.quest_id, None, "{}", chained.id);
+    }
+}
+
+#[test]
 fn completed_quest_finale_resumes_after_complete_first_failure() {
     let fixture = Fixture::new();
     fixture.seed_actor(ACTOR, 100, 100, 0);
@@ -1905,6 +1937,7 @@ fn completed_quest_finale_resumes_after_complete_first_failure() {
     assert!(!recovered.applied_now);
     let DigEventQuestFinale::JcAndModifier {
         quest_id,
+        gross_jc,
         net_jc,
         modifier,
         ..
@@ -1913,7 +1946,11 @@ fn completed_quest_finale_resumes_after_complete_first_failure() {
         panic!("expected JC quest finale");
     };
     assert_eq!(quest_id, "agh_lost_trial");
-    assert!(net_jc > 0);
+    assert_eq!((gross_jc, net_jc), (75, 49));
+    assert_eq!(
+        fixture.balance(ACTOR),
+        100 + first.resolution.expect("final stage").jc + net_jc
+    );
     assert_eq!(
         modifier.expect("finale modifier").modifier_id,
         "reagent_spill"
@@ -2052,7 +2089,7 @@ fn splash_replay_reuses_victims_debited_before_their_audit_row_was_written() {
                         DROP TRIGGER reject_event_actor;",
         )
         .unwrap();
-    let mut config = service.config().clone();
+    let mut config = service.config.clone();
     config.minigame_jc_delta_scale = 2.0;
     let restarted = DigEventRuntimeService::sqlite_with_config(fixture.database.path(), config);
     assert!(matches!(

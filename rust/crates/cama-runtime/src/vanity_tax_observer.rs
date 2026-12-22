@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cama_app::service_container::{PersistentVanityTaxService, VanityMember};
+use cama_app::vanity_tax_service::{VanityMember, VanityTaxService};
 
 use crate::gateway_events::{
     GatewayEventObserver, GatewayMember, GuildMemberPageSource, ReadyRecoveryContext,
@@ -16,13 +16,13 @@ const OBSERVER_NAME: &str = "vanity-tax-membership";
 
 #[derive(Debug)]
 pub struct VanityTaxGatewayObserver {
-    service: Arc<PersistentVanityTaxService>,
+    service: Arc<VanityTaxService>,
     page_limit: u64,
 }
 
 impl VanityTaxGatewayObserver {
     #[must_use]
-    pub fn new(service: Arc<PersistentVanityTaxService>) -> Self {
+    pub fn new(service: Arc<VanityTaxService>) -> Self {
         Self {
             service,
             page_limit: DISCORD_MEMBER_PAGE_LIMIT,
@@ -30,7 +30,7 @@ impl VanityTaxGatewayObserver {
     }
 
     #[cfg(all(test, feature = "runtime-test-match"))]
-    fn with_page_limit(service: Arc<PersistentVanityTaxService>, page_limit: u64) -> Self {
+    fn with_page_limit(service: Arc<VanityTaxService>, page_limit: u64) -> Self {
         Self {
             service,
             page_limit,
@@ -151,7 +151,7 @@ impl GatewayEventObserver for VanityTaxGatewayObserver {
             let member_count = members.len();
             let service = Arc::clone(&self.service);
             let refresh_result = tokio::task::spawn_blocking(move || {
-                service.refresh_guild_generation(signed_guild_id, &members, generation)
+                service.refresh_guild(signed_guild_id, &members, generation)
             })
             .await;
             match refresh_result {

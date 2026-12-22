@@ -5,25 +5,24 @@
 
 use std::collections::BTreeMap;
 
-use cama_db::pet_brawl_repository::SweepResult;
+use cama_domain::clock::Clock;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::formatting::JOPACOIN_EMOTE;
 use cama_domain::pet::{PET_BRAWL_TURN_SECONDS, Pet, SpeciesTier, get_species};
 use cama_domain::pet_brawl::{
     BrawlRng, Duelist, MAX_ROUNDS, PetBrawl, PetBrawlMove, PetBrawlState, SHELL_BLURB, move_name,
     resolve_round, trait_blurb,
 };
-use cama_domain::service_result::ServiceResult;
 
+use crate::pet::{PET_DEAD, PetRefusal, PetResult};
 use crate::pet_brawl::{
-    AcceptOutcome, ChallengeOutcome, Clock, DecisiveOutcome, DrawOutcome, PetBrawlPort,
-    PetBrawlService, PetEvolutionPort, PetPort, PortResult, ServiceRng, SettleOutcome,
-    SoloTrainingOutcome, WagerInput,
+    AcceptOutcome, ChallengeOutcome, DecisiveOutcome, DrawOutcome, PetBrawlPort, PetBrawlService,
+    PetEvolutionPort, PetPort, ServiceRng, SettleOutcome, SoloTrainingOutcome,
 };
 use crate::pet_commands::withholding_note;
 use crate::python_random::PythonRandom;
 
 pub const SAFE_MOVE: PetBrawlMove = PetBrawlMove::Spit;
-pub const JOPACOIN_EMOTE: &str = "<:jopacoin:954159801049440297>";
 pub const COLOR_BLUE: u32 = 0x0034_98db;
 pub const COLOR_GREEN: u32 = 0x0057_f287;
 pub const COLOR_ORANGE: u32 = 0x00f3_9c12;
@@ -44,13 +43,6 @@ pub struct EmbedModel {
     pub footer: Option<String>,
     pub image_attachment: Option<String>,
     pub color: Option<u32>,
-}
-
-impl EmbedModel {
-    #[must_use]
-    pub fn field(&self, name: &str) -> Option<&EmbedField> {
-        self.fields.iter().find(|field| field.name == name)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,28 +178,6 @@ impl Default for InMemoryDiscord {
     }
 }
 
-impl InMemoryDiscord {
-    #[must_use]
-    pub fn last_message(&self) -> Option<&OutboundMessage> {
-        self.events.iter().rev().find_map(|event| match event {
-            DiscordEvent::Initial(message) | DiscordEvent::FollowupAttempt(message) => {
-                Some(message)
-            }
-            DiscordEvent::Edited { message, .. } => Some(message),
-            DiscordEvent::Deferred { .. } | DiscordEvent::WaitingForSessionLock { .. } => None,
-        })
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn defer_count(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|event| matches!(event, DiscordEvent::Deferred { .. }))
-            .count()
-    }
-}
-
 impl DiscordPort for InMemoryDiscord {
     fn initial_response(&mut self, message: OutboundMessage) {
         self.events.push(DiscordEvent::Initial(message));
@@ -282,42 +252,37 @@ pub trait PetBrawlApplication {
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<SoloTrainingOutcome>;
+    ) -> PetResult<SoloTrainingOutcome>;
     fn challenge(
         &mut self,
         challenger_id: i64,
         recipient_id: i64,
         guild_id: Option<i64>,
         channel_id: i64,
-        wager: WagerInput,
-    ) -> ServiceResult<ChallengeOutcome>;
+        wager: i64,
+    ) -> PetResult<ChallengeOutcome>;
     fn accept(
         &mut self,
         brawl_id: i64,
         guild_id: Option<i64>,
         recipient_id: i64,
-    ) -> ServiceResult<AcceptOutcome>;
-    fn decline(
-        &mut self,
-        brawl_id: i64,
-        guild_id: Option<i64>,
-        recipient_id: i64,
-    ) -> ServiceResult<()>;
+    ) -> PetResult<AcceptOutcome>;
+    fn decline(&mut self, brawl_id: i64, guild_id: Option<i64>, recipient_id: i64)
+    -> PetResult<()>;
     fn withdraw(
         &mut self,
         brawl_id: i64,
         guild_id: Option<i64>,
         challenger_id: i64,
-    ) -> ServiceResult<()>;
-    fn void(&mut self, brawl_id: i64, guild_id: Option<i64>) -> ServiceResult<()>;
+    ) -> PetResult<()>;
+    fn void(&mut self, brawl_id: i64, guild_id: Option<i64>) -> PetResult<()>;
     fn settle(
         &mut self,
         brawl_id: i64,
         guild_id: Option<i64>,
         final_state: &PetBrawlState,
         rounds: i64,
-    ) -> ServiceResult<SettleOutcome>;
-    fn sweep_stale(&mut self) -> PortResult<SweepResult>;
+    ) -> PetResult<SettleOutcome>;
 }
 
 impl<P, B, C, R, E> PetBrawlApplication for PetBrawlService<P, B, C, R, E>
@@ -332,7 +297,7 @@ where
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<SoloTrainingOutcome> {
+    ) -> PetResult<SoloTrainingOutcome> {
         PetBrawlService::train_solo(self, discord_id, guild_id)
     }
 
@@ -342,8 +307,8 @@ where
         recipient_id: i64,
         guild_id: Option<i64>,
         channel_id: i64,
-        wager: WagerInput,
-    ) -> ServiceResult<ChallengeOutcome> {
+        wager: i64,
+    ) -> PetResult<ChallengeOutcome> {
         PetBrawlService::challenge(
             self,
             challenger_id,
@@ -359,7 +324,7 @@ where
         brawl_id: i64,
         guild_id: Option<i64>,
         recipient_id: i64,
-    ) -> ServiceResult<AcceptOutcome> {
+    ) -> PetResult<AcceptOutcome> {
         PetBrawlService::accept(self, brawl_id, guild_id, recipient_id)
     }
 
@@ -368,7 +333,7 @@ where
         brawl_id: i64,
         guild_id: Option<i64>,
         recipient_id: i64,
-    ) -> ServiceResult<()> {
+    ) -> PetResult<()> {
         PetBrawlService::decline(self, brawl_id, guild_id, recipient_id)
     }
 
@@ -377,11 +342,11 @@ where
         brawl_id: i64,
         guild_id: Option<i64>,
         challenger_id: i64,
-    ) -> ServiceResult<()> {
+    ) -> PetResult<()> {
         PetBrawlService::withdraw(self, brawl_id, guild_id, challenger_id)
     }
 
-    fn void(&mut self, brawl_id: i64, guild_id: Option<i64>) -> ServiceResult<()> {
+    fn void(&mut self, brawl_id: i64, guild_id: Option<i64>) -> PetResult<()> {
         PetBrawlService::void(self, brawl_id, guild_id)
     }
 
@@ -391,12 +356,8 @@ where
         guild_id: Option<i64>,
         final_state: &PetBrawlState,
         rounds: i64,
-    ) -> ServiceResult<SettleOutcome> {
+    ) -> PetResult<SettleOutcome> {
         PetBrawlService::settle(self, brawl_id, guild_id, final_state, rounds)
-    }
-
-    fn sweep_stale(&mut self) -> PortResult<SweepResult> {
-        PetBrawlService::sweep_stale(self)
     }
 }
 
@@ -503,61 +464,8 @@ where
         }
     }
 
-    #[must_use]
-    pub const fn service(&self) -> &S {
-        &self.service
-    }
-
     pub const fn service_mut(&mut self) -> &mut S {
         &mut self.service
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn has_session(&self, brawl_id: i64) -> bool {
-        self.sessions.contains_key(&brawl_id)
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn session_state(&self, brawl_id: i64) -> Option<&PetBrawlState> {
-        self.sessions.get(&brawl_id).map(|session| &session.state)
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn session_picks(&self, brawl_id: i64) -> Option<&BTreeMap<&'static str, PetBrawlMove>> {
-        self.sessions.get(&brawl_id).map(|session| &session.picks)
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn session_last_log(&self, brawl_id: i64) -> Option<&[String]> {
-        self.sessions
-            .get(&brawl_id)
-            .map(|session| session.last_log.as_slice())
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn session_full_timeouts(&self, brawl_id: i64) -> Option<u8> {
-        self.sessions
-            .get(&brawl_id)
-            .map(|session| session.consecutive_full_timeouts)
-    }
-
-    #[cfg(test)]
-    pub fn set_session_state(&mut self, brawl_id: i64, state: PetBrawlState) {
-        if let Some(session) = self.sessions.get_mut(&brawl_id) {
-            session.state = state;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn set_session_lock_held(&mut self, brawl_id: i64, held: bool) {
-        if let Some(session) = self.sessions.get_mut(&brawl_id) {
-            session.lock_held = held;
-        }
     }
 
     pub fn train<D: DiscordPort>(&mut self, interaction: &InteractionModel, discord: &mut D) {
@@ -568,7 +476,7 @@ where
             .service
             .train_solo(interaction.user_id, interaction.guild_id)
         {
-            ServiceResult::Success(outcome) => {
+            Ok(outcome) => {
                 let sessions = outcome.sessions_used;
                 let session_word = if sessions == 1 { "session" } else { "sessions" };
                 let mut lines = vec![
@@ -597,8 +505,9 @@ where
                 }
                 let _ignored = discord.followup(OutboundMessage::text(lines.join("\n"), true));
             }
-            ServiceResult::Failure { error, .. } => {
-                let _ignored = discord.followup(OutboundMessage::text(format!("❌ {error}"), true));
+            Err(PetRefusal { message, .. }) => {
+                let _ignored =
+                    discord.followup(OutboundMessage::text(format!("❌ {message}"), true));
             }
         }
     }
@@ -636,11 +545,12 @@ where
             target.id,
             interaction.guild_id,
             interaction.channel_id,
-            WagerInput::Integer(wager.unwrap_or(0)),
+            wager.unwrap_or(0),
         ) {
-            ServiceResult::Success(challenge) => challenge,
-            ServiceResult::Failure { error, .. } => {
-                let _ignored = discord.followup(OutboundMessage::text(format!("❌ {error}"), true));
+            Ok(challenge) => challenge,
+            Err(PetRefusal { message, .. }) => {
+                let _ignored =
+                    discord.followup(OutboundMessage::text(format!("❌ {message}"), true));
                 return None;
             }
         };
@@ -722,7 +632,7 @@ where
             .service
             .accept(challenge.brawl.brawl_id, guild_id, interaction.user_id)
         {
-            ServiceResult::Success(outcome) => {
+            Ok(outcome) => {
                 let handle = BattleHandle {
                     brawl_id: challenge.brawl.brawl_id,
                     message_id: challenge.message_id,
@@ -757,15 +667,16 @@ where
                 );
                 Some(handle)
             }
-            ServiceResult::Failure { error, error_code } => {
+            Err(PetRefusal { message, code }) => {
                 challenge.responded = false;
-                let _ignored = discord.followup(OutboundMessage::text(format!("❌ {error}"), true));
-                if error_code.as_deref() == Some("pet_dead") {
+                let _ignored =
+                    discord.followup(OutboundMessage::text(format!("❌ {message}"), true));
+                if code == PET_DEAD {
                     challenge.responded = true;
                     discord.edit_or_send(
                         challenge.message_id,
                         OutboundMessage {
-                            embed: Some(build_void_embed(&error)),
+                            embed: Some(build_void_embed(&message)),
                             ..OutboundMessage::default()
                         },
                     );
@@ -802,16 +713,17 @@ where
             Some(challenge.brawl.guild_id),
             interaction.user_id,
         ) {
-            ServiceResult::Success(()) => discord.edit_or_send(
+            Ok(()) => discord.edit_or_send(
                 challenge.message_id,
                 OutboundMessage {
                     embed: Some(build_declined_embed(&interaction.display_name)),
                     ..OutboundMessage::default()
                 },
             ),
-            ServiceResult::Failure { error, .. } => {
+            Err(PetRefusal { message, .. }) => {
                 challenge.responded = false;
-                let _ignored = discord.followup(OutboundMessage::text(format!("❌ {error}"), true));
+                let _ignored =
+                    discord.followup(OutboundMessage::text(format!("❌ {message}"), true));
             }
         }
     }
@@ -843,16 +755,17 @@ where
             Some(challenge.brawl.guild_id),
             interaction.user_id,
         ) {
-            ServiceResult::Success(()) => discord.edit_or_send(
+            Ok(()) => discord.edit_or_send(
                 challenge.message_id,
                 OutboundMessage {
                     embed: Some(build_void_embed("The challenger thought better of it.")),
                     ..OutboundMessage::default()
                 },
             ),
-            ServiceResult::Failure { error, .. } => {
+            Err(PetRefusal { message, .. }) => {
                 challenge.responded = false;
-                let _ignored = discord.followup(OutboundMessage::text(format!("❌ {error}"), true));
+                let _ignored =
+                    discord.followup(OutboundMessage::text(format!("❌ {message}"), true));
             }
         }
     }
@@ -1058,7 +971,7 @@ where
             &session.state,
             i64::from(rounds),
         ) {
-            ServiceResult::Success(settlement) => {
+            Ok(settlement) => {
                 let has_art = matches!(settlement, SettleOutcome::Decisive(_));
                 discord.edit_or_send(
                     session.message_id,
@@ -1077,13 +990,13 @@ where
                     },
                 );
             }
-            ServiceResult::Failure { error, .. } => {
+            Err(PetRefusal { message, .. }) => {
                 let _ignored = self.service.void(brawl_id, session.guild_id);
                 discord.edit_or_send(
                     session.message_id,
                     OutboundMessage {
                         embed: Some(build_void_embed(&format!(
-                            "The fight ended but settling it failed: {error}"
+                            "The fight ended but settling it failed: {message}"
                         ))),
                         ..OutboundMessage::default()
                     },
@@ -1091,10 +1004,6 @@ where
             }
         }
         PickOutcome::BattleFinished
-    }
-
-    pub fn sweep(&mut self) {
-        let _ignored = self.service.sweep_stale();
     }
 }
 
@@ -1468,6 +1377,68 @@ mod tests {
     const STRANGER: i64 = 999;
     const PET_CHANNEL: i64 = 777_000;
 
+    impl PetBrawlCommands<FakeService> {
+        fn has_session(&self, brawl_id: i64) -> bool {
+            self.sessions.contains_key(&brawl_id)
+        }
+
+        fn session_state(&self, brawl_id: i64) -> Option<&PetBrawlState> {
+            self.sessions.get(&brawl_id).map(|session| &session.state)
+        }
+
+        fn session_picks(&self, brawl_id: i64) -> Option<&BTreeMap<&'static str, PetBrawlMove>> {
+            self.sessions.get(&brawl_id).map(|session| &session.picks)
+        }
+
+        fn session_last_log(&self, brawl_id: i64) -> Option<&[String]> {
+            self.sessions
+                .get(&brawl_id)
+                .map(|session| session.last_log.as_slice())
+        }
+
+        fn session_full_timeouts(&self, brawl_id: i64) -> Option<u8> {
+            self.sessions
+                .get(&brawl_id)
+                .map(|session| session.consecutive_full_timeouts)
+        }
+
+        fn set_session_state(&mut self, brawl_id: i64, state: PetBrawlState) {
+            if let Some(session) = self.sessions.get_mut(&brawl_id) {
+                session.state = state;
+            }
+        }
+
+        fn set_session_lock_held(&mut self, brawl_id: i64, held: bool) {
+            if let Some(session) = self.sessions.get_mut(&brawl_id) {
+                session.lock_held = held;
+            }
+        }
+    }
+
+    impl InMemoryDiscord {
+        fn defer_count(&self) -> usize {
+            self.events
+                .iter()
+                .filter(|event| matches!(event, DiscordEvent::Deferred { .. }))
+                .count()
+        }
+
+        fn last_message(&self) -> Option<&OutboundMessage> {
+            self.events.iter().rev().find_map(|event| match event {
+                DiscordEvent::Initial(message)
+                | DiscordEvent::FollowupAttempt(message)
+                | DiscordEvent::Edited { message, .. } => Some(message),
+                DiscordEvent::Deferred { .. } | DiscordEvent::WaitingForSessionLock { .. } => None,
+            })
+        }
+    }
+
+    impl EmbedModel {
+        fn field(&self, name: &str) -> Option<&EmbedField> {
+            self.fields.iter().find(|field| field.name == name)
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct FakeService {
         challenger_pet: Pet,
@@ -1477,7 +1448,6 @@ mod tests {
         balances: BTreeMap<i64, i64>,
         settle_failure: bool,
         void_calls: usize,
-        sweep_calls: usize,
     }
 
     impl Default for FakeService {
@@ -1490,7 +1460,6 @@ mod tests {
                 balances: BTreeMap::from([(CHALLENGER, 100), (RECIPIENT, 100)]),
                 settle_failure: false,
                 void_calls: 0,
-                sweep_calls: 0,
             }
         }
     }
@@ -1500,10 +1469,10 @@ mod tests {
             &mut self,
             _discord_id: i64,
             _guild_id: Option<i64>,
-        ) -> ServiceResult<SoloTrainingOutcome> {
+        ) -> PetResult<SoloTrainingOutcome> {
             self.challenger_pet.training_xp = 3;
             self.challenger_pet.solo_training_sessions = 0;
-            ServiceResult::ok(SoloTrainingOutcome {
+            Ok(SoloTrainingOutcome {
                 sessions_used: 3,
                 sessions_available: 0,
                 xp_delta: 3,
@@ -1527,11 +1496,8 @@ mod tests {
             recipient_id: i64,
             _guild_id: Option<i64>,
             channel_id: i64,
-            wager: WagerInput,
-        ) -> ServiceResult<ChallengeOutcome> {
-            let WagerInput::Integer(wager) = wager else {
-                return ServiceResult::fail("invalid wager");
-            };
+            wager: i64,
+        ) -> PetResult<ChallengeOutcome> {
             let fee = if wager == 0 { 0 } else { 1 };
             self.brawl = brawl(wager);
             self.brawl.channel_id = channel_id;
@@ -1540,7 +1506,7 @@ mod tests {
             self.brawl.fee = fee;
             self.status = "pending".to_owned();
             self.balances.insert(challenger_id, 100 - wager - fee);
-            ServiceResult::ok(ChallengeOutcome {
+            Ok(ChallengeOutcome {
                 brawl: self.brawl.clone(),
                 challenger_pet: self.challenger_pet.clone(),
                 recipient_pet: self.recipient_pet.clone(),
@@ -1552,12 +1518,12 @@ mod tests {
             _brawl_id: i64,
             _guild_id: Option<i64>,
             _recipient_id: i64,
-        ) -> ServiceResult<AcceptOutcome> {
+        ) -> PetResult<AcceptOutcome> {
             self.status = "active".to_owned();
             self.brawl.status = "active".to_owned();
             self.brawl.recipient_pet_id = Some(self.recipient_pet.pet_id);
             self.balances.insert(RECIPIENT, 100 - self.brawl.wager);
-            ServiceResult::ok(AcceptOutcome {
+            Ok(AcceptOutcome {
                 brawl: self.brawl.clone(),
                 state: initial_state(
                     pet_duelist(&self.challenger_pet),
@@ -1572,9 +1538,9 @@ mod tests {
             _brawl_id: i64,
             _guild_id: Option<i64>,
             _recipient_id: i64,
-        ) -> ServiceResult<()> {
+        ) -> PetResult<()> {
             self.status = "declined".to_owned();
-            ServiceResult::ok(())
+            Ok(())
         }
 
         fn withdraw(
@@ -1582,16 +1548,16 @@ mod tests {
             brawl_id: i64,
             guild_id: Option<i64>,
             _challenger_id: i64,
-        ) -> ServiceResult<()> {
+        ) -> PetResult<()> {
             self.void(brawl_id, guild_id)
         }
 
-        fn void(&mut self, _brawl_id: i64, _guild_id: Option<i64>) -> ServiceResult<()> {
+        fn void(&mut self, _brawl_id: i64, _guild_id: Option<i64>) -> PetResult<()> {
             self.status = "void".to_owned();
             self.void_calls += 1;
             self.balances.insert(CHALLENGER, 100);
             self.balances.insert(RECIPIENT, 100);
-            ServiceResult::ok(())
+            Ok(())
         }
 
         fn settle(
@@ -1600,15 +1566,15 @@ mod tests {
             _guild_id: Option<i64>,
             final_state: &PetBrawlState,
             _rounds: i64,
-        ) -> ServiceResult<SettleOutcome> {
+        ) -> PetResult<SettleOutcome> {
             if self.settle_failure {
-                return ServiceResult::fail("database unavailable");
+                return Err(PetRefusal::new("database unavailable", "validation_error"));
             }
             self.status = "done".to_owned();
             if final_state.winner == Some(BrawlWinner::Draw) {
                 self.balances.insert(CHALLENGER, 100);
                 self.balances.insert(RECIPIENT, 100);
-                return ServiceResult::ok(SettleOutcome::Draw(DrawOutcome {
+                return Ok(SettleOutcome::Draw(DrawOutcome {
                     duelists: (final_state.a.clone(), final_state.b.clone()),
                     records: BTreeMap::new(),
                     wager: self.brawl.wager,
@@ -1645,7 +1611,7 @@ mod tests {
                     },
                 ),
             ]);
-            ServiceResult::ok(SettleOutcome::Decisive(DecisiveOutcome {
+            Ok(SettleOutcome::Decisive(DecisiveOutcome {
                 winner: winner.clone(),
                 loser: loser.clone(),
                 winner_delta: 10,
@@ -1666,14 +1632,6 @@ mod tests {
                 personality_event_key: None,
                 personality_event: None,
             }))
-        }
-
-        fn sweep_stale(&mut self) -> PortResult<SweepResult> {
-            self.sweep_calls += 1;
-            Ok(SweepResult {
-                expired: 0,
-                voided: 0,
-            })
         }
     }
 
@@ -1852,8 +1810,8 @@ mod tests {
                 .last_message()
                 .is_some_and(|message| message.ephemeral)
         );
-        assert_eq!(app.service().challenger_pet.training_xp, 3);
-        assert_eq!(app.service().challenger_pet.solo_training_sessions, 0);
+        assert_eq!(app.service.challenger_pet.training_xp, 3);
+        assert_eq!(app.service.challenger_pet.solo_training_sessions, 0);
     }
 
     #[test]
@@ -1872,7 +1830,7 @@ mod tests {
             last_embed(&discord).footer.as_deref(),
             Some("No coin at stake — fullness and honor only.")
         );
-        assert_eq!(app.service().status, "pending");
+        assert_eq!(app.service.status, "pending");
         assert_eq!(challenge.brawl.status, "pending");
         let description = &last_embed(&discord).description;
         assert!(description.contains("Owner's"), "{description}");
@@ -1890,7 +1848,7 @@ mod tests {
         assert!(footer.contains("20"));
         assert!(footer.contains("40"));
         assert!(footer.to_lowercase().contains("fee: 1"));
-        assert_eq!(app.service().balances[&CHALLENGER], 79);
+        assert_eq!(app.service.balances[&CHALLENGER], 79);
         assert_eq!(challenge.brawl.wager, 20);
     }
 
@@ -1911,8 +1869,8 @@ mod tests {
         );
 
         assert!(challenge.is_none());
-        assert_eq!(app.service().status, "void");
-        assert_eq!(app.service().balances[&CHALLENGER], 100);
+        assert_eq!(app.service.status, "void");
+        assert_eq!(app.service.balances[&CHALLENGER], 100);
     }
 
     #[test]
@@ -1967,7 +1925,7 @@ mod tests {
 
         assert!(battle.is_none());
         assert!(last_content(&discord).contains("isn't yours"));
-        assert_eq!(app.service().status, "pending");
+        assert_eq!(app.service.status, "pending");
     }
 
     #[test]
@@ -1983,7 +1941,7 @@ mod tests {
             )
             .expect("accept starts battle");
 
-        assert_eq!(app.service().status, "active");
+        assert_eq!(app.service.status, "active");
         assert!(app.has_session(challenge.brawl.brawl_id));
         assert!(matches!(
             discord
@@ -2007,7 +1965,7 @@ mod tests {
             &mut discord,
         );
 
-        assert_eq!(app.service().status, "declined");
+        assert_eq!(app.service.status, "declined");
         assert!(last_embed(&discord).title.contains("declined"));
         let description = &last_embed(&discord).description;
         assert!(
@@ -2045,7 +2003,7 @@ mod tests {
             &mut discord,
         );
 
-        assert_eq!(app.service().status, "void");
+        assert_eq!(app.service.status, "void");
     }
 
     #[test]
@@ -2055,7 +2013,7 @@ mod tests {
 
         app.challenge_timeout(&mut challenge, &mut discord);
 
-        assert_eq!(app.service().status, "void");
+        assert_eq!(app.service.status, "void");
         assert!(last_embed(&discord).title.contains("expired"));
     }
 
@@ -2203,7 +2161,7 @@ mod tests {
             PickOutcome::BattleFinished
         );
 
-        assert_eq!(app.service().status, "void");
+        assert_eq!(app.service.status, "void");
         assert!(!app.has_session(first_view.brawl_id));
     }
 
@@ -2229,7 +2187,7 @@ mod tests {
         );
 
         assert_eq!(outcome, PickOutcome::BattleFinished);
-        assert_eq!(app.service().status, "done");
+        assert_eq!(app.service.status, "done");
         assert!(!app.has_session(view.brawl_id));
         assert!(last_embed(&discord).title.contains("wins the brawl"));
         assert!(last_embed(&discord).description.contains("XP"));
@@ -2297,7 +2255,7 @@ mod tests {
         );
 
         assert_eq!(outcome, PickOutcome::BattleFinished);
-        assert_eq!(app.service().status, "done");
+        assert_eq!(app.service.status, "done");
         assert!(!app.has_session(view.brawl_id));
         assert!(last_embed(&discord).title.to_lowercase().contains("draw"));
         assert!(
@@ -2308,8 +2266,8 @@ mod tests {
                 .to_lowercase()
                 .contains("refunded")
         );
-        assert_eq!(app.service().balances[&CHALLENGER], 100);
-        assert_eq!(app.service().balances[&RECIPIENT], 100);
+        assert_eq!(app.service.balances[&CHALLENGER], 100);
+        assert_eq!(app.service.balances[&RECIPIENT], 100);
     }
 
     #[test]
@@ -2532,7 +2490,7 @@ mod tests {
         let mut state = app.session_state(view.brawl_id).unwrap().clone();
         state.b.hp = 1;
         app.set_session_state(view.brawl_id, state);
-        app.service_mut().settle_failure = true;
+        app.service.settle_failure = true;
 
         let _first = app.pick(
             &mut view,
@@ -2548,11 +2506,11 @@ mod tests {
         );
 
         assert_eq!(outcome, PickOutcome::BattleFinished);
-        assert_eq!(app.service().status, "void");
+        assert_eq!(app.service.status, "void");
         assert_eq!(
             (
-                app.service().balances[&CHALLENGER],
-                app.service().balances[&RECIPIENT]
+                app.service.balances[&CHALLENGER],
+                app.service.balances[&RECIPIENT]
             ),
             (100, 100)
         );
@@ -2561,15 +2519,6 @@ mod tests {
                 .description
                 .contains("database unavailable")
         );
-    }
-
-    #[test]
-    fn test_sweep_loop_calls_brawl_sweep() {
-        let (mut app, _discord) = setup();
-
-        app.sweep();
-
-        assert_eq!(app.service().sweep_calls, 1);
     }
 
     fn decisive(

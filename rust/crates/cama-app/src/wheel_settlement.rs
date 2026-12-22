@@ -13,7 +13,8 @@ use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::{MatchRepository, PlayerRepository, WheelSpinClaim};
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
 use cama_db::golden_wheel_repository::GoldenWheelRepository;
-use cama_db::loan_repository::{LedgerContext, LoanRepository};
+use cama_db::ledger::LedgerContext;
+use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
 use cama_db::match_recording_repository::{
     IncomeAwardReceipt, IncomeAwardRequest, MatchRecordingRepository,
@@ -26,7 +27,7 @@ use cama_db::shop_runtime::{
 use cama_db::wheel_spin_repository::{NewWheelSpin, WheelSpinRepository};
 use cama_domain::discord_content::UNKNOWN_PLAYER;
 use cama_domain::formatting::JOPACOIN_EMOTE;
-use cama_domain::mana::{ManaEffects, mana_day_label_at};
+use cama_domain::mana::{Land, ManaEffects, mana_day_label_at};
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::player::Player;
 use chrono::{DateTime, Utc};
@@ -71,10 +72,10 @@ impl WheelPlayerNameSource for BTreeMap<i64, String> {
     }
 }
 
-/// Schedules the wheel-ready DM once a spin's cooldown is recorded. Called
+/// Rebuilds the wheel-ready DM once a spin's cooldown is recorded. Called
 /// from a blocking worker.
 pub trait WheelReminderPort: Send + Sync {
-    fn schedule_wheel(&self, user_id: i64, guild_id: i64, ready_at: i64) -> Result<(), String>;
+    fn rearm_wheel(&self, user_id: i64, guild_id: i64) -> Result<(), String>;
 }
 
 /// A deployment without reminder delivery.
@@ -82,7 +83,7 @@ pub trait WheelReminderPort: Send + Sync {
 pub struct NoWheelReminders;
 
 impl WheelReminderPort for NoWheelReminders {
-    fn schedule_wheel(&self, _user_id: i64, _guild_id: i64, _ready_at: i64) -> Result<(), String> {
+    fn rearm_wheel(&self, _user_id: i64, _guild_id: i64) -> Result<(), String> {
         Ok(())
     }
 }
@@ -202,27 +203,6 @@ pub fn record_betting_pet_activity(
     );
 }
 
-pub fn active_mana_effects(
-    path: &Path,
-    user_id: i64,
-    guild_id: Option<i64>,
-    now: i64,
-) -> Result<ManaEffects, String> {
-    let Some(row) = ManaRepository::new(path)
-        .get_mana(user_id, guild_id)
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(ManaEffects::default());
-    };
-    if row.assigned_date != wheel_mana_date(now)? || row.consumed_today {
-        return Ok(ManaEffects::default());
-    }
-    let Some(color) = crate::mana_effects_service::color_for_land(&row.current_land) else {
-        return Ok(ManaEffects::default());
-    };
-    Ok(ManaEffects::for_color(Some(color), Some(&row.current_land)))
-}
-
 fn apply_mana_wheel_modifiers(
     wedges: &mut [crate::wheel::WheelWedge],
     effects: &ManaEffects,
@@ -234,7 +214,7 @@ fn apply_mana_wheel_modifiers(
     if kind != WheelKind::Regular {
         return;
     }
-    if effects.color.as_deref() == Some("Green") {
+    if effects.land == Some(Land::Forest) {
         for wedge in wedges.iter_mut() {
             if let WheelValue::Numeric(value) = wedge.value {
                 let adjusted = value
@@ -245,7 +225,7 @@ fn apply_mana_wheel_modifiers(
             }
         }
     }
-    if effects.color.as_deref() == Some("White")
+    if effects.land == Some(Land::Plains)
         && let Some(cap) = effects.plains_max_wheel_win
     {
         for wedge in wedges.iter_mut() {
@@ -258,10 +238,10 @@ fn apply_mana_wheel_modifiers(
         }
     }
     {
-        let replacement = match effects.color.as_deref() {
-            Some("Red") => Some(("ERUPTION", WheelMechanic::Eruption, "#ff4500")),
-            Some("Green") => Some(("GROWTH", WheelMechanic::Overgrowth, "#228b22")),
-            Some("Black") => Some(("DECAY", WheelMechanic::Decay, "#4b0082")),
+        let replacement = match effects.land {
+            Some(Land::Mountain) => Some(("ERUPTION", WheelMechanic::Eruption, "#ff4500")),
+            Some(Land::Forest) => Some(("GROWTH", WheelMechanic::Overgrowth, "#228b22")),
+            Some(Land::Swamp) => Some(("DECAY", WheelMechanic::Decay, "#4b0082")),
             _ => None,
         };
         if let Some((label, mechanic, color)) = replacement
@@ -346,7 +326,6 @@ pub fn credit_wheel_income(
     path: &Path,
     guild_id: i64,
     user_id: i64,
-    _balance_before: i64,
     gross: i64,
     config: &WheelSettlementConfig,
     event_id: &str,
@@ -435,7 +414,7 @@ pub fn apply_wheel_blood_pact_skim(
     {
         return Ok((existing.applied, current));
     }
-    let mana_date = wheel_mana_date(now)?;
+    let mana_date = mana_day_label_at(now);
     // Reserve, protect, transfer, and account the skim in one transaction.
     let skimmed = DigBloodPactRepository::new(path)
         .settle(&DigBloodPactSettlementRequest {
@@ -490,7 +469,7 @@ pub fn apply_hostile_wheel_loss(
         protect_self,
         metadata: json!({"outcome": kind}),
         occurred_at: now,
-        mana_date: wheel_mana_date(now)?,
+        mana_date: mana_day_label_at(now),
     };
     ShopRuntimeRepository::new(path)
         .apply_hostile_losses_once(std::slice::from_ref(&request))
@@ -498,10 +477,6 @@ pub fn apply_hostile_wheel_loss(
         .into_iter()
         .next()
         .ok_or_else(|| "wheel hostile loss returned no settlement".to_owned())?
-}
-
-fn wheel_mana_date(now: i64) -> Result<String, String> {
-    mana_day_label_at(now).ok_or_else(|| "system timestamp is outside chrono's range".to_owned())
 }
 
 /// One victim a wheel outcome charges.
@@ -541,7 +516,7 @@ fn settle_wheel_losses(
     if plan.is_empty() {
         return Ok(SettledWheelLosses::default());
     }
-    let mana_date = wheel_mana_date(now)?;
+    let mana_date = mana_day_label_at(now);
     let requests = plan
         .iter()
         .map(|planned| DbHostileLossRequest {
@@ -719,7 +694,6 @@ pub fn resolve_wheel_value(
     path: &Path,
     guild_id: i64,
     user_id: i64,
-    balance_before: i64,
     landed: &crate::wheel::WheelWedge,
     kind: WheelKind,
     effects: &ManaEffects,
@@ -761,7 +735,6 @@ pub fn resolve_wheel_value(
                     path,
                     guild_id,
                     user_id,
-                    balance_before,
                     adjusted,
                     config,
                     event_id,
@@ -905,7 +878,6 @@ pub fn resolve_wheel_value(
                 path,
                 guild_id,
                 user_id,
-                balance_before,
                 reward,
                 config,
                 event_id,
@@ -933,7 +905,6 @@ pub fn resolve_wheel_value(
                 path,
                 guild_id,
                 user_id,
-                balance_before,
                 reward,
                 config,
                 event_id,
@@ -955,7 +926,6 @@ pub fn resolve_wheel_value(
                 path,
                 guild_id,
                 user_id,
-                balance_before,
                 reward,
                 config,
                 event_id,
@@ -982,7 +952,6 @@ pub fn resolve_wheel_value(
                 path,
                 guild_id,
                 user_id,
-                balance_before,
                 reward,
                 config,
                 event_id,
@@ -1041,7 +1010,6 @@ pub fn resolve_wheel_value(
                 path,
                 guild_id,
                 user_id,
-                balance_before,
                 mechanic,
                 event_id,
                 config,
@@ -1114,7 +1082,6 @@ pub fn resolve_wheel_value(
                     path,
                     guild_id,
                     user_id,
-                    balance_before,
                     reward,
                     config,
                     event_id,
@@ -1137,16 +1104,12 @@ pub fn resolve_wheel_value(
                         user_id,
                         Some(guild_id),
                         previous.result.saturating_abs(),
-                        &LedgerContext {
-                            source: Some("gamba".to_owned()),
-                            actor_id: Some(user_id),
-                            related_type: Some("wheel_spin".to_owned()),
-                            related_id: Some(event_id.to_owned()),
-                            reason: Some("gamba chain reaction loss reserve credit".to_owned()),
-                            metadata: Some(
+                        &LedgerContext::new("gamba", "gamba chain reaction loss reserve credit")
+                            .actor(user_id)
+                            .related("wheel_spin", event_id)
+                            .metadata(
                                 json!({"copied_spin_user_id": previous.discord_id}).to_string(),
                             ),
-                        },
                     )
                     .map_err(|error| error.to_string())?;
                 Ok(WheelResolution::new(
@@ -1324,7 +1287,6 @@ fn resolve_hostile_mechanic(
     path: &Path,
     guild_id: i64,
     user_id: i64,
-    balance_before: i64,
     mechanic: WheelMechanic,
     event_id: &str,
     config: &WheelSettlementConfig,
@@ -1675,7 +1637,6 @@ fn resolve_hostile_mechanic(
             path,
             guild_id,
             user_id,
-            balance_before,
             reward,
             config,
             event_id,
@@ -2037,7 +1998,6 @@ pub struct WheelOutcomeSummary {
     pub direct_loss_settled: bool,
     pub income: Option<IncomeAwardReceipt>,
     pub neon_lightning: Option<(i64, usize)>,
-    pub bonus_spin: bool,
     /// Non-fatal problems the provider should log.
     pub warnings: Vec<String>,
 }
@@ -2173,7 +2133,7 @@ fn finish_wheel_spin(
         tail.now,
     );
     if next.schedule_reminder
-        && let Err(error) = reminders.schedule_wheel(tail.user_id, tail.guild_id, next.next_spin_at)
+        && let Err(error) = reminders.rearm_wheel(tail.user_id, tail.guild_id)
     {
         warnings.push(format!("failed to schedule the wheel reminder: {error}"));
     }
@@ -2245,7 +2205,7 @@ fn settle_landed_wedge(
                 "wedge_label": landed.label,
                 "resolved_value": wheel_value_json(resolved),
                 "next_spin_at": next_spin_at,
-                "mana": settlement.effects.color,
+                "mana": settlement.effects.land.map(Land::color),
                 "mana_insurance_activated": settlement.insurance_activated,
                 "blood_pact_skim": blood_pact_skim,
                 "event_win_multiplier": settlement.event_win_multiplier,
@@ -2272,7 +2232,6 @@ fn settle_landed_wedge(
         direct_loss_settled,
         income,
         neon_lightning,
-        bonus_spin: settlement.bonus_spin,
         warnings,
     })
 }
@@ -2302,7 +2261,6 @@ pub struct ExplodedWheelSpin {
     pub receipt: IncomeAwardReceipt,
     pub blood_pact_skim: i64,
     pub next_spin_at: i64,
-    pub bonus_spin: bool,
     pub warnings: Vec<String>,
 }
 
@@ -2430,7 +2388,9 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
         bankrupt_target_ev: config.wheel_bankrupt_target_ev,
         golden_target_ev: config.wheel_golden_target_ev,
     };
-    let effects = active_mana_effects(path, user_id, Some(guild_id), now)?;
+    let effects = ManaRepository::new(path)
+        .active_effects(user_id, Some(guild_id), now)
+        .map_err(|error| error.to_string())?;
     let mut wedges = if kind == WheelKind::Golden {
         let top_balances = leaderboard
             .iter()
@@ -2495,7 +2455,6 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
             path,
             guild_id,
             user_id,
-            player.jopacoin_balance,
             explosion.credited_reward,
             config,
             &event_id,
@@ -2544,13 +2503,12 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
             receipt,
             blood_pact_skim: tail.blood_pact_skim,
             next_spin_at: tail.next_spin_at,
-            bonus_spin,
             warnings: tail.warnings,
         })));
     }
 
     let insurance_activated = if kind == WheelKind::Bankrupt
-        && effects.color.as_deref() == Some("Green")
+        && effects.land == Some(Land::Forest)
         && matches!(landed.value, WheelValue::Numeric(value) if value < 0)
     {
         ManaRepository::new(path)
@@ -2570,11 +2528,11 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
     // Python sends a small Blue-mana preview for the bankrupt wheel before
     // the animation.  Sampling here consumes randomness only after the
     // landed wedge is fixed, so it cannot change the settlement outcome.
-    let blue_preview = (kind == WheelKind::Bankrupt && effects.color.as_deref() == Some("Blue"))
+    let blue_preview = (kind == WheelKind::Bankrupt && effects.land == Some(Land::Island))
         .then(|| wheel_bankrupt_preview(&wedges));
 
     let reroll_available = if kind == WheelKind::Bankrupt
-        && effects.color.as_deref() == Some("Red")
+        && effects.land == Some(Land::Mountain)
         && matches!(
             landed.value,
             WheelValue::Numeric(0)
@@ -2615,7 +2573,6 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
         path,
         guild_id,
         user_id,
-        player.jopacoin_balance,
         &landed,
         kind,
         &effects,
@@ -2675,7 +2632,7 @@ fn plan_pending_wheel_interaction(
 ) -> Option<(String, WheelInteractionKind, Vec<WheelOption>)> {
     let mut options = Vec::new();
     let interaction_kind = if kind == WheelKind::Regular
-        && effects.color.as_deref() == Some("Blue")
+        && effects.land == Some(Land::Island)
         && effects.blue_gamba_scrying
     {
         let first = fastrand::usize(..wedges.len());
@@ -2698,7 +2655,7 @@ fn plan_pending_wheel_interaction(
         Some(WheelInteractionKind::Discover)
     } else if kind == WheelKind::Bankrupt
         && reroll_available
-        && effects.color.as_deref() == Some("Red")
+        && effects.land == Some(Land::Mountain)
         && matches!(
             landed.value,
             WheelValue::Numeric(0)
@@ -2849,7 +2806,6 @@ pub fn resolve_pending_wheel(
                 path,
                 guild_id,
                 user_id,
-                outcome_balance_before,
                 &landed,
                 kind,
                 effects,

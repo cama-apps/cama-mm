@@ -1,13 +1,14 @@
 //! Pure domain policies shared by the Rust implementation.
 
 pub mod bankruptcy;
-pub mod catalogs;
+pub mod clock;
 pub mod curfew;
 pub mod dig_cave_in;
 pub mod dig_economy;
 pub mod dig_gear;
 pub mod dig_splash;
 pub mod dig_stats;
+pub mod digest;
 pub mod disbursement;
 pub mod discord_content;
 pub mod dota_hosting;
@@ -36,7 +37,6 @@ pub mod rating_insights;
 pub mod rating_match;
 pub mod role_derivation;
 pub mod role_performance;
-pub mod service_result;
 pub mod shuffler;
 pub mod streaming;
 pub mod team;
@@ -47,5 +47,6 @@ pub mod tip_service;
 pub mod live_announcements;
 
 pub mod deadlock;
+pub mod pixel_font;
 pub mod wrapped_activity;
 pub mod wrapped_distinct;

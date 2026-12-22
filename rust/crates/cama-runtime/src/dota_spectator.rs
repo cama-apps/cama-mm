@@ -1,4 +1,5 @@
 //! Private, opt-in spectator delivery. No live details go to the shared thread.
+use crate::blocking::{blocking, offload};
 use crate::{
     BackgroundWorker, BackgroundWorkerSpec, InteractionAttachment, InteractionEmbed,
     InteractionResponse, WorkerContext,
@@ -210,12 +211,10 @@ impl SpectatorWorker {
         record.payload = serde_json::to_value(state).map_err(|e| e.to_string())?;
         let repository = DotaSpectatorRepository::new(&self.path);
         let candidate = record.clone();
-        let saved = tokio::task::spawn_blocking(move || {
+        let saved = blocking("save", move || {
             repository.save(&candidate, candidate.revision, now)
         })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        .await?;
         if !saved {
             return Err("spectator state changed; retry reconciliation".into());
         }
@@ -226,7 +225,7 @@ impl SpectatorWorker {
         let mut schedule = self.lease.lock().await;
         let path = self.path.clone();
         let guilds = self.guilds.clone();
-        let (games, rows) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (games, rows) = offload("tick", move || -> Result<_, String> {
             let mut games = Vec::new();
             let pending = PendingMatchRepository::new(&path);
             let repository = DotaSpectatorRepository::new(&path);
@@ -275,8 +274,7 @@ impl SpectatorWorker {
             }
             Ok((games, repository.list().map_err(|e| e.to_string())?))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         self.observe_games(&games, now).await;
         for row in rows {
             let identity = (row.guild_id, row.pending_match_id);
@@ -334,7 +332,7 @@ impl SpectatorWorker {
         let path = self.path.clone();
         let record = record.clone();
         let state = state.clone();
-        tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        offload("delivery is current", move || -> Result<bool, String> {
             let repository = DotaSpectatorRepository::new(&path);
             if repository
                 .get(record.guild_id, record.pending_match_id)
@@ -370,8 +368,7 @@ impl SpectatorWorker {
                 .map_err(|e| e.to_string())?;
             Ok(eligible_viewers(&subscriptions, &state.participants) == state.viewers)
         })
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
     }
     async fn reconcile(&self, mut record: DotaSpectatorRecord, now: i64) -> Result<(), String> {
         let mut state: State =
@@ -380,7 +377,7 @@ impl SpectatorWorker {
         let path = self.path.clone();
         let guild = record.guild_id;
         let pending_id = record.pending_match_id;
-        let (pending, subscriptions) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let (pending, subscriptions) = offload("reconcile", move || -> Result<_, String> {
             let pending = PendingMatchRepository::new(&path)
                 .pending_match(guild, pending_id)
                 .map_err(|e| e.to_string())?;
@@ -392,8 +389,7 @@ impl SpectatorWorker {
             };
             Ok((pending, subscriptions))
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await??;
         let guild = u64::try_from(record.guild_id).map_err(|_| "invalid spectator guild")?;
         if pending.is_none() || !self.guilds.contains(&record.guild_id) {
             if !self
@@ -435,12 +431,10 @@ impl SpectatorWorker {
             }
             if record.expires_at.is_some_and(|at| now >= at) {
                 let repository = DotaSpectatorRepository::new(&self.path);
-                tokio::task::spawn_blocking(move || {
+                blocking("reconcile", move || {
                     repository.delete(record.guild_id, record.pending_match_id, record.revision)
                 })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+                .await?;
             }
             return Ok(());
         }
@@ -1283,10 +1277,10 @@ impl SpectatorWorker {
             self.save(record, state, now).await?;
         }
         let frame = map.frame.clone();
-        let rendered =
-            tokio::task::spawn_blocking(move || crate::dota_spectator_map::render_map(&frame))
-                .await
-                .map_err(|error| error.to_string())??;
+        let rendered = offload("deliver map", move || {
+            crate::dota_spectator_map::render_map(&frame)
+        })
+        .await??;
         // One stable create nonce per private channel survives crashes between
         // Discord accepting the image and our receipt being persisted.
         let key = map_delivery_key(record, state, channel);
@@ -1530,7 +1524,7 @@ fn map_status_changed(current: Option<&MapFreshness>, next: &MapFreshness) -> bo
 }
 
 fn map_status_title(status: &MapFreshness) -> String {
-    let clock = status.game_time.map(map_clock);
+    let clock = status.game_time.map(crate::dota_spectator_map::clock);
     match (status.phase, clock) {
         (MapFreshnessPhase::Fresh, Some(clock)) => format!("Latest map · {clock}"),
         (MapFreshnessPhase::Stale, Some(clock)) => format!("Latest map · {clock} · feed stale"),
@@ -1542,16 +1536,6 @@ fn map_status_title(status: &MapFreshness) -> String {
         (MapFreshnessPhase::Stale, None) => "Live map · feed stale".into(),
         (MapFreshnessPhase::Waiting, _) => "Live map · waiting".into(),
     }
-}
-
-fn map_clock(seconds: i64) -> String {
-    let value = seconds.unsigned_abs();
-    format!(
-        "{}{}:{:02}",
-        if seconds < 0 { "-" } else { "" },
-        value / 60,
-        value % 60
-    )
 }
 
 fn map_observation_label(source_fetched_at: Option<i64>) -> String {

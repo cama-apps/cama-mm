@@ -3,9 +3,51 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 use cama_domain::embed_safety::{DESCRIPTION_LIMIT, FIELD_VALUE_LIMIT, validate_embed};
-use cama_domain::permissions::{DiscordPermissions, PermissionContext};
+use cama_domain::permissions::{MANAGE_GUILD_PERMISSION, PermissionContext};
 
 use super::*;
+use crate::test_support::fast_migrated_database;
+
+impl TaxEmbed {
+    fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(title) = &self.model.title {
+            parts.push(title.clone());
+        }
+        if let Some(description) = &self.model.description {
+            parts.push(description.clone());
+        }
+        parts.extend(
+            self.model
+                .fields
+                .iter()
+                .map(|field| format!("{}\n{}", field.name, field.value)),
+        );
+        if let Some(footer) = &self.model.footer {
+            parts.push(footer.clone());
+        }
+        parts.join("\n")
+    }
+}
+
+impl EconomyEffects {
+    fn neutral() -> Self {
+        Self {
+            reward_multiplier: 1.0,
+            gamba_win_multiplier: 1.0,
+            gamba_loss_multiplier: 1.0,
+            bet_payout_multiplier: 1.0,
+            prediction_payout_multiplier: 1.0,
+            prediction_depth_multiplier: 1.0,
+            prediction_spread_ticks_delta: 0,
+            reserve_voting_disabled: None,
+            reserve_burn_jc: 0,
+            wallet_burn_jc: 0,
+            wallet_collection_jc: 0,
+            reserve_release_jc: 0,
+        }
+    }
+}
 
 fn user(id: u64, display_name: &str) -> UserRef {
     UserRef {
@@ -91,8 +133,16 @@ fn player_snapshot(rows: Vec<LedgerRow>) -> PlayerSnapshot {
     }
 }
 
+/// A member without server permissions.
+fn member(user_id: u64) -> PermissionContext {
+    PermissionContext {
+        user_id,
+        member_permissions: None,
+    }
+}
+
 fn tax_man() -> PermissionContext {
-    PermissionContext::new(42)
+    member(42)
 }
 
 fn tax_authorized() -> TaxCommandAuthorization<'static> {
@@ -206,16 +256,14 @@ impl LedgerReadPort for FakeReadPort {
             Ok(self.rows.clone())
         }
     }
-}
 
-impl PlayerAuditReadPort for FakeReadPort {
     fn get_player_snapshot(
         &self,
         user_id: u64,
         guild_id: u64,
         ledger_limit: usize,
         ledger_offset: usize,
-    ) -> Result<PlayerSnapshot, Self::Error> {
+    ) -> Result<Option<PlayerSnapshot>, Self::Error> {
         self.calls.borrow_mut().push(ReadCall::Snapshot(
             user_id,
             guild_id,
@@ -225,7 +273,7 @@ impl PlayerAuditReadPort for FakeReadPort {
         if self.fail_snapshot {
             Err(())
         } else {
-            Ok(self.snapshot.clone())
+            Ok(Some(self.snapshot.clone()))
         }
     }
 }
@@ -439,9 +487,8 @@ fn test_tax_event_is_public_and_does_not_require_tax_man() {
         calls: Cell::new(0),
         fail: false,
     };
-    let response = event_command(123, Some(&economy), &FakeIcons { fail: false });
+    let response = event_command(123, &economy, &FakeIcons { fail: false });
     assert!(!response.ephemeral);
-    assert!(response.deferred);
     assert_eq!(economy.calls.get(), 1);
     assert_eq!(
         response.embed.unwrap().model.title.as_deref(),
@@ -456,7 +503,7 @@ fn test_tax_event_survives_spell_icon_lookup_failure() {
         calls: Cell::new(0),
         fail: false,
     };
-    let embed = event_command(123, Some(&economy), &FakeIcons { fail: true })
+    let embed = event_command(123, &economy, &FakeIcons { fail: true })
         .embed
         .unwrap();
     assert_eq!(
@@ -476,11 +523,11 @@ fn test_tax_policy_remains_private_and_tax_man_only() {
     let response = policy_command(
         123,
         &TaxCommandAuthorization {
-            permissions: PermissionContext::new(42),
+            permissions: member(42),
             admin_user_ids: &[],
             tax_man_user_ids: &[],
         },
-        Some(&economy),
+        &economy,
     );
     assert_eq!(economy.calls.get(), 0);
     assert!(response.ephemeral);
@@ -505,7 +552,7 @@ fn test_tax_player_recent_ledger_splits_long_field() {
         &user(99, "Taxpayer"),
         &player_snapshot(rows),
         1,
-        None,
+        12,
         PLAYER_LEDGER_DEFAULT_LIMIT,
     );
     let recent = embed
@@ -563,7 +610,7 @@ fn test_ledger_embed_truncates_description_to_discord_limit() {
             )
         })
         .collect::<Vec<_>>();
-    let embed = build_ledger_embed(&rows, None, 1, None, LEDGER_DEFAULT_LIMIT);
+    let embed = build_ledger_embed(&rows, None, 1, 25, 25);
     assert!(embed.model.description.as_deref().unwrap().chars().count() <= DESCRIPTION_LIMIT);
     assert!(validate_embed(&embed.model).is_empty());
 }
@@ -581,7 +628,7 @@ fn test_ledger_embed_includes_page_footer() {
     let rows = (0..10)
         .map(|index| ledger_row(index, Some(format!("entry {index}")), "balance_update"))
         .collect::<Vec<_>>();
-    let embed = build_ledger_embed(&rows, None, 2, Some(27), 10);
+    let embed = build_ledger_embed(&rows, None, 2, 27, 10);
     assert_eq!(
         embed.model.footer.as_deref(),
         Some("Tax Man ledger | Page 2/3 | Entries 11-20 of 27")
@@ -591,7 +638,7 @@ fn test_ledger_embed_includes_page_footer() {
 
 #[test]
 fn test_ledger_empty_embed_reports_zero_entry_page() {
-    let embed = build_ledger_embed(&[], None, 9, Some(0), 10);
+    let embed = build_ledger_embed(&[], None, 9, 0, 10);
     assert_eq!(
         embed.model.description.as_deref(),
         Some("No ledger entries yet.")
@@ -608,7 +655,7 @@ fn test_ledger_embed_includes_page_and_limit_metadata() {
         ledger_row(30, None, "balance_update"),
         ledger_row(31, None, "balance_update"),
     ];
-    let embed = build_ledger_embed(&rows, None, 4, Some(100), 13);
+    let embed = build_ledger_embed(&rows, None, 4, 100, 13);
     let text = embed.text();
     assert!(text.contains("Page 4"));
     assert!(text.contains("Entries 40-52 of 100"));
@@ -617,7 +664,7 @@ fn test_ledger_embed_includes_page_and_limit_metadata() {
 
 #[test]
 fn test_ledger_embed_empty_high_page_clamps_to_available_page() {
-    let embed = build_ledger_embed(&[], None, 99, Some(0), 10);
+    let embed = build_ledger_embed(&[], None, 99, 0, 10);
     let text = embed.text();
     assert!(text.contains("No ledger entries yet."));
     assert!(text.contains("Page 1/1"));
@@ -660,9 +707,17 @@ fn test_tax_ledger_page_calculates_offset_for_service() {
     assert!(output.response.ephemeral);
 }
 
+fn player_audit_pager() -> LedgerPager {
+    LedgerPager::new(
+        123,
+        42,
+        LedgerSubject::PlayerAudit(user(99, "Taxpayer")),
+        PLAYER_LEDGER_DEFAULT_LIMIT,
+    )
+}
+
 #[test]
-fn test_tax_player_ledger_view_loads_next_page_with_offset() {
-    let limit = PLAYER_LEDGER_DEFAULT_LIMIT;
+fn test_player_audit_pager_loads_requested_page_with_offset() {
     let port = FakeReadPort::new(
         21,
         Vec::new(),
@@ -672,56 +727,42 @@ fn test_tax_player_ledger_view_loads_next_page_with_offset() {
                 .collect(),
         ),
     );
-    let mut view = TaxPlayerLedgerView::new(123, 42, user(99, "Taxpayer"), limit, 1, 21);
-    let result = view.show_page(&port, 3);
+    let mut pager = player_audit_pager();
+    let embed = pager.show_page(&port, 3).unwrap().unwrap();
     assert_eq!(
         port.calls.borrow().as_slice(),
         [
             ReadCall::Count(123, Some(99)),
-            ReadCall::Snapshot(99, 123, limit, 16),
+            ReadCall::Snapshot(99, 123, PLAYER_LEDGER_DEFAULT_LIMIT, 16),
         ]
     );
-    assert!(result.deferred);
-    assert!(view.buttons.next_disabled);
-    assert!(!view.buttons.previous_disabled);
-    let embed = result.edited_embed.unwrap();
+    assert_eq!((pager.page, pager.total_pages), (3, 3));
     assert!(embed.text().contains("Page 3"));
     assert!(embed.text().contains("Entries 17-21 of 21"));
     assert!(validate_embed(&embed.model).is_empty());
 }
 
 #[test]
-fn test_tax_player_ledger_view_failed_load_keeps_page_state() {
+fn test_player_audit_pager_failed_load_keeps_page_state() {
     let mut port = FakeReadPort::new(21, Vec::new(), player_snapshot(Vec::new()));
     port.fail_snapshot = true;
-    let mut view = TaxPlayerLedgerView::new(
-        123,
-        42,
-        user(99, "Taxpayer"),
-        PLAYER_LEDGER_DEFAULT_LIMIT,
-        1,
-        21,
-    );
-    let original = view.clone();
-    let result = view.show_page(&port, 3);
-    assert!(result.deferred);
-    assert_eq!(view, original);
-    assert!(result.edited_embed.is_none());
-    assert!(result.ephemeral_error.unwrap().contains("Couldn't load"));
+    let mut pager = player_audit_pager();
+    let original = pager.clone();
+    assert!(pager.show_page(&port, 3).is_err());
+    assert_eq!(pager, original);
 }
 
 #[test]
-fn test_tax_ledger_view_failed_load_keeps_page_state() {
+fn test_ledger_pager_failed_load_keeps_page_state() {
     let mut port = FakeReadPort::new(100, Vec::new(), player_snapshot(Vec::new()));
+    let mut pager = LedgerPager::new(123, 42, LedgerSubject::Ledger(None), 10);
+    pager.show_page(&port, 2).unwrap();
+    port.calls.borrow_mut().clear();
     port.fail_count = true;
-    let mut view = TaxLedgerView::new(123, 42, None, 10, 2, 100);
-    let original = view.clone();
-    let result = view.show_page(&port, 3);
-    assert!(result.deferred);
-    assert_eq!(view, original);
+    let original = pager.clone();
+    assert!(pager.show_page(&port, 3).is_err());
+    assert_eq!(pager, original);
     assert_eq!(port.calls.borrow().as_slice(), [ReadCall::Count(123, None)]);
-    assert!(result.edited_embed.is_none());
-    assert!(result.ephemeral_error.unwrap().contains("Couldn't load"));
 }
 
 struct FakeEnforcement {
@@ -739,9 +780,9 @@ impl FakeEnforcement {
             fine_requests: RefCell::new(Vec::new()),
             reset_requests: RefCell::new(Vec::new()),
             bankruptcy_requests: RefCell::new(Vec::new()),
-            fine_result: FineResult::Rejected,
-            reset_result: ResetFineCooldownResult::Rejected,
-            bankruptcy_result: BankruptcyResult::Rejected,
+            fine_result: FineResult::TargetNotRegistered,
+            reset_result: ResetFineCooldownResult::TargetNotRegistered,
+            bankruptcy_result: BankruptcyResult::TargetNotRegistered,
         }
     }
 }
@@ -962,33 +1003,11 @@ fn test_tax_bankruptcy_remove_calls_service() {
 }
 
 #[test]
-fn test_tax_vanity_handles_missing_service() {
-    let response = vanity_command::<InMemoryVanityTax>(
-        None,
-        &PermissionContext::new(42),
-        &[],
-        123,
-        42,
-        &user(42, "Anyone"),
-        None,
-    );
-    assert!(response.ephemeral);
-    assert!(response.content.unwrap().contains("not active"));
-}
-
-#[test]
 fn test_tax_vanity_reports_taxable_status_with_exemption_instructions() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 42, None);
-    let response = vanity_command(
-        Some(&vanity),
-        &tax_man(),
-        &[],
-        123,
-        42,
-        &user(42, "NoNick"),
-        None,
-    );
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 42, None);
+    let response = vanity_command(&vanity, &tax_man(), &[], 123, 42, &user(42, "NoNick"), None);
     let message = response.content.unwrap();
     assert!(message.contains("10% vanity tax"));
     assert!(message.contains("Edit Server Profile"));
@@ -997,11 +1016,12 @@ fn test_tax_vanity_reports_taxable_status_with_exemption_instructions() {
 
 #[test]
 fn test_tax_vanity_reports_exempt_status() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 99, Some("Real Name"));
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 99, Some("Real Name"));
     let response = vanity_command(
-        Some(&vanity),
-        &PermissionContext::new(99),
+        &vanity,
+        &member(99),
         &[],
         123,
         99,
@@ -1013,11 +1033,12 @@ fn test_tax_vanity_reports_exempt_status() {
 
 #[test]
 fn test_tax_vanity_reports_unknown_status_for_uncached_user() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 42, Some("Real Name"));
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 42, Some("Real Name"));
     let response = vanity_command(
-        Some(&vanity),
-        &PermissionContext::new(99),
+        &vanity,
+        &member(99),
         &[],
         123,
         99,
@@ -1034,72 +1055,42 @@ fn test_tax_vanity_reports_unknown_status_for_uncached_user() {
 
 #[test]
 fn test_tax_vanity_allowlisted_admin_can_force_and_clear_manual_taxation() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 7, Some("Skater"));
-    let permissions = PermissionContext::new(42);
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 7, Some("Skater"));
+    let permissions = member(42);
     let target = user(7, "Skater");
-    let enforce = vanity_command(
-        Some(&vanity),
-        &permissions,
-        &[42],
-        123,
-        42,
-        &target,
-        Some(true),
-    );
+    let enforce = vanity_command(&vanity, &permissions, &[42], 123, 42, &target, Some(true));
     assert_eq!(vanity.calculate_tax(7, 123, 500), 50);
-    assert!(enforce.deferred && enforce.ephemeral);
+    assert!(enforce.ephemeral);
     assert!(enforce.content.unwrap().contains("manually subject"));
 
-    let status = vanity_command(
-        Some(&vanity),
-        &PermissionContext::new(7),
-        &[42],
-        123,
-        7,
-        &target,
-        None,
-    );
+    let status = vanity_command(&vanity, &member(7), &[42], 123, 7, &target, None);
     assert!(status.content.unwrap().contains("admin override"));
 
-    let clear = vanity_command(
-        Some(&vanity),
-        &permissions,
-        &[42],
-        123,
-        42,
-        &target,
-        Some(false),
-    );
+    let clear = vanity_command(&vanity, &permissions, &[42], 123, 42, &target, Some(false));
     assert_eq!(vanity.calculate_tax(7, 123, 500), 0);
-    assert!(clear.deferred && clear.ephemeral);
+    assert!(clear.ephemeral);
     assert!(clear.content.unwrap().contains("automatic nickname rule"));
 }
 
 #[test]
 fn test_tax_vanity_clear_keeps_nicknameless_member_automatically_taxable() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 7, None);
-    vanity
-        .set_manual_taxation_atomic(ManualTaxationRequest {
-            guild_id: 123,
-            user_id: 7,
-            enforced: true,
-            actor_id: 42,
-        })
-        .unwrap();
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 7, None);
+    vanity.set_manual_taxation(123, 7, true, 42).unwrap();
     let response = vanity_command(
-        Some(&vanity),
-        &PermissionContext::new(42),
+        &vanity,
+        &member(42),
         &[42],
         123,
         42,
         &user(7, "NoNick"),
         Some(false),
     );
-    assert!(!vanity.is_manually_taxed(123, 7));
     assert_eq!(
-        vanity.eligibility_status(123, 7).unwrap(),
+        vanity.eligibility_status(123, 7),
         VanityEligibility::Taxable
     );
     assert_eq!(vanity.calculate_tax(7, 123, 500), 50);
@@ -1113,15 +1104,15 @@ fn test_tax_vanity_clear_keeps_nicknameless_member_automatically_taxable() {
 
 #[test]
 fn test_tax_vanity_server_admin_can_override() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 7, Some("ANI"));
-    let permissions =
-        PermissionContext::new(42).with_guild_member_permissions(DiscordPermissions {
-            administrator: true,
-            manage_guild: true,
-        });
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 7, Some("ANI"));
+    let permissions = PermissionContext {
+        user_id: 42,
+        member_permissions: Some(MANAGE_GUILD_PERMISSION),
+    };
     let response = vanity_command(
-        Some(&vanity),
+        &vanity,
         &permissions,
         &[],
         123,
@@ -1130,17 +1121,18 @@ fn test_tax_vanity_server_admin_can_override() {
         Some(true),
     );
     assert_eq!(vanity.calculate_tax(7, 123, 500), 50);
-    assert!(response.deferred && response.ephemeral);
+    assert!(response.ephemeral);
     assert!(response.content.unwrap().contains("manually subject"));
 }
 
 #[test]
 fn test_tax_vanity_rejects_non_admin_override() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 7, Some("ANI"));
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 7, Some("ANI"));
     let response = vanity_command(
-        Some(&vanity),
-        &PermissionContext::new(42),
+        &vanity,
+        &member(42),
         &[],
         123,
         42,
@@ -1153,11 +1145,12 @@ fn test_tax_vanity_rejects_non_admin_override() {
 
 #[test]
 fn test_tax_vanity_is_public_and_does_not_require_tax_man() {
-    let vanity = InMemoryVanityTax::default();
-    vanity.refresh_member(123, 42, None);
+    let database = fast_migrated_database();
+    let vanity = VanityTaxService::new(database.path(), 0.10);
+    vanity.update_member(123, 42, None);
     let response = vanity_command(
-        Some(&vanity),
-        &PermissionContext::new(42),
+        &vanity,
+        &member(42),
         &[],
         123,
         42,

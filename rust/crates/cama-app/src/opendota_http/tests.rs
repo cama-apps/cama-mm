@@ -1,7 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -134,24 +133,6 @@ fn read_request_line(stream: &mut TcpStream) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-#[tokio::test]
-async fn test_request_observer_increments_on_actual_request_attempt() {
-    let server = ScriptedServer::start(vec![ScriptedResponse::json(200, r#"{"profile":{}}"#)]);
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&attempts);
-    let mut config = OpenDotaHttpConfig::new(&server.base_url, None);
-    config.retry_delays = vec![Duration::ZERO];
-    config = config.with_request_observer(move |provider| {
-        assert_eq!(provider, "opendota");
-        observed.fetch_add(1, Ordering::SeqCst);
-    });
-    let client = OpenDotaHttpClient::with_config(config).expect("observed OpenDota client");
-
-    assert!(client.get_player_data(12_345).await.is_some());
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(server.wait_for_requests(1).len(), 1);
-}
-
 #[derive(Default)]
 struct RecordingSleeper {
     durations: StdMutex<Vec<Duration>>,
@@ -243,17 +224,11 @@ fn test_registration_projection_rejects_out_of_range_numeric_mmr() {
 
 #[test]
 fn test_mmr_float_truncation_rejects_non_finite_and_unsafe_values() {
-    assert_eq!(truncate_finite_f64_to_i64(f64::NAN), None);
-    assert_eq!(truncate_finite_f64_to_i64(f64::INFINITY), None);
-    assert_eq!(truncate_finite_f64_to_i64(f64::NEG_INFINITY), None);
-    assert_eq!(
-        truncate_finite_f64_to_i64(9_223_372_036_854_775_808.0),
-        None
-    );
-    assert_eq!(
-        truncate_finite_f64_to_i64(-9_223_372_036_854_777_000.0),
-        None
-    );
+    assert_eq!(checked_truncate_f64(f64::NAN), None);
+    assert_eq!(checked_truncate_f64(f64::INFINITY), None);
+    assert_eq!(checked_truncate_f64(f64::NEG_INFINITY), None);
+    assert_eq!(checked_truncate_f64(9_223_372_036_854_775_808.0), None);
+    assert_eq!(checked_truncate_f64(-9_223_372_036_854_777_000.0), None);
 }
 
 #[test]
@@ -369,24 +344,31 @@ async fn test_get_player_data_passes_timeout() {
 
 #[test]
 fn test_slow_work_uses_dedicated_executor() {
-    let services = OpenDotaRuntimeServices::from_lookup(|name| match name {
-        "OPENDOTA_API_KEY" => Some("test".to_owned()),
-        "ENRICHMENT_RETRY_DELAYS" => Some("0,0,0".to_owned()),
-        _ => None,
-    })
-    .expect("offline production runtime services");
+    let services = OpenDotaRuntimeServices::from_production_settings_with_quota_path(
+        Some("typed-snapshot-secret".to_owned()),
+        &[0, 2, 4],
+        None,
+    )
+    .expect("typed production settings");
     let debug = format!("{services:?}");
     assert!(debug.contains("[REDACTED]"));
-    assert!(!debug.contains("api_key: Some(\"test\")"));
-    assert!(services.shared_client().config.hero_names.len() > 100);
+    assert!(!debug.contains("typed-snapshot-secret"));
+    assert_eq!(
+        services.client.config.retry_delays,
+        [
+            Duration::ZERO,
+            Duration::from_secs(2),
+            Duration::from_secs(4)
+        ]
+    );
+    assert!(services.client.config.hero_names.len() > 100);
     assert_eq!(services.hero_name(1), Some("Anti-Mage"));
     let _profile_service = services.profile_player_service("/private/tmp/cama-profile-offline.db");
     let client = services.player_api();
     let discovery = services.discovery_api();
     let enrichment = services.enrichment_api();
     let registration = services.registration_api();
-    let extractor = services.dotabuff_id_extractor();
-    for port in [&discovery, &enrichment, &registration, &extractor] {
+    for port in [&discovery, &enrichment, &registration] {
         assert!(Arc::ptr_eq(&client.config, &port.config));
         assert!(Arc::ptr_eq(&client.limiter, &port.limiter));
         assert!(Arc::ptr_eq(&client.executor, &port.executor));
@@ -408,24 +390,6 @@ fn test_slow_work_uses_dedicated_executor() {
     assert!(thread_name.starts_with("opendota-io"));
     assert!(first_token);
     assert!(!second_token);
-
-    let configured = OpenDotaRuntimeServices::from_production_settings_with_quota_path(
-        Some("typed-snapshot-secret".to_owned()),
-        &[0, 2, 4],
-        None,
-    )
-    .expect("typed production settings");
-    assert_eq!(
-        configured.shared_client().config.retry_delays,
-        [
-            Duration::ZERO,
-            Duration::from_secs(2),
-            Duration::from_secs(4)
-        ]
-    );
-    let configured_debug = format!("{configured:?}");
-    assert!(configured_debug.contains("[REDACTED]"));
-    assert!(!configured_debug.contains("typed-snapshot-secret"));
 }
 
 #[tokio::test]
@@ -442,7 +406,7 @@ async fn test_get_match_details_passes_timeout() {
     let client = OpenDotaHttpClient::with_config(config).expect("test client");
 
     let started_at = Instant::now();
-    assert_eq!(client.get_match_details(123).await, None);
+    assert!(client.get_match_details_diagnostic(123).await.is_err());
     assert!(started_at.elapsed() < Duration::from_secs(1));
     assert_eq!(server.wait_for_requests(2).len(), 2);
 }
@@ -480,7 +444,10 @@ async fn test_retries_on_503_then_succeeds() {
     ]);
     let client = client_for(&server);
 
-    let value = client.get_match_details(42).await.expect("match payload");
+    let value = client
+        .get_match_details_diagnostic(42)
+        .await
+        .expect("match payload");
     let projected = project_match_details(value, 42).expect("typed match details");
     assert_eq!(projected.match_id, ValveMatchId(42));
     assert_eq!(projected.players[0].stats.kills, 8);
@@ -569,7 +536,7 @@ async fn test_get_match_details_malformed_json_returns_none() {
     let server = ScriptedServer::start(vec![ScriptedResponse::json(200, "not-json-body")]);
     let client = client_for(&server);
 
-    assert_eq!(client.get_match_details(42).await, None);
+    assert!(client.get_match_details_diagnostic(42).await.is_err());
 }
 
 #[tokio::test]
@@ -580,7 +547,12 @@ async fn test_get_player_matches_rejects_oversized_content_length() {
     ]);
     let client = client_for(&server);
 
-    assert_eq!(client.get_player_matches(12_345, 20).await, None);
+    assert!(
+        client
+            .get_player_matches_diagnostic(12_345, 20)
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -632,7 +604,7 @@ async fn test_get_player_matches_passes_limit_param() {
     let client = client_for(&server);
 
     let matches = client
-        .get_player_matches(12_345, 20)
+        .get_player_matches_diagnostic(12_345, 20)
         .await
         .expect("match list");
     assert_eq!(
@@ -772,8 +744,6 @@ fn test_rate_limiter_key_normalizes_the_trailing_slash() {
 
 #[test]
 fn test_production_quota_defaults_match_current_server_limits() {
-    assert_eq!(PUBLISHED_ANONYMOUS_REQUESTS_PER_MINUTE, 60);
-    assert_eq!(PUBLISHED_AUTHENTICATED_REQUESTS_PER_MINUTE, 300);
     let anonymous = OpenDotaHttpConfig::new("http://anonymous.invalid/api", None);
     assert_eq!(anonymous.requests_per_minute, ANONYMOUS_REQUESTS_PER_MINUTE);
     assert_eq!(anonymous.requests_per_day, Some(REQUESTS_PER_DAY));
@@ -786,8 +756,6 @@ fn test_production_quota_defaults_match_current_server_limits() {
     );
     assert_eq!(authenticated.requests_per_day, None);
     assert_eq!(authenticated.requests_per_minute, 250);
-    assert!(authenticated.requests_per_minute < PUBLISHED_AUTHENTICATED_REQUESTS_PER_MINUTE);
-    assert!(anonymous.requests_per_minute < PUBLISHED_ANONYMOUS_REQUESTS_PER_MINUTE);
 
     let production = OpenDotaHttpConfig::production(None);
     assert_eq!(
@@ -845,30 +813,6 @@ fn test_corrupt_daily_quota_state_fails_closed_at_build() {
     let error = OpenDotaHttpClient::with_config(config).expect_err("corrupt quota must fail");
     assert!(matches!(error, OpenDotaHttpBuildError::QuotaState { .. }));
     assert!(error.to_string().contains(path.to_string_lossy().as_ref()));
-}
-
-#[tokio::test]
-async fn test_retries_consume_request_observer_quota_attempts() {
-    let server = ScriptedServer::start(vec![
-        ScriptedResponse::status(503),
-        ScriptedResponse::json(200, r#"{"profile":{}}"#),
-    ]);
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&attempts);
-    let mut config = OpenDotaHttpConfig::new(&server.base_url, Some("test".to_owned()));
-    config.requests_per_minute = 60_000;
-    config.requests_per_day = Some(10);
-    config.retry_delays = vec![Duration::ZERO];
-    config = config.with_request_observer(move |_| {
-        observed.fetch_add(1, Ordering::SeqCst);
-    });
-    let client = OpenDotaHttpClient::with_config(config)
-        .expect("retry quota test client")
-        .with_test_sleeper(Arc::new(RecordingSleeper::default()));
-
-    assert!(client.get_player_data(12_345).await.is_some());
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(server.wait_for_requests(2).len(), 2);
 }
 
 #[tokio::test]

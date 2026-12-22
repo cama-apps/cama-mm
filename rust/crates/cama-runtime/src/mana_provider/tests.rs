@@ -1,7 +1,6 @@
 use std::sync::Mutex as StdMutex;
 
 use cama_app::wheel::wheel_window_start_at;
-use chrono::DateTime;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
@@ -93,15 +92,6 @@ impl Fixture {
                 |row| row.get(0),
             )
             .expect("count assignments")
-    }
-}
-
-#[derive(Clone)]
-struct FixedClock;
-
-impl ManaClock for FixedClock {
-    fn moment(&self) -> Result<ManaMoment, String> {
-        Ok(ManaMoment { now: NOW })
     }
 }
 
@@ -219,9 +209,8 @@ fn members(count: i64) -> Vec<ManaGuildMember> {
 fn provider(fixture: &Fixture, discord: FakeDiscord) -> ManaRegistrationProvider {
     ManaRegistrationProvider::from_parts(
         fixture.database.path().to_path_buf(),
-        5,
         Arc::new(discord),
-        Arc::new(FixedClock),
+        Arc::new(|| NOW),
     )
 }
 
@@ -735,11 +724,10 @@ fn details(land: Land) -> ManaDetails {
 fn test_stale_plains_row_has_no_guardian_fields() {
     let fixture = Fixture::new(1);
     fixture.assign(USER, "Plains", "2020-01-01");
-    let moment = FixedClock.moment().expect("fixed mana moment");
     let mut service = live_service(
         ManaRepository::new(fixture.database.path()),
         fixture.database.path(),
-        moment,
+        NOW,
     );
     let current = service
         .get_current_mana(USER, GUILD, TODAY)
@@ -754,11 +742,10 @@ fn test_stale_plains_row_has_no_guardian_fields() {
 fn test_todays_plains_row_keeps_guardian_fields() {
     let fixture = Fixture::new(1);
     fixture.assign(USER, "Plains", TODAY);
-    let moment = FixedClock.moment().expect("fixed mana moment");
     let mut service = live_service(
         ManaRepository::new(fixture.database.path()),
         fixture.database.path(),
-        moment,
+        NOW,
     );
     let current = service
         .get_current_mana(USER, GUILD, TODAY)
@@ -876,20 +863,7 @@ fn wheel_unlock_at(now: i64, last: Option<i64>) -> i64 {
 }
 
 #[test]
-fn board_component_round_trip_and_pacific_clock_cover_dst_boundaries() {
+fn board_component_round_trip() {
     assert_eq!(parse_board_component("mana:board:42:3"), Ok((42, 3)));
     assert!(parse_board_component("mana:board:42").is_err());
-    let day = |instant: &str| {
-        ManaMoment {
-            now: DateTime::parse_from_rfc3339(instant)
-                .expect("valid instant")
-                .timestamp(),
-        }
-        .today()
-    };
-    // 4 AM PST is 12:00 UTC in winter; 4 AM PDT is 11:00 UTC in summer.
-    assert_eq!(day("2026-01-11T11:59:59Z").as_deref(), Ok("2026-01-10"));
-    assert_eq!(day("2026-01-11T12:00:00Z").as_deref(), Ok("2026-01-11"));
-    assert_eq!(day("2026-07-11T10:59:59Z").as_deref(), Ok("2026-07-10"));
-    assert_eq!(day("2026-07-11T11:00:00Z").as_deref(), Ok("2026-07-11"));
 }

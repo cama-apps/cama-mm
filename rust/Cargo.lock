@@ -440,6 +440,7 @@ dependencies = [
  "cama-db-match",
  "cama-domain",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
@@ -484,6 +485,7 @@ dependencies = [
  "libm",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

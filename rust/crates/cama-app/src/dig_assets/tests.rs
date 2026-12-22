@@ -1,9 +1,17 @@
 use super::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+const EVENT_ASSET_SIZE: (u32, u32) = (1024, 576);
+const NEW_PRESTIGE_TWO_BOSS_IDS: [&str; 3] =
+    ["cairn_general", "brass_croupier", "saltveil_commodore"];
+const NEW_PINNACLE_BOSS_IDS: [&str; 3] = ["bastion_below", "pale_surveyor", "lantern_engine"];
 
 #[derive(Default)]
 struct MemorySource {
@@ -287,49 +295,58 @@ fn assert_repository_png(relative: &Path, size: (u32, u32), mode: PixelMode) -> 
     bytes.len()
 }
 
-#[test]
-fn authored_asset_manifest_covers_every_repository_file() {
-    let entries = authored_asset_manifest::entries().expect("manifest parses");
-    assert_eq!(entries.len(), 356);
-    authored_asset_manifest::verify_root(repository_asset_tree_root())
-        .expect("every checked-in Dig and Pet asset matches its manifest hash");
+#[derive(Deserialize)]
+struct ManifestEntry {
+    path: String,
+    sha256: String,
+}
+
+/// Hash every file below `directory`, keyed by its path relative to `root`.
+fn hash_files(root: &Path, directory: &Path, hashes: &mut BTreeMap<String, String>) {
+    for entry in std::fs::read_dir(directory).expect("asset directory") {
+        let path = entry.expect("asset entry").path();
+        if path.is_dir() {
+            hash_files(root, &path, hashes);
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .expect("asset below the root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let hash = Sha256::digest(std::fs::read(&path).expect("asset bytes"))
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        hashes.insert(relative, hash);
+    }
 }
 
 #[test]
-fn authored_asset_manifest_rejects_changed_bytes() {
-    let entry = authored_asset_manifest::entries()
-        .expect("manifest parses")
+fn authored_assets_match_the_reviewed_manifest() {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("authored_asset_manifest.json")).expect("manifest");
+    let reviewed = Vec::<ManifestEntry>::deserialize(&manifest["files"])
+        .expect("manifest files")
         .into_iter()
-        .find(|entry| entry.path == "dig/layers/dirt.png")
-        .expect("representative Dig asset is manifested");
-    let root = tempfile::tempdir().expect("temporary asset root");
-    let path = root.path().join(&entry.path);
-    std::fs::create_dir_all(path.parent().expect("manifest asset has a parent"))
-        .expect("create temporary asset directory");
-    let mut bytes = std::fs::read(repository_asset_tree_root().join(&entry.path))
-        .expect("read representative asset");
-    let last = bytes.len() - 1;
-    bytes[last] ^= 1;
-    std::fs::write(&path, bytes).expect("write modified representative asset");
-
-    assert!(matches!(
-        authored_asset_manifest::verify_entry(root.path(), &entry),
-        Err(authored_asset_manifest::ManifestError::HashMismatch { .. })
-    ));
-}
-
-#[test]
-fn authored_asset_manifest_rejects_missing_bytes() {
-    let entry = authored_asset_manifest::entries()
-        .expect("manifest parses")
-        .into_iter()
-        .find(|entry| entry.path == "pets/egg.png")
-        .expect("representative Pet asset is manifested");
-    let root = tempfile::tempdir().expect("temporary asset root");
-    assert!(matches!(
-        authored_asset_manifest::verify_entry(root.path(), &entry),
-        Err(authored_asset_manifest::ManifestError::MissingFile(_))
-    ));
+        .map(|entry| (entry.path, entry.sha256))
+        .collect::<BTreeMap<_, _>>();
+    let root = repository_asset_tree_root();
+    let mut actual = BTreeMap::new();
+    for tree in ["dig", "pets"] {
+        hash_files(&root, &root.join(tree), &mut actual);
+    }
+    let differences = reviewed
+        .iter()
+        .filter(|(path, hash)| actual.get(*path) != Some(hash))
+        .chain(
+            actual
+                .iter()
+                .filter(|(path, _)| !reviewed.contains_key(*path)),
+        )
+        .map(|(path, _)| path)
+        .collect::<Vec<_>>();
+    assert!(differences.is_empty(), "{differences:?}");
 }
 
 #[test]
@@ -698,7 +715,7 @@ fn load_cached_bytes_returns_none_for_missing_file() {
 #[test]
 fn get_boss_art_resolves_grandfathered_boss_by_id() {
     let (_, _, service) = service();
-    let asset = service.get_boss_art(BossIdentity::Id("grothak"), BossScene::Encounter, "Dirt");
+    let asset = service.get_boss_art("grothak", BossScene::Encounter, "Dirt");
     assert_eq!(asset.expect("fallback art").filename, "boss_encounter.png");
 }
 
@@ -707,17 +724,7 @@ fn get_boss_art_resolves_dota_boss_by_id() {
     let (_, _, service) = service();
     assert!(
         service
-            .get_boss_art(BossIdentity::Id("pudge"), BossScene::Encounter, "Dirt")
-            .is_some()
-    );
-}
-
-#[test]
-fn get_boss_art_legacy_depth_still_resolves() {
-    let (_, _, service) = service();
-    assert!(
-        service
-            .get_boss_art(BossIdentity::LegacyDepth(25), BossScene::Encounter, "Dirt")
+            .get_boss_art("pudge", BossScene::Encounter, "Dirt")
             .is_some()
     );
 }
@@ -727,23 +734,9 @@ fn get_boss_art_returns_none_for_unknown_boss() {
     let (_, _, service) = service();
     assert!(
         service
-            .get_boss_art(BossIdentity::Id("not_a_boss"), BossScene::Encounter, "Dirt")
+            .get_boss_art("not_a_boss", BossScene::Encounter, "Dirt")
             .is_none()
     );
-    assert!(
-        service
-            .get_boss_art(
-                BossIdentity::LegacyDepth(9_999),
-                BossScene::Encounter,
-                "Dirt"
-            )
-            .is_none()
-    );
-}
-
-#[test]
-fn every_registered_boss_id_has_an_asset_slug() {
-    assert!(boss_ids_missing_asset_slugs().is_empty());
 }
 
 #[test]
@@ -755,9 +748,7 @@ fn prestige_five_boss_art_loads_authored_scenes_at_the_existing_size() {
             let path = PathBuf::from(format!("bosses/{id}_{}.png", scene.as_str()));
             assert_repository_png(&path, (512, 288), PixelMode::Rgba);
             let expected = std::fs::read(repository_asset_root().join(path)).unwrap();
-            let attachment = service
-                .get_boss_art(BossIdentity::Id(id), scene, "Abyss")
-                .unwrap();
+            let attachment = service.get_boss_art(id, scene, "Abyss").unwrap();
             assert_eq!(
                 attachment.bytes, expected,
                 "{id}: must use authored art, not fallback"
@@ -956,7 +947,7 @@ fn prestige_two_boss_loader_resolves_every_new_asset() {
             let path =
                 repository_asset_root().join(format!("bosses/{boss_id}_{}.png", scene.as_str()));
             let asset = service
-                .get_boss_art(BossIdentity::Id(boss_id), scene, "Stone")
+                .get_boss_art(boss_id, scene, "Stone")
                 .expect("asset");
             assert_eq!(asset.filename, format!("boss_{}.png", scene.as_str()));
             assert_eq!(asset.bytes, std::fs::read(path).expect("source asset"));
@@ -987,7 +978,7 @@ fn new_pinnacle_boss_loader_returns_each_source_asset() {
     for boss_id in NEW_PINNACLE_BOSS_IDS {
         for scene in [BossScene::Encounter, BossScene::Victory, BossScene::Defeat] {
             let asset = service
-                .get_boss_art(BossIdentity::Id(boss_id), scene, "The Hollow")
+                .get_boss_art(boss_id, scene, "The Hollow")
                 .expect("asset");
             assert_eq!(asset.filename, format!("boss_{}.png", scene.as_str()));
         }
@@ -1013,45 +1004,29 @@ fn get_layer_thumbnail_returns_none_for_unknown_layer() {
 }
 
 #[test]
-fn roguelike_event_assets_are_consistently_sized_rgb_pngs() {
-    for event_id in ROGUELIKE_EVENT_ASSET_IDS {
-        assert_repository_png(
-            &Path::new("events").join(format!("{event_id}.png")),
-            EVENT_ASSET_SIZE,
-            PixelMode::Rgb,
-        );
-    }
-}
-
-#[test]
-fn roguelike_event_loader_resolves_every_new_asset() {
+fn event_art_is_one_size_and_served_for_its_event() {
     let service = repository_service();
-    for event_id in ROGUELIKE_EVENT_ASSET_IDS {
+    let events = crate::dig_loot::canonical_event_catalog();
+    let mut checked = 0;
+    for entry in std::fs::read_dir(repository_asset_root().join("events")).expect("event art") {
+        let path = entry.expect("event art entry").path();
+        let event_id = path
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("event art name");
+        assert!(
+            events.iter().any(|event| event.id == event_id),
+            "{event_id} has art but is not in the catalog"
+        );
+        let info = inspect_media(&std::fs::read(&path).expect("event art bytes"))
+            .expect("event art is an image");
+        assert_eq!(info.format, MediaFormat::Png, "{event_id}");
+        assert_eq!((info.width, info.height), EVENT_ASSET_SIZE, "{event_id}");
         let asset = service
             .get_event_art(event_id, "Stone")
             .expect("event asset");
         assert_eq!(asset.filename, format!("event_{event_id}.png"));
+        checked += 1;
     }
-}
-
-#[test]
-fn pressure_event_assets_are_consistently_sized_rgb_pngs() {
-    for event_id in PRESSURE_EVENT_ASSET_IDS {
-        assert_repository_png(
-            &Path::new("events").join(format!("{event_id}.png")),
-            EVENT_ASSET_SIZE,
-            PixelMode::Rgb,
-        );
-    }
-}
-
-#[test]
-fn pressure_event_loader_resolves_every_new_asset() {
-    let service = repository_service();
-    for event_id in PRESSURE_EVENT_ASSET_IDS {
-        let asset = service
-            .get_event_art(event_id, "Stone")
-            .expect("event asset");
-        assert_eq!(asset.filename, format!("event_{event_id}.png"));
-    }
+    assert!(checked > 0, "no event art was found");
 }

@@ -6,23 +6,18 @@
 //! performs around it: explicit lobby selection, cross-lobby match eviction,
 //! leave-all behavior, and reset serialization with fail-soft Discord cleanup.
 
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::dedicated_lobby_channel::{
-    ChannelId, GuildId, LobbyMessageIds, LobbyScope, MessageId, UserId,
+use crate::draft::DraftStateManager;
+use crate::lobby_service::{
+    LobbyClock, LobbyMessageIds, LobbyPlayerPort, LobbyScope, LobbyService, PendingMatchPort,
 };
-use crate::draft::{DraftStateManager, LobbyKind as DraftLobbyKind};
-use crate::embeds::LobbyKind;
-use crate::lobby_service::{LobbyClock, LobbyPlayerPort, LobbyService, PendingMatchPort};
-
-pub const AMBIGUOUS_LOBBY_MESSAGE: &str = concat!(
-    "❓ You're queued in both 🍽️ All You Can Feed and ",
-    "🧀 Whine & Cheese — add the `lobby` option to pick one."
-);
+use cama_domain::guild::{ChannelId, GuildId, MessageId, UserId};
 
 pub const RESET_NO_LOBBY_MESSAGE: &str =
     "❌ Join a lobby, or pass the `lobby` option to pick which lobby to reset.";
@@ -69,12 +64,6 @@ pub fn format_lobby_labels(kinds: &[LobbyKind]) -> String {
             )
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AllowedMentions {
-    Default,
-    None,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,11 +114,7 @@ pub trait LobbyRuntimeTransport: Send + Sync {
         Ok(())
     }
 
-    async fn respond_ephemerally(
-        &self,
-        _content: &str,
-        _allowed_mentions: AllowedMentions,
-    ) -> Result<(), String> {
+    async fn respond_ephemerally(&self, _content: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -166,14 +151,10 @@ impl ActiveDraftPort for () {
 impl ActiveDraftPort for DraftStateManager {
     fn active_draft_kind(&self, guild_id: GuildId) -> Option<LobbyKind> {
         let state = self.get_state(Some(guild_id.0))?;
-        let kind = state
+        let draft = state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lobby_kind;
-        Some(match kind {
-            DraftLobbyKind::Open => LobbyKind::Open,
-            DraftLobbyKind::LowSkill => LobbyKind::LowSkill,
-        })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(draft.lobby_kind)
     }
 }
 
@@ -234,11 +215,6 @@ where
             service,
             operation_locks: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    #[must_use]
-    pub const fn service(&self) -> &Arc<LobbyService<P, M, C>> {
-        &self.service
     }
 
     fn operation_locks(&self) -> MutexGuard<'_, BTreeMap<LobbyScope, Arc<tokio::sync::Mutex<()>>>> {
@@ -449,7 +425,7 @@ where
         let ids = lobby.message_ids;
         let service = Arc::clone(&self.service);
         if !matches!(
-            tokio::task::spawn_blocking(move || service.try_reset_lobby(scope)).await,
+            tokio::task::spawn_blocking(move || service.reset_lobby(scope)).await,
             Ok(Ok(true))
         ) {
             return self
@@ -506,9 +482,7 @@ where
             &mut publication_failures,
             scope,
             PublicationStage::Response,
-            transport
-                .respond_ephemerally(&content, AllowedMentions::Default)
-                .await,
+            transport.respond_ephemerally(&content).await,
         );
         ResetLobbyOutcome::Reset {
             scope,
@@ -526,9 +500,7 @@ where
     ) -> ResetLobbyOutcome {
         // Python's safe follow-up is fail-soft: failure to explain a refusal
         // must not convert the refusal into a state mutation.
-        let _ = transport
-            .respond_ephemerally(&content, AllowedMentions::Default)
-            .await;
+        let _ = transport.respond_ephemerally(&content).await;
         ResetLobbyOutcome::Refused {
             scope,
             reason,

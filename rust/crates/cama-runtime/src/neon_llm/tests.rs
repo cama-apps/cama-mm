@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cama_app::ai_services::{PlayerContext, PlayerRecord};
+use cama_app::ai_services::PlayerContext;
 
 use super::*;
 use crate::discord_transport::DiscordIdPlayerNameResolver;
@@ -25,13 +25,19 @@ fn alice() -> PlayerContext {
     PlayerContext {
         bankruptcy_count: 3,
         total_loans: 12,
-        ..PlayerContext::from_record(PlayerRecord {
-            username: "Alice".to_owned(),
-            balance: -40,
-            wins: 6,
-            losses: 4,
-            lowest_balance: Some(-500),
-        })
+        username: "Alice".to_owned(),
+        balance: -40,
+        debt_amount: Some(40),
+        win_rate: Some(60.0),
+        degen_score: None,
+        total_bets: 0,
+        negative_loans: 0,
+        total_fees_paid: 0,
+        biggest_win: None,
+        biggest_loss: None,
+        bet_win_rate: None,
+        times_in_debt: 0,
+        lowest_balance: Some(-500),
     }
 }
 

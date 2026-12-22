@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
+use cama_db_core::ledger::LedgerContext;
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -318,14 +321,6 @@ impl EconomyEventRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(value) => value,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -337,7 +332,7 @@ impl EconomyEventRepository {
         target_annual_rate: f64,
         now: i64,
     ) -> Result<PolicyState, EconomyEventRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO economy_policy_state (
@@ -391,7 +386,7 @@ impl EconomyEventRepository {
                  target_annual_rate=excluded.target_annual_rate,
                  target_annual_rate_override=excluded.target_annual_rate_override,
                  updated_at=excluded.updated_at",
-            params![Self::normalize_guild_id(guild_id), rate, default_rate, now],
+            params![normalize_guild_id(guild_id), rate, default_rate, now],
         )?;
         Ok(())
     }
@@ -406,7 +401,7 @@ impl EconomyEventRepository {
                 "SELECT guild_id, mode, target_annual_rate,
                         recovery_started_at, stable_since, updated_at
                  FROM economy_policy_state WHERE guild_id=?1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| {
                     let mode: String = row.get(1)?;
                     Ok((
@@ -437,7 +432,7 @@ impl EconomyEventRepository {
         guild_id: Option<i64>,
     ) -> Result<BalanceSheet, EconomyEventRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let raw = connection.query_row(
             "WITH player_totals AS (
                  SELECT COUNT(*) AS player_count,
@@ -569,7 +564,7 @@ impl EconomyEventRepository {
         balance_sheet: &BalanceSheet,
         captured_at: i64,
     ) -> Result<Snapshot, EconomyEventRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let annualized_30d = annualized_change(
             &connection,
@@ -654,7 +649,7 @@ impl EconomyEventRepository {
                  FROM economy_daily_snapshots
                  WHERE guild_id=?1 AND includes_deadlock_stock=1 AND includes_challenge_escrow=1
                  ORDER BY snapshot_date DESC LIMIT 1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 row_to_snapshot,
             )
             .optional()?)
@@ -677,7 +672,7 @@ impl EconomyEventRepository {
         windows: &[i64],
     ) -> Result<MonetaryTrends, EconomyEventRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut trends = BTreeMap::new();
         for requested_days in windows {
             let days = (*requested_days).max(1);
@@ -756,7 +751,7 @@ impl EconomyEventRepository {
         windows: &[i64],
     ) -> Result<FlowIndicators, EconomyEventRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut indicators = BTreeMap::new();
         for requested_days in windows {
             let days = (*requested_days).max(1);
@@ -824,7 +819,7 @@ impl EconomyEventRepository {
              WHERE guild_id=?1 AND discord_id>0 AND jopacoin_balance>0 ORDER BY jopacoin_balance",
         )?;
         let balances = statement
-            .query_map([Self::normalize_guild_id(guild_id)], |row| row.get(0))?
+            .query_map([normalize_guild_id(guild_id)], |row| row.get(0))?
             .collect::<Result<Vec<i64>, _>>()?;
         let count = balances.len();
         let total: i64 = balances.iter().sum();
@@ -875,7 +870,7 @@ impl EconomyEventRepository {
              GROUP BY source",
         )?;
         let rows = statement
-            .query_map(params![Self::normalize_guild_id(guild_id), cutoff], |row| {
+            .query_map(params![normalize_guild_id(guild_id), cutoff], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -909,7 +904,7 @@ impl EconomyEventRepository {
         event_date: &str,
     ) -> Result<Option<EconomyEvent>, EconomyEventRepositoryError> {
         let connection = self.connection()?;
-        select_event_for_date(&connection, Self::normalize_guild_id(guild_id), event_date)
+        select_event_for_date(&connection, normalize_guild_id(guild_id), event_date)
     }
 
     /// Insert a daily event and apply reserve/wallet effects exactly once.
@@ -923,7 +918,7 @@ impl EconomyEventRepository {
         guild_id: Option<i64>,
         draft: &EventDraft,
     ) -> Result<ActivationResult, EconomyEventRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = select_event_for_date(&transaction, guild_id, &draft.event_date)? {
@@ -961,14 +956,7 @@ impl EconomyEventRepository {
             ],
         )?;
         let event_id = transaction.last_insert_rowid();
-        let available = transaction
-            .query_row(
-                "SELECT COALESCE(total_collected,0) FROM nonprofit_fund WHERE guild_id=?1",
-                [guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let available = balances::nonprofit_total(&transaction, guild_id)?;
 
         let wallet_burn_rate = effects.wallet_burn_rate.max(0.0);
         let mut collected = 0_i64;
@@ -980,25 +968,28 @@ impl EconomyEventRepository {
                 json_string(&draft.event_date),
                 float_json(wallet_burn_rate),
             );
-            with_ledger_context(&transaction, event_id, &reason, &metadata, || {
-                for (player_id, balance) in &players {
-                    let debit = (*balance as f64 * wallet_burn_rate) as i64;
-                    if debit <= 0 {
-                        continue;
-                    }
-                    transaction.execute(
-                        "UPDATE players
+            LedgerContext::new("economy_event", &reason)
+                .related("daily_economy_event", event_id)
+                .metadata(&metadata)
+                .during(&transaction, || {
+                    for (player_id, balance) in &players {
+                        let debit = (*balance as f64 * wallet_burn_rate) as i64;
+                        if debit <= 0 {
+                            continue;
+                        }
+                        transaction.execute(
+                            "UPDATE players
                              SET jopacoin_balance=jopacoin_balance-?1,
                                  updated_at=CURRENT_TIMESTAMP
                              WHERE guild_id=?2 AND discord_id=?3",
-                        params![debit, guild_id, player_id],
-                    )?;
-                    collected = collected
-                        .checked_add(debit)
-                        .ok_or(rusqlite::Error::InvalidQuery)?;
-                }
-                cama_db_core::credit_nonprofit(&transaction, guild_id, collected)
-            })?;
+                            params![debit, guild_id, player_id],
+                        )?;
+                        collected = collected
+                            .checked_add(debit)
+                            .ok_or(rusqlite::Error::InvalidQuery)?;
+                    }
+                    balances::credit_nonprofit(&transaction, guild_id, collected)
+                })?;
         }
 
         let requested_release = effects.reserve_release_jc.max(0);
@@ -1012,31 +1003,34 @@ impl EconomyEventRepository {
                 let remainder = reserve_release % player_count;
                 let reason = format!("{} reserve release", draft.name);
                 let metadata = event_date_metadata(&draft.event_date);
-                with_ledger_context(&transaction, event_id, &reason, &metadata, || {
-                    transaction.execute(
-                        "UPDATE nonprofit_fund
+                LedgerContext::new("economy_event", &reason)
+                    .related("daily_economy_event", event_id)
+                    .metadata(&metadata)
+                    .during(&transaction, || {
+                        transaction.execute(
+                            "UPDATE nonprofit_fund
                              SET total_collected=total_collected-?1,
                                  updated_at=CURRENT_TIMESTAMP
                              WHERE guild_id=?2",
-                        params![reserve_release, guild_id],
-                    )?;
-                    for (index, player_id) in player_ids.iter().enumerate() {
-                        let credit = quotient
-                            + i64::from(i64::try_from(index).unwrap_or(i64::MAX) < remainder);
-                        if credit <= 0 {
-                            continue;
-                        }
-                        transaction.execute(
-                            "UPDATE players
+                            params![reserve_release, guild_id],
+                        )?;
+                        for (index, player_id) in player_ids.iter().enumerate() {
+                            let credit = quotient
+                                + i64::from(i64::try_from(index).unwrap_or(i64::MAX) < remainder);
+                            if credit <= 0 {
+                                continue;
+                            }
+                            transaction.execute(
+                                "UPDATE players
                                  SET jopacoin_balance=jopacoin_balance+?1,
                                      updated_at=CURRENT_TIMESTAMP
                                  WHERE guild_id=?2 AND discord_id=?3",
-                            params![credit, guild_id, player_id],
-                        )?;
-                        released_jc += credit;
-                    }
-                    Ok(())
-                })?;
+                                params![credit, guild_id, player_id],
+                            )?;
+                            released_jc += credit;
+                        }
+                        Ok(())
+                    })?;
             }
         }
 
@@ -1073,7 +1067,7 @@ impl EconomyEventRepository {
         Ok(connection.execute(
             "UPDATE economy_daily_events SET announced_at=?1
              WHERE guild_id=?2 AND event_id=?3 AND announced_at IS NULL",
-            params![now, Self::normalize_guild_id(guild_id), event_id],
+            params![now, normalize_guild_id(guild_id), event_id],
         )? == 1)
     }
 
@@ -1088,7 +1082,7 @@ impl EconomyEventRepository {
         Ok(connection.execute(
             "UPDATE economy_daily_events SET reminder_announced_at=?1
              WHERE guild_id=?2 AND event_id=?3 AND reminder_announced_at IS NULL",
-            params![now, Self::normalize_guild_id(guild_id), event_id],
+            params![now, normalize_guild_id(guild_id), event_id],
         )? == 1)
     }
 
@@ -1110,7 +1104,7 @@ impl EconomyEventRepository {
              ) AND includes_deadlock_stock=1 AND includes_challenge_escrow=1 AND actual_stock_change_jc IS NULL",
             params![
                 current_stock,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 event_date,
             ],
         )? == 1)
@@ -1343,30 +1337,6 @@ fn player_ids(transaction: &Transaction<'_>, guild_id: i64) -> Result<Vec<i64>, 
         "SELECT discord_id FROM players WHERE guild_id=?1 AND discord_id > 0 ORDER BY discord_id",
     )?;
     statement.query_map([guild_id], |row| row.get(0))?.collect()
-}
-
-fn with_ledger_context<F>(
-    transaction: &Transaction<'_>,
-    event_id: i64,
-    reason: &str,
-    metadata: &str,
-    operation: F,
-) -> Result<(), rusqlite::Error>
-where
-    F: FnOnce() -> Result<(), rusqlite::Error>,
-{
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id,source,related_type,related_id,reason,metadata
-         ) VALUES (1,'economy_event','daily_economy_event',?1,?2,?3)",
-        params![event_id.to_string(), reason, metadata],
-    )?;
-    let result = operation();
-    let clear_result = transaction.execute("DELETE FROM economy_ledger_context", []);
-    result?;
-    clear_result?;
-    Ok(())
 }
 
 fn event_date_metadata(event_date: &str) -> String {

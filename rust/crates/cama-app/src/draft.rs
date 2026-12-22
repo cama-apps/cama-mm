@@ -1,8 +1,11 @@
 //! Discord-independent Immortal Draft state, policy, and durable finalization.
 //!
 //! The runtime `/draft` provider drives this state machine and persists it
-//! through [`DraftStatePersistencePort`].
+//! through [`SqliteDraftStatePersistence`].
 
+use cama_domain::digest::sha256_hex;
+use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::unique_ids;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -10,7 +13,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use cama_db::draft_finalization::DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE;
@@ -56,54 +58,6 @@ pub fn draft_finalization_process_owner(guild_id: i64, session_id: u64) -> Strin
     format!("draft-live:{nonce}:{guild_id}:{session_id}")
 }
 
-pub const AMBIGUOUS_LOBBY_MESSAGE: &str = concat!(
-    "❓ You're queued in both 🍽️ All You Can Feed and 🧀 Whine & Cheese — ",
-    "add the `lobby` option to pick one."
-);
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LobbyKind {
-    #[default]
-    Open,
-    #[serde(rename = "lowskill")]
-    LowSkill,
-}
-
-impl LobbyKind {
-    #[must_use]
-    pub const fn value(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::LowSkill => "lowskill",
-        }
-    }
-
-    #[must_use]
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::Open => "All You Can Feed",
-            Self::LowSkill => "Whine & Cheese",
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Open => "🍽️ All You Can Feed",
-            Self::LowSkill => "🧀 Whine & Cheese",
-        }
-    }
-
-    pub fn parse(value: Option<&str>) -> Result<Self, DraftError> {
-        match value {
-            None | Some("open") => Ok(Self::Open),
-            Some("lowskill") => Ok(Self::LowSkill),
-            Some(other) => Err(DraftError::new(format!("Unknown lobby kind: {other}"))),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftPhase {
@@ -115,21 +69,6 @@ pub enum DraftPhase {
     LoserChoice,
     Drafting,
     Complete,
-}
-
-impl DraftPhase {
-    #[must_use]
-    pub const fn value(self) -> &'static str {
-        match self {
-            Self::Coinflip => "coinflip",
-            Self::WinnerChoice => "winner_choice",
-            Self::WinnerSideChoice => "winner_side_choice",
-            Self::WinnerHeroChoice => "winner_hero_choice",
-            Self::LoserChoice => "loser_choice",
-            Self::Drafting => "drafting",
-            Self::Complete => "complete",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -174,11 +113,6 @@ pub struct DraftState {
 }
 
 impl DraftState {
-    #[must_use]
-    pub fn new(guild_id: i64) -> Self {
-        Self::with_session(guild_id, LobbyKind::Open, 0)
-    }
-
     #[must_use]
     pub fn with_session(guild_id: i64, lobby_kind: LobbyKind, session_id: u64) -> Self {
         Self {
@@ -376,11 +310,6 @@ impl DraftState {
     pub fn to_snapshot(&self) -> DraftStateSnapshot {
         DraftStateSnapshot(self.clone())
     }
-
-    #[must_use]
-    pub fn from_snapshot(snapshot: DraftStateSnapshot) -> Self {
-        snapshot.0
-    }
 }
 
 /// Version of the serde envelope stored by the draft persistence boundary.
@@ -437,20 +366,6 @@ impl DraftStateSnapshot {
     #[must_use]
     pub fn envelope(&self, revision: u64) -> DraftStateEnvelope {
         DraftStateEnvelope::new(self.clone(), revision)
-    }
-
-    /// Encode the complete snapshot as its application-owned JSON payload.
-    pub fn to_json(&self) -> Result<String, DraftPersistenceError> {
-        serde_json::to_string(self).map_err(|error| DraftPersistenceError::Serialization {
-            message: error.to_string(),
-        })
-    }
-
-    /// Decode an application-owned JSON payload into a complete snapshot.
-    pub fn from_json(raw: &str) -> Result<Self, DraftPersistenceError> {
-        serde_json::from_str(raw).map_err(|error| DraftPersistenceError::Serialization {
-            message: error.to_string(),
-        })
     }
 }
 
@@ -661,7 +576,7 @@ impl DraftFinalizationPlan {
             completion_key: completion_key.clone(),
             guild_id,
             session_id,
-            pending_payload_sha256: draft_pending_payload_sha256(pending_payload_json),
+            pending_payload_sha256: sha256_hex(pending_payload_json),
             started_at,
             shuffle_timestamp,
             bet_lock_until,
@@ -681,7 +596,7 @@ impl DraftFinalizationPlan {
 
     pub fn validate(&self, pending_payload_json: &str) -> Result<(), DraftPersistenceError> {
         self.validate_structure()?;
-        if self.pending_payload_sha256 != draft_pending_payload_sha256(pending_payload_json) {
+        if self.pending_payload_sha256 != sha256_hex(pending_payload_json) {
             return Err(DraftPersistenceError::InvalidEnvelope {
                 message: "Draft finalization pending payload hash does not match".to_owned(),
             });
@@ -784,13 +699,6 @@ impl DraftFinalizationPlan {
             });
         }
         Ok(())
-    }
-
-    pub fn to_json(&self, pending_payload_json: &str) -> Result<String, DraftPersistenceError> {
-        self.validate(pending_payload_json)?;
-        serde_json::to_string(self).map_err(|error| DraftPersistenceError::Serialization {
-            message: error.to_string(),
-        })
     }
 
     pub fn from_json(raw: &str) -> Result<Self, DraftPersistenceError> {
@@ -946,12 +854,6 @@ impl DraftFinalizationPlanSeed {
         })?;
         Ok(seed)
     }
-}
-
-#[must_use]
-pub fn draft_pending_payload_sha256(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Errors crossing the draft persistence port.
@@ -1130,266 +1032,7 @@ pub struct DraftFinalizationJobSnapshot {
     pub lease_until: Option<i64>,
 }
 
-/// Persistence boundary shared by the Draft runtime and recovery observers.
-pub trait DraftStatePersistencePort: Send + Sync {
-    /// Load all active durable draft envelopes.
-    fn load_all(&self) -> Result<Vec<DraftStateEnvelope>, DraftPersistenceError>;
-
-    /// Allocate a session and create a new active draft.
-    fn create(
-        &self,
-        snapshot: &DraftStateSnapshot,
-    ) -> Result<DraftStateEnvelope, DraftPersistenceError>;
-
-    /// Allocate a session and create a snapshot plus recovery metadata in one
-    /// atomic row write.
-    fn create_envelope(
-        &self,
-        envelope: &DraftStateEnvelope,
-    ) -> Result<DraftStateEnvelope, DraftPersistenceError>;
-
-    /// Replace a snapshot under an optimistic-concurrency revision guard.
-    fn replace_if_revision(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        snapshot: &DraftStateSnapshot,
-    ) -> Result<DraftStateEnvelope, DraftPersistenceError>;
-
-    /// Replace a complete snapshot plus recovery metadata under the same
-    /// session-and-revision guard.
-    fn replace_envelope_if_revision(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        envelope: &DraftStateEnvelope,
-    ) -> Result<DraftStateEnvelope, DraftPersistenceError>;
-
-    /// Delete a snapshot under an optimistic-concurrency revision guard.
-    fn delete_if_revision(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-    ) -> Result<bool, DraftPersistenceError>;
-
-    /// Atomically create or recover the pending match for a fenced Complete
-    /// Draft and write its identity back to the durable envelope.
-    fn link_finalizing_pending_match(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        pending_payload_json: &str,
-        plan_json: &str,
-    ) -> Result<DraftPendingMatchLink, DraftPersistenceError> {
-        let _ = (
-            expected_session_id,
-            expected_revision,
-            pending_payload_json,
-            plan_json,
-        );
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "draft finalization linking is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-
-    /// Atomically link a pending match and expand a schema-v2 financial seed
-    /// from the same SQLite writer snapshot.
-    fn link_finalizing_pending_match_v2(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        pending_payload_json: &str,
-        plan_seed_json: &str,
-    ) -> Result<DraftPendingMatchLink, DraftPersistenceError> {
-        let _ = (
-            expected_session_id,
-            expected_revision,
-            pending_payload_json,
-            plan_seed_json,
-        );
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "Draft financial plan linking is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-
-    /// Load the exact pending-match JSON already named by a finalizing Draft.
-    /// Implementations must preserve the stored bytes so idempotent retries do
-    /// not discard forward-compatible pending-match fields.
-    fn linked_pending_payload(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-    ) -> Result<String, DraftPersistenceError> {
-        let _ = (session_id, pending_match_id);
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "raw pending-match recovery is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-
-    /// Load the exact immutable plan attached to a linked finalization job.
-    fn linked_finalization_plan(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-    ) -> Result<String, DraftPersistenceError> {
-        let _ = (session_id, pending_match_id);
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "raw Draft finalization plan recovery is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-
-    /// Load the typed financial stage without replaying the immutable setup
-    /// executor. This lets later publication metadata coexist with a finished
-    /// setup while keeping `linked` execution hash-checked.
-    fn finalizing_financial_setup_stage(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-    ) -> Result<DraftFinancialSetupStage, DraftPersistenceError> {
-        let _ = (session_id, pending_match_id);
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "Draft financial stage loading is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-
-    /// Claim or renew this session's finalization lease and atomically apply
-    /// (or validate the idempotent replay of) its frozen financial setup.
-    fn run_finalizing_financial_setup(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-        now: i64,
-    ) -> Result<DraftFinancialSetupRun, DraftPersistenceError> {
-        let _ = (session_id, pending_match_id, now);
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "Draft financial setup is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-
-    /// Load the durable publication job without mutating its lease.  Older
-    /// persistence adapters may omit publication recovery and retain the
-    /// source-compatible default error.
-    fn finalization_job(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-    ) -> Result<Option<DraftFinalizationJobSnapshot>, DraftPersistenceError> {
-        let _ = (session_id, pending_match_id);
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "Draft finalization job recovery is not supported for guild {guild_id}"
-            ),
-        })
-    }
-
-    /// Claim or renew the publication worker lease under a revision CAS.
-    #[allow(clippy::too_many_arguments)]
-    fn claim_finalization_job(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-        expected_revision: u64,
-        owner: &str,
-        now: i64,
-        lease_until: i64,
-    ) -> Result<DraftFinalizationJobSnapshot, DraftPersistenceError> {
-        let _ = (
-            session_id,
-            pending_match_id,
-            expected_revision,
-            owner,
-            now,
-            lease_until,
-        );
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "Draft finalization job leasing is not supported for guild {guild_id}"
-            ),
-        })
-    }
-
-    /// Persist one idempotent publication receipt (or any forward-compatible
-    /// recovery marker) under a leased stage/revision CAS.  The stage may be
-    /// unchanged when only progress advances.
-    #[allow(clippy::too_many_arguments)]
-    fn advance_finalization_job(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-        expected_revision: u64,
-        expected_stage: &str,
-        next_stage: &str,
-        progress_patch_json: &str,
-        owner: &str,
-        now: i64,
-    ) -> Result<DraftFinalizationJobSnapshot, DraftPersistenceError> {
-        let _ = (
-            session_id,
-            pending_match_id,
-            expected_revision,
-            expected_stage,
-            next_stage,
-            progress_patch_json,
-            owner,
-            now,
-        );
-        Err(DraftPersistenceError::Backend {
-            message: format!("Draft finalization progress is not supported for guild {guild_id}"),
-        })
-    }
-
-    /// Mark the linked finalization job terminal after the live provider has
-    /// completed every required downstream operation. Implementations must
-    /// lease and CAS the job so a stale worker cannot hide recoverable work.
-    fn complete_finalization_job(
-        &self,
-        guild_id: i64,
-        session_id: u64,
-        pending_match_id: i64,
-        expected_draft_revision: u64,
-        now: i64,
-    ) -> Result<(), DraftPersistenceError> {
-        let _ = (session_id, pending_match_id, expected_draft_revision, now);
-        Err(DraftPersistenceError::Backend {
-            message: format!(
-                "Draft finalization completion is not supported for guild {guild_id} by this persistence port"
-            ),
-        })
-    }
-}
-
-/// Short compatibility alias for callers that refer to the boundary as the
-/// generic draft persistence port.
-pub use DraftStatePersistencePort as DraftPersistencePort;
-
-/// Existing-schema SQLite implementation of [`DraftStatePersistencePort`].
-///
-/// This adapter is deliberately not installed into `DraftStateManager`; the
-/// runtime cutover can choose when to hydrate and publish it.
+/// Durable drafts and their finalization jobs, stored in SQLite.
 #[derive(Clone, Debug)]
 pub struct SqliteDraftStatePersistence {
     repository: cama_db::draft_state::DraftStateRepository,
@@ -1421,10 +1064,9 @@ impl SqliteDraftStatePersistence {
         }
         Ok(envelope)
     }
-}
 
-impl DraftStatePersistencePort for SqliteDraftStatePersistence {
-    fn load_all(&self) -> Result<Vec<DraftStateEnvelope>, DraftPersistenceError> {
+    /// Load all active durable draft envelopes.
+    pub fn load_all(&self) -> Result<Vec<DraftStateEnvelope>, DraftPersistenceError> {
         self.repository
             .load_all()?
             .into_iter()
@@ -1432,14 +1074,9 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
             .collect()
     }
 
-    fn create(
-        &self,
-        snapshot: &DraftStateSnapshot,
-    ) -> Result<DraftStateEnvelope, DraftPersistenceError> {
-        self.create_envelope(&snapshot.envelope(1))
-    }
-
-    fn create_envelope(
+    /// Allocate a session and create a snapshot plus recovery metadata in one
+    /// atomic row write.
+    pub fn create_envelope(
         &self,
         envelope: &DraftStateEnvelope,
     ) -> Result<DraftStateEnvelope, DraftPersistenceError> {
@@ -1453,29 +1090,9 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         )
     }
 
-    fn replace_if_revision(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        snapshot: &DraftStateSnapshot,
-    ) -> Result<DraftStateEnvelope, DraftPersistenceError> {
-        if snapshot.as_state().guild_id != guild_id {
-            return Err(DraftPersistenceError::Conflict {
-                guild_id,
-                reason: "snapshot guild does not match CAS guild".to_owned(),
-            });
-        }
-        let state_json = snapshot.to_json()?;
-        Self::decode(self.repository.replace_if_revision(
-            guild_id,
-            expected_session_id,
-            expected_revision,
-            &state_json,
-        )?)
-    }
-
-    fn replace_envelope_if_revision(
+    /// Replace a complete snapshot plus recovery metadata under the same
+    /// session-and-revision guard.
+    pub fn replace_envelope_if_revision(
         &self,
         guild_id: i64,
         expected_session_id: u64,
@@ -1498,7 +1115,8 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         )?)
     }
 
-    fn delete_if_revision(
+    /// Delete a snapshot under an optimistic-concurrency revision guard.
+    pub fn delete_if_revision(
         &self,
         guild_id: i64,
         expected_session_id: u64,
@@ -1509,39 +1127,9 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
             .delete_if_revision(guild_id, expected_session_id, expected_revision)?)
     }
 
-    fn link_finalizing_pending_match(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        pending_payload_json: &str,
-        plan_json: &str,
-    ) -> Result<DraftPendingMatchLink, DraftPersistenceError> {
-        DraftFinalizationPlan::from_json(plan_json)?;
-        let linked = self.finalization.link_pending_match_validated(
-            guild_id,
-            expected_session_id,
-            expected_revision,
-            pending_payload_json,
-            plan_json,
-            |raw| {
-                DraftStateEnvelope::from_json(raw)
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            },
-        )?;
-        Ok(DraftPendingMatchLink {
-            envelope: Self::decode(linked.draft)?,
-            completion_key: linked.completion_key,
-            pending_match_id: linked.pending_match_id,
-            pending_payload_json: linked.pending_payload_json,
-            plan_json: linked.job.plan_json,
-            pending_created: linked.pending_created,
-            job_created: linked.job_created,
-        })
-    }
-
-    fn link_finalizing_pending_match_v2(
+    /// Atomically link a pending match and expand a schema-v2 financial seed
+    /// from the same SQLite writer snapshot.
+    pub fn link_finalizing_pending_match_v2(
         &self,
         guild_id: i64,
         expected_session_id: u64,
@@ -1578,7 +1166,10 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         })
     }
 
-    fn linked_pending_payload(
+    /// Load the exact pending-match JSON already named by a finalizing Draft.
+    /// Implementations must preserve the stored bytes so idempotent retries do
+    /// not discard forward-compatible pending-match fields.
+    pub fn linked_pending_payload(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1589,7 +1180,8 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
             .map_err(Into::into)
     }
 
-    fn linked_finalization_plan(
+    /// Load the exact immutable plan attached to a linked finalization job.
+    pub fn linked_finalization_plan(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1603,7 +1195,10 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
             .map_err(Into::into)
     }
 
-    fn finalizing_financial_setup_stage(
+    /// Load the typed financial stage without replaying the immutable setup
+    /// executor. This lets later publication metadata coexist with a finished
+    /// setup while keeping `linked` execution hash-checked.
+    pub fn finalizing_financial_setup_stage(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1636,7 +1231,9 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         }
     }
 
-    fn run_finalizing_financial_setup(
+    /// Claim or renew this session's finalization lease and atomically apply
+    /// (or validate the idempotent replay of) its frozen financial setup.
+    pub fn run_finalizing_financial_setup(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1709,7 +1306,10 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
             })
     }
 
-    fn finalization_job(
+    /// Load the durable publication job without mutating its lease.  Older
+    /// persistence adapters may omit publication recovery and retain the
+    /// source-compatible default error.
+    pub fn finalization_job(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1743,8 +1343,9 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         }))
     }
 
+    /// Claim or renew the publication worker lease under a revision CAS.
     #[allow(clippy::too_many_arguments)]
-    fn claim_finalization_job(
+    pub fn claim_finalization_job(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1802,8 +1403,11 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         })
     }
 
+    /// Persist one idempotent publication receipt (or any forward-compatible
+    /// recovery marker) under a leased stage/revision CAS.  The stage may be
+    /// unchanged when only progress advances.
     #[allow(clippy::too_many_arguments)]
-    fn advance_finalization_job(
+    pub fn advance_finalization_job(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1866,7 +1470,10 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         })
     }
 
-    fn complete_finalization_job(
+    /// Mark the linked finalization job terminal after the live provider has
+    /// completed every required downstream operation. Implementations must
+    /// lease and CAS the job so a stale worker cannot hide recoverable work.
+    pub fn complete_finalization_job(
         &self,
         guild_id: i64,
         session_id: u64,
@@ -1944,47 +1551,6 @@ impl DraftStatePersistencePort for SqliteDraftStatePersistence {
         Ok(())
     }
 }
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PendingMatchState {
-    pub pending_match_id: Option<i64>,
-    pub lobby_kind: String,
-    pub radiant_team_ids: Vec<i64>,
-    pub dire_team_ids: Vec<i64>,
-    pub excluded_player_ids: Vec<i64>,
-    pub excluded_conditional_player_ids: Vec<i64>,
-    pub exclusion_updates_deferred: bool,
-    pub full_exclusion_increment_ids: Vec<i64>,
-    pub radiant_value: f64,
-    pub dire_value: f64,
-    pub value_diff: f64,
-    pub first_pick_team: String,
-    pub shuffle_timestamp: i64,
-    pub bet_lock_until: i64,
-    pub shuffle_message_id: Option<i64>,
-    pub shuffle_channel_id: Option<i64>,
-    pub shuffle_message_jump_url: Option<String>,
-    pub origin_channel_id: Option<i64>,
-    pub thread_shuffle_thread_id: Option<i64>,
-    pub thread_shuffle_message_id: Option<i64>,
-    pub is_draft: bool,
-    pub is_bomb_pot: bool,
-}
-
-impl PendingMatchState {
-    #[must_use]
-    pub fn to_snapshot(&self) -> PendingMatchSnapshot {
-        PendingMatchSnapshot(self.clone())
-    }
-
-    #[must_use]
-    pub fn from_snapshot(snapshot: PendingMatchSnapshot) -> Self {
-        snapshot.0
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PendingMatchSnapshot(PendingMatchState);
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
@@ -2235,7 +1801,7 @@ impl DraftService {
         forced_include_ids: &[i64],
         pool_size: usize,
     ) -> Result<PoolSelectionResult, DraftError> {
-        let all_player_ids = deduplicated(
+        let all_player_ids = unique_ids(
             regular_player_ids
                 .iter()
                 .chain(conditional_player_ids)
@@ -2247,7 +1813,7 @@ impl DraftService {
                 all_player_ids.len()
             )));
         }
-        let forced = deduplicated(forced_include_ids.iter().copied());
+        let forced = unique_ids(forced_include_ids.iter().copied());
         if forced.len() > pool_size {
             return Err(DraftError::new(
                 "Too many forced-include players for pool size.",
@@ -2264,7 +1830,7 @@ impl DraftService {
         let forced_set = forced.iter().copied().collect::<BTreeSet<_>>();
         let mut selected = forced;
         for group in [regular_player_ids, conditional_player_ids] {
-            let mut ranked = deduplicated(group.iter().copied())
+            let mut ranked = unique_ids(group.iter().copied())
                 .into_iter()
                 .enumerate()
                 .filter(|(_, player_id)| !forced_set.contains(player_id))
@@ -2339,14 +1905,6 @@ fn closest_rating_captain(
         }))
 }
 
-fn deduplicated(values: impl IntoIterator<Item = i64>) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    values
-        .into_iter()
-        .filter(|value| seen.insert(*value))
-        .collect()
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DraftEmbed {
     pub title: String,
@@ -2371,6 +1929,21 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
     use tempfile::NamedTempFile;
+
+    impl DraftState {
+        fn new(guild_id: i64) -> Self {
+            Self::with_session(guild_id, LobbyKind::Open, 0)
+        }
+    }
+
+    /// The state as it reads back from its persisted JSON.
+    fn reloaded(state: &DraftState) -> DraftState {
+        let json = serde_json::to_string(&state.to_snapshot()).expect("encode draft state");
+        serde_json::from_str::<DraftStateSnapshot>(&json)
+            .expect("decode draft state")
+            .as_state()
+            .clone()
+    }
 
     const TEST_GUILD_ID: i64 = 123;
 
@@ -2542,7 +2115,7 @@ mod tests {
         state.player_pool_ids = vec![1, 2, 3];
         state.full_exclusion_increment_ids = vec![11, 12];
         state.excluded_conditional_player_ids = vec![13];
-        let restored = DraftState::from_snapshot(state.to_snapshot());
+        let restored = reloaded(&state);
         assert_eq!(restored, state);
     }
 
@@ -2559,7 +2132,7 @@ mod tests {
             if let Some(ids) = &current {
                 legacy["excluded_conditional_player_ids"] = serde_json::json!(ids);
             }
-            let restored = DraftStateSnapshot::from_json(&legacy.to_string()).unwrap();
+            let restored = serde_json::from_str::<DraftStateSnapshot>(&legacy.to_string()).unwrap();
             let expected = current.filter(|ids| !ids.is_empty()).unwrap_or(vec![13]);
             assert_eq!(
                 restored.as_state().excluded_conditional_player_ids,
@@ -2567,8 +2140,7 @@ mod tests {
             );
             assert!(restored.as_state().full_exclusion_increment_ids.is_empty());
             assert!(
-                !restored
-                    .to_json()
+                !serde_json::to_string(&restored)
                     .unwrap()
                     .contains("half_exclusion_increment_ids")
             );
@@ -2682,26 +2254,6 @@ mod tests {
             json!({"attempt": 3, "flags": ["a", "b"]})
         );
         assert_eq!(replaced.state.as_state(), &replacement);
-
-        let mut bare_replacement = replacement.clone();
-        bare_replacement.current_pick_index = 7;
-        let preserved = persistence
-            .replace_if_revision(
-                TEST_GUILD_ID,
-                replaced.session_id,
-                replaced.revision,
-                &bare_replacement.to_snapshot(),
-            )
-            .expect("replace snapshot while preserving recovery metadata");
-        assert_eq!(preserved.deadline_at, Some(1_700_000_100));
-        assert!(!preserved.finalizing);
-        assert_eq!(preserved.pending_match_id, Some(88));
-        assert_eq!(preserved.application_metadata["future_mode"], json!("beta"));
-        assert_eq!(
-            preserved.application_metadata["provider_context"],
-            json!({"attempt": 3, "flags": ["a", "b"]})
-        );
-        assert_eq!(preserved.state.as_state(), &bare_replacement);
     }
 
     #[test]
@@ -2777,10 +2329,7 @@ mod tests {
         )
         .expect("build finalization plan");
         assert_eq!(plan.completion_key, format!("draft:{TEST_GUILD_ID}:9"));
-        assert_eq!(
-            plan.pending_payload_sha256,
-            draft_pending_payload_sha256(pending_payload)
-        );
+        assert_eq!(plan.pending_payload_sha256, sha256_hex(pending_payload));
         assert_eq!(plan.started_at, 1_700_000_000);
         assert_eq!(plan.shuffle_timestamp, 1_700_000_000);
         assert_eq!(plan.bet_lock_until, 1_700_000_600);
@@ -2805,26 +2354,16 @@ mod tests {
             );
         }
 
-        let mut raw: serde_json::Value = serde_json::from_str(
-            &plan
-                .to_json(pending_payload)
-                .expect("encode finalization plan"),
-        )
-        .expect("decode finalization plan JSON");
+        let mut raw = serde_json::to_value(&plan).expect("encode finalization plan");
         raw["future_plan"] = json!({"keep": [1, 2, 3]});
         raw["source"]["future_delivery"] = json!("preserved");
         let decoded = DraftFinalizationPlan::from_json(&raw.to_string())
             .expect("decode forward-compatible plan");
-        let reencoded: serde_json::Value = serde_json::from_str(
-            &decoded
-                .to_json(pending_payload)
-                .expect("reencode forward-compatible plan"),
-        )
-        .expect("decode reencoded plan");
+        let reencoded = serde_json::to_value(&decoded).expect("reencode forward-compatible plan");
         assert_eq!(reencoded["future_plan"], json!({"keep": [1, 2, 3]}));
         assert_eq!(reencoded["source"]["future_delivery"], json!("preserved"));
         assert!(matches!(
-            decoded.to_json("{\"different\":true}"),
+            decoded.validate("{\"different\":true}"),
             Err(DraftPersistenceError::InvalidEnvelope { .. })
         ));
     }
@@ -2926,83 +2465,6 @@ mod tests {
             spectator_top_percentage_bits: format!("{:016x}", 0.02_f64.to_bits()),
             extensions: BTreeMap::new(),
         }
-    }
-
-    #[test]
-    fn a_legacy_typed_plan_is_refused_at_the_link_boundary() {
-        let fixture = NamedTempFile::new().expect("create typed-link fixture");
-        crate::test_support::copy_migrated_database(fixture.path())
-            .expect("copy typed-link fixture");
-        let persistence = SqliteDraftStatePersistence::new(fixture.path());
-        let mut state = DraftState::with_session(TEST_GUILD_ID, LobbyKind::Open, 0);
-        state.phase = DraftPhase::Complete;
-        let mut envelope = state.to_snapshot().envelope(1);
-        envelope.finalizing = true;
-        envelope.deadline_at = None;
-        let created = persistence
-            .create_envelope(&envelope)
-            .expect("create fenced envelope");
-        let pending_payload = json!({
-            "shuffle_timestamp": 1_700_000_000_i64,
-            "is_bomb_pot": false,
-            "future_pending": {"keep": true}
-        })
-        .to_string();
-        let plan = DraftFinalizationPlan::new(
-            TEST_GUILD_ID,
-            created.session_id,
-            &pending_payload,
-            1_700_000_000,
-            1_700_000_000,
-            1_700_000_600,
-            false,
-            LobbyKind::Open,
-            Some(10),
-            Some(20),
-            Some(30),
-            Some(40),
-            Some(50),
-        )
-        .expect("build typed plan")
-        .to_json(&pending_payload)
-        .expect("encode typed plan");
-
-        // A legacy plan carries no financial setup, so `run_leased_financial_setup`
-        // would refuse it and the job would pin itself at `linked` forever,
-        // reappearing in every recovery pass. The link boundary refuses it first.
-        let error = persistence
-            .link_finalizing_pending_match(
-                TEST_GUILD_ID,
-                created.session_id,
-                created.revision,
-                &pending_payload,
-                &plan,
-            )
-            .expect_err("a legacy plan is not linkable");
-        assert!(matches!(error, DraftPersistenceError::Serialization { .. }));
-        let connection = Connection::open(fixture.path()).expect("reopen typed-link fixture");
-        assert_eq!(
-            connection
-                .query_row("SELECT COUNT(*) FROM pending_matches", [], |row| row
-                    .get::<_, i64>(0))
-                .expect("count pending matches"),
-            0
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT COUNT(*) FROM draft_finalization_jobs", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .expect("count finalization jobs"),
-            0
-        );
-        assert_eq!(
-            persistence
-                .load_all()
-                .expect("reload untouched envelope")
-                .len(),
-            1
-        );
     }
 
     #[test]
@@ -3306,20 +2768,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pending_exclusion_update_metadata_survives_round_trip() {
-        let state = PendingMatchState {
-            lobby_kind: "lowskill".to_owned(),
-            exclusion_updates_deferred: true,
-            full_exclusion_increment_ids: vec![11, 12],
-            ..PendingMatchState::default()
-        };
-        let restored = PendingMatchState::from_snapshot(state.to_snapshot());
-        assert_eq!(restored.lobby_kind, "lowskill");
-        assert!(restored.exclusion_updates_deferred);
-        assert_eq!(restored.full_exclusion_increment_ids, [11, 12]);
-    }
-
-    #[test]
     fn test_player_pool_data_serialization() {
         let mut state = DraftState::new(123);
         state.player_pool_ids = vec![1, 2, 3];
@@ -3328,7 +2776,7 @@ mod tests {
             (2, cached("Bob", 1650.0, &["3"])),
             (3, cached("Charlie", 1500.0, &["1", "2", "3", "4", "5"])),
         ]);
-        let restored = DraftState::from_snapshot(state.to_snapshot());
+        let restored = reloaded(&state);
         assert_eq!(restored.player_pool_data, state.player_pool_data);
         assert_eq!(restored.player_pool_data[&1].rating, 1800.5);
         assert!(restored.player_pool_data[&1].roles.is_empty());

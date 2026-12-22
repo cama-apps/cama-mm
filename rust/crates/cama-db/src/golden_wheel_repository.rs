@@ -6,12 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use thiserror::Error;
 
 use crate::open_runtime_connection;
-use crate::wheel_spin_repository::{
-    NewWheelSpin, WheelSpinRecord, WheelSpinRepository, WheelSpinRepositoryError,
-};
+use crate::wheel_spin_repository::WheelSpinRepositoryError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GoldenBalanceRow {
@@ -21,33 +20,6 @@ pub struct GoldenBalanceRow {
     pub balance: i64,
     pub wins: i64,
     pub glicko_rating: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct GoldenSpinLog {
-    pub discord_id: i64,
-    pub guild_id: Option<i64>,
-    pub result: i64,
-    pub spin_time: i64,
-    pub is_golden: bool,
-}
-
-impl GoldenSpinLog {
-    #[must_use]
-    pub const fn legacy(
-        discord_id: i64,
-        guild_id: Option<i64>,
-        result: i64,
-        spin_time: i64,
-    ) -> Self {
-        Self {
-            discord_id,
-            guild_id,
-            result,
-            spin_time,
-            is_golden: false,
-        }
-    }
 }
 
 #[derive(Debug, Error)]
@@ -70,14 +42,6 @@ impl GoldenWheelRepository {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-        }
-    }
-
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
         }
     }
 
@@ -107,7 +71,7 @@ impl GoldenWheelRepository {
               LIMIT ?3",
         )?;
         let rows = statement.query_map(
-            (Self::normalize_guild_id(guild_id), min_balance, sql_limit),
+            (normalize_guild_id(guild_id), min_balance, sql_limit),
             |row| {
                 Ok(GoldenBalanceRow {
                     discord_id: row.get(0)?,
@@ -133,28 +97,9 @@ impl GoldenWheelRepository {
                 "SELECT COALESCE(SUM(jopacoin_balance), 0)
                    FROM players
                   WHERE guild_id = ?1 AND discord_id > 0 AND COALESCE(jopacoin_balance, 0) > 0",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
-            .map_err(Into::into)
-    }
-
-    /// Persist a spin through the existing wheel-spins adapter.
-    pub fn log_wheel_spin(&self, spin: GoldenSpinLog) -> Result<i64, GoldenWheelRepositoryError> {
-        let mut record =
-            NewWheelSpin::legacy(spin.discord_id, spin.guild_id, spin.result, spin.spin_time);
-        record.is_golden = spin.is_golden;
-        WheelSpinRepository::new(&self.path)
-            .log_wheel_spin(&record)
-            .map_err(Into::into)
-    }
-
-    pub fn get_wheel_spin(
-        &self,
-        spin_id: i64,
-    ) -> Result<Option<WheelSpinRecord>, GoldenWheelRepositoryError> {
-        WheelSpinRepository::new(&self.path)
-            .get_wheel_spin(spin_id)
             .map_err(Into::into)
     }
 }

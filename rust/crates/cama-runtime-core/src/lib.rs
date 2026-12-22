@@ -5,6 +5,9 @@
 
 #[path = "../../cama-runtime/src/application_config.rs"]
 pub mod application_config;
+#[doc(hidden)]
+#[path = "../../cama-runtime/src/blocking.rs"]
+pub mod blocking;
 #[path = "../../cama-runtime/src/config.rs"]
 pub mod config;
 #[path = "../../cama-runtime/src/discord_transport.rs"]
@@ -26,6 +29,9 @@ pub mod option_ext;
 pub mod raw_reactions;
 #[path = "../../cama-runtime/src/registration.rs"]
 pub mod registration;
+#[doc(hidden)]
+#[path = "../../cama-runtime/src/replies.rs"]
+pub mod replies;
 #[path = "../../cama-runtime/src/runtime_ports.rs"]
 pub mod runtime_ports;
 

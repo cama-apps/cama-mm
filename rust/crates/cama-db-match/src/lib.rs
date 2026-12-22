@@ -2,9 +2,7 @@
 
 #[cfg(test)]
 pub(crate) use cama_db_core::schema_manager;
-pub(crate) use cama_db_core::{
-    RuntimeConnection, json_numeric, open_runtime_connection, steam_identity,
-};
+pub(crate) use cama_db_core::{RuntimeConnection, json_numeric, open_runtime_connection};
 
 #[path = "../../cama-db/src/core_repositories.rs"]
 pub mod core_repositories;

@@ -7,13 +7,25 @@ use cama_domain::game_date::game_date_for_timestamp;
 use rusqlite::{Connection, params};
 
 use super::*;
+use crate::boss_multi_tier::tests::{
+    NoBankruptcy, NoEconomyEvent, RecordingOutcomeSink, SequenceEntropy,
+};
 use crate::boss_multi_tier::{
     BossAuditRecord, BossCombatPreparationPort, BossCombatPreparationRequest, BossRepositoryPort,
     BossStatus, CombatEffects, CombatState, EchoRecord, GearRepairPort, GearSnapshot,
-    PausedBossDuel, PendingPrompt, PlayerKey, PromptOption, RepositoryCommit, SequenceEntropy,
-    StartBossDuelOutcome,
+    PausedBossDuel, PendingPrompt, PlayerKey, PromptOption, RepositoryCommit, StartBossDuelOutcome,
 };
-use crate::vanity_tax_service::{VanityMember, VanityTaxService};
+use crate::vanity_tax_service::VanityTaxService;
+
+impl SqliteBossRepository {
+    fn active_duel(&self, key: PlayerKey) -> Option<PausedBossDuel> {
+        let row = self
+            .repository
+            .active_duel(database_key(key))
+            .expect("active duel")?;
+        Some(paused_duel_from_row(&row).expect("stored duel"))
+    }
+}
 
 const PLAYER: i64 = 84_001;
 const GUILD: i64 = 84_002;
@@ -762,6 +774,43 @@ fn retreat_atomically_moves_depth_and_audits_once() {
 }
 
 #[test]
+fn retreat_leaves_other_boundaries_untouched() {
+    let database = fixture();
+    let connection = Connection::open(database.path()).expect("retreat DB");
+    let wounded = json!({
+        "boss_id": "crystalia",
+        "status": "active",
+        "hp_remaining": 3,
+        "hp_max": 14,
+    });
+    connection
+        .execute(
+            "UPDATE tunnels SET boss_progress=json_set(boss_progress,'$.\"50\"',json(?1))
+              WHERE discord_id=?2 AND guild_id=?3",
+            params![wounded.to_string(), PLAYER, GUILD],
+        )
+        .expect("wound the next boss");
+    pinnacle_runtime(&database)
+        .retreat(
+            pinnacle_request(1_700_000_000),
+            SequenceEntropy::new(Vec::new(), Vec::new(), vec![2]),
+        )
+        .expect("regular retreat");
+    let saved: String = connection
+        .query_row(
+            "SELECT json_extract(boss_progress,'$.\"50\"') FROM tunnels
+              WHERE discord_id=?1 AND guild_id=?2",
+            params![PLAYER, GUILD],
+            |row| row.get(0),
+        )
+        .expect("boss progress");
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).expect("saved boss"),
+        wounded
+    );
+}
+
+#[test]
 fn pinnacle_retreat_forfeits_half_carried_wager_in_actor_transaction() {
     let database = fixture();
     set_pinnacle(&database, 2, "phase1_defeated", None);
@@ -1145,7 +1194,7 @@ fn live_boss_victory_gates_the_next_dig_until_a_route_is_chosen() {
         paid: false,
         forced_event: false,
     };
-    let blocked = runtime.dig(dig).expect("gated dig");
+    let blocked = runtime.dig_outcome(dig).expect("gated dig");
     assert!(!blocked.success);
     assert!(blocked.route_choice_required);
 
@@ -1163,7 +1212,12 @@ fn live_boss_victory_gates_the_next_dig_until_a_route_is_chosen() {
         status.active_route.map(|route| route.id),
         Some(chosen.as_str())
     );
-    assert!(!runtime.dig(dig).expect("ungated dig").route_choice_required);
+    assert!(
+        !runtime
+            .dig_outcome(dig)
+            .expect("ungated dig")
+            .route_choice_required
+    );
 }
 
 /// Park the tunnel before a one-HP Nameless Depth, the trophy boss every
@@ -1676,13 +1730,11 @@ fn production_adapter_runs_policy_to_a_durable_mechanic_pause() {
     let mut service = crate::boss_multi_tier::BossMultiTierService::new(
         repository,
         SequenceEntropy::new(vec![0.99], vec![0, 0], vec![11]),
-        crate::boss_multi_tier::FixedClock {
-            unix_seconds: 1_700_000_000,
-        },
-        crate::boss_multi_tier::NoEconomyEvent,
-        crate::boss_multi_tier::NoBankruptcy,
+        1_700_000_000,
+        NoEconomyEvent,
+        NoBankruptcy,
         gear,
-        crate::boss_multi_tier::InMemoryBossOutcomeSink::default(),
+        RecordingOutcomeSink::default(),
     );
     let outcome = service
         .start_boss_duel(key(), RiskTier::Bold, 0)
@@ -1701,13 +1753,11 @@ fn phase_event_is_consumed_before_a_pause_and_stays_consumed_after_restart() {
     let mut service = crate::boss_multi_tier::BossMultiTierService::new(
         SqliteBossRepository::new(database.path(), 1_700_000_000),
         SequenceEntropy::constant(0.99),
-        crate::boss_multi_tier::FixedClock {
-            unix_seconds: 1_700_000_000,
-        },
-        crate::boss_multi_tier::NoEconomyEvent,
-        crate::boss_multi_tier::NoBankruptcy,
+        1_700_000_000,
+        NoEconomyEvent,
+        NoBankruptcy,
         SqliteBossGearRepair::new(database.path()),
-        crate::boss_multi_tier::InMemoryBossOutcomeSink::default(),
+        RecordingOutcomeSink::default(),
     );
     let outcome = service
         .start_boss_duel(key(), RiskTier::Cautious, 10)
@@ -1814,11 +1864,7 @@ fn combat_preparation_composes_gear_mana_light_cheers_relics_pet_and_prep() {
         BossCombatPreparationRequest {
             key: key(),
             tunnel: &tunnel,
-            boss: crate::dig_bosses::boss_by_id("grothak").expect("boss"),
             boundary: 25,
-            risk_tier: RiskTier::Cautious,
-            wager: 10,
-            echo_applied: false,
             now,
         },
         base,
@@ -1868,11 +1914,7 @@ fn survival_is_zero_parity_and_adds_a_capped_shared_accuracy_bonus() {
             BossCombatPreparationRequest {
                 key: key(),
                 tunnel: &tunnel,
-                boss: crate::dig_bosses::boss_by_id("grothak").expect("boss"),
                 boundary: 25,
-                risk_tier: RiskTier::Cautious,
-                wager: 10,
-                echo_applied: false,
                 now: 1_700_000_000,
             },
             base.clone(),
@@ -2140,11 +2182,7 @@ fn whetstone_adds_one_after_the_prepared_damage_value() {
         BossCombatPreparationRequest {
             key: key(),
             tunnel: &tunnel,
-            boss: crate::dig_bosses::boss_by_id("grothak").expect("boss"),
             boundary: 25,
-            risk_tier: RiskTier::Reckless,
-            wager: 0,
-            echo_applied: false,
             now: 1_700_000_000,
         },
         CombatState {
@@ -2254,11 +2292,7 @@ fn boss_prep_effect_helpers_are_applied_by_the_typed_combat_preparation() {
         BossCombatPreparationRequest {
             key: key(),
             tunnel: &tunnel,
-            boss: crate::dig_bosses::boss_by_id("grothak").expect("boss"),
             boundary: 25,
-            risk_tier: RiskTier::Cautious,
-            wager: 0,
-            echo_applied: false,
             now: 1_700_000_000,
         },
         CombatState {
@@ -2303,11 +2337,7 @@ fn boss_prep_effect_helpers_are_applied_by_the_typed_combat_preparation() {
         BossCombatPreparationRequest {
             key: key(),
             tunnel: &rescue_tunnel,
-            boss: crate::dig_bosses::boss_by_id("grothak").expect("boss"),
             boundary: 25,
-            risk_tier: RiskTier::Cautious,
-            wager: 0,
-            echo_applied: false,
             now: 1_700_000_000,
         },
         CombatState {
@@ -2707,17 +2737,8 @@ fn abandoned_wager_settles_once_before_replacement_validation() {
 #[test]
 fn runtime_service_applies_daily_profit_policies_and_returns_typed_receipt() {
     let database = fixture();
-    let vanity = Arc::new(VanityTaxService::with_rate_fraction(None, 0.10));
-    vanity
-        .refresh_guild(
-            GUILD,
-            &[VanityMember {
-                discord_id: PLAYER,
-                nickname: None,
-            }],
-            None,
-        )
-        .expect("vanity snapshot");
+    let vanity = Arc::new(VanityTaxService::new(database.path(), 0.10));
+    vanity.update_member(GUILD, PLAYER, None);
     let mut config = DigBossRuntimeConfig::new(database.path(), 20);
     config.economy_event.enabled = false;
     let runtime = DigBossRuntimeService::sqlite(config).with_vanity_tax(vanity);
@@ -2761,7 +2782,7 @@ struct FixedBossLowPriorityTax {
     percent: i64,
 }
 
-impl DigBossLowPriorityTaxPort for FixedBossLowPriorityTax {
+impl ProfitTax for FixedBossLowPriorityTax {
     fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
         if discord_id != self.discord_id || guild_id != self.guild_id || gross_profit <= 0 {
             return 0;
@@ -2772,17 +2793,8 @@ impl DigBossLowPriorityTaxPort for FixedBossLowPriorityTax {
 
 fn taxed_boss_victory(low_priority_percent: Option<i64>) -> (FastTestDatabase, i64, i64) {
     let database = fixture();
-    let vanity = Arc::new(VanityTaxService::with_rate_fraction(None, 0.10));
-    vanity
-        .refresh_guild(
-            GUILD,
-            &[VanityMember {
-                discord_id: PLAYER,
-                nickname: None,
-            }],
-            None,
-        )
-        .expect("vanity snapshot");
+    let vanity = Arc::new(VanityTaxService::new(database.path(), 0.10));
+    vanity.update_member(GUILD, PLAYER, None);
     let mut config = DigBossRuntimeConfig::new(database.path(), 20);
     config.economy_event.enabled = false;
     let mut runtime = DigBossRuntimeService::sqlite(config).with_vanity_tax(vanity);
@@ -4382,17 +4394,8 @@ fn pinnacle_profit_withholding_matches_the_shared_profit_deductions() {
             params![PLAYER, GUILD],
         )
         .expect("bankruptcy state");
-    let vanity = Arc::new(VanityTaxService::with_rate_fraction(None, 0.10));
-    vanity
-        .refresh_guild(
-            GUILD,
-            &[VanityMember {
-                discord_id: PLAYER,
-                nickname: None,
-            }],
-            None,
-        )
-        .expect("vanity snapshot");
+    let vanity = Arc::new(VanityTaxService::new(database.path(), 0.10));
+    vanity.update_member(GUILD, PLAYER, None);
     let mut config = DigBossRuntimeConfig::new(database.path(), 20);
     config.economy_event.enabled = false;
     let result = DigBossRuntimeService::sqlite(config)
@@ -4432,9 +4435,7 @@ fn pinnacle_profit_withholding_matches_the_shared_profit_deductions() {
         PLAYER,
         outcome.scaled_base_jc + outcome.wager_payout,
         &cama_db::profit_deductions::ProfitDeductionPolicy {
-            bankruptcy: Some(cama_domain::bankruptcy::BankruptcyPenaltyPolicy {
-                rate_per_game: crate::bankruptcy::BankruptcyPolicy::default().penalty_rate_per_game,
-            }),
+            bankruptcy: Some(BankruptcyPenaltyPolicy::default()),
             vanity_tax_rate: 0.10,
             vanity_taxable_ids: &roster,
             low_priority_tax_rate: 0.10,

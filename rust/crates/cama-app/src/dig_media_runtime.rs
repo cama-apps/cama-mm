@@ -7,21 +7,21 @@
 //! attachment value, matching discord.py's consumed-file semantics.
 
 use std::borrow::Cow;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-use flate2::read::ZlibDecoder;
 use gif::{ColorOutput, DecodeOptions, Encoder, Frame};
 use thiserror::Error;
 
 use crate::dig_assets::{
-    AssetSource, Attachment, BossIdentity, BossScene, DigAssetService, DigRenderPort,
-    FilesystemAssetSource, LAYER_PALETTES, LAYER_THUMBNAIL_SIZE, LayerPalette, MediaFormat,
-    MediaInfo, PINNACLE_SIZE, PINNACLE_THEMES, PixelMode, RenderFailure, RenderRequest,
-    RenderedMedia, SCENE_SIZE, SECRET_ACCENT, SECRET_HIGHLIGHT,
+    AssetSource, Attachment, BossScene, DigAssetService, DigRenderPort, FilesystemAssetSource,
+    LAYER_THUMBNAIL_SIZE, LayerPalette, MediaFormat, MediaInfo, PINNACLE_SIZE, PINNACLE_THEMES,
+    PixelMode, RenderFailure, RenderRequest, RenderedMedia, SCENE_SIZE, SECRET_ACCENT,
+    SECRET_HIGHLIGHT, layer_palette,
 };
 use crate::dig_runtime::DigRuntimeConfig;
+use crate::png_codec::decode_png;
 
 const MAX_SOURCE_PIXELS: usize = 16_777_216;
 const ITEM_ICON_SIZE: usize = 48;
@@ -99,11 +99,6 @@ impl DigMediaRuntime {
     }
 
     #[must_use]
-    pub const fn assets(&self) -> &DigAssetService {
-        &self.assets
-    }
-
-    #[must_use]
     pub fn layer_thumbnail(&self, layer_name: &str) -> Option<Attachment> {
         self.assets.get_layer_thumbnail(layer_name)
     }
@@ -116,11 +111,11 @@ impl DigMediaRuntime {
     #[must_use]
     pub fn boss_art(
         &self,
-        identity: BossIdentity<'_>,
+        boss_id: &str,
         scene: BossScene,
         layer_name: &str,
     ) -> Option<Attachment> {
-        self.assets.get_boss_art(identity, scene, layer_name)
+        self.assets.get_boss_art(boss_id, scene, layer_name)
     }
 
     #[must_use]
@@ -233,14 +228,14 @@ fn render_native(
 ) -> Result<RenderedMedia, DigMediaRuntimeError> {
     match request {
         RenderRequest::LayerThumbnail { layer_name } => {
-            let image = layer_thumbnail(runtime_layer_palette(layer_name));
+            let image = layer_thumbnail(layer_palette(layer_name));
             Ok(RenderedMedia {
                 bytes: encode_png(&image, PixelMode::Rgb),
                 info: MediaInfo::still(MediaFormat::Png, LAYER_THUMBNAIL_SIZE, PixelMode::Rgb),
             })
         }
         RenderRequest::BossScene { layer_name, won } => {
-            let image = scene(runtime_layer_palette(layer_name), "boss", *won);
+            let image = scene(layer_palette(layer_name), "boss", *won);
             Ok(RenderedMedia {
                 bytes: encode_png(&image, PixelMode::Rgb),
                 info: MediaInfo::still(MediaFormat::Png, SCENE_SIZE, PixelMode::Rgb),
@@ -250,7 +245,7 @@ fn render_native(
             layer_name,
             event_id,
         } => {
-            let image = scene(runtime_layer_palette(layer_name), event_id, None);
+            let image = scene(layer_palette(layer_name), event_id, None);
             Ok(RenderedMedia {
                 bytes: encode_png(&image, PixelMode::Rgb),
                 info: MediaInfo::still(MediaFormat::Png, SCENE_SIZE, PixelMode::Rgb),
@@ -282,13 +277,6 @@ fn layer_thumbnail(palette: &LayerPalette) -> RgbaImage {
         }
     }
     image
-}
-
-fn runtime_layer_palette(layer_name: &str) -> &'static LayerPalette {
-    LAYER_PALETTES
-        .iter()
-        .find(|palette| palette.name == layer_name)
-        .unwrap_or(&LAYER_PALETTES[0])
 }
 
 fn scene(palette: &LayerPalette, identity: &str, won: Option<bool>) -> RgbaImage {
@@ -1124,7 +1112,13 @@ impl RgbaImage {
 
 fn decode_image(bytes: &[u8], format: MediaFormat) -> Result<RgbaImage, DigMediaRuntimeError> {
     match format {
-        MediaFormat::Png => decode_png(bytes),
+        MediaFormat::Png => decode_png(bytes, MAX_SOURCE_PIXELS)
+            .map(|image| RgbaImage {
+                width: image.width,
+                height: image.height,
+                pixels: image.pixels,
+            })
+            .ok_or(DigMediaRuntimeError::Decode),
         MediaFormat::Gif => decode_gif(bytes),
     }
 }
@@ -1159,163 +1153,6 @@ fn decode_gif(bytes: &[u8]) -> Result<RgbaImage, DigMediaRuntimeError> {
     Ok(image)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<RgbaImage, DigMediaRuntimeError> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(DigMediaRuntimeError::Decode);
-    }
-    let mut cursor = 8_usize;
-    let mut width = 0_usize;
-    let mut height = 0_usize;
-    let mut bit_depth = 0_u8;
-    let mut color_type = 0_u8;
-    let mut interlace = 0_u8;
-    let mut compressed = Vec::new();
-    let mut palette = Vec::new();
-    let mut transparency = Vec::new();
-    while cursor.checked_add(12).is_some_and(|end| end <= bytes.len()) {
-        let length = u32::from_be_bytes(
-            bytes[cursor..cursor + 4]
-                .try_into()
-                .map_err(|_| DigMediaRuntimeError::Decode)?,
-        ) as usize;
-        let kind = bytes
-            .get(cursor + 4..cursor + 8)
-            .ok_or(DigMediaRuntimeError::Decode)?;
-        let start = cursor + 8;
-        let end = start
-            .checked_add(length)
-            .ok_or(DigMediaRuntimeError::DimensionOverflow)?;
-        let data = bytes.get(start..end).ok_or(DigMediaRuntimeError::Decode)?;
-        match kind {
-            b"IHDR" if data.len() == 13 => {
-                width = u32::from_be_bytes(
-                    data[0..4]
-                        .try_into()
-                        .map_err(|_| DigMediaRuntimeError::Decode)?,
-                ) as usize;
-                height = u32::from_be_bytes(
-                    data[4..8]
-                        .try_into()
-                        .map_err(|_| DigMediaRuntimeError::Decode)?,
-                ) as usize;
-                bit_depth = data[8];
-                color_type = data[9];
-                interlace = data[12];
-            }
-            b"PLTE" => palette.extend_from_slice(data),
-            b"tRNS" => transparency.extend_from_slice(data),
-            b"IDAT" => compressed.extend_from_slice(data),
-            b"IEND" => break,
-            _ => {}
-        }
-        cursor = end
-            .checked_add(4)
-            .ok_or(DigMediaRuntimeError::DimensionOverflow)?;
-    }
-    let channels = match color_type {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return Err(DigMediaRuntimeError::Decode),
-    };
-    if width == 0
-        || height == 0
-        || bit_depth != 8
-        || interlace != 0
-        || width
-            .checked_mul(height)
-            .is_none_or(|pixels| pixels > MAX_SOURCE_PIXELS)
-    {
-        return Err(DigMediaRuntimeError::Decode);
-    }
-    let row_bytes = width
-        .checked_mul(channels)
-        .ok_or(DigMediaRuntimeError::DimensionOverflow)?;
-    let expected = height
-        .checked_mul(
-            row_bytes
-                .checked_add(1)
-                .ok_or(DigMediaRuntimeError::DimensionOverflow)?,
-        )
-        .ok_or(DigMediaRuntimeError::DimensionOverflow)?;
-    let mut raw = Vec::with_capacity(expected);
-    ZlibDecoder::new(Cursor::new(compressed))
-        .take(expected as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| DigMediaRuntimeError::Decode)?;
-    if raw.len() != expected {
-        return Err(DigMediaRuntimeError::Decode);
-    }
-    let mut decoded = vec![0_u8; row_bytes * height];
-    for y in 0..height {
-        let source = y * (row_bytes + 1);
-        let filter = raw[source];
-        for x in 0..row_bytes {
-            let byte = raw[source + 1 + x];
-            let left = x
-                .checked_sub(channels)
-                .map_or(0, |at| decoded[y * row_bytes + at]);
-            let up = y
-                .checked_sub(1)
-                .map_or(0, |row| decoded[row * row_bytes + x]);
-            let upper_left = match (y.checked_sub(1), x.checked_sub(channels)) {
-                (Some(row), Some(column)) => decoded[row * row_bytes + column],
-                _ => 0,
-            };
-            decoded[y * row_bytes + x] = match filter {
-                0 => byte,
-                1 => byte.wrapping_add(left),
-                2 => byte.wrapping_add(up),
-                3 => byte.wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => byte.wrapping_add(paeth(left, up, upper_left)),
-                _ => return Err(DigMediaRuntimeError::Decode),
-            };
-        }
-    }
-    let mut image = RgbaImage::new(width, height, [0, 0, 0, 0])?;
-    for (index, pixel) in decoded.chunks_exact(channels).enumerate() {
-        let rgba = match color_type {
-            0 => [pixel[0], pixel[0], pixel[0], 0xff],
-            2 => [pixel[0], pixel[1], pixel[2], 0xff],
-            3 => {
-                let palette_index = usize::from(pixel[0]);
-                let start = palette_index
-                    .checked_mul(3)
-                    .ok_or(DigMediaRuntimeError::DimensionOverflow)?;
-                [
-                    *palette.get(start).ok_or(DigMediaRuntimeError::Decode)?,
-                    *palette.get(start + 1).ok_or(DigMediaRuntimeError::Decode)?,
-                    *palette.get(start + 2).ok_or(DigMediaRuntimeError::Decode)?,
-                    transparency.get(palette_index).copied().unwrap_or(0xff),
-                ]
-            }
-            4 => [pixel[0], pixel[0], pixel[0], pixel[1]],
-            6 => pixel.try_into().map_err(|_| DigMediaRuntimeError::Decode)?,
-            _ => unreachable!(),
-        };
-        image.pixels[index * 4..index * 4 + 4].copy_from_slice(&rgba);
-    }
-    Ok(image)
-}
-
-fn paeth(left: u8, up: u8, upper_left: u8) -> u8 {
-    let left = i32::from(left);
-    let up = i32::from(up);
-    let upper_left = i32::from(upper_left);
-    let prediction = left + up - upper_left;
-    let left_distance = (prediction - left).abs();
-    let up_distance = (prediction - up).abs();
-    let diagonal_distance = (prediction - upper_left).abs();
-    if left_distance <= up_distance && left_distance <= diagonal_distance {
-        left as u8
-    } else if up_distance <= diagonal_distance {
-        up as u8
-    } else {
-        upper_left as u8
-    }
-}
-
 fn encode_png(image: &RgbaImage, mode: PixelMode) -> Vec<u8> {
     if mode == PixelMode::Rgb {
         let rgb = image
@@ -1323,9 +1160,9 @@ fn encode_png(image: &RgbaImage, mode: PixelMode) -> Vec<u8> {
             .chunks_exact(4)
             .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
             .collect::<Vec<_>>();
-        crate::png_encoder::encode_rgb_png(image.width, image.height, &rgb)
+        crate::png_codec::encode_rgb_png(image.width, image.height, &rgb)
     } else {
-        crate::png_encoder::encode_rgba_png(image.width, image.height, &image.pixels)
+        crate::png_codec::encode_rgba_png(image.width, image.height, &image.pixels)
     }
 }
 

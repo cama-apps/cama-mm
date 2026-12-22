@@ -231,7 +231,7 @@ impl PredictionWorkerRepository {
                 let observed =
                     observed_mid(&transaction, &market, &book, settings.fade_ticks, fallback)?;
                 (
-                    python_round(observed)
+                    (observed.round_ties_even() as i64)
                         .saturating_add(drift)
                         .clamp(settings.price_low, settings.price_high),
                     drift,
@@ -671,17 +671,6 @@ fn observed_mid(
                 (None, None) => fallback as f64,
             })
         }
-    }
-}
-
-fn python_round(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        let floor = floor as i64;
-        if floor % 2 == 0 { floor } else { floor + 1 }
-    } else {
-        value.round() as i64
     }
 }
 

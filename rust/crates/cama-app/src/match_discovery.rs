@@ -21,12 +21,13 @@ use cama_db::match_recording_repository::{
     WrappedEnrichmentFactUpdate as DbWrappedEnrichmentFactUpdate,
 };
 use cama_db::opendota_player::OpenDotaPlayerRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::wrapped_distinct::purchase_counts;
 use chrono::{DateTime, NaiveDateTime};
 use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 
-use crate::dedicated_lobby_channel::{GuildId, UserId};
+use cama_domain::guild::{GuildId, UserId};
 
 mod statistics;
 pub use statistics::{project_match_details, statistics_need_api};
@@ -175,38 +176,6 @@ pub struct OpenDotaMatchDetails {
     /// Canonical JSON, when supplied by the transport, for compatible storage.
     pub raw_payload: Option<String>,
     pub players: Vec<OpenDotaPlayer>,
-}
-
-impl OpenDotaMatchDetails {
-    #[must_use]
-    pub fn roster(match_id: ValveMatchId, account_ids: impl IntoIterator<Item = SteamId>) -> Self {
-        Self {
-            match_id,
-            duration_seconds: 0,
-            radiant_win: true,
-            radiant_score: 0,
-            dire_score: 0,
-            game_mode: 0,
-            radiant_captain: None,
-            dire_captain: None,
-            comeback: None,
-            throw_amount: None,
-            raw_payload: None,
-            players: account_ids
-                .into_iter()
-                .enumerate()
-                .map(|(index, account_id)| OpenDotaPlayer {
-                    account_id: Some(account_id),
-                    player_slot: Some(if index < 5 {
-                        index as u16
-                    } else {
-                        128 + (index - 5) as u16
-                    }),
-                    ..OpenDotaPlayer::default()
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -569,7 +538,7 @@ pub struct SystemDiscoveryClock;
 
 impl DiscoveryClock for SystemDiscoveryClock {
     fn now_epoch_seconds(&self) -> i64 {
-        chrono::Utc::now().timestamp()
+        unix_now()
     }
 
     fn sleep(&self, duration: Duration) {
@@ -580,7 +549,6 @@ impl DiscoveryClock for SystemDiscoveryClock {
 #[derive(Clone, Debug)]
 pub struct DiscoveryConfig {
     pub minimum_players_with_steam_id: usize,
-    pub minimum_roster_matches: usize,
     pub time_window_seconds: i64,
     pub history_limit: usize,
     pub batch_limit: usize,
@@ -592,7 +560,6 @@ impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             minimum_players_with_steam_id: 5,
-            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             time_window_seconds: 3 * 60 * 60,
             history_limit: 100,
             batch_limit: 1_000,
@@ -687,10 +654,7 @@ struct DiscoveryKey {
 #[derive(Clone, Debug)]
 enum RunState {
     Running,
-    Completed {
-        result: DiscoveryResult,
-        completed_at: i64,
-    },
+    Completed(DiscoveryResult),
 }
 
 #[derive(Default)]
@@ -829,8 +793,7 @@ where
     }
 
     #[must_use]
-    pub fn with_config(mut self, mut config: DiscoveryConfig) -> Self {
-        config.minimum_roster_matches = REQUIRED_DISCOVERY_ROSTER_MATCHES;
+    pub fn with_config(mut self, config: DiscoveryConfig) -> Self {
         self.config = config;
         self
     }
@@ -859,7 +822,7 @@ where
                 Some(RunState::Running) => {
                     return DiscoveryResult::status(match_id, DiscoveryStatus::InProgress);
                 }
-                Some(RunState::Completed { result, .. }) => return result.clone(),
+                Some(RunState::Completed(result)) => return result.clone(),
                 None => {
                     runs.insert(key, RunState::Running);
                 }
@@ -870,13 +833,7 @@ where
         if !dry_run {
             let mut runs = self.lock_runs();
             if result.status == DiscoveryStatus::Discovered {
-                runs.insert(
-                    key,
-                    RunState::Completed {
-                        result: result.clone(),
-                        completed_at: self.clock.now_epoch_seconds(),
-                    },
-                );
+                runs.insert(key, RunState::Completed(result.clone()));
             } else {
                 runs.remove(&key);
             }
@@ -1047,7 +1004,7 @@ where
                         ),
                         0,
                         DiscoveryDiagnostics {
-                            minimum_roster_matches: self.config.minimum_roster_matches,
+                            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
                             final_reason: Some(
                                 "not attempted after an inconclusive OpenDota response; queued for the next run"
                                     .to_owned(),
@@ -1077,7 +1034,7 @@ where
         const COMPLETION_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 
         let mut diagnostics = DiscoveryDiagnostics {
-            minimum_roster_matches: self.config.minimum_roster_matches,
+            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             ..DiscoveryDiagnostics::default()
         };
         let mut steam_ids = Vec::new();
@@ -1249,12 +1206,12 @@ where
                     existing_internal_match_id: None,
                 };
 
-                if matched_count < self.config.minimum_roster_matches {
+                if matched_count < REQUIRED_DISCOVERY_ROSTER_MATCHES {
                     diagnostic.outcome = "roster_rejected".to_owned();
                     diagnostic.reason = Some(format!(
                         "only {matched_count}/{} recorded players matched; require {}",
                         participants.len(),
-                        self.config.minimum_roster_matches
+                        REQUIRED_DISCOVERY_ROSTER_MATCHES
                     ));
                     diagnostics.candidates.push(diagnostic);
                     rejected_details.insert(candidate_id);
@@ -1333,7 +1290,7 @@ where
                     &details,
                     participants,
                     discord_to_steam_ids,
-                    self.config.minimum_roster_matches,
+                    REQUIRED_DISCOVERY_ROSTER_MATCHES,
                 ) {
                     let reason = error.to_string();
                     diagnostic.outcome = "validation_rejected".to_owned();
@@ -1394,7 +1351,7 @@ where
             diagnostics.final_reason = reason.clone().or_else(|| {
                 Some(format!(
                     "no candidate matched all {} required players",
-                    self.config.minimum_roster_matches
+                    REQUIRED_DISCOVERY_ROSTER_MATCHES
                 ))
             });
             let mut result = DiscoveryResult {
@@ -1485,15 +1442,6 @@ where
             ));
         }
         result
-    }
-
-    #[must_use]
-    pub fn completed_at(&self, match_id: InternalMatchId, guild_id: GuildId) -> Option<i64> {
-        let runs = self.lock_runs();
-        match runs.get(&DiscoveryKey { guild_id, match_id }) {
-            Some(RunState::Completed { completed_at, .. }) => Some(*completed_at),
-            Some(RunState::Running) | None => None,
-        }
     }
 }
 
@@ -2081,25 +2029,6 @@ pub struct EnrichMatchRequest {
     pub opendota_match_data: Option<OpenDotaMatchDetails>,
 }
 
-impl EnrichMatchRequest {
-    #[must_use]
-    pub const fn manual(
-        internal_match_id: InternalMatchId,
-        valve_match_id: ValveMatchId,
-        guild_id: Option<GuildId>,
-    ) -> Self {
-        Self {
-            internal_match_id,
-            valve_match_id,
-            guild_id,
-            source: EnrichmentSource::Manual,
-            confidence: None,
-            skip_validation: false,
-            opendota_match_data: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenSkillEnrichmentResult {
     pub success: bool,
@@ -2266,7 +2195,6 @@ pub struct MatchEnrichmentService<M, P, A, W, O> {
     opendota: A,
     writer: W,
     openskill: Option<O>,
-    minimum_roster_matches: usize,
     draft_analysis: Option<Arc<dyn DraftEnrichmentPort>>,
     /// When each match's parse was last requested, so the retries that follow
     /// an enrichment do not each spend another ten-call parse request.
@@ -2288,16 +2216,9 @@ impl<M, P, A, W, O> MatchEnrichmentService<M, P, A, W, O> {
             opendota,
             writer,
             openskill,
-            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             draft_analysis: None,
             parse_requests: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    #[must_use]
-    pub const fn with_minimum_roster_matches(mut self, _minimum: usize) -> Self {
-        self.minimum_roster_matches = REQUIRED_DISCOVERY_ROSTER_MATCHES;
-        self
     }
 
     #[must_use]
@@ -2449,7 +2370,7 @@ where
             source: request.source,
             confidence: request.confidence,
             skip_validation: request.skip_validation,
-            minimum_roster_matches: self.minimum_roster_matches,
+            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
         });
         let validation_error = result.validation_error.as_ref().map(ToString::to_string);
         let mut service_result = MatchEnrichmentServiceResult {
@@ -2594,4 +2515,4 @@ fn round_two(value: f64) -> f64 {
 
 #[cfg(test)]
 #[path = "match_discovery/tests.rs"]
-mod tests;
+pub(crate) mod tests;
