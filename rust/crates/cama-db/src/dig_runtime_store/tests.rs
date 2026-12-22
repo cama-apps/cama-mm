@@ -271,37 +271,6 @@ fn delivery_scan_window_covers_pending_rows_not_the_oldest_actions() {
 }
 
 #[test]
-fn ledger_context_is_installed_and_cleared() {
-    let database = fixture();
-    let connection = open(&database);
-    set_ledger_context(
-        &connection,
-        "dig",
-        USER,
-        "event",
-        "test",
-        "dig paid cost",
-        "{}",
-    )
-    .expect("set");
-    let row: (String, i64) = connection
-        .query_row(
-            "SELECT source, actor_id FROM economy_ledger_context WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("context row");
-    assert_eq!(row, ("dig".to_owned(), USER));
-    clear_ledger_context(&connection).expect("clear");
-    let count: i64 = connection
-        .query_row("SELECT COUNT(*) FROM economy_ledger_context", [], |row| {
-            row.get(0)
-        })
-        .expect("count");
-    assert_eq!(count, 0);
-}
-
-#[test]
 fn inventory_artifact_and_gear_sync_upsert_by_row_id() {
     let database = fixture();
     let connection = open(&database);

@@ -245,36 +245,6 @@ pub fn update_player_balance_coalesce_cas(
 }
 
 // ---------------------------------------------------------------------------
-// economy_ledger_context
-// ---------------------------------------------------------------------------
-
-/// Install the request-local ledger context row (replacing any prior row).
-pub fn set_ledger_context(
-    connection: &Connection,
-    source: &str,
-    actor_id: i64,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context
-            (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,?1,?2,?3,?4,?5,?6)",
-        params![source, actor_id, related_type, related_id, reason, metadata],
-    )?;
-    Ok(())
-}
-
-/// Remove the request-local ledger context row.
-pub fn clear_ledger_context(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // tunnels
 // ---------------------------------------------------------------------------
 
@@ -716,22 +686,6 @@ pub fn dig_action_detail(
         .query_row(
             "SELECT detail FROM dig_actions WHERE id=?1",
             params![action_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()
-}
-
-/// Read one dig action's detail column scoped to the acting player.
-pub fn dig_action_detail_for_actor(
-    connection: &Connection,
-    action_id: i64,
-    actor_id: i64,
-    guild_id: i64,
-) -> Result<Option<Option<String>>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT detail FROM dig_actions WHERE id=?1 AND actor_id=?2 AND guild_id=?3",
-            params![action_id, actor_id, guild_id],
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()

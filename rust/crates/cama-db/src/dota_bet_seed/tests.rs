@@ -32,7 +32,7 @@ impl DotaBetSeedRepository {
         Ok(open_runtime_connection(&self.path)?
             .query_row(
                 "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -52,11 +52,7 @@ impl DotaBetSeedRepository {
         pending_match_id: i64,
     ) -> Result<SeedReservation, DotaBetSeedRepositoryError> {
         let connection = open_runtime_connection(&self.path)?;
-        read_seed_state(
-            &connection,
-            Self::normalize_guild_id(guild_id),
-            pending_match_id,
-        )
+        read_seed_state(&connection, normalize_guild_id(guild_id), pending_match_id)
     }
 
     fn abort_seed_atomic(
@@ -68,7 +64,7 @@ impl DotaBetSeedRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = abort_seed_in_transaction(
             &transaction,
-            Self::normalize_guild_id(guild_id),
+            normalize_guild_id(guild_id),
             pending_match_id,
         )?;
         transaction.commit()?;
@@ -76,7 +72,7 @@ impl DotaBetSeedRepository {
     }
 
     fn seed_stock(&self, guild_id: Option<i64>) -> Result<SeedStock, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         connection
             .query_row(

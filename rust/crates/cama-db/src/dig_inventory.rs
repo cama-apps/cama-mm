@@ -10,6 +10,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -176,14 +178,6 @@ impl DigInventoryRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -194,7 +188,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
     ) -> Result<Vec<InventoryItemRecord>, DigInventoryRepositoryError> {
         let connection = self.connection()?;
-        query_queued_items(&connection, discord_id, Self::normalize_guild_id(guild_id))
+        query_queued_items(&connection, discord_id, normalize_guild_id(guild_id))
             .map_err(Into::into)
     }
 
@@ -205,7 +199,7 @@ impl DigInventoryRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<Vec<InventoryItemRecord>>, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         if !tunnel_exists(&connection, discord_id, guild_id)? {
             return Ok(None);
@@ -219,7 +213,7 @@ impl DigInventoryRepository {
     ) -> Result<BuyItemOutcome, DigInventoryRepositoryError> {
         validate_cost(request.price)?;
         let inventory_limit = sqlite_inventory_limit(request.inventory_limit)?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -301,7 +295,7 @@ impl DigInventoryRepository {
             validate_cost(selection.price)?;
         }
         let inventory_limit = sqlite_inventory_limit(request.inventory_limit)?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let reserved_balance = request.reserved_balance.max(0);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -455,7 +449,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
         item_type: &str,
     ) -> Result<QueueItemOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -511,7 +505,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
         game_date: &str,
     ) -> Result<SetTrapOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(tunnel) = query_tunnel(&transaction, discord_id, guild_id)? else {
@@ -571,7 +565,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<BuyInsuranceOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(tunnel) = query_tunnel(&transaction, discord_id, guild_id)? else {
@@ -770,26 +764,6 @@ fn inventory_count(
     )
 }
 
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    discord_id: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id, source, actor_id, related_type, related_id, reason, metadata)
-         VALUES (1, 'dig', ?1, 'dig_action', NULL,
-                 'dig cost or penalty', NULL)",
-        params![discord_id],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
-}
-
 fn debit_player(
     transaction: &Transaction<'_>,
     discord_id: i64,
@@ -803,7 +777,10 @@ fn debit_player(
     let required_balance = cost
         .checked_add(reserved_balance)
         .ok_or(DigInventoryRepositoryError::AmountOverflow)?;
-    set_ledger_context(transaction, discord_id)?;
+    LedgerContext::new("dig", "dig cost or penalty")
+        .actor(discord_id)
+        .related_type("dig_action")
+        .set(transaction)?;
     let debit = transaction.execute(
         "UPDATE players
          SET jopacoin_balance = jopacoin_balance - ?1,
@@ -815,7 +792,7 @@ fn debit_player(
     if debit == 1 {
         cama_db_core::credit_nonprofit(transaction, guild_id, cost)?;
     }
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     Ok(debit == 1)
 }
 

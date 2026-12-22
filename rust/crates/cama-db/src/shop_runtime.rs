@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::rating::cap_glicko_rd;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -343,33 +344,16 @@ impl ShopRuntimeRepository {
         Ok(spent)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn adjust_balance(
         &self,
         discord_id: i64,
         guild_id: i64,
         delta: i64,
-        source: Option<&str>,
-        actor_id: Option<i64>,
-        related_type: Option<&str>,
-        related_id: Option<&str>,
-        reason: Option<&str>,
-        metadata: Option<&Value>,
+        ledger: &LedgerContext<'_>,
     ) -> Result<i64, ShopRuntimeRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let balance = adjust_balance_in(
-            &transaction,
-            discord_id,
-            guild_id,
-            delta,
-            source,
-            actor_id,
-            related_type,
-            related_id,
-            reason,
-            metadata,
-        )?;
+        let balance = adjust_balance_in(&transaction, discord_id, guild_id, delta, Some(ledger))?;
         transaction.commit()?;
         Ok(balance)
     }
@@ -393,15 +377,10 @@ impl ShopRuntimeRepository {
         let cutoff = now.saturating_sub(cooldown_seconds);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_ledger_context(
-            &transaction,
-            Some(kind.source()),
-            Some(discord_id),
-            Some("command"),
-            Some(kind.source()),
-            Some(&format!("{} purchase", kind.source())),
-            None,
-        )?;
+        LedgerContext::new(kind.source(), format!("{} purchase", kind.source()))
+            .actor(discord_id)
+            .related("command", kind.source())
+            .set(&transaction)?;
         let sql = format!(
             "UPDATE players
              SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
@@ -415,7 +394,7 @@ impl ShopRuntimeRepository {
         if changed == 1 {
             cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if changed == 1 {
             update_lowest_balance(&transaction, discord_id, guild_id)?;
             let balance = player_balance(&transaction, discord_id, guild_id)?;
@@ -795,47 +774,27 @@ impl ShopRuntimeRepository {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn adjust_balance_in(
     connection: &Connection,
     discord_id: i64,
     guild_id: i64,
     delta: i64,
-    source: Option<&str>,
-    actor_id: Option<i64>,
-    related_type: Option<&str>,
-    related_id: Option<&str>,
-    reason: Option<&str>,
-    metadata: Option<&Value>,
+    ledger: Option<&LedgerContext<'_>>,
 ) -> Result<i64, ShopRuntimeRepositoryError> {
-    let has_context = source.is_some()
-        || actor_id.is_some()
-        || related_type.is_some()
-        || related_id.is_some()
-        || reason.is_some()
-        || metadata.is_some();
-    if has_context {
-        set_ledger_context(
-            connection,
-            source,
-            actor_id,
-            related_type,
-            related_id,
-            reason,
-            metadata,
-        )?;
-    }
-    let changed = connection.execute(
-        "UPDATE players
-         SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
-             updated_at=CURRENT_TIMESTAMP
-         WHERE discord_id=?2 AND guild_id=?3",
-        params![delta, discord_id, guild_id],
-    );
-    if has_context {
-        clear_ledger_context(connection)?;
-    }
-    if changed? != 1 {
+    let credit = || {
+        connection.execute(
+            "UPDATE players
+             SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
+                 updated_at=CURRENT_TIMESTAMP
+             WHERE discord_id=?2 AND guild_id=?3",
+            params![delta, discord_id, guild_id],
+        )
+    };
+    let changed = match ledger {
+        Some(ledger) => ledger.during(connection, credit)?,
+        None => credit()?,
+    };
+    if changed != 1 {
         return Err(ShopRuntimeRepositoryError::MissingPlayer {
             discord_id,
             guild_id,
@@ -1028,37 +987,6 @@ fn rejected_double(
         won,
         cooldown_ends_at: None,
     }
-}
-
-fn set_ledger_context(
-    connection: &Connection,
-    source: Option<&str>,
-    actor_id: Option<i64>,
-    related_type: Option<&str>,
-    related_id: Option<&str>,
-    reason: Option<&str>,
-    metadata: Option<&Value>,
-) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context
-             (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,?1,?2,?3,?4,?5,?6)",
-        params![
-            source,
-            actor_id,
-            related_type,
-            related_id,
-            reason,
-            metadata.map(Value::to_string)
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 fn update_lowest_balance(
@@ -1369,15 +1297,11 @@ pub(crate) fn apply_hostile_loss_in(
         } else {
             "hostile_loss"
         };
-        set_ledger_context(
-            connection,
-            Some(ledger_source),
-            request.actor_id,
-            Some("hostile_loss_event"),
-            Some(&event_id.to_string()),
-            Some(&format!("{} hostile loss", request.kind)),
-            Some(&ledger_metadata),
-        )?;
+        LedgerContext::new(ledger_source, format!("{} hostile loss", request.kind))
+            .actor(request.actor_id)
+            .related("hostile_loss_event", event_id)
+            .metadata(ledger_metadata.to_string())
+            .set(connection)?;
         let victim_changed = connection.execute(
             "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
              WHERE discord_id=?2 AND guild_id=?3",
@@ -1419,7 +1343,7 @@ pub(crate) fn apply_hostile_loss_in(
                 )?;
             }
         }
-        clear_ledger_context(connection)?;
+        ledger::clear(connection)?;
     }
     Ok(HostileLossSettlement {
         event_id,
@@ -1716,22 +1640,20 @@ fn credit_retro_event(
         "protection_type": detail.source,
         "pool_key": pool_key,
     });
-    set_ledger_context(
-        connection,
-        Some("mana_protection"),
-        None,
-        Some("hostile_loss_event"),
-        Some(&event.event_id.to_string()),
-        Some(&format!("retroactive {} reimbursement", detail.source)),
-        Some(&metadata),
-    )?;
+    LedgerContext::new(
+        "mana_protection",
+        format!("retroactive {} reimbursement", detail.source),
+    )
+    .related("hostile_loss_event", event.event_id)
+    .metadata(metadata.to_string())
+    .set(connection)?;
     let changed = connection.execute(
         "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
                 updated_at=CURRENT_TIMESTAMP
          WHERE discord_id=?2 AND guild_id=?3",
         params![amount, victim_id, guild_id],
     );
-    clear_ledger_context(connection)?;
+    ledger::clear(connection)?;
     if changed? != 1 {
         return Err(ShopRuntimeRepositoryError::MissingPlayer {
             discord_id: victim_id,

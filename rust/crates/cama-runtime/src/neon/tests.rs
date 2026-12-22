@@ -71,7 +71,7 @@ fn big_win(neon: &mut NeonDegenService, player: i64) -> Option<NeonResult> {
         GUILD,
         BigWinSource::Prediction,
         5_000,
-        BigWinFlavor::BigWin,
+        BigWinFlavor::TopDog,
     )
 }
 

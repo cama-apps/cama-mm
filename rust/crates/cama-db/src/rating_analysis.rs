@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::openskill::CamaOpenSkillSystem;
 use cama_domain::rating::CamaRatingSystem;
 use rusqlite::params;
@@ -142,7 +143,7 @@ impl RatingAnalysisRepository {
         guild_id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<RatingAnalysisHistoryRow>, RatingAnalysisRepositoryError> {
-        let guild_id = PlayerRepository::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
@@ -176,7 +177,7 @@ impl RatingAnalysisRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Vec<RatingAnalysisHistoricalMatch>, RatingAnalysisRepositoryError> {
-        let guild_id = PlayerRepository::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
             "SELECT m.match_id,m.winning_team,m.match_date,m.team1_players,

@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::formatting::truncate_utf8_bytes;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -426,7 +427,7 @@ impl DigFlavorRepository {
             })?;
         let delta = receipt.bonus_delta;
         if receipt.state == DigFlavorReceiptState::Applied && delta != 0 {
-            install_ledger_context(&transaction, actor_id, receipt.source_action_id, delta)?;
+            flavor_bonus_ledger(actor_id, receipt.source_action_id, delta).set(&transaction)?;
             let update_result = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -454,7 +455,7 @@ impl DigFlavorRepository {
                         .ok_or(DigFlavorRepositoryError::ChargeOverflow)?,
                 )?;
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
 
         if let Some(memory_update) = receipt.memory_update.as_deref() {
@@ -583,7 +584,7 @@ impl DigFlavorRepository {
                 discord_id,
                 guild_id,
             })?;
-        install_ledger_context(&transaction, discord_id, action_id, delta)?;
+        flavor_bonus_ledger(discord_id, action_id, delta).set(&transaction)?;
         let update_result = transaction.execute(
             "UPDATE players
              SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -611,7 +612,7 @@ impl DigFlavorRepository {
                     .ok_or(DigFlavorRepositoryError::ChargeOverflow)?,
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         let detail = serde_json::to_string(&json!({
             "source_action_id": action_id,
             "delta": delta,
@@ -1093,32 +1094,11 @@ fn flavor_bonus_marker_delta(
     Ok(receipt.map(|receipt| receipt.bonus_delta))
 }
 
-fn install_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    source_action_id: i64,
-    delta: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context(
-           id,source,actor_id,related_type,related_id,reason,metadata
-         ) VALUES(1,?1,?2,?3,?4,?5,?6)",
-        params![
-            FLAVOR_BONUS_SOURCE,
-            actor_id,
-            "dig_flavor_bonus",
-            source_action_id.to_string(),
-            "Dig flavor bonus",
-            json!({"source_action_id": source_action_id, "delta": delta}).to_string(),
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
+fn flavor_bonus_ledger(actor_id: i64, source_action_id: i64, delta: i64) -> LedgerContext<'static> {
+    LedgerContext::new(FLAVOR_BONUS_SOURCE, "Dig flavor bonus")
+        .actor(actor_id)
+        .related("dig_flavor_bonus", source_action_id)
+        .metadata(json!({"source_action_id": source_action_id, "delta": delta}).to_string())
 }
 
 #[cfg(test)]

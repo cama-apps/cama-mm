@@ -7,23 +7,19 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Transaction, TransactionBehavior, params};
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
+use rusqlite::{TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BalanceAdjustmentRequest<'a> {
     pub discord_id: i64,
     pub guild_id: Option<i64>,
     pub delta: i64,
-    pub source: &'a str,
-    pub actor_id: i64,
-    pub related_type: &'a str,
-    pub related_id: &'a str,
-    pub reason: &'a str,
-    /// Already-serialized JSON, matching the Python repository boundary.
-    pub metadata_json: &'a str,
+    pub ledger: LedgerContext<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,14 +52,6 @@ impl DigBonusRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -83,10 +71,9 @@ impl DigBonusRepository {
                 AND last_match_date >= ?2",
         )?;
         statement
-            .query_map(
-                params![Self::normalize_guild_id(guild_id), cutoff_iso],
-                |row| row.get(0),
-            )?
+            .query_map(params![normalize_guild_id(guild_id), cutoff_iso], |row| {
+                row.get(0)
+            })?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -114,7 +101,7 @@ impl DigBonusRepository {
         &self,
         request: BalanceAdjustmentRequest<'_>,
     ) -> Result<BalanceAdjustment, DigBonusRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let balance_before = transaction
@@ -136,7 +123,7 @@ impl DigBonusRepository {
             .checked_add(request.delta)
             .ok_or(DigBonusRepositoryError::ArithmeticOverflow)?;
 
-        set_ledger_context(&transaction, request)?;
+        request.ledger.set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
                 SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
@@ -159,7 +146,7 @@ impl DigBonusRepository {
                     .ok_or(DigBonusRepositoryError::ArithmeticOverflow)?,
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(BalanceAdjustment {
             balance_before,
@@ -167,32 +154,6 @@ impl DigBonusRepository {
             balance_after,
         })
     }
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    request: BalanceAdjustmentRequest<'_>,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            request.source,
-            request.actor_id,
-            request.related_type,
-            request.related_id,
-            request.reason,
-            request.metadata_json,
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

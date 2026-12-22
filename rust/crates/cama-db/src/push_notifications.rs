@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use thiserror::Error;
 
@@ -96,14 +97,6 @@ impl PushNotificationRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -120,7 +113,7 @@ impl PushNotificationRepository {
                         dm_readycheck_enabled,dm_match_started_enabled
                    FROM push_notification_targets
                   WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| {
                     Ok(PushNotificationConfig {
                         target: row
@@ -155,7 +148,7 @@ impl PushNotificationRepository {
                  updated_at=excluded.updated_at",
             params![
                 discord_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 topic,
                 updated_at,
             ],
@@ -192,7 +185,7 @@ impl PushNotificationRepository {
                         i64::from(enabled),
                         updated_at,
                         discord_id,
-                        Self::normalize_guild_id(guild_id),
+                        normalize_guild_id(guild_id),
                     ],
                 )?;
                 Ok(changed > 0)
@@ -209,7 +202,7 @@ impl PushNotificationRepository {
                     &sql,
                     params![
                         discord_id,
-                        Self::normalize_guild_id(guild_id),
+                        normalize_guild_id(guild_id),
                         i64::from(enabled),
                         updated_at,
                     ],
@@ -226,7 +219,7 @@ impl PushNotificationRepository {
     ) -> Result<bool, PushNotificationRepositoryError> {
         let changed = self.connection()?.execute(
             "DELETE FROM push_notification_targets WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
         )?;
         Ok(changed > 0)
     }
@@ -257,17 +250,15 @@ impl PushNotificationRepository {
         );
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let params: Vec<Box<dyn rusqlite::ToSql>> = std::iter::once(Box::new(
-            Self::normalize_guild_id(guild_id),
-        )
-            as Box<dyn rusqlite::ToSql>)
-        .chain(
-            discord_ids
-                .iter()
-                .copied()
-                .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
-        )
-        .collect();
+        let params: Vec<Box<dyn rusqlite::ToSql>> =
+            std::iter::once(Box::new(normalize_guild_id(guild_id)) as Box<dyn rusqlite::ToSql>)
+                .chain(
+                    discord_ids
+                        .iter()
+                        .copied()
+                        .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
+                )
+                .collect();
         let rows = statement.query_map(params_from_iter(params), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -301,17 +292,15 @@ impl PushNotificationRepository {
         );
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let params: Vec<Box<dyn rusqlite::ToSql>> = std::iter::once(Box::new(
-            Self::normalize_guild_id(guild_id),
-        )
-            as Box<dyn rusqlite::ToSql>)
-        .chain(
-            discord_ids
-                .iter()
-                .copied()
-                .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
-        )
-        .collect();
+        let params: Vec<Box<dyn rusqlite::ToSql>> =
+            std::iter::once(Box::new(normalize_guild_id(guild_id)) as Box<dyn rusqlite::ToSql>)
+                .chain(
+                    discord_ids
+                        .iter()
+                        .copied()
+                        .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
+                )
+                .collect();
         let rows = statement.query_map(params_from_iter(params), |row| row.get::<_, i64>(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

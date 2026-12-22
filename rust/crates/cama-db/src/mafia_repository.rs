@@ -9,13 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
-use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, withhold_profit_deductions,
-};
+use cama_db_core::profit_deductions::{ProfitDeductionPolicy, withhold_profit_deductions};
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::clock::unix_now;
 
@@ -292,14 +292,6 @@ impl MafiaRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -321,7 +313,7 @@ impl MafiaRepository {
                  twist_event, phase_started_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4)",
             params![
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 game_date,
                 phase.as_str(),
                 started_at,
@@ -354,7 +346,7 @@ impl MafiaRepository {
                 "SELECT * FROM mafia_games
                  WHERE guild_id = ?1 AND phase != 'RESOLVED'
                  ORDER BY game_id DESC LIMIT 1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 row_to_game,
             )
             .optional()
@@ -376,7 +368,7 @@ impl MafiaRepository {
                AND resolution_summary IS NOT NULL
              ORDER BY game_id",
         )?;
-        let rows = statement.query_map([Self::normalize_guild_id(guild_id)], row_to_game)?;
+        let rows = statement.query_map([normalize_guild_id(guild_id)], row_to_game)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -440,7 +432,7 @@ impl MafiaRepository {
         {
             return Err(MafiaRepositoryError::Invalid("invalid_roster"));
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active = transaction
@@ -499,13 +491,7 @@ impl MafiaRepository {
         for player in players {
             insert_player(&transaction, game_id, guild_id, player)?;
         }
-        set_ledger_context(
-            &transaction,
-            "mafia_entry_fee",
-            None,
-            game_id,
-            "mafia entry fee",
-        )?;
+        game_ledger("mafia_entry_fee", "mafia entry fee", game_id).set(&transaction)?;
         for player in players {
             let changed = transaction.execute(
                 "UPDATE players
@@ -525,7 +511,7 @@ impl MafiaRepository {
                 params![player.discord_id, guild_id],
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         for player in players {
             let removed = transaction.execute(
                 "DELETE FROM mafia_signups
@@ -552,7 +538,7 @@ impl MafiaRepository {
             "INSERT OR IGNORE INTO mafia_phase_reminders
              (guild_id,game_id,day_number,phase,claimed_at) VALUES (?1,?2,?3,?4,?5)",
             params![
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 game_id,
                 day_number,
                 phase.as_str(),
@@ -572,7 +558,7 @@ impl MafiaRepository {
             "DELETE FROM mafia_phase_reminders
              WHERE guild_id=?1 AND game_id=?2 AND day_number=?3 AND phase=?4",
             params![
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 game_id,
                 day_number,
                 phase.as_str()
@@ -664,7 +650,7 @@ impl MafiaRepository {
             lynched_was_mafia,
             alive_count,
         } = request;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -996,7 +982,7 @@ impl MafiaRepository {
         discord_id: i64,
         opted_out: bool,
     ) -> Result<(), MafiaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if opted_out {
@@ -1027,7 +1013,7 @@ impl MafiaRepository {
         let mut statement =
             connection.prepare("SELECT discord_id FROM mafia_optout WHERE guild_id=?1")?;
         Ok(statement
-            .query_map([Self::normalize_guild_id(guild_id)], |row| row.get(0))?
+            .query_map([normalize_guild_id(guild_id)], |row| row.get(0))?
             .collect::<Result<_, _>>()?)
     }
 
@@ -1040,7 +1026,7 @@ impl MafiaRepository {
             "INSERT OR IGNORE INTO mafia_signups(guild_id,week_start,discord_id,created_at)
              VALUES (?1,?2,?3,?4)",
             params![
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 SIGNUP_BUCKET,
                 discord_id,
                 unix_now(),
@@ -1068,7 +1054,7 @@ impl MafiaRepository {
         Ok(statement
             .query_map(
                 params![
-                    Self::normalize_guild_id(guild_id),
+                    normalize_guild_id(guild_id),
                     SIGNUP_BUCKET,
                     max_debt,
                     entry_fee,
@@ -1117,13 +1103,12 @@ impl MafiaRepository {
                 .prepare("SELECT discord_id FROM mafia_players WHERE game_id=?1")?
                 .query_map([game_id], |row| row.get::<_, i64>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
-            set_ledger_context(
-                &transaction,
+            game_ledger(
                 "mafia_abort_refund",
-                None,
-                game_id,
                 "mafia game aborted - entry fee refunded",
-            )?;
+                game_id,
+            )
+            .set(&transaction)?;
             for discord_id in ids {
                 if transaction.execute(
                     "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -1134,7 +1119,7 @@ impl MafiaRepository {
                     refunded.insert(discord_id, entry_fee);
                 }
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         transaction.execute(
             "UPDATE mafia_games SET phase='RESOLVED',status='CANCELLED',winner='NONE',day_ended_at=?1
@@ -1284,19 +1269,15 @@ impl MafiaRepository {
         let mut taxes = BTreeMap::new();
         let mut low_priority_taxes = BTreeMap::new();
         if !payout_deltas.is_empty() {
-            set_ledger_context_with_metadata(
-                &transaction,
-                "mafia_payout",
-                None,
-                game_id,
-                "mafia pot payout",
-                &format!(
+            LedgerContext::new("mafia_payout", "mafia pot payout")
+                .related("mafia_game", game_id)
+                .metadata(format!(
                     "{{\"winner\":\"{}\",\"entry_fee\":{},\"payout_per_winner\":{}}}",
                     winner.as_str(),
                     entry_fee,
                     payout_per_winner
-                ),
-            )?;
+                ))
+                .set(&transaction)?;
             let payout_result: Result<(), MafiaRepositoryError> = (|| {
                 for (&discord_id, &amount) in payout_deltas {
                     if amount <= 0 {
@@ -1313,7 +1294,7 @@ impl MafiaRepository {
                 }
                 Ok(())
             })();
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             payout_result?;
         }
         if nonprofit_overflow > 0 {
@@ -1333,12 +1314,8 @@ impl MafiaRepository {
             low_priority_tax_rate,
             low_priority_taxable_ids,
         };
-        let ledger = DeductionLedgerContext {
-            source: "mafia_bankruptcy_penalty",
-            related_type: Some("mafia_game"),
-            related_id: Some(game_id),
-            reason: "mafia",
-        };
+        let deduction_ledger =
+            LedgerContext::new("mafia_bankruptcy_penalty", "mafia").related("mafia_game", game_id);
         for (&discord_id, &amount) in payout_deltas {
             let profit = (amount - entry_fee).max(0);
             let Some(withheld) = withhold_profit_deductions(
@@ -1347,7 +1324,7 @@ impl MafiaRepository {
                 discord_id,
                 profit,
                 &deduction_policy,
-                &ledger,
+                &deduction_ledger,
             )?
             else {
                 return Err(MafiaRepositoryError::Invalid("deduction_player_missing"));
@@ -1388,7 +1365,7 @@ impl MafiaRepository {
         let connection = self.connection()?;
         let mut statement = connection.prepare(LEADERBOARD_SQL)?;
         Ok(statement
-            .query_map(params![Self::normalize_guild_id(guild_id), limit], |row| {
+            .query_map(params![normalize_guild_id(guild_id), limit], |row| {
                 Ok(MafiaLeaderboardRow {
                     discord_id: row.get(0)?,
                     games_played: row.get(1)?,
@@ -1407,7 +1384,7 @@ impl MafiaRepository {
         guild_id: Option<i64>,
         discord_id: i64,
     ) -> Result<MafiaPlayerStats, MafiaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut stats =
             connection.query_row(PLAYER_STATS_SQL, params![discord_id, guild_id], |row| {
@@ -1443,7 +1420,7 @@ impl MafiaRepository {
         )?;
         Ok(statement
             .query_map(
-                params![discord_id, Self::normalize_guild_id(guild_id), limit],
+                params![discord_id, normalize_guild_id(guild_id), limit],
                 |row| {
                     Ok(MafiaHistoryRow {
                         game_id: row.get(0)?,
@@ -1475,7 +1452,7 @@ impl MafiaRepository {
         contributor_id: i64,
         max_debt: i64,
     ) -> Result<AddBountyResult, MafiaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let duplicate = transaction
@@ -1489,13 +1466,9 @@ impl MafiaRepository {
         if duplicate.is_some() {
             return Ok(AddBountyResult::AlreadyStaked);
         }
-        set_ledger_context(
-            &transaction,
-            "mafia_bounty_stake",
-            Some(contributor_id),
-            game_id,
-            "mafia town bounty stake",
-        )?;
+        game_ledger("mafia_bounty_stake", "mafia town bounty stake", game_id)
+            .actor(contributor_id)
+            .set(&transaction)?;
         let debited = transaction.execute(
             "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)-1,
                  updated_at=CURRENT_TIMESTAMP
@@ -1503,7 +1476,7 @@ impl MafiaRepository {
                AND COALESCE(jopacoin_balance,0)-1 >= ?3",
             params![contributor_id, guild_id, -max_debt],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if debited != 1 {
             return Ok(AddBountyResult::InsufficientFunds);
         }
@@ -1540,7 +1513,7 @@ impl MafiaRepository {
         Ok(self.connection()?.query_row(
             "SELECT COALESCE(jopacoin_balance,0) FROM players
              WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
             |row| row.get(0),
         )?)
     }
@@ -1555,16 +1528,12 @@ impl MafiaRepository {
         guild_id: Option<i64>,
         discord_id: i64,
     ) -> Result<bool, MafiaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_ledger_context(
-            &transaction,
-            "mafia_channel_penalty",
-            Some(discord_id),
-            0,
-            "mafia wrong-channel penalty",
-        )?;
+        game_ledger("mafia_channel_penalty", "mafia wrong-channel penalty", 0)
+            .actor(discord_id)
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance=COALESCE(jopacoin_balance,0)-1,
@@ -1575,7 +1544,7 @@ impl MafiaRepository {
         if changed == 1 {
             cama_db_core::credit_nonprofit(&transaction, guild_id, 1)?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(changed == 1)
     }
@@ -1586,7 +1555,7 @@ impl MafiaRepository {
             .connection()?
             .query_row(
                 "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -1680,37 +1649,10 @@ where
         .collect::<Result<_, _>>()?)
 }
 
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: Option<i64>,
-    game_id: i64,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    set_ledger_context_with_metadata(transaction, source, actor_id, game_id, reason, "{}")
-}
-
-fn set_ledger_context_with_metadata(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: Option<i64>,
-    game_id: i64,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-         (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,?1,?2,'mafia_game',?3,?4,?5)",
-        params![source, actor_id, game_id.to_string(), reason, metadata],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
+fn game_ledger<'a>(source: &'a str, reason: &'a str, game_id: i64) -> LedgerContext<'a> {
+    LedgerContext::new(source, reason)
+        .related("mafia_game", game_id)
+        .metadata("{}")
 }
 
 fn mark_bookie_wager_hit(
@@ -1776,13 +1718,7 @@ fn resolve_bounties(
     )?;
     let base = reward / i64::try_from(rows.len()).unwrap_or(1);
     let dust = reward - base * i64::try_from(rows.len()).unwrap_or(1);
-    set_ledger_context(
-        transaction,
-        "mafia_bounty_payout",
-        None,
-        game_id,
-        "mafia town bounty payout",
-    )?;
+    game_ledger("mafia_bounty_payout", "mafia town bounty payout", game_id).set(transaction)?;
     let mut paid = BTreeMap::new();
     for (index, (contributor_id, _)) in rows.into_iter().enumerate() {
         let amount = base + if index == 0 { dust } else { 0 };
@@ -1796,7 +1732,7 @@ fn resolve_bounties(
             paid.insert(contributor_id, amount);
         }
     }
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     Ok(BountyResolution { paid, reward })
 }
 

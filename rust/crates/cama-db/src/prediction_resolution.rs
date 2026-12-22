@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -933,58 +934,23 @@ fn update_player_with_context(
     transaction: &Transaction<'_>,
     mutation: LedgeredBalanceMutation<'_>,
 ) -> Result<(), PredictionResolutionError> {
-    set_ledger_context(
-        transaction,
-        mutation.source,
-        mutation.actor_id,
-        mutation.prediction_id,
-        mutation.reason,
-        mutation.metadata,
-    )?;
+    LedgerContext::new(mutation.source, mutation.reason)
+        .actor(mutation.actor_id)
+        .related("prediction", mutation.prediction_id)
+        .metadata(mutation.metadata)
+        .set(transaction)?;
     let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
              updated_at=CURRENT_TIMESTAMP
          WHERE discord_id=?2 AND guild_id=?3",
         params![mutation.delta, mutation.discord_id, mutation.guild_id],
     );
-    let cleared = clear_ledger_context(transaction);
+    let cleared = ledger::clear(transaction);
     let changed = changed?;
     cleared?;
     if changed != 1 {
         return Err(PredictionResolutionError::WinningPlayerNotFound);
     }
-    Ok(())
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: Option<i64>,
-    prediction_id: i64,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,?1,?2,'prediction',?3,?4,?5)
-         ON CONFLICT(id) DO UPDATE SET source=excluded.source,
-             actor_id=excluded.actor_id,related_type=excluded.related_type,
-             related_id=excluded.related_id,reason=excluded.reason,
-             metadata=excluded.metadata",
-        params![
-            source,
-            actor_id,
-            prediction_id.to_string(),
-            reason,
-            metadata
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
     Ok(())
 }
 

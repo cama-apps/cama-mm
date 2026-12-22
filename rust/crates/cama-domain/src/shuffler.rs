@@ -327,7 +327,6 @@ pub struct GreedyResult {
 /// Balanced team-selection and role-assignment policy.
 pub struct BalancedShuffler {
     pub use_glicko: bool,
-    pub consider_roles: bool,
     pub use_openskill: bool,
     pub use_jopacoin: bool,
     pub off_role_multiplier: f64,
@@ -354,7 +353,6 @@ impl Default for BalancedShuffler {
     fn default() -> Self {
         Self {
             use_glicko: true,
-            consider_roles: true,
             use_openskill: false,
             use_jopacoin: false,
             off_role_multiplier: 0.98,
@@ -3299,18 +3297,15 @@ mod tests {
             avoider_discord_id: 1000,
             avoided_discord_id: 1001,
         }];
-        let (team1, team2) = BalancedShuffler {
-            consider_roles: false,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_with_constraints(
-            &players,
-            ShuffleConstraints {
-                avoids: Some(&avoids),
-                ..ShuffleConstraints::default()
-            },
-        )
-        .expect("avoid-constrained shuffle succeeds");
+        let (team1, team2) = BalancedShuffler::default()
+            .shuffle_with_constraints(
+                &players,
+                ShuffleConstraints {
+                    avoids: Some(&avoids),
+                    ..ShuffleConstraints::default()
+                },
+            )
+            .expect("avoid-constrained shuffle succeeds");
         assert_eq!(team1.players.len(), 5);
         assert_eq!(team2.players.len(), 5);
     }
@@ -3322,21 +3317,18 @@ mod tests {
             avoider_discord_id: 1000,
             avoided_discord_id: 1001,
         }];
-        let result = BalancedShuffler {
-            consider_roles: false,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_from_pool(
-            &players,
-            PoolOptions {
-                constraints: ShuffleConstraints {
-                    avoids: Some(&avoids),
-                    ..ShuffleConstraints::default()
+        let result = BalancedShuffler::default()
+            .shuffle_from_pool(
+                &players,
+                PoolOptions {
+                    constraints: ShuffleConstraints {
+                        avoids: Some(&avoids),
+                        ..ShuffleConstraints::default()
+                    },
+                    ..PoolOptions::default()
                 },
-                ..PoolOptions::default()
-            },
-        )
-        .expect("avoid-constrained pool shuffle succeeds");
+            )
+            .expect("avoid-constrained pool shuffle succeeds");
         assert_eq!(result.team1.players.len(), 5);
         assert_eq!(result.team2.players.len(), 5);
         assert_eq!(result.excluded.len(), 4);
@@ -3350,7 +3342,6 @@ mod tests {
             avoided_discord_id: 1001,
         }];
         let (team1, team2) = BalancedShuffler {
-            consider_roles: false,
             rd_priority_weight: 0.0,
             soft_avoid_penalty: 10_000.0,
             ..BalancedShuffler::default()
@@ -3389,7 +3380,6 @@ mod tests {
             avoided_discord_id: 1001,
         }];
         let shuffler = BalancedShuffler {
-            consider_roles: false,
             rd_priority_weight: 0.0,
             // Doubled avoidance must outweigh the 200-rating split at the current parity weight.
             soft_avoid_penalty: 600.0,
@@ -3441,7 +3431,6 @@ mod tests {
     fn test_spread_penalty_calculation() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         approx(
@@ -3454,7 +3443,6 @@ mod tests {
     fn test_spread_penalty_zero_when_equal() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(
@@ -3467,7 +3455,6 @@ mod tests {
     fn test_spread_penalty_single_player() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(shuffler.calculate_rating_spread_penalty(&[1_500.0]), 0.0);
@@ -3477,7 +3464,6 @@ mod tests {
     fn test_spread_penalty_empty() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(shuffler.calculate_rating_spread_penalty(&[]), 0.0);
@@ -3487,7 +3473,6 @@ mod tests {
     fn test_custom_multiplier() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             rating_spread_multiplier: 0.2,
             ..BalancedShuffler::default()
         };
@@ -3501,7 +3486,6 @@ mod tests {
     fn test_default_multiplier_from_config() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             ..BalancedShuffler::default()
         };
         assert_eq!(shuffler.rating_spread_multiplier, 0.22);
@@ -3526,7 +3510,6 @@ mod tests {
 
         let result = BalancedShuffler {
             use_glicko: false,
-            consider_roles: false,
             rating_spread_multiplier: 1.0,
             ..BalancedShuffler::default()
         }

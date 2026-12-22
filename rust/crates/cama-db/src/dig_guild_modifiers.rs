@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::params;
 use serde_json::Value;
 use thiserror::Error;
@@ -34,14 +35,6 @@ impl DigGuildModifierRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     pub fn get_active(
         &self,
         guild_id: Option<i64>,
@@ -54,18 +47,17 @@ impl DigGuildModifierRepository {
               WHERE guild_id=?1 AND expires_at>?2
               ORDER BY modifier_id",
         )?;
-        let rows =
-            statement.query_map(params![Self::normalize_guild_id(guild_id), now], |row| {
-                let raw = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-                Ok(DigGuildModifier {
-                    modifier_id: row.get(0)?,
-                    expires_at: row.get(1)?,
-                    payload: serde_json::from_str(&raw)
-                        .ok()
-                        .filter(Value::is_object)
-                        .unwrap_or_else(|| Value::Object(Default::default())),
-                })
-            })?;
+        let rows = statement.query_map(params![normalize_guild_id(guild_id), now], |row| {
+            let raw = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            Ok(DigGuildModifier {
+                modifier_id: row.get(0)?,
+                expires_at: row.get(1)?,
+                payload: serde_json::from_str(&raw)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| Value::Object(Default::default())),
+            })
+        })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 }

@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::mana::{Land, ManaEffects, mana_day_label_at};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -108,14 +110,6 @@ impl ManaRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -125,7 +119,7 @@ impl ManaRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<ManaRow>, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection
             .query_row(
@@ -168,7 +162,7 @@ impl ManaRepository {
         land: &str,
         assigned_date: &str,
     ) -> Result<(), ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO player_mana (
@@ -187,7 +181,7 @@ impl ManaRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Vec<GuildManaRow>, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT discord_id, current_land, assigned_date, consumed_today,
@@ -234,7 +228,7 @@ impl ManaRepository {
             .iter()
             .filter(|(discord_id, _)| seen.insert(*discord_id))
             .collect::<Vec<_>>();
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut claimed = Vec::with_capacity(unique.len());
@@ -279,7 +273,7 @@ impl ManaRepository {
         guild_id: Option<i64>,
         buff: BankruptBuff,
     ) -> Result<bool, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let statement = format!(
@@ -299,7 +293,7 @@ impl ManaRepository {
         guild_id: Option<i64>,
         buff: BankruptBuff,
     ) -> Result<bool, ManaRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let statement = format!(
             "SELECT {} FROM player_mana WHERE discord_id = ?1 AND guild_id = ?2",
@@ -371,12 +365,11 @@ fn pay_white_stipend(
     discord_id: i64,
     amount: i64,
 ) -> Result<bool, rusqlite::Error> {
-    set_stipend_ledger_context(
-        transaction,
-        Some(discord_id),
-        "white mana bankruptcy stipend reserve debit",
-        amount,
-    )?;
+    let metadata = format!(r#"{{"amount": {amount}, "land": "Plains"}}"#);
+    LedgerContext::new("mana", "white mana bankruptcy stipend reserve debit")
+        .related("bankruptcy_stipend", discord_id)
+        .metadata(&metadata)
+        .set(transaction)?;
     let reserve_changed = transaction.execute(
         "UPDATE nonprofit_fund
          SET total_collected = total_collected - ?1,
@@ -384,12 +377,15 @@ fn pay_white_stipend(
          WHERE guild_id = ?2 AND total_collected >= ?1",
         params![amount, guild_id],
     )?;
-    clear_stipend_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     if reserve_changed != 1 {
         return Ok(false);
     }
 
-    set_stipend_ledger_context(transaction, None, "white mana bankruptcy stipend", amount)?;
+    LedgerContext::new("mana", "white mana bankruptcy stipend")
+        .related_type("bankruptcy_stipend")
+        .metadata(&metadata)
+        .set(transaction)?;
     let recipient_changed = transaction.execute(
         "UPDATE players
          SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -398,33 +394,8 @@ fn pay_white_stipend(
            AND COALESCE(jopacoin_balance, 0) <= 0",
         params![amount, discord_id, guild_id],
     )?;
-    clear_stipend_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     Ok(recipient_changed == 1)
-}
-
-fn set_stipend_ledger_context(
-    connection: &Connection,
-    related_id: Option<i64>,
-    reason: &str,
-    amount: i64,
-) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'mana', NULL, 'bankruptcy_stipend', ?1, ?2, ?3)",
-        params![
-            related_id.map(|id| id.to_string()),
-            reason,
-            format!(r#"{{"amount": {amount}, "land": "Plains"}}"#),
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_stipend_ledger_context(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 fn guardian_capacity(land: &str) -> i64 {

@@ -6,6 +6,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -96,14 +97,6 @@ impl NotificationRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -120,7 +113,7 @@ impl NotificationRepository {
                         dig_enabled,lobby_enabled,pet_enabled
                    FROM reminder_preferences
                   WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| {
                     Ok(ReminderPreferences {
                         wheel_enabled: row.get(0)?,
@@ -156,7 +149,7 @@ impl NotificationRepository {
             &sql,
             params![
                 discord_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 i64::from(enabled),
                 updated_at,
             ],
@@ -176,7 +169,7 @@ impl NotificationRepository {
         );
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map([Self::normalize_guild_id(guild_id)], |row| row.get(0))?;
+        let rows = statement.query_map([normalize_guild_id(guild_id)], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -195,7 +188,7 @@ impl NotificationRepository {
                  (guild_id,target_id,subscriber_id,created_at)
              VALUES (?1,?2,?3,?4)",
             params![
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 target_id,
                 subscriber_id,
                 created_at_ns,
@@ -216,7 +209,7 @@ impl NotificationRepository {
             .query_row(
                 "SELECT 1 FROM lobby_target_subscriptions
                  WHERE guild_id=?1 AND target_id=?2 AND subscriber_id=?3",
-                params![Self::normalize_guild_id(guild_id), target_id, subscriber_id,],
+                params![normalize_guild_id(guild_id), target_id, subscriber_id,],
                 |_| Ok(()),
             )
             .optional()?
@@ -230,7 +223,7 @@ impl NotificationRepository {
         guild_id: Option<i64>,
         created_at_cutoff_ns: i64,
     ) -> Result<Vec<i64>, NotificationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let subscribers = {

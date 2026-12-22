@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, withhold_profit_deductions,
-};
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::profit_deductions::{ProfitDeductionPolicy, withhold_profit_deductions};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::Value;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -50,14 +50,6 @@ impl ReferralRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -76,7 +68,7 @@ impl ReferralRepository {
             return Err(ReferralRepositoryError::SelfReferral);
         }
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -216,13 +208,13 @@ pub(crate) fn settle_first_match_referrals(
         for (beneficiary_id, beneficiary_role) in
             [(referred_id, "referred"), (referrer_id, "referrer")]
         {
-            set_ledger_context(
-                transaction,
-                match_id,
-                referred_id,
-                referrer_id,
-                beneficiary_role,
-            )?;
+            LedgerContext::new("referral_reward", "First-match referral reward")
+                .related("referral", referred_id)
+                .metadata(format!(
+                    "{{\"match_id\":{match_id},\"referrer_id\":{referrer_id},\
+         \"referred_id\":{referred_id},\"beneficiary_role\":\"{beneficiary_role}\"}}"
+                ))
+                .set(transaction)?;
             let changed = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -235,19 +227,15 @@ pub(crate) fn settle_first_match_referrals(
                     "eligible beneficiary disappeared during settlement",
                 ));
             }
-            clear_ledger_context(transaction)?;
+            ledger::clear(transaction)?;
             let deductions = withhold_profit_deductions(
                 transaction,
                 guild_id,
                 beneficiary_id,
                 REFERRAL_REWARD,
                 policy,
-                &DeductionLedgerContext {
-                    source: "referral_reward",
-                    related_type: Some("referral"),
-                    related_id: Some(referred_id),
-                    reason: "First-match referral reward",
-                },
+                &LedgerContext::new("referral_reward", "First-match referral reward")
+                    .related("referral", referred_id),
             )?
             .ok_or(ReferralRepositoryError::Invariant(
                 "eligible beneficiary disappeared during settlement",
@@ -274,33 +262,6 @@ pub(crate) fn settle_first_match_referrals(
         }
     }
     Ok(kept)
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    match_id: i64,
-    referred_id: i64,
-    referrer_id: i64,
-    beneficiary_role: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    let metadata = format!(
-        "{{\"match_id\":{match_id},\"referrer_id\":{referrer_id},\
-         \"referred_id\":{referred_id},\"beneficiary_role\":\"{beneficiary_role}\"}}"
-    );
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'referral_reward', NULL, 'referral', ?1,
-                   'First-match referral reward', ?2)",
-        params![referred_id.to_string(), metadata],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 pub(crate) fn encode_referral_jc_changes(changes: &BTreeMap<i64, i64>) -> String {

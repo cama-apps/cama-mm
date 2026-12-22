@@ -865,27 +865,16 @@ fn test_reset_without_state_row_is_noop() {
 }
 
 /// The stable identity an idempotent transfer needs.
-fn spin_context() -> LedgerContext {
-    LedgerContext {
-        source: Some("test".to_owned()),
-        related_type: Some("wheel_spin".to_owned()),
-        related_id: Some("spin".to_owned()),
-        reason: Some("tithe".to_owned()),
-        ..LedgerContext::default()
-    }
+fn spin_context() -> LedgerContext<'static> {
+    LedgerContext::new("test", "tithe").related("wheel_spin", "spin")
 }
 
 #[test]
 fn nonprofit_credit_once_recovers_the_first_receipt_without_minting_again() {
     let fixture = Fixture::new();
-    let context = LedgerContext {
-        source: Some("dig".to_owned()),
-        actor_id: Some(88_000),
-        related_type: Some("plains_tithe".to_owned()),
-        related_id: Some("dig-interaction:123".to_owned()),
-        reason: Some("Dig Plains tithe".to_owned()),
-        metadata: None,
-    };
+    let context = LedgerContext::new("dig", "Dig Plains tithe")
+        .actor(88_000)
+        .related("plains_tithe", "dig-interaction:123");
     assert_eq!(
         fixture
             .repository
@@ -959,13 +948,8 @@ fn test_transfer_rejects_non_positive_amounts_without_moving_balance() {
 fn test_transfer_once_debits_a_retried_identity_only_once() {
     let fixture = Fixture::new();
     fixture.add_player(88_005, 50);
-    let context = LedgerContext {
-        source: Some("gamba".to_owned()),
-        related_type: Some("wheel_spin".to_owned()),
-        related_id: Some("1:88005:abc".to_owned()),
-        reason: Some("gamba chain reaction loss reserve credit".to_owned()),
-        ..LedgerContext::default()
-    };
+    let context = LedgerContext::new("gamba", "gamba chain reaction loss reserve credit")
+        .related("wheel_spin", "1:88005:abc");
     let first = fixture
         .repository
         .transfer_balance_to_nonprofit_once_atomic(88_005, Some(TEST_GUILD_ID), 20, &context)

@@ -42,6 +42,7 @@ use cama_db::disbursement::{
 };
 use cama_db::dota_bet_seed_repository::{BettingMode, BettingTeam, SeedSplit};
 use cama_db::gambling_stats_repository::{GamblingStatsRepository, GamblingStatsService};
+use cama_db::ledger::LedgerContext;
 use cama_db::loan_repository::{DebtPayment, LoanRepository};
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::mana_service_repository::ManaRepository;
@@ -2325,12 +2326,13 @@ impl BettingInteractionHandler {
                                     user_id,
                                     guild_id,
                                     bonus,
-                                    Some("mana_reward"),
-                                    Some(user_id),
-                                    Some("match_bet_steady_bonus"),
-                                    Some(&pending_match_id.to_string()),
-                                    Some("scaled Green mana bet-placement reward"),
-                                    Some(&metadata),
+                                    &LedgerContext::new(
+                                        "mana_reward",
+                                        "scaled Green mana bet-placement reward",
+                                    )
+                                    .actor(user_id)
+                                    .related("match_bet_steady_bonus", pending_match_id)
+                                    .metadata(metadata.to_string()),
                                 )
                                 .map(|_| ())
                                 .map_err(|error| error.to_string())
@@ -3549,12 +3551,13 @@ impl BettingInteractionHandler {
                                     target,
                                     guild_id,
                                     bonus,
-                                    Some("mana_reward"),
-                                    Some(user_id),
-                                    Some("tip_steady_bonus"),
-                                    Some(&user_id.to_string()),
-                                    Some("scaled Green mana tip reward"),
-                                    Some(&metadata),
+                                    &LedgerContext::new(
+                                        "mana_reward",
+                                        "scaled Green mana tip reward",
+                                    )
+                                    .actor(user_id)
+                                    .related("tip_steady_bonus", user_id)
+                                    .metadata(metadata.to_string()),
                                 )
                                 .map(|_| ())
                                 .map_err(|error| error.to_string())
@@ -3575,12 +3578,9 @@ impl BettingInteractionHandler {
                                 user_id,
                                 guild_id,
                                 -tax,
-                                Some("mana"),
-                                Some(user_id),
-                                Some("swamp_self_tax"),
-                                Some(&user_id.to_string()),
-                                Some("Swamp mana tip tax"),
-                                None,
+                                &LedgerContext::new("mana", "Swamp mana tip tax")
+                                    .actor(user_id)
+                                    .related("swamp_self_tax", user_id),
                             )
                             .map(|_| ())
                             .map_err(|error| error.to_string())
@@ -3937,12 +3937,9 @@ impl BettingInteractionHandler {
                                 user_id,
                                 guild_id.unwrap_or_default(),
                                 -tax,
-                                Some("mana"),
-                                Some(user_id),
-                                Some("swamp_self_tax"),
-                                Some(&user_id.to_string()),
-                                Some("Swamp mana loan tax"),
-                                None,
+                                &LedgerContext::new("mana", "Swamp mana loan tax")
+                                    .actor(user_id)
+                                    .related("swamp_self_tax", user_id),
                             )
                             .map(|_| ())
                             .map_err(|error| error.to_string())

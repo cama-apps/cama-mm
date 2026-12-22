@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use cama_db_core::increment_openskill_revision;
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::openskill::{CamaOpenSkillSystem, OPENSKILL_ALGORITHM_VERSION};
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, OPENSKILL_MIN_MU};
 use cama_domain::rating::{MAX_GLICKO_RD, cap_glicko_rd};
@@ -336,23 +337,17 @@ impl AdminRepository {
         let new_balance = old_balance
             .checked_add(amount)
             .ok_or(AdminRepositoryError::ArithmeticOverflow)?;
-        transaction.execute(
-            "INSERT OR REPLACE INTO economy_ledger_context (
-                 id,source,actor_id,related_type,related_id,reason,metadata
-             ) VALUES (1,'admin_givecoin',?1,'admin_adjustment',?2,
-                       'admin balance adjustment',?3)",
-            params![
-                actor_id,
-                discord_id.to_string(),
-                format!("{{\"amount\":{amount}}}"),
-            ],
-        )?;
+        LedgerContext::new("admin_givecoin", "admin balance adjustment")
+            .actor(actor_id)
+            .related("admin_adjustment", discord_id)
+            .metadata(format!("{{\"amount\":{amount}}}"))
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
               WHERE discord_id=?2 AND guild_id=?3",
             params![new_balance, discord_id, guild_id],
         )?;
-        transaction.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
+        ledger::clear(&transaction)?;
         if changed != 1 {
             return Err(AdminRepositoryError::PlayerNotFound);
         }

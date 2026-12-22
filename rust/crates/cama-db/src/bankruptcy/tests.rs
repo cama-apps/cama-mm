@@ -13,8 +13,7 @@ impl BankruptcyRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<i64>, BankruptcyRepositoryError> {
         let connection = self.connection()?;
-        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
+        query_balance(&connection, discord_id, normalize_guild_id(guild_id)).map_err(Into::into)
     }
 }
 

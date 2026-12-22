@@ -6,7 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use cama_db_core::ledger::{self, LedgerContext};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -240,7 +241,11 @@ impl DigAbandonRuntimeRepository {
         };
 
         if request.refund != 0 {
-            set_ledger_context(&transaction, request, "abandon", "dig abandon credit")?;
+            LedgerContext::new("dig", "dig abandon credit")
+                .actor(request.expected.key.discord_id)
+                .related("abandon", request.expected.depth)
+                .metadata(request.detail_json)
+                .set(&transaction)?;
             let update = transaction.execute(
                 "UPDATE players
                     SET jopacoin_balance=jopacoin_balance+?1,
@@ -252,19 +257,18 @@ impl DigAbandonRuntimeRepository {
                     request.expected.key.guild_id
                 ],
             );
-            let clear = clear_ledger_context(&transaction);
+            let clear = ledger::clear(&transaction);
             if update? == 0 {
                 return Ok(DigAbandonSettlementOutcome::MissingPlayer);
             }
             clear?;
         }
         if boss_stake_delta != 0 || request.boss_stake.escrow_forfeit > 0 {
-            set_ledger_context(
-                &transaction,
-                request,
-                "boss",
-                "dig abandon boss wager settlement",
-            )?;
+            LedgerContext::new("dig", "dig abandon boss wager settlement")
+                .actor(request.expected.key.discord_id)
+                .related("boss", request.expected.depth)
+                .metadata(request.detail_json)
+                .set(&transaction)?;
             let update = transaction.execute(
                 "UPDATE players
                     SET jopacoin_balance=jopacoin_balance+?1,
@@ -285,7 +289,7 @@ impl DigAbandonRuntimeRepository {
                 request.boss_stake.escrow_forfeit
             };
             cama_db_core::credit_nonprofit(&transaction, request.expected.key.guild_id, forfeit)?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
 
         let updated = transaction.execute(
@@ -339,33 +343,6 @@ impl DigAbandonRuntimeRepository {
             },
         ))
     }
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    request: AtomicDigAbandonSettlement<'_>,
-    related_type: &str,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-            (id, source, actor_id, related_type, related_id, reason, metadata)
-         VALUES (1, 'dig', ?1, ?2, ?3, ?4, ?5)",
-        params![
-            request.expected.key.discord_id,
-            related_type,
-            request.expected.depth,
-            reason,
-            request.detail_json,
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

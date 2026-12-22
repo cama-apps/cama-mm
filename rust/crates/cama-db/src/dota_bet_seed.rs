@@ -5,6 +5,7 @@
 //! [`crate::open_runtime_connection`]. DDL is confined to disposable tests.
 
 use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::normalize_guild_id;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -155,14 +156,6 @@ impl DotaBetSeedRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     /// Credit each lobby's flat bonus once per game date, plus the configured
     /// contribution when the nonprofit can fund both lobbies.
     pub fn fund_first_game_pools(
@@ -199,7 +192,7 @@ impl DotaBetSeedRepository {
             .checked_mul(2)
             .ok_or(DotaBetSeedRepositoryError::DailyAmountOverflow)?;
         let target = CivilDate::parse(game_date)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_fund_row(&transaction, guild_id)?;
@@ -312,7 +305,7 @@ impl DotaBetSeedRepository {
         pending_match_id: i64,
     ) -> Result<i64, DotaBetSeedRepositoryError> {
         CivilDate::parse(game_date)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -387,7 +380,7 @@ impl DotaBetSeedRepository {
         pending_match_id: i64,
     ) -> Result<i64, DotaBetSeedRepositoryError> {
         CivilDate::parse(game_date)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -452,7 +445,7 @@ impl DotaBetSeedRepository {
         first_game_reserved: i64,
         mode: BettingMode,
     ) -> Result<SeedReservation, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = read_seed_state(&transaction, guild_id, pending_match_id)?;
@@ -534,7 +527,7 @@ impl DotaBetSeedRepository {
         } else {
             None
         };
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let row = connection
             .query_row(

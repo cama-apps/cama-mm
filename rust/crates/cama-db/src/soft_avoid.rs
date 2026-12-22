@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
@@ -82,15 +84,6 @@ impl SoftAvoidRepository {
         }
     }
 
-    /// Convert Python's nullable guild convention to its persisted sentinel.
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -109,7 +102,7 @@ impl SoftAvoidRepository {
             return Err(SoftAvoidRepositoryError::NegativeCost);
         }
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -153,7 +146,11 @@ impl SoftAvoidRepository {
             return Ok(result);
         }
 
-        set_ledger_context(&transaction, avoider_id, avoided_id, cost, games)?;
+        LedgerContext::new("soft_avoid", "soft avoid purchase")
+            .actor(avoider_id)
+            .related("player", avoided_id)
+            .metadata(format!(r#"{{"cost": {cost}, "games": {games}}}"#))
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
@@ -166,7 +163,7 @@ impl SoftAvoidRepository {
             return Err(SoftAvoidRepositoryError::DebitFailed);
         }
         cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
 
         transaction.execute(
             "UPDATE players
@@ -214,7 +211,7 @@ impl SoftAvoidRepository {
         if player_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let placeholders = std::iter::repeat_n("?", player_ids.len())
             .collect::<Vec<_>>()
             .join(",");
@@ -244,7 +241,7 @@ impl SoftAvoidRepository {
         guild_id: Option<i64>,
         discord_id: i64,
     ) -> Result<Vec<SoftAvoid>, SoftAvoidRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT id, guild_id, avoider_discord_id, avoided_discord_id,
@@ -302,32 +299,6 @@ fn row_to_avoid(row: &Row<'_>) -> Result<SoftAvoid, rusqlite::Error> {
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
     })
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    avoider_id: i64,
-    avoided_id: i64,
-    cost: i64,
-    games: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'soft_avoid', ?1, 'player', ?2, 'soft avoid purchase', ?3)",
-        params![
-            avoider_id,
-            avoided_id.to_string(),
-            format!(r#"{{"cost": {cost}, "games": {games}}}"#),
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

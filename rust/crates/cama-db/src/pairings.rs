@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
 #[cfg(test)]
@@ -100,15 +101,6 @@ impl PairingsRepository {
         }
     }
 
-    /// Convert Python's nullable guild convention to its persisted sentinel.
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     #[must_use]
     pub const fn canonical_pair(id1: i64, id2: i64) -> (i64, i64) {
         if id1 < id2 { (id1, id2) } else { (id2, id1) }
@@ -131,7 +123,7 @@ impl PairingsRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Vec<Pairing>, rusqlite::Error> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT player1_id, player2_id, games_together, wins_together,
@@ -166,7 +158,7 @@ impl PairingsRepository {
                AND player1_id IN ({placeholders})
                AND player2_id IN ({placeholders})"
         );
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let parameters = std::iter::once(guild_id)
             .chain(unique_ids.iter().copied())
             .chain(unique_ids.iter().copied());
@@ -195,7 +187,7 @@ impl PairingsRepository {
                         games_against, player1_wins_against, last_match_id
                  FROM player_pairings
                  WHERE guild_id = ?1 AND player1_id = ?2 AND player2_id = ?3",
-                params![Self::normalize_guild_id(guild_id), player1_id, player2_id],
+                params![normalize_guild_id(guild_id), player1_id, player2_id],
                 row_to_pairing,
             )
             .optional()
@@ -203,7 +195,7 @@ impl PairingsRepository {
 
     /// Rebuild all aggregates from completed matches in one guild.
     pub fn rebuild_all_pairings(&self, guild_id: Option<i64>) -> Result<usize, rusqlite::Error> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         transaction.execute(
@@ -425,7 +417,7 @@ impl<S: PairingsStore> PairingsService<S> {
 
     pub fn rebuild_all_pairings(&self, guild_id: Option<i64>) -> Result<usize, rusqlite::Error> {
         self.store
-            .rebuild_all_pairings(Some(PairingsRepository::normalize_guild_id(guild_id)))
+            .rebuild_all_pairings(Some(normalize_guild_id(guild_id)))
     }
 
     /// Build all profile categories from one repository read.
@@ -436,10 +428,9 @@ impl<S: PairingsStore> PairingsService<S> {
         min_games: i64,
         limit: usize,
     ) -> Result<PlayerPairingSummary, rusqlite::Error> {
-        let pairings = self.store.get_pairings_for_player(
-            discord_id,
-            Some(PairingsRepository::normalize_guild_id(guild_id)),
-        )?;
+        let pairings = self
+            .store
+            .get_pairings_for_player(discord_id, Some(normalize_guild_id(guild_id)))?;
         Ok(build_summary(discord_id, pairings, min_games, limit))
     }
 }
@@ -659,7 +650,7 @@ mod tests {
         update_match_pairings(
             &transaction,
             match_id,
-            PairingsRepository::normalize_guild_id(guild_id),
+            normalize_guild_id(guild_id),
             team1,
             team2,
             winning_team,

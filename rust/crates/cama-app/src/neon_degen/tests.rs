@@ -930,17 +930,17 @@ fn test_neon_big_win_gif_is_rendered_for_the_resolved_name() {
         .on_big_win(
             NAMED_PLAYER,
             456,
-            BigWinSource::Gamba,
+            BigWinSource::Prediction,
             5_000,
-            BigWinFlavor::BigWin,
+            BigWinFlavor::TopDog,
         )
         .and_then(|result| result.gif_file)
         .expect("forced big win");
     let expected = render_big_win(
         "Ledger Larry",
         5_000,
-        BigWinSource::Gamba,
-        BigWinFlavor::BigWin,
+        BigWinSource::Prediction,
+        BigWinFlavor::TopDog,
     )
     .expect("reference GIF");
     assert_eq!(named_gif.bytes, expected.bytes);
@@ -951,17 +951,17 @@ fn test_neon_big_win_gif_is_rendered_for_the_resolved_name() {
         .on_big_win(
             UNNAMED_PLAYER,
             456,
-            BigWinSource::Gamba,
+            BigWinSource::Prediction,
             5_000,
-            BigWinFlavor::BigWin,
+            BigWinFlavor::TopDog,
         )
         .and_then(|result| result.gif_file)
         .expect("forced big win");
     let neutral = render_big_win(
         "Unknown player",
         5_000,
-        BigWinSource::Gamba,
-        BigWinFlavor::BigWin,
+        BigWinSource::Prediction,
+        BigWinFlavor::TopDog,
     )
     .expect("reference GIF");
     assert_eq!(unnamed_gif.bytes, neutral.bytes);

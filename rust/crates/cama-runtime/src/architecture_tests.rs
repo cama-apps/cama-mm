@@ -10,13 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use cama_db::autobet_investments::AutobetInvestmentRepository;
-use cama_db::core_repositories::PlayerRepository;
-use cama_db::dig_relic_recycling::DigRelicRecyclingRepository;
-use cama_db::loan_repository::LoanRepository;
-use cama_db::mafia_repository::MafiaRepository;
-use cama_db::match_recording_repository::MatchRecordingRepository;
 use cama_db::schema_manager::initialize_or_migrate;
-use cama_db::soft_avoid_repository::SoftAvoidRepository;
 use tempfile::NamedTempFile;
 
 fn root() -> PathBuf {
@@ -716,27 +710,6 @@ fn application_services_do_not_reach_runtime_modules() {
             !source.contains("crate::serenity_transport"),
             "{} reaches Serenity transport",
             file.display()
-        );
-    }
-}
-
-#[test]
-fn optional_guild_normalization_has_canonical_runtime_behavior() {
-    assert_eq!(PlayerRepository::normalize_guild_id(None), 0);
-    assert_eq!(LoanRepository::normalize_guild_id(None), 0);
-    assert_eq!(SoftAvoidRepository::normalize_guild_id(None), 0);
-    assert_eq!(DigRelicRecyclingRepository::normalize_guild_id(None), 0);
-    assert_eq!(MafiaRepository::normalize_guild_id(None), 0);
-    assert_eq!(MatchRecordingRepository::normalize_guild_id(None), 0);
-    for guild_id in [-42, 0, 42, i64::MAX] {
-        assert_eq!(
-            PlayerRepository::normalize_guild_id(Some(guild_id)),
-            guild_id
-        );
-        assert_eq!(LoanRepository::normalize_guild_id(Some(guild_id)), guild_id);
-        assert_eq!(
-            MafiaRepository::normalize_guild_id(Some(guild_id)),
-            guild_id
         );
     }
 }

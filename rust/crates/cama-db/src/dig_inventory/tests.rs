@@ -1,3 +1,4 @@
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::{Arc, Barrier, OnceLock};
@@ -27,7 +28,7 @@ impl DigInventoryRepository {
              VALUES (?1, ?2, ?3, 0, ?4)",
             params![
                 discord_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 item_type,
                 created_at
             ],
@@ -41,8 +42,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
     ) -> Result<i64, DigInventoryRepositoryError> {
         let connection = self.connection()?;
-        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
+        query_balance(&connection, discord_id, normalize_guild_id(guild_id)).map_err(Into::into)
     }
 
     fn tunnel(
@@ -51,8 +51,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<TunnelDefenseRecord>, DigInventoryRepositoryError> {
         let connection = self.connection()?;
-        query_tunnel(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
+        query_tunnel(&connection, discord_id, normalize_guild_id(guild_id)).map_err(Into::into)
     }
 
     fn inventory(
@@ -61,8 +60,7 @@ impl DigInventoryRepository {
         guild_id: Option<i64>,
     ) -> Result<Vec<InventoryItemRecord>, DigInventoryRepositoryError> {
         let connection = self.connection()?;
-        query_inventory(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
+        query_inventory(&connection, discord_id, normalize_guild_id(guild_id)).map_err(Into::into)
     }
 }
 

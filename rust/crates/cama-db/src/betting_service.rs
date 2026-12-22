@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -306,14 +308,6 @@ impl BettingServiceRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -339,7 +333,7 @@ impl BettingServiceRepository {
     ) -> Result<PendingBetRecord, BettingServiceRepositoryError> {
         validate_wager(request.amount, request.leverage)?;
         validate_bet_attribution(request.is_blind, attribution.as_ref())?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload = transaction
@@ -390,7 +384,7 @@ impl BettingServiceRepository {
         guild_id: Option<i64>,
         leverage: i64,
     ) -> Result<BetCounterReceipt, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = transaction
@@ -444,7 +438,7 @@ impl BettingServiceRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -470,7 +464,7 @@ impl BettingServiceRepository {
         requests: &[AutomaticBasisPointBetRequest],
         max_debt: i64,
     ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload = pending_match_id
@@ -552,7 +546,7 @@ impl BettingServiceRepository {
             max_debt,
             starting_balances,
         } = request;
-        let guild_id = Self::normalize_guild_id(requested_guild_id);
+        let guild_id = normalize_guild_id(requested_guild_id);
         let target_ids = radiant_ids
             .iter()
             .chain(dire_ids.iter())
@@ -727,7 +721,7 @@ impl BettingServiceRepository {
         candidates: &[BlindBetCandidate],
         policy: BlindBetPolicy,
     ) -> Result<BlindBetOutcome, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let payload = pending_match_id
@@ -895,7 +889,7 @@ impl BettingServiceRepository {
         since_ts: i64,
         pending_match_id: Option<i64>,
     ) -> Result<Vec<PendingBetRecord>, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut records = Vec::new();
         let sql = match (discord_id, pending_match_id) {
@@ -982,7 +976,7 @@ impl BettingServiceRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, i64>, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT bet_id, COALESCE(leverage, 1)
@@ -1051,7 +1045,7 @@ impl BettingServiceRepository {
         participant_ids: &[i64],
         expired_setup_at: Option<i64>,
     ) -> Result<bool, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if transaction
@@ -1115,12 +1109,9 @@ impl BettingServiceRepository {
                 .query_map(params![guild_id, pending_match_id], pending_bet_from_row)?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        set_ledger_context(
-            &transaction,
-            "bet_refund",
-            Some(pending_match_id),
-            "match aborted",
-        )?;
+        LedgerContext::new("bet_refund", "match aborted")
+            .related("pending_match", pending_match_id)
+            .set(&transaction)?;
         for bet in &bets {
             transaction.execute(
                 "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -1128,7 +1119,7 @@ impl BettingServiceRepository {
                 params![bet.effective_amount(), guild_id, bet.discord_id],
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.execute(
             "DELETE FROM bets WHERE guild_id=?1 AND pending_match_id=?2 AND match_id IS NULL",
             params![guild_id, pending_match_id],
@@ -1173,7 +1164,7 @@ impl BettingServiceRepository {
         mode: BettingMode,
         adjustments: &BetSettlementAdjustments,
     ) -> Result<SettlementResult, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let committed = transaction.query_row(
@@ -1382,12 +1373,11 @@ impl BettingServiceRepository {
                 )?;
             }
         }
-        set_ledger_context(
-            &transaction,
-            "bet_settlement",
-            pending_match_id,
-            "pending bet payout",
-        )?;
+        let settlement_ledger = |source, reason| LedgerContext {
+            related_id: pending_match_id.map(|id| id.to_string()),
+            ..LedgerContext::new(source, reason).related_type("pending_match")
+        };
+        settlement_ledger("bet_settlement", "pending bet payout").set(&transaction)?;
         for (discord_id, amount) in &credits {
             transaction.execute(
                 "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -1396,14 +1386,9 @@ impl BettingServiceRepository {
                 params![amount, discord_id, guild_id],
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if !vanity_taxes.is_empty() {
-            set_ledger_context(
-                &transaction,
-                "vanity_tax",
-                pending_match_id,
-                "vanity tax on JC profit",
-            )?;
+            settlement_ledger("vanity_tax", "vanity tax on JC profit").set(&transaction)?;
             for (discord_id, vanity_tax) in &vanity_taxes {
                 transaction.execute(
                     "UPDATE players
@@ -1413,15 +1398,11 @@ impl BettingServiceRepository {
                     params![vanity_tax, discord_id, guild_id],
                 )?;
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         if !low_priority_taxes.is_empty() {
-            set_ledger_context(
-                &transaction,
-                "low_priority_tax",
-                pending_match_id,
-                "low priority tax on JC profit",
-            )?;
+            settlement_ledger("low_priority_tax", "low priority tax on JC profit")
+                .set(&transaction)?;
             for (discord_id, low_priority_tax) in &low_priority_taxes {
                 transaction.execute(
                     "UPDATE players
@@ -1431,7 +1412,7 @@ impl BettingServiceRepository {
                     params![low_priority_tax, discord_id, guild_id],
                 )?;
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         for bet in &bets {
             if let Some(payout) = payouts.get(&bet.bet_id) {
@@ -1495,7 +1476,7 @@ impl BettingServiceRepository {
         amount: i64,
         match_id: i64,
     ) -> Result<bool, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let claimed = transaction.execute(
@@ -1506,17 +1487,12 @@ impl BettingServiceRepository {
             transaction.commit()?;
             return Ok(false);
         }
-        transaction.execute("DELETE FROM economy_ledger_context", [])?;
-        transaction.execute(
-            "INSERT INTO economy_ledger_context
-                 (id,source,related_type,related_id,reason,metadata)
-             VALUES (1,'manashop_buff','match_win_bonus',?1,
-                     'Communion match-win bonus',?2)",
-            params![
-                match_id.to_string(),
-                format!("{{\"communion_bonus\":{amount},\"buff_id\":{buff_id}}}")
-            ],
-        )?;
+        LedgerContext::new("manashop_buff", "Communion match-win bonus")
+            .related("match_win_bonus", match_id)
+            .metadata(format!(
+                "{{\"communion_bonus\":{amount},\"buff_id\":{buff_id}}}"
+            ))
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -1524,7 +1500,7 @@ impl BettingServiceRepository {
              WHERE discord_id=?2 AND guild_id=?3",
             params![amount, discord_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if changed != 1 {
             return Err(BettingServiceRepositoryError::MissingPlayer {
                 discord_id,
@@ -1543,7 +1519,7 @@ impl BettingServiceRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, i64>, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut result = BTreeMap::new();
         let mut direct = connection.prepare(
@@ -1595,7 +1571,7 @@ impl BettingServiceRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<SettlementResult, BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let Some((winning_team, pending_match_id)) = connection
             .query_row(
@@ -1723,7 +1699,7 @@ impl BettingServiceRepository {
         guild_id: Option<i64>,
         settlement: &SettlementResult,
     ) -> Result<(), BettingServiceRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let deltas = settlement_bet_jc_deltas(settlement);
         if deltas.is_empty() {
             return Ok(());
@@ -2119,22 +2095,22 @@ fn insert_bet_in_transaction_with_attribution(
             max_debt: request.max_debt,
         });
     }
-    set_ledger_context(
-        transaction,
+    LedgerContext::new(
         "bet",
-        Some(request.pending_match_id),
         if snapshot_sized {
             "automatic pending match bet"
         } else {
             "pending match bet"
         },
-    )?;
+    )
+    .related("pending_match", request.pending_match_id)
+    .set(transaction)?;
     transaction.execute(
         "UPDATE players SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
          WHERE discord_id = ?2 AND guild_id = ?3",
         params![next_balance, request.discord_id, guild_id],
     )?;
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     if let Some((target_id, direction)) = attribution {
         transaction.execute(
             "INSERT INTO bets (
@@ -2226,7 +2202,7 @@ fn validate_pending_bet_with_setup(
     // match commit succeeds before the cleanup retry. The completed-match
     // identity must be checked in this same transaction before any wallet or
     // bet writes can proceed.
-    let guild_id = BettingServiceRepository::normalize_guild_id(request.guild_id);
+    let guild_id = normalize_guild_id(request.guild_id);
     let already_recorded = transaction
         .query_row(
             "SELECT 1 FROM matches
@@ -2273,7 +2249,7 @@ fn validate_pending_bet_with_setup(
              WHERE guild_id = ?1 AND discord_id = ?2 AND match_id IS NULL
                AND pending_match_id = ?3 ORDER BY bet_time, bet_id LIMIT 1",
             params![
-                BettingServiceRepository::normalize_guild_id(request.guild_id),
+                normalize_guild_id(request.guild_id),
                 request.discord_id,
                 request.pending_match_id
             ],
@@ -2600,12 +2576,9 @@ fn award_lobby_bonus_in_transaction(
         None => BTreeMap::new(),
     };
     let count = participants.len() as i64;
-    set_ledger_context(
-        transaction,
-        "lobby_bonus",
-        Some(pending_match_id),
-        "lobby participant bonus",
-    )?;
+    LedgerContext::new("lobby_bonus", "lobby participant bonus")
+        .related("pending_match", pending_match_id)
+        .set(transaction)?;
     for (index, discord_id) in participants.into_iter().enumerate() {
         let amount = pool / count + i64::from((index as i64) < pool % count);
         let changed = transaction.execute(
@@ -2629,7 +2602,7 @@ fn award_lobby_bonus_in_transaction(
             .or_default()
             .insert("lobby_bonus".to_owned(), amount);
     }
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     let encoded = serde_json::to_string(&changes)
         .map_err(|error| BettingServiceRepositoryError::InvalidSnapshot(error.to_string()))?;
     transaction.execute(
@@ -2637,26 +2610,6 @@ fn award_lobby_bonus_in_transaction(
         params![encoded, match_id, guild_id],
     )?;
     Ok(seed)
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    related_id: Option<i64>,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT OR REPLACE INTO economy_ledger_context
-             (id, source, related_type, related_id, reason)
-         VALUES (1, ?1, 'pending_match', ?2, ?3)",
-        params![source, related_id.map(|value| value.to_string()), reason],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context WHERE id = 1", [])?;
-    Ok(())
 }
 
 fn team_name(team: BettingTeam) -> &'static str {

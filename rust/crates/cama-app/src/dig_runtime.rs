@@ -26,7 +26,8 @@ use cama_db::dig_guild_modifiers::DigGuildModifierRepository;
 use cama_db::dig_inventory_repository::{AutoBuyRequest, AutoBuySelection, DigInventoryRepository};
 use cama_db::dig_runtime_store;
 use cama_db::dig_weather::{DigWeatherEntry, DigWeatherRepository, weather_by_id};
-use cama_db::loan_repository::{LedgerContext, LoanRepository};
+use cama_db::ledger::{self, LedgerContext};
+use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::manashop_rework_repository::ManashopRepository;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
@@ -44,7 +45,7 @@ use cama_domain::game_date::game_date_for_timestamp;
 use cama_domain::mana::{ManaEffects, mana_day_label_at, weather_combo_modifiers};
 use cama_domain::pet::{PetDigWork, PetDigWorkClaim};
 use chrono::NaiveDate;
-use rusqlite::{Transaction, TransactionBehavior};
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -757,17 +758,13 @@ impl DigRuntimeService {
     ) -> Result<(), DigRuntimeStoreError> {
         let mut connection = self.store.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        dig_runtime_store::set_ledger_context(
-            &transaction,
-            "dig",
-            discord_id,
-            "dig_wrong_channel",
-            "dig_wrong_channel",
-            "wrong channel penalty",
-            "{}",
-        )?;
+        LedgerContext::new("dig", "wrong channel penalty")
+            .actor(discord_id)
+            .related("dig_wrong_channel", "dig_wrong_channel")
+            .metadata("{}")
+            .set(&transaction)?;
         dig_runtime_store::debit_player_balance(&transaction, amount, discord_id, guild_id)?;
-        dig_runtime_store::clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(())
     }

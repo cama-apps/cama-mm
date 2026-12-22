@@ -9,10 +9,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::LedgerContext;
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, ProfitDeductions, compute_profit_deductions,
-    debit_profit_deductions, penalty_games_remaining,
+    ProfitDeductionPolicy, ProfitDeductions, compute_profit_deductions, debit_profit_deductions,
+    penalty_games_remaining,
 };
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{ADULT_AGE_SECONDS, Pet};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
@@ -123,14 +125,6 @@ impl PetEatingRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -154,7 +148,7 @@ impl PetEatingRepository {
         let connection = self.connection()?;
         Ok(open_brawl_exists(
             &connection,
-            Self::normalize_guild_id(guild_id),
+            normalize_guild_id(guild_id),
             discord_id,
             now,
         )?)
@@ -165,7 +159,7 @@ impl PetEatingRepository {
         request: EatAdultPetRequest,
         policy: &ProfitDeductionPolicy<'_>,
     ) -> Result<EatAdultPetOutcome, PetEatingRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let adult_cutoff = request
             .now
             .checked_sub(ADULT_AGE_SECONDS)
@@ -272,28 +266,21 @@ impl PetEatingRepository {
             "low_priority_tax": deductions.low_priority_tax,
         })
         .to_string();
-        transaction.execute("DELETE FROM economy_ledger_context", [])?;
-        transaction.execute(
-            "INSERT INTO economy_ledger_context (
-                 id, source, actor_id, related_type, related_id, reason, metadata
-             ) VALUES (1, 'pet', ?1, 'pet_eating', ?2, ?3, ?4)",
-            params![
-                request.discord_id,
-                request.pet_id.to_string(),
-                format!("ate pet {pet_name}"),
-                metadata,
-            ],
-        )?;
-        let credited = transaction.execute(
-            "UPDATE players
+        let meal = LedgerContext::new("pet", format!("ate pet {pet_name}"))
+            .related("pet_eating", request.pet_id);
+        let credited = meal
+            .clone()
+            .actor(request.discord_id)
+            .metadata(metadata)
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players
                 SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
                     updated_at = CURRENT_TIMESTAMP
               WHERE discord_id = ?2 AND guild_id = ?3",
-            params![request.reward, request.discord_id, guild_id],
-        );
-        let cleared = transaction.execute("DELETE FROM economy_ledger_context", []);
-        let credited = credited?;
-        cleared?;
+                    params![request.reward, request.discord_id, guild_id],
+                )
+            })?;
         if credited != 1 {
             return Err(PetEatingFailure::PlayerNotFound.into());
         }
@@ -303,12 +290,7 @@ impl PetEatingRepository {
                 guild_id,
                 request.discord_id,
                 deductions,
-                &DeductionLedgerContext {
-                    source: "pet",
-                    related_type: Some("pet_eating"),
-                    related_id: Some(request.pet_id),
-                    reason: &format!("ate pet {pet_name}"),
-                },
+                &meal,
             )?
         {
             return Err(PetEatingFailure::PlayerNotFound.into());
@@ -367,7 +349,7 @@ impl PetEatingRepository {
                     AND source = 'pet' AND related_type = 'pet_eating'
                     AND related_id = ?2 AND delta > 0
                   ORDER BY ledger_id DESC LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), pet_id.to_string()],
+                params![normalize_guild_id(guild_id), pet_id.to_string()],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,

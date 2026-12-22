@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use cama_db_core::ledger::{self, LedgerContext};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -191,7 +192,17 @@ impl DigPrestigeRuntimeRepository {
         }
 
         if request.balance_delta != 0 {
-            set_ledger_context(&transaction, request)?;
+            let reason = if request.balance_delta > 0 {
+                "dig payout"
+            } else if request.balance_delta < 0 {
+                "dig cost or penalty"
+            } else {
+                "dig balance change"
+            };
+            LedgerContext::new("dig", reason)
+                .actor(request.expected.key.discord_id)
+                .related_type("dig_action")
+                .set(&transaction)?;
             let update = transaction.execute(
                 "UPDATE players
                     SET jopacoin_balance=jopacoin_balance+?1,
@@ -203,7 +214,7 @@ impl DigPrestigeRuntimeRepository {
                     request.expected.key.guild_id
                 ],
             );
-            let clear = clear_ledger_context(&transaction);
+            let clear = ledger::clear(&transaction);
             update?;
             clear?;
         }
@@ -301,32 +312,6 @@ impl DigPrestigeRuntimeRepository {
         )?;
         Ok(connection.last_insert_rowid())
     }
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    request: AtomicDigPrestigeSettlement<'_>,
-) -> Result<(), rusqlite::Error> {
-    let reason = if request.balance_delta > 0 {
-        "dig payout"
-    } else if request.balance_delta < 0 {
-        "dig cost or penalty"
-    } else {
-        "dig balance change"
-    };
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-            (id, source, actor_id, related_type, related_id, reason, metadata)
-         VALUES (1, 'dig', ?1, 'dig_action', NULL, ?2, NULL)",
-        params![request.expected.key.discord_id, reason],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! one `BEGIN IMMEDIATE`, so `linked` can never describe a partially applied
 //! setup produced by this executor.
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::dota_lobby::LobbyKind;
 use std::path::Path;
 
@@ -584,14 +585,13 @@ fn apply_seed(
         );
     }
     if current_before.is_none() {
-        set_ledger_context(
-            transaction,
+        LedgerContext::new(
             "dota_bet_seed",
-            "pending_match",
-            &identity.pending_match_id.to_string(),
             "initialize nonprofit reserve for Draft seed",
-            json!({"completion_key": identity.completion_key}),
-        )?;
+        )
+        .related("pending_match", identity.pending_match_id)
+        .metadata(json!({"completion_key": identity.completion_key}).to_string())
+        .set(transaction)?;
         transaction.execute(
             "INSERT INTO nonprofit_fund(
                  guild_id,total_collected,next_match_pot,
@@ -599,7 +599,7 @@ fn apply_seed(
              ) VALUES (?1,0,0,0,0,CURRENT_TIMESTAMP)",
             [identity.guild_id],
         )?;
-        clear_ledger_context(transaction)?;
+        ledger::clear(transaction)?;
     }
 
     let funding_steps = required(&intended, "funding_steps")?
@@ -644,14 +644,7 @@ fn apply_seed(
             let pair_cost = contribution
                 .checked_mul(2)
                 .ok_or_else(|| invalid("seed daily pair cost overflowed"))?;
-            set_ledger_context(
-                transaction,
-                "first_game_pool_funding",
-                "game_date",
-                game_date,
-                "daily Open and Lowskill first-game pool funding",
-                json!({"daily_amount": daily_amount, "pair_cost": pair_cost, "pool_credit": pool_credit}),
-            )?;
+            LedgerContext::new("first_game_pool_funding", "daily Open and Lowskill first-game pool funding").related("game_date", game_date).metadata(json!({"daily_amount": daily_amount, "pair_cost": pair_cost, "pool_credit": pool_credit}).to_string()).set(transaction)?;
             let changed = transaction.execute(
                 "UPDATE nonprofit_fund
                     SET total_collected=total_collected-?1,
@@ -661,7 +654,7 @@ fn apply_seed(
                   WHERE guild_id=?3 AND (?1=0 OR total_collected>=?1)",
                 params![pair_cost, pool_credit, identity.guild_id],
             )?;
-            clear_ledger_context(transaction)?;
+            ledger::clear(transaction)?;
             if changed != 1 {
                 return conflict(
                     identity.completion_key,
@@ -870,14 +863,10 @@ fn apply_seed(
             );
         }
         if regular_reserved > 0 {
-            set_ledger_context(
-                transaction,
-                "dota_bet_seed",
-                "pending_match",
-                &identity.pending_match_id.to_string(),
-                "reserve-backed Dota betting seed",
-                json!({"completion_key": identity.completion_key}),
-            )?;
+            LedgerContext::new("dota_bet_seed", "reserve-backed Dota betting seed")
+                .related("pending_match", identity.pending_match_id)
+                .metadata(json!({"completion_key": identity.completion_key}).to_string())
+                .set(transaction)?;
             if transaction.execute(
                 "UPDATE nonprofit_fund
                     SET total_collected=total_collected-?1,updated_at=CURRENT_TIMESTAMP
@@ -887,7 +876,7 @@ fn apply_seed(
             {
                 return conflict(identity.completion_key, "reserve seed debit CAS failed");
             }
-            clear_ledger_context(transaction)?;
+            ledger::clear(transaction)?;
         }
     }
 
@@ -1026,25 +1015,24 @@ fn apply_wager(
         team,
         odds_bits,
     )?;
-    set_ledger_context(
-        transaction,
-        "bet",
-        "pending_match",
-        &identity.pending_match_id.to_string(),
-        "automatic pending match bet",
-        json!({
-            "effect_key": raw.effect_key,
-            "amount": amount,
-            "team": team,
-        }),
-    )?;
+    LedgerContext::new("bet", "automatic pending match bet")
+        .related("pending_match", identity.pending_match_id)
+        .metadata(
+            json!({
+                "effect_key": raw.effect_key,
+                "amount": amount,
+                "team": team,
+            })
+            .to_string(),
+        )
+        .set(transaction)?;
     let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
           WHERE guild_id=?2 AND discord_id=?3
             AND COALESCE(jopacoin_balance,0)=?4",
         params![after, identity.guild_id, discord_id, before],
     )?;
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     if changed != 1 {
         return conflict(identity.completion_key, "wallet debit CAS failed");
     }
@@ -1599,34 +1587,6 @@ fn fund_json(fund: FundState) -> Value {
         "open": fund.open,
         "low_skill": fund.low_skill,
     })
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: Value,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT OR REPLACE INTO economy_ledger_context(
-             id,source,related_type,related_id,reason,metadata
-         ) VALUES (1,?1,?2,?3,?4,?5)",
-        params![
-            source,
-            related_type,
-            related_id,
-            reason,
-            metadata.to_string()
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
-    Ok(())
 }
 
 fn parse_object(

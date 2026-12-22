@@ -8,6 +8,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
     types::Value,
@@ -157,7 +159,7 @@ impl ManashopPurchaseEffects<'_> {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
             params![
                 request.discord_id,
-                ManashopRepository::normalize_guild_id(request.guild_id),
+                normalize_guild_id(request.guild_id),
                 request.buff_type,
                 request.target_id,
                 request.granted_at,
@@ -179,7 +181,7 @@ impl ManashopPurchaseEffects<'_> {
                AND triggered = 0 AND expires_at > ?4",
             params![
                 request.discord_id,
-                ManashopRepository::normalize_guild_id(request.guild_id),
+                normalize_guild_id(request.guild_id),
                 request.buff_type,
                 request.granted_at
             ],
@@ -203,7 +205,7 @@ impl ManashopPurchaseEffects<'_> {
             params![
                 principal,
                 request.discord_id,
-                ManashopRepository::normalize_guild_id(request.guild_id)
+                normalize_guild_id(request.guild_id)
             ],
         )? != 1
         {
@@ -212,30 +214,19 @@ impl ManashopPurchaseEffects<'_> {
         Ok(buff_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn adjust_balance(
         &self,
         discord_id: i64,
         guild_id: i64,
         delta: i64,
-        source: Option<&str>,
-        actor_id: Option<i64>,
-        related_type: Option<&str>,
-        related_id: Option<&str>,
-        reason: Option<&str>,
-        metadata: Option<&serde_json::Value>,
+        ledger: &LedgerContext<'_>,
     ) -> Result<i64, ManashopRepositoryError> {
         crate::shop_runtime::adjust_balance_in(
             self.connection,
             discord_id,
             guild_id,
             delta,
-            source,
-            actor_id,
-            related_type,
-            related_id,
-            reason,
-            metadata,
+            Some(ledger),
         )
         .map_err(Into::into)
     }
@@ -278,13 +269,12 @@ impl ManashopPurchaseEffects<'_> {
         amount: i64,
     ) -> Result<(), ManashopRepositoryError> {
         if amount > 0 {
-            self.connection.execute(
-                "INSERT OR REPLACE INTO economy_ledger_context (id,source,actor_id,related_type,related_id,reason)
-                 VALUES(1,'manashop',?1,'mana_spell',?2,'spell proceeds after caster reward')",
-                params![buyer_id, spell_id],
-            )?;
+            LedgerContext::new("manashop", "spell proceeds after caster reward")
+                .actor(buyer_id)
+                .related("mana_spell", spell_id)
+                .set(self.connection)?;
             cama_db_core::credit_nonprofit(self.connection, guild_id, amount)?;
-            clear_ledger_context(self.connection)?;
+            ledger::clear(self.connection)?;
         }
         Ok(())
     }
@@ -351,14 +341,6 @@ impl ManashopRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -370,7 +352,7 @@ impl ManashopRepository {
         if request.cost < 0 {
             return Err(ManashopRepositoryError::NegativeCost);
         }
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(mut balance) = transaction
@@ -637,11 +619,6 @@ impl ManashopRepository {
                 purchase.guild_id,
                 rebate,
                 None,
-                None,
-                None,
-                None,
-                None,
-                None,
             )?;
         }
         if !complete_purchase_in(&transaction, purchase_id, "pending", now, rebate)? {
@@ -755,12 +732,7 @@ impl ManashopRepository {
              WHERE discord_id = ?1 AND guild_id = ?2 AND buff_type = ?3
                AND triggered = 0 AND expires_at > ?4
              ORDER BY granted_at DESC, id DESC",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                buff_type,
-                now
-            ],
+            params![discord_id, normalize_guild_id(guild_id), buff_type, now],
         )
     }
 
@@ -955,7 +927,7 @@ impl ManashopRepository {
                  WHERE discord_id = ?1 AND guild_id = ?2 AND buff_type = 'overgrowth'
                    AND triggered = 0 AND expires_at > ?3
                  ORDER BY granted_at DESC, id DESC LIMIT 1",
-                params![discord_id, Self::normalize_guild_id(guild_id), now],
+                params![discord_id, normalize_guild_id(guild_id), now],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()?;
@@ -1041,7 +1013,15 @@ impl ManashopRepository {
             let balance_after = balance
                 .checked_sub(amount)
                 .ok_or(ManashopRepositoryError::DarkBargainBalanceOverflow)?;
-            set_ledger_context(&transaction, buff_id, status)?;
+            let reason = match status {
+                DarkBargainStatus::Paid => "dark bargain paid",
+                DarkBargainStatus::Defaulted => "dark bargain defaulted",
+                DarkBargainStatus::MissingPlayer => "dark bargain missing player",
+            };
+            LedgerContext::new("manashop_buff", reason)
+                .related("dark_bargain", buff_id)
+                .metadata(format!("{{\"buff_id\":{buff_id}}}"))
+                .set(&transaction)?;
             transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance = ?1,
@@ -1052,7 +1032,7 @@ impl ManashopRepository {
             if status == DarkBargainStatus::Defaulted && amount > amount_due {
                 cama_db_core::credit_nonprofit(&transaction, guild_id, amount - amount_due)?;
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             transaction.execute(
                 "UPDATE players SET lowest_balance_ever = jopacoin_balance
                  WHERE discord_id = ?1 AND guild_id = ?2
@@ -1100,7 +1080,7 @@ impl ManashopRepository {
             .query_row(
                 "SELECT claimed_today, last_claim_at FROM slow_drip_claims
                  WHERE discord_id = ?1 AND guild_id = ?2 AND claim_date = ?3",
-                params![discord_id, Self::normalize_guild_id(guild_id), claim_date],
+                params![discord_id, normalize_guild_id(guild_id), claim_date],
                 |row| {
                     Ok(SlowDripState {
                         claimed_today: row.get(0)?,
@@ -1131,12 +1111,7 @@ impl ManashopRepository {
              ) VALUES (?1, ?2, ?3, 0, ?4)
              ON CONFLICT(discord_id, guild_id, claim_date) DO UPDATE SET
                  last_claim_at = excluded.last_claim_at",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                claim_date,
-                now
-            ],
+            params![discord_id, normalize_guild_id(guild_id), claim_date, now],
         )?;
         transaction.commit()?;
         Ok(())
@@ -1168,13 +1143,12 @@ fn complete_purchase_in(
     let Some((guild_id, buyer_id, cost)) = completed else {
         return Ok(false);
     };
-    transaction.execute(
-        "INSERT OR REPLACE INTO economy_ledger_context (id,source,actor_id,related_type,related_id,reason)
-         VALUES(1,'manashop',?1,'purchase',?2,'completed mana purchase')",
-        params![buyer_id, purchase_id],
-    )?;
+    LedgerContext::new("manashop", "completed mana purchase")
+        .actor(buyer_id)
+        .related("purchase", purchase_id)
+        .set(transaction)?;
     cama_db_core::credit_nonprofit(transaction, guild_id, cost - rebate)?;
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     Ok(true)
 }
 
@@ -1221,34 +1195,6 @@ where
         .query_map(parameters, map_buff)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
-}
-
-fn set_ledger_context(
-    connection: &Connection,
-    buff_id: i64,
-    status: DarkBargainStatus,
-) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    connection.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, related_type, related_id, reason, metadata
-         ) VALUES (1, 'manashop_buff', 'dark_bargain', ?1, ?2, ?3)",
-        params![
-            buff_id.to_string(),
-            match status {
-                DarkBargainStatus::Paid => "dark bargain paid",
-                DarkBargainStatus::Defaulted => "dark bargain defaulted",
-                DarkBargainStatus::MissingPlayer => "dark bargain missing player",
-            },
-            format!("{{\"buff_id\":{buff_id}}}")
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(connection: &Connection) -> Result<(), rusqlite::Error> {
-    connection.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 fn buff_data_to_json(data: &BuffData) -> String {

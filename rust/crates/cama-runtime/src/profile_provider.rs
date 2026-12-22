@@ -33,7 +33,7 @@ use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::{
     JOPACOIN_EMOTE, TOMBSTONE_EMOJI, format_grouped, format_grouped_signed,
 };
-use cama_domain::guild::UserId;
+use cama_domain::guild::{UserId, normalize_guild_id};
 use cama_domain::rating::cap_glicko_rd;
 use cama_domain::rating_insights::rd_to_certainty;
 use cama_domain::role_performance::MIN_GAMES_FOR_WINRATE;
@@ -961,7 +961,7 @@ impl ProfileDataSources {
             .map_err(|error| error.to_string())?;
         let history = self
             .balance_history
-            .get_balance_event_series(discord_id, MatchRepository::normalize_guild_id(guild_id));
+            .get_balance_event_series(discord_id, normalize_guild_id(guild_id));
         let (balance_emoji, color) = match player.jopacoin_balance.cmp(&0) {
             std::cmp::Ordering::Greater => ("💰", DISCORD_GREEN),
             std::cmp::Ordering::Less => ("⚠️", DISCORD_RED),

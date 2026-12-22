@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -128,13 +129,10 @@ impl BlameLukeRepository {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        set_ledger_context(
-            &transaction,
-            "blame_luke",
-            user_id,
-            Some(&related_id),
-            "Blame Luke animation",
-        )?;
+        LedgerContext::new("blame_luke", "Blame Luke animation")
+            .actor(user_id)
+            .related("blame_luke", &related_id)
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
@@ -143,7 +141,7 @@ impl BlameLukeRepository {
                AND COALESCE(jopacoin_balance, 0) >= ?1",
             params![BLAME_LUKE_COST, user_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
 
         let outcome = if changed == 1 {
             transaction.execute(
@@ -266,13 +264,10 @@ impl BlameLukeRepository {
         let related_id = i64::try_from(identity.selected_reason_index)
             .map_err(|_| BlameLukeRepositoryError::ReasonIndexOverflow)?
             .to_string();
-        set_ledger_context(
-            &transaction,
-            "blame_luke",
-            identity.user_id,
-            Some(&related_id),
-            "Blame Luke animation",
-        )?;
+        LedgerContext::new("blame_luke", "Blame Luke animation")
+            .actor(identity.user_id)
+            .related("blame_luke", &related_id)
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
@@ -281,7 +276,7 @@ impl BlameLukeRepository {
                AND COALESCE(jopacoin_balance, 0) >= ?1",
             params![BLAME_LUKE_COST, identity.user_id, identity.guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
 
         let outcome = if changed == 1 {
             transaction.execute(
@@ -345,15 +340,12 @@ impl BlameLukeRepository {
             params![serde_json::to_string(&operation)?, guild_id, key, raw],
         )?;
         if updated == 1 {
-            set_ledger_context(
-                &transaction,
-                "blame_luke",
-                operation.user_id,
-                Some(&operation.selected_reason_index.to_string()),
-                "Blame Luke delivery",
-            )?;
+            LedgerContext::new("blame_luke", "Blame Luke delivery")
+                .actor(operation.user_id)
+                .related("blame_luke", operation.selected_reason_index)
+                .set(&transaction)?;
             cama_db_core::credit_nonprofit(&transaction, guild_id, BLAME_LUKE_COST)?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         transaction.commit()?;
         Ok(updated == 1)
@@ -383,13 +375,10 @@ impl BlameLukeRepository {
             transaction.commit()?;
             return Ok(false);
         }
-        set_ledger_context(
-            &transaction,
-            "blame_luke_refund",
-            operation.user_id,
-            None,
-            "Blame Luke delivery refund",
-        )?;
+        LedgerContext::new("blame_luke_refund", "Blame Luke delivery refund")
+            .actor(operation.user_id)
+            .related_type("blame_luke")
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -397,7 +386,7 @@ impl BlameLukeRepository {
              WHERE discord_id = ?2 AND guild_id = ?3",
             params![BLAME_LUKE_COST, operation.user_id, operation.guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if changed != 1 {
             return Err(BlameLukeRepositoryError::RefundPlayerMissing);
         }
@@ -473,13 +462,10 @@ impl BlameLukeRepository {
     pub fn refund(&self, user_id: i64, guild_id: i64) -> Result<(), BlameLukeRepositoryError> {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_ledger_context(
-            &transaction,
-            "blame_luke_refund",
-            user_id,
-            None,
-            "Blame Luke delivery refund",
-        )?;
+        LedgerContext::new("blame_luke_refund", "Blame Luke delivery refund")
+            .actor(user_id)
+            .related_type("blame_luke")
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
@@ -487,7 +473,7 @@ impl BlameLukeRepository {
              WHERE discord_id = ?2 AND guild_id = ?3",
             params![BLAME_LUKE_COST, user_id, guild_id],
         )?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if changed != 1 {
             return Err(BlameLukeRepositoryError::RefundPlayerMissing);
         }
@@ -578,28 +564,6 @@ pub fn validate_spend_amount(amount: i64) -> Result<(), BlameLukeRepositoryError
     if amount < 0 {
         return Err(BlameLukeRepositoryError::NegativeSpendAmount);
     }
-    Ok(())
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: i64,
-    related_id: Option<&str>,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason
-         ) VALUES (1, ?1, ?2, 'blame_luke', ?3, ?4)",
-        params![source, actor_id, related_id, reason],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
     Ok(())
 }
 

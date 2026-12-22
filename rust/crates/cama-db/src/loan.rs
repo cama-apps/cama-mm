@@ -11,6 +11,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::LedgerContext;
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use thiserror::Error;
 
@@ -42,28 +44,6 @@ impl LoanStateRecord {
     #[must_use]
     pub fn outstanding_total(self) -> Option<i64> {
         self.outstanding_principal.checked_add(self.outstanding_fee)
-    }
-}
-
-/// Context consumed by the economy-ledger triggers.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LedgerContext {
-    pub source: Option<String>,
-    pub actor_id: Option<i64>,
-    pub related_type: Option<String>,
-    pub related_id: Option<String>,
-    pub reason: Option<String>,
-    pub metadata: Option<String>,
-}
-
-impl LedgerContext {
-    fn is_empty(&self) -> bool {
-        self.source.is_none()
-            && self.actor_id.is_none()
-            && self.related_type.is_none()
-            && self.related_id.is_none()
-            && self.reason.is_none()
-            && self.metadata.is_none()
     }
 }
 
@@ -159,15 +139,6 @@ impl LoanRepository {
         }
     }
 
-    /// Convert Python's nullable-guild convention to its persisted sentinel.
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -177,7 +148,7 @@ impl LoanRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<LoanStateRecord>, LoanRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection
             .query_row(
@@ -220,7 +191,7 @@ impl LoanRepository {
             return Ok(HashSet::new());
         }
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut outstanding = HashSet::new();
         for chunk in unique_ids.chunks(SQLITE_ID_CHUNK) {
@@ -253,7 +224,7 @@ impl LoanRepository {
             "UPDATE loan_state
              SET last_loan_at = 0, updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -268,7 +239,7 @@ impl LoanRepository {
             .query_row(
                 "SELECT COALESCE(jopacoin_balance, 0)
                  FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()
@@ -281,7 +252,7 @@ impl LoanRepository {
             .query_row(
                 "SELECT COALESCE(total_collected, 0)
                  FROM nonprofit_fund WHERE guild_id = ?1",
-                params![Self::normalize_guild_id(guild_id)],
+                params![normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -294,9 +265,9 @@ impl LoanRepository {
         &self,
         guild_id: Option<i64>,
         amount: i64,
-        context: Option<&LedgerContext>,
+        context: Option<&LedgerContext<'_>>,
     ) -> Result<i64, LoanRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = nonprofit_total(&transaction, guild_id)?;
@@ -318,16 +289,14 @@ impl LoanRepository {
         &self,
         guild_id: Option<i64>,
         amount: i64,
-        context: &LedgerContext,
+        context: &LedgerContext<'_>,
     ) -> Result<NonprofitCreditReceipt, LoanRepositoryError> {
-        let (Some(source), Some(related_type), Some(related_id)) = (
-            context.source.as_deref(),
-            context.related_type.as_deref(),
-            context.related_id.as_deref(),
-        ) else {
+        let (Some(related_type), Some(related_id)) =
+            (context.related_type, context.related_id.as_deref())
+        else {
             return Err(LoanRepositoryError::MissingIdempotencyContext);
         };
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((recorded_amount, recorded_total)) = transaction
@@ -336,7 +305,7 @@ impl LoanRepository {
                  WHERE guild_id=?1 AND account_type='nonprofit'
                    AND source=?2 AND related_type=?3 AND related_id=?4
                  ORDER BY ledger_id ASC LIMIT 1",
-                params![guild_id, source, related_type, related_id],
+                params![guild_id, context.source, related_type, related_id],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?
@@ -352,7 +321,7 @@ impl LoanRepository {
         let updated = current
             .checked_add(amount)
             .ok_or(LoanRepositoryError::AmountOverflow)?;
-        with_ledger_context(&transaction, context, || {
+        context.during(&transaction, || {
             set_nonprofit_total(&transaction, guild_id, updated)
         })?;
         transaction.commit()?;
@@ -373,19 +342,17 @@ impl LoanRepository {
         discord_id: i64,
         guild_id: Option<i64>,
         amount: i64,
-        context: &LedgerContext,
+        context: &LedgerContext<'_>,
     ) -> Result<NonprofitCreditReceipt, LoanRepositoryError> {
         if amount <= 0 {
             return Err(LoanRepositoryError::InvalidFundAmount);
         }
-        let (Some(source), Some(related_type), Some(related_id)) = (
-            context.source.as_deref(),
-            context.related_type.as_deref(),
-            context.related_id.as_deref(),
-        ) else {
+        let (Some(related_type), Some(related_id)) =
+            (context.related_type, context.related_id.as_deref())
+        else {
             return Err(LoanRepositoryError::MissingIdempotencyContext);
         };
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((recorded_amount, recorded_total)) = transaction
@@ -394,7 +361,7 @@ impl LoanRepository {
                  WHERE guild_id=?1 AND account_type='nonprofit'
                    AND source=?2 AND related_type=?3 AND related_id=?4
                  ORDER BY ledger_id ASC LIMIT 1",
-                params![guild_id, source, related_type, related_id],
+                params![guild_id, context.source, related_type, related_id],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?
@@ -425,7 +392,7 @@ impl LoanRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, LoanRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if player_balance(&transaction, discord_id, guild_id)?.is_none() {
@@ -437,14 +404,10 @@ impl LoanRepository {
             discord_id,
             guild_id,
             GAMBA_CHANNEL_PENALTY,
-            &LedgerContext {
-                source: Some("gamba".to_owned()),
-                actor_id: Some(discord_id),
-                related_type: Some("wrong_channel_penalty".to_owned()),
-                related_id: Some(discord_id.to_string()),
-                reason: Some("gamba wrong-channel penance".to_owned()),
-                metadata: Some(format!(r#"{{"amount":{GAMBA_CHANNEL_PENALTY}}}"#)),
-            },
+            &LedgerContext::new("gamba", "gamba wrong-channel penance")
+                .actor(discord_id)
+                .related("wrong_channel_penalty", discord_id)
+                .metadata(format!(r#"{{"amount":{GAMBA_CHANNEL_PENALTY}}}"#)),
         )?;
         transaction.execute(
             "UPDATE players SET lowest_balance_ever=jopacoin_balance
@@ -470,7 +433,7 @@ impl LoanRepository {
         if amount <= 0 {
             return Err(LoanRepositoryError::InvalidFundAmount);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let from_balance = player_balance(&transaction, from_discord_id, guild_id)?
@@ -493,15 +456,13 @@ impl LoanRepository {
             .checked_add(amount_paid)
             .ok_or(LoanRepositoryError::AmountOverflow)?;
         let metadata = format!(r#"{{"amount_paid": {amount_paid}}}"#);
-        let from_context = LedgerContext {
-            source: Some("debt_payment".to_owned()),
-            actor_id: Some(from_discord_id),
-            related_type: Some("player_debt".to_owned()),
-            related_id: Some(to_discord_id.to_string()),
-            reason: Some("debt payment sender debit".to_owned()),
-            metadata: Some(metadata.clone()),
+        let payment = |reason: &'static str| {
+            LedgerContext::new("debt_payment", reason)
+                .actor(from_discord_id)
+                .related("player_debt", to_discord_id)
+                .metadata(metadata.as_str())
         };
-        with_ledger_context(&transaction, &from_context, || {
+        payment("debt payment sender debit").during(&transaction, || {
             let changed = transaction.execute(
                 "UPDATE players SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
                  WHERE discord_id = ?2 AND guild_id = ?3",
@@ -513,15 +474,7 @@ impl LoanRepository {
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })?;
-        let to_context = LedgerContext {
-            source: Some("debt_payment".to_owned()),
-            actor_id: Some(from_discord_id),
-            related_type: Some("player_debt".to_owned()),
-            related_id: Some(to_discord_id.to_string()),
-            reason: Some("debt payment recipient credit".to_owned()),
-            metadata: Some(metadata),
-        };
-        with_ledger_context(&transaction, &to_context, || {
+        payment("debt payment recipient credit").during(&transaction, || {
             let changed = transaction.execute(
                 "UPDATE players SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
                  WHERE discord_id = ?2 AND guild_id = ?3",
@@ -546,12 +499,12 @@ impl LoanRepository {
         &self,
         guild_id: Option<i64>,
         amount: i64,
-        context: Option<&LedgerContext>,
+        context: Option<&LedgerContext<'_>>,
     ) -> Result<i64, LoanRepositoryError> {
         if amount <= 0 {
             return Err(LoanRepositoryError::InvalidFundAmount);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = nonprofit_total(&transaction, guild_id)?;
@@ -581,7 +534,7 @@ impl LoanRepository {
         max_amount: i64,
         now: i64,
     ) -> Result<LoanExecution, LoanRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -639,23 +592,18 @@ impl LoanRepository {
             .checked_add(i64::from(was_negative_loan))
             .ok_or(LoanRepositoryError::AmountOverflow)?;
 
-        let context = LedgerContext {
-            source: Some("loan".to_owned()),
-            related_type: Some("loan".to_owned()),
-            related_id: Some(discord_id.to_string()),
-            reason: Some("loan principal credit".to_owned()),
-            metadata: Some(format!(r#"{{"amount": {amount}, "fee": {fee}}}"#)),
-            actor_id: None,
-        };
-        with_ledger_context(&transaction, &context, || {
-            transaction.execute(
-                "UPDATE players
+        LedgerContext::new("loan", "loan principal credit")
+            .related("loan", discord_id)
+            .metadata(format!(r#"{{"amount": {amount}, "fee": {fee}}}"#))
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players
                  SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
                  WHERE discord_id = ?2 AND guild_id = ?3",
-                params![new_balance, discord_id, guild_id],
-            )?;
-            Ok(())
-        })?;
+                    params![new_balance, discord_id, guild_id],
+                )?;
+                Ok(())
+            })?;
         transaction.execute(
             "INSERT INTO loan_state (
                  discord_id, guild_id, last_loan_at, total_loans_taken,
@@ -703,7 +651,7 @@ impl LoanRepository {
         guild_id: Option<i64>,
         match_id: i64,
     ) -> Result<LoanRepayment, LoanRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state = loan_state_in_transaction(&transaction, discord_id, guild_id, Some(match_id))?
@@ -729,18 +677,16 @@ impl LoanRepository {
             .checked_add(state.outstanding_fee)
             .ok_or(LoanRepositoryError::AmountOverflow)?;
 
-        let repayment_context = LedgerContext {
-            source: Some("loan_repayment".to_owned()),
-            related_type: Some("loan".to_owned()),
-            related_id: Some(discord_id.to_string()),
-            reason: Some("loan principal and fee repayment".to_owned()),
-            metadata: Some(format!(
-                r#"{{"principal": {}, "fee": {}, "total_owed": {total_owed}}}"#,
-                state.outstanding_principal, state.outstanding_fee
-            )),
-            actor_id: None,
+        let metadata = format!(
+            r#"{{"principal": {}, "fee": {}, "total_owed": {total_owed}}}"#,
+            state.outstanding_principal, state.outstanding_fee
+        );
+        let repayment = |reason: &'static str| {
+            LedgerContext::new("loan_repayment", reason)
+                .related("loan", discord_id)
+                .metadata(metadata.as_str())
         };
-        with_ledger_context(&transaction, &repayment_context, || {
+        repayment("loan principal and fee repayment").during(&transaction, || {
             transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
@@ -750,11 +696,7 @@ impl LoanRepository {
             Ok(())
         })?;
 
-        let reserve_context = LedgerContext {
-            reason: Some("loan repayment fee reserve credit".to_owned()),
-            ..repayment_context
-        };
-        with_ledger_context(&transaction, &reserve_context, || {
+        repayment("loan repayment fee reserve credit").during(&transaction, || {
             set_nonprofit_total(&transaction, guild_id, nonprofit_total)
         })?;
         transaction.execute(
@@ -827,7 +769,7 @@ fn transfer_balance_to_nonprofit_in(
     discord_id: i64,
     guild_id: i64,
     amount: i64,
-    context: &LedgerContext,
+    context: &LedgerContext<'_>,
 ) -> Result<i64, LoanRepositoryError> {
     let balance = player_balance(transaction, discord_id, guild_id)?
         .ok_or(LoanRepositoryError::PlayerNotFound)?;
@@ -839,7 +781,7 @@ fn transfer_balance_to_nonprofit_in(
         .checked_add(amount)
         .ok_or(LoanRepositoryError::AmountOverflow)?;
 
-    with_ledger_context(transaction, context, || {
+    context.during(transaction, || {
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
@@ -897,56 +839,13 @@ fn set_nonprofit_total(
     Ok(())
 }
 
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    context: &LedgerContext,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            context.source,
-            context.actor_id,
-            context.related_type,
-            context.related_id,
-            context.reason,
-            context.metadata,
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
-}
-
-fn with_ledger_context<T>(
-    transaction: &Transaction<'_>,
-    context: &LedgerContext,
-    operation: impl FnOnce() -> Result<T, rusqlite::Error>,
-) -> Result<T, rusqlite::Error> {
-    set_ledger_context(transaction, context)?;
-    let outcome = operation();
-    let cleared = clear_ledger_context(transaction);
-    match outcome {
-        Ok(value) => {
-            cleared?;
-            Ok(value)
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn with_optional_ledger_context<T>(
     transaction: &Transaction<'_>,
-    context: Option<&LedgerContext>,
+    context: Option<&LedgerContext<'_>>,
     operation: impl FnOnce() -> Result<T, rusqlite::Error>,
 ) -> Result<T, rusqlite::Error> {
-    match context.filter(|context| !context.is_empty()) {
-        Some(context) => with_ledger_context(transaction, context, operation),
+    match context {
+        Some(context) => context.during(transaction, operation),
         None => operation(),
     }
 }

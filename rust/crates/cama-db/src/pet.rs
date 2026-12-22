@@ -11,7 +11,9 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::game_date::game_day_start_ts;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{
     ADULT_AGE_SECONDS, BRAWL_TRAINING_LEVEL_CAP, BRAWL_TRAINING_STAT_CAP, BRAWL_TRAINING_XP_CAP,
     BRAWL_XP_PER_LEVEL, MAX_LIVING_PETS, Pet, PetRow, PetRowError, RefundNotice, RefundPayout,
@@ -369,14 +371,6 @@ impl PetRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -394,7 +388,7 @@ impl PetRepository {
                  WHERE discord_id = ?1 AND guild_id = ?2
                    AND died_at IS NULL AND is_active = 1"
             ),
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
         )
     }
 
@@ -427,7 +421,7 @@ impl PetRepository {
         now: i64,
         proposed_stat: Option<&str>,
     ) -> Result<SoloTrainingOutcome, crate::pet_repository::PetTrainingError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self
             .connection()
             .map_err(crate::pet_repository::PetTrainingError::Sqlite)?;
@@ -557,7 +551,7 @@ impl PetRepository {
         optional_pet(
             &connection,
             &format!("SELECT {PET_COLUMNS} FROM pets WHERE pet_id = ?1 AND guild_id = ?2"),
-            params![pet_id, Self::normalize_guild_id(guild_id)],
+            params![pet_id, normalize_guild_id(guild_id)],
         )
     }
 
@@ -571,7 +565,7 @@ impl PetRepository {
             .query_row(
                 "SELECT COUNT(*) FROM pets
                  WHERE discord_id = ?1 AND guild_id = ?2 AND died_at IS NOT NULL",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .map_err(Into::into)
@@ -590,7 +584,7 @@ impl PetRepository {
                  WHERE discord_id = ?1 AND guild_id = ?2 AND died_at IS NOT NULL
                  ORDER BY died_at DESC LIMIT 1"
             ),
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
         )
     }
 
@@ -610,7 +604,7 @@ impl PetRepository {
                  WHERE discord_id=?1 AND guild_id=?2 AND died_at IS NOT NULL
                  ORDER BY died_at DESC LIMIT ?3"
             ),
-            params![discord_id, Self::normalize_guild_id(guild_id), limit],
+            params![discord_id, normalize_guild_id(guild_id), limit],
         )
     }
 
@@ -619,7 +613,7 @@ impl PetRepository {
         query_pets(
             &*self.connection()?,
             &format!("SELECT {PET_COLUMNS} FROM pets WHERE guild_id=?1 ORDER BY pet_id"),
-            params![Self::normalize_guild_id(guild_id)],
+            params![normalize_guild_id(guild_id)],
         )
     }
 
@@ -638,7 +632,7 @@ impl PetRepository {
                  WHERE guild_id=?1 AND died_at IS NULL AND is_active = 1
                  ORDER BY hatched_at ASC LIMIT ?2"
             ),
-            params![Self::normalize_guild_id(guild_id), limit],
+            params![normalize_guild_id(guild_id), limit],
         )
     }
 
@@ -661,7 +655,7 @@ impl PetRepository {
                AND discord_id IN ({placeholders})
              ORDER BY pet_id"
         );
-        let mut bindings = vec![Value::Integer(Self::normalize_guild_id(guild_id))];
+        let mut bindings = vec![Value::Integer(normalize_guild_id(guild_id))];
         bindings.extend(unique.into_iter().map(Value::Integer));
         query_pets(&*self.connection()?, &sql, params_from_iter(bindings))
     }
@@ -676,16 +670,16 @@ impl PetRepository {
             "SELECT item_id, qty FROM pet_supplies
              WHERE discord_id = ?1 AND guild_id = ?2 AND qty > 0",
         )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )?;
+        let rows = statement
+            .query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
         rows.collect::<Result<BTreeMap<_, _>, _>>()
             .map_err(Into::into)
     }
 
     pub fn adopt_pet(&self, request: &AdoptPetRequest<'_>) -> Result<Pet, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let hatched_at = request
             .now
             .checked_add(request.hatch_seconds)
@@ -730,16 +724,13 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             request.fee,
-            DebitContext {
-                related_type: "pet_adopt",
-                related_id: request.discord_id.to_string(),
-                reason: format!("adopted pet {}", request.name),
-                metadata: Some(format!(
+            LedgerContext::new("pet", format!("adopted pet {}", request.name))
+                .related("pet_adopt", request.discord_id)
+                .metadata(format!(
                     "{{\"egg_tier\": {}, \"fee\": {}}}",
                     json_string(request.egg_tier),
                     request.fee
                 )),
-            },
         )?;
         let inserted = transaction.execute(
             "INSERT INTO pets (
@@ -779,7 +770,7 @@ impl PetRepository {
     }
 
     pub fn upgrade_egg(&self, request: &UpgradeEggRequest<'_>) -> Result<Pet, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pet = optional_pet(
@@ -813,12 +804,8 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             request.premium,
-            DebitContext {
-                related_type: "pet_upgrade",
-                related_id: request.discord_id.to_string(),
-                reason: format!("upgraded egg {} to gilded", pet.name),
-                metadata: None,
-            },
+            LedgerContext::new("pet", format!("upgraded egg {} to gilded", pet.name))
+                .related("pet_upgrade", request.discord_id),
         )?;
         transaction.execute(
             "UPDATE pets SET name=?1, egg_tier='gilded', adopt_fee=adopt_fee+?2
@@ -846,7 +833,7 @@ impl PetRepository {
                  WHERE discord_id=?1 AND guild_id=?2 AND died_at IS NULL
                  ORDER BY is_active DESC, pet_id"
             ),
-            params![discord_id, Self::normalize_guild_id(guild_id)],
+            params![discord_id, normalize_guild_id(guild_id)],
         )
     }
 
@@ -854,7 +841,7 @@ impl PetRepository {
         &self,
         request: ActivatePetRequest,
     ) -> Result<ActivatePetOutcome, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let next_switch_at = request
             .now
             .checked_add(request.cooldown_seconds)
@@ -941,15 +928,12 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             request.cost,
-            DebitContext {
-                related_type: "pet_activate",
-                related_id: request.pet_id.to_string(),
-                reason: format!("activated pet {}", target.name),
-                metadata: Some(format!(
+            LedgerContext::new("pet", format!("activated pet {}", target.name))
+                .related("pet_activate", request.pet_id)
+                .metadata(format!(
                     "{{\"previous_pet_id\": {}, \"cost\": {}}}",
                     previous.pet_id, request.cost
                 )),
-            },
         )?;
         let deactivated = transaction.execute(
             "UPDATE pets SET is_active=0, stabled_at=?1
@@ -1013,7 +997,7 @@ impl PetRepository {
         &self,
         request: &SacrificePetRequest<'_>,
     ) -> Result<SacrificePetOutcome, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let hatched_at = request
             .now
             .checked_add(request.hatch_seconds)
@@ -1089,17 +1073,14 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             request.fee,
-            DebitContext {
-                related_type: "pet_sacrifice",
-                related_id: request.discord_id.to_string(),
-                reason: format!("altar sacrifice, adopted {}", request.name),
-                metadata: Some(format!(
+            LedgerContext::new("pet", format!("altar sacrifice, adopted {}", request.name))
+                .related("pet_sacrifice", request.discord_id)
+                .metadata(format!(
                     "{{\"old_pet_id\": {}, \"species\": {}, \"fee\": {}}}",
                     request.old_pet_id,
                     json_string(request.species),
                     request.fee
                 )),
-            },
         )?;
         let inserted = transaction.execute(
             "INSERT INTO pets (
@@ -1146,7 +1127,7 @@ impl PetRepository {
         species: &str,
         now: i64,
     ) -> Result<Pet, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pet = optional_pet(
@@ -1190,7 +1171,7 @@ impl PetRepository {
         &self,
         request: &BuySuppliesRequest<'_>,
     ) -> Result<i64, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = transaction
@@ -1213,12 +1194,11 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             request.total_cost,
-            DebitContext {
-                related_type: "pet_supplies",
-                related_id: request.discord_id.to_string(),
-                reason: format!("bought {}x {}", request.qty, request.item_id),
-                metadata: None,
-            },
+            LedgerContext::new(
+                "pet",
+                format!("bought {}x {}", request.qty, request.item_id),
+            )
+            .related("pet_supplies", request.discord_id),
         )?;
         transaction.execute(
             "INSERT INTO pet_supplies (discord_id, guild_id, item_id, qty, updated_at)
@@ -1239,7 +1219,7 @@ impl PetRepository {
     }
 
     pub fn feed_pet(&self, request: &FeedPetRequest<'_>) -> Result<Pet, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state = transaction
@@ -1348,7 +1328,7 @@ impl PetRepository {
         new_name: &str,
         cost: i64,
     ) -> Result<(), PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_living_pet(&transaction, pet_id, guild_id)?;
@@ -1357,12 +1337,8 @@ impl PetRepository {
             discord_id,
             guild_id,
             cost,
-            DebitContext {
-                related_type: "pet_rename",
-                related_id: discord_id.to_string(),
-                reason: format!("renamed pet to {new_name}"),
-                metadata: None,
-            },
+            LedgerContext::new("pet", format!("renamed pet to {new_name}"))
+                .related("pet_rename", discord_id),
         )?;
         transaction.execute(
             "UPDATE pets SET name = ?1 WHERE pet_id = ?2 AND guild_id = ?3",
@@ -1373,7 +1349,7 @@ impl PetRepository {
     }
 
     pub fn use_salt_lick(&self, request: &SaltLickRequest<'_>) -> Result<Pet, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_living_pet(&transaction, request.pet_id, guild_id)?;
@@ -1396,12 +1372,7 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             request.cost,
-            DebitContext {
-                related_type: "pet_salt_lick",
-                related_id: request.discord_id.to_string(),
-                reason: "salt lick".to_owned(),
-                metadata: None,
-            },
+            LedgerContext::new("pet", "salt lick").related("pet_salt_lick", request.discord_id),
         )?;
         let anchor = request.anchor;
         let changed = transaction.execute(
@@ -1452,7 +1423,7 @@ impl PetRepository {
         &self,
         request: &TrinketPurchaseRequest<'_>,
     ) -> Result<TrinketPurchaseOutcome, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_living_pet(&transaction, request.pet_id, guild_id)?;
@@ -1475,12 +1446,11 @@ impl PetRepository {
             request.discord_id,
             guild_id,
             net_cost,
-            DebitContext {
-                related_type: "pet_trinket",
-                related_id: request.discord_id.to_string(),
-                reason: format!("mystery trinket roll: {}", request.accessory_id),
-                metadata: None,
-            },
+            LedgerContext::new(
+                "pet",
+                format!("mystery trinket roll: {}", request.accessory_id),
+            )
+            .related("pet_trinket", request.discord_id),
         )?;
         if !duplicate {
             transaction.execute(
@@ -1524,10 +1494,10 @@ impl PetRepository {
             "SELECT accessory_id FROM pet_accessories
              WHERE discord_id = ?1 AND guild_id = ?2 ORDER BY obtained_at",
         )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| row.get::<_, String>(0),
-        )?;
+        let rows = statement
+            .query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
+                row.get::<_, String>(0)
+            })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -1545,7 +1515,7 @@ impl PetRepository {
         )?;
         Ok(statement
             .query_map(
-                params![discord_id, Self::normalize_guild_id(guild_id), now],
+                params![discord_id, normalize_guild_id(guild_id), now],
                 |row| row.get(0),
             )?
             .collect::<Result<_, _>>()?)
@@ -1569,7 +1539,7 @@ impl PetRepository {
         )?;
         Ok(statement
             .query_map(
-                params![discord_id, Self::normalize_guild_id(guild_id), limit],
+                params![discord_id, normalize_guild_id(guild_id), limit],
                 |row| row.get(0),
             )?
             .collect::<Result<_, _>>()?)
@@ -1582,7 +1552,7 @@ impl PetRepository {
         guild_id: Option<i64>,
         accessory_id: Option<&str>,
     ) -> Result<(), PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_living_pet(&transaction, pet_id, guild_id)?;
@@ -1613,7 +1583,7 @@ impl PetRepository {
         request: &DeathClaimRequest<'_>,
     ) -> Result<Option<DeathClaimOutcome>, PetRepositoryError> {
         let mut connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let owner = transaction
             .query_row(
@@ -1681,7 +1651,7 @@ impl PetRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<DeathClaimOutcome>, PetRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let recorded: Option<Option<i64>> = connection
             .query_row(
                 "SELECT death_activated_pet_id FROM pets WHERE pet_id=?1 AND guild_id=?2",
@@ -1729,7 +1699,7 @@ impl PetRepository {
                 anchor.new_dig_work_units,
                 anchor.new_dig_work_at,
                 request.pet_id,
-                Self::normalize_guild_id(request.guild_id),
+                normalize_guild_id(request.guild_id),
                 anchor.expected_last_fed_at,
                 anchor.expected_hunger,
                 anchor.expected_dig_work_units,
@@ -1743,7 +1713,7 @@ impl PetRepository {
         request: AegisReviveRequest,
     ) -> Result<bool, PetRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let changed = connection.execute(
             "UPDATE pets SET
                  aegis_used = 1,
@@ -1825,7 +1795,7 @@ impl PetRepository {
         let connection = self.connection()?;
         connection.execute(
             "UPDATE pets SET hatch_announced_at = ?1 WHERE pet_id = ?2 AND guild_id = ?3",
-            params![announced_at, pet_id, Self::normalize_guild_id(guild_id)],
+            params![announced_at, pet_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -1856,7 +1826,7 @@ impl PetRepository {
         connection.execute(
             "UPDATE pets SET death_announced_at = ?1, death_activated_pet_id = NULL
              WHERE pet_id = ?2 AND guild_id = ?3 AND died_at IS NOT NULL",
-            params![announced_at, pet_id, Self::normalize_guild_id(guild_id)],
+            params![announced_at, pet_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -1906,7 +1876,7 @@ impl PetRepository {
                      (prev_week_key = ?2 AND prev_week_consumed_jc > 0)
                  )"
             ),
-            params![Self::normalize_guild_id(guild_id), week_key],
+            params![normalize_guild_id(guild_id), week_key],
         )
     }
 
@@ -1919,7 +1889,7 @@ impl PetRepository {
         Ok(connection
             .query_row(
                 "SELECT 1 FROM pet_refund_windows WHERE guild_id = ?1 AND week_key = ?2",
-                params![Self::normalize_guild_id(guild_id), week_key],
+                params![normalize_guild_id(guild_id), week_key],
                 |_| Ok(()),
             )
             .optional()?
@@ -1934,7 +1904,7 @@ impl PetRepository {
         guild_id: Option<i64>,
     ) -> Result<i64, PetRepositoryError> {
         let connection = self.connection()?;
-        Ok(refund_pool(&connection, Self::normalize_guild_id(guild_id))?.balance())
+        Ok(refund_pool(&connection, normalize_guild_id(guild_id))?.balance())
     }
 
     pub fn pay_refunds_atomic(
@@ -1945,7 +1915,7 @@ impl PetRepository {
         now: i64,
         announcement: Option<&RefundNotice>,
     ) -> Result<bool, PetRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let total = payouts.iter().try_fold(0_i64, |total, (_, amount)| {
             total
                 .checked_add(*amount)
@@ -1969,18 +1939,12 @@ impl PetRepository {
             return Ok(true);
         }
 
-        set_ledger_context(
-            &transaction,
-            "pet_refund",
-            None,
-            "pet_refund",
-            week_key,
-            &format!("weekly pet care refund {week_key}"),
-            None,
-        )?;
+        LedgerContext::new("pet_refund", format!("weekly pet care refund {week_key}"))
+            .related("pet_refund", week_key)
+            .set(&transaction)?;
         let pool = refund_pool(&transaction, guild_id)?;
         if pool.balance() < total {
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             return Err(PetRepositoryFailure::FundShort.into());
         }
         if pool.draws_on_vote() {
@@ -2008,7 +1972,7 @@ impl PetRepository {
             params![total, guild_id],
         )?;
         if debited == 0 {
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             return Err(PetRepositoryFailure::FundShort.into());
         }
         let mut unpaid = 0_i64;
@@ -2076,7 +2040,7 @@ impl PetRepository {
                 params![unpaid, guild_id, week_key, payload],
             )?;
         }
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(true)
     }
@@ -2121,7 +2085,7 @@ impl PetRepository {
         connection.execute(
             "UPDATE pet_refund_windows SET announced_at = ?1
              WHERE guild_id = ?2 AND week_key = ?3 AND announced_at IS NULL",
-            params![announced_at, Self::normalize_guild_id(guild_id), week_key],
+            params![announced_at, normalize_guild_id(guild_id), week_key],
         )?;
         Ok(())
     }
@@ -2257,32 +2221,17 @@ fn require_living_pet(
     Ok(())
 }
 
-struct DebitContext<'a> {
-    related_type: &'a str,
-    related_id: String,
-    reason: String,
-    metadata: Option<String>,
-}
-
 fn debit_player(
     transaction: &Transaction<'_>,
     discord_id: i64,
     guild_id: i64,
     amount: i64,
-    context: DebitContext<'_>,
+    context: LedgerContext<'_>,
 ) -> Result<(), PetRepositoryError> {
     if amount <= 0 {
         return Ok(());
     }
-    set_ledger_context(
-        transaction,
-        "pet",
-        Some(discord_id),
-        context.related_type,
-        &context.related_id,
-        &context.reason,
-        context.metadata.as_deref(),
-    )?;
+    context.actor(discord_id).set(transaction)?;
     let result = transaction.execute(
         "UPDATE players
          SET jopacoin_balance = jopacoin_balance - ?1,
@@ -2295,31 +2244,7 @@ fn debit_player(
         return Err(PetRepositoryFailure::InsufficientFunds.into());
     }
     cama_db_core::credit_nonprofit(transaction, guild_id, amount)?;
-    clear_ledger_context(transaction)?;
-    Ok(())
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: Option<i64>,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: Option<&str>,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id, source, actor_id, related_type, related_id, reason, metadata)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-        params![source, actor_id, related_type, related_id, reason, metadata],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
+    ledger::clear(transaction)?;
     Ok(())
 }
 
@@ -2562,6 +2487,7 @@ mod tests {
     use std::sync::{Arc, Barrier, OnceLock};
     use std::thread;
 
+    use cama_domain::guild::normalize_guild_id;
     use cama_domain::pet::{Pet, RefundNotice, RefundPayout};
     use rusqlite::{Connection, OptionalExtension, params};
     use tempfile::NamedTempFile;
@@ -2599,7 +2525,7 @@ mod tests {
             let balance = connection
                 .query_row(
                     "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
-                    [Self::normalize_guild_id(guild_id)],
+                    [normalize_guild_id(guild_id)],
                     |row| row.get::<_, Option<i64>>(0),
                 )
                 .optional()?

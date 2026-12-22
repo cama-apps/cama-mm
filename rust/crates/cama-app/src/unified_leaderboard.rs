@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cama_domain::embed_safety::{EmbedModel, FIELD_VALUE_LIMIT, truncate_field};
 use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::openskill::CamaOpenSkillSystem;
 use cama_domain::player::Player;
 use cama_domain::rating::{CamaRatingSystem, MAX_GLICKO_RD};
@@ -1203,13 +1204,6 @@ fn loaded_state(data: TabData, max_page: usize) -> TabState {
         data: Some(data),
         max_page,
         ..TabState::default()
-    }
-}
-
-const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-    match guild_id {
-        Some(guild_id) => guild_id,
-        None => 0,
     }
 }
 

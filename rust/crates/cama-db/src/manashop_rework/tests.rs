@@ -37,7 +37,7 @@ impl ManashopRepository {
             .query_row(
                 "SELECT COALESCE(jopacoin_balance, 0) FROM players
                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()
@@ -57,7 +57,7 @@ impl ManashopRepository {
             .query_row(
                 "SELECT consumed_today FROM player_mana
                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get::<_, i64>(0),
             )
             .optional()?
@@ -78,12 +78,7 @@ impl ManashopRepository {
                 "SELECT 1 FROM manashop_daily_uses
                  WHERE discord_id = ?1 AND guild_id = ?2
                    AND item_id = ?3 AND used_date = ?4",
-                params![
-                    discord_id,
-                    Self::normalize_guild_id(guild_id),
-                    item_id,
-                    used_date
-                ],
+                params![discord_id, normalize_guild_id(guild_id), item_id, used_date],
                 |_| Ok(()),
             )
             .optional()?
@@ -113,7 +108,7 @@ impl ManashopRepository {
                  last_claim_at = excluded.last_claim_at",
             params![
                 discord_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 claim_date,
                 amount,
                 now

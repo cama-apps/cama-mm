@@ -29,7 +29,7 @@ impl RatingAnalysisRepository {
         connection(&self.path)
             .query_row(
                 "SELECT reason FROM openskill_replay_jobs WHERE guild_id=?1",
-                [PlayerRepository::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()

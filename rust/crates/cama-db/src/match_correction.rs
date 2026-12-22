@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -256,14 +258,6 @@ impl MatchCorrectionRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     pub fn connection(&self) -> Result<crate::RuntimeConnection, MatchCorrectionError> {
         open_runtime_connection(&self.path).map_err(Into::into)
     }
@@ -275,7 +269,7 @@ impl MatchCorrectionRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<CorrectionMatchContext, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let match_row = connection
             .query_row(
@@ -336,7 +330,7 @@ impl MatchCorrectionRepository {
         openskill: &CamaOpenSkillSystem,
         rating_system: &CamaRatingSystem,
     ) -> Result<Vec<RatingCorrection>, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let (radiant_ids, dire_ids) =
             participant_teams_from_connection(&connection, match_id, guild_id)?;
@@ -522,7 +516,7 @@ impl MatchCorrectionRepository {
         if owner_token.is_empty() {
             return Err(MatchCorrectionError::MissingOwnerToken);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if transaction.query_row(
@@ -746,7 +740,7 @@ impl MatchCorrectionRepository {
         discord_id: i64,
         amount: i64,
     ) -> Result<(), MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -774,7 +768,7 @@ impl MatchCorrectionRepository {
         if bonus_by_player.is_empty() && win_bonus_by_player.is_empty() {
             return Ok(());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (&discord_id, &amount) in bonus_by_player {
@@ -813,19 +807,14 @@ impl MatchCorrectionRepository {
         if debits_by_player.is_empty() {
             return Ok(());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (&discord_id, &amount) in debits_by_player {
-            transaction.execute("DELETE FROM economy_ledger_context", [])?;
-            transaction.execute(
-                "INSERT INTO economy_ledger_context (
-                     id,source,related_type,related_id,reason,metadata
-                 ) VALUES (1,'match_bonus_rollback','match_win_bonus',?1,
-                           'match bonus rollback',
-                           '{\"compensates_source\":\"match_win_bonus\"}')",
-                params![match_id.to_string()],
-            )?;
+            LedgerContext::new("match_bonus_rollback", "match bonus rollback")
+                .related("match_win_bonus", match_id)
+                .metadata(r#"{"compensates_source":"match_win_bonus"}"#)
+                .set(&transaction)?;
             let changed = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
@@ -858,7 +847,7 @@ impl MatchCorrectionRepository {
                 });
             }
         }
-        transaction.execute("DELETE FROM economy_ledger_context", [])?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -867,7 +856,7 @@ impl MatchCorrectionRepository {
         &self,
         request: &CoreCorrectionRequest<'_>,
     ) -> Result<Option<i64>, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_owned_pending_claim(&transaction, request, guild_id)?;
@@ -1110,7 +1099,7 @@ impl MatchCorrectionRepository {
         new_winning_team: MatchSide,
         options: BetCorrectionOptions<'_>,
     ) -> Result<BetCorrectionResult, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let bets = load_bets(&transaction, match_id)?;
@@ -1206,13 +1195,9 @@ impl MatchCorrectionRepository {
         }
 
         if !combined_deltas.is_empty() {
-            install_ledger_context(
-                &transaction,
-                "bet_correction",
-                "match",
-                match_id,
-                "corrected bet settlement",
-            )?;
+            LedgerContext::new("bet_correction", "corrected bet settlement")
+                .related("match", match_id)
+                .set(&transaction)?;
             for (&discord_id, &delta) in &combined_deltas {
                 let changed = transaction.execute(
                     "UPDATE players
@@ -1237,7 +1222,7 @@ impl MatchCorrectionRepository {
                     )?;
                 }
             }
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
 
         transaction.execute(
@@ -1280,7 +1265,7 @@ impl MatchCorrectionRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Option<String>, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection
             .query_row(
@@ -1322,7 +1307,7 @@ impl MatchCorrectionRepository {
         guild_id: Option<i64>,
         reason: &str,
     ) -> Result<(), MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
@@ -1350,7 +1335,7 @@ impl MatchCorrectionRepository {
         rating_system: &CamaRatingSystem,
         new_player_mmr_discount: i32,
     ) -> Result<(OpenSkillReplaySummary, usize), MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         pending_replay_job_reason(&transaction, guild_id)?;
@@ -1384,7 +1369,7 @@ impl MatchCorrectionRepository {
         rating_system: &CamaRatingSystem,
         new_player_mmr_discount: i32,
     ) -> Result<(OpenSkillReplaySummary, usize), MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let reason = pending_replay_job_reason(&transaction, guild_id)?;
@@ -1410,7 +1395,7 @@ impl MatchCorrectionRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<MatchSide, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let value: i64 = connection
             .query_row(
@@ -1428,7 +1413,7 @@ impl MatchCorrectionRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Vec<RatingSnapshot>, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT discord_id,rating,rating_before,rd_before,volatility_before,
@@ -2926,28 +2911,6 @@ fn apply_pairing_win_deltas(
             )?;
         }
     }
-    Ok(())
-}
-
-fn install_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    related_type: &str,
-    related_id: i64,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id,source,related_type,related_id,reason
-         ) VALUES (1,?1,?2,?3,?4)",
-        params![source, related_type, related_id.to_string(), reason],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
     Ok(())
 }
 

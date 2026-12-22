@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::dig_gear::{Artifact, GearPiece, GearSlot, Tunnel};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -574,17 +575,11 @@ fn apply_balance(
     if request.proposed.balance == request.expected.balance {
         return Ok(());
     }
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-         (id,source,actor_id,related_type,related_id,reason,metadata)
-         VALUES (1,'dig',?1,'gear',?2,'dig gear cost',?3)",
-        params![
-            request.expected.discord_id,
-            request.action_type,
-            request.detail_json
-        ],
-    )?;
+    LedgerContext::new("dig", "dig gear cost")
+        .actor(request.expected.discord_id)
+        .related("gear", request.action_type)
+        .metadata(request.detail_json)
+        .set(transaction)?;
     let changed = transaction.execute(
         "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
           WHERE discord_id=?2 AND guild_id=?3 AND COALESCE(jopacoin_balance,0)=?4",
@@ -607,7 +602,7 @@ fn apply_balance(
             request.expected.balance - request.proposed.balance,
         )?;
     }
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
+    ledger::clear(transaction)?;
     Ok(())
 }
 

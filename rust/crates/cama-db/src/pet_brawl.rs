@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
+    ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
 };
 use cama_domain::game_date::game_day_start_ts;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{
     BRAWL_LOSS_XP, BRAWL_TRAINING_LEVEL_CAP, BRAWL_TRAINING_STAT_CAP, BRAWL_TRAINING_XP_CAP,
     BRAWL_WIN_XP, BRAWL_XP_DAILY_CAP, BRAWL_XP_PER_LEVEL, get_species,
@@ -137,14 +139,6 @@ impl PetBrawlRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -160,7 +154,7 @@ impl PetBrawlRepository {
         Ok(connection
             .query_row(
                 &sql,
-                params![brawl_id, Self::normalize_guild_id(guild_id)],
+                params![brawl_id, normalize_guild_id(guild_id)],
                 row_to_brawl,
             )
             .optional()?)
@@ -172,7 +166,7 @@ impl PetBrawlRepository {
         guild_id: Option<i64>,
     ) -> Result<(i64, i64), PetBrawlRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let wins = connection.query_row(
             "SELECT COUNT(*) FROM pet_brawls
              WHERE winner_pet_id = ?1 AND guild_id = ?2 AND status = 'done'",
@@ -197,7 +191,7 @@ impl PetBrawlRepository {
             return Ok(BTreeMap::new());
         }
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let placeholders = (1..=pet_ids.len())
             .map(|index| format!("?{}", index + 1))
             .collect::<Vec<_>>()
@@ -265,7 +259,7 @@ impl PetBrawlRepository {
         let challenger_cost = wager
             .checked_add(fee)
             .ok_or(PetBrawlRepositoryError::ChallengerFunds)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stale = query_brawls(
@@ -380,7 +374,7 @@ impl PetBrawlRepository {
         recipient_pet_id: i64,
         now: i64,
     ) -> Result<PetBrawl, PetBrawlRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let brawl = get_brawl_in_transaction(&transaction, brawl_id, guild_id)?
@@ -418,7 +412,7 @@ impl PetBrawlRepository {
         recipient_id: i64,
         now: i64,
     ) -> Result<(), PetBrawlRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -443,7 +437,7 @@ impl PetBrawlRepository {
         challenger_id: i64,
         now: i64,
     ) -> Result<(), PetBrawlRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -480,7 +474,7 @@ impl PetBrawlRepository {
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<(), PetBrawlRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let brawl = get_brawl_in_transaction(&transaction, brawl_id, guild_id)?
@@ -554,7 +548,7 @@ impl PetBrawlRepository {
         rounds: i64,
         now: i64,
     ) -> Result<DrawSettlementResult, PetBrawlRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let brawl = settlement_brawl(&transaction, brawl_id, guild_id)?;
@@ -589,7 +583,7 @@ impl PetBrawlRepository {
         settlement: BrawlSettlement<'_>,
         policy: &ProfitDeductionPolicy<'_>,
     ) -> Result<BrawlSettlementResult, PetBrawlRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let brawl = settlement_brawl(&transaction, brawl_id, guild_id)?;
@@ -686,22 +680,15 @@ impl PetBrawlRepository {
                 settlement.winner_id,
                 brawl.wager,
                 policy,
-                &DeductionLedgerContext {
-                    source: "pet_brawl",
-                    related_type: Some("pet_brawl"),
-                    related_id: Some(brawl.brawl_id),
-                    reason: "winner_payout",
-                },
+                &LedgerContext::new("pet_brawl", "winner_payout")
+                    .related("pet_brawl", brawl.brawl_id),
             )?
             .ok_or(PetBrawlRepositoryError::ParticipantBalanceUpdate)?;
-            set_ledger_context(
-                &transaction,
-                &brawl,
-                Some(settlement.winner_id),
-                "brawl_fee_reserve_credit",
-            )?;
+            brawl_ledger(&brawl, "brawl_fee_reserve_credit")
+                .actor(settlement.winner_id)
+                .set(&transaction)?;
             forfeit_to_nonprofit(&transaction, guild_id, brawl.fee)?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
         }
         transaction.execute(
             "UPDATE pet_brawls SET status = 'done', resolved_at = ?1,
@@ -914,7 +901,9 @@ fn update_player_balance(
     if delta == 0 {
         return Ok(());
     }
-    set_ledger_context(transaction, brawl, actor_id, reason)?;
+    brawl_ledger(brawl, reason)
+        .actor(actor_id)
+        .set(transaction)?;
     let changed = if require_nonnegative.is_some() {
         transaction.execute(
             "UPDATE players
@@ -940,12 +929,12 @@ fn update_player_balance(
         }
         if delta > 0 && player_balance(transaction, player_id, brawl.guild_id)?.is_none() {
             forfeit_to_nonprofit(transaction, brawl.guild_id, delta)?;
-            clear_ledger_context(transaction)?;
+            ledger::clear(transaction)?;
             return Ok(());
         }
         return Err(PetBrawlRepositoryError::ParticipantBalanceUpdate);
     }
-    clear_ledger_context(transaction)?;
+    ledger::clear(transaction)?;
     Ok(())
 }
 
@@ -981,30 +970,13 @@ fn refund_escrow(
     Ok(())
 }
 
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    brawl: &PetBrawl,
-    actor_id: Option<i64>,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, 'pet_brawl', ?1, 'pet_brawl', ?2, ?3, ?4)",
-        params![
-            actor_id,
-            brawl.brawl_id.to_string(),
-            reason,
-            format!("{{\"wager\": {}, \"fee\": {}}}", brawl.wager, brawl.fee)
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
+fn brawl_ledger<'a>(brawl: &PetBrawl, reason: &'a str) -> LedgerContext<'a> {
+    LedgerContext::new("pet_brawl", reason)
+        .related("pet_brawl", brawl.brawl_id)
+        .metadata(format!(
+            "{{\"wager\": {}, \"fee\": {}}}",
+            brawl.wager, brawl.fee
+        ))
 }
 
 fn forfeit_to_nonprofit(

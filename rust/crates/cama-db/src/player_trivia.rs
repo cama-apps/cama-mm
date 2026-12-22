@@ -9,16 +9,16 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::clock::unix_now;
 use cama_domain::rating::cap_glicko_rd;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use thiserror::Error;
 
 use crate::open_runtime_connection;
 use cama_db_core::profit_deductions::{
-    DeductionLedgerContext, ProfitDeductionPolicy, compute_profit_deductions,
-    debit_profit_deductions,
+    ProfitDeductionPolicy, compute_profit_deductions, debit_profit_deductions,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -817,40 +817,37 @@ impl PlayerTriviaRepository {
         };
         let new_balance = balance.saturating_add(reward);
         if gross_reward > 0 {
-            set_ledger_context(
-                &transaction,
-                discord_id,
-                session_id,
-                json!({
-                    "session_id": session_id,
-                    "question_number": question_number,
-                    "question_key": question_key,
-                    "category": category,
-                    "selected_index": selected_index,
-                    "correct_index": correct_index,
-                    "reward": gross_reward,
-                    "withheld": deductions.total(),
-                    "answered_at": answered_at,
-                })
-                .to_string(),
-            )?;
+            LedgerContext::new("player_trivia", "player trivia correct answer")
+                .actor(discord_id)
+                .related("player_trivia_session", session_id)
+                .metadata(
+                    json!({
+                        "session_id": session_id,
+                        "question_number": question_number,
+                        "question_key": question_key,
+                        "category": category,
+                        "selected_index": selected_index,
+                        "correct_index": correct_index,
+                        "reward": gross_reward,
+                        "withheld": deductions.total(),
+                        "answered_at": answered_at,
+                    })
+                    .to_string(),
+                )
+                .set(&transaction)?;
             transaction.execute(
                 "UPDATE players SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
                  WHERE guild_id = ?2 AND discord_id = ?3",
                 params![balance.saturating_add(gross_reward), guild_id, discord_id],
             )?;
-            clear_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if !debit_profit_deductions(
                 &transaction,
                 guild_id,
                 discord_id,
                 deductions,
-                &DeductionLedgerContext {
-                    source: "player_trivia",
-                    related_type: Some("player_trivia_session"),
-                    related_id: Some(session_id),
-                    reason: "player trivia reward",
-                },
+                &LedgerContext::new("player_trivia", "player trivia reward")
+                    .related("player_trivia_session", session_id),
             )? {
                 return Err(PlayerTriviaRepositoryError::MissingPlayer);
             }
@@ -1331,28 +1328,6 @@ where
 {
     let mut statement = connection.prepare(sql)?;
     statement.query_map([guild_id], map)?.collect()
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    session_id: i64,
-    metadata: String,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-         (id, source, actor_id, related_type, related_id, reason, metadata)
-         VALUES (1, 'player_trivia', ?1, 'player_trivia_session', ?2,
-                 'player trivia correct answer', ?3)",
-        params![actor_id, session_id.to_string(), metadata],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

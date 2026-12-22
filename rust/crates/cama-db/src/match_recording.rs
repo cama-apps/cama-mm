@@ -7,9 +7,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
     ProfitDeductions, penalty_games_remaining, split_profit_deductions,
 };
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::role_derivation::{LaneStats, derive_positions};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value as JsonValue;
@@ -191,14 +193,6 @@ impl MatchRecordingRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -225,7 +219,7 @@ impl MatchRecordingRepository {
                 "payload match_id must equal the positive Valve match ID".into(),
             ));
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored: Option<(Option<i64>, Option<i64>)> = transaction
@@ -291,7 +285,7 @@ impl MatchRecordingRepository {
         if awards.is_empty() {
             return Ok(Vec::new());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut receipts = Vec::with_capacity(awards.len());
@@ -376,13 +370,12 @@ impl MatchRecordingRepository {
                 "{{\"gross\":{gross},\"garnished\":{garnished},\"bankruptcy_penalty\":{bankruptcy_penalty},\"vanity_tax\":{vanity_tax},\"low_priority_tax\":{low_priority_tax},\"penalty_game_consumed\":{penalty_game_consumed}}}"
             );
 
-            install_income_ledger_context(
-                &transaction,
-                *award,
-                award.source,
-                award.reason,
-                &metadata,
-            )?;
+            let award_ledger = LedgerContext {
+                related_type: award.related_type,
+                related_id: award.related_id.map(|id| id.to_string()),
+                ..LedgerContext::new(award.source, award.reason).metadata(metadata)
+            };
+            award_ledger.set(&transaction)?;
             transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
@@ -390,59 +383,38 @@ impl MatchRecordingRepository {
                  WHERE discord_id=?2 AND guild_id=?3",
                 params![gross, award.discord_id, guild_id],
             )?;
-            clear_income_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
 
-            if bankruptcy_penalty > 0 {
-                let penalty_reason = format!("{} bankruptcy penalty", award.reason);
-                install_income_ledger_context(
-                    &transaction,
-                    *award,
+            for (amount, source, reason) in [
+                (
+                    bankruptcy_penalty,
                     award.source,
-                    &penalty_reason,
-                    &metadata,
-                )?;
-                transaction.execute(
-                    "UPDATE players
-                     SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
-                         updated_at=CURRENT_TIMESTAMP
-                     WHERE discord_id=?2 AND guild_id=?3",
-                    params![bankruptcy_penalty, award.discord_id, guild_id],
-                )?;
-                clear_income_ledger_context(&transaction)?;
-            }
-            if vanity_tax > 0 {
-                install_income_ledger_context(
-                    &transaction,
-                    *award,
-                    "vanity_tax",
-                    "vanity tax on JC profit",
-                    &metadata,
-                )?;
-                transaction.execute(
-                    "UPDATE players
-                     SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
-                         updated_at=CURRENT_TIMESTAMP
-                     WHERE discord_id=?2 AND guild_id=?3",
-                    params![vanity_tax, award.discord_id, guild_id],
-                )?;
-                clear_income_ledger_context(&transaction)?;
-            }
-            if low_priority_tax > 0 {
-                install_income_ledger_context(
-                    &transaction,
-                    *award,
+                    format!("{} bankruptcy penalty", award.reason).into(),
+                ),
+                (vanity_tax, "vanity_tax", "vanity tax on JC profit".into()),
+                (
+                    low_priority_tax,
                     "low_priority_tax",
-                    "low priority tax on JC profit",
-                    &metadata,
-                )?;
+                    "low priority tax on JC profit".into(),
+                ),
+            ] {
+                if amount <= 0 {
+                    continue;
+                }
+                LedgerContext {
+                    source,
+                    reason,
+                    ..award_ledger.clone()
+                }
+                .set(&transaction)?;
                 transaction.execute(
                     "UPDATE players
                      SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
                          updated_at=CURRENT_TIMESTAMP
                      WHERE discord_id=?2 AND guild_id=?3",
-                    params![low_priority_tax, award.discord_id, guild_id],
+                    params![amount, award.discord_id, guild_id],
                 )?;
-                clear_income_ledger_context(&transaction)?;
+                ledger::clear(&transaction)?;
             }
 
             let penalty_games_remaining = if award.decrement_bankruptcy_penalty {
@@ -498,7 +470,7 @@ impl MatchRecordingRepository {
         if compensations.is_empty() {
             return Ok(());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for compensation in compensations {
@@ -513,18 +485,10 @@ impl MatchRecordingRepository {
                 compensation.related_id,
             )?;
             let metadata = format!("{{\"compensates_source\":\"{}\"}}", compensation.source);
-            transaction.execute("DELETE FROM economy_ledger_context", [])?;
-            transaction.execute(
-                "INSERT INTO economy_ledger_context (
-                     id,source,related_type,related_id,reason,metadata
-                 ) VALUES (1,'match_bonus_rollback',?1,?2,
-                           'match bonus rollback',?3)",
-                params![
-                    compensation.source,
-                    compensation.related_id.to_string(),
-                    metadata,
-                ],
-            )?;
+            LedgerContext::new("match_bonus_rollback", "match bonus rollback")
+                .related(compensation.source, compensation.related_id)
+                .metadata(metadata)
+                .set(&transaction)?;
             let changed = transaction.execute(
                 "UPDATE players
                  SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
@@ -536,7 +500,7 @@ impl MatchRecordingRepository {
                  WHERE discord_id=?2 AND guild_id=?3",
                 params![compensation.amount, compensation.discord_id, guild_id],
             )?;
-            clear_income_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed == 0 {
                 return Err(MatchRecordingRepositoryError::MissingPlayer(
                     compensation.discord_id,
@@ -552,7 +516,6 @@ impl MatchRecordingRepository {
                 )?;
             }
         }
-        clear_income_ledger_context(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -574,7 +537,7 @@ impl MatchRecordingRepository {
                  WHERE guild_id=?1 AND victim_id=?2 AND kind='blood_pact'
                    AND event_key=?3",
                 params![
-                    Self::normalize_guild_id(guild_id),
+                    normalize_guild_id(guild_id),
                     discord_id,
                     format!("match-win-blood-pact:{match_id}:{discord_id}")
                 ],
@@ -603,7 +566,7 @@ impl MatchRecordingRepository {
                    AND source='manashop_buff'
                    AND related_type='match_win_bonus' AND related_id=?3",
                 params![
-                    Self::normalize_guild_id(guild_id),
+                    normalize_guild_id(guild_id),
                     discord_id,
                     match_id.to_string()
                 ],
@@ -618,7 +581,7 @@ impl MatchRecordingRepository {
         &self,
         request: MatchEnrichmentRequest<'_>,
     ) -> Result<usize, MatchRecordingRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let gc_valve_id: Option<i64> = transaction
@@ -923,36 +886,6 @@ fn standing_award_consumed_penalty_game(
         .optional()?
         .unwrap_or(0)
         != 0)
-}
-
-fn install_income_ledger_context(
-    transaction: &rusqlite::Transaction<'_>,
-    award: IncomeAwardRequest<'_>,
-    source: &str,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id,source,related_type,related_id,reason,metadata
-         ) VALUES (1,?1,?2,?3,?4,?5)",
-        params![
-            source,
-            award.related_type,
-            award.related_id.map(|value| value.to_string()),
-            reason,
-            metadata,
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_income_ledger_context(
-    transaction: &rusqlite::Transaction<'_>,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 fn income_award_marker_exists(

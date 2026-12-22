@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
@@ -96,14 +98,6 @@ impl PackageDealRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -118,7 +112,7 @@ impl PackageDealRepository {
         cost: i64,
     ) -> Result<PackageDeal, PackageDealRepositoryError> {
         validate_pair_and_games(buyer_id, partner_id, games)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -162,7 +156,7 @@ impl PackageDealRepository {
             return Err(PackageDealRepositoryError::NegativeCost);
         }
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -221,7 +215,13 @@ impl PackageDealRepository {
             return Ok(result);
         }
 
-        set_ledger_context(&transaction, buyer_id, partner_id, cost, games, games_added)?;
+        LedgerContext::new("package_deal", "package deal purchase")
+            .actor(buyer_id)
+            .related("player", partner_id)
+            .metadata(format!(
+                r#"{{"cost": {cost}, "games": {games}, "games_added": {games_added}}}"#
+            ))
+            .set(&transaction)?;
         let changed = transaction.execute(
             "UPDATE players
              SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
@@ -234,7 +234,7 @@ impl PackageDealRepository {
             return Err(PackageDealRepositoryError::DebitFailed);
         }
         cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
 
         transaction.execute(
             "UPDATE players
@@ -275,7 +275,7 @@ impl PackageDealRepository {
         if player_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let placeholders = std::iter::repeat_n("?", player_ids.len())
             .collect::<Vec<_>>()
             .join(",");
@@ -307,7 +307,7 @@ impl PackageDealRepository {
         guild_id: Option<i64>,
         discord_id: i64,
     ) -> Result<Vec<PackageDeal>, PackageDealRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT id, guild_id, buyer_discord_id, partner_discord_id,
@@ -330,7 +330,7 @@ impl PackageDealRepository {
         partner_id: i64,
         now: i64,
     ) -> Result<PackageDealCancellationResult, PackageDealRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let cutoff = now.saturating_sub(
             PACKAGE_DEAL_CANCELLATION_INACTIVITY_DAYS
                 .saturating_mul(24)
@@ -480,36 +480,6 @@ fn row_to_deal(row: &Row<'_>) -> Result<PackageDeal, rusqlite::Error> {
         updated_at: row.get(7)?,
         games_added: 0,
     })
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    buyer_id: i64,
-    partner_id: i64,
-    cost: i64,
-    games: i64,
-    games_added: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (
-             1, 'package_deal', ?1, 'player', ?2,
-             'package deal purchase', ?3
-         )",
-        params![
-            buyer_id,
-            partner_id.to_string(),
-            format!(r#"{{"cost": {cost}, "games": {games}, "games_added": {games_added}}}"#)
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

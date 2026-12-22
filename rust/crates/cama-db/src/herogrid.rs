@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::params_from_iter;
 use thiserror::Error;
 
@@ -95,14 +96,6 @@ impl HeroGridRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     /// Read the persisted portions of Python's Hero Grid source-priority
     /// chain. Active draft state is intentionally supplied by the shared
     /// in-memory `DraftStateManager` in the runtime composition.
@@ -111,7 +104,7 @@ impl HeroGridRepository {
         guild_id: Option<i64>,
         invoking_user_id: Option<i64>,
     ) -> Result<PersistedHeroGridSources, HeroGridRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let mut result = PersistedHeroGridSources::default();
 
@@ -199,7 +192,7 @@ impl HeroGridRepository {
         }
 
         let unique_ids = stable_unique(discord_ids);
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let mut result = Vec::new();
 
@@ -244,7 +237,7 @@ impl HeroGridRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Vec<EnrichedPlayer>, HeroGridRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
             "SELECT mp.discord_id, COUNT(*) AS total_games

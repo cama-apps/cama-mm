@@ -357,25 +357,28 @@ fn chained_result_contains_playable_followup_buttons() {
         "INSERT INTO tunnels (discord_id,guild_id,depth,prestige_level,luminosity,prestige_perks,boss_progress) VALUES (?1,?2,200,9,100,'[]','{}')",
         params![USER as i64, GUILD as i64],
     ).unwrap();
-    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite(database.path())
-        .resolve_event_with_delivery(
-            cama_app::dig_runtime::DigRuntimeEventRequest {
-                discord_id: USER as i64,
-                guild_id: GUILD as i64,
-                event_id: "hollow_court_overture",
-                choice: "safe",
-                event_key: "chain-ui",
-                now: super::unix_now(),
-                chained: false,
-            },
-            cama_app::dig_event_runtime::DigEventDeliveryContext::new(
-                USER as i64,
-                GUILD as i64,
-                1,
-                CHANNEL as i64,
-            ),
-        )
-        .unwrap();
+    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
+        database.path(),
+        cama_app::dig_runtime::DigRuntimeConfig::default(),
+    )
+    .resolve_event_with_delivery(
+        cama_app::dig_runtime::DigRuntimeEventRequest {
+            discord_id: USER as i64,
+            guild_id: GUILD as i64,
+            event_id: "hollow_court_overture",
+            choice: "safe",
+            event_key: "chain-ui",
+            now: super::unix_now(),
+            chained: false,
+        },
+        cama_app::dig_event_runtime::DigEventDeliveryContext::new(
+            USER as i64,
+            GUILD as i64,
+            1,
+            CHANNEL as i64,
+        ),
+    )
+    .unwrap();
     let response = super::event_resolution_response(
         &outcome,
         &provider.handler.state.view_nonce,
@@ -408,25 +411,28 @@ async fn player_backlog_recovers_pending_event_without_repaying_actor() {
         params![USER as i64, GUILD as i64],
     ).unwrap();
     let now = super::unix_now();
-    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite(database.path())
-        .resolve_event_with_delivery(
-            cama_app::dig_runtime::DigRuntimeEventRequest {
-                discord_id: USER as i64,
-                guild_id: GUILD as i64,
-                event_id: "underground_stream",
-                choice: "safe",
-                event_key: "pending-player-event",
-                now,
-                chained: false,
-            },
-            cama_app::dig_event_runtime::DigEventDeliveryContext::new(
-                USER as i64,
-                GUILD as i64,
-                903,
-                CHANNEL as i64,
-            ),
-        )
-        .unwrap();
+    let outcome = cama_app::dig_event_runtime::DigEventRuntimeService::sqlite_with_config(
+        database.path(),
+        cama_app::dig_runtime::DigRuntimeConfig::default(),
+    )
+    .resolve_event_with_delivery(
+        cama_app::dig_runtime::DigRuntimeEventRequest {
+            discord_id: USER as i64,
+            guild_id: GUILD as i64,
+            event_id: "underground_stream",
+            choice: "safe",
+            event_key: "pending-player-event",
+            now,
+            chained: false,
+        },
+        cama_app::dig_event_runtime::DigEventDeliveryContext::new(
+            USER as i64,
+            GUILD as i64,
+            903,
+            CHANNEL as i64,
+        ),
+    )
+    .unwrap();
     connection.execute("UPDATE dig_actions SET detail=json_set(detail, '$.event_delivery.state','pending', '$.event_delivery.outcome.action_id',NULL) WHERE id=?1", [outcome.action_id.unwrap()]).unwrap();
     assert_eq!(
         provider

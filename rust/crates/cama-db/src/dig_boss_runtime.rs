@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -1154,19 +1155,11 @@ fn apply_balance(
         if delta == 0 && index > 0 {
             continue;
         }
-        transaction.execute("DELETE FROM economy_ledger_context", [])?;
-        transaction.execute(
-            "INSERT INTO economy_ledger_context
-             (id,source,actor_id,related_type,related_id,reason,metadata)
-             VALUES (1,?1,?2,'boss',?3,?4,?5)",
-            params![
-                source,
-                request.expected.key.discord_id,
-                audit.action_type,
-                reason,
-                audit.detail_json,
-            ],
-        )?;
+        LedgerContext::new(source, reason)
+            .actor(request.expected.key.discord_id)
+            .related("boss", audit.action_type)
+            .metadata(audit.detail_json)
+            .set(transaction)?;
         let next_balance = balance.saturating_add(delta);
         let changed = transaction.execute(
             "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
@@ -1187,7 +1180,7 @@ fn apply_balance(
             balance - next_balance
         };
         cama_db_core::credit_nonprofit(transaction, request.expected.key.guild_id, collected)?;
-        transaction.execute("DELETE FROM economy_ledger_context", [])?;
+        ledger::clear(transaction)?;
         balance = next_balance;
     }
     Ok(())

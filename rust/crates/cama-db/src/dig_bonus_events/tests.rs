@@ -88,12 +88,10 @@ fn test_dig_trivia_persists_its_economy_ledger_context() {
             discord_id: 1,
             guild_id: Some(99),
             delta: 10,
-            source: "dig",
-            actor_id: 1,
-            related_type: "dig_bonus_trivia",
-            related_id: "hero_quote",
-            reason: "dig bonus trivia correct answer",
-            metadata_json: metadata,
+            ledger: LedgerContext::new("dig", "dig bonus trivia correct answer")
+                .actor(1)
+                .related("dig_bonus_trivia", "hero_quote")
+                .metadata(metadata),
         })
         .unwrap();
     assert_eq!(
@@ -166,12 +164,10 @@ fn test_dig_trivia_persists_its_economy_ledger_context() {
             discord_id: 404,
             guild_id: Some(99),
             delta: 10,
-            source: "dig",
-            actor_id: 404,
-            related_type: "dig_bonus_trivia",
-            related_id: "hero_quote",
-            reason: "dig bonus trivia correct answer",
-            metadata_json: metadata,
+            ledger: LedgerContext::new("dig", "dig bonus trivia correct answer")
+                .actor(404)
+                .related("dig_bonus_trivia", "hero_quote")
+                .metadata(metadata),
         }),
         Err(DigBonusRepositoryError::PlayerNotFound { .. })
     ));

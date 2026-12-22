@@ -49,6 +49,7 @@ use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::pet_repository::{PetRepository, PetTrainingError};
 use cama_domain::clock::SystemClock;
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{
     FOOD_ITEMS, GILDED_EGG_PREMIUM, MAX_BUY_QTY, MAX_LIVING_PETS, PET_SWITCH_COST, Pet, PetMood,
     PetStage, SALT_LICK, TRINKET_COST, UNHATCHED_SPECIES, get_species,
@@ -3900,7 +3901,7 @@ impl PetBrawlPort for RuntimeBrawlPort {
         // thread.
         let policy = self
             .profit_deductions
-            .resolve(PetBrawlRepository::normalize_guild_id(guild_id))
+            .resolve(normalize_guild_id(guild_id))
             .map_err(PortError::new)?;
         self.repository
             .settle_brawl_atomic(brawl_id, guild_id, settlement, &policy.as_policy())

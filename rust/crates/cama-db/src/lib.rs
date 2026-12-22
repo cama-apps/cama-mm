@@ -13,6 +13,7 @@ use thiserror::Error;
 
 #[doc(hidden)]
 pub mod json_numeric;
+pub mod ledger;
 pub mod profit_deductions;
 mod runtime_connection;
 pub mod schema_manager;

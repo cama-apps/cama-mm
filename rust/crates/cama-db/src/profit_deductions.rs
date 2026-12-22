@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ledger::LedgerContext;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -105,18 +106,6 @@ impl ProfitDeductions {
             self.profit, self.bankruptcy_penalty, self.vanity_tax, self.low_priority_tax
         )
     }
-}
-
-/// Ledger attribution for the withholding rows.
-#[derive(Clone, Copy, Debug)]
-pub struct DeductionLedgerContext<'a> {
-    /// Ledger source of the bankruptcy row, e.g. `duel`. The tax rows use
-    /// their fixed `vanity_tax` / `low_priority_tax` sources.
-    pub source: &'a str,
-    pub related_type: Option<&'a str>,
-    pub related_id: Option<i64>,
-    /// Reason prefix; the bankruptcy row reads `"<reason> bankruptcy penalty"`.
-    pub reason: &'a str,
 }
 
 fn clamped_rate(rate: f64, maximum: f64) -> f64 {
@@ -275,6 +264,9 @@ pub fn trim_profit_deductions(
 
 /// Debit each non-zero share as its own attributed balance movement.
 ///
+/// The bankruptcy row keeps the source of `ledger` and reads "<reason>
+/// bankruptcy penalty"; the tax rows have their own fixed source and reason.
+///
 /// Returns `false` when the player row is missing so callers can fail their
 /// transaction the same way their credit path does.
 pub fn debit_profit_deductions(
@@ -282,7 +274,7 @@ pub fn debit_profit_deductions(
     guild_id: i64,
     discord_id: i64,
     deductions: ProfitDeductions,
-    ledger: &DeductionLedgerContext<'_>,
+    ledger: &LedgerContext<'_>,
 ) -> rusqlite::Result<bool> {
     let metadata = deductions.metadata();
     let bankruptcy_reason = format!("{} bankruptcy penalty", ledger.reason);
@@ -307,36 +299,26 @@ pub fn debit_profit_deductions(
         if amount <= 0 {
             continue;
         }
-        connection.execute("DELETE FROM economy_ledger_context", [])?;
-        connection.execute(
-            "INSERT INTO economy_ledger_context (
-                 id,source,actor_id,related_type,related_id,reason,metadata
-             ) VALUES (1,?1,?2,?3,?4,?5,?6)",
-            params![
-                source,
-                discord_id,
-                ledger.related_type,
-                ledger.related_id.map(|value| value.to_string()),
-                reason,
-                metadata,
-            ],
-        )?;
-        let changed = connection.execute(
-            "UPDATE players
-             SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
-                 updated_at=CURRENT_TIMESTAMP
-             WHERE discord_id=?2 AND guild_id=?3",
-            params![amount, discord_id, guild_id],
-        );
-        let collected = changed.and_then(|count| {
-            if count == 1 {
+        let context = LedgerContext {
+            source,
+            reason: reason.into(),
+            actor_id: Some(discord_id),
+            metadata: Some(metadata.as_str().into()),
+            ..ledger.clone()
+        };
+        let changed = context.during(connection, || {
+            let changed = connection.execute(
+                "UPDATE players
+                 SET jopacoin_balance=COALESCE(jopacoin_balance,0)-?1,
+                     updated_at=CURRENT_TIMESTAMP
+                 WHERE discord_id=?2 AND guild_id=?3",
+                params![amount, discord_id, guild_id],
+            )?;
+            if changed == 1 {
                 crate::credit_nonprofit(connection, guild_id, amount)?;
             }
-            Ok(count)
-        });
-        let cleared = connection.execute("DELETE FROM economy_ledger_context", []);
-        let changed = collected?;
-        cleared?;
+            Ok(changed)
+        })?;
         if changed != 1 {
             return Ok(false);
         }
@@ -355,7 +337,7 @@ pub fn withhold_profit_deductions(
     discord_id: i64,
     profit: i64,
     policy: &ProfitDeductionPolicy<'_>,
-    ledger: &DeductionLedgerContext<'_>,
+    ledger: &LedgerContext<'_>,
 ) -> rusqlite::Result<Option<ProfitDeductions>> {
     let deductions = compute_profit_deductions(connection, guild_id, discord_id, profit, policy)?;
     if deductions.total() > 0
@@ -612,12 +594,7 @@ mod tests {
     fn withhold_combines_compute_and_debit_and_skips_zero_debits() {
         let connection = database();
         let roster = BTreeSet::from([PLAYER, PLAYER + 1]);
-        let ledger = DeductionLedgerContext {
-            source: "duel",
-            related_type: None,
-            related_id: None,
-            reason: "duel winnings",
-        };
+        let ledger = LedgerContext::new("duel", "duel winnings");
         let untaxed = withhold_profit_deductions(
             &connection,
             GUILD,
@@ -728,12 +705,7 @@ mod tests {
             GUILD,
             PLAYER,
             deductions,
-            &DeductionLedgerContext {
-                source: "duel",
-                related_type: Some("duel"),
-                related_id: Some(9),
-                reason: "duel winnings",
-            },
+            &LedgerContext::new("duel", "duel winnings").related("duel", 9),
         )
         .expect("debit");
         assert!(applied);
@@ -805,12 +777,7 @@ mod tests {
                 bankruptcy_penalty: 1,
                 ..ProfitDeductions::default()
             },
-            &DeductionLedgerContext {
-                source: "duel",
-                related_type: None,
-                related_id: None,
-                reason: "duel winnings",
-            },
+            &LedgerContext::new("duel", "duel winnings"),
         )
         .expect("debit");
         assert!(!applied);

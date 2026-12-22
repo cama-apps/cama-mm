@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
 };
@@ -136,14 +137,6 @@ impl DigCarryWagerRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -175,7 +168,7 @@ impl DigCarryWagerRepository {
                 status_after: None,
             },
         )?;
-        let guild_id = Self::normalize_guild_id(snapshot.key.guild_id);
+        let guild_id = normalize_guild_id(snapshot.key.guild_id);
         let changed = transaction.execute(
             "UPDATE tunnels SET boss_progress = ?1
              WHERE discord_id = ?2 AND guild_id = ?3
@@ -219,7 +212,7 @@ fn query_snapshot(
     connection: &Connection,
     key: CarryTunnelKey,
 ) -> Result<Option<CarryTunnelSnapshot>, rusqlite::Error> {
-    let guild_id = DigCarryWagerRepository::normalize_guild_id(key.guild_id);
+    let guild_id = normalize_guild_id(key.guild_id);
     let row = connection
         .query_row(
             "SELECT COALESCE(depth, 0), COALESCE(pinnacle_phase, 1),

@@ -13,7 +13,8 @@ use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::{MatchRepository, PlayerRepository, WheelSpinClaim};
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
 use cama_db::golden_wheel_repository::GoldenWheelRepository;
-use cama_db::loan_repository::{LedgerContext, LoanRepository};
+use cama_db::ledger::LedgerContext;
+use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
 use cama_db::match_recording_repository::{
     IncomeAwardReceipt, IncomeAwardRequest, MatchRecordingRepository,
@@ -1112,16 +1113,12 @@ pub fn resolve_wheel_value(
                         user_id,
                         Some(guild_id),
                         previous.result.saturating_abs(),
-                        &LedgerContext {
-                            source: Some("gamba".to_owned()),
-                            actor_id: Some(user_id),
-                            related_type: Some("wheel_spin".to_owned()),
-                            related_id: Some(event_id.to_owned()),
-                            reason: Some("gamba chain reaction loss reserve credit".to_owned()),
-                            metadata: Some(
+                        &LedgerContext::new("gamba", "gamba chain reaction loss reserve credit")
+                            .actor(user_id)
+                            .related("wheel_spin", event_id)
+                            .metadata(
                                 json!({"copied_spin_user_id": previous.discord_id}).to_string(),
                             ),
-                        },
                     )
                     .map_err(|error| error.to_string())?;
                 Ok(WheelResolution::new(

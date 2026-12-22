@@ -60,49 +60,6 @@ impl SqliteDigRuntimeStore {
     }
 }
 
-fn set_runtime_ledger_context(
-    transaction: &Transaction<'_>,
-    actor_id: i64,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    set_runtime_ledger_context_source(
-        transaction,
-        "dig",
-        actor_id,
-        related_type,
-        related_id,
-        reason,
-        metadata,
-    )
-}
-
-fn set_runtime_ledger_context_source(
-    transaction: &Transaction<'_>,
-    source: &str,
-    actor_id: i64,
-    related_type: &str,
-    related_id: &str,
-    reason: &str,
-    metadata: &str,
-) -> Result<(), rusqlite::Error> {
-    dig_runtime_store::set_ledger_context(
-        transaction,
-        source,
-        actor_id,
-        related_type,
-        related_id,
-        reason,
-        metadata,
-    )
-}
-
-fn clear_runtime_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    dig_runtime_store::clear_ledger_context(transaction)
-}
-
 fn runtime_ledger_reason(action_type: &str, delta: i64) -> &'static str {
     match (action_type, delta.signum()) {
         ("dig" | "paid_dig", 1) => "dig credit",
@@ -251,14 +208,10 @@ impl SqliteDigRuntimeStore {
         if total_jc <= 0 || tithe <= 0 {
             return Ok(None);
         }
-        let context = LedgerContext {
-            source: Some("dig".to_owned()),
-            actor_id: Some(discord_id),
-            related_type: Some("plains_tithe".to_owned()),
-            related_id: Some(event_key.to_owned()),
-            reason: Some("dig plains tithe reserve credit".to_owned()),
-            metadata: Some(serde_json::json!({"total_jc": total_jc, "tithe": tithe}).to_string()),
-        };
+        let context = LedgerContext::new("dig", "dig plains tithe reserve credit")
+            .actor(discord_id)
+            .related("plains_tithe", event_key)
+            .metadata(serde_json::json!({"total_jc": total_jc, "tithe": tithe}).to_string());
         LoanRepository::new(&self.path)
             .add_to_nonprofit_fund_once(Some(guild_id), tithe, &context)
             .map(|receipt| Some(receipt.amount))
@@ -406,14 +359,11 @@ impl SqliteDigRuntimeStore {
             let balance_after = balance
                 .checked_add(claim.credit_jc)
                 .ok_or(DigRuntimeStoreError::Conflict)?;
-            set_runtime_ledger_context(
-                &transaction,
-                tunnel.discord_id,
-                "slow_drip",
-                &claim.claim_date,
-                "slow drip credit",
-                &metadata,
-            )?;
+            LedgerContext::new("dig", "slow drip credit")
+                .actor(tunnel.discord_id)
+                .related("slow_drip", &claim.claim_date)
+                .metadata(&metadata)
+                .set(&transaction)?;
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
                 balance_after,
@@ -421,7 +371,7 @@ impl SqliteDigRuntimeStore {
                 tunnel.guild_id,
                 balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
@@ -581,14 +531,11 @@ impl SqliteDigRuntimeStore {
             balance_after_cost = balance_after_cost
                 .checked_sub(balance_cost)
                 .ok_or(DigRuntimeStoreError::InsufficientFunds)?;
-            set_runtime_ledger_context(
-                &transaction,
-                discord_id,
-                &request.action_type,
-                &request.action_type,
-                "paid dig cost",
-                &request.detail,
-            )?;
+            LedgerContext::new("dig", "paid dig cost")
+                .actor(discord_id)
+                .related(&request.action_type, &request.action_type)
+                .metadata(&request.detail)
+                .set(&transaction)?;
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
                 balance_after_cost,
@@ -596,7 +543,7 @@ impl SqliteDigRuntimeStore {
                 guild_id,
                 request.expected.balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
@@ -614,14 +561,14 @@ impl SqliteDigRuntimeStore {
             .saturating_add(low_priority_tax);
         let gross_balance = balance_after_cost.saturating_add(gross_reward_delta);
         if gross_reward_delta != 0 {
-            set_runtime_ledger_context(
-                &transaction,
-                discord_id,
-                &request.action_type,
-                &request.action_type,
+            LedgerContext::new(
+                "dig",
                 runtime_ledger_reason(&request.action_type, gross_reward_delta),
-                &request.detail,
-            )?;
+            )
+            .actor(discord_id)
+            .related(&request.action_type, &request.action_type)
+            .metadata(&request.detail)
+            .set(&transaction)?;
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
                 gross_balance,
@@ -629,22 +576,18 @@ impl SqliteDigRuntimeStore {
                 guild_id,
                 balance_after_cost,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
         }
         let mut withheld_balance = gross_balance;
         if vanity_tax != 0 {
-            set_runtime_ledger_context_source(
-                &transaction,
-                "vanity_tax",
-                discord_id,
-                &request.action_type,
-                &request.action_type,
-                "vanity tax on JC profit",
-                &request.detail,
-            )?;
+            LedgerContext::new("vanity_tax", "vanity tax on JC profit")
+                .actor(discord_id)
+                .related(&request.action_type, &request.action_type)
+                .metadata(&request.detail)
+                .set(&transaction)?;
             let next_balance = withheld_balance.saturating_sub(vanity_tax);
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
@@ -653,22 +596,18 @@ impl SqliteDigRuntimeStore {
                 guild_id,
                 withheld_balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }
             withheld_balance = next_balance;
         }
         if low_priority_tax != 0 {
-            set_runtime_ledger_context_source(
-                &transaction,
-                "low_priority_tax",
-                discord_id,
-                &request.action_type,
-                &request.action_type,
-                "low priority tax on JC profit",
-                &request.detail,
-            )?;
+            LedgerContext::new("low_priority_tax", "low priority tax on JC profit")
+                .actor(discord_id)
+                .related(&request.action_type, &request.action_type)
+                .metadata(&request.detail)
+                .set(&transaction)?;
             let next_balance = withheld_balance.saturating_sub(low_priority_tax);
             let changed = dig_runtime_store::update_player_balance_coalesce_cas(
                 &transaction,
@@ -677,7 +616,7 @@ impl SqliteDigRuntimeStore {
                 guild_id,
                 withheld_balance,
             )?;
-            clear_runtime_ledger_context(&transaction)?;
+            ledger::clear(&transaction)?;
             if changed != 1 {
                 return Err(DigRuntimeStoreError::Conflict);
             }

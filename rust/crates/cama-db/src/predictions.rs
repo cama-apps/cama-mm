@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::clock::unix_now;
+use cama_domain::guild::normalize_guild_id;
 use cama_domain::prediction_ladder::{LadderLevel, LadderSide};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -292,14 +294,6 @@ impl PredictionRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(value) => value,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -324,7 +318,7 @@ impl PredictionRepository {
                  last_refresh_at, lp_pnl
              ) VALUES (?1, ?2, ?3, 'open', ?4, ?5, 0, ?6, ?6, ?5, 0)",
             params![
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 creator_id,
                 question,
                 channel_id,
@@ -339,7 +333,7 @@ impl PredictionRepository {
              VALUES (?1, ?2, ?3, ?4, 'create')",
             params![
                 prediction_id,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 now,
                 initial_fair
             ],
@@ -427,7 +421,7 @@ impl PredictionRepository {
              ORDER BY created_at DESC",
         )?;
         let rows = statement.query_map(
-            params![Self::normalize_guild_id(guild_id), status],
+            params![normalize_guild_id(guild_id), status],
             market_from_row,
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -472,19 +466,16 @@ impl PredictionRepository {
                 available: balance,
             });
         }
-        set_ledger_context(
-            &transaction,
-            "prediction",
-            prediction_id,
-            "prediction contract purchase",
-        )?;
+        LedgerContext::new("prediction", "prediction contract purchase")
+            .related("prediction", prediction_id)
+            .set(&transaction)?;
         let debit_result = transaction.execute(
             "UPDATE players SET jopacoin_balance=jopacoin_balance-?1,
                  updated_at=CURRENT_TIMESTAMP
              WHERE discord_id=?2 AND guild_id=?3",
             params![quote.total, discord_id, guild_id],
         );
-        clear_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         if debit_result? != 1 {
             return Err(PredictionRepositoryError::PlayerNotFound);
         }
@@ -684,7 +675,7 @@ impl PredictionRepository {
         let rows = statement.query_map(
             params![
                 now.saturating_sub(refresh_seconds.max(0)),
-                Self::normalize_guild_id(guild_id)
+                normalize_guild_id(guild_id)
             ],
             |row| {
                 Ok(OpenMarketSummary {
@@ -716,9 +707,8 @@ impl PredictionRepository {
                AND (pp.yes_contracts>0 OR pp.no_contracts>0)
              ORDER BY p.created_at DESC",
         )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| {
+        let rows =
+            statement.query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
                 Ok(MarkedPosition {
                     position: Position {
                         prediction_id: row.get(0)?,
@@ -731,8 +721,7 @@ impl PredictionRepository {
                     yes_mark: row.get(6)?,
                     no_mark: row.get(7)?,
                 })
-            },
-        )?;
+            })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -757,9 +746,8 @@ impl PredictionRepository {
                AND (pp.yes_contracts>0 OR pp.no_contracts>0)
              ORDER BY p.created_at DESC",
         )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| {
+        let rows =
+            statement.query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
                 Ok(OpenPositionSummary {
                     question: row.get(0)?,
                     current_price: row.get(1)?,
@@ -777,8 +765,7 @@ impl PredictionRepository {
                         no_mark: row.get(10)?,
                     },
                 })
-            },
-        )?;
+            })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -804,7 +791,7 @@ impl PredictionRepository {
                  FROM economy_daily_events
                  WHERE guild_id=?1 AND starts_at<=?2 AND ?2<ends_at
                  ORDER BY starts_at DESC LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), now],
+                params![normalize_guild_id(guild_id), now],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -833,7 +820,7 @@ impl PredictionRepository {
              WHERE market_id=?1 AND guild_id=?2 ORDER BY snapshot_at ASC",
         )?;
         let rows = statement.query_map(
-            params![prediction_id, Self::normalize_guild_id(guild_id)],
+            params![prediction_id, normalize_guild_id(guild_id)],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -871,19 +858,19 @@ impl PredictionRepository {
         let mut refunded = Vec::with_capacity(holders.len());
         for (discord_id, refund) in holders {
             if refund > 0 {
-                set_ledger_context(
-                    &transaction,
+                LedgerContext::new(
                     "prediction_refund",
-                    prediction_id,
                     "cancelled prediction cost-basis refund",
-                )?;
+                )
+                .related("prediction", prediction_id)
+                .set(&transaction)?;
                 let result = transaction.execute(
                     "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
                          updated_at=CURRENT_TIMESTAMP
                      WHERE discord_id=?2 AND guild_id=?3",
                     params![refund, discord_id, guild_id],
                 );
-                clear_ledger_context(&transaction)?;
+                ledger::clear(&transaction)?;
                 if result? != 1 {
                     return Err(PredictionRepositoryError::PlayerNotFound);
                 }
@@ -949,9 +936,8 @@ impl PredictionRepository {
         let connection = self.connection()?;
         let mut statement =
             connection.prepare(crate::prediction_resolution_repository::PNL_HISTORY_SQL)?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| {
+        let rows =
+            statement.query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
                 let outcome: String = row.get(2)?;
                 let yes_contracts: i64 = row.get(3)?;
                 let no_contracts: i64 = row.get(4)?;
@@ -975,8 +961,7 @@ impl PredictionRepository {
                     settle_time: row.get(1)?,
                     delta: payout - cost,
                 })
-            },
-        )?;
+            })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
@@ -1401,29 +1386,6 @@ fn market_from_row(row: &Row<'_>) -> Result<Market, rusqlite::Error> {
         embed_message_id: row.get(16)?,
         channel_message_id: row.get(17)?,
     })
-}
-
-fn set_ledger_context(
-    transaction: &Transaction<'_>,
-    source: &str,
-    prediction_id: i64,
-    reason: &str,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO economy_ledger_context
-             (id,source,related_type,related_id,reason)
-         VALUES (1,?1,'prediction',?2,?3)
-         ON CONFLICT(id) DO UPDATE SET source=excluded.source,
-             related_type=excluded.related_type,related_id=excluded.related_id,
-             reason=excluded.reason",
-        params![source, prediction_id.to_string(), reason],
-    )?;
-    Ok(())
-}
-
-fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
-    Ok(())
 }
 
 #[cfg(test)]

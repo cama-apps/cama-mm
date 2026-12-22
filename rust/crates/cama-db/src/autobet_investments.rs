@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -48,14 +49,6 @@ impl AutobetInvestmentRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -78,7 +71,7 @@ impl AutobetInvestmentRepository {
         if !(1..=10).contains(&percentage) {
             return Err(AutobetInvestmentRepositoryError::InvalidPercentage);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = transaction
@@ -130,7 +123,7 @@ impl AutobetInvestmentRepository {
         let changed = connection.execute(
             "DELETE FROM autobet_investments
              WHERE guild_id = ?1 AND investor_id = ?2 AND target_id = ?3",
-            params![Self::normalize_guild_id(guild_id), investor_id, target_id],
+            params![normalize_guild_id(guild_id), investor_id, target_id],
         )?;
         Ok(changed == 1)
     }
@@ -147,9 +140,8 @@ impl AutobetInvestmentRepository {
              WHERE guild_id = ?1 AND investor_id = ?2
              ORDER BY target_id ASC",
         )?;
-        let rows = statement.query_map(
-            params![Self::normalize_guild_id(guild_id), investor_id],
-            |row| {
+        let rows =
+            statement.query_map(params![normalize_guild_id(guild_id), investor_id], |row| {
                 Ok(AutobetInvestment {
                     guild_id: row.get(0)?,
                     investor_id: row.get(1)?,
@@ -157,8 +149,7 @@ impl AutobetInvestmentRepository {
                     direction: row.get(3)?,
                     percentage: row.get(4)?,
                 })
-            },
-        )?;
+            })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -181,7 +172,7 @@ impl AutobetInvestmentRepository {
              ORDER BY investor_id ASC, target_id ASC"
         );
         let mut values = Vec::with_capacity(target_ids.len() + 1);
-        values.push(rusqlite::types::Value::Integer(Self::normalize_guild_id(
+        values.push(rusqlite::types::Value::Integer(normalize_guild_id(
             guild_id,
         )));
         values.extend(

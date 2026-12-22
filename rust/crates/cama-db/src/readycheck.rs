@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -96,14 +97,6 @@ impl ReadycheckRepository {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-        }
-    }
-
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
         }
     }
 
@@ -196,7 +189,7 @@ impl ReadycheckRepository {
     ) -> Result<Option<PersistedLobbyState>, ReadycheckRepositoryError> {
         use rusqlite::OptionalExtension as _;
 
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         connection
             .query_row(
@@ -234,7 +227,7 @@ impl ReadycheckRepository {
         lobby_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, ReadycheckRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         Ok(connection.execute(
             "DELETE FROM lobby_state WHERE lobby_id = ?1 AND guild_id = ?2",
@@ -466,7 +459,7 @@ mod tests {
         ) -> Self {
             Self {
                 lobby_id,
-                guild_id: ReadycheckRepository::normalize_guild_id(guild_id),
+                guild_id: normalize_guild_id(guild_id),
                 players: Vec::new(),
                 conditional_players: Vec::new(),
                 status: "open".to_owned(),

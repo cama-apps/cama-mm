@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 #[cfg(test)]
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{TransactionBehavior, params, params_from_iter};
@@ -51,14 +52,6 @@ impl MatchDiscoveryRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     /// Clear match-level and dependent enrichment in one transaction.
     pub fn wipe_match_enrichment(
         &self,
@@ -73,7 +66,7 @@ impl MatchDiscoveryRepository {
                     "{} WHERE match_id = ?1 AND guild_id = ?2",
                     clear_match_enrichment_sql()
                 ),
-                params![match_id, Self::normalize_guild_id(Some(guild_id))],
+                params![match_id, normalize_guild_id(Some(guild_id))],
             )?
         } else {
             transaction.execute(
@@ -96,7 +89,7 @@ impl MatchDiscoveryRepository {
             transaction.execute(
                 "DELETE FROM wrapped_enrichment_facts
                   WHERE match_id = ?1 AND guild_id = ?2",
-                params![match_id, Self::normalize_guild_id(Some(guild_id))],
+                params![match_id, normalize_guild_id(Some(guild_id))],
             )?;
         } else {
             transaction.execute(
@@ -114,7 +107,7 @@ impl MatchDiscoveryRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<i64, MatchDiscoveryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         connection
             .query_row(
@@ -132,7 +125,7 @@ impl MatchDiscoveryRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<usize, MatchDiscoveryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let match_ids = {
@@ -178,7 +171,7 @@ impl MatchDiscoveryRepository {
         match_id: i64,
         guild_id: Option<i64>,
     ) -> Result<(usize, usize), MatchDiscoveryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let (total, complete) = connection.query_row(
             "SELECT COUNT(*),

@@ -17,7 +17,7 @@ impl MafiaRepository {
             .connection()?
             .query_row(
                 "SELECT 1 FROM mafia_optout WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |_| Ok(()),
             )
             .optional()?
@@ -32,7 +32,7 @@ impl MafiaRepository {
         )?;
         Ok(statement
             .query_map(
-                params![Self::normalize_guild_id(guild_id), SIGNUP_BUCKET],
+                params![normalize_guild_id(guild_id), SIGNUP_BUCKET],
                 |row| row.get(0),
             )?
             .collect::<Result<_, _>>()?)
@@ -86,7 +86,7 @@ impl MafiaRepository {
         let result = resolve_bounties(
             &transaction,
             game_id,
-            Self::normalize_guild_id(guild_id),
+            normalize_guild_id(guild_id),
             day_number,
             lynched_id,
             lynched_was_mafia,

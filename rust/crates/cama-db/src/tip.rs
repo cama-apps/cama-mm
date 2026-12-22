@@ -10,6 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::LedgerContext;
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::Value;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
@@ -130,15 +132,6 @@ impl TipRepository {
         }
     }
 
-    /// Convert Python's nullable guild convention to its persisted sentinel.
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -163,7 +156,7 @@ impl TipRepository {
                 recipient_id,
                 amount,
                 fee,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 timestamp
             ],
         )?;
@@ -186,9 +179,8 @@ impl TipRepository {
              WHERE (sender_id = ?1 OR recipient_id = ?1) AND guild_id = ?2
              ORDER BY timestamp DESC",
         )?;
-        let rows = statement.query_map(
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-            |row| {
+        let rows =
+            statement.query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
                 let direction = match row.get::<_, String>(7)?.as_str() {
                     "sent" => TipDirection::Sent,
                     _ => TipDirection::Received,
@@ -197,8 +189,7 @@ impl TipRepository {
                     tip: row_to_tip(row)?,
                     direction,
                 })
-            },
-        )?;
+            })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -240,14 +231,13 @@ impl TipRepository {
         );
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let rows =
-            statement.query_map(params![Self::normalize_guild_id(guild_id), limit], |row| {
-                Ok(TipLeaderboardEntry {
-                    discord_id: row.get(0)?,
-                    total_amount: row.get(1)?,
-                    tip_count: row.get(2)?,
-                })
-            })?;
+        let rows = statement.query_map(params![normalize_guild_id(guild_id), limit], |row| {
+            Ok(TipLeaderboardEntry {
+                discord_id: row.get(0)?,
+                total_amount: row.get(1)?,
+                tip_count: row.get(2)?,
+            })
+        })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -258,7 +248,7 @@ impl TipRepository {
         guild_id: Option<i64>,
     ) -> Result<UserTipStats, TipRepositoryError> {
         let connection = self.connection()?;
-        query_user_tip_stats(&connection, discord_id, Self::normalize_guild_id(guild_id))
+        query_user_tip_stats(&connection, discord_id, normalize_guild_id(guild_id))
             .map_err(Into::into)
     }
 
@@ -286,7 +276,7 @@ impl TipRepository {
             .copied()
             .map(|discord_id| (discord_id, UserTipStats::default()))
             .collect::<HashMap<_, _>>();
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
 
         for chunk in unique_ids.chunks(900) {
@@ -362,7 +352,7 @@ impl TipRepository {
             "SELECT COALESCE(SUM(amount), 0), COALESCE(SUM(fee), 0), COUNT(*)
              FROM tip_transactions
              WHERE guild_id = ?1",
-            params![Self::normalize_guild_id(guild_id)],
+            params![normalize_guild_id(guild_id)],
             |row| {
                 Ok(TipVolume {
                     total_amount: row.get(0)?,
@@ -398,7 +388,7 @@ impl TipRepository {
         let total_cost = amount
             .checked_add(nonprofit_credit)
             .ok_or(TipRepositoryError::AmountOverflow)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -431,47 +421,42 @@ impl TipRepository {
             });
         }
 
+        let tip_ledger = |reason: &'static str| {
+            LedgerContext::new("tip", reason)
+                .actor(from_discord_id)
+                .related("player_tip", to_discord_id)
+        };
         let sender_metadata = format!(
             r#"{{"amount": {amount}, "fee": {fee}, "tithe": {tithe}, "total_cost": {total_cost}}}"#
         );
-        let sender_updates = execute_with_ledger_context(
-            &transaction,
-            LedgerContext {
-                source: "tip",
-                actor_id: from_discord_id,
-                related_type: "player_tip",
-                related_id: to_discord_id,
-                reason: "tip sender debit",
-                metadata: &sender_metadata,
-            },
-            "UPDATE players
+        let sender_updates = tip_ledger("tip sender debit")
+            .metadata(&sender_metadata)
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players
              SET jopacoin_balance = jopacoin_balance - ?1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
-            params![total_cost, from_discord_id, guild_id],
-        )?;
+                    params![total_cost, from_discord_id, guild_id],
+                )
+            })?;
         if sender_updates != 1 {
             return Err(TipRepositoryError::SenderDebitFailed);
         }
 
         let recipient_metadata =
             format!(r#"{{"amount": {amount}, "fee": {fee}, "tithe": {tithe}}}"#);
-        let recipient_updates = execute_with_ledger_context(
-            &transaction,
-            LedgerContext {
-                source: "tip",
-                actor_id: from_discord_id,
-                related_type: "player_tip",
-                related_id: to_discord_id,
-                reason: "tip recipient credit",
-                metadata: &recipient_metadata,
-            },
-            "UPDATE players
+        let recipient_updates = tip_ledger("tip recipient credit")
+            .metadata(&recipient_metadata)
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players
              SET jopacoin_balance = jopacoin_balance + ?1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
-            params![amount, to_discord_id, guild_id],
-        )?;
+                    params![amount, to_discord_id, guild_id],
+                )
+            })?;
         if recipient_updates != 1 {
             return Err(TipRepositoryError::RecipientCreditFailed);
         }
@@ -489,23 +474,18 @@ impl TipRepository {
             let nonprofit_metadata = format!(
                 r#"{{"amount": {amount}, "fee": {fee}, "tithe": {tithe}, "nonprofit_credit": {nonprofit_credit}}}"#
             );
-            execute_with_ledger_context(
-                &transaction,
-                LedgerContext {
-                    source: "tip",
-                    actor_id: from_discord_id,
-                    related_type: "player_tip",
-                    related_id: to_discord_id,
-                    reason: "tip fee and tithe reserve credit",
-                    metadata: &nonprofit_metadata,
-                },
-                "INSERT INTO nonprofit_fund (guild_id, total_collected, updated_at)
+            tip_ledger("tip fee and tithe reserve credit")
+                .metadata(&nonprofit_metadata)
+                .during(&transaction, || {
+                    transaction.execute(
+                        "INSERT INTO nonprofit_fund (guild_id, total_collected, updated_at)
                  VALUES (?1, ?2, CURRENT_TIMESTAMP)
                  ON CONFLICT(guild_id) DO UPDATE SET
                      total_collected = total_collected + excluded.total_collected,
                      updated_at = CURRENT_TIMESTAMP",
-                params![guild_id, nonprofit_credit],
-            )?;
+                        params![guild_id, nonprofit_credit],
+                    )
+                })?;
         }
 
         transaction.commit()?;
@@ -524,16 +504,6 @@ impl TipRepository {
 enum ParticipantDirection {
     Sender,
     Recipient,
-}
-
-#[derive(Clone, Copy)]
-struct LedgerContext<'a> {
-    source: &'a str,
-    actor_id: i64,
-    related_type: &'a str,
-    related_id: i64,
-    reason: &'a str,
-    metadata: &'a str,
 }
 
 fn row_to_tip(row: &Row<'_>) -> Result<TipTransaction, rusqlite::Error> {
@@ -589,35 +559,6 @@ fn player_balance(
             |row| row.get(0),
         )
         .optional()
-}
-
-fn execute_with_ledger_context<P>(
-    transaction: &Transaction<'_>,
-    context: LedgerContext<'_>,
-    sql: &str,
-    parameters: P,
-) -> Result<usize, rusqlite::Error>
-where
-    P: rusqlite::Params,
-{
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            context.source,
-            context.actor_id,
-            context.related_type,
-            context.related_id.to_string(),
-            context.reason,
-            context.metadata,
-        ],
-    )?;
-    let operation_result = transaction.execute(sql, parameters);
-    let clear_result = transaction.execute("DELETE FROM economy_ledger_context", []);
-    clear_result?;
-    operation_result
 }
 
 #[cfg(test)]

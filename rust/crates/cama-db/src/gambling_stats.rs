@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 use thiserror::Error;
 
@@ -350,7 +351,7 @@ impl GamblingStatsRepository {
             .query_map(
                 params![
                     discord_id,
-                    Self::normalize_guild_id(guild_id),
+                    normalize_guild_id(guild_id),
                     times.start(),
                     times.end()
                 ],
@@ -381,7 +382,7 @@ impl GamblingStatsRepository {
             .query_map(
                 params![
                     discord_id,
-                    Self::normalize_guild_id(guild_id),
+                    normalize_guild_id(guild_id),
                     times.start(),
                     times.end()
                 ],
@@ -406,14 +407,6 @@ impl GamblingStatsRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -428,7 +421,7 @@ impl GamblingStatsRepository {
             return Ok(BTreeMap::new());
         }
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut outcomes = BTreeMap::<i64, Vec<bool>>::new();
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
@@ -512,29 +505,26 @@ impl GamblingStatsPort for GamblingStatsRepository {
              ORDER BY 9,16,1",
         )?;
         let rows = statement
-            .query_map(
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, bool>(5)?,
-                        row.get::<_, Option<i64>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, Option<i64>>(10)?,
-                        row.get::<_, i64>(11)?,
-                        row.get::<_, i64>(12)?,
-                        row.get::<_, i64>(13)?,
-                        row.get::<_, i64>(14)?,
-                        row.get::<_, String>(15)?,
-                    ))
-                },
-            )?
+            .query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, bool>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, i64>(14)?,
+                    row.get::<_, String>(15)?,
+                ))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut taxed_matches = BTreeSet::new();
         rows.into_iter()
@@ -616,7 +606,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         guild_id: Option<i64>,
     ) -> Result<PaperHands, GamblingStatsError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut statement = connection.prepare(
             "SELECT mp.match_id, mp.team_number, b.team_bet_on
              FROM match_participants mp
@@ -669,7 +659,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
             .query_row(
                 "SELECT COALESCE(bankruptcy_count, 0) FROM bankruptcy_state
                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -688,7 +678,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
             .map(|discord_id| (discord_id, 0))
             .collect::<BTreeMap<_, _>>();
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
@@ -716,7 +706,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         connection
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM matches WHERE guild_id = ?1 AND winning_team IS NOT NULL) + (SELECT COUNT(*) FROM deadlock_matches WHERE guild_id=?1 AND status='settled')",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .map_err(Into::into)
@@ -732,7 +722,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
             .query_row(
                 "SELECT lowest_balance_ever FROM players
                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -746,7 +736,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
     ) -> Result<BTreeMap<i64, Option<i64>>, GamblingStatsError> {
         let unique = unique_ids(discord_ids);
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut result = BTreeMap::new();
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
@@ -773,7 +763,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
     ) -> Result<BTreeMap<i64, i64>, GamblingStatsError> {
         let unique = unique_ids(discord_ids);
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut result = BTreeMap::new();
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
@@ -798,7 +788,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         connection
             .query_row(
                 "SELECT COALESCE(SUM(total_loans_taken), 0) FROM loan_state WHERE guild_id = ?1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .map_err(Into::into)
@@ -826,14 +816,14 @@ impl GamblingStatsPort for GamblingStatsRepository {
                     .join(",");
                 (
                     format!("AND b.discord_id IN ({placeholders})"),
-                    std::iter::once(Value::Integer(Self::normalize_guild_id(guild_id)))
+                    std::iter::once(Value::Integer(normalize_guild_id(guild_id)))
                         .chain(chunk.iter().copied().map(Value::Integer))
                         .collect::<Vec<_>>(),
                 )
             } else {
                 (
                     String::new(),
-                    vec![Value::Integer(Self::normalize_guild_id(guild_id))],
+                    vec![Value::Integer(normalize_guild_id(guild_id))],
                 )
             };
             let dota_bets = include_str!("gambling_stats/settled_dota_bets.sql");

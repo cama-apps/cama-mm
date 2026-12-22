@@ -1,6 +1,6 @@
 //! Dig consumables, cave-in odds, artifacts and the authored event and quest catalogue.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use cama_domain::dig_gear::unique_gear;
@@ -1895,12 +1895,15 @@ pub trait LootEntropy {
     }
 }
 
+/// Dice that land on the given values, then on the plainest result.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug, Default)]
 pub struct ScriptedLootEntropy {
-    units: VecDeque<f64>,
-    advances: VecDeque<i64>,
+    units: std::collections::VecDeque<f64>,
+    advances: std::collections::VecDeque<i64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ScriptedLootEntropy {
     #[must_use]
     pub fn new(
@@ -1914,6 +1917,7 @@ impl ScriptedLootEntropy {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl LootEntropy for ScriptedLootEntropy {
     fn unit(&mut self) -> f64 {
         self.units.pop_front().unwrap_or(0.99)

@@ -10,6 +10,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{
     OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
@@ -171,15 +172,6 @@ impl LowPriorityRepository {
         }
     }
 
-    /// Convert Python's nullable guild convention to its persisted sentinel.
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -189,7 +181,7 @@ impl LowPriorityRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<Option<LowPriorityState>, LowPriorityRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         Ok(self
             .connection()?
             .query_row(
@@ -211,7 +203,7 @@ impl LowPriorityRepository {
     ) -> Result<LowPriorityState, LowPriorityRepositoryError> {
         let wins_required = validate_wins_required(input.wins_required)?;
         let start_pending_match_id = validate_pending_match_id(input.start_pending_match_id)?;
-        let guild_id = Self::normalize_guild_id(input.guild_id);
+        let guild_id = normalize_guild_id(input.guild_id);
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -236,7 +228,7 @@ impl LowPriorityRepository {
         removed_by: i64,
         reason: Option<&str>,
     ) -> Result<bool, LowPriorityRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = clear_state(&transaction, discord_id, guild_id, removed_by, reason)?;
@@ -264,7 +256,7 @@ impl LowPriorityRepository {
                AND discord_id IN ({placeholders})"
         );
         let mut parameters = Vec::with_capacity(discord_ids.len() + 1);
-        parameters.push(Value::Integer(Self::normalize_guild_id(guild_id)));
+        parameters.push(Value::Integer(normalize_guild_id(guild_id)));
         parameters.extend(discord_ids.iter().copied().map(Value::Integer));
 
         let connection = self.connection()?;
@@ -285,7 +277,7 @@ impl LowPriorityRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<BTreeSet<i64>, LowPriorityRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT discord_id
@@ -301,7 +293,7 @@ impl LowPriorityRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Vec<LowPriorityState>, LowPriorityRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT discord_id, guild_id, wins_required, wins_remaining,
@@ -330,7 +322,7 @@ impl LowPriorityRepository {
     ) -> Result<LowPriorityAssignment, LowPriorityRepositoryError> {
         let wins_required = validate_wins_required(input.wins_required)?;
         let start_pending_match_id = validate_pending_match_id(input.start_pending_match_id)?;
-        let guild_id = Self::normalize_guild_id(input.guild_id);
+        let guild_id = normalize_guild_id(input.guild_id);
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -394,7 +386,7 @@ impl LowPriorityRepository {
         reason: Option<&str>,
         now: i64,
     ) -> Result<Option<LowPriorityState>, LowPriorityRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(prior) =

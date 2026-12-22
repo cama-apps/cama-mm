@@ -6,6 +6,7 @@
 //! below are read-only contract checks; production Rust performs no DDL.
 
 use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::normalize_guild_id;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -306,14 +307,6 @@ impl ModerationRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -324,14 +317,14 @@ impl ModerationRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<LobbySuspension>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        query_suspension(&connection, discord_id, Self::normalize_guild_id(guild_id))
+        query_suspension(&connection, discord_id, normalize_guild_id(guild_id))
     }
 
     pub fn save_suspension(
         &self,
         request: SaveSuspensionRequest<'_>,
     ) -> Result<SaveSuspensionOutcome, ModerationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = query_suspension(&transaction, request.discord_id, guild_id)?;
@@ -410,7 +403,7 @@ impl ModerationRepository {
         &self,
         request: CloseSuspensionRequest<'_>,
     ) -> Result<CloseSuspensionOutcome, ModerationRepositoryError> {
-        let guild_id = Self::normalize_guild_id(request.guild_id);
+        let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(current) = query_suspension(&transaction, request.discord_id, guild_id)? else {
@@ -469,7 +462,7 @@ impl ModerationRepository {
         active_only: bool,
     ) -> Result<Vec<LobbySuspension>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let sql = if active_only {
             format!(
                 "{SUSPENSION_SELECT} WHERE s.guild_id=?1 AND s.active=1 ORDER BY s.created_at,s.discord_id"
@@ -503,7 +496,7 @@ impl ModerationRepository {
         offset: i64,
     ) -> Result<Vec<ModerationEvent>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let (sql, values): (String, Vec<i64>) = if let Some(discord_id) = discord_id {
             (
                 format!(
@@ -532,7 +525,7 @@ impl ModerationRepository {
         match_id: i64,
     ) -> Result<Vec<ModerationEvent>, ModerationRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut statement = connection.prepare(&format!(
             "{EVENT_SELECT} WHERE guild_id=?1 AND match_id=?2
              AND event_type IN ('complete','lowprio_complete') ORDER BY event_id"
@@ -602,7 +595,7 @@ pub(crate) fn insert_event_row(
     transaction: &Transaction<'_>,
     request: RecordModerationEventRequest<'_>,
 ) -> Result<i64, rusqlite::Error> {
-    let guild_id = ModerationRepository::normalize_guild_id(request.guild_id);
+    let guild_id = normalize_guild_id(request.guild_id);
     transaction.execute(
         "INSERT INTO moderation_events (
              guild_id,discord_id,event_type,source,actor_id,reason,scope,completion,

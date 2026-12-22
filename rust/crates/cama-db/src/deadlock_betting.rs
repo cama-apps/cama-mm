@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -631,13 +632,11 @@ impl DeadlockBettingRepository {
         let collected = i64::try_from((i128::from(funded_pool) - paid).max(0) + withheld)
             .map_err(|_| invalid("Nonprofit proceeds overflow"))?;
         if collected > 0 {
-            tx.execute(
-                "INSERT OR REPLACE INTO economy_ledger_context(id,source,related_type,related_id,reason)
-                 VALUES (1,'deadlock_settlement','deadlock_market',?1,'unpaid pool and wager deductions')",
-                [&current.market_id],
-            )?;
+            LedgerContext::new("deadlock_settlement", "unpaid pool and wager deductions")
+                .related("deadlock_market", &current.market_id)
+                .set(&tx)?;
             cama_db_core::credit_nonprofit(&tx, guild_id, collected)?;
-            tx.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
+            ledger::clear(&tx)?;
         }
         receipt(
             &tx,
@@ -1174,9 +1173,11 @@ fn wallet_delta(
     let next = balance(tx, guild, id)?
         .checked_add(delta)
         .ok_or_else(|| invalid("Wallet overflow"))?;
-    tx.execute("INSERT OR REPLACE INTO economy_ledger_context(id,source,related_type,related_id,reason) VALUES(1,?1,'deadlock_market',?2,?1)",params![source,market])?;
+    LedgerContext::new(source, source)
+        .related("deadlock_market", market)
+        .set(tx)?;
     tx.execute("UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP WHERE guild_id=?2 AND discord_id=?3",params![next,guild,id])?;
-    tx.execute("DELETE FROM economy_ledger_context WHERE id=1", [])?;
+    ledger::clear(tx)?;
     Ok(())
 }
 fn fund_credit(tx: &Transaction<'_>, guild: i64, amount: i64) -> Result<()> {

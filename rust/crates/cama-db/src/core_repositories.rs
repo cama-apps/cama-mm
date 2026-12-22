@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::guild::normalize_guild_id;
 use chrono::{DateTime, NaiveDateTime, Utc};
 
 use cama_db_core::increment_openskill_revision;
@@ -46,19 +48,6 @@ pub enum CoreRepositoryError {
     InvalidInput(String),
     #[error("invalid persisted JSON: {0}")]
     InvalidJson(String),
-}
-
-/// Context copied into Python's trigger-backed economy ledger for a wallet
-/// mutation.  The context row is transaction-local: callers install it only
-/// around the balance update and the repository clears it before commit.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct BalanceLedgerContext {
-    pub source: Option<String>,
-    pub actor_id: Option<i64>,
-    pub related_type: Option<String>,
-    pub related_id: Option<String>,
-    pub reason: Option<String>,
-    pub metadata: Option<String>,
 }
 
 /// A small insertion-ordered mapping matching Python `dict` iteration.
@@ -228,14 +217,6 @@ impl PlayerRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, CoreRepositoryError> {
         Ok(open_runtime_connection(&self.path)?)
     }
@@ -246,7 +227,7 @@ impl PlayerRepository {
                 "player registration requires a positive Discord ID".to_owned(),
             ));
         }
-        let guild_id = Self::normalize_guild_id(player.guild_id);
+        let guild_id = normalize_guild_id(player.guild_id);
         let connection = self.connection()?;
         if connection
             .query_row(
@@ -319,7 +300,7 @@ impl PlayerRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<Player>, CoreRepositoryError> {
         let connection = self.connection()?;
-        query_player_by_id(&connection, discord_id, Self::normalize_guild_id(guild_id))
+        query_player_by_id(&connection, discord_id, normalize_guild_id(guild_id))
     }
 
     pub fn get_by_ids(
@@ -331,7 +312,7 @@ impl PlayerRepository {
             return Ok(Vec::new());
         }
         let unique_ids = unique_i64(discord_ids);
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut players_by_id = HashMap::with_capacity(unique_ids.len());
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
@@ -365,7 +346,7 @@ impl PlayerRepository {
         let sql = format!("{PLAYER_SELECT} WHERE guild_id = ?1 AND discord_id > 0 ORDER BY rowid");
         let mut statement = connection.prepare(&sql)?;
         statement
-            .query_map([Self::normalize_guild_id(guild_id)], player_from_row)?
+            .query_map([normalize_guild_id(guild_id)], player_from_row)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -389,7 +370,7 @@ impl PlayerRepository {
              ORDER BY 1",
         )?;
         statement
-            .query_map([Self::normalize_guild_id(guild_id)], |row| row.get(0))?
+            .query_map([normalize_guild_id(guild_id)], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -403,7 +384,7 @@ impl PlayerRepository {
         Ok(connection
             .query_row(
                 "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |_| Ok(()),
             )
             .optional()?
@@ -419,7 +400,7 @@ impl PlayerRepository {
         guild_id: Option<i64>,
     ) -> Result<(OrderedMap<i64, MatchRatingInput>, i64), CoreRepositoryError> {
         let unique_ids = unique_i64(discord_ids);
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
         let mut found = HashMap::new();
@@ -486,7 +467,7 @@ impl PlayerRepository {
             return Ok(result);
         }
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
             let sql = format!(
                 "SELECT discord_id, COALESCE(jopacoin_balance, 0)
@@ -519,7 +500,7 @@ impl PlayerRepository {
         if unique_ids.is_empty() {
             return Ok(result);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
             let sql = format!(
@@ -559,7 +540,7 @@ impl PlayerRepository {
             });
         }
         let unique_ids = unique_i64(discord_ids);
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut rows_by_id = HashMap::with_capacity(unique_ids.len());
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
@@ -617,7 +598,7 @@ impl PlayerRepository {
             return Ok(result);
         }
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
             let sql = format!(
                 "SELECT discord_id, COALESCE(exclusion_count, 0)
@@ -654,7 +635,7 @@ impl PlayerRepository {
         connection.execute(
             "UPDATE players SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
-            params![amount, discord_id, Self::normalize_guild_id(guild_id)],
+            params![amount, discord_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -667,17 +648,14 @@ impl PlayerRepository {
     ) -> Result<(), CoreRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let context = BalanceLedgerContext {
-            source: Some(source.to_owned()),
-            actor_id: Some(discord_id),
-            related_type: Some("wrong_channel_penalty".to_owned()),
-            ..Default::default()
-        };
-        install_balance_ledger_context(&transaction, &context, Some("wrong channel penalty"))?;
+        LedgerContext::new(source, "wrong channel penalty")
+            .actor(discord_id)
+            .related_type("wrong_channel_penalty")
+            .set(&transaction)?;
         if add_player_balance(&transaction, discord_id, guild_id, -1)? == 1 {
             cama_db_core::credit_nonprofit(&transaction, guild_id, 1)?;
         }
-        clear_balance_ledger_context(&transaction)?;
+        ledger::clear(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -693,7 +671,7 @@ impl PlayerRepository {
         }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let ids = streaks.keys().copied().collect::<Vec<_>>();
         let mut previous = HashMap::new();
         for chunk in ids.chunks(BULK_CHUNK_SIZE) {
@@ -739,7 +717,7 @@ impl PlayerRepository {
             .query_row(
                 "SELECT COALESCE(personal_best_win_streak, 0)
                  FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -751,7 +729,7 @@ impl PlayerRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deadlock_enrolled: bool = transaction.query_row(
@@ -912,12 +890,12 @@ impl PlayerRepository {
         let mut statement = connection.prepare(&sql)?;
         let rows = if min_games > 0 {
             statement.query_map(
-                params![Self::normalize_guild_id(guild_id), limit, offset, min_games],
+                params![normalize_guild_id(guild_id), limit, offset, min_games],
                 player_from_row,
             )?
         } else {
             statement.query_map(
-                params![Self::normalize_guild_id(guild_id), limit, offset],
+                params![normalize_guild_id(guild_id), limit, offset],
                 player_from_row,
             )?
         };
@@ -948,7 +926,7 @@ impl PlayerRepository {
         min_balance: Option<i64>,
         above: bool,
     ) -> Result<Option<Player>, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let user = connection
             .query_row(
@@ -1026,7 +1004,7 @@ impl PlayerRepository {
             .query_row(
                 "SELECT lowest_balance_ever FROM players
                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -1046,7 +1024,7 @@ impl PlayerRepository {
             .query_row(
                 "SELECT last_wheel_spin FROM players
                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
+                params![discord_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()?
@@ -1065,7 +1043,7 @@ impl PlayerRepository {
         now: i64,
         current_window_started_at: i64,
     ) -> Result<WheelSpinClaim, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = transaction
@@ -1108,7 +1086,7 @@ impl PlayerRepository {
         let changed = connection.execute(
             "UPDATE players SET last_wheel_spin = ?1, updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
-            params![timestamp, discord_id, Self::normalize_guild_id(guild_id)],
+            params![timestamp, discord_id, normalize_guild_id(guild_id)],
         )?;
         if changed != 1 {
             return Err(CoreRepositoryError::InvalidInput(format!(
@@ -1130,11 +1108,7 @@ impl PlayerRepository {
             "UPDATE players SET has_wheel_pardon = ?1,
                     updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
-            params![
-                i64::from(active),
-                discord_id,
-                Self::normalize_guild_id(guild_id)
-            ],
+            params![i64::from(active), discord_id, normalize_guild_id(guild_id)],
         )?;
         if changed != 1 {
             return Err(CoreRepositoryError::InvalidInput(format!(
@@ -1150,7 +1124,7 @@ impl PlayerRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<bool, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
@@ -1269,33 +1243,6 @@ fn add_player_balance(
          WHERE discord_id = ?2 AND guild_id = ?3",
         params![amount, discord_id, guild_id],
     )
-}
-
-fn install_balance_ledger_context(
-    transaction: &Transaction<'_>,
-    context: &BalanceLedgerContext,
-    reason_override: Option<&str>,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    transaction.execute(
-        "INSERT INTO economy_ledger_context (
-             id, source, actor_id, related_type, related_id, reason, metadata
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            context.source,
-            context.actor_id,
-            context.related_type,
-            context.related_id,
-            reason_override.or(context.reason.as_deref()),
-            context.metadata,
-        ],
-    )?;
-    Ok(())
-}
-
-fn clear_balance_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
-    transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
 }
 
 fn python_optional_i64(value: ValueRef<'_>) -> Option<i64> {
@@ -2243,7 +2190,7 @@ impl MatchRepository {
              JOIN matches ON matches.match_id=statistics.match_id AND matches.guild_id=statistics.guild_id
               AND matches.valve_match_id=statistics.valve_match_id
              WHERE statistics.match_id=?1 AND statistics.guild_id=?2",
-            params![match_id, Self::normalize_guild_id(guild_id)], |row| row.get(0),
+            params![match_id, normalize_guild_id(guild_id)], |row| row.get(0),
         ).optional().map_err(Into::into)
     }
 
@@ -2255,7 +2202,7 @@ impl MatchRepository {
         self.connection()?
             .query_row(
                 "SELECT enrichment_data FROM matches WHERE match_id=?1 AND guild_id=?2",
-                params![match_id, Self::normalize_guild_id(guild_id)],
+                params![match_id, normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .optional()
@@ -2275,7 +2222,7 @@ impl MatchRepository {
                 "SELECT match_id FROM matches
                   WHERE guild_id = ?1 AND valve_match_id = ?2
                   LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), valve_match_id],
+                params![normalize_guild_id(guild_id), valve_match_id],
                 |row| row.get(0),
             )
             .optional()
@@ -2316,11 +2263,6 @@ impl MatchRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        PlayerRepository::normalize_guild_id(guild_id)
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, CoreRepositoryError> {
         Ok(open_runtime_connection(&self.path)?)
     }
@@ -2341,7 +2283,7 @@ impl MatchRepository {
         if discord_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let placeholders = vec!["?"; discord_ids.len()].join(",");
         let mut statement = connection.prepare(&format!(
@@ -2454,10 +2396,9 @@ impl MatchRepository {
               LIMIT ?2",
         )?;
         let rows = statement
-            .query_map(
-                params![Self::normalize_guild_id(guild_id), limit as i64],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
+            .query_map(params![normalize_guild_id(guild_id), limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2519,7 +2460,7 @@ impl MatchRepository {
         connection.execute(
             "UPDATE matches SET parsed_refresh_attempts = parsed_refresh_attempts + 1
               WHERE match_id = ?1 AND guild_id = ?2",
-            params![match_id, Self::normalize_guild_id(guild_id)],
+            params![match_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -2540,7 +2481,7 @@ impl MatchRepository {
                         SUM(CASE WHEN derived_role IS NOT NULL THEN 1 ELSE 0 END)
                    FROM match_participants
                   WHERE match_id = ?1 AND guild_id = ?2",
-                params![match_id, Self::normalize_guild_id(guild_id)],
+                params![match_id, normalize_guild_id(guild_id)],
                 |row| {
                     Ok(ParsedStatsCoverage {
                         participants: row.get(0)?,
@@ -2566,7 +2507,7 @@ impl MatchRepository {
             .query_row(
                 "SELECT enrichment_source, enrichment_confidence FROM matches
                   WHERE match_id = ?1 AND guild_id = ?2",
-                params![match_id, Self::normalize_guild_id(guild_id)],
+                params![match_id, normalize_guild_id(guild_id)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -2578,7 +2519,7 @@ impl MatchRepository {
         guild_id: Option<i64>,
     ) -> Result<RoleBackfillReport, CoreRepositoryError> {
         const BATCH: usize = 100;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         // Ids only: cheap to hold, and the payloads are fetched per batch.
         let match_ids: Vec<i64> = connection
@@ -2608,7 +2549,7 @@ impl MatchRepository {
         &self,
         guild_id: Option<i64>,
     ) -> Result<RoleCoverage, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let (participants, with_role, with_gold, with_last_hits, enriched_matches) = connection
             .query_row(
@@ -2677,7 +2618,7 @@ impl MatchRepository {
             "UPDATE matches SET bonuses_paid = 1
              WHERE match_id = ?1 AND guild_id = ?2
                AND COALESCE(bonuses_paid, 0) = 0",
-            params![match_id, Self::normalize_guild_id(guild_id)],
+            params![match_id, normalize_guild_id(guild_id)],
         )? == 1)
     }
 
@@ -2690,7 +2631,7 @@ impl MatchRepository {
         connection.execute(
             "UPDATE matches SET bonuses_paid = 0
              WHERE match_id = ?1 AND guild_id = ?2",
-            params![match_id, Self::normalize_guild_id(guild_id)],
+            params![match_id, normalize_guild_id(guild_id)],
         )?;
         Ok(())
     }
@@ -2713,7 +2654,7 @@ impl MatchRepository {
     where
         F: FnOnce(&mut BTreeMap<i64, BTreeMap<String, i64>>),
     {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let raw = transaction
@@ -2754,7 +2695,7 @@ impl MatchRepository {
                         lobby_type, balancing_rating_system, win_reward_jc,
                         jc_changes
                  FROM matches WHERE match_id = ?1 AND guild_id = ?2",
-                params![match_id, Self::normalize_guild_id(guild_id)],
+                params![match_id, normalize_guild_id(guild_id)],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -2831,7 +2772,7 @@ impl MatchRepository {
         ))?;
         statement
             .query_map(
-                params![match_id, Self::normalize_guild_id(guild_id)],
+                params![match_id, normalize_guild_id(guild_id)],
                 participant_from_row,
             )?
             .collect::<Result<Vec<_>, _>>()
@@ -2852,7 +2793,7 @@ impl MatchRepository {
             return Ok(result);
         }
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
             let sql = format!(
                 "{PARTICIPANT_SELECT} WHERE guild_id = ? AND match_id IN ({})",
@@ -2876,7 +2817,7 @@ impl MatchRepository {
         guild_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<PlayerMatch>, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "WITH recent AS (
@@ -2953,7 +2894,7 @@ impl MatchRepository {
         guild_id: Option<i64>,
         limit: i64,
     ) -> Result<Vec<HeroPerformanceStat>, CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT hero_id,
@@ -2995,7 +2936,7 @@ impl MatchRepository {
             return Ok(result);
         }
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         for discord_id in unique_ids {
             let outcomes = query_outcomes(
                 &connection,
@@ -3024,7 +2965,7 @@ impl MatchRepository {
         if unique_ids.is_empty() {
             return Ok(result);
         }
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let sql = format!(
             "WITH target_rows AS (
                 SELECT discord_id, MIN(id) AS cutoff_id
@@ -3090,7 +3031,7 @@ impl MatchRepository {
             .map(|(i, &id)| (id, i))
             .collect();
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         for chunk in unique_ids.chunks(BULK_CHUNK_SIZE) {
             let sql = format!(
                 "SELECT match_id, team_number, os_mu_before, os_sigma_before
@@ -3129,7 +3070,7 @@ impl MatchRepository {
                         match_date, dotabuff_match_id, valve_match_id, notes
                  FROM matches WHERE guild_id = ?1
                  ORDER BY match_date DESC, match_id DESC LIMIT 1",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
@@ -3194,18 +3135,15 @@ impl MatchRepository {
               LIMIT ?2",
         )?;
         statement
-            .query_map(
-                params![Self::normalize_guild_id(guild_id), limit as i64],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Value>(3)?,
-                        row.get::<_, Value>(4)?,
-                    ))
-                },
-            )?
+            .query_map(params![normalize_guild_id(guild_id), limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Value>(3)?,
+                    row.get::<_, Value>(4)?,
+                ))
+            })?
             .map(|row| {
                 let row = row?;
                 Ok(UnenrichedMatch {
@@ -3248,16 +3186,13 @@ impl MatchRepository {
               LIMIT ?2",
         )?;
         statement
-            .query_map(
-                params![Self::normalize_guild_id(guild_id), limit as i64],
-                |row| {
-                    Ok(MatchWithoutFantasyData {
-                        match_id: row.get(0)?,
-                        valve_match_id: row.get(1)?,
-                        match_date: row.get(2)?,
-                    })
-                },
-            )?
+            .query_map(params![normalize_guild_id(guild_id), limit as i64], |row| {
+                Ok(MatchWithoutFantasyData {
+                    match_id: row.get(0)?,
+                    valve_match_id: row.get(1)?,
+                    match_date: row.get(2)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -3272,7 +3207,7 @@ impl MatchRepository {
             .query_row(
                 "SELECT enrichment_data FROM matches
                   WHERE match_id = ?1 AND guild_id = ?2",
-                params![match_id, Self::normalize_guild_id(guild_id)],
+                params![match_id, normalize_guild_id(guild_id)],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()?
@@ -3285,7 +3220,7 @@ impl MatchRepository {
         guild_id: Option<i64>,
     ) -> Result<Vec<LobbyTypeStats>, CoreRepositoryError> {
         let connection = self.connection()?;
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut statement = connection.prepare(
             "WITH swing_stats AS (
                 SELECT COALESCE(m.lobby_type, 'shuffle') AS lobby_type,
@@ -3377,7 +3312,7 @@ impl MatchRepository {
                 params![
                     OPENSKILL_DISPLAY_SCALE,
                     discord_id,
-                    Self::normalize_guild_id(guild_id)
+                    normalize_guild_id(guild_id)
                 ],
                 lobby_stats_from_row,
             )?
@@ -3411,7 +3346,7 @@ impl MatchRepository {
         core: &CoreMatchRecord,
     ) -> Result<i64, CoreRepositoryError> {
         validate_winning_team(core.match_record.winning_team)?;
-        let guild_id = Self::normalize_guild_id(core.match_record.guild_id);
+        let guild_id = normalize_guild_id(core.match_record.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(pending_match_id) = core.pending_match_id {
@@ -3760,7 +3695,7 @@ fn insert_match(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                    COALESCE(?12, CURRENT_TIMESTAMP), ?13, ?14)",
         params![
-            MatchRepository::normalize_guild_id(record.guild_id),
+            normalize_guild_id(record.guild_id),
             encode_i64_array(&record.team1_ids),
             encode_i64_array(&record.team2_ids),
             record.winning_team,
@@ -4273,7 +4208,7 @@ mod tests {
             let connection = self.connection()?;
             insert_rating_history(
                 &connection,
-                Self::normalize_guild_id(guild_id),
+                normalize_guild_id(guild_id),
                 entry,
                 entry.match_id,
                 StreakInsertDefaults::default(),

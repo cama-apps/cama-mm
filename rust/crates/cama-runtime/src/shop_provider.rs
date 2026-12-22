@@ -29,6 +29,7 @@ use cama_db::gambling_stats_repository::{
     GamblingStatsPort, GamblingStatsRepository, GamblingStatsService,
 };
 use cama_db::guild_config_repository::GuildConfigRepository;
+use cama_db::ledger::LedgerContext;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::manashop_rework_repository::{
     ManashopPurchaseEffects, ManashopRepository, ManashopRepositoryError,
@@ -1353,9 +1354,7 @@ impl ShopInteractionHandler {
                     let (total_destroyed, total_absorbed) = hostile_totals(&outcomes);
                     let bounty = pyroclasm_bounty(total_destroyed);
                     if bounty > 0 {
-                        effects.adjust_balance(user_id, guild_id, bounty, Some("manashop"), Some(user_id),
-                            Some("hostile_loss_reward"), Some(&reward_id), Some("manashop pyroclasm bounty"),
-                            Some(&json!({"kind": "pyroclasm", "applied_loss": total_destroyed, "absorbed_amount": total_absorbed})))?;
+                        effects.adjust_balance(user_id, guild_id, bounty, &LedgerContext::new("manashop", "manashop pyroclasm bounty").actor(user_id).related("hostile_loss_reward", &reward_id).metadata(json!({"kind": "pyroclasm", "applied_loss": total_destroyed, "absorbed_amount": total_absorbed}).to_string()))?;
                     }
                     effects.credit_spell_proceeds(guild_id, user_id, &reward_id, total_destroyed - bounty)?;
                     Ok(outcomes)
@@ -1584,12 +1583,13 @@ impl ShopInteractionHandler {
                             user_id,
                             guild_id,
                             reward,
-                            Some("mana_reward"),
-                            Some(user_id),
-                            Some(relation),
-                            Some(&reward_day),
-                            Some(reason),
-                            Some(&json!({"base_reward": base, "adjusted_reward": reward})),
+                            &LedgerContext::new("mana_reward", reason)
+                                .actor(user_id)
+                                .related(relation, reward_day)
+                                .metadata(
+                                    json!({"base_reward": base, "adjusted_reward": reward})
+                                        .to_string(),
+                                ),
                         )?;
                     }
                     Ok(())
@@ -1646,9 +1646,7 @@ impl ShopInteractionHandler {
                     let (total, absorbed) = hostile_totals(&outcomes);
                     let gain = wildfire_harvest(total);
                     if gain > 0 {
-                        effects.adjust_balance(user_id, guild_id, gain, Some("manashop"), Some(user_id),
-                            Some("hostile_loss_reward"), Some(&reward_id), Some("manashop wildfire harvest"),
-                            Some(&json!({"kind": "wildfire", "applied_loss": total, "absorbed_amount": absorbed})))?;
+                        effects.adjust_balance(user_id, guild_id, gain, &LedgerContext::new("manashop", "manashop wildfire harvest").actor(user_id).related("hostile_loss_reward", &reward_id).metadata(json!({"kind": "wildfire", "applied_loss": total, "absorbed_amount": absorbed}).to_string()))?;
                     }
                     effects.credit_spell_proceeds(guild_id, user_id, &reward_id, total - gain)?;
                     Ok(outcomes)

@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -34,14 +35,6 @@ impl VanityTaxRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(value) => value,
-            None => 0,
-        }
-    }
-
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
     }
@@ -51,7 +44,7 @@ impl VanityTaxRepository {
         guild_id: Option<i64>,
     ) -> Result<BTreeSet<i64>, VanityTaxRepositoryError> {
         let connection = self.connection()?;
-        query_enforcements(&connection, Self::normalize_guild_id(guild_id))
+        query_enforcements(&connection, normalize_guild_id(guild_id))
     }
 
     /// Force or clear one enforcement and return the authoritative guild set.
@@ -63,7 +56,7 @@ impl VanityTaxRepository {
         actor_id: i64,
         created_at: i64,
     ) -> Result<BTreeSet<i64>, VanityTaxRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
+        let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if enforced {

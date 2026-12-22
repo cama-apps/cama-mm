@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::guild::normalize_guild_id;
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -44,14 +45,6 @@ impl GoldenWheelRepository {
         }
     }
 
-    #[must_use]
-    pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
-        match guild_id {
-            Some(guild_id) => guild_id,
-            None => 0,
-        }
-    }
-
     /// Return the poorest solvent players in deterministic Python order.
     pub fn get_leaderboard_bottom(
         &self,
@@ -78,7 +71,7 @@ impl GoldenWheelRepository {
               LIMIT ?3",
         )?;
         let rows = statement.query_map(
-            (Self::normalize_guild_id(guild_id), min_balance, sql_limit),
+            (normalize_guild_id(guild_id), min_balance, sql_limit),
             |row| {
                 Ok(GoldenBalanceRow {
                     discord_id: row.get(0)?,
@@ -104,7 +97,7 @@ impl GoldenWheelRepository {
                 "SELECT COALESCE(SUM(jopacoin_balance), 0)
                    FROM players
                   WHERE guild_id = ?1 AND discord_id > 0 AND COALESCE(jopacoin_balance, 0) > 0",
-                [Self::normalize_guild_id(guild_id)],
+                [normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
             .map_err(Into::into)

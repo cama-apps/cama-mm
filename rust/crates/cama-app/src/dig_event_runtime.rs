@@ -21,7 +21,8 @@ use cama_db::dig_event_runtime::{
 use cama_db::dig_tunnel_encounters_repository::{
     DigTunnelEncounterRepository, EncounterCandidateQuery, EncounterVictimStrategy,
 };
-use cama_db::loan_repository::{LedgerContext, LoanRepository};
+use cama_db::ledger::LedgerContext;
+use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::shop_runtime::{HostileDestination, HostileLossRequest, ShopRuntimeRepository};
 use cama_domain::dig_cave_in::{CAVE_IN_BLOCK_LOSS_RANGES, cave_in_band};
@@ -336,11 +337,6 @@ const READING_THE_STONE_DESPERATE_HINTS: [&str; 3] = [
 ];
 
 impl DigEventRuntimeService {
-    #[must_use]
-    pub fn sqlite(path: impl AsRef<Path>) -> Self {
-        Self::sqlite_with_config(path, DigRuntimeConfig::default())
-    }
-
     #[must_use]
     pub fn sqlite_with_config(path: impl AsRef<Path>, config: DigRuntimeConfig) -> Self {
         Self {
@@ -1499,14 +1495,10 @@ impl DigEventRuntimeService {
         let mut modified = amount;
         if effects.plains_tithe_rate > 0.0 {
             let tithe = ((modified as f64 * effects.plains_tithe_rate) as i64).max(1);
-            let context = LedgerContext {
-                source: Some("dig".to_owned()),
-                actor_id: Some(request.discord_id),
-                related_type: Some("plains_tithe".to_owned()),
-                related_id: Some(quest_id.to_owned()),
-                reason: Some("dig plains tithe reserve credit".to_owned()),
-                metadata: Some(json!({"total_jc": amount, "tithe": tithe}).to_string()),
-            };
+            let context = LedgerContext::new("dig", "dig plains tithe reserve credit")
+                .actor(request.discord_id)
+                .related("plains_tithe", quest_id)
+                .metadata(json!({"total_jc": amount, "tithe": tithe}).to_string());
             if LoanRepository::new(&self.path)
                 .add_to_nonprofit_fund(Some(request.guild_id), tithe, Some(&context))
                 .is_ok()

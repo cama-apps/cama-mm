@@ -59,12 +59,10 @@ const PALETTE: &[u8] = &[
 pub enum BigWinSource {
     Match,
     Prediction,
-    Gamba,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BigWinFlavor {
-    BigWin,
     TopDog,
     Underdog,
 }
@@ -87,18 +85,14 @@ impl BigWinScene {
         let source_line = match source {
             BigWinSource::Match => "MATCH SETTLED",
             BigWinSource::Prediction => "MARKET RESOLVED",
-            BigWinSource::Gamba => "TABLE PAYS OUT",
         };
         let (banner, accent) = match flavor {
-            BigWinFlavor::BigWin => ("PAYOUT CONFIRMED", NEON_GREEN),
             BigWinFlavor::TopDog => ("TOP OF THE BOOK", NEON_CYAN),
             BigWinFlavor::Underdog => ("FADE THE PUBLIC", NEON_YELLOW),
         };
-        let kind = match (source, flavor) {
-            (BigWinSource::Match, BigWinFlavor::BigWin) => "bigwin_match",
-            (BigWinSource::Prediction, BigWinFlavor::TopDog) => "bigwin_prediction",
-            (BigWinSource::Gamba, BigWinFlavor::Underdog) => "bigwin_gamba",
-            _ => "bigwin",
+        let kind = match source {
+            BigWinSource::Match => "bigwin",
+            BigWinSource::Prediction => "bigwin_prediction",
         };
         Self {
             source_line,
