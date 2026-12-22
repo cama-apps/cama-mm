@@ -1398,7 +1398,7 @@ async fn calibration_runs_live_sqlite_analytics_and_emits_real_png_bytes() {
     assert!(profile.value.contains("**OpenSkill:**"));
     assert_eq!(
         response.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![ALICE])
+        InteractionAllowedMentions::Users(BTreeSet::from([ALICE]))
     );
     assert!(response.attachments.is_empty());
 }

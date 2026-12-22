@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use futures_util::StreamExt;
 
-use crate::registration::InteractionResponse;
+use crate::registration::{InteractionAllowedMentions, InteractionResponse};
 
 pub type DiscordGuildMemberRenderNames = BTreeMap<u64, String>;
 
@@ -305,17 +305,8 @@ impl cama_app::neon_degen::NeonPlayerNames for GuildCacheNeonNames {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DiscordAllowedMentions {
-    /// Preserve Discord's normal parse policy for deliberately public copy.
-    Default,
-    None,
-    Users(BTreeSet<u64>),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscordMessage {
     pub response: InteractionResponse,
-    pub allowed_mentions: DiscordAllowedMentions,
     pub content_mode: DiscordMessageContentMode,
     /// Suppress push and desktop notifications on creation while retaining
     /// explicitly allowed mentions. Discord may still show a mention badge.
@@ -334,31 +325,31 @@ pub enum DiscordMessageContentMode {
 }
 
 impl DiscordMessage {
+    /// Send with Discord's normal mention parsing, for deliberately public copy.
     #[must_use]
     pub fn default_mentions(response: InteractionResponse) -> Self {
-        Self {
-            response,
-            allowed_mentions: DiscordAllowedMentions::Default,
-            content_mode: DiscordMessageContentMode::Replace,
-            suppress_notifications: false,
-        }
+        Self::with_mentions(response, InteractionAllowedMentions::Default)
     }
 
+    /// Send without pinging anyone.
     #[must_use]
     pub fn silent(response: InteractionResponse) -> Self {
-        Self {
-            response,
-            allowed_mentions: DiscordAllowedMentions::None,
-            content_mode: DiscordMessageContentMode::Replace,
-            suppress_notifications: false,
-        }
+        Self::with_mentions(response, InteractionAllowedMentions::None)
     }
 
+    /// Send pinging only `users`.
     #[must_use]
     pub fn mentioning(response: InteractionResponse, users: BTreeSet<u64>) -> Self {
+        Self::with_mentions(response, InteractionAllowedMentions::Users(users))
+    }
+
+    fn with_mentions(
+        mut response: InteractionResponse,
+        allowed_mentions: InteractionAllowedMentions,
+    ) -> Self {
+        response.allowed_mentions = allowed_mentions;
         Self {
             response,
-            allowed_mentions: DiscordAllowedMentions::Users(users),
             content_mode: DiscordMessageContentMode::Replace,
             suppress_notifications: false,
         }

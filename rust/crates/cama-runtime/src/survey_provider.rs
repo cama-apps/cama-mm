@@ -20,7 +20,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{error, warn};
 
-use crate::discord_transport::{DiscordAllowedMentions, DiscordMessage, DiscordMessageReceipt};
+use crate::discord_transport::{DiscordMessage, DiscordMessageReceipt};
 use crate::gateway::ReconnectPolicy;
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
@@ -1889,12 +1889,7 @@ fn render_message(session: &db::SurveySession) -> Result<DiscordMessage, String>
     if let Some(view) = view {
         response = response.action_rows(response_rows(&view));
     }
-    Ok(DiscordMessage {
-        response,
-        allowed_mentions: DiscordAllowedMentions::None,
-        content_mode: crate::discord_transport::DiscordMessageContentMode::Replace,
-        suppress_notifications: false,
-    })
+    Ok(DiscordMessage::silent(response))
 }
 
 fn response_rows(view: &policy::ResponseView) -> Vec<InteractionActionRow> {

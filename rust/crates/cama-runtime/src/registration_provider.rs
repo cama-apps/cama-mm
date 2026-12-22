@@ -1104,7 +1104,7 @@ impl PlayerRegistrationHandler {
                      2. Run `/player roles` with your Dota positions (1-5).\n\
                      3. React in {lobby_destination} to join an active lobby, or run `/lobby` to start one."
                 ))
-                .with_user_mentions(vec![target_id])).await
+                .with_user_mentions([target_id])).await
     }
 
     fn refer_retry_after(&self, user_id: u64) -> Result<Option<u64>, String> {

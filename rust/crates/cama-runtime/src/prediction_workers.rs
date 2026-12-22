@@ -26,8 +26,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use tracing::{info, warn};
 
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordDestinationStatus, DiscordMessage, DiscordTransport,
-    GuildPlayerNameDirectory, resolve_guild_player_names,
+    DiscordDestinationStatus, DiscordMessage, DiscordTransport, GuildPlayerNameDirectory,
+    resolve_guild_player_names,
 };
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::gamba_guild_source::{GambaDestination, GambaGuildSource};
@@ -967,12 +967,7 @@ fn prediction_digest_message(
             .attachment(attachment),
         None => InteractionResponse::message("").embed(embed),
     };
-    DiscordMessage {
-        response,
-        allowed_mentions: DiscordAllowedMentions::None,
-        content_mode: Default::default(),
-        suppress_notifications: false,
-    }
+    DiscordMessage::silent(response)
 }
 
 fn digest_market_field(market: &PredictionDigestMarket) -> (String, String) {

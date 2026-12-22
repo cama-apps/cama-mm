@@ -40,8 +40,8 @@ use tracing::{debug, warn};
 
 use crate::ApplicationConfig;
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordIdPlayerNameResolver, DiscordMessage, DiscordTransport,
-    GuildPlayerNameDirectory, GuildPlayerNameResolver,
+    DiscordIdPlayerNameResolver, DiscordMessage, DiscordTransport, GuildPlayerNameDirectory,
+    GuildPlayerNameResolver,
 };
 use crate::gamba_guild_source::GambaGuildSource;
 use crate::ids::signed_id;
@@ -846,12 +846,7 @@ impl PredictionInteractionHandler {
                 }
             }
         }
-        Ok(DiscordMessage {
-            response,
-            allowed_mentions: DiscordAllowedMentions::None,
-            content_mode: Default::default(),
-            suppress_notifications: false,
-        })
+        Ok(DiscordMessage::silent(response))
     }
 
     /// One player's readable name for announcements.
@@ -1950,8 +1945,8 @@ impl PredictionInteractionHandler {
         chart: Option<InteractionAttachment>,
         mentions: BTreeSet<u64>,
     ) -> Result<(), String> {
-        let mut response = InteractionResponse::message(content)
-            .with_user_mentions(mentions.iter().copied().collect());
+        let mut response =
+            InteractionResponse::message(content).with_user_mentions(mentions.iter().copied());
         if let Some(chart) = chart {
             response = response.attachment(chart);
             if responder.followup(response).await.is_ok() {
@@ -1961,8 +1956,7 @@ impl PredictionInteractionHandler {
         }
         followup(
             responder,
-            InteractionResponse::message(content)
-                .with_user_mentions(mentions.into_iter().collect()),
+            InteractionResponse::message(content).with_user_mentions(mentions),
         )
         .await
     }
@@ -2547,7 +2541,7 @@ fn configured_levels(
 /// An admin action names the admin and keeps the admin's deliberate ping.
 fn admin_announcement(text: &str, admin_id: i64) -> InteractionResponse {
     let admin = u64::try_from(admin_id).unwrap_or_default();
-    InteractionResponse::message(format!("{text} <@{admin}>")).with_user_mentions(vec![admin])
+    InteractionResponse::message(format!("{text} <@{admin}>")).with_user_mentions([admin])
 }
 
 fn cancellation_announcement(cancellation: &Cancellation, actor_name: &str) -> String {

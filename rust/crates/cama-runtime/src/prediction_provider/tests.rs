@@ -15,7 +15,9 @@ use crate::discord_transport::{
 };
 use crate::gamba_guild_source::GambaDestination;
 use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
-use crate::registration::{InteractionResponseError, InteractionValue, Registry};
+use crate::registration::{
+    InteractionAllowedMentions, InteractionResponseError, InteractionValue, Registry,
+};
 
 const GUILD: i64 = 42;
 const GAMBA_CHANNEL: i64 = 420;
@@ -810,8 +812,8 @@ async fn create_persists_only_real_surface_ids_and_installs_exact_persistent_but
     // The creator and the player the question names keep their pings on a
     // trailing mention line; the readable text above it shows names.
     assert_eq!(
-        announcement.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([ADMIN as u64, TRADER as u64]))
+        announcement.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([ADMIN as u64, TRADER as u64]))
     );
     let (text, pings) = announcement
         .response
@@ -827,8 +829,8 @@ async fn create_persists_only_real_surface_ids_and_installs_exact_persistent_but
     assert!(announcement.response.embeds.is_empty());
     assert_eq!(thread_name, "Market #1: Will @Trader win this market?");
     assert_eq!(
-        market_message.allowed_mentions,
-        DiscordAllowedMentions::None
+        market_message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     assert_eq!(
         market_message.response.embeds[0].description.as_deref(),
@@ -1724,7 +1726,7 @@ async fn remaining_live_subcommands_and_position_button_preserve_python_visibili
     assert!(set_fair.followups[0].content.ends_with(" <@99>"));
     assert_eq!(
         set_fair.followups[0].allowed_mentions,
-        crate::registration::InteractionAllowedMentions::Users(vec![ADMIN as u64])
+        crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([ADMIN as u64]))
     );
 
     let force = Arc::new(CapturingResponder::default());
@@ -2039,7 +2041,7 @@ async fn market_announcements_name_admins_and_ping_participants_beside_their_nam
     );
     assert_eq!(
         settlement.allowed_mentions,
-        crate::registration::InteractionAllowedMentions::Users(vec![TRADER as u64])
+        crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([TRADER as u64]))
     );
 
     let rolled_back = run("rollback", vec![integer("prediction_id", prediction_id)]).await;
@@ -2070,7 +2072,7 @@ async fn market_announcements_name_admins_and_ping_participants_beside_their_nam
         }));
         assert_eq!(
             announcement.allowed_mentions,
-            crate::registration::InteractionAllowedMentions::Users(vec![ADMIN as u64])
+            crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([ADMIN as u64]))
         );
     }
 }

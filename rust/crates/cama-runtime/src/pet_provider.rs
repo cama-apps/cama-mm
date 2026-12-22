@@ -1526,7 +1526,7 @@ impl PetInteractionHandler {
             response = response.attachment(attachment);
         }
         response.components = challenge_components(brawl_id);
-        response = response.with_user_mentions(vec![u64::try_from(target.0).unwrap_or_default()]);
+        response = response.with_user_mentions([u64::try_from(target.0).unwrap_or_default()]);
         let receipt = match responder.followup_with_receipt(response).await {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -3428,8 +3428,7 @@ fn outbound_response(
             message
                 .allowed_user_mentions
                 .iter()
-                .filter_map(|id| u64::try_from(*id).ok())
-                .collect(),
+                .filter_map(|id| u64::try_from(*id).ok()),
         );
     }
     if let Some(view) = &message.view {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::registration::InteractionAllowedMentions;
 use crate::{
     discord_transport::{
         DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt, DiscordMessageSnapshot,
@@ -288,8 +289,8 @@ impl DiscordTransport for FakeDiscord {
                 .filter_map(|id| id.parse::<u64>().ok())
                 .collect::<BTreeSet<_>>();
             assert_eq!(
-                message.allowed_mentions,
-                crate::discord_transport::DiscordAllowedMentions::Users(mentioned.clone())
+                message.response.allowed_mentions,
+                InteractionAllowedMentions::Users(mentioned.clone())
             );
             assert!(message.suppress_notifications);
             self.join_attempts.lock().unwrap().push((

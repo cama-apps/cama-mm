@@ -1333,9 +1333,15 @@ async fn sixth_profile_command_is_rejected_privately_before_defer() {
     assert_eq!(captured.followups.len(), 5);
     assert_eq!(captured.immediate.len(), 1);
     assert!(captured.immediate[0].ephemeral);
-    assert_eq!(
-        captured.immediate[0].content,
-        "⏳ Please wait 30s before using `/profile` again."
+    // The first five commands take a moment, so the wait may be under 30 seconds.
+    let notice = &captured.immediate[0].content;
+    let seconds = notice
+        .strip_prefix("⏳ Please wait ")
+        .and_then(|rest| rest.strip_suffix("s before using `/profile` again."))
+        .and_then(|seconds| seconds.parse::<u64>().ok());
+    assert!(
+        seconds.is_some_and(|seconds| (1..=30).contains(&seconds)),
+        "{notice}"
     );
 }
 
@@ -1356,7 +1362,19 @@ async fn profile_view_expires_deletes_message_and_rejects_late_buttons() {
         .handle(command_request(100, Vec::new()), responder.clone())
         .await
         .expect("profile command");
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while responder
+            .captured
+            .lock()
+            .expect("captures")
+            .deleted
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the expired view is deleted");
     registry
         .component_handler("profile:1:overview")
         .expect("profile component handler")

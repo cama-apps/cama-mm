@@ -1,3 +1,4 @@
+use crate::registration::InteractionAllowedMentions;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +7,6 @@ use cama_app::neon_degen::{GifAsset, NeonConfig, NeonDegenService, NeonResult, a
 
 use super::test_desk::{neon_chances, queue_neon_rolls};
 use super::{LINE_LIFETIME, NeonDesk};
-use crate::discord_transport::DiscordAllowedMentions;
 use crate::test_support::{FastTestDatabase, RecordingDiscord, ScriptedAi, fast_database};
 
 const CHANNEL: u64 = 9;
@@ -88,7 +88,10 @@ async fn lines_carry_their_animation_and_ping_nobody() {
         panic!("one line was posted: {sent:?}");
     };
     assert_eq!(*channel, CHANNEL);
-    assert_eq!(message.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        message.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     assert_eq!(message.response.content, ansi_block("[LEDGER] +500 JC"));
     assert_eq!(message.response.attachments.len(), 1);
     assert_eq!(

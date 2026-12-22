@@ -3564,7 +3564,7 @@ impl BettingInteractionHandler {
                             "{prefix}{user_display_name} tipped {amount} {JOPACOIN_EMOTE} to {target_name}! <@{target}> \
                              ({fee} {JOPACOIN_EMOTE} fee to Jopacoin Reserve){suffix}"
                         ))
-                        .with_user_mentions(vec![recipient])).await;
+                        .with_user_mentions([recipient])).await;
                 if response.is_ok() {
                     self.neon
                         .fire(channel_id, guild_id, Some(user_id), move |neon| {
@@ -3637,7 +3637,7 @@ impl BettingInteractionHandler {
                         "{} paid {} {} toward {}'s debt! <@{target}>",
                         names[&user_id], payment.amount_paid, JOPACOIN_EMOTE, names[&target]
                     ))
-                    .with_user_mentions(vec![debtor]),
+                    .with_user_mentions([debtor]),
                 )
                 .await
             }
@@ -6283,7 +6283,7 @@ fn golden_wheel_announcement(
                 ))
                 .color(0xffd700),
         )
-        .with_user_mentions(mention_ids.into_iter().collect())
+        .with_user_mentions(mention_ids)
 }
 
 fn spin_result_with_attachment(

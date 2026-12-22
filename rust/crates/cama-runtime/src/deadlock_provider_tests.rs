@@ -1,7 +1,7 @@
 use super::*;
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordChannelName, DiscordEmoji, DiscordGuildMemberSnapshot,
-    DiscordMessageReceipt, DiscordMessageSnapshot,
+    DiscordChannelName, DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt,
+    DiscordMessageSnapshot,
 };
 use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use std::sync::{
@@ -1235,7 +1235,8 @@ async fn ambiguous_publication_recovers_without_duplicate_match_messages_or_wage
             .lock()
             .unwrap()
             .iter()
-            .all(|(_, message)| message.allowed_mentions == DiscordAllowedMentions::None)
+            .all(|(_, message)| message.response.allowed_mentions
+                == InteractionAllowedMentions::None)
     );
     let connection = cama_db::open_runtime_connection(f.file.path()).unwrap();
     assert_eq!(

@@ -1,3 +1,4 @@
+use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -791,8 +792,8 @@ async fn refresh_trade_summary_is_live_and_not_acknowledged_when_thread_send_fai
     assert_eq!(pings, "<@77>");
     assert!(!text.contains("<@"), "{text}");
     assert_eq!(
-        summary.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([77]))
+        summary.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([77]))
     );
     assert_eq!(fixture.pending_refreshes(), 2);
 }
@@ -886,7 +887,10 @@ async fn digest_resolves_question_players_without_exposing_unknown_ids() {
         value.contains("@Server Nick @Unknown player team make playoffs"),
         "{value}"
     );
-    assert_eq!(sends[0].1.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        sends[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
 }
 
 #[tokio::test]

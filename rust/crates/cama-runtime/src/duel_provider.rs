@@ -542,7 +542,7 @@ impl DuelInteractionHandler {
         let flavor = self.flavor.generate(FlavorEvent::Issued, &challenge).await;
         let names = self.challenge_names(&challenge).await;
         let response = InteractionResponse::message(format!("<@{recipient_id}>"))
-            .with_user_mentions(vec![unsigned_id(recipient_id, "recipient")?])
+            .with_user_mentions([unsigned_id(recipient_id, "recipient")?])
             .embed(challenge_embed(&challenge, &flavor, &names));
         let receipt = match responder.followup_with_receipt(response).await {
             Ok(Some(receipt)) => receipt,

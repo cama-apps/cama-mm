@@ -31,7 +31,7 @@ use cama_domain::clock::{SharedClock, SystemClock};
 use cama_domain::guild_config::GuildConfigStore;
 use tracing::{debug, error, warn};
 
-use crate::discord_transport::{DiscordAllowedMentions, DiscordMessage, GuildPlayerNameDirectory};
+use crate::discord_transport::{DiscordMessage, GuildPlayerNameDirectory};
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::registration::InteractionResponse;
 use crate::{BackgroundWorker, BackgroundWorkerSpec, SerenityDiscordTransport, WorkerContext};
@@ -769,21 +769,11 @@ fn lifecycle_message(result: &DuelDueResult, flavor: &str) -> DiscordMessage {
             )
         }
     };
-    let response = if mentioned_users.is_empty() {
-        InteractionResponse::message(content).without_mentions()
-    } else {
-        InteractionResponse::message(content)
-            .with_user_mentions(mentioned_users.iter().copied().collect())
-    };
+    let response = InteractionResponse::message(content);
     if mentioned_users.is_empty() {
         DiscordMessage::silent(response)
     } else {
-        DiscordMessage {
-            response,
-            allowed_mentions: DiscordAllowedMentions::Users(mentioned_users),
-            content_mode: crate::discord_transport::DiscordMessageContentMode::Replace,
-            suppress_notifications: false,
-        }
+        DiscordMessage::mentioning(response, mentioned_users)
     }
 }
 

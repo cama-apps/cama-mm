@@ -341,8 +341,8 @@ impl InteractionResponse {
 
     /// Permit mentions only for the explicitly supplied Discord users.
     #[must_use]
-    pub fn with_user_mentions(mut self, user_ids: Vec<u64>) -> Self {
-        self.allowed_mentions = InteractionAllowedMentions::Users(user_ids);
+    pub fn with_user_mentions(mut self, user_ids: impl IntoIterator<Item = u64>) -> Self {
+        self.allowed_mentions = InteractionAllowedMentions::Users(user_ids.into_iter().collect());
         self
     }
 
@@ -384,7 +384,7 @@ pub enum InteractionAllowedMentions {
     #[default]
     Default,
     None,
-    Users(Vec<u64>),
+    Users(BTreeSet<u64>),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

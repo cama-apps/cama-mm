@@ -21,9 +21,7 @@ mod hosted_tests;
 #[path = "recap_tests.rs"]
 mod recap_tests;
 
-use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordIdPlayerNameResolver, GuildPlayerNameDirectory,
-};
+use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameDirectory};
 use crate::push_notification_provider::{PushNotificationRegistrationProvider, PushPublisher};
 use crate::registration::{InteractionAllowedMentions, InteractionResponseError, InteractionValue};
 use cama_db::push_notifications::PushNotificationRepository;
@@ -2303,8 +2301,10 @@ async fn final_warning_uses_scoped_underdog_mentions_and_thread_reply_parent() {
     assert_eq!(replies.len(), 1);
     assert_eq!((replies[0].0, replies[0].1), (77_003, 77_004));
     assert_eq!(
-        replies[0].2.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([81_100_u64, 81_101, 81_102, 81_103, 81_104]))
+        replies[0].2.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([
+            81_100_u64, 81_101, 81_102, 81_103, 81_104
+        ]))
     );
     assert!(replies[0].2.response.content.contains("REMINDER FLAVOR"));
     assert!(replies[0].2.response.content.contains("<@81100>"));
@@ -7956,12 +7956,15 @@ async fn test_lobby_channel_shuffle_message_pings_the_match_players() {
     let lobby = shuffle_message(100);
     assert_eq!(lobby.response.content, expected_mentions);
     assert_eq!(
-        lobby.allowed_mentions,
-        DiscordAllowedMentions::Users(expected_ids)
+        lobby.response.allowed_mentions,
+        InteractionAllowedMentions::Users(expected_ids)
     );
     let command = shuffle_message(200);
     assert_eq!(command.response.content, "");
-    assert_eq!(command.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        command.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     abort_betting_tasks(&fixture, pending_match_id);
 }
 
@@ -8146,7 +8149,7 @@ async fn test_abort_pings_everyone_from_the_shuffled_lobby() {
     );
     assert_eq!(
         responses[0].allowed_mentions,
-        InteractionAllowedMentions::Users(vec![10, 20, 30, 40, 50, 60])
+        InteractionAllowedMentions::Users(BTreeSet::from([10, 20, 30, 40, 50, 60]))
     );
     assert!(!responses[0].ephemeral);
 }
@@ -8833,8 +8836,8 @@ async fn assert_thread_rename_overlaps_ordered_posts_and_lock_waits_for_both() {
         "<@10> <@20>\nPlayers, take your starting positions"
     );
     assert_eq!(
-        ping_message.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::Users(BTreeSet::from([10, 20]))
+        ping_message.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([10, 20]))
     );
     let persisted = PendingMatchRepository::new(fixture.database.path())
         .pending_match(GUILD, pending.pending_match_id)
@@ -8887,7 +8890,7 @@ async fn test_abort_announcement_filters_fake_negative_player_ids() {
     assert!(!responses[0].content.contains("<@-"));
     assert_eq!(
         responses[0].allowed_mentions,
-        InteractionAllowedMentions::Users(vec![1, 2, 3, 4])
+        InteractionAllowedMentions::Users(BTreeSet::from([1, 2, 3, 4]))
     );
 }
 
@@ -9081,11 +9084,7 @@ async fn discovered_recorded_match_is_published_once_to_the_persisted_origin_cha
     let sent = discord.sent.lock().expect("publication capture");
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, 77_001);
-    assert_eq!(sent[0].1.response, response);
-    assert_eq!(
-        sent[0].1.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::None
-    );
+    assert_eq!(sent[0].1, DiscordMessage::silent(response));
 }
 
 #[tokio::test]
@@ -10416,7 +10415,10 @@ async fn post_game_message_is_posted_once_in_the_main_channel_without_pings() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, 77_001, "main channel, not the match thread");
     assert_eq!(sent[0].1.response.content, "Player5 threw. Rematch.");
-    assert_eq!(sent[0].1.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        sent[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     let requests = ai.requests();
     assert_eq!(requests.len(), 1);
     let prompt = &requests[0].messages[1].content;
@@ -10462,7 +10464,10 @@ async fn post_game_message_falls_back_to_a_prewritten_line() {
         !line.is_empty() && !line.contains('{') && !line.contains("<@"),
         "{line}"
     );
-    assert_eq!(sent[0].1.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        sent[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
 }
 
 #[tokio::test]

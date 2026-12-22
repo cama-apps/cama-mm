@@ -7,10 +7,10 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt,
-    DiscordMessageSnapshot, DiscordPresence,
+    DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt, DiscordMessageSnapshot,
+    DiscordPresence,
 };
-use crate::registration::{InteractionResponseError, Registry};
+use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
 
 use super::*;
 use crate::test_support::initialize_test_database as initialize_or_migrate;
@@ -2224,8 +2224,8 @@ async fn test_lowprio_add_dms_the_player_after_acknowledging_with_the_reason_onl
         "the notice must name the guild it is about and a command that answers it"
     );
     assert_eq!(
-        message.allowed_mentions,
-        DiscordAllowedMentions::None,
+        message.response.allowed_mentions,
+        InteractionAllowedMentions::None,
         "a moderation notice must never ping anybody"
     );
     // The reason is the player's to see; the admin who issued it is not.

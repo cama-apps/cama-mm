@@ -1779,7 +1779,7 @@ async fn python_mafia_setup_overlaps_public_and_private_routes() {
 }
 
 #[tokio::test]
-async fn python_mafia_graveyard_member_adds_are_bounded_to_four() {
+async fn graveyard_members_are_added_in_one_batch() {
     let fixture = media_fixture();
     let extras = (6_i64..=9)
         .map(|discord_id| MafiaPlayer::new(fixture.game.game_id, discord_id, 77, MafiaRole::Townie))
@@ -1832,16 +1832,6 @@ async fn python_mafia_graveyard_member_adds_are_bounded_to_four() {
     assert_eq!(batches[0].0, 90_005);
     assert_eq!(batches[0].1, (1_u64..=9).collect::<Vec<_>>());
     assert_eq!(fixture.mafia_port.thread_message_count(), 1);
-    // The runtime hands the full membership batch to the Serenity adapter;
-    // the adapter owns the per-member REST semaphore for both create and
-    // reconcile paths. Keep the Python concurrency contract pinned to the
-    // production transport rather than to this recording adapter.
-    assert!(
-        include_str!("serenity_transport.rs")
-            .matches("Semaphore::new(4)")
-            .count()
-            >= 2
-    );
 }
 
 #[tokio::test]

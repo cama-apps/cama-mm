@@ -978,8 +978,7 @@ impl MafiaInteractionHandler {
                 missing
                     .iter()
                     .take(25)
-                    .filter_map(|id| u64::try_from(*id).ok())
-                    .collect(),
+                    .filter_map(|id| u64::try_from(*id).ok()),
             ),
         )
         .await
@@ -1684,7 +1683,7 @@ impl MafiaInteractionHandler {
                 .collect::<BTreeSet<_>>();
             let response = InteractionResponse::message("")
                 .embed(embed)
-                .with_user_mentions(ids.iter().copied().collect());
+                .with_user_mentions(ids.iter().copied());
             let receipt = self
                 .discord
                 .send_message(public_channel, DiscordMessage::mentioning(response, ids))
@@ -1893,7 +1892,7 @@ impl MafiaInteractionHandler {
             .collect::<BTreeSet<_>>();
         let response = InteractionResponse::message("")
             .embed(embed)
-            .with_user_mentions(mention_ids.iter().copied().collect());
+            .with_user_mentions(mention_ids.iter().copied());
         let channel_id = self.public_channel_id(game.guild_id).await?;
         if let Some(message_id) = game.standings_message_id
             && self
@@ -1991,7 +1990,7 @@ impl MafiaInteractionHandler {
         let content = with_ping_line(&description, &living_mentions, summary.revived_id);
         let public_channel = self.public_channel_id(current_game.guild_id).await?;
         let response = InteractionResponse::message(content)
-            .with_user_mentions(living_mentions.iter().copied().collect());
+            .with_user_mentions(living_mentions.iter().copied());
         let response = response.embed(
             InteractionEmbed::titled(format!(
                 "☀️ Day {} dawns — Cama Mafia #{}",
@@ -2222,7 +2221,7 @@ impl MafiaInteractionHandler {
                 .flat_map(|(actor, target)| [*actor, *target]),
         );
         let response = InteractionResponse::message(content)
-            .with_user_mentions(living_mentions.iter().copied().collect())
+            .with_user_mentions(living_mentions.iter().copied())
             .embed(
                 InteractionEmbed::titled(format!(
                     "🌙 Night {} falls — Cama Mafia #{}",
@@ -2412,7 +2411,7 @@ impl MafiaInteractionHandler {
                 .chain(summary.vote_breakdown.keys().copied()),
         );
         let response = InteractionResponse::message(content)
-            .with_user_mentions(winning_mentions.iter().copied().collect())
+            .with_user_mentions(winning_mentions.iter().copied())
             .embed(
                 InteractionEmbed::titled(format!(
                     "🏁 Cama Mafia #{} — {} wins",
@@ -2607,8 +2606,7 @@ impl MafiaInteractionHandler {
             missing
                 .iter()
                 .take(25)
-                .filter_map(|id| u64::try_from(*id).ok())
-                .collect(),
+                .filter_map(|id| u64::try_from(*id).ok()),
         );
         if self
             .discord

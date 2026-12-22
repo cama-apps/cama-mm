@@ -15,7 +15,7 @@ use rusqlite::{Connection, params};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, watch};
 
-use crate::discord_transport::DiscordAllowedMentions;
+use crate::registration::InteractionAllowedMentions;
 use crate::pet_death_delivery::DirectDeathDeliveryGuard;
 
 use super::*;
@@ -472,7 +472,7 @@ async fn stale_brawls_precede_hatch_delivery_and_authored_bytes_are_sent() {
     );
     assert!(descriptions.iter().all(|text| !text.contains("<@")));
     assert!(messages.iter().all(|(_, message)| {
-        message.allowed_mentions == DiscordAllowedMentions::Default
+        message.response.allowed_mentions == InteractionAllowedMentions::Default
             && message.response.attachments.len() == 1
             && message.response.attachments[0].bytes == authored
             && message.response.embeds[0]

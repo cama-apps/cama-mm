@@ -1149,10 +1149,10 @@ impl CalibrationDataSources {
         embed = embed
             .field("📋 Record", record, true)
             .footer("Rating delta shown per game | RD decrease = more stable rating");
-        let mut response = InteractionResponse::message("").embed(embed).ephemeral();
-        response.allowed_mentions =
-            InteractionAllowedMentions::Users(vec![u64::try_from(user_id).unwrap_or_default()]);
-        Ok(response)
+        Ok(InteractionResponse::message("")
+            .embed(embed)
+            .ephemeral()
+            .with_user_mentions(u64::try_from(user_id)))
     }
 
     fn player_history(

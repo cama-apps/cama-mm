@@ -1710,8 +1710,8 @@ async fn persistent_autonotify_restarts_and_combines_clipboard_rally_mentions() 
         "<@501> <@500>"
     );
     assert_eq!(
-        state.channel_messages[0].1.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::Users(BTreeSet::from([500, 501]))
+        state.channel_messages[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([500, 501]))
     );
     assert_eq!(
         state.channel_messages[0].1.response.embeds[0]
@@ -2000,7 +2000,7 @@ async fn lobby_neon_routes_explicit_join_to_mm_and_spectators_to_gamba() {
             .contains("Spectator")
     );
     assert!(state.channel_messages.iter().all(|(_, message)| {
-        message.allowed_mentions == crate::discord_transport::DiscordAllowedMentions::None
+        message.response.allowed_mentions == InteractionAllowedMentions::None
     }));
 }
 
@@ -2750,8 +2750,8 @@ async fn rally_gains_a_plea_before_the_first_game_of_the_day() {
         "the subscriber mentions stay as sent"
     );
     assert_eq!(
-        edit.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::None
+        edit.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     assert!(
         edit.response.embeds[0]
@@ -2815,8 +2815,8 @@ async fn jv_rally_pings_eligible_subscribers_and_posts_a_jv_plea() {
     );
     let state = discord.state.lock().expect("Discord state");
     assert_eq!(
-        state.channel_messages[0].1.allowed_mentions,
-        crate::discord_transport::DiscordAllowedMentions::Users(BTreeSet::from([21]))
+        state.channel_messages[0].1.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([21]))
     );
 }
 

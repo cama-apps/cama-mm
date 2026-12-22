@@ -4,8 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordGuildMemberSnapshot, DiscordMessageReceipt,
-    DiscordMessageSnapshot, DiscordUserSnapshot,
+    DiscordGuildMemberSnapshot, DiscordMessageReceipt, DiscordMessageSnapshot, DiscordUserSnapshot,
 };
 use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 use crate::push_notification_provider::{PushNotificationRegistrationProvider, PushPublisher};
@@ -1109,7 +1108,10 @@ async fn slash_join_posts_the_same_thread_line_as_a_button_join() {
     assert_eq!(sent.len(), messages_before_join + 1);
     let join_message = &sent[messages_before_join].message;
     assert_eq!(join_message.response.content, "✅ Joiner joined. <@20>");
-    assert_eq!(join_message.allowed_mentions, DiscordAllowedMentions::None);
+    assert_eq!(
+        join_message.response.allowed_mentions,
+        InteractionAllowedMentions::None
+    );
     assert!(
         transport
             .state
@@ -1166,8 +1168,8 @@ async fn join_during_an_archived_thread_spell_still_subscribes_the_joiner() {
         "the joiner's announcement must reach the archived thread exactly once"
     );
     assert_eq!(
-        join_lines[0].message.allowed_mentions,
-        DiscordAllowedMentions::None
+        join_lines[0].message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     let state = transport.state.lock().expect("transport state");
     assert!(
@@ -1479,13 +1481,13 @@ async fn join_button_routes_are_kind_scoped_dual_seat_persistent_and_mention_saf
     );
     for sent in transport.sent_messages() {
         if sent.message.response.content.contains("<@") {
-            match sent.message.allowed_mentions {
-                DiscordAllowedMentions::Users(ref users) => {
+            match sent.message.response.allowed_mentions {
+                InteractionAllowedMentions::Users(ref users) => {
                     assert!(!users.is_empty());
                     assert!(users.iter().all(|user_id| [10, 20].contains(user_id)));
                 }
-                DiscordAllowedMentions::None => {}
-                DiscordAllowedMentions::Default => {
+                InteractionAllowedMentions::None => {}
+                InteractionAllowedMentions::Default => {
                     panic!(
                         "message containing a user tag must carry an explicit user allowlist or suppress mentions entirely"
                     );
@@ -1551,7 +1553,8 @@ async fn raw_jopacoin_subscribes_the_thread_then_invokes_the_shared_neon_observe
     assert!(sent.iter().any(|sent| {
         sent.message.response.content
             == format!("{JOPACOIN_EMOTE} Fetched Spectator is here for the gamba! <@20>")
-            && sent.message.allowed_mentions == DiscordAllowedMentions::Users(BTreeSet::from([20]))
+            && sent.message.response.allowed_mentions
+                == InteractionAllowedMentions::Users(BTreeSet::from([20]))
     }));
 
     provider
@@ -2337,14 +2340,14 @@ async fn live_readycheck_reaches_quorum_once_with_explicit_user_allowlists() {
         sent.iter().any(|sent| {
             sent.channel_id == 9
                 && sent.message.response.content == announcement
-                && sent.message.allowed_mentions
-                    == DiscordAllowedMentions::Users(BTreeSet::from([10, 20]))
+                && sent.message.response.allowed_mentions
+                    == InteractionAllowedMentions::Users(BTreeSet::from([10, 20]))
         }),
         "the quorum announcement pings the confirmed players"
     );
     assert!(sent.iter().filter(|sent| sent.message.response.content.contains("<@")).all(
-        |sent| matches!(sent.message.allowed_mentions, DiscordAllowedMentions::Users(ref users) if !users.is_empty())
-            || sent.message.allowed_mentions == DiscordAllowedMentions::None
+        |sent| matches!(sent.message.response.allowed_mentions, InteractionAllowedMentions::Users(ref users) if !users.is_empty())
+            || sent.message.response.allowed_mentions == InteractionAllowedMentions::None
     ));
 }
 
@@ -2614,8 +2617,8 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
         "🧹 Removed (didn't confirm the last ready check): Away One (<@20>) Away Two (<@30>) — rejoin All You Can Feed with `/join`."
     );
     assert_eq!(
-        notice.message.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([20, 30]))
+        notice.message.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([20, 30]))
     );
     assert_eq!(
         provider
@@ -2757,8 +2760,8 @@ async fn halfway_readycheck_reminder_pings_outstanding_members_once_in_the_origi
         "{content}"
     );
     assert_eq!(
-        reminder.message.allowed_mentions,
-        DiscordAllowedMentions::Users(BTreeSet::from([20]))
+        reminder.message.response.allowed_mentions,
+        InteractionAllowedMentions::Users(BTreeSet::from([20]))
     );
     let key = format!(
         "readycheck-reminder:{}:{}",
@@ -4068,7 +4071,8 @@ async fn successful_bell_shortcut_advertises_in_the_persisted_origin_channel() {
                 .response
                 .content
                 .contains("[React in the lobby thread]")
-            && sent.message.allowed_mentions == DiscordAllowedMentions::Users(BTreeSet::from([10]))
+            && sent.message.response.allowed_mentions
+                == InteractionAllowedMentions::Users(BTreeSet::from([10]))
     }));
     assert!(
         push_publisher.wait_for_title("⚔️ Readycheck!").await,
@@ -5182,8 +5186,8 @@ fn assert_silent_thread_update(
         .collect();
     assert_eq!(updates.len(), 1, "keep one thread update for the action");
     assert_eq!(
-        updates[0].message.allowed_mentions,
-        DiscordAllowedMentions::None
+        updates[0].message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
     let message_id = to_u64(lobby.message_ids.message_id.unwrap().0).unwrap();
     assert!(
@@ -5303,8 +5307,8 @@ async fn test_lobby_message_carries_join_and_leave_buttons() {
             .all(|button| !button.disabled)
     );
     assert_eq!(
-        thread_message.allowed_mentions,
-        DiscordAllowedMentions::None
+        thread_message.response.allowed_mentions,
+        InteractionAllowedMentions::None
     );
 }
 

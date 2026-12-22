@@ -2313,7 +2313,7 @@ fn golden_wheel_announcement_matches_public_python_copy_and_mentions_top_players
     assert!(!announcement.ephemeral);
     assert_eq!(
         announcement.allowed_mentions,
-        crate::registration::InteractionAllowedMentions::Users(vec![7, 8])
+        crate::registration::InteractionAllowedMentions::Users(BTreeSet::from([7, 8]))
     );
     assert_eq!(
         announcement.embeds[0].title.as_deref(),
@@ -4607,7 +4607,7 @@ async fn economy_tip_debt_and_bankruptcy_messages_name_players_without_mentions(
         }));
         assert_eq!(
             notified.allowed_mentions,
-            InteractionAllowedMentions::Users(vec![NAMED_TARGET as u64])
+            InteractionAllowedMentions::Users(BTreeSet::from([NAMED_TARGET as u64]))
         );
     }
     // Declaring bankruptcy would only ping the filer, so it stays silent.

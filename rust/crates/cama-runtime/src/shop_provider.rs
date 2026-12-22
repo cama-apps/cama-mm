@@ -882,7 +882,7 @@ impl ShopInteractionHandler {
                 "{} used {display_name} on {}! <@{target}>\n{tenor_url}",
                 names[&user_id], names[&target]
             ))
-            .with_user_mentions(vec![unsigned_target]),
+            .with_user_mentions([unsigned_target]),
         )
         .await
     }
@@ -2114,7 +2114,7 @@ impl ShopInteractionHandler {
         let mut response = InteractionResponse::message("").embed(embed);
         if let Some(target) = target {
             response.content = format!("<@{}>", target.id);
-            response = response.with_user_mentions(vec![target.unsigned_id]);
+            response = response.with_user_mentions([target.unsigned_id]);
         } else {
             response = response.without_mentions();
         }

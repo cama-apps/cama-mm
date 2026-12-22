@@ -1207,7 +1207,7 @@ impl LobbyRuntimeState {
                 channel_id,
                 DiscordMessage::mentioning(
                     InteractionResponse::message(content)
-                        .with_user_mentions(confirmed.iter().copied().collect()),
+                        .with_user_mentions(confirmed.iter().copied()),
                     confirmed,
                 ),
             )
@@ -4116,7 +4116,7 @@ fn readycheck_ping_message(
         content.push_str(&format!("\n[React in the lobby thread]({url})"));
     }
     DiscordMessage::mentioning(
-        InteractionResponse::message(content).with_user_mentions(users.iter().copied().collect()),
+        InteractionResponse::message(content).with_user_mentions(users.iter().copied()),
         users,
     )
 }
@@ -4141,7 +4141,7 @@ fn readycheck_pruned_players_message(
         kind.display_name()
     );
     DiscordMessage::mentioning(
-        InteractionResponse::message(content).with_user_mentions(users.iter().copied().collect()),
+        InteractionResponse::message(content).with_user_mentions(users.iter().copied()),
         users.clone(),
     )
 }

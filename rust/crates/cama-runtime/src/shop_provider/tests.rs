@@ -447,7 +447,7 @@ async fn paid_ping_defers_before_debit_and_mentions_only_configured_target() {
     );
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![555])
+        InteractionAllowedMentions::Users(BTreeSet::from([555]))
     );
     assert_eq!(balance(&fixture), 90);
 }
@@ -556,7 +556,7 @@ async fn targeted_announcement_preserves_python_stats_media_mentions_and_restart
     assert_eq!(followup.content, format!("<@{TARGET}>"));
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![TARGET])
+        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
     );
     let embed = &followup.embeds[0];
     assert_eq!(embed.title.as_deref(), Some("WEALTH ANNOUNCEMENT"));
@@ -632,7 +632,7 @@ async fn failed_mana_effect_refunds_debit_releases_daily_slot_and_keeps_public_c
     assert!(!followup.ephemeral);
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![404])
+        InteractionAllowedMentions::Users(BTreeSet::from([404]))
     );
     let connection = fixture.connection();
     assert_eq!(
@@ -930,7 +930,7 @@ async fn blood_pact_purchase_copy_advertises_an_uncapped_skim() {
     assert!(!followup.content.contains(&format!("<@{BUYER}>")));
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![TARGET])
+        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
     );
     assert!(
         followup.content.contains("with no cap"),
@@ -2146,6 +2146,6 @@ async fn insight_on_a_player_without_a_tunnel_names_and_pings_the_target() {
     assert!(followup.embeds.is_empty());
     assert_eq!(
         followup.allowed_mentions,
-        InteractionAllowedMentions::Users(vec![TARGET])
+        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
     );
 }
