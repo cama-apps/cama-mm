@@ -81,8 +81,7 @@ use crate::dig_tunnels::{
 };
 use crate::economy_event_service::EconomyEventConfig;
 use crate::economy_event_sqlite::SqliteEconomyEventService;
-use crate::pet::SeededPetRandom;
-use crate::pet_sqlite::SqlitePetCommandService;
+use crate::pet::{PetService, SeededPetRandom};
 use crate::profit_tax::{NoProfitTax, ProfitTax};
 
 /// Production image root used by the Rust deployment. The Docker image must

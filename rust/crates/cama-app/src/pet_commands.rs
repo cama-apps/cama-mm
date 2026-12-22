@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use cama_db::pet_eating_repository::DurableEatingOutcome;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
 use cama_domain::pet::{
     DIG_WORK_CAP_BLOCKS, DIG_WORK_UNITS_PER_BLOCK, FEED_CAP_PER_DAY, FOOD_ITEMS, Pet, PetMood,
@@ -612,31 +613,21 @@ pub fn withholding_note(bankruptcy: i64, vanity: i64, low_priority: i64) -> Stri
 }
 
 #[must_use]
-pub fn build_eating_outcome_embed(pet: &Pet, outcome: &BTreeMap<String, i64>) -> Embed {
-    let withheld = |key: &str| outcome.get(key).copied().unwrap_or_default();
-    let (bankruptcy, vanity, low_priority) = (
-        withheld("bankruptcy_penalty"),
-        withheld("vanity_tax"),
-        withheld("low_priority_tax"),
+pub fn build_eating_outcome_embed(pet: &Pet, outcome: &DurableEatingOutcome) -> Embed {
+    let withheld = outcome.deductions;
+    let reward = outcome.reward - withheld.total();
+    let note = withholding_note(
+        withheld.bankruptcy_penalty,
+        withheld.vanity_tax,
+        withheld.low_priority_tax,
     );
-    let reward =
-        outcome.get("reward").copied().unwrap_or_default() - bankruptcy - vanity - low_priority;
-    let note = withholding_note(bankruptcy, vanity, low_priority);
-    let added = outcome
-        .get("penalty_games_added")
-        .copied()
-        .unwrap_or_default();
-    let remaining = outcome
-        .get("penalty_games_remaining")
-        .copied()
-        .unwrap_or_default();
-    let balance = outcome.get("new_balance").copied().unwrap_or_default();
+    let (added, remaining) = (outcome.penalty_games_added, outcome.penalty_games_remaining);
     Embed::new(
         format!("🍖 {} was delicious", pet.name),
         format!(
             "You received **{}** {JOPACOIN_EMOTE}{note}.\n\nBad karma adds **{added}** game(s) to your sentence (**{remaining} remaining**). Your future earnings are taxed until you win your way free.\n\nBalance: **{}** {JOPACOIN_EMOTE}.",
             format_grouped(reward),
-            format_grouped(balance)
+            format_grouped(outcome.new_balance)
         ),
         EmbedColor::Slate,
     )
@@ -1030,6 +1021,7 @@ fn format_work_blocks(units: i64) -> String {
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
+    use cama_db::profit_deductions::ProfitDeductions;
     use cama_domain::pet::{EGG_HATCH_SECONDS, PetBase};
 
     use super::*;
@@ -1187,15 +1179,18 @@ mod tests {
     #[test]
     fn test_eating_outcome_embed_shows_the_net_reward_and_withholdings() {
         let pet = make_pet();
-        let outcome = BTreeMap::from([
-            ("reward".to_owned(), 888),
-            ("penalty_games_added".to_owned(), 4),
-            ("penalty_games_remaining".to_owned(), 7),
-            ("new_balance".to_owned(), 1_884),
-            ("bankruptcy_penalty".to_owned(), 3),
-            ("vanity_tax".to_owned(), 1),
-            ("low_priority_tax".to_owned(), 0),
-        ]);
+        let outcome = DurableEatingOutcome {
+            reward: 888,
+            penalty_games_added: 4,
+            penalty_games_remaining: 7,
+            new_balance: 1_884,
+            deductions: ProfitDeductions {
+                profit: 888,
+                bankruptcy_penalty: 3,
+                vanity_tax: 1,
+                low_priority_tax: 0,
+            },
+        };
 
         let embed = build_eating_outcome_embed(&pet, &outcome);
 

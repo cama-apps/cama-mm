@@ -1323,13 +1323,6 @@ pub struct TrinketOutcome {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeathNotice {
-    pub pet: Pet,
-    pub eating_outcome: Option<BTreeMap<String, i64>>,
-    pub activated_pet: Option<Pet>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HatchNotice {
     pub pet: Pet,
 }

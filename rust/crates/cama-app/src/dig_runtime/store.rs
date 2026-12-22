@@ -402,13 +402,12 @@ impl SqliteDigRuntimeStore {
             },
             entropy_secret,
         );
-        SqlitePetCommandService::new(
+        PetService::new(
             &self.path,
             SeededPetRandom::new(entropy_seed),
             SystemClock,
             decay_per_day,
         )
-        .service_mut()
         .preview_dig_work(discord_id, Some(guild_id), now)
         .map_err(|error| DigRuntimeStoreError::Pet(error.to_string()))
     }

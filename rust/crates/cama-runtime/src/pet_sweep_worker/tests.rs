@@ -1,10 +1,10 @@
+use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cama_app::ai_services::Value as AiValue;
-use cama_app::pet::SeededPetRandom;
+use cama_app::pet::{PetService, SeededPetRandom};
 use cama_app::pet_flavor::LINE_TOOL_NAME;
-use cama_app::pet_sqlite::SqlitePetCommandService;
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_db::pet_brawl_repository::PetBrawlRepository;
@@ -15,7 +15,6 @@ use rusqlite::{Connection, params};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Notify, watch};
 
-use crate::registration::InteractionAllowedMentions;
 use crate::pet_death_delivery::DirectDeathDeliveryGuard;
 
 use super::*;
@@ -327,7 +326,7 @@ fn add_player(path: &Path, user_id: i64) {
 
 fn adopt_and_resolve(path: &Path, user_id: i64, name: &str, adopted_at: i64, species: &str) -> Pet {
     add_player(path, user_id);
-    let mut service = SqlitePetCommandService::new(
+    let mut service = PetService::new(
         path,
         SeededPetRandom::new(user_id.unsigned_abs()),
         move || adopted_at,

@@ -16,7 +16,7 @@ use crate::blocking::{blocking, offload};
 use crate::replies::{followup, followup_ephemeral, respond};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
-use cama_app::pet::SeededPetRandom;
+use cama_app::pet::{PetService, SeededPetRandom};
 use cama_app::pet_assets::{
     FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetRenderRequest,
 };
@@ -40,12 +40,12 @@ use cama_app::pet_flavor::{PetFlavorEvent, PetFlavorService};
 use cama_app::pet_keepsake_commands::{
     DIARY_PAGE_SIZE, build_album_embed, build_diary_embed, gift_text,
 };
-use cama_app::pet_sqlite::SqlitePetCommandService;
 use cama_app::reminders::ReminderKind;
 use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::pet_brawl_repository::{
     BrawlSettlement, BrawlSettlementResult, DrawSettlementResult, PetBrawlRepository,
 };
+use cama_db::pet_eating_repository::DurableEatingOutcome;
 use cama_db::pet_eating_repository::PetEatingRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::pet_repository::{PetRepository, PetTrainingError};
@@ -97,7 +97,7 @@ const PET_FLAVOR_AI_DEFAULT: bool = false;
 /// ended, or a restart dropped the process-local battle view.
 const BATTLE_INACTIVE_MESSAGE: &str = "This brawl is no longer active.";
 
-type ProductionPetService = SqlitePetCommandService<SeededPetRandom, SystemClock>;
+type ProductionPetService = PetService<SeededPetRandom, SystemClock>;
 type ProductionPetAssets = PetAssetLoader<FilesystemPetAssets, HybridPetRenderer>;
 type ProductionBrawlService = PetBrawlService<
     RuntimeBrawlPetPort,
@@ -107,8 +107,6 @@ type ProductionBrawlService = PetBrawlService<
     RuntimeEvolutionPort,
 >;
 type ProductionBrawlCommands = PetBrawlCommands<ProductionBrawlService>;
-type ProductionEvolutionService =
-    PetEvolutionService<PetEvolutionRepository, PetRepository, SystemClock>;
 
 /// Production `/pet` provider.  Durable pet/brawl/eating state is always
 /// reloaded from SQLite; only Discord views and confirmations are process
@@ -1033,7 +1031,7 @@ impl PetInteractionHandler {
     ) -> Result<(), String> {
         responder.defer(true).await?;
         let entries = self
-            .run_service(move |service| service.keepsake_album(user_id, guild_id))
+            .run_service(move |service| Ok(service.keepsake_album(user_id, guild_id)?))
             .await?;
         followup(
             &responder,
@@ -1052,7 +1050,7 @@ impl PetInteractionHandler {
         responder.defer(true).await?;
         let page = optional_integer(options, "page").unwrap_or(1);
         let mut entries = self
-            .run_service(move |service| service.keepsake_diary(user_id, guild_id, page))
+            .run_service(move |service| Ok(service.keepsake_diary(user_id, guild_id, page)?))
             .await?;
         let has_more = entries.len() > DIARY_PAGE_SIZE as usize;
         entries.truncate(DIARY_PAGE_SIZE as usize);
@@ -1373,18 +1371,17 @@ impl PetInteractionHandler {
         let name = self.render_player_name(target.0, guild_id).await;
         let database_path = self.state.database_path.clone();
         let now = Utc::now().timestamp();
-        let (pets, camadex) = self
+        let (pets, camadex, callingdex) = self
             .run_service(move |service| {
                 let pets = service.graveyard(target.0, Some(guild_id));
                 service.status(target.0, Some(guild_id))?;
-                let camadex = PetRepository::new(database_path)
+                let camadex = PetRepository::new(&database_path)
                     .species_raised(target.0, Some(guild_id), now)
                     .map_err(|error| error.to_string())?;
-                Ok((pets, camadex))
+                let callingdex =
+                    PetEvolutionService::new(database_path).callingdex(target.0, Some(guild_id))?;
+                Ok((pets, camadex, callingdex))
             })
-            .await?;
-        let callingdex = self
-            .run_evolution(move |service| service.callingdex(target.0, Some(guild_id)))
             .await?;
         let embed = build_graveyard_embed_with_dex(
             &pets,
@@ -2025,7 +2022,7 @@ impl PetInteractionHandler {
         };
         if posted {
             let dead = outcome.dead_pet.clone();
-            self.run_service(move |service| service.mark_death_announced(&dead))
+            self.run_service(move |service| Ok(service.mark_death_announced(&dead)?))
                 .await?;
         }
         // The replacement egg is durable even when Discord temporarily
@@ -2171,25 +2168,14 @@ impl PetInteractionHandler {
             .rearm(owner_id, expected_guild, ReminderKind::Pet)
             .await;
         let outcome = &meal.outcome;
-        let map = BTreeMap::from([
-            ("reward".to_owned(), meal.reward),
-            ("penalty_games_added".to_owned(), meal.penalty_games_added),
-            (
-                "penalty_games_remaining".to_owned(),
-                outcome.penalty_games_remaining,
-            ),
-            ("new_balance".to_owned(), outcome.new_balance),
-            (
-                "bankruptcy_penalty".to_owned(),
-                outcome.deductions.bankruptcy_penalty,
-            ),
-            ("vanity_tax".to_owned(), outcome.deductions.vanity_tax),
-            (
-                "low_priority_tax".to_owned(),
-                outcome.deductions.low_priority_tax,
-            ),
-        ]);
-        let mut embed = build_eating_outcome_embed(&outcome.pet, &map);
+        let result = DurableEatingOutcome {
+            reward: meal.reward,
+            penalty_games_added: meal.penalty_games_added,
+            penalty_games_remaining: outcome.penalty_games_remaining,
+            new_balance: outcome.new_balance,
+            deductions: outcome.deductions,
+        };
+        let mut embed = build_eating_outcome_embed(&outcome.pet, &result);
         if let Some(activated_pet) = outcome.activated_pet.as_ref() {
             embed.field(
                 "🏡 New active cama",
@@ -2210,7 +2196,7 @@ impl PetInteractionHandler {
         if posted {
             let announced_pet = outcome.pet.clone();
             let marked = self
-                .run_service(move |service| service.mark_death_announced(&announced_pet))
+                .run_service(move |service| Ok(service.mark_death_announced(&announced_pet)?))
                 .await;
             if let Err(error) = marked {
                 return Err(format!(
@@ -2897,7 +2883,7 @@ impl PetInteractionHandler {
         let database_path = self.state.database_path.clone();
         let decay_per_day = self.state.decay_per_day;
         blocking("run service", move || {
-            let mut service = SqlitePetCommandService::new(
+            let mut service = PetService::new(
                 database_path,
                 SeededPetRandom::new(entropy_seed()),
                 SystemClock,
@@ -2920,23 +2906,6 @@ impl PetInteractionHandler {
                 .lock()
                 .map_err(|_| "pet brawl service lock poisoned".to_owned())?;
             operation(&mut commands)
-        })
-        .await
-    }
-
-    async fn run_evolution<T, F>(&self, operation: F) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut ProductionEvolutionService) -> Result<T, String> + Send + 'static,
-    {
-        let database_path = self.state.database_path.clone();
-        blocking("run evolution", move || {
-            let mut service = PetEvolutionService::new(
-                PetEvolutionRepository::new(&database_path),
-                PetRepository::new(&database_path),
-                SystemClock,
-            );
-            operation(&mut service)
         })
         .await
     }
@@ -3561,7 +3530,7 @@ impl RuntimeBrawlPetPort {
     }
 
     fn with_service<T>(&self, operation: impl FnOnce(&mut ProductionPetService) -> T) -> T {
-        let mut service = SqlitePetCommandService::new(
+        let mut service = PetService::new(
             &self.database_path,
             SeededPetRandom::new(entropy_seed()),
             SystemClock,
@@ -3577,13 +3546,7 @@ impl PetPort for RuntimeBrawlPetPort {
     }
 
     fn living_pet(&mut self, discord_id: i64, guild_id: Option<i64>, now: i64) -> Option<Pet> {
-        self.with_service(|service| {
-            service
-                .service_mut()
-                .living_pet(discord_id, guild_id, now)
-                .ok()
-                .flatten()
-        })
+        self.with_service(|service| service.living_pet(discord_id, guild_id, now).ok().flatten())
     }
 
     fn living_pet_by_id(&mut self, pet_id: i64, guild_id: Option<i64>, now: i64) -> Option<Pet> {

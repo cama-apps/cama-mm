@@ -24,8 +24,6 @@ pub mod pet_evolution_app;
 pub mod pet_flavor;
 #[path = "../../cama-app/src/pet_keepsake_commands.rs"]
 pub mod pet_keepsake_commands;
-#[path = "../../cama-app/src/pet_sqlite.rs"]
-pub mod pet_sqlite;
 #[path = "../../cama-app/src/png_codec.rs"]
 pub mod png_codec;
 #[path = "../../cama-app/src/shop_commands.rs"]

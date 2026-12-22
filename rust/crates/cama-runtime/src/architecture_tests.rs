@@ -530,7 +530,7 @@ fn synchronous_sqlite_adapters_are_marked_for_blocking_callers() {
     for file in [
         "ai_query_sqlite.rs",
         "economy_event_sqlite.rs",
-        "pet_sqlite.rs",
+        "pet.rs",
         "reminder_sqlite.rs",
     ] {
         let relative = format!("rust/crates/cama-app/src/{file}");

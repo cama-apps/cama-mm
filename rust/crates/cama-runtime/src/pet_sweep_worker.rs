@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
-use cama_app::pet::{SeededPetRandom, SweepOutcome};
+use cama_app::pet::{DeathNotice, PetApplicationError, PetService, SeededPetRandom, SweepOutcome};
 use cama_app::pet_assets::{
     FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetRenderRequest,
 };
@@ -21,7 +21,6 @@ use cama_app::pet_commands::{
     build_hatch_embed, build_refund_embed,
 };
 use cama_app::pet_flavor::{PetFlavorEvent, PetFlavorService, fallbacks};
-use cama_app::pet_sqlite::SqlitePetCommandService;
 use cama_app::reminders::ReminderKind;
 use cama_db::pet_brawl_repository::PetBrawlRepository;
 use cama_db::pet_repository::PetRepository;
@@ -29,8 +28,8 @@ use cama_domain::clock::SystemClock;
 use cama_domain::discord_content::UNKNOWN_PLAYER;
 use cama_domain::formatting::escape_discord_text;
 use cama_domain::pet::{
-    DeathNotice, EvolutionNotice, HatchNotice, PET_BRAWL_ACTIVE_TTL_SECONDS, Pet, PetMood,
-    PetStage, RefundNotice,
+    EvolutionNotice, HatchNotice, PET_BRAWL_ACTIVE_TTL_SECONDS, Pet, PetMood, PetStage,
+    RefundNotice,
 };
 use chrono::Utc;
 use tracing::{debug, warn};
@@ -48,7 +47,7 @@ use crate::worker::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 pub const PET_SWEEP_WORKER_NAME: &str = "pet_sweep";
 pub const PET_SWEEP_WAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-type ProductionPetService = SqlitePetCommandService<SeededPetRandom, SystemClock>;
+type ProductionPetService = PetService<SeededPetRandom, SystemClock>;
 type ProductionPetAssets = PetAssetLoader<FilesystemPetAssets, HybridPetRenderer>;
 
 #[async_trait]
@@ -278,19 +277,19 @@ impl PetSweepWorker {
     async fn run_service<T, F>(&self, operation: F) -> Result<T, String>
     where
         T: Send + 'static,
-        F: FnOnce(&mut ProductionPetService) -> Result<T, String> + Send + 'static,
+        F: FnOnce(&mut ProductionPetService) -> Result<T, PetApplicationError> + Send + 'static,
     {
         let database_path = self.database_path.clone();
         let decay_per_day = self.decay_per_day;
         let seed = entropy_seed();
         offload("pet", move || {
-            let mut service = SqlitePetCommandService::new(
+            let mut service = PetService::new(
                 database_path,
                 SeededPetRandom::new(seed),
                 SystemClock,
                 decay_per_day,
             );
-            operation(&mut service)
+            operation(&mut service).map_err(String::from)
         })
         .await?
     }

@@ -2,8 +2,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::test_support::initialize_test_database as initialize_or_migrate;
-use cama_app::pet::SeededPetRandom;
-use cama_app::pet_sqlite::SqlitePetCommandService;
+use cama_app::pet::{PetService, SeededPetRandom};
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::pet_repository::PetRepository;
 use cama_domain::clock::unix_now;
@@ -1027,7 +1026,7 @@ fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
     } else {
         now - EGG_HATCH_SECONDS - 10
     };
-    let mut service = SqlitePetCommandService::new(
+    let mut service = PetService::new(
         database.path(),
         SeededPetRandom::new(11),
         move || adopted_at,
@@ -1131,7 +1130,7 @@ fn brawl_fixture() -> (NamedTempFile, PetRegistrationProvider, i64, i64) {
         (OWNER, "Provider Test Challenger Pet", 11_u64),
         (RECIPIENT, "Provider Test Recipient Pet", 13_u64),
     ] {
-        let mut service = SqlitePetCommandService::new(
+        let mut service = PetService::new(
             database.path(),
             SeededPetRandom::new(seed),
             move || adopted_at,
