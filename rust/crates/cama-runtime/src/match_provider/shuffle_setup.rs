@@ -901,7 +901,7 @@ impl MatchHandler {
         self.schedule_betting_reminders(&ready, true);
         // Publication renders while setup still gates wagers. Refresh every
         // saved copy after opening betting, including copies saved by recovery.
-        let (_, failures) = self.refresh_shuffle_messages(&ready, false).await;
+        let (_, failures) = self.refresh_shuffle_messages(&ready).await;
         for error in failures {
             warn!(%error, guild, id, "shuffle betting display refresh failed");
         }

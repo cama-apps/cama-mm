@@ -41,7 +41,7 @@ use cama_db::registration_repository::RegistrationRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::openskill::CamaOpenSkillSystem;
-use cama_domain::permissions::{DiscordPermissions, PermissionContext, has_admin_permission};
+use cama_domain::permissions::{PermissionContext, has_admin_permission};
 use cama_domain::rating::{CamaRatingSystem, MAX_GLICKO_RD, cap_glicko_rd};
 use chrono::{DateTime, SecondsFormat, Utc};
 use tracing::{debug, error, warn};
@@ -61,8 +61,6 @@ use crate::registration::{
 
 const ADMIN_DENIED: &str = "❌ Admin only! You need Administrator or Manage Server permissions.";
 const GUILD_ONLY: &str = "This command can only be used in a server.";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 
 mod dota;
 
@@ -795,19 +793,11 @@ impl AdminHandler {
     }
 
     fn admin_allowed(&self, context: &AdminCommandContext) -> bool {
-        let permissions = context
-            .member_permissions
-            .map(|permissions| DiscordPermissions {
-                administrator: permissions & ADMINISTRATOR_PERMISSION != 0,
-                manage_guild: permissions & MANAGE_GUILD_PERMISSION != 0,
-            });
-        let permission_context = permissions.map_or_else(
-            || PermissionContext::new(context.actor_id),
-            |permissions| {
-                PermissionContext::new(context.actor_id).with_guild_member_permissions(permissions)
-            },
-        );
-        has_admin_permission(&permission_context, &self.config.admin_user_ids)
+        let actor = PermissionContext {
+            user_id: context.actor_id,
+            member_permissions: context.member_permissions,
+        };
+        has_admin_permission(&actor, &self.config.admin_user_ids)
     }
 
     async fn require_admin(

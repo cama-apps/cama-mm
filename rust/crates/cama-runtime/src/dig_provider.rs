@@ -70,6 +70,7 @@ use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
@@ -2200,9 +2201,7 @@ impl DigInteractionHandler {
                 self.command_info(user_id, guild_id, &options, responder)
                     .await
             }
-            [sub] if sub == "leaderboard" => {
-                self.command_leaderboard(user_id, guild_id, responder).await
-            }
+            [sub] if sub == "leaderboard" => self.command_leaderboard(guild_id, responder).await,
             [sub] if sub == "halloffame" => self.command_hall_of_fame(guild_id, responder).await,
             [sub] if sub == "use" => {
                 self.command_use(user_id, guild_id, &options, responder)
@@ -6316,7 +6315,6 @@ impl DigInteractionHandler {
 
     async fn command_leaderboard(
         &self,
-        _user_id: i64,
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
@@ -8401,8 +8399,7 @@ fn bool_option(options: &[InteractionOption], name: &str) -> Result<Option<bool>
 }
 
 fn is_admin(user_id: i64, permissions: Option<u64>, admin_ids: &BTreeSet<i64>) -> bool {
-    admin_ids.contains(&user_id)
-        || permissions.is_some_and(|bits| bits & ((1_u64 << 3) | (1_u64 << 5)) != 0)
+    admin_ids.contains(&user_id) || manages_guild(permissions)
 }
 
 #[derive(Clone, Copy)]

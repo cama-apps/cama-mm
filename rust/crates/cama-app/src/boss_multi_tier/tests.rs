@@ -1272,7 +1272,6 @@ fn interactive_round_one_loss_resolves_before_prompt() {
 fn assert_regular_mechanic_round_is_normalized(authored_round: u8) {
     let mut mechanic = mechanic_by_id("grothak_earthquake").expect("registered mechanic");
     mechanic.trigger_round = authored_round;
-    assert_eq!(regular_mechanic_trigger_round(&mechanic), 2);
 
     let mut service = test_service(0.5);
     seed_at_first_boss(&mut service);

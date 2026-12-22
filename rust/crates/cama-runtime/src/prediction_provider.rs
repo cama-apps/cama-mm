@@ -34,6 +34,7 @@ use cama_db::predictions_repository::{
 use cama_domain::clock::unix_now;
 use cama_domain::embed_safety::truncate_field;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_duration_short};
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::prediction_ladder::{adjusted_spread, build_levels};
 use tracing::{debug, warn};
@@ -66,8 +67,6 @@ const MY_POSITION_ID: &str = "predict:mypos";
 const BUY_MODAL_PREFIX: &str = "predict:buy-modal:";
 const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const HELP_COOLDOWN: Duration = Duration::from_secs(10);
 const DISCORD_MESSAGE_LIMIT: usize = 2_000;
 const LADDER_MAX_ROWS_PER_SIDE: usize = 8;
@@ -496,9 +495,7 @@ impl PredictionInteractionHandler {
 
     fn is_admin(&self, command: &CommandContext) -> bool {
         self.config.admin_user_ids.contains(&command.user_id)
-            || command.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            || manages_guild(command.member_permissions)
     }
 
     async fn require_gamba_after_defer(

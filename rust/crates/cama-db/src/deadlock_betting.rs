@@ -560,7 +560,6 @@ impl DeadlockBettingRepository {
                     *id,
                     *gross,
                     "deadlock_payout",
-                    now,
                 )?;
             }
             for (kind, amount) in [
@@ -569,7 +568,7 @@ impl DeadlockBettingRepository {
                 ("low_priority_tax", low_priority),
             ] {
                 if amount > 0 {
-                    wallet_delta(&tx, &current.market_id, guild_id, *id, -amount, kind, now)?;
+                    wallet_delta(&tx, &current.market_id, guild_id, *id, -amount, kind)?;
                     receipt(
                         &tx,
                         &current.market_id,
@@ -700,7 +699,6 @@ impl DeadlockBettingRepository {
                 *id,
                 *amount,
                 "deadlock_refund",
-                now,
             )?;
         }
         fund_credit(&tx, guild_id, current.seed)?;
@@ -901,7 +899,6 @@ impl DeadlockBettingRepository {
             discord_id,
             -amount,
             "deadlock_seed_contribution",
-            now,
         )?;
         fund_credit(&tx, guild_id, amount)?;
         tx.execute("INSERT INTO deadlock_economic_receipts(receipt_id,market_id,guild_id,discord_id,kind,amount,created_at) VALUES(?1,?1,?2,?3,'seed_contribution',?4,?5)",params![key,guild_id,discord_id,amount,now])?;
@@ -1115,7 +1112,6 @@ fn place(
         request.discord_id,
         -stake,
         "deadlock_bet",
-        request.now,
     )?;
     tx.execute("INSERT INTO deadlock_wagers(market_id,guild_id,discord_id,side,amount,leverage,effective_stake,request_key,kind,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![market.market_id,request.guild_id,request.discord_id,request.side,request.amount,request.leverage,stake,request.request_key,kind,request.now])?;
     let wager_id = tx.last_insert_rowid();
@@ -1129,7 +1125,6 @@ fn place(
                 request.discord_id,
                 request.green_mana_bonus,
                 "mana_reward",
-                request.now,
             )?;
             receipt(
                 tx,
@@ -1163,7 +1158,6 @@ fn wallet_delta(
     id: i64,
     delta: i64,
     source: &str,
-    _now: i64,
 ) -> Result<()> {
     let next = balance(tx, guild, id)?
         .checked_add(delta)

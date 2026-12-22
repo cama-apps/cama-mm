@@ -1,4 +1,5 @@
 use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
+use cama_domain::permissions::ADMINISTRATOR_PERMISSION;
 
 use super::*;
 use cama_app::trivia_questions::{AbilityData, HeroData, ItemData};

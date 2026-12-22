@@ -34,9 +34,7 @@ use cama_db::tax_repository::{
 };
 use cama_domain::discord_content::UNKNOWN_PLAYER;
 use cama_domain::formatting::{format_grouped, format_jc, format_signed_jc};
-use cama_domain::permissions::{
-    DiscordPermissions, PermissionContext, has_admin_permission, has_tax_man_permission,
-};
+use cama_domain::permissions::{PermissionContext, has_admin_permission, has_tax_man_permission};
 use chrono::Utc;
 
 use crate::application_config::ApplicationConfig;
@@ -57,8 +55,6 @@ const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
 const TARGET_NOT_REGISTERED: &str = "That user is not registered in this guild.";
 const COMPONENT_PREFIX: &str = "tax:";
 const LEDGER_TIMEOUT_SECONDS: i64 = 300;
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 
 #[derive(Clone)]
 pub struct TaxRegistrationProvider {
@@ -398,13 +394,10 @@ impl TaxHandler {
     }
 
     fn permission_context(&self, command: &TaxCommandContext) -> PermissionContext {
-        let context = PermissionContext::new(command.actor_id);
-        command.member_permissions.map_or(context, |permissions| {
-            context.with_guild_member_permissions(DiscordPermissions {
-                administrator: permissions & ADMINISTRATOR_PERMISSION != 0,
-                manage_guild: permissions & MANAGE_GUILD_PERMISSION != 0,
-            })
-        })
+        PermissionContext {
+            user_id: command.actor_id,
+            member_permissions: command.member_permissions,
+        }
     }
 
     async fn require_tax_man(

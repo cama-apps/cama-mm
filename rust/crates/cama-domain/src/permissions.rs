@@ -1,201 +1,101 @@
-//! Pure permission policy for privileged bot commands.
+//! Who may use the bot's privileged commands.
 //!
-//! Discord object lookup stays in the runtime layer. That layer reduces an
-//! interaction to [`PermissionContext`], preserving whether an authoritative
-//! guild-member permission set was found. The policy here then mirrors the
-//! Python precedence exactly: explicit admin allowlist, guild-member
-//! permissions, user-object permission fallback, and finally denial.
+//! The configured allowlists always grant access. Otherwise the member needs
+//! Administrator or Manage Server, read from the permission bits Discord sends
+//! with an interaction.
 
-/// The Discord permission flags used by the bot's privileged commands.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DiscordPermissions {
-    /// Discord's Administrator permission.
-    pub administrator: bool,
-    /// Discord's Manage Server (`manage_guild`) permission.
-    pub manage_guild: bool,
-}
+/// Discord's Administrator permission.
+pub const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
+/// Discord's Manage Server permission.
+pub const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 
-impl DiscordPermissions {
-    /// Whether either flag grants the bot's admin permission.
-    #[must_use]
-    pub const fn grants_admin(self) -> bool {
-        self.administrator || self.manage_guild
+/// Whether these permission bits let a member manage the server. `None` means
+/// Discord sent no bits, which grants nothing.
+#[must_use]
+pub const fn manages_guild(permissions: Option<u64>) -> bool {
+    match permissions {
+        Some(bits) => bits & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0,
+        None => false,
     }
 }
 
-/// Permission-relevant data extracted from one Discord interaction.
-///
-/// `guild_member_permissions` is `Some` only when a guild lookup returned a
-/// member with an available permission object. If it is `Some`, that result is
-/// authoritative and `user_permissions` is not consulted. `None` covers all
-/// cases that Python treats alike: no guild, no callable member lookup, no
-/// member, or a member without a permission object.
+/// Who ran a command, as far as permissions go.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PermissionContext {
-    /// Discord snowflake for the interaction user.
     pub user_id: u64,
-    /// Permissions obtained from the guild's member lookup, when available.
-    pub guild_member_permissions: Option<DiscordPermissions>,
-    /// Permissions attached directly to the interaction user, when available.
-    pub user_permissions: Option<DiscordPermissions>,
+    pub member_permissions: Option<u64>,
 }
 
-impl PermissionContext {
-    /// Construct an interaction context without either Discord permission
-    /// source. Allowlist checks still apply.
-    #[must_use]
-    pub const fn new(user_id: u64) -> Self {
-        Self {
-            user_id,
-            guild_member_permissions: None,
-            user_permissions: None,
-        }
-    }
-
-    /// Attach the permission set returned by the guild's member lookup.
-    #[must_use]
-    pub const fn with_guild_member_permissions(mut self, permissions: DiscordPermissions) -> Self {
-        self.guild_member_permissions = Some(permissions);
-        self
-    }
-}
-
-/// Check whether the user is explicitly listed in the admin allowlist.
-///
-/// An empty allowlist grants nobody access.
+/// Admins are on the allowlist or manage the server.
 #[must_use]
-pub fn has_allowlisted_admin(interaction: &PermissionContext, admin_user_ids: &[u64]) -> bool {
-    admin_user_ids.contains(&interaction.user_id)
+pub fn has_admin_permission(context: &PermissionContext, admin_user_ids: &[u64]) -> bool {
+    admin_user_ids.contains(&context.user_id) || manages_guild(context.member_permissions)
 }
 
-/// Check whether the user is explicitly listed in the Tax Man allowlist.
-#[must_use]
-pub fn has_allowlisted_tax_man(interaction: &PermissionContext, tax_man_user_ids: &[u64]) -> bool {
-    tax_man_user_ids.contains(&interaction.user_id)
-}
-
-/// Check whether an interaction has the bot's admin permission.
-///
-/// The admin allowlist wins first. An available guild-member permission set is
-/// checked next and is authoritative, including a negative result. Only when
-/// that set is unavailable do permissions attached to the user object act as a
-/// fallback.
-#[must_use]
-pub fn has_admin_permission(interaction: &PermissionContext, admin_user_ids: &[u64]) -> bool {
-    if !admin_user_ids.is_empty() && has_allowlisted_admin(interaction, admin_user_ids) {
-        return true;
-    }
-
-    if let Some(permissions) = interaction.guild_member_permissions {
-        return permissions.grants_admin();
-    }
-
-    interaction
-        .user_permissions
-        .is_some_and(DiscordPermissions::grants_admin)
-}
-
-/// Check whether an interaction may use Tax Man audit/enforcement commands.
-///
-/// Admin permission always grants Tax Man access. The dedicated Tax Man
-/// allowlist can additionally grant access without granting admin permission.
+/// Tax Men are admins or on the Tax Man allowlist.
 #[must_use]
 pub fn has_tax_man_permission(
-    interaction: &PermissionContext,
+    context: &PermissionContext,
     admin_user_ids: &[u64],
     tax_man_user_ids: &[u64],
 ) -> bool {
-    has_admin_permission(interaction, admin_user_ids)
-        || has_allowlisted_tax_man(interaction, tax_man_user_ids)
+    has_admin_permission(context, admin_user_ids) || tax_man_user_ids.contains(&context.user_id)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DiscordPermissions, PermissionContext, has_admin_permission, has_allowlisted_admin,
-        has_allowlisted_tax_man, has_tax_man_permission,
-    };
+    use super::*;
 
-    #[test]
-    fn test_has_allowlisted_admin() {
-        let interaction = PermissionContext::new(101);
+    const ADMINS: [u64; 1] = [101];
+    const TAX_MEN: [u64; 1] = [303];
 
-        assert!(has_allowlisted_admin(&interaction, &[101]));
+    fn context(user_id: u64, member_permissions: Option<u64>) -> PermissionContext {
+        PermissionContext {
+            user_id,
+            member_permissions,
+        }
     }
 
     #[test]
-    fn test_has_admin_permission_allowlist() {
-        let interaction = PermissionContext::new(202);
-
-        assert!(has_admin_permission(&interaction, &[202]));
+    fn administrator_or_manage_server_manages_the_guild() {
+        const KICK_MEMBERS: u64 = 1 << 1;
+        assert!(manages_guild(Some(ADMINISTRATOR_PERMISSION)));
+        assert!(manages_guild(Some(MANAGE_GUILD_PERMISSION | KICK_MEMBERS)));
+        assert!(!manages_guild(Some(KICK_MEMBERS)));
+        assert!(!manages_guild(Some(0)));
+        assert!(!manages_guild(None));
     }
 
     #[test]
-    fn test_has_admin_permission_guild_member_permissions() {
-        let interaction =
-            PermissionContext::new(303).with_guild_member_permissions(DiscordPermissions {
-                administrator: true,
-                manage_guild: false,
-            });
-
-        assert!(has_admin_permission(&interaction, &[]));
+    fn admins_are_listed_or_manage_the_guild() {
+        assert!(has_admin_permission(&context(101, None), &ADMINS));
+        assert!(has_admin_permission(&context(101, Some(0)), &ADMINS));
+        let manager = context(202, Some(MANAGE_GUILD_PERMISSION));
+        assert!(has_admin_permission(&manager, &[]));
+        assert!(!has_admin_permission(&context(202, Some(0)), &ADMINS));
+        assert!(!has_admin_permission(&context(202, None), &[]));
     }
 
     #[test]
-    fn test_has_admin_permission_user_permissions_fallback() {
-        let mut interaction = PermissionContext::new(404);
-        interaction.user_permissions = Some(DiscordPermissions {
-            administrator: false,
-            manage_guild: true,
-        });
-
-        assert!(has_admin_permission(&interaction, &[]));
-    }
-
-    #[test]
-    fn test_has_admin_permission_false() {
-        let interaction = PermissionContext::new(505);
-
-        assert!(!has_admin_permission(&interaction, &[]));
-    }
-
-    #[test]
-    fn test_has_allowlisted_tax_man() {
-        let interaction = PermissionContext::new(606);
-
-        assert!(has_allowlisted_tax_man(&interaction, &[606]));
-    }
-
-    #[test]
-    fn test_has_tax_man_permission_defaults_to_admin() {
-        let interaction = PermissionContext::new(707);
-
-        assert!(has_tax_man_permission(&interaction, &[707], &[]));
-    }
-
-    #[test]
-    fn test_has_tax_man_permission_allowlist() {
-        let interaction = PermissionContext::new(808);
-
-        assert!(has_tax_man_permission(&interaction, &[], &[808]));
-    }
-
-    #[test]
-    fn test_has_tax_man_permission_false() {
-        let interaction = PermissionContext::new(909);
-
-        assert!(!has_tax_man_permission(&interaction, &[], &[]));
-    }
-
-    #[test]
-    fn guild_member_permissions_are_authoritative_over_user_fallback() {
-        let mut interaction =
-            PermissionContext::new(1).with_guild_member_permissions(DiscordPermissions::default());
-        interaction.user_permissions = Some(DiscordPermissions {
-            administrator: true,
-            manage_guild: true,
-        });
-
-        assert!(!has_admin_permission(&interaction, &[]));
+    fn tax_men_are_admins_or_listed() {
+        assert!(has_tax_man_permission(
+            &context(303, None),
+            &ADMINS,
+            &TAX_MEN
+        ));
+        assert!(has_tax_man_permission(
+            &context(101, None),
+            &ADMINS,
+            &TAX_MEN
+        ));
+        assert!(!has_tax_man_permission(
+            &context(202, None),
+            &ADMINS,
+            &TAX_MEN
+        ));
+        assert!(
+            !has_admin_permission(&context(303, None), &ADMINS),
+            "a Tax Man is not an admin"
+        );
     }
 }

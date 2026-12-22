@@ -13,9 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::blocking::blocking_named;
 use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
-use cama_app::ai_services::{
-    AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, Value as AiValue,
-};
+use cama_app::ai_services::{AIService, FlavorEvent, FlavorTextService, Value as AiValue};
 use cama_app::dig_loot::artifact_catalog;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::manashop_rework::BuffService;
@@ -52,9 +50,9 @@ use cama_db::soft_avoid_repository::{
 use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
 use cama_domain::formatting::JOPACOIN_EMOTE;
-use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::mana::Land;
 use cama_domain::mana::mana_day_label_at;
+use cama_domain::permissions::manages_guild;
 use serde_json::json;
 use thiserror::Error;
 use tracing::{error, warn};
@@ -77,8 +75,6 @@ const PACKAGE_DEAL_CANCELLATION_RATE_LIMIT: usize = 1;
 const PACKAGE_DEAL_CANCELLATION_RATE_PERIOD: Duration = Duration::from_secs(10);
 const MANA_RATE_LIMIT: usize = 1;
 const MANA_RATE_PERIOD: Duration = Duration::from_secs(10);
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const PACKAGE_DEAL_MAX_GAMES: i64 = 10;
 const PACKAGE_DEAL_NO_ACTIVE_COST: i64 = 1;
 const BOUNTY_HUNTER_ANNOUNCE_COLOR: u32 = 0xDD_C9_3F;
@@ -188,12 +184,10 @@ impl ShopRegistrationProvider {
                         Arc::clone(&player_name_resolver),
                     )),
                 )
-                .with_config(Arc::new(ProductionShopGuildAiConfig {
-                    repository: GuildConfigRepository::new(
-                        &path,
-                        config.values.ai_features_enabled,
-                    ),
-                })),
+                .with_config(Arc::new(GuildConfigRepository::new(
+                    &path,
+                    config.values.ai_features_enabled,
+                ))),
             )
         });
         Ok(Self {
@@ -2652,18 +2646,6 @@ impl SimpleProduct {
     }
 }
 
-struct ProductionShopGuildAiConfig {
-    repository: GuildConfigRepository,
-}
-
-impl GuildAiConfigPort for ProductionShopGuildAiConfig {
-    fn ai_enabled(&self, guild_id: i64) -> Result<bool, String> {
-        self.repository
-            .get_ai_enabled(guild_id)
-            .map_err(|error| error.to_string())
-    }
-}
-
 const MANA_ITEM_CHOICES: [(&str, &str); 15] = [
     (
         "Red • Cheap • Pyroclasm (25 JC) — drain up to 3 players and split the JC with the reserve",
@@ -2828,10 +2810,7 @@ fn user_option(context: &CommandContext, name: &str) -> Result<Option<UserOption
 }
 
 fn is_admin(context: &CommandContext, config: &ShopRuntimeConfig) -> bool {
-    config.admin_user_ids.contains(&context.user_id)
-        || context.member_permissions.is_some_and(|permissions| {
-            permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-        })
+    config.admin_user_ids.contains(&context.user_id) || manages_guild(context.member_permissions)
 }
 fn shop_seed() -> u64 {
     SystemTime::now()

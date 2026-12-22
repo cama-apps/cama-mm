@@ -21,6 +21,7 @@ use cama_db::mana_service_repository::ManaRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::deadlock::DeadlockFormat;
 use cama_domain::economy_scaling::rate_percentage_points;
+use cama_domain::permissions::manages_guild;
 use cama_domain::rate_limiter::RateLimiter;
 
 use crate::application_config::ApplicationConfig;
@@ -724,9 +725,7 @@ impl DeadlockHandler {
             .clone()
     }
     fn is_admin(&self, c: &Context) -> bool {
-        self.admin_ids.contains(&c.user)
-            || c.permissions
-                .is_some_and(|p| p & ((1 << 3) | (1 << 5)) != 0)
+        self.admin_ids.contains(&c.user) || manages_guild(c.permissions)
     }
     async fn execute(&self, c: &Context) -> Result<(InteractionResponse, Option<i64>), String> {
         let repo = DeadlockRepository::new(&self.path);
@@ -757,7 +756,7 @@ impl DeadlockHandler {
                         let imported = self.ratings.fetch(account, at).await;
                         let source = rating_source_label(&imported.standard.source);
                         let reason = registration_import_reason(&imported);
-                        let seeds = rating_seeds(imported, at);
+                        let seeds = rating_seeds(imported);
                         let updated = blocking("Deadlock", move || {
                             repo.refresh_unplayed_provisional(
                                 guild,
@@ -792,7 +791,7 @@ impl DeadlockHandler {
                 } else {
                     let imported = self.ratings.fetch(account, at).await;
                     let summary = registration_import_summary(&imported);
-                    let seeds = rating_seeds(imported, at);
+                    let seeds = rating_seeds(imported);
                     let name = c.display_name.clone();
                     blocking("Deadlock", move || {
                         repo.enroll(guild, user, i64::from(account), &name, &seeds, at)
@@ -1503,7 +1502,7 @@ fn market_summary(market: Option<&DeadlockMarket>, at: i64) -> String {
         ),
     }
 }
-fn rating_seeds(imported: ImportedRatings, _at: i64) -> Vec<DeadlockSeed> {
+fn rating_seeds(imported: ImportedRatings) -> Vec<DeadlockSeed> {
     [
         (DeadlockFormat::Standard, imported.standard),
         (DeadlockFormat::StreetBrawl, imported.brawl),

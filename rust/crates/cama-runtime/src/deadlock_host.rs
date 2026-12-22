@@ -734,7 +734,7 @@ impl DeadlockHostWorker {
         let job = job.clone();
         blocking("Deadlock host", move || {
             DeadlockHostRepository::new(&path)
-                .record_evidence(&job, &evidence, unix_now())
+                .record_evidence(&job, &evidence)
                 .map_err(|e| e.to_string())?;
             DeadlockRepository::new(&path)
                 .record_result(

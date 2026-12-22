@@ -26,6 +26,7 @@ use cama_db::player_trivia::{
 use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
 use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -45,8 +46,6 @@ use crate::registration::{
 const COMPONENT_PREFIX: &str = "player_trivia:";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
 const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const COMMAND_RATE_LIMIT: Duration = Duration::from_secs(5);
 const OPTION_LABELS: [&str; 4] = ["A", "B", "C", "D"];
 
@@ -769,10 +768,7 @@ impl PlayerTriviaRuntimeState {
     }
 
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.config.admin_user_ids.contains(&user_id)
-            || permissions.is_some_and(|value| {
-                value & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
     }
 
     fn take_command_rate_limit(&self, user_id: i64) -> Result<Option<f64>, String> {

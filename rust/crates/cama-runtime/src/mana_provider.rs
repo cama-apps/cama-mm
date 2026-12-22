@@ -32,7 +32,6 @@ use cama_db::tip_repository::TipRepository;
 use cama_domain::clock::{SharedClock, SystemClock};
 use cama_domain::mana::{Land, mana_day_label_at};
 
-use crate::ApplicationConfig;
 use crate::discord_transport::{
     DiscordIdPlayerNameResolver, GuildPlayerNameDirectory, GuildPlayerNameResolver,
 };
@@ -103,14 +102,9 @@ pub struct ManaRegistrationProvider {
 
 impl ManaRegistrationProvider {
     #[must_use]
-    pub fn new(
-        database_path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        discord: Arc<dyn ManaDiscordPort>,
-    ) -> Self {
+    pub fn new(database_path: impl AsRef<Path>, discord: Arc<dyn ManaDiscordPort>) -> Self {
         Self::from_parts(
             database_path.as_ref().to_path_buf(),
-            config.values.white_bankrupt_stipend,
             discord,
             Arc::new(SystemClock),
         )
@@ -118,7 +112,6 @@ impl ManaRegistrationProvider {
 
     fn from_parts(
         database_path: PathBuf,
-        _white_stipend: i64,
         discord: Arc<dyn ManaDiscordPort>,
         clock: SharedClock,
     ) -> Self {
@@ -262,8 +255,7 @@ impl ManaInteractionHandler {
             });
         self.render_member_names(guild_id, std::slice::from_mut(&mut member))
             .await?;
-        self.single_command(user_id, guild_id, member, responder)
-            .await
+        self.single_command(guild_id, member, responder).await
     }
 
     async fn render_member_names(
@@ -309,7 +301,6 @@ impl ManaInteractionHandler {
 
     async fn single_command(
         &self,
-        _invoker_id: i64,
         guild_id: i64,
         member: ManaGuildMember,
         responder: Arc<dyn InteractionResponder>,

@@ -224,6 +224,13 @@ pub trait GuildPlayerNameResolver: Send + Sync {
         player_ids: &[i64],
     ) -> Result<GuildPlayerNameDirectory, String>;
 
+    /// One player's name from the cached directory.
+    fn player_name(&self, guild_id: i64, player_id: i64) -> String {
+        self.names_for_guild(guild_id, &[player_id])
+            .unwrap_or_default()
+            .resolve(player_id)
+    }
+
     /// Names for async rendering paths. Resolvers backed by a live transport
     /// also fetch members missing from the cache; the default is the cached
     /// directory, and a failed lookup yields no names rather than an ID.

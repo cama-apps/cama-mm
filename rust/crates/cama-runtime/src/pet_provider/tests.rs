@@ -297,6 +297,31 @@ fn config() -> ApplicationConfig {
     .expect("provider test config")
 }
 
+#[test]
+fn the_eating_warning_hints_at_the_cost_without_the_numbers() {
+    let (database, _provider, _pet_id) = fixture(false);
+    let pet = PetRepository::new(database.path())
+        .get_active_pet(
+            i64::try_from(OWNER).expect("owner id"),
+            Some(i64::try_from(GUILD).expect("guild id")),
+        )
+        .expect("read the pet")
+        .expect("an active pet");
+    let warning = eating_warning_embed(&pet).description;
+    for hint in [
+        "Eat **Provider Test Pet**?",
+        "tax your future earnings",
+        "This cannot be undone.",
+        "gone forever",
+    ] {
+        assert!(warning.contains(hint), "{hint:?} is missing: {warning}");
+    }
+    assert!(
+        !warning.contains(|character: char| character.is_ascii_digit()),
+        "the odds and amounts stay a surprise: {warning}"
+    );
+}
+
 #[tokio::test]
 async fn brawl_channel_gate_accepts_channel_and_parent_thread_only() {
     let database = NamedTempFile::new().expect("temporary database");

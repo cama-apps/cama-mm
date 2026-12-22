@@ -29,7 +29,8 @@ use cama_db::match_runtime::{PendingMatchRecord, PendingMatchRepository, Pending
 use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
-use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
+use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize, escape_discord_text};
+use cama_domain::permissions::manages_guild;
 use cama_domain::player::Player;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -58,15 +59,12 @@ use crate::registration::{
 };
 use crate::runtime_ports::MatchLobbySnapshot;
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 /// The final pick is acknowledged before completion waits for its lobby
 /// scope, so this wait is not bound by Discord's initial-response window.
 /// Lobby joins and ready checks hold the scope lock across Discord calls.
 const COMPLETION_LOBBY_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAFT_COMPONENT_PREFIX: &str = "draft";
-const COMPLETION_ERROR_WITHOUT_MATCH: &str = "⚠️ Draft complete but encountered an error during match setup. Use `/draft start` to try again.";
 const FINAL_PICK_REOPENED: &str =
     "⚠️ The draft could not be finalized, so the last pick was undone. Pick again to finish it.";
 const FINAL_PICK_REOPEN_FAILED: &str =
@@ -86,8 +84,7 @@ pub enum DraftProviderBuildError {
 /// Narrow completion hook implemented by the live match provider at
 /// composition time. Draft owns durable pending-match creation; the match
 /// provider owns reminder task cancellation/replacement and Discord reminder
-/// delivery. The default adapter is intentionally inert for transitional
-/// construction and tests that do not install MatchProvider.
+/// delivery.
 #[async_trait]
 pub trait DraftReminderScheduler: Send + Sync {
     async fn schedule_betting_reminders(&self, pending: PendingMatchRecord) -> Result<(), String>;
@@ -636,7 +633,6 @@ impl InteractionHandler for DraftHandler {
             InteractionRequest::Command {
                 name,
                 user_id,
-                user_display_name,
                 guild_id,
                 channel_id,
                 member_permissions,
@@ -651,7 +647,6 @@ impl InteractionHandler for DraftHandler {
                 }
                 self.handle_command(
                     user_id,
-                    user_display_name,
                     guild_id,
                     channel_id,
                     member_permissions,
@@ -664,13 +659,12 @@ impl InteractionHandler for DraftHandler {
             InteractionRequest::Component {
                 custom_id,
                 user_id,
-                user_display_name,
                 guild_id,
                 ..
             } => {
                 let user_id = signed_id(user_id, "user")?;
                 let guild_id = guild_id.map(|id| signed_id(id, "guild")).transpose()?;
-                self.handle_component(user_id, user_display_name, guild_id, &custom_id, responder)
+                self.handle_component(user_id, guild_id, &custom_id, responder)
                     .await
                     .map_err(Into::into)
             }
@@ -2220,11 +2214,9 @@ impl DraftHandler {
         .await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_command(
         &self,
         user_id: i64,
-        user_display_name: String,
         guild_id: Option<i64>,
         channel_id: Option<i64>,
         permissions: Option<u64>,
@@ -2261,7 +2253,6 @@ impl DraftHandler {
                 self.restart(
                     guild_id,
                     user_id,
-                    user_display_name,
                     is_admin(&self.config, user_id, permissions),
                     responder,
                 )
@@ -2748,7 +2739,6 @@ impl DraftHandler {
         &self,
         guild_id: i64,
         user_id: i64,
-        _user_name: String,
         admin: bool,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
@@ -2857,11 +2847,9 @@ impl DraftHandler {
             ))).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_component(
         &self,
         user_id: i64,
-        user_name: String,
         guild_id: Option<i64>,
         custom_id: &str,
         responder: Arc<dyn InteractionResponder>,
@@ -2941,11 +2929,11 @@ impl DraftHandler {
                     .await
             }
             DraftComponent::Pick(player_id) => {
-                self.pick_player(guild_id, user_id, handle, player_id, user_name, &responder)
+                self.pick_player(guild_id, user_id, handle, player_id, &responder)
                     .await
             }
             DraftComponent::Preference(side) => {
-                self.side_preference(guild_id, user_id, handle, side, &responder)
+                self.side_preference(user_id, handle, side, &responder)
                     .await
             }
         }
@@ -3262,7 +3250,6 @@ impl DraftHandler {
         user_id: i64,
         handle: Arc<Mutex<DraftState>>,
         player_id: i64,
-        _user_name: String,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let previous = lock_state(&handle).clone();
@@ -3327,7 +3314,6 @@ impl DraftHandler {
 
     async fn side_preference(
         &self,
-        _guild_id: i64,
         user_id: i64,
         handle: Arc<Mutex<DraftState>>,
         side: Option<Side>,
@@ -3491,8 +3477,7 @@ impl DraftHandler {
                 pending_match_id,
                 "durable draft financial setup failed and remains retryable"
             );
-            return financial_setup_retry_response(&responder, pending_match_id, error, deferred)
-                .await;
+            return financial_setup_retry_response(&responder, pending_match_id, deferred).await;
         }
         let pending = self
             .load_pending_match(guild_id, pending_match_id)
@@ -3564,13 +3549,7 @@ impl DraftHandler {
             warn!(%error, pending_match_id = pending.pending_match_id, "draft completion source edit failed");
             drop(_operation_guard);
             let _ = self.lobbies.refresh_first_game_pool_lobbies(guild_id).await;
-            return completion_response(
-                &responder,
-                Some(pending.pending_match_id),
-                error.to_string(),
-                deferred,
-            )
-            .await;
+            return completion_response(&responder, pending.pending_match_id, deferred).await;
         }
         self.publish_persisted_completion(&state, &pending, &plan)
             .await?;
@@ -4148,7 +4127,7 @@ fn live_embed(state: &DraftState) -> InteractionEmbed {
             (state.current_pick_index / 2 + 1).min(4),
             state.radiant_rating_total(),
             state.dire_rating_total(),
-            title_case(team),
+            capitalize(team),
             state.current_pick_index % 2 + 1,
         ),
         footer: Some(format!(
@@ -4573,17 +4552,7 @@ fn other_captain(state: &DraftState, captain: i64) -> Option<i64> {
 }
 
 fn is_admin(config: &DraftConfig, user_id: i64, permissions: Option<u64>) -> bool {
-    config.admin_user_ids.contains(&user_id)
-        || permissions.is_some_and(|permissions| {
-            permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-        })
-}
-
-fn title_case(value: &str) -> String {
-    let mut chars = value.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().collect::<String>() + chars.as_str()
-    })
+    config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
 }
 
 fn f64_bits(value: f64) -> String {
@@ -4659,19 +4628,14 @@ async fn delete_followup(
 
 async fn completion_response(
     responder: &Arc<dyn InteractionResponder>,
-    pending_match_id: Option<i64>,
-    _error: String,
+    pending_match_id: i64,
     deferred: bool,
 ) -> Result<(), String> {
-    let content = pending_match_id.map_or_else(
-        || COMPLETION_ERROR_WITHOUT_MATCH.to_owned(),
-        |id| format!(
-            "⚠️ Draft complete — Match #{id} was created, but an error occurred while announcing it. Betting and recording still work: play the match and use `/record`, or use `/record abort` to cancel it."
-        ),
-    );
-    let response = InteractionResponse::message(content)
-        .ephemeral()
-        .without_mentions();
+    let response = InteractionResponse::message(format!(
+        "⚠️ Draft complete — Match #{pending_match_id} was created, but an error occurred while announcing it. Betting and recording still work: play the match and use `/record`, or use `/record abort` to cancel it."
+    ))
+    .ephemeral()
+    .without_mentions();
     if deferred {
         responder.followup(response).await
     } else {
@@ -4683,7 +4647,6 @@ async fn completion_response(
 async fn financial_setup_retry_response(
     responder: &Arc<dyn InteractionResponder>,
     pending_match_id: i64,
-    _error: String,
     deferred: bool,
 ) -> Result<(), String> {
     let response = InteractionResponse::message(format!(

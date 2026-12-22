@@ -13,8 +13,8 @@ use cama_domain::embed_safety::{
     DESCRIPTION_LIMIT, EmbedModel, FIELD_VALUE_LIMIT, add_lines_field, truncate_field,
 };
 use cama_domain::formatting::{
-    collapse_whitespace, format_grouped, format_grouped_signed, format_grouped_unsigned, format_jc,
-    format_signed_jc,
+    capitalize, collapse_whitespace, format_grouped, format_grouped_signed,
+    format_grouped_unsigned, format_jc, format_signed_jc,
 };
 use cama_domain::permissions::{PermissionContext, has_admin_permission, has_tax_man_permission};
 
@@ -507,12 +507,7 @@ fn percent_or_na(numerator: f64, denominator: f64, precision: usize) -> String {
 fn title_case(value: &str) -> String {
     value
         .split_whitespace()
-        .map(|word| {
-            let mut characters = word.chars();
-            characters.next().map_or_else(String::new, |first| {
-                first.to_uppercase().collect::<String>() + characters.as_str()
-            })
-        })
+        .map(capitalize)
         .collect::<Vec<_>>()
         .join(" ")
 }

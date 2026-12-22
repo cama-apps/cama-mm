@@ -22,6 +22,7 @@ use cama_db::duel_repository::{DuelChallenge, DuelChallengeRepository, DuelStatu
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::formatting::escape_discord_text;
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 
 use crate::application_config::ApplicationConfig;
@@ -44,8 +45,6 @@ use crate::registration::{
 };
 
 const COMPONENT_PREFIX: &str = "duel:";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 
 #[derive(Clone)]
 pub struct DuelRegistrationProvider {
@@ -811,9 +810,7 @@ impl DuelInteractionHandler {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
         if !self.admin_user_ids.contains(&context.user_id)
-            && !context.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            && !manages_guild(context.member_permissions)
         {
             return respond_ephemeral(
                 &responder,

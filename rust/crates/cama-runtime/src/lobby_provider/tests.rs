@@ -1691,7 +1691,7 @@ fn low_priority_queue_ban_tracks_assignment_across_both_lobbies() {
     }
     repository.set_low_priority(&assignment).unwrap();
     let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
-    let now = unix_time_now() as i64;
+    let now = unix_now_precise() as i64;
     assert!(moderation.any_suspended(&players, scope, now).unwrap());
     repository
         .clear_low_priority(10, Some(42), 900, None)
@@ -1779,7 +1779,7 @@ async fn suspension_and_first_day_of_low_priority_block_private_joins() {
         vec![lobby_option(LobbyKind::Open)],
     )
     .await;
-    let now = unix_time_now() as i64;
+    let now = unix_now_precise() as i64;
     ModerationService::new(ModerationRepository::new(database.path()))
         .create_suspension(CreateSuspension {
             discord_id: 20,
@@ -2443,7 +2443,7 @@ async fn readycheck_explains_status_join_age_and_automatic_confirmations() {
         .load(scope.lobby_id(), Some(42))
         .expect("load lobby row")
         .expect("persisted lobby");
-    let now = unix_time_now();
+    let now = unix_now_precise();
     persisted.player_join_times = BTreeMap::from([
         (10, now - 3_605.0),
         (20, now - 1_205.0),
@@ -2583,7 +2583,7 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
 
     let removed = provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     assert_eq!(removed, 2);
@@ -2646,7 +2646,7 @@ async fn readycheck_sweep_publicly_names_removed_players_in_the_lobby_thread() {
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now() + 3_600.0)
+            .sweep_due_readychecks(unix_now_precise() + 3_600.0)
             .await,
         0,
         "one ready check sweeps once"
@@ -2799,7 +2799,7 @@ async fn halfway_readycheck_reminder_skips_confirmed_players_and_leavers() {
         scope,
         AppUserId(20),
         generation.message_id,
-        unix_time_now(),
+        unix_now_precise(),
     ));
     assert_eq!(state.service.leave_lobby(AppUserId(30), scope), Ok(true));
     let sent_before = transport.sent_messages().len();
@@ -2830,7 +2830,7 @@ async fn readycheck_sweep_keeps_players_reserved_by_an_in_flight_match() {
 
     let removed = provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     assert_eq!(removed, 1);
@@ -2868,7 +2868,7 @@ async fn swept_readycheck_expires_and_stops_updating() {
 
     provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     let repaints = readycheck_edits();
@@ -2991,7 +2991,7 @@ async fn readycheck_after_expiry_posts_a_new_message() {
     let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
     provider
         .handler
-        .sweep_due_readychecks(unix_time_now())
+        .sweep_due_readychecks(unix_now_precise())
         .await;
 
     let responder = dispatch_command(
@@ -3046,7 +3046,7 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
             scope,
             AppUserId(player_id),
             AppMessageId(5_000),
-            unix_time_now(),
+            unix_now_precise(),
         ));
     }
     let edits_before = transport.edit_count();
@@ -3054,7 +3054,7 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now())
+            .sweep_due_readychecks(unix_now_precise())
             .await,
         0
     );
@@ -3135,8 +3135,8 @@ async fn unconfirmed_readycheck_fixture(
         .load(scope.lobby_id(), Some(42))
         .expect("load lobby row")
         .expect("persisted lobby");
-    let long_ago = unix_time_now() - 3_605.0;
-    let overdue_check_at = unix_time_now() - READYCHECK_SWEEP_SECONDS - 1.0;
+    let long_ago = unix_now_precise() - 3_605.0;
+    let overdue_check_at = unix_now_precise() - READYCHECK_SWEEP_SECONDS - 1.0;
     persisted.player_join_times = BTreeMap::from([(10, long_ago), (20, long_ago), (30, long_ago)]);
     repository.save(&persisted).expect("age lobby signups");
 
@@ -3177,7 +3177,7 @@ async fn failed_sweep_notice_delivery_does_not_block_the_sweep_and_recovers_once
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now())
+            .sweep_due_readychecks(unix_now_precise())
             .await,
         2,
         "the durable notice retry must not block the sweep"
@@ -3654,7 +3654,7 @@ async fn readycheck_sweep_does_not_prune_without_the_durable_notice_outbox() {
         .expect("open lobby database")
         .execute("DROP TABLE app_kv", [])
         .expect("remove ready-check notice outbox");
-    let now = unix_time_now();
+    let now = unix_now_precise();
 
     assert_eq!(provider.handler.sweep_due_readychecks(now).await, 0);
 
@@ -3771,7 +3771,7 @@ async fn full_lobby_readycheck_fixture(
         .expect("persisted lobby");
     persisted
         .player_join_times
-        .insert(20, unix_time_now() - 11.0 * 60.0);
+        .insert(20, unix_now_precise() - 11.0 * 60.0);
     repository.save(&persisted).expect("age the signup");
     drop(provider);
 
@@ -3950,7 +3950,7 @@ async fn readycheck_push_notification_fires_when_a_hydrated_lobby_exceeds_the_th
     for player_id in [20, 30] {
         persisted
             .player_join_times
-            .insert(player_id, unix_time_now() - 11.0 * 60.0);
+            .insert(player_id, unix_now_precise() - 11.0 * 60.0);
     }
     repository.save(&persisted).expect("age the signups");
     drop(provider);
@@ -4012,7 +4012,7 @@ async fn successful_bell_shortcut_advertises_in_the_persisted_origin_channel() {
         .expect("persisted lobby");
     persisted
         .player_join_times
-        .insert(10, unix_time_now() - 11.0 * 60.0);
+        .insert(10, unix_now_precise() - 11.0 * 60.0);
     repository.save(&persisted).expect("age the signup");
     let restarted = provider_for(&database, transport.clone());
     let push_publisher = Arc::new(RecordingPushPublisher::default());
@@ -4711,8 +4711,8 @@ async fn failed_readycheck_publication_releases_the_permit_for_the_next_attempt(
     let database = database_with_players(&[(10, "Creator"), (20, "Afk")]);
     let transport = Arc::new(RecordingTransport::default());
     let scope = LobbyScope::new(AppGuildId(42), LobbyKind::Open);
-    let long_ago = unix_time_now() - 3_605.0;
-    let stale_check_at = unix_time_now() - 2_400.0;
+    let long_ago = unix_now_precise() - 3_605.0;
+    let stale_check_at = unix_now_precise() - 2_400.0;
     {
         let provider = provider_for(&database, transport.clone());
         create_lobby_and_join_player(&provider, LobbyKind::Open, 10, "Creator", 20, "Afk").await;
@@ -6347,7 +6347,7 @@ async fn manual_ready_survives_expiry_and_is_shown_in_the_next_check_without_a_p
     assert_eq!(
         provider
             .handler
-            .sweep_due_readychecks(unix_time_now())
+            .sweep_due_readychecks(unix_now_precise())
             .await,
         1
     );

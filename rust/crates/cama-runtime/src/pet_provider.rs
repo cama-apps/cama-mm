@@ -573,14 +573,6 @@ impl PetInteractionHandler {
             .await
     }
 
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.state
-            .player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn handle_command(
         &self,
         request: InteractionRequest,
@@ -632,14 +624,8 @@ impl PetInteractionHandler {
 
         match subcommand {
             "adopt" => {
-                self.command_adopt(
-                    user_id,
-                    guild_id,
-                    &user_display_name,
-                    sub_options,
-                    responder,
-                )
-                .await
+                self.command_adopt(user_id, guild_id, sub_options, responder)
+                    .await
             }
             "status" => {
                 self.command_status(
@@ -943,7 +929,6 @@ impl PetInteractionHandler {
         &self,
         user_id: i64,
         guild_id: i64,
-        _display_name: &str,
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
@@ -952,7 +937,7 @@ impl PetInteractionHandler {
             .map(str::to_owned)
             .unwrap_or_else(|| "standard".to_owned());
         responder.defer(false).await?;
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let flavor = Arc::clone(&self.state.flavor);
         let result = self
             .run_service(move |service| {
@@ -988,7 +973,7 @@ impl PetInteractionHandler {
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
         let public = optional_bool(options, "public").unwrap_or(false);
         responder.defer(!public).await?;
-        let target_name = self.render_player_name(target.0, guild_id).await;
+        let target_name = self.state.player_names.player_name(guild_id, target.0);
         let built = self
             .build_status(target.0, guild_id, &target_name, target.0 == user_id)
             .await?;
@@ -1175,7 +1160,7 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         responder.defer(true).await?;
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let response = self
             .run_brawl(move |commands| {
                 let interaction = brawl_interaction(user_id, guild_id, 0, display_name, true);
@@ -1368,7 +1353,7 @@ impl PetInteractionHandler {
         let target =
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
         responder.defer(false).await?;
-        let name = self.render_player_name(target.0, guild_id).await;
+        let name = self.state.player_names.player_name(guild_id, target.0);
         let database_path = self.state.database_path.clone();
         let now = Utc::now().timestamp();
         let (pets, camadex, callingdex) = self
@@ -1480,7 +1465,7 @@ impl PetInteractionHandler {
             )
             .await;
         }
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let mut interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
         if channel_id != self.state.pet_channel_id.unwrap_or(channel_id) {
             interaction.parent_channel_id = self.state.pet_channel_id;
@@ -1776,7 +1761,7 @@ impl PetInteractionHandler {
                 Some(self.render_pet(pet).await?)
             }
         } else if let Some(dead) = data.0.last_dead.as_ref() {
-            Some(self.render_tombstone(&dead.name, dead.pet_id).await?)
+            Some(self.render_tombstone(&dead.name).await?)
         } else {
             None
         };
@@ -1837,7 +1822,7 @@ impl PetInteractionHandler {
                 .map_err(Into::into);
         }
         responder.defer(false).await?;
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let owner = state.owner_id;
         let result = self
             .run_service(move |service| match operation.as_str() {
@@ -2004,10 +1989,7 @@ impl PetInteractionHandler {
                 return followup_error(&responder, error).await;
             }
         };
-        let attachment = self
-            .render_altar(&outcome.dead_pet.name, outcome.dead_pet.pet_id)
-            .await
-            .ok();
+        let attachment = self.render_altar(&outcome.dead_pet.name).await.ok();
         let response = response_embed(
             build_altar_success_embed(&outcome),
             attachment,
@@ -2226,7 +2208,7 @@ impl PetInteractionHandler {
             .parse::<i64>()
             .map_err(|_| "invalid brawl id".to_owned())?;
         let verb = parts.next().unwrap_or_default().to_owned();
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         let interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
         let mut challenge = self
             .state
@@ -2423,7 +2405,7 @@ impl PetInteractionHandler {
         let Some(battle_lock) = self.state.battle_lock(brawl_id)? else {
             return respond_battle_inactive(&responder).await;
         };
-        let display_name = self.render_player_name(user_id, guild_id).await;
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
         // Serialize with the other duelist's click and the round timer, from
         // reading the handle through the board edit, so edits land in order.
         let _battle_guard = battle_lock.lock().await;
@@ -2952,14 +2934,14 @@ impl PetInteractionHandler {
         .await?
     }
 
-    async fn render_altar(&self, name: &str, seed: i64) -> Result<InteractionAttachment, String> {
+    async fn render_altar(&self, name: &str) -> Result<InteractionAttachment, String> {
         let name = name.to_owned();
         let assets = Arc::clone(&self.state.assets);
         offload("render altar", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
-            let file = assets.get_altar_card(&name, seed);
+            let file = assets.get_altar_card(&name);
             let filename = file.filename.clone();
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
@@ -2967,18 +2949,14 @@ impl PetInteractionHandler {
         .await?
     }
 
-    async fn render_tombstone(
-        &self,
-        name: &str,
-        seed: i64,
-    ) -> Result<InteractionAttachment, String> {
+    async fn render_tombstone(&self, name: &str) -> Result<InteractionAttachment, String> {
         let name = name.to_owned();
         let assets = Arc::clone(&self.state.assets);
         offload("render tombstone", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
-            let file = assets.get_tombstone_card(&name, seed);
+            let file = assets.get_tombstone_card(&name);
             let filename = file.filename.clone();
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))

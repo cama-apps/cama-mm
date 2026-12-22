@@ -1,4 +1,5 @@
 use crate::registration::CommandOptionChoice;
+use cama_domain::permissions::{ADMINISTRATOR_PERMISSION, MANAGE_GUILD_PERMISSION};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -192,7 +193,7 @@ async fn dota_settings_merge_read_reset_are_guild_scoped() {
             vec![],
             801,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert!(initial.last().content.contains("deployment default"));
@@ -213,7 +214,7 @@ async fn dota_settings_merge_read_reset_are_guild_scoped() {
             ],
             802,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert!(update.last().content.contains("future shuffles"));
@@ -232,7 +233,7 @@ async fn dota_settings_merge_read_reset_are_guild_scoped() {
             vec![integer_option("tv_delay", 2)],
             803,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     let merged = repository.dota_hosting_options(GUILD as i64).unwrap();
@@ -249,7 +250,7 @@ async fn dota_settings_merge_read_reset_are_guild_scoped() {
             vec![],
             804,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert_eq!(
@@ -303,7 +304,7 @@ async fn dota_settings_reject_unauthorized_invalid_and_unacknowledged_writes() {
                 vec![invalid],
                 811,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ))
             .await;
         assert!(!response.last().content.contains("settings saved"));
@@ -322,7 +323,7 @@ async fn dota_settings_reject_unauthorized_invalid_and_unacknowledged_writes() {
                 vec![integer_option("server_region", 31)],
                 812,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ),
             responder,
         )
@@ -338,7 +339,7 @@ async fn dota_settings_reject_unauthorized_invalid_and_unacknowledged_writes() {
         vec![integer_option("server_region", 31)],
         813,
         ADMIN,
-        Some(MANAGE_GUILD),
+        Some(MANAGE_GUILD_PERMISSION),
     );
     if let InteractionRequest::Command { guild_id, .. } = &mut request {
         *guild_id = Some(0);
@@ -377,7 +378,7 @@ async fn dota_configure_rejects_empty_invalid_and_non_guild_requests_before_defe
                 options,
                 820,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ))
             .await;
         assert!(
@@ -394,7 +395,7 @@ async fn dota_configure_rejects_empty_invalid_and_non_guild_requests_before_defe
         vec![integer_option("server_region", 31)],
         821,
         ADMIN,
-        Some(MANAGE_GUILD),
+        Some(MANAGE_GUILD_PERMISSION),
     );
     if let InteractionRequest::Command { guild_id, .. } = &mut request {
         *guild_id = Some(0);
@@ -425,7 +426,7 @@ async fn dota_configure_defers_valid_requests_and_keeps_future_defaults_unchange
             vec![integer_option("server_region", 2)],
             822,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert_eq!(*response.defers.lock().unwrap(), vec![true]);
@@ -502,7 +503,7 @@ async fn dota_configure_requires_acknowledgement_before_queueing_active_settings
             ],
             823,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         )
     };
     let responder = Arc::new(RecordingResponder::default());
@@ -624,7 +625,6 @@ fn correctmatch_contract_is_exact_and_required() {
 const GUILD: u64 = 42_001;
 const ADMIN: u64 = 42_002;
 const TARGET: u64 = 42_003;
-const MANAGE_GUILD: u64 = 1 << 5;
 
 #[derive(Default)]
 struct RecordingResponder {
@@ -1113,7 +1113,7 @@ impl ProviderFixture {
             options,
             interaction_id,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await
     }
@@ -1926,7 +1926,7 @@ async fn test_adjust_rating_allows_many_games_and_preserves_rd() {
             ],
             33,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         )
         .await
         .last();
@@ -1967,7 +1967,7 @@ async fn test_admin_rating_commands_allow_values_above_seed_scale_adjust_rating(
             ],
             35,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         )
         .await;
     assert_eq!(fixture.rating(TARGET).0, Some(3_200.0));
@@ -2010,7 +2010,7 @@ async fn test_admin_rating_commands_reject_values_above_sanity_ceiling_adjust_ra
             ],
             37,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         )
         .await
         .last();
@@ -2036,7 +2036,7 @@ async fn test_adjust_rd_preserves_rating_and_volatility() {
             ],
             38,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         )
         .await
         .last();
@@ -2081,7 +2081,7 @@ async fn test_adjust_rd_rejects_invalid_rd() {
             ],
             40,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         )
         .await
         .last();
@@ -2187,7 +2187,7 @@ async fn test_lowprio_add_dms_the_player_after_acknowledging_with_the_reason_onl
             ],
             1,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
 
@@ -2261,7 +2261,7 @@ async fn test_lowprio_add_survives_a_player_with_closed_dms() {
             ],
             7,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
 
@@ -2300,7 +2300,7 @@ async fn test_lowprio_add_dm_reflects_the_default_win_requirement_and_omits_a_mi
             vec![user_option("user", TARGET, "Target")],
             2,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
 
@@ -2323,7 +2323,7 @@ async fn test_lowprio_add_does_not_dm_unregistered_players_or_non_admins() {
             vec![user_option("user", TARGET, "Target")],
             3,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert!(
@@ -2357,7 +2357,7 @@ async fn test_lowprio_remove_stays_silent_toward_the_player() {
             vec![user_option("user", TARGET, "Target")],
             5,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert_eq!(fixture.direct_messages().len(), 1);
@@ -2371,7 +2371,7 @@ async fn test_lowprio_remove_stays_silent_toward_the_player() {
             ],
             6,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert_eq!(
@@ -2396,7 +2396,7 @@ async fn test_lowprio_writes_its_audit_trail_with_the_state_change() {
             ],
             1,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     fixture
@@ -2405,7 +2405,7 @@ async fn test_lowprio_writes_its_audit_trail_with_the_state_change() {
             vec![user_option("user", TARGET, "Target")],
             1,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
 
@@ -2525,7 +2525,7 @@ async fn dota_betting_control_is_acknowledged_audited_and_survives_explicit_exte
             options("suspend"),
             890,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert!(response.last().content.contains("Betting suspended"));
@@ -2547,7 +2547,7 @@ async fn dota_betting_control_is_acknowledged_audited_and_survives_explicit_exte
             options("resume"),
             891,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
     assert!(response.last().content.contains("suspension removed"));
@@ -2572,15 +2572,27 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
     let cases: Vec<(&str, InteractionRequest)> = vec![
         (
             "lowprio add",
-            admin_lowprio_command("add", vec![target()], 1, ADMIN, Some(MANAGE_GUILD)),
+            admin_lowprio_command(
+                "add",
+                vec![target()],
+                1,
+                ADMIN,
+                Some(MANAGE_GUILD_PERMISSION),
+            ),
         ),
         (
             "lowprio status",
-            admin_lowprio_command("status", vec![target()], 2, ADMIN, Some(MANAGE_GUILD)),
+            admin_lowprio_command(
+                "status",
+                vec![target()],
+                2,
+                ADMIN,
+                Some(MANAGE_GUILD_PERMISSION),
+            ),
         ),
         (
             "lowprio list",
-            admin_lowprio_command("list", Vec::new(), 3, ADMIN, Some(MANAGE_GUILD)),
+            admin_lowprio_command("list", Vec::new(), 3, ADMIN, Some(MANAGE_GUILD_PERMISSION)),
         ),
         (
             "givecoin",
@@ -2589,7 +2601,7 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
                 vec![target(), integer_option("amount", 5)],
                 4,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ),
         ),
         (
@@ -2599,7 +2611,7 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
                 vec![target()],
                 5,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ),
         ),
         (
@@ -2609,12 +2621,18 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
                 vec![target(), number_option("rating", 1_500.0)],
                 6,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ),
         ),
         (
             "recalibrate",
-            admin_command("recalibrate", vec![target()], 7, ADMIN, Some(MANAGE_GUILD)),
+            admin_command(
+                "recalibrate",
+                vec![target()],
+                7,
+                ADMIN,
+                Some(MANAGE_GUILD_PERMISSION),
+            ),
         ),
         (
             "moderation status",
@@ -2624,7 +2642,7 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
                 vec![player()],
                 8,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ),
         ),
         (
@@ -2635,7 +2653,7 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
                 Vec::new(),
                 9,
                 ADMIN,
-                Some(MANAGE_GUILD),
+                Some(MANAGE_GUILD_PERMISSION),
             ),
         ),
     ];
@@ -2684,7 +2702,7 @@ async fn admin_replies_name_players_and_issuers_without_mention_markup() {
             ],
             1,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await;
 
@@ -2694,7 +2712,7 @@ async fn admin_replies_name_players_and_issuers_without_mention_markup() {
             vec![user_option("user", TARGET, "account_name")],
             2,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await
         .last()
@@ -2713,7 +2731,7 @@ async fn admin_replies_name_players_and_issuers_without_mention_markup() {
             Vec::new(),
             3,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await
         .last()
@@ -2735,7 +2753,7 @@ async fn admin_replies_fall_back_to_the_resolved_option_name_never_an_id() {
             vec![user_option("user", TARGET, "Target Player")],
             1,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await
         .last()
@@ -2755,7 +2773,7 @@ async fn admin_replies_fall_back_to_the_resolved_option_name_never_an_id() {
             }],
             2,
             ADMIN,
-            Some(MANAGE_GUILD),
+            Some(MANAGE_GUILD_PERMISSION),
         ))
         .await
         .last()

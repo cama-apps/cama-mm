@@ -490,7 +490,7 @@ where
                 .copied()
                 .unwrap_or_default(),
         );
-        let event_key = self.personality_event_key(winner, loser, milestone.as_deref());
+        let event_key = self.personality_event_key(winner, milestone.as_deref());
         let winner_gain = BRAWL_WIN_HUNGER + get_species(&winner.species_id).match_feed_bonus;
         let loser_loss = BRAWL_LOSS_HUNGER
             - if brawl_traits(&loser.species_id).loss_insurance {
@@ -742,7 +742,6 @@ where
     fn personality_event_key(
         &mut self,
         winner: &Duelist,
-        _loser: &Duelist,
         milestone_key: Option<&str>,
     ) -> Option<String> {
         if let Some(milestone_key) = milestone_key {

@@ -16,6 +16,7 @@ use crate::replies::followup;
 use async_trait::async_trait;
 use cama_app::survey_commands as policy;
 use cama_db::survey as db;
+use cama_domain::permissions::manages_guild;
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{error, warn};
@@ -45,8 +46,6 @@ pub const SURVEY_RECOVERY_WAKE_INTERVAL: Duration = Duration::from_secs(30);
 const SURVEY_RESPONSE_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub const SURVEY_RESULTS_TIMEOUT: Duration =
     Duration::from_secs(policy::RESULTS_TIMEOUT_SECONDS as u64);
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const SURVEY_COMPONENT_PREFIX: &str = "survey:";
 const TEXT_MODAL_FIELD: &str = "answer";
 
@@ -1008,8 +1007,7 @@ impl SurveyInteractionHandler {
             guild_id.ok_or_else(|| "This command can only be used in a server.".to_owned())?,
             "guild",
         )?;
-        let permissions = member_permissions.unwrap_or_default();
-        if permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) == 0 {
+        if !manages_guild(member_permissions) {
             return Err(
                 "Admin only. You need Administrator or Manage Server permissions.".to_owned(),
             );

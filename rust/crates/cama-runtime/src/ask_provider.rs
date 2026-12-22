@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::ai_query_sqlite::SqliteAIQueryRepository;
-use cama_app::ai_services::{AIQueryRepository, AIService, GuildAiConfigPort, SQLQueryService};
+use cama_app::ai_services::{AIQueryRepository, AIService, SQLQueryService};
 use cama_app::ask::{
     AskConfig, AskQueryPort, AskRateLimiter, EMBED_ANSWER_LENGTH, EMBED_QUESTION_LENGTH,
     EmbedColor, MAX_QUESTION_LENGTH, MIN_QUESTION_LENGTH, RateLimitDecision, RateLimitRequest,
     format_query_result,
 };
 use cama_db::guild_config_repository::GuildConfigRepository;
-use cama_domain::guild_config::GuildConfigStore;
 use tracing::warn;
 
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_RED};
@@ -49,9 +48,7 @@ impl AskRegistrationProvider {
         let query = Arc::new(ProductionAskQuery {
             service: SQLQueryService::new(repository),
             ai,
-            guild_config: GuildAiConfig {
-                repository: GuildConfigRepository::new(database_path, ai_features_default),
-            },
+            guild_config: GuildConfigRepository::new(database_path, ai_features_default),
         });
         Self::with_ports(config, Arc::new(WindowRateLimiter::default()), query)
     }
@@ -232,7 +229,7 @@ impl InteractionHandler for AskHandler {
 struct ProductionAskQuery {
     service: SQLQueryService,
     ai: Arc<AIService>,
-    guild_config: GuildAiConfig,
+    guild_config: GuildConfigRepository,
 }
 
 impl AskQueryPort for ProductionAskQuery {
@@ -249,18 +246,6 @@ impl AskQueryPort for ProductionAskQuery {
             question,
             Some(asker_discord_id),
         )
-    }
-}
-
-struct GuildAiConfig {
-    repository: GuildConfigRepository,
-}
-
-impl GuildAiConfigPort for GuildAiConfig {
-    fn ai_enabled(&self, guild_id: i64) -> Result<bool, String> {
-        self.repository
-            .get_ai_enabled(guild_id)
-            .map_err(|error| error.to_string())
     }
 }
 

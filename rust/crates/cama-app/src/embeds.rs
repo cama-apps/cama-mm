@@ -885,6 +885,31 @@ mod tests {
     }
 
     #[test]
+    fn a_full_lobby_is_told_to_ready_check_before_the_shuffle() {
+        let field = |regular_count, name: &str| {
+            let request = LobbyEmbedRequest {
+                regular_count,
+                ..LobbyEmbedRequest::default()
+            };
+            create_lobby_embed(request, &[], &[], None)
+                .fields
+                .into_iter()
+                .find(|field| field.name == name)
+                .map(|field| field.value)
+        };
+        assert_eq!(
+            field(10, "✅ Ready!").as_deref(),
+            Some("Run `/readycheck` before `/shuffle`.")
+        );
+        assert_eq!(field(10, "Status"), None);
+        assert_eq!(
+            field(9, "Status").as_deref(),
+            Some("🟢 Open - Need 1 more player!")
+        );
+        assert_eq!(field(9, "✅ Ready!"), None);
+    }
+
+    #[test]
     fn test_lobby_embed_no_created_at_fallback() {
         let embed = create_lobby_embed(LobbyEmbedRequest::default(), &[], &[], None);
         assert!(

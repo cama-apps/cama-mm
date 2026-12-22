@@ -209,7 +209,6 @@ fn members(count: i64) -> Vec<ManaGuildMember> {
 fn provider(fixture: &Fixture, discord: FakeDiscord) -> ManaRegistrationProvider {
     ManaRegistrationProvider::from_parts(
         fixture.database.path().to_path_buf(),
-        5,
         Arc::new(discord),
         Arc::new(|| NOW),
     )

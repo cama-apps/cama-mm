@@ -30,8 +30,9 @@ use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
-use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize};
 use cama_domain::mana::ManaEffects;
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::task::JoinHandle;
@@ -54,8 +55,6 @@ use crate::{ApplicationConfig, ReminderHooks};
 const COMPONENT_PREFIX: &str = "trivia_";
 const CACHE_OBSERVER_NAME: &str = "trivia-image-cache";
 const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const QUESTION_GENERATION_RETRIES: usize = 15;
 const COMMAND_RATE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -410,13 +409,6 @@ impl InteractionHandler for TriviaInteractionHandler {
 }
 
 impl TriviaRuntimeState {
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn start_command(
         self: &Arc<Self>,
         request: InteractionRequest,
@@ -522,7 +514,7 @@ impl TriviaRuntimeState {
             }
         }
 
-        let user_display_name = self.render_player_name(user_id, guild_id).await;
+        let user_display_name = self.player_names.player_name(guild_id, user_id);
 
         let placeholder = TriviaQuestion {
             text: String::new(),
@@ -652,7 +644,7 @@ impl TriviaRuntimeState {
             trivia.reset_trivia_cooldown(target_id, Some(guild_id))
         })
         .await?;
-        let target_name = self.render_player_name(target_id, guild_id).await;
+        let target_name = self.player_names.player_name(guild_id, target_id);
         let message = if reset {
             format!("Trivia cooldown reset for **{target_name}**.")
         } else {
@@ -1132,10 +1124,7 @@ impl TriviaRuntimeState {
     }
 
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.config.admin_user_ids.contains(&user_id)
-            || permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
     }
 
     fn session_is_active(&self, user_id: i64, guild_id: i64) -> Result<bool, String> {
@@ -1405,13 +1394,6 @@ const fn difficulty_color(difficulty: &str) -> u32 {
 
 fn option_label(index: usize) -> char {
     ['A', 'B', 'C', 'D'].get(index).copied().unwrap_or('?')
-}
-
-fn capitalize(value: &str) -> String {
-    let mut characters = value.chars();
-    characters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(characters).collect()
-    })
 }
 
 struct TriviaImageCacheWarmObserver {

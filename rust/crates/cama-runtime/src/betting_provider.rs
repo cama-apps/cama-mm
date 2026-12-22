@@ -55,9 +55,12 @@ use cama_db::tip_repository::{TipRepository, TipRepositoryError};
 use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::{FIELD_VALUE_LIMIT, MAX_FIELDS, TOTAL_LIMIT, truncate_field};
-use cama_domain::formatting::{JOPACOIN_EMOTE, collapse_whitespace, format_grouped, format_jc};
+use cama_domain::formatting::{
+    JOPACOIN_EMOTE, capitalize, collapse_whitespace, format_grouped, format_jc,
+};
 use cama_domain::game_date::next_game_day_start_ts;
 use cama_domain::mana::{Land, ManaEffects, format_mana_badge};
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::tip_service::tip_fee_and_tithe;
 use chrono::Utc;
@@ -460,8 +463,6 @@ const DISBURSE_COMPONENT_PREFIX: &str = "disburse:";
 const TOWN_TRIAL_COMPONENT_PREFIX: &str = "tt_";
 const DISCOVER_COMPONENT_PREFIX: &str = "disc_";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const DEFAULT_RATE_WINDOW: Duration = Duration::from_secs(10);
 const DISBURSE_VOTES_PAGE_SIZE: usize = 15;
 const DISBURSE_VOTES_TTL: Duration = Duration::from_secs(300);
@@ -2603,8 +2604,8 @@ impl BettingInteractionHandler {
         let Some(guild_id) = guild_id else {
             return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
         };
-        let is_admin = permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            || self.config.admin_user_ids.contains(&user_id);
+        let is_admin =
+            manages_guild(Some(permissions)) || self.config.admin_user_ids.contains(&user_id);
         if !is_admin && !self.take_rate("bets", guild_id, user_id, 1, Duration::from_secs(60))? {
             return respond_ephemeral(responder, "Please wait before using /bets again.").await;
         }
@@ -3146,7 +3147,7 @@ impl BettingInteractionHandler {
             return response;
         }
         let admin_bypass = self.config.admin_user_ids.contains(&user_id)
-            || member_permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0;
+            || manages_guild(Some(member_permissions));
         let now = unix_now();
         if !bonus_spin {
             let path = self.database_path.clone();
@@ -4333,8 +4334,8 @@ impl BettingInteractionHandler {
             return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
         };
         let action = parse_nested_string(options, "action").unwrap_or_else(|| "status".to_owned());
-        let is_tax_man = permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            || self.config.tax_man_user_ids.contains(&user_id);
+        let is_tax_man =
+            manages_guild(Some(permissions)) || self.config.tax_man_user_ids.contains(&user_id);
         if matches!(action.as_str(), "reset" | "votes" | "execute") && !is_tax_man {
             return respond_ephemeral(responder, "Only Tax Men can manage disbursement proposals.")
                 .await;
@@ -5668,7 +5669,7 @@ fn balance_markets_embed(
         .min(start.saturating_add(BALANCE_MARKET_PAGE_SIZE));
     for position in &snapshot.prediction_exposure.positions[start..end] {
         let contracts = position.yes_contracts.saturating_add(position.no_contracts);
-        let position_status = title_case_token(&position.status);
+        let position_status = capitalize(&position.status);
         embed = embed.field(
             format!(
                 "#{} • {}",
@@ -5779,7 +5780,7 @@ fn balance_ledger_detail(row: &TaxLedgerEntry) -> String {
         "ledger_backfill" => "Opening balance".to_owned(),
         "dig" => "Dig balance change".to_owned(),
         "gamba" => "Wheel balance change".to_owned(),
-        source => title_case_token(&source.replace('_', " ")),
+        source => capitalize(&source.replace('_', " ")),
     };
     let related_type = row
         .related_type
@@ -5836,13 +5837,6 @@ fn short_balance_text(value: &str, limit: usize) -> String {
         result.push('…');
         result
     }
-}
-
-fn title_case_token(value: &str) -> String {
-    let mut chars = value.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().collect::<String>() + chars.as_str()
-    })
 }
 
 fn pct(value: i64, total: i64) -> f64 {

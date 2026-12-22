@@ -7,14 +7,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::blocking::{blocking, offload};
 use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
-use cama_app::ai_services::{
-    AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, PlayerContextPort,
-};
+use cama_app::ai_services::{AIService, FlavorEvent, FlavorTextService, PlayerContextPort};
 use cama_app::betting_reminder_messaging::{
     AllowedMentions as ReminderAllowedMentions, BettingFlavorPort,
     BettingMode as ReminderBettingMode, MentionUsers, PendingBettingState,
@@ -70,7 +68,7 @@ use cama_db::rating_history_repository::RatingHistoryRepository;
 use cama_db::shop_runtime::ShopRuntimeRepository;
 use cama_db::soft_avoid_repository::SoftAvoidRepository;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
-use cama_domain::clock::unix_now;
+use cama_domain::clock::{unix_now, unix_now_precise};
 use cama_domain::discord_content::{chunk_default_discord_content, chunk_discord_content};
 use cama_domain::dota_hosting::DotaHostingOptions;
 use cama_domain::dota_lobby::{
@@ -84,8 +82,8 @@ use cama_domain::formatting::{
     BettingDisplayOptions, JOPACOIN_EMOTE, LOW_PRIORITY_BADGE, ROLE_EMOJIS, ROLE_NAMES,
     escape_discord_text, format_betting_display,
 };
-use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating as OpenSkillRating};
+use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::player::Player;
 use cama_domain::rate_limiter::RateLimiter;
@@ -136,8 +134,6 @@ pub use crate::runtime_ports::{
     MatchPostMatchDebriefPort, MatchPostMatchDebriefRequest,
 };
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const SHUFFLE_RATE_LIMIT: usize = 2;
 const RECORD_RATE_LIMIT: usize = 3;
 const RATE_LIMIT_WINDOW: u64 = 30;
@@ -604,9 +600,10 @@ pub fn production_betting_flavor(
     let player_context: Arc<dyn PlayerContextPort> = Arc::new(
         crate::player_context::ProductionPlayerContext::new(&path, player_names),
     );
-    let guild_config: Arc<dyn GuildAiConfigPort> = Arc::new(ProductionBettingGuildAiConfig {
-        repository: GuildConfigRepository::new(&path, config.values.ai_features_enabled),
-    });
+    let guild_config = Arc::new(GuildConfigRepository::new(
+        &path,
+        config.values.ai_features_enabled,
+    ));
     Arc::new(FlavorTextService::new(ai_service, player_context).with_config(guild_config))
 }
 
@@ -2166,7 +2163,7 @@ impl MatchHandler {
             .lock()
             .map_err(|_| "match rate-limit lock was poisoned")?
             .check_at(
-                monotonic_seconds(),
+                unix_now_precise(),
                 scope,
                 context.guild_id,
                 context.user_id,
@@ -2178,9 +2175,7 @@ impl MatchHandler {
 
     fn is_admin(&self, context: &MatchCommandContext) -> bool {
         self.config.admin_user_ids.contains(&context.user_id)
-            || context.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            || manages_guild(context.member_permissions)
     }
 
     async fn handle_shuffle(
@@ -5633,15 +5628,11 @@ impl MatchHandler {
             }
         }
         if plan.locked_wager_refresh.is_some() {
-            let _ = self.refresh_shuffle_messages(&pending, true).await;
+            let _ = self.refresh_shuffle_messages(&pending).await;
         }
     }
 
-    async fn refresh_shuffle_messages(
-        &self,
-        pending: &PendingMatchRecord,
-        _locked: bool,
-    ) -> (usize, Vec<String>) {
+    async fn refresh_shuffle_messages(&self, pending: &PendingMatchRecord) -> (usize, Vec<String>) {
         let embed = match self.render_shuffle_embed(pending).await {
             Ok(embed) => embed,
             Err(error) => return (0, vec![error.to_string()]),
@@ -5705,7 +5696,7 @@ impl MatchHandler {
                 "pending match {pending_match_id} not found in guild {guild_id} for wager refresh"
             )
         })?;
-        let (refreshed, failures) = self.refresh_shuffle_messages(&pending, false).await;
+        let (refreshed, failures) = self.refresh_shuffle_messages(&pending).await;
         Ok(MatchWagerRefreshReport {
             attempted: refreshed.saturating_add(failures.len()),
             refreshed,
@@ -5791,7 +5782,7 @@ impl AdminMatchControl for MatchHandler {
         self.cancel_betting_tasks(request.guild_id, Some(request.pending_match_id));
         self.schedule_betting_reminders(&extension.pending_match, true);
         let (refreshed_routes, refresh_failures) = self
-            .refresh_shuffle_messages(&extension.pending_match, false)
+            .refresh_shuffle_messages(&extension.pending_match)
             .await;
         Ok(AdminExtendBettingResult {
             pending_match_id: request.pending_match_id,
@@ -5871,18 +5862,6 @@ impl BettingFlavorPort for StaticBettingFlavor {
     }
 }
 
-struct ProductionBettingGuildAiConfig {
-    repository: GuildConfigRepository,
-}
-
-impl GuildAiConfigPort for ProductionBettingGuildAiConfig {
-    fn ai_enabled(&self, guild_id: i64) -> Result<bool, String> {
-        self.repository
-            .get_ai_enabled(guild_id)
-            .map_err(|error| error.to_string())
-    }
-}
-
 fn participant_excluded_betting_seed(
     pending: &PendingMatchRecord,
 ) -> cama_db::dota_bet_seed_repository::SeedSplit {
@@ -5950,12 +5929,6 @@ fn reminder_discord_message(
         ),
         MentionUsers::Disabled => DiscordMessage::silent(response),
     }
-}
-
-fn monotonic_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |duration| duration.as_secs_f64())
 }
 
 const RETIRED_MATCH_MESSAGE: &str = "This pending match contains retired test players. Use `/record` with the abort result to refund it.";

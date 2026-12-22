@@ -1,4 +1,5 @@
 use crate::registration::CommandOptionChoice;
+use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, params};

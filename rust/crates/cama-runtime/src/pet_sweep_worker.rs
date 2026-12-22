@@ -326,7 +326,7 @@ impl PetSweepWorker {
                         pet.died_at.unwrap_or_else(|| Utc::now().timestamp()),
                         decay_per_day,
                     );
-                    loader.get_tombstone_card(&pet.name, pet.pet_id)
+                    loader.get_tombstone_card(&pet.name)
                 }
             };
             let bytes = file.bytes().to_vec();

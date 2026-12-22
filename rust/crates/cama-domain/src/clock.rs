@@ -13,6 +13,14 @@ pub fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
+/// Seconds since the Unix epoch, with the fraction.
+#[must_use]
+pub fn unix_now_precise() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
 /// Where a service reads the time, so tests can choose it. Any `Fn() -> i64`
 /// is a clock.
 pub trait Clock {

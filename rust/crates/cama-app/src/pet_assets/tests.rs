@@ -395,7 +395,7 @@ mod test_pet_asset_loader {
     #[test]
     fn test_get_tombstone_card_procedural_fallback() {
         let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
-        let file = loader.get_tombstone_card("Fluffy", 4);
+        let file = loader.get_tombstone_card("Fluffy");
         assert_eq!(file.filename, "pet_tombstone.png");
         assert_valid_card(&decode_card_png(file.bytes()));
     }
@@ -408,8 +408,8 @@ mod test_pet_asset_loader {
             authored_png(RasterImage::solid_card(Rgba(150, 150, 160, 255))),
         );
         let mut loader = PetAssetLoader::new(assets, procedural());
-        let alpha = loader.get_tombstone_card("Alpha", 1);
-        let beta = loader.get_tombstone_card("Beta", 2);
+        let alpha = loader.get_tombstone_card("Alpha");
+        let beta = loader.get_tombstone_card("Beta");
         assert_ne!(alpha.bytes(), beta.bytes());
         assert_eq!(alpha.filename, "pet_tombstone.png");
     }
@@ -429,7 +429,7 @@ mod test_pet_asset_loader {
     #[test]
     fn test_get_altar_card_falls_back_to_tombstone() {
         let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
-        let file = loader.get_altar_card("Fluffy", 4);
+        let file = loader.get_altar_card("Fluffy");
         assert_eq!(file.filename, "pet_tombstone.png");
     }
 
@@ -441,7 +441,7 @@ mod test_pet_asset_loader {
             authored_png(RasterImage::solid_card(Rgba(40, 20, 60, 255))),
         );
         let mut loader = PetAssetLoader::new(assets, procedural());
-        let file = loader.get_altar_card("Fluffy", 4);
+        let file = loader.get_altar_card("Fluffy");
         assert_eq!(file.filename, "pet_altar.png");
         assert_eq!(
             decode_card_png(file.bytes()).pixel(0, 0),
@@ -495,7 +495,7 @@ mod test_pet_asset_loader {
         );
         let mut direct_loader = PetAssetLoader::new(direct_assets, procedural());
         let egg = direct_loader.get_egg_card(4);
-        let altar = direct_loader.get_altar_card("Fluffy", 4);
+        let altar = direct_loader.get_altar_card("Fluffy");
         assert_eq!(egg.filename, "pet_egg.gif");
         assert_eq!(egg.bytes(), animated);
         assert_eq!(altar.filename, "pet_altar.gif");
@@ -511,7 +511,7 @@ mod test_pet_asset_loader {
             },
         );
         let mut tombstone_loader = PetAssetLoader::new(tombstone_assets, procedural());
-        let tombstone = tombstone_loader.get_tombstone_card("Fluffy", 4);
+        let tombstone = tombstone_loader.get_tombstone_card("Fluffy");
         let engraved = decode_png_raster(tombstone.bytes()).expect("engraved GIF first frame PNG");
         assert_eq!(tombstone.filename, "pet_tombstone.gif");
         assert_eq!(engraved.pixel(0, 0), Some(Rgba(255, 0, 0, 255)));
@@ -648,7 +648,7 @@ mod test_filesystem_pet_assets {
         let raw_tombstone = assets.load("tombstone").expect("authored tombstone");
         let raw_bytes = raw_tombstone.bytes.clone();
         let mut loader = PetAssetLoader::new(assets, procedural());
-        let engraved = loader.get_tombstone_card("Blep", 7);
+        let engraved = loader.get_tombstone_card("Blep");
         assert_eq!(engraved.filename, "pet_tombstone.png");
         assert_ne!(engraved.bytes(), raw_bytes);
         assert_eq!(
@@ -670,7 +670,7 @@ mod test_filesystem_pet_assets {
         assert_eq!(egg.filename, "pet_egg.png");
         assert_eq!(egg.bytes(), expected_egg);
 
-        let altar = loader.get_altar_card("Blep", 17);
+        let altar = loader.get_altar_card("Blep");
         assert_eq!(altar.filename, "pet_altar.png");
         assert_eq!(altar.bytes(), expected_altar);
     }
@@ -1504,7 +1504,7 @@ fn byte_cache_stays_inside_its_budget() {
     // per distinct name for the life of the process.
     let mut loader = PetAssetLoader::new(MemoryAssets::default(), procedural());
     for index in 0..400 {
-        loader.get_tombstone_card(&format!("Departed {index}"), index);
+        loader.get_tombstone_card(&format!("Departed {index}"));
         assert!(
             loader.byte_cache_size <= PET_BYTE_CACHE_BUDGET,
             "cache grew to {} bytes at entry {index}",

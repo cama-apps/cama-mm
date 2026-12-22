@@ -581,17 +581,6 @@ impl DigBonusDispatchPort for DigBonusRuntime {
             }
         }
     }
-
-    async fn report_partial_failure(
-        &self,
-        responder: Arc<dyn InteractionResponder>,
-    ) -> Result<(), String> {
-        followup_ephemeral(
-            &responder,
-            cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE,
-        )
-        .await
-    }
 }
 
 impl DigBonusRuntime {

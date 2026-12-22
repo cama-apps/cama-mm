@@ -42,7 +42,7 @@ fn persisted_survival_changes_event_outcome_and_replay_keeps_the_result() {
     let fixture = Fixture::new();
     fixture.seed_actor(ACTOR, 100, 10, 0);
     let snapshot = fixture.snapshot();
-    let base_policy = event_policy(&snapshot, false, 1.0);
+    let base_policy = event_policy(&snapshot, false);
     let key = (0..10_000)
         .map(|index| format!("survival-event:{index}"))
         .find(|key| {
@@ -70,7 +70,7 @@ fn persisted_survival_changes_event_outcome_and_replay_keeps_the_result() {
             params![ACTOR, GUILD],
         )
         .unwrap();
-    assert_eq!(event_policy(&fixture.snapshot(), false, 1.0).survival, 20);
+    assert_eq!(event_policy(&fixture.snapshot(), false).survival, 20);
     let runtime = fixture.service();
     let outcome = runtime
         .resolve_event_with_delivery(
@@ -103,7 +103,7 @@ fn event_perk_bonuses_remain_bounded_for_legacy_duplicate_stacks() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let policy = event_policy(&snapshot, true, 1.0);
+    let policy = event_policy(&snapshot, true);
     assert_eq!(policy.risky_success_bonus, 0.25);
     assert_eq!(policy.expedition_reward_bonus, 2.5);
 }
@@ -273,7 +273,7 @@ fn key_for_outcome(
     for index in 0..10_000 {
         let key = format!("event-test:{event_id}:{choice}:{index}");
         let event_request = request(event_id, choice, &key);
-        let policy = event_policy(snapshot, false, 1.0);
+        let policy = event_policy(snapshot, false);
         let mut entropy = SeededLootEntropy::new(event_seed(event_request, 0));
         let mut rolls = CanonicalEventRolls::default();
         if canonical_event_needs_cruel_echo_roll(event_id, choice, policy) {
@@ -302,7 +302,7 @@ fn event_cave_in_loses_depth_once_and_stops_at_zero() {
     ] {
         let fixture = Fixture::new();
         fixture.seed_actor(ACTOR, 100, depth, 0);
-        let policy = event_policy(&fixture.snapshot(), false, 1.0);
+        let policy = event_policy(&fixture.snapshot(), false);
         let key = (0..10_000)
             .map(|index| format!("event-cave:{depth}:{index}"))
             .find(|key| {

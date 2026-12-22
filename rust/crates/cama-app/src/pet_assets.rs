@@ -1767,7 +1767,7 @@ impl<A: AuthoredPetAssets, R: PetCardRenderer> PetAssetLoader<A, R> {
         prepared(bytes, "pet_egg.png".to_owned())
     }
 
-    pub fn get_tombstone_card(&mut self, name: &str, _seed: i64) -> PreparedPetFile {
+    pub fn get_tombstone_card(&mut self, name: &str) -> PreparedPetFile {
         if let Some(asset) = self.authored.load("tombstone")
             && let Some(mut decoded) = asset.decoded
         {
@@ -1786,12 +1786,12 @@ impl<A: AuthoredPetAssets, R: PetCardRenderer> PetAssetLoader<A, R> {
         prepared(bytes, "pet_tombstone.png".to_owned())
     }
 
-    pub fn get_altar_card(&mut self, name: &str, seed: i64) -> PreparedPetFile {
+    pub fn get_altar_card(&mut self, name: &str) -> PreparedPetFile {
         if let Some(asset) = self.authored.load("altar") {
             let extension = asset.extension.clone();
             return prepared(asset.bytes, format!("pet_altar.{extension}"));
         }
-        self.get_tombstone_card(name, seed)
+        self.get_tombstone_card(name)
     }
 
     pub fn get_versus_card(

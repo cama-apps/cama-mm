@@ -681,11 +681,7 @@ impl DigEventRuntimeService {
         };
         let quest_snapshot = repository.quest_snapshot(key, request.now)?;
         let mut entropy = SeededLootEntropy::new(event_seed(request, self.config.entropy_secret));
-        let policy = event_policy(
-            &snapshot,
-            request.chained,
-            self.config.minigame_jc_delta_scale,
-        );
+        let policy = event_policy(&snapshot, request.chained);
         let mut rolls = CanonicalEventRolls::default();
         if canonical_event_needs_cruel_echo_roll(request.event_id, request.choice, policy) {
             rolls.cruel_echo_roll = Some(entropy.unit());
@@ -1677,11 +1673,7 @@ impl PreparedReward {
     }
 }
 
-fn event_policy(
-    snapshot: &DigEventActorSnapshot,
-    chained: bool,
-    _minigame_scale: f64,
-) -> CanonicalEventPolicy {
+fn event_policy(snapshot: &DigEventActorSnapshot, chained: bool) -> CanonicalEventPolicy {
     let ascension = ascension_effects(snapshot.prestige_level as i32);
     let number = |key: &str| {
         ascension

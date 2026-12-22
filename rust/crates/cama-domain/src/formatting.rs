@@ -54,6 +54,15 @@ pub struct BettingDisplayOptions {
     pub seed_bonus: i64,
 }
 
+/// `value` with its first letter in upper case.
+#[must_use]
+pub fn capitalize(value: &str) -> String {
+    let mut characters = value.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + characters.as_str()
+    })
+}
+
 /// Escape Discord markdown characters and neutralize user-controlled mentions.
 #[must_use]
 pub fn escape_discord_text(value: &str) -> String {

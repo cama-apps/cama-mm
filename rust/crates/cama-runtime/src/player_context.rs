@@ -59,11 +59,7 @@ impl PlayerContextPort for ProductionPlayerContext {
             .get_state(discord_id, Some(guild_id))
             .ok()
             .flatten();
-        let username = self
-            .player_names
-            .names_for_guild(guild_id, &[discord_id])
-            .unwrap_or_default()
-            .resolve(discord_id);
+        let username = self.player_names.player_name(guild_id, discord_id);
         Ok(Some(PlayerContext {
             username,
             balance: player.balance,

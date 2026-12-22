@@ -15,6 +15,7 @@ use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
 use cama_db::manashop_rework_repository::{BuffData, GrantBuffRequest, ManashopRepository};
 use cama_db::match_runtime::{PendingMatchRepository, PendingMatchState};
 use cama_db::wheel_spin_repository::{NewWheelSpin, WheelSpinRepository};
+use cama_domain::permissions::{ADMINISTRATOR_PERMISSION, MANAGE_GUILD_PERMISSION};
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
@@ -2625,7 +2626,6 @@ fn extend_wedge_only_changes_an_existing_bankruptcy_penalty() {
         database.path(),
         42,
         7,
-        0,
         &wedge,
         WheelKind::Bankrupt,
         &effects,
@@ -2657,7 +2657,6 @@ fn extend_wedge_only_changes_an_existing_bankruptcy_penalty() {
         database.path(),
         42,
         7,
-        0,
         &wedge,
         WheelKind::Bankrupt,
         &effects,
@@ -2725,7 +2724,6 @@ fn bankrupt_wheel_losses_apply_self_protection_and_log_only_the_applied_debit() 
             database.path(),
             42,
             7,
-            100,
             &wedge,
             WheelKind::Bankrupt,
             &ManaEffects::default(),
@@ -2777,7 +2775,6 @@ fn bankrupt_wheel_losses_apply_self_protection_and_log_only_the_applied_debit() 
             database.path(),
             42,
             7,
-            100,
             &wedge,
             WheelKind::Bankrupt,
             &ManaEffects::default(),
@@ -3702,7 +3699,6 @@ fn wheel_income_applies_vanity_tax_snapshot_and_stable_exact_once_key() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "123:7:abc",
@@ -3744,7 +3740,6 @@ fn wheel_income_stacks_low_priority_tax_beside_the_vanity_tax() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "321:7:abc",
@@ -3798,7 +3793,6 @@ fn wheel_income_leaves_players_outside_the_low_priority_set_untaxed() {
         database.path(),
         42,
         8,
-        0,
         100,
         &runtime.wheel_settlement(),
         "322:8:abc",
@@ -3838,7 +3832,6 @@ fn wheel_positive_delta_applies_blood_pact_once_through_protection_gateway() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "wheel-blood-pact",
@@ -3937,7 +3930,6 @@ fn wheel_blood_pact_skims_only_the_wheel_receipts_not_a_concurrent_credit() {
         database.path(),
         42,
         7,
-        0,
         100,
         &runtime.wheel_settlement(),
         "wheel-concurrent-credit",

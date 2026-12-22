@@ -348,13 +348,6 @@ impl InteractionHandler for BlameLukeHandler {
 }
 
 impl BlameLukeHandler {
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn launcher(
         &self,
         guild_id: Option<u64>,
@@ -541,7 +534,7 @@ impl BlameLukeHandler {
             | BlameLukeOperationOutcome::AlreadyRefunded => return Ok(()),
         }
 
-        let rendered_name = self.render_player_name(user_id, guild_id).await;
+        let rendered_name = self.player_names.player_name(guild_id, user_id);
         let response = InteractionResponse::message("")
             .without_mentions()
             .embed(

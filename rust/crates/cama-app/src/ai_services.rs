@@ -15,6 +15,9 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cama_db::guild_config_repository::GuildConfigRepository;
+use cama_domain::guild_config::GuildConfigStore;
+
 pub const SQL_TOOL_NAME: &str = "execute_sql_query";
 pub const FLAVOR_TOOL_NAME: &str = "generate_flavor_text";
 
@@ -2248,6 +2251,13 @@ impl SqlGenerationPort for AIService {
 
 pub trait GuildAiConfigPort: Send + Sync {
     fn ai_enabled(&self, guild_id: i64) -> Result<bool, String>;
+}
+
+impl GuildAiConfigPort for GuildConfigRepository {
+    fn ai_enabled(&self, guild_id: i64) -> Result<bool, String> {
+        self.get_ai_enabled(guild_id)
+            .map_err(|error| error.to_string())
+    }
 }
 
 pub struct SQLQueryService {

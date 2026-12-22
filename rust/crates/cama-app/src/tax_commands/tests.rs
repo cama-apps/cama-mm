@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 use cama_domain::embed_safety::{DESCRIPTION_LIMIT, FIELD_VALUE_LIMIT, validate_embed};
-use cama_domain::permissions::{DiscordPermissions, PermissionContext};
+use cama_domain::permissions::{MANAGE_GUILD_PERMISSION, PermissionContext};
 
 use super::*;
 use crate::test_support::fast_migrated_database;
@@ -133,8 +133,16 @@ fn player_snapshot(rows: Vec<LedgerRow>) -> PlayerSnapshot {
     }
 }
 
+/// A member without server permissions.
+fn member(user_id: u64) -> PermissionContext {
+    PermissionContext {
+        user_id,
+        member_permissions: None,
+    }
+}
+
 fn tax_man() -> PermissionContext {
-    PermissionContext::new(42)
+    member(42)
 }
 
 fn tax_authorized() -> TaxCommandAuthorization<'static> {
@@ -515,7 +523,7 @@ fn test_tax_policy_remains_private_and_tax_man_only() {
     let response = policy_command(
         123,
         &TaxCommandAuthorization {
-            permissions: PermissionContext::new(42),
+            permissions: member(42),
             admin_user_ids: &[],
             tax_man_user_ids: &[],
         },
@@ -1013,7 +1021,7 @@ fn test_tax_vanity_reports_exempt_status() {
     vanity.update_member(123, 99, Some("Real Name"));
     let response = vanity_command(
         &vanity,
-        &PermissionContext::new(99),
+        &member(99),
         &[],
         123,
         99,
@@ -1030,7 +1038,7 @@ fn test_tax_vanity_reports_unknown_status_for_uncached_user() {
     vanity.update_member(123, 42, Some("Real Name"));
     let response = vanity_command(
         &vanity,
-        &PermissionContext::new(99),
+        &member(99),
         &[],
         123,
         99,
@@ -1050,22 +1058,14 @@ fn test_tax_vanity_allowlisted_admin_can_force_and_clear_manual_taxation() {
     let database = fast_migrated_database();
     let vanity = VanityTaxService::new(database.path(), 0.10);
     vanity.update_member(123, 7, Some("Skater"));
-    let permissions = PermissionContext::new(42);
+    let permissions = member(42);
     let target = user(7, "Skater");
     let enforce = vanity_command(&vanity, &permissions, &[42], 123, 42, &target, Some(true));
     assert_eq!(vanity.calculate_tax(7, 123, 500), 50);
     assert!(enforce.ephemeral);
     assert!(enforce.content.unwrap().contains("manually subject"));
 
-    let status = vanity_command(
-        &vanity,
-        &PermissionContext::new(7),
-        &[42],
-        123,
-        7,
-        &target,
-        None,
-    );
+    let status = vanity_command(&vanity, &member(7), &[42], 123, 7, &target, None);
     assert!(status.content.unwrap().contains("admin override"));
 
     let clear = vanity_command(&vanity, &permissions, &[42], 123, 42, &target, Some(false));
@@ -1082,7 +1082,7 @@ fn test_tax_vanity_clear_keeps_nicknameless_member_automatically_taxable() {
     vanity.set_manual_taxation(123, 7, true, 42).unwrap();
     let response = vanity_command(
         &vanity,
-        &PermissionContext::new(42),
+        &member(42),
         &[42],
         123,
         42,
@@ -1107,11 +1107,10 @@ fn test_tax_vanity_server_admin_can_override() {
     let database = fast_migrated_database();
     let vanity = VanityTaxService::new(database.path(), 0.10);
     vanity.update_member(123, 7, Some("ANI"));
-    let permissions =
-        PermissionContext::new(42).with_guild_member_permissions(DiscordPermissions {
-            administrator: true,
-            manage_guild: true,
-        });
+    let permissions = PermissionContext {
+        user_id: 42,
+        member_permissions: Some(MANAGE_GUILD_PERMISSION),
+    };
     let response = vanity_command(
         &vanity,
         &permissions,
@@ -1133,7 +1132,7 @@ fn test_tax_vanity_rejects_non_admin_override() {
     vanity.update_member(123, 7, Some("ANI"));
     let response = vanity_command(
         &vanity,
-        &PermissionContext::new(42),
+        &member(42),
         &[],
         123,
         42,
@@ -1151,7 +1150,7 @@ fn test_tax_vanity_is_public_and_does_not_require_tax_man() {
     vanity.update_member(123, 42, None);
     let response = vanity_command(
         &vanity,
-        &PermissionContext::new(42),
+        &member(42),
         &[],
         123,
         42,

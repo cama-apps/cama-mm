@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::blocking::{blocking, offload};
 use crate::replies::{followup, followup_ephemeral};
@@ -43,6 +43,7 @@ use cama_db::pending_lobby::PendingLobbyRepository;
 use cama_db::readycheck_repository::{
     PersistedLobbyState, ReadycheckPrunedNotice, ReadycheckRepository,
 };
+use cama_domain::clock::unix_now_precise;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LOWSKILL_RATING_CUTOFF, LobbyKind};
 use cama_domain::embed_safety::EmbedModel;
@@ -53,6 +54,7 @@ use cama_domain::guild::{
     ChannelId as AppChannelId, GuildId as AppGuildId, MessageId as AppMessageId,
     UserId as AppUserId,
 };
+use cama_domain::permissions::manages_guild;
 use cama_domain::rate_limiter::RateLimiter;
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -96,8 +98,6 @@ const READYCHECK_SHUFFLED_FOOTER: &str = "Shuffled — reactions no longer count
 const BELL_EMOJI: &str = "🔔";
 const CLIPBOARD_EMOJI: &str = "📋";
 const SPECTATOR_EMOJI: &str = "📻";
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const RECONCILE_ATTEMPTS: usize = 3;
 const LOBBY_MEMBERSHIP_RATE_LIMIT: usize = 3;
 const LOBBY_MEMBERSHIP_RATE_LIMIT_WINDOW: u64 = 30;
@@ -621,7 +621,7 @@ impl LobbyRuntimeState {
         guild_id: AppGuildId,
         user_id: AppUserId,
     ) -> Result<LobbyMembershipRateLimitDecision, String> {
-        let at = unix_time_now();
+        let at = unix_now_precise();
         let decision = self
             .membership_rate_limiter
             .lock()
@@ -755,7 +755,7 @@ impl LobbyRuntimeState {
         BTreeMap<AppUserId, ReadycheckPlayerData>,
         BTreeSet<AppUserId>,
     ) {
-        let now = unix_time_now();
+        let now = unix_now_precise();
         let guild_names = resolve_guild_player_names(
             self.transport.as_ref(),
             u64::try_from(lobby.scope.guild_id.0).ok(),
@@ -1983,7 +1983,7 @@ struct ReadycheckSweep {
 #[async_trait]
 impl ReadycheckSweepPort for ReadycheckSweep {
     async fn sweep_due_readychecks(&self) -> usize {
-        self.handler.sweep_due_readychecks(unix_time_now()).await
+        self.handler.sweep_due_readychecks(unix_now_precise()).await
     }
 }
 
@@ -2427,7 +2427,7 @@ impl LobbyInteractionHandler {
                     confirm_invoker,
                     message_available,
                     minimum_players: self.state.config.min_readycheck_players,
-                    now: unix_time_now(),
+                    now: unix_now_precise(),
                 },
                 player_data.clone(),
             )
@@ -2747,7 +2747,7 @@ impl LobbyInteractionHandler {
             message_id,
             channel_id,
             player_data,
-            unix_time_now(),
+            unix_now_precise(),
         ) != CommitPublicationResult::Applied
         {
             let _ = self
@@ -2956,7 +2956,7 @@ impl LobbyInteractionHandler {
                     lobby_kind,
                     reason: audit_reason.as_deref(),
                     source,
-                    now: unix_time_now() as i64,
+                    now: unix_now_precise() as i64,
                 })
             })
             .await
@@ -3027,9 +3027,7 @@ impl LobbyInteractionHandler {
             .config
             .admin_user_ids
             .contains(&u64::try_from(command.user_id.0).unwrap_or_default())
-            || command.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+            || manages_guild(command.member_permissions)
     }
 
     async fn handle_lobby(
@@ -4152,7 +4150,7 @@ fn readycheck_embed(
     reacted: &BTreeSet<AppUserId>,
     ready_threshold: usize,
 ) -> InteractionEmbed {
-    let now = unix_time_now();
+    let now = unix_now_precise();
     let mut active = Vec::new();
     let mut afk = Vec::new();
     for (player_id, player) in player_data {
@@ -4235,12 +4233,6 @@ fn discord_jump_url(
         to_u64(channel_id.0)?,
         to_u64(message_id.0)?
     ))
-}
-
-fn unix_time_now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |duration| duration.as_secs_f64())
 }
 
 fn guild_channel(command: &CommandContext) -> Option<(AppGuildId, AppChannelId)> {
@@ -4562,7 +4554,7 @@ impl RawReactionObserver for LobbyRawReactionObserver {
                     scope,
                     player_id,
                     message_id,
-                    unix_time_now(),
+                    unix_now_precise(),
                 ),
                 RawReactionKind::Remove => self
                     .state

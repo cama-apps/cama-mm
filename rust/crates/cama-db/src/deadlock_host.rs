@@ -164,12 +164,7 @@ impl DeadlockHostRepository {
     }
     /// Evidence is written before result recording; retries preserve the first
     /// verified result, while the core recording transaction rejects conflicts.
-    pub fn record_evidence(
-        &self,
-        job: &DeadlockHostJob,
-        evidence: &str,
-        _now: i64,
-    ) -> rusqlite::Result<()> {
+    pub fn record_evidence(&self, job: &DeadlockHostJob, evidence: &str) -> rusqlite::Result<()> {
         let parsed: serde_json::Value =
             serde_json::from_str(evidence).map_err(|_| invalid("invalid result evidence"))?;
         if parsed.get("source").and_then(serde_json::Value::as_str) != Some("valve_gc_metadata") {

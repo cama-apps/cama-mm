@@ -28,8 +28,7 @@ use cama_app::match_discovery::{
     BatchDiscoveryResult, DiscoveryConfig, DiscoveryResult, DiscoveryStatus, DraftEnrichmentPort,
     EnrichMatchRequest, EnrichmentSource, InternalMatchId, MatchDiscoveryService,
     MatchEnrichmentService, OpenDotaDiscoveryPort, OpenDotaMatchDetails, OpenSkillEnrichmentPort,
-    OpenSkillEnrichmentResult, PlayerSteamIdPort, REQUIRED_DISCOVERY_ROSTER_MATCHES, SteamId,
-    SystemDiscoveryClock,
+    OpenSkillEnrichmentResult, PlayerSteamIdPort, SteamId, SystemDiscoveryClock,
 };
 use cama_app::opendota_http::{OpenDotaHttpClient, OpenDotaQuotaSnapshot, OpenDotaRuntimeServices};
 use cama_app::opendota_player_service::{OpenDotaPlayerApiPort, did_win};
@@ -51,6 +50,7 @@ use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError};
+use cama_domain::permissions::manages_guild;
 use rusqlite::types::Value;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -71,8 +71,6 @@ use crate::registration::{
 };
 use cama_domain::formatting::escape_discord_text;
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const GUILD_ONLY: &str = "This command can only be used in a server.";
 const ADMIN_ONLY: &str = "This command is admin-only.";
 const COMPONENT_PREFIX: &str = "enrichment:";
@@ -235,7 +233,6 @@ impl EnrichmentRegistrationProvider {
                 MatchRecordingRepository::new(path),
                 Some(replay.clone()),
             )
-            .with_minimum_roster_matches(REQUIRED_DISCOVERY_ROSTER_MATCHES)
             .with_draft_analysis(draft_analysis.clone())
         };
         let discovery = MatchDiscoveryService::new(
@@ -248,7 +245,6 @@ impl EnrichmentRegistrationProvider {
         .with_config(DiscoveryConfig {
             minimum_players_with_steam_id: 5,
             // Match identity is never configurable below a complete 5v5 roster.
-            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             time_window_seconds: config.values.enrichment_discovery_time_window,
             // OpenDota accepts a bounded `limit` on this endpoint. The
             // transport projects only match_id/start_time, so looking farther
@@ -882,13 +878,6 @@ struct CommandContext {
 }
 
 impl EnrichmentHandler {
-    async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
-        self.player_names
-            .names_for_guild(guild_id, &[user_id])
-            .unwrap_or_default()
-            .resolve(user_id)
-    }
-
     async fn recorded_match_discovery_response(
         &self,
         guild_id: i64,
@@ -959,10 +948,7 @@ impl EnrichmentHandler {
     }
 
     fn is_admin(&self, context: &CommandContext) -> bool {
-        self.admin_user_ids.contains(&context.user_id)
-            || context.member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.admin_user_ids.contains(&context.user_id) || manages_guild(context.member_permissions)
     }
 
     async fn require_guild(
@@ -1835,7 +1821,7 @@ impl EnrichmentHandler {
             || (context.user_id, context.user_display_name.clone(), false),
             |user| (user.id, user.readable_display_name(), true),
         );
-        let target_name = self.render_player_name(target_id, guild_id).await;
+        let target_name = self.player_names.player_name(guild_id, target_id);
         let limit = integer_option(options, "limit").unwrap_or(5).clamp(1, 10);
         let players = self.players.clone();
         let matches = self.matches.clone();
@@ -1984,7 +1970,7 @@ impl EnrichmentHandler {
             .map(|user| (user.id, user.readable_display_name()))
             .unwrap_or((context.user_id, context.user_display_name));
         let target_name = match context.guild_id {
-            Some(guild_id) => self.render_player_name(target_id, guild_id).await,
+            Some(guild_id) => self.player_names.player_name(guild_id, target_id),
             None => readable_player_name(&payload_name)
                 .unwrap_or(UNKNOWN_PLAYER)
                 .to_owned(),
@@ -2077,7 +2063,7 @@ impl EnrichmentHandler {
             || (context.user_id, context.user_display_name.clone(), false),
             |user| (user.id, user.readable_display_name(), true),
         );
-        let target_name = self.render_player_name(target_id, guild_id).await;
+        let target_name = self.player_names.player_name(guild_id, target_id);
         let matches = self.matches.clone();
         let bankruptcy = self.bankruptcy.clone();
         let drafts = self.drafts.clone();

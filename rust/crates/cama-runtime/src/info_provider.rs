@@ -28,6 +28,7 @@ use cama_db::wrapped_repository::WrappedRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::permissions::manages_guild;
 use cama_domain::tip_service::{TipLeaderboardEntry, TipVolume};
 use tracing::warn;
 
@@ -54,8 +55,6 @@ use calibration::{CalibrationDataSources, calibration_response};
 const COMPONENT_PREFIX: &str = "info:";
 const VIEW_TIMEOUT: Duration = Duration::from_secs(840);
 const TAB_CLICK_WINDOW: Duration = Duration::from_millis(1_500);
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const TIPS_PINK: u32 = 0xE9_1E_63;
 const TRIVIA_ORANGE: u32 = 0xFF_A0_00;
 
@@ -313,9 +312,7 @@ impl InfoHandler {
         let is_admin = i64::try_from(user_id)
             .ok()
             .is_some_and(|id| self.admin_user_ids.contains(&id))
-            || member_permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            });
+            || manages_guild(member_permissions);
         followup(
             &responder,
             InteractionResponse::message("")

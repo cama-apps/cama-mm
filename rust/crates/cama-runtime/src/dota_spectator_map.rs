@@ -538,7 +538,8 @@ fn team_color(radiant: bool) -> Rgba {
 fn truncate(text: &str, length: usize) -> String {
     text.chars().take(length).collect()
 }
-fn clock(seconds: i64) -> String {
+/// Game time as `m:ss`, negative before the horn.
+pub(crate) fn clock(seconds: i64) -> String {
     let value = seconds.unsigned_abs();
     format!(
         "{}{}:{:02}",

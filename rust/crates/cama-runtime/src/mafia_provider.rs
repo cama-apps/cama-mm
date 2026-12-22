@@ -42,6 +42,7 @@ use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
 use cama_domain::game_date::{game_date_for_timestamp, get_game_date, weekday_of_game_date};
+use cama_domain::permissions::manages_guild;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -59,8 +60,6 @@ const TWIST_PROBABILITY: f64 = 0.30;
 const ENTRY_FEE: i64 = 8;
 const MVP_BONUS: i64 = 20;
 const MAX_PAYOUT: i64 = 50;
-const ADMINISTRATOR: u64 = 1 << 3;
-const MANAGE_GUILD: u64 = 1 << 5;
 const REMINDER_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Mafia-specific Discord operations kept outside the command policy.
@@ -622,9 +621,9 @@ impl MafiaInteractionHandler {
             }
             "join" => self.join(&context, guild_id, responder).await,
             "remind" => self.remind(&context, guild_id, responder).await,
-            "status" => self.status(&context, guild_id, responder).await,
+            "status" => self.status(guild_id, responder).await,
             "history" => self.history(&context, guild_id, responder).await,
-            "leaderboard" => self.leaderboard(&context, guild_id, responder).await,
+            "leaderboard" => self.leaderboard(guild_id, responder).await,
             "info" => self.info(responder).await,
             "optout" => self.optout(&context, guild_id, responder).await,
             "optin" => self.optin(&context, guild_id, responder).await,
@@ -681,10 +680,7 @@ impl MafiaInteractionHandler {
     }
 
     fn is_admin(&self, context: &CommandContext) -> bool {
-        self.admin_user_ids.contains(&context.actor_id)
-            || context
-                .permissions
-                .is_some_and(|bits| bits & (ADMINISTRATOR | MANAGE_GUILD) != 0)
+        self.admin_user_ids.contains(&context.actor_id) || manages_guild(context.permissions)
     }
 
     fn allow_reminder(&self, actor_id: i64) -> bool {
@@ -986,7 +982,6 @@ impl MafiaInteractionHandler {
 
     async fn status(
         &self,
-        _context: &CommandContext,
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
@@ -1071,7 +1066,6 @@ impl MafiaInteractionHandler {
 
     async fn leaderboard(
         &self,
-        _context: &CommandContext,
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
@@ -1503,13 +1497,7 @@ impl MafiaInteractionHandler {
             repository.get_players(game_id).map_err(to_string)
         })
         .await?;
-        self.sync_graveyard(
-            game,
-            public_channel,
-            unsigned_id(parent_message_id, "Mafia parent message")?,
-            &players,
-        )
-        .await?;
+        self.sync_graveyard(game, public_channel, &players).await?;
         self.post_standings(game).await
     }
 
@@ -2046,7 +2034,7 @@ impl MafiaInteractionHandler {
             })
             .await?;
         }
-        self.sync_graveyard(&current_game, public_channel, receipt.message_id, &players)
+        self.sync_graveyard(&current_game, public_channel, &players)
             .await?;
         self.post_standings(&current_game).await
     }
@@ -2055,7 +2043,6 @@ impl MafiaInteractionHandler {
         &self,
         game: &MafiaGame,
         public_channel: u64,
-        _parent_message_id: u64,
         players: &[MafiaPlayer],
     ) -> Result<(), String> {
         let game_id = game.game_id;

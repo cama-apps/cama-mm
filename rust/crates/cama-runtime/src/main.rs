@@ -932,12 +932,8 @@ async fn run_serve() -> ExitCode {
             .previous_heartbeat_unix_ms()
             .and_then(|millis| i64::try_from(millis / 1000).ok()),
     );
-    let mana_provider = ManaRegistrationProvider::new(
-        &config.db_path,
-        &application_config,
-        discord_transport.clone(),
-    )
-    .with_player_names(Arc::clone(&player_names));
+    let mana_provider = ManaRegistrationProvider::new(&config.db_path, discord_transport.clone())
+        .with_player_names(Arc::clone(&player_names));
     let player_trivia_provider = PlayerTriviaRegistrationProvider::new(
         &config.db_path,
         &application_config,

@@ -1524,7 +1524,7 @@ fn map_status_changed(current: Option<&MapFreshness>, next: &MapFreshness) -> bo
 }
 
 fn map_status_title(status: &MapFreshness) -> String {
-    let clock = status.game_time.map(map_clock);
+    let clock = status.game_time.map(crate::dota_spectator_map::clock);
     match (status.phase, clock) {
         (MapFreshnessPhase::Fresh, Some(clock)) => format!("Latest map · {clock}"),
         (MapFreshnessPhase::Stale, Some(clock)) => format!("Latest map · {clock} · feed stale"),
@@ -1536,16 +1536,6 @@ fn map_status_title(status: &MapFreshness) -> String {
         (MapFreshnessPhase::Stale, None) => "Live map · feed stale".into(),
         (MapFreshnessPhase::Waiting, _) => "Live map · waiting".into(),
     }
-}
-
-fn map_clock(seconds: i64) -> String {
-    let value = seconds.unsigned_abs();
-    format!(
-        "{}{}:{:02}",
-        if seconds < 0 { "-" } else { "" },
-        value / 60,
-        value % 60
-    )
 }
 
 fn map_observation_label(source_fetched_at: Option<i64>) -> String {

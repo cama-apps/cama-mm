@@ -21,6 +21,7 @@ use cama_db::rating_analysis::{
     RatingAnalysisHistoricalMatch, RatingAnalysisPlayer, RatingAnalysisRepository,
 };
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating};
+use cama_domain::permissions::manages_guild;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use thiserror::Error;
 use tracing::{error, warn};
@@ -35,8 +36,6 @@ use crate::registration::{
     InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 
-const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
-const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
 const GUILD_ONLY: &str = "This command can only be used in a server.";
 const ADMIN_ONLY: &str = "This command is admin-only.";
 const STARTING_BACKFILL: &str = "Starting OpenSkill backfill... This may take a while.";
@@ -234,10 +233,7 @@ impl InteractionHandler for RatingAnalysisHandler {
 
 impl RatingAnalysisHandler {
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.admin_user_ids.contains(&user_id)
-            || permissions.is_some_and(|permissions| {
-                permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
-            })
+        self.admin_user_ids.contains(&user_id) || manages_guild(permissions)
     }
 }
 

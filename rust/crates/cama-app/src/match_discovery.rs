@@ -549,7 +549,6 @@ impl DiscoveryClock for SystemDiscoveryClock {
 #[derive(Clone, Debug)]
 pub struct DiscoveryConfig {
     pub minimum_players_with_steam_id: usize,
-    pub minimum_roster_matches: usize,
     pub time_window_seconds: i64,
     pub history_limit: usize,
     pub batch_limit: usize,
@@ -561,7 +560,6 @@ impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
             minimum_players_with_steam_id: 5,
-            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             time_window_seconds: 3 * 60 * 60,
             history_limit: 100,
             batch_limit: 1_000,
@@ -795,8 +793,7 @@ where
     }
 
     #[must_use]
-    pub fn with_config(mut self, mut config: DiscoveryConfig) -> Self {
-        config.minimum_roster_matches = REQUIRED_DISCOVERY_ROSTER_MATCHES;
+    pub fn with_config(mut self, config: DiscoveryConfig) -> Self {
         self.config = config;
         self
     }
@@ -1007,7 +1004,7 @@ where
                         ),
                         0,
                         DiscoveryDiagnostics {
-                            minimum_roster_matches: self.config.minimum_roster_matches,
+                            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
                             final_reason: Some(
                                 "not attempted after an inconclusive OpenDota response; queued for the next run"
                                     .to_owned(),
@@ -1037,7 +1034,7 @@ where
         const COMPLETION_CLOCK_SKEW_SECONDS: i64 = 5 * 60;
 
         let mut diagnostics = DiscoveryDiagnostics {
-            minimum_roster_matches: self.config.minimum_roster_matches,
+            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             ..DiscoveryDiagnostics::default()
         };
         let mut steam_ids = Vec::new();
@@ -1209,12 +1206,12 @@ where
                     existing_internal_match_id: None,
                 };
 
-                if matched_count < self.config.minimum_roster_matches {
+                if matched_count < REQUIRED_DISCOVERY_ROSTER_MATCHES {
                     diagnostic.outcome = "roster_rejected".to_owned();
                     diagnostic.reason = Some(format!(
                         "only {matched_count}/{} recorded players matched; require {}",
                         participants.len(),
-                        self.config.minimum_roster_matches
+                        REQUIRED_DISCOVERY_ROSTER_MATCHES
                     ));
                     diagnostics.candidates.push(diagnostic);
                     rejected_details.insert(candidate_id);
@@ -1293,7 +1290,7 @@ where
                     &details,
                     participants,
                     discord_to_steam_ids,
-                    self.config.minimum_roster_matches,
+                    REQUIRED_DISCOVERY_ROSTER_MATCHES,
                 ) {
                     let reason = error.to_string();
                     diagnostic.outcome = "validation_rejected".to_owned();
@@ -1354,7 +1351,7 @@ where
             diagnostics.final_reason = reason.clone().or_else(|| {
                 Some(format!(
                     "no candidate matched all {} required players",
-                    self.config.minimum_roster_matches
+                    REQUIRED_DISCOVERY_ROSTER_MATCHES
                 ))
             });
             let mut result = DiscoveryResult {
@@ -2198,7 +2195,6 @@ pub struct MatchEnrichmentService<M, P, A, W, O> {
     opendota: A,
     writer: W,
     openskill: Option<O>,
-    minimum_roster_matches: usize,
     draft_analysis: Option<Arc<dyn DraftEnrichmentPort>>,
     /// When each match's parse was last requested, so the retries that follow
     /// an enrichment do not each spend another ten-call parse request.
@@ -2220,16 +2216,9 @@ impl<M, P, A, W, O> MatchEnrichmentService<M, P, A, W, O> {
             opendota,
             writer,
             openskill,
-            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
             draft_analysis: None,
             parse_requests: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    #[must_use]
-    pub const fn with_minimum_roster_matches(mut self, _minimum: usize) -> Self {
-        self.minimum_roster_matches = REQUIRED_DISCOVERY_ROSTER_MATCHES;
-        self
     }
 
     #[must_use]
@@ -2381,7 +2370,7 @@ where
             source: request.source,
             confidence: request.confidence,
             skip_validation: request.skip_validation,
-            minimum_roster_matches: self.minimum_roster_matches,
+            minimum_roster_matches: REQUIRED_DISCOVERY_ROSTER_MATCHES,
         });
         let validation_error = result.validation_error.as_ref().map(ToString::to_string);
         let mut service_result = MatchEnrichmentServiceResult {
