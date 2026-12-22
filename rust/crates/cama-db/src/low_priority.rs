@@ -10,8 +10,10 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::sql;
+use cama_db_core::sql::is_truthy;
 use cama_domain::guild::normalize_guild_id;
-use rusqlite::types::{Value, ValueRef};
+use rusqlite::types::Value;
 use rusqlite::{
     OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
@@ -246,9 +248,7 @@ impl LowPriorityRepository {
             return Ok(HashSet::new());
         }
 
-        let placeholders = std::iter::repeat_n("?", discord_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = sql::placeholders(discord_ids.len());
         let sql = format!(
             "SELECT discord_id
              FROM low_priority_state
@@ -533,24 +533,15 @@ fn row_to_state(row: &Row<'_>) -> Result<LowPriorityState, rusqlite::Error> {
         wins_required: row.get(2)?,
         wins_remaining: row.get(3)?,
         start_pending_match_id: row.get(4)?,
-        active: python_truthy(row.get_ref(5)?),
+        active: is_truthy(row.get_ref(5)?),
         reason: row.get(6)?,
-        reason_player_visible: python_truthy(row.get_ref(7)?),
+        reason_player_visible: is_truthy(row.get_ref(7)?),
         set_by: row.get(8)?,
         removed_by: row.get(9)?,
         removed_reason: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })
-}
-
-fn python_truthy(value: ValueRef<'_>) -> bool {
-    match value {
-        ValueRef::Null => false,
-        ValueRef::Integer(value) => value != 0,
-        ValueRef::Real(value) => value != 0.0,
-        ValueRef::Text(value) | ValueRef::Blob(value) => !value.is_empty(),
-    }
 }
 
 #[cfg(test)]

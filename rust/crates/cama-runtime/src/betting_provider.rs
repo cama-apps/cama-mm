@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::blocking::blocking;
+use crate::replies::{followup, followup_ephemeral, respond, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::ai_services::{FlavorEvent, Value as FlavorValue};
 use cama_app::dota_bet_seed::{BetTotals, bets_overview, betting_seed_without_lobby_bonus};
@@ -54,7 +55,7 @@ use cama_db::tip_repository::{TipRepository, TipRepositoryError};
 use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::{FIELD_VALUE_LIMIT, MAX_FIELDS, TOTAL_LIMIT, truncate_field};
-use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
+use cama_domain::formatting::{JOPACOIN_EMOTE, collapse_whitespace, format_grouped, format_jc};
 use cama_domain::game_date::next_game_day_start_ts;
 use cama_domain::mana::{Land, ManaEffects, format_mana_badge};
 use cama_domain::pet_evolution::PetActivity;
@@ -1672,16 +1673,10 @@ impl BettingInteractionHandler {
             return Err("invalid betting autocomplete payload".to_owned());
         };
         if name != "bet" && name != "bets" {
-            return responder
-                .autocomplete(Vec::new())
-                .await
-                .map_err(|error| error.to_string());
+            return responder.autocomplete(Vec::new()).await.map_err(Into::into);
         }
         let Some(guild_id) = guild_id else {
-            return responder
-                .autocomplete(Vec::new())
-                .await
-                .map_err(|error| error.to_string());
+            return responder.autocomplete(Vec::new()).await.map_err(Into::into);
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let path = self.database_path.clone();
@@ -1705,10 +1700,7 @@ impl BettingInteractionHandler {
         })
         .collect::<Vec<_>>();
         choices.truncate(25);
-        responder
-            .autocomplete(choices)
-            .await
-            .map_err(|error| error.to_string())
+        responder.autocomplete(choices).await.map_err(Into::into)
     }
 
     async fn component(
@@ -1817,10 +1809,7 @@ impl BettingInteractionHandler {
                         .iter()
                         .map(|(discord_id, _)| *discord_id),
                 );
-                return responder
-                    .respond(disbursement_response(&result, false, &names))
-                    .await
-                    .map_err(|error| error.to_string());
+                return respond(&responder, disbursement_response(&result, false, &names)).await;
             }
             self.publish_open_disbursement(&proposal).await?;
             return respond_ephemeral(
@@ -1965,10 +1954,7 @@ impl BettingInteractionHandler {
                 // acknowledgement arrives within three seconds. Rendering the
                 // selected wheel GIF is CPU-heavy, so acknowledge before any
                 // media work and render outside the async executor.
-                responder
-                    .defer(false)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(false).await?;
                 let original_responder = pending.original_responder.clone();
                 let final_attachment = wheel_attachment_for_option(&pending, &option)
                     .await
@@ -2051,10 +2037,7 @@ impl BettingInteractionHandler {
                     } else {
                         wheel_timeout_response(&pending, &option, &result, final_attachment)
                     };
-                    original_responder
-                        .edit_original(timeout)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    original_responder.edit_original(timeout).await?;
                 }
                 self.emit_spin_neon(channel_id, user_id, guild_id, result.neon)
                     .await;
@@ -2084,10 +2067,7 @@ impl BettingInteractionHandler {
         // animation, never as an immediate private duplicate. This must happen
         // before selected-wedge GIF rendering to preserve Discord's three-second
         // interaction token window.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let original_responder = pending.original_responder.clone();
         let final_attachment = wheel_attachment_for_option(&pending, &option)
             .await
@@ -2169,10 +2149,7 @@ impl BettingInteractionHandler {
                     final_attachment,
                 )
             };
-            original_responder
-                .edit_original(completion)
-                .await
-                .map_err(|error| error.to_string())?;
+            original_responder.edit_original(completion).await?;
         }
         self.emit_spin_neon(channel_id, user_id, guild_id, result.neon)
             .await;
@@ -2193,10 +2170,7 @@ impl BettingInteractionHandler {
         if !self.take_rate("bet", guild_id, user_id, 5, Duration::from_secs(20))? {
             return respond_ephemeral(responder, "⏳ Please wait before using `/bet` again.").await;
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let team = match parse_string(options, "team") {
             Some(team) => team,
             None => return followup_ephemeral(responder, "Choose Radiant or Dire.").await,
@@ -2434,10 +2408,7 @@ impl BettingInteractionHandler {
         if !self.take_rate("mybets", guild_id, user_id, 5, DEFAULT_RATE_WINDOW)? {
             return respond_ephemeral(responder, "Please wait before using /mybets again.").await;
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let path = self.database_path.clone();
         let bets = blocking("betting active wagers", move || {
             BettingServiceRepository::new(path).get_pending_bets(
@@ -2637,10 +2608,7 @@ impl BettingInteractionHandler {
         if !is_admin && !self.take_rate("bets", guild_id, user_id, 1, Duration::from_secs(60))? {
             return respond_ephemeral(responder, "Please wait before using /bets again.").await;
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let requested_match = parse_i64(options, "match");
         let path = self.database_path.clone();
         let pending = blocking("betting pool selection", move || {
@@ -2791,8 +2759,7 @@ impl BettingInteractionHandler {
         for embed in paginated_bet_embeds(&overview.title, fields) {
             responder
                 .followup(InteractionResponse::message("").embed(embed).ephemeral())
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
         Ok(())
     }
@@ -2812,10 +2779,7 @@ impl BettingInteractionHandler {
             return respond_ephemeral(responder, "Please wait before using `/balance` again.")
                 .await;
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let display_name = self.render_player_name(user_id, Some(guild_id)).await;
         let tax = self.tax_repository.clone();
         let path = self.database_path.clone();
@@ -2851,10 +2815,7 @@ impl BettingInteractionHandler {
             self.config.bankruptcy_penalty_rate_per_game,
             self.config.garnishment_rate,
         );
-        let result = responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string());
+        let result = followup(responder, response).await;
         if result.is_ok() {
             self.balance_views
                 .lock()
@@ -2918,10 +2879,7 @@ impl BettingInteractionHandler {
             )
             .await;
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let requested_page = direction.apply(view.current_page);
         let tax = self.tax_repository.clone();
         let path = self.database_path.clone();
@@ -2958,8 +2916,7 @@ impl BettingInteractionHandler {
                 self.config.bankruptcy_penalty_rate_per_game,
                 self.config.garnishment_rate,
             ))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         if let Some(current) = self
             .balance_views
             .lock()
@@ -2996,15 +2953,9 @@ impl BettingInteractionHandler {
         render: impl Fn(Option<&str>) -> InteractionResponse + Send + 'static,
     ) -> Result<(), String> {
         let Some(llm) = self.neon.llm().cloned() else {
-            return responder
-                .followup(render(fallback.as_deref()))
-                .await
-                .map_err(|error| error.to_string());
+            return followup(responder, render(fallback.as_deref())).await;
         };
-        let receipt = responder
-            .followup_with_receipt(render(None))
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(render(None)).await?;
         if let Some(receipt) = receipt {
             let responder = Arc::clone(responder);
             tokio::spawn(async move {
@@ -3185,13 +3136,9 @@ impl BettingInteractionHandler {
             }
         }
         if !bonus_spin && !self.take_rate("gamba", guild_id, user_id, 1, Duration::from_secs(2))? {
-            let response = responder
-                .respond(
-                    InteractionResponse::message("The wheel is still spinning. Try again shortly.")
-                        .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            let response =
+                respond_ephemeral(responder, "The wheel is still spinning. Try again shortly.")
+                    .await;
             if response.is_ok() {
                 self.emit_cooldown_neon(channel_id, user_id, Some(guild_id), "gamba")
                     .await;
@@ -3418,10 +3365,7 @@ impl BettingInteractionHandler {
         let Some(guild_id) = guild_id else {
             return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let effects = {
             let path = self.database_path.clone();
             blocking("tip mana effects", move || {
@@ -3616,16 +3560,11 @@ impl BettingInteractionHandler {
                 };
                 // The recipient is pinged; both players are named in text.
                 let recipient = u64::try_from(target).map_err(|_| "invalid tip recipient")?;
-                let response = responder
-                    .followup(
-                        InteractionResponse::message(format!(
+                let response = followup(responder, InteractionResponse::message(format!(
                             "{prefix}{user_display_name} tipped {amount} {JOPACOIN_EMOTE} to {target_name}! <@{target}> \
                              ({fee} {JOPACOIN_EMOTE} fee to Jopacoin Reserve){suffix}"
                         ))
-                        .with_user_mentions(vec![recipient]),
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
+                        .with_user_mentions(vec![recipient])).await;
                 if response.is_ok() {
                     self.neon
                         .fire(channel_id, guild_id, Some(user_id), move |neon| {
@@ -3679,10 +3618,7 @@ impl BettingInteractionHandler {
         let Some(guild_id) = guild_id else {
             return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let path = self.database_path.clone();
         let result: Result<DebtPayment, String> = blocking("economy debt payment", move || {
             LoanRepository::new(path).pay_debt_atomic(user_id, target, Some(guild_id), amount)
@@ -3695,16 +3631,15 @@ impl BettingInteractionHandler {
                     .await;
                 // The debtor is pinged; both players are named in text.
                 let debtor = u64::try_from(target).map_err(|_| "invalid debt recipient")?;
-                responder
-                    .followup(
-                        InteractionResponse::message(format!(
-                            "{} paid {} {} toward {}'s debt! <@{target}>",
-                            names[&user_id], payment.amount_paid, JOPACOIN_EMOTE, names[&target]
-                        ))
-                        .with_user_mentions(vec![debtor]),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(
+                    responder,
+                    InteractionResponse::message(format!(
+                        "{} paid {} {} toward {}'s debt! <@{target}>",
+                        names[&user_id], payment.amount_paid, JOPACOIN_EMOTE, names[&target]
+                    ))
+                    .with_user_mentions(vec![debtor]),
+                )
+                .await
             }
             Err(error) => followup_ephemeral(responder, &error).await,
         }
@@ -3730,10 +3665,7 @@ impl BettingInteractionHandler {
             )
             .await;
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let user_display_name = self.render_player_name(user_id, guild_id).await;
         let path = self.database_path.clone();
         let effects_path = self.database_path.clone();
@@ -3829,10 +3761,13 @@ impl BettingInteractionHandler {
                 )
                 .await
             }
-            None => responder
-                .followup(InteractionResponse::message(content).without_mentions())
+            None => {
+                followup(
+                    responder,
+                    InteractionResponse::message(content).without_mentions(),
+                )
                 .await
-                .map_err(|error| error.to_string()),
+            }
         };
         if response.is_ok()
             && let Some((debt_cleared, filing_number)) = neon_data
@@ -3869,10 +3804,7 @@ impl BettingInteractionHandler {
             .ok_or_else(|| "Amount must be positive.".to_owned())?;
         // Defer before the registration lookup: slash commands get no
         // automatic acknowledgement.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let registration_path = self.database_path.clone();
         let registered = blocking("loan registration", move || {
             PlayerRepository::new(registration_path).exists(user_id, guild_id)
@@ -4172,10 +4104,7 @@ impl BettingInteractionHandler {
                 false,
             );
         }
-        responder
-            .respond(InteractionResponse::message("").embed(embed))
-            .await
-            .map_err(|error| error.to_string())
+        respond(responder, InteractionResponse::message("").embed(embed)).await
     }
 
     async fn invest(
@@ -4490,10 +4419,11 @@ impl BettingInteractionHandler {
                     return respond_ephemeral(responder, &message).await;
                 }
                 // A proposal whose original publication failed can still accept votes.
-                responder
-                    .respond(disbursement_proposal_response(&proposal).ephemeral())
-                    .await
-                    .map_err(|error| error.to_string())
+                respond(
+                    responder,
+                    disbursement_proposal_response(&proposal).ephemeral(),
+                )
+                .await
             }
             "reset" => {
                 let _ballot = self.disbursement_lock(guild_id).lock_owned().await;
@@ -4515,12 +4445,11 @@ impl BettingInteractionHandler {
                         disbursement_proposal_response_with_disabled_buttons(&proposal),
                     )
                     .await;
-                    responder
-                        .respond(InteractionResponse::message(
-                            "Disbursement proposal has been reset.",
-                        ))
-                        .await
-                        .map_err(|error| error.to_string())
+                    respond(
+                        responder,
+                        InteractionResponse::message("Disbursement proposal has been reset."),
+                    )
+                    .await
                 } else {
                     respond_ephemeral(responder, "No active proposal to reset.").await
                 }
@@ -4555,10 +4484,7 @@ impl BettingInteractionHandler {
                     .lock()
                     .map_err(|_| "disbursement vote page state is poisoned".to_owned())?
                     .insert(key, state);
-                responder
-                    .respond(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                respond(responder, response).await
             }
             "execute" => {
                 let _ballot = self.disbursement_lock(guild_id).lock_owned().await;
@@ -4599,10 +4525,7 @@ impl BettingInteractionHandler {
                                 .iter()
                                 .map(|(discord_id, _)| *discord_id),
                         );
-                        responder
-                            .respond(disbursement_response(&result, true, &names))
-                            .await
-                            .map_err(|error| error.to_string())
+                        respond(responder, disbursement_response(&result, true, &names)).await
                     }
                     Err(error) => {
                         respond_ephemeral(responder, &format!("Cannot execute: {error}")).await
@@ -4618,14 +4541,10 @@ impl BettingInteractionHandler {
         proposal: DisbursementProposal,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let receipt = responder
             .followup_with_receipt(disbursement_proposal_response(&proposal))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         let Some(receipt) = receipt else {
             return Ok(());
         };
@@ -4884,10 +4803,7 @@ impl BettingInteractionHandler {
             }
         };
         match response {
-            Some(Ok(response)) => responder
-                .update(response)
-                .await
-                .map_err(|error| error.to_string()),
+            Some(Ok(response)) => responder.update(response).await.map_err(Into::into),
             Some(Err(message)) => respond_ephemeral(responder, message).await,
             None => {
                 respond_ephemeral(
@@ -5630,7 +5546,7 @@ fn balance_overview_embed(
         format_grouped(snapshot.bankruptcy_count),
         format_grouped(snapshot.penalty_games_remaining),
         format_grouped(snapshot.total_loans_taken),
-        portfolio_jc(snapshot.total_fees_paid),
+        format_jc(snapshot.total_fees_paid),
     );
     if snapshot.penalty_games_remaining > 0 {
         let withheld = cama_domain::bankruptcy::withheld_rate(
@@ -5658,8 +5574,8 @@ fn balance_overview_embed(
             "Estimated Portfolio",
             format!(
                 "**{}**\nWallet + current market value\nBest case: {}",
-                portfolio_jc(marked_portfolio),
-                portfolio_jc(best_case_portfolio),
+                format_jc(marked_portfolio),
+                format_jc(best_case_portfolio),
             ),
             true,
         )
@@ -5667,8 +5583,8 @@ fn balance_overview_embed(
             "Wallet",
             format!(
                 "Cash: {}\nVisible debt: {}",
-                portfolio_jc(snapshot.balance),
-                portfolio_jc(snapshot.visible_debt),
+                format_jc(snapshot.balance),
+                format_jc(snapshot.visible_debt),
             ),
             true,
         )
@@ -5678,8 +5594,8 @@ fn balance_overview_embed(
                 "{} market(s) • {} contracts\nBasis: {}\nValue: {} • P/L: {}",
                 format_grouped(summary.markets),
                 format_grouped(market_contracts),
-                portfolio_jc(summary.cost_basis),
-                portfolio_jc(summary.expected_payout),
+                format_jc(summary.cost_basis),
+                format_jc(summary.expected_payout),
                 signed_portfolio_jc(summary.ev),
             ),
             true,
@@ -5690,11 +5606,11 @@ fn balance_overview_embed(
                 "`Wallet  {}` **{:>3}%**  {}\n`Markets {}` **{:>3}%**  {}\n**Tracked assets:** {}",
                 allocation_bar(cash_share),
                 cash_share,
-                portfolio_jc(cash_asset),
+                format_jc(cash_asset),
                 allocation_bar(market_share),
                 market_share,
-                portfolio_jc(market_asset),
-                portfolio_jc(total_assets),
+                format_jc(market_asset),
+                format_jc(total_assets),
             ),
             false,
         )
@@ -5702,8 +5618,8 @@ fn balance_overview_embed(
             "Match Bets at Risk",
             format!(
                 "Dota: {} · Deadlock: {}\n{} unsettled wagers. Payouts depend on the final pools and results; stakes are not included as portfolio assets.",
-                portfolio_jc(snapshot.pending_dota_stake),
-                portfolio_jc(snapshot.pending_deadlock_stake),
+                format_jc(snapshot.pending_dota_stake),
+                format_jc(snapshot.pending_deadlock_stake),
                 format_grouped(snapshot.pending_match_bet_count),
             ),
             false,
@@ -5712,12 +5628,12 @@ fn balance_overview_embed(
             "Liabilities & Capital at Risk",
             format!(
                 "Wallet debt: {} • Loans: {}\nDark Bargains: {} across {} active\nMarket basis at risk: {}\n**Total tax-ledger exposure:** {}",
-                portfolio_jc(snapshot.visible_debt),
-                portfolio_jc(snapshot.loan_total),
-                portfolio_jc(snapshot.dark_bargain_due),
+                format_jc(snapshot.visible_debt),
+                format_jc(snapshot.loan_total),
+                format_jc(snapshot.dark_bargain_due),
                 format_grouped(snapshot.dark_bargain_count),
-                portfolio_jc(summary.cost_basis),
-                portfolio_jc(snapshot.effective_obligations),
+                format_jc(summary.cost_basis),
+                format_jc(snapshot.effective_obligations),
             ),
             false,
         )
@@ -5737,10 +5653,10 @@ fn balance_markets_embed(
         .description(format!(
             "**{} positions** • Basis {} • Current value {} • P/L {} • Max payout {}",
             format_grouped(summary.markets),
-            portfolio_jc(summary.cost_basis),
-            portfolio_jc(summary.expected_payout),
+            format_jc(summary.cost_basis),
+            format_jc(summary.expected_payout),
             signed_portfolio_jc(summary.ev),
-            portfolio_jc(summary.max_payout),
+            format_jc(summary.max_payout),
         ))
         .color(0x3498DB)
         .footer(footer);
@@ -5764,14 +5680,14 @@ fn balance_markets_embed(
                 position.current_price,
                 100_i64.saturating_sub(position.current_price),
                 format_grouped(position.yes_contracts),
-                portfolio_jc(position.yes_cost_basis),
+                format_jc(position.yes_cost_basis),
                 format_grouped(position.no_contracts),
-                portfolio_jc(position.no_cost_basis),
+                format_jc(position.no_cost_basis),
                 format_grouped(contracts),
-                portfolio_jc(position.cost_basis),
-                portfolio_jc(position.expected_payout),
+                format_jc(position.cost_basis),
+                format_jc(position.expected_payout),
                 signed_portfolio_jc(position.ev),
-                portfolio_jc(position.max_payout),
+                format_jc(position.max_payout),
             ),
             false,
         );
@@ -5815,8 +5731,8 @@ fn balance_activity_embed(
                 format!(
                     "{}\nBalance {} → {}",
                     balance_ledger_detail(row),
-                    portfolio_jc(row.balance_before),
-                    portfolio_jc(row.balance_after),
+                    format_jc(row.balance_before),
+                    format_jc(row.balance_after),
                 ),
                 false,
             );
@@ -5852,7 +5768,7 @@ fn balance_ledger_detail(row: &TaxLedgerEntry) -> String {
     if let Some(reason) = row
         .reason
         .as_deref()
-        .map(normalize_balance_text)
+        .map(collapse_whitespace)
         .filter(|reason| !reason.is_empty())
     {
         return short_balance_text(&reason, 180);
@@ -5868,12 +5784,12 @@ fn balance_ledger_detail(row: &TaxLedgerEntry) -> String {
     let related_type = row
         .related_type
         .as_deref()
-        .map(normalize_balance_text)
+        .map(collapse_whitespace)
         .unwrap_or_default();
     let related_id = row
         .related_id
         .as_deref()
-        .map(normalize_balance_text)
+        .map(collapse_whitespace)
         .unwrap_or_default();
     match (related_type.is_empty(), related_id.is_empty()) {
         (false, false) => format!("{label} • {related_type} #{related_id}"),
@@ -5900,24 +5816,16 @@ fn allocation_bar(percentage: i64) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
 }
 
-fn portfolio_jc(amount: i64) -> String {
-    format!("{} {JOPACOIN_EMOTE}", format_grouped(amount))
-}
-
 fn signed_portfolio_jc(amount: i64) -> String {
     if amount > 0 {
         format!("+{} {JOPACOIN_EMOTE}", format_grouped(amount))
     } else {
-        portfolio_jc(amount)
+        format_jc(amount)
     }
 }
 
-fn normalize_balance_text(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn short_balance_text(value: &str, limit: usize) -> String {
-    let value = normalize_balance_text(value);
+    let value = collapse_whitespace(value);
     if value.chars().count() <= limit {
         value
     } else {
@@ -5943,26 +5851,6 @@ fn pct(value: i64, total: i64) -> f64 {
     } else {
         0.0
     }
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), String> {
-    responder
-        .respond(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 fn gamba_interaction_preflight(

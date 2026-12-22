@@ -18,10 +18,11 @@ use std::collections::BTreeMap;
 
 use cama_db::curfew::{AppliedPendingCurfewChange, CurfewRepository, PendingCurfewChange};
 use cama_domain::curfew::{
-    CurfewWindow, effective_timezone, find_active_window, is_valid_timezone, next_local_morning,
-    parse_mode, retains_coverage,
+    CurfewWindow, effective_timezone, find_active_window, next_local_morning, parse_mode,
+    retains_coverage,
 };
 use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::timezone::is_valid_timezone;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 

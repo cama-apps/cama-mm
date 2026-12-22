@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::blocking::blocking;
+use crate::replies::followup;
 use async_trait::async_trait;
 use cama_app::reminder_sqlite::SqliteReminderStore;
 use cama_app::reminders::{
@@ -369,15 +370,9 @@ impl InteractionHandler for ReminderHandler {
                 // preferences read can wait out SQLite's five-second busy
                 // timeout, so the interaction is acknowledged first. The
                 // settings UI is ephemeral either way.
-                responder
-                    .defer(true)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                responder.defer(true).await?;
                 let preferences = self.state.preferences(user_id, guild_id).await?;
-                responder
-                    .followup(reminder_response(preferences))
-                    .await
-                    .map_err(|error| error.to_string().into())
+                followup(&responder, reminder_response(preferences)).await
             }
             InteractionRequest::Component {
                 custom_id,
@@ -398,7 +393,7 @@ impl InteractionHandler for ReminderHandler {
                 responder
                     .update(reminder_response(preferences))
                     .await
-                    .map_err(|error| error.to_string().into())
+                    .map_err(Into::into)
             }
             InteractionRequest::Autocomplete { .. } | InteractionRequest::Modal { .. } => {
                 Err("reminder handler received an unsupported interaction".into())

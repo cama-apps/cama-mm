@@ -4,10 +4,10 @@
 //! an initialized database through [`crate::open_runtime_connection`]; production
 //! code in this module never creates a database, table, index, or migration.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cama_domain::guild::normalize_guild_id;
+use cama_db_core::sql::placeholders;
+use cama_domain::guild::{normalize_guild_id, unique_ids};
 use rusqlite::params_from_iter;
 use thiserror::Error;
 
@@ -164,11 +164,13 @@ impl HeroGridRepository {
         );
         match recent {
             Ok((team1, team2)) => {
-                result.last_match_ids = stable_unique(
-                    &decode_id_list(&team1)
+                result.last_match_ids = unique_ids(
+                    decode_id_list(&team1)
                         .into_iter()
                         .chain(decode_id_list(&team2))
-                        .collect::<Vec<_>>(),
+                        .collect::<Vec<_>>()
+                        .iter()
+                        .copied(),
                 );
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -191,13 +193,13 @@ impl HeroGridRepository {
             return Ok(Vec::new());
         }
 
-        let unique_ids = stable_unique(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let mut result = Vec::new();
 
         for chunk in unique_ids.chunks(ID_CHUNK_SIZE) {
-            let placeholders = repeat_placeholders(chunk.len());
+            let placeholders = placeholders(chunk.len());
             let sql = format!(
                 "SELECT mp.discord_id, mp.hero_id,
                         COUNT(*) AS games,
@@ -278,21 +280,6 @@ impl HeroGridDataPort for HeroGridRepository {
     }
 }
 
-fn repeat_placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn stable_unique(values: &[i64]) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    values
-        .iter()
-        .copied()
-        .filter(|value| seen.insert(*value))
-        .collect()
-}
-
 fn decode_id_list(payload: &str) -> Vec<i64> {
     let mut ids = serde_json::from_str::<Vec<i64>>(payload).unwrap_or_default();
     ids.retain(|id| *id > 0);
@@ -319,6 +306,8 @@ fn decode_pending_teams(payload: &str) -> Option<HeroGridTeams> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use rusqlite::{Connection, params};
     use tempfile::NamedTempFile;
 

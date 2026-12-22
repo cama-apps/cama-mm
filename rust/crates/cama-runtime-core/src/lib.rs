@@ -29,6 +29,9 @@ pub mod option_ext;
 pub mod raw_reactions;
 #[path = "../../cama-runtime/src/registration.rs"]
 pub mod registration;
+#[doc(hidden)]
+#[path = "../../cama-runtime/src/replies.rs"]
+pub mod replies;
 #[path = "../../cama-runtime/src/runtime_ports.rs"]
 pub mod runtime_ports;
 

@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::balances;
 use crate::ledger::LedgerContext;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -315,7 +316,7 @@ pub fn debit_profit_deductions(
                 params![amount, discord_id, guild_id],
             )?;
             if changed == 1 {
-                crate::credit_nonprofit(connection, guild_id, amount)?;
+                balances::credit_nonprofit(connection, guild_id, amount)?;
             }
             Ok(changed)
         })?;

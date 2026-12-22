@@ -985,7 +985,7 @@ fn high_end_repair_caps_upkeep_without_removing_the_coin_sink() {
     ] {
         let table = tier_table(slot).expect("regular gear");
         for definition in table {
-            let old_full_cost = python_round(definition.shop_price as f64 * 0.05);
+            let old_full_cost = (definition.shop_price as f64 * 0.05).round_ties_even() as i64;
             let full_cost = old_full_cost.min(30);
             for durability in 0..=GEAR_MAX_DURABILITY {
                 let cost = repair_cost(slot, definition.tier, None, durability, None);

@@ -79,6 +79,19 @@ pub fn coerce_integral_i64(value: &Value) -> Option<i64> {
     }
 }
 
+/// Whether a JSON scalar is `false` or a zero number.
+pub fn json_false_or_zero(value: &Value) -> bool {
+    matches!(value, Value::Bool(false))
+        || matches!(value, Value::Number(number) if number.as_f64() == Some(0.0))
+}
+
+/// An integer from a JSON scalar other than a boolean.
+pub fn json_ban_integer(value: &Value) -> Option<i64> {
+    (!value.is_boolean())
+        .then(|| coerce_i64_like_python(value))
+        .flatten()
+}
+
 /// Read a JSON number as `f64` without accepting strings or booleans.
 pub fn number_f64(value: Option<&Value>) -> Option<f64> {
     value
@@ -86,7 +99,8 @@ pub fn number_f64(value: Option<&Value>) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
-fn checked_truncate_f64(value: f64) -> Option<i64> {
+/// Truncate toward zero, rejecting values outside `i64`.
+pub fn checked_truncate_f64(value: f64) -> Option<i64> {
     // `i64::MAX as f64` rounds up to 2^63, so the upper bound is exclusive.
     const I64_EXCLUSIVE_UPPER_BOUND: f64 = 9_223_372_036_854_775_808.0;
 

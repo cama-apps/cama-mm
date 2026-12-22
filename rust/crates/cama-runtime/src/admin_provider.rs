@@ -643,7 +643,13 @@ impl AdminHandler {
                 name
             )
         };
-        respond_ephemeral(&responder, content).await?;
+        responder
+            .respond(
+                InteractionResponse::message(content)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -834,7 +840,7 @@ impl AdminHandler {
             return Ok(false);
         }
         // Never touch the database for an interaction Discord no longer accepts.
-        defer(responder, true).await?;
+        responder.defer(true).await?;
         Ok(true)
     }
 
@@ -979,7 +985,7 @@ impl AdminHandler {
         }
         let guild_id = context.guild_id;
         // Scans every enriched match, so acknowledge before any database work.
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         match self.ports.matches.backfill_derived_roles(guild_id).await {
             Ok(result) => {
                 // Every skip reason here is per team, so the total reconciles
@@ -1042,7 +1048,7 @@ impl AdminHandler {
         if !self.require_admin(&context, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         match self.ports.discord_control.sync_commands().await {
             Ok(result) => {
                 respond_ephemeral(
@@ -1102,11 +1108,16 @@ impl AdminHandler {
             )
             .await;
         }
-        respond_ephemeral(
-            &responder,
-            format!("✅ Reset **{}**'s account. They can register again.", name),
-        )
-        .await?;
+        responder
+            .respond(
+                InteractionResponse::message(format!(
+                    "✅ Reset **{}**'s account. They can register again.",
+                    name
+                ))
+                .ephemeral()
+                .without_mentions(),
+            )
+            .await?;
         let actor_name = self
             .render_player_name(signed_id(context.actor_id, "actor")?, guild_id)
             .await;
@@ -1357,7 +1368,7 @@ impl AdminHandler {
                 )
                 .await;
             }
-            defer(&responder, true).await?;
+            responder.defer(true).await?;
             let admin = self.admin.clone();
             let guild_id = context.guild_id;
             let query = query.to_owned();
@@ -1424,7 +1435,13 @@ impl AdminHandler {
             }
             content.push_str("\nVerify the Steam ID, then use `/admin transferaccount old_discord_id:<ID> new_account:@replacement`. Lookup does not transfer anything.");
             for chunk in cama_domain::discord_content::chunk_default_discord_content(&content) {
-                respond_ephemeral(&responder, chunk).await?;
+                responder
+                    .respond(
+                        InteractionResponse::message(chunk)
+                            .ephemeral()
+                            .without_mentions(),
+                    )
+                    .await?;
             }
             return Ok(());
         }
@@ -1453,7 +1470,7 @@ impl AdminHandler {
             )
             .await;
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let is_bot = match user.is_bot {
             Some(is_bot) => Some(is_bot),
             None => self
@@ -1916,7 +1933,7 @@ impl AdminHandler {
         if !(1..=MAX_GLICKO_RD as i64).contains(&amount) {
             return respond_ephemeral(&responder, "❌ Amount must be between 1 and 250.").await;
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let repository = self.admin.clone();
         let actor_id = signed_id(context.actor_id, "actor")?;
         let guild_id = context.guild_id;
@@ -2568,16 +2585,6 @@ async fn send_response(
         responder.respond(response).await
     }
     .map_err(|error| error.to_string().into())
-}
-
-async fn defer(
-    responder: &Arc<dyn InteractionResponder>,
-    ephemeral: bool,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .defer(ephemeral)
-        .await
-        .map_err(|error| error.to_string().into())
 }
 
 async fn try_defer(responder: &Arc<dyn InteractionResponder>, ephemeral: bool) -> bool {

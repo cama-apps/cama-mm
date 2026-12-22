@@ -1,6 +1,6 @@
 //! Neon lines for `/dig`: animated scenes captioned by the tunnel's voices.
 
-use crate::dig_assets::{LAYER_PALETTES, LayerPalette};
+use crate::dig_assets::{LayerPalette, layer_palette};
 use crate::neon_degen::{
     COLOR_BLACK, COLOR_CYAN, COLOR_DARK_RED, COLOR_DIM_CYAN, COLOR_DIM_GREEN, COLOR_GREEN,
     COLOR_RED, COLOR_YELLOW, GifAsset, NEON_GIF_HEIGHT, NEON_GIF_WIDTH, NeonCanvas,
@@ -122,14 +122,6 @@ fn dig_caption(event_key: &str, rolls: &mut RollSource) -> String {
 pub enum DigRevealMotion {
     Victory,
     Unearth,
-}
-
-#[must_use]
-pub fn layer_palette(layer_name: &str) -> &'static LayerPalette {
-    LAYER_PALETTES
-        .iter()
-        .find(|palette| palette.name == layer_name)
-        .unwrap_or(&LAYER_PALETTES[0])
 }
 
 const DIG_ANIMATION_HOLD_MS: u32 = 60_000;

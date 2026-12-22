@@ -6853,12 +6853,12 @@ fn boss_victory(boss_name: &str, boundary: i64) -> Option<DigBossNeonVictory> {
 async fn a_boss_line_is_posted_at_most_once_per_action() {
     let (database, provider, neon, channel) = fixture_with_neon();
     let pinnacle = cama_app::dig_bosses::PINNACLE_DEPTH.into();
-    queue_neon_rolls(&neon, vec![0.0, 0.0, 0.0]).await;
     for (action_id, victory) in [
         (8_801, boss_victory("Grothak", 100)),
         (8_804, boss_victory("The Crowned Hunger", pinnacle)),
         (8_801, boss_victory("Grothak", 100)),
     ] {
+        queue_neon_rolls(&neon, vec![0.0]).await;
         provider
             .handler
             .post_boss_neon(

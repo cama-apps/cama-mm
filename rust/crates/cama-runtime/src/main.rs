@@ -206,13 +206,9 @@ impl InteractionHandler for HealthSmokeCommand {
             ))
         })??;
         responder
-            .respond(
-                InteractionResponse::message(HEALTH_SMOKE_RESPONSE)
-                    .ephemeral()
-                    .without_mentions(),
-            )
+            .respond(InteractionResponse::message(HEALTH_SMOKE_RESPONSE).ephemeral())
             .await
-            .map_err(|error| InteractionHandlerError::Handler(error.to_string()))
+            .map_err(Into::into)
     }
 }
 

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::blocking::blocking;
+use crate::replies::{followup, followup_ephemeral, respond};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::draft_analysis::{DraftAnalysisService, DraftPredictionPort};
@@ -970,11 +971,9 @@ impl EnrichmentHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<Option<i64>, InteractionHandlerError> {
         let Some(guild_id) = context.guild_id else {
-            respond_initial(
-                responder,
-                InteractionResponse::message(GUILD_ONLY).ephemeral(),
-            )
-            .await?;
+            responder
+                .respond(InteractionResponse::message(GUILD_ONLY).ephemeral())
+                .await?;
             return Ok(None);
         };
         Ok(Some(guild_id))
@@ -988,11 +987,9 @@ impl EnrichmentHandler {
         if self.is_admin(context) {
             Ok(true)
         } else {
-            respond_initial(
-                responder,
-                InteractionResponse::message(ADMIN_ONLY).ephemeral(),
-            )
-            .await?;
+            responder
+                .respond(InteractionResponse::message(ADMIN_ONLY).ephemeral())
+                .await?;
             Ok(false)
         }
     }
@@ -1007,8 +1004,7 @@ impl EnrichmentHandler {
         }
         responder
             .followup(InteractionResponse::message(opendota_quota_stop_message(&quota)).ephemeral())
-            .await
-            .map_err(response_error)?;
+            .await?;
         Ok(true)
     }
 
@@ -1035,15 +1031,11 @@ impl EnrichmentHandler {
         })
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "League ID set to **{league_id}** for this server."
-                ))
-                .ephemeral(),
-            )
-            .await
-            .map_err(response_error)
+        followup_ephemeral(
+            &responder,
+            format!("League ID set to **{league_id}** for this server."),
+        )
+        .await
     }
 
     async fn handle_config(
@@ -1077,10 +1069,7 @@ impl EnrichmentHandler {
         } else {
             "No configuration set for this server.\nUse `/setleague` to configure.".to_owned()
         };
-        responder
-            .followup(InteractionResponse::message(response).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, response).await
     }
 
     async fn handle_backfill(
@@ -1108,10 +1097,7 @@ impl EnrichmentHandler {
                 result.players_failed.len()
             ));
         }
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, content).await
     }
 
     async fn handle_wipe_all(
@@ -1145,10 +1131,7 @@ impl EnrichmentHandler {
             .map_err(InteractionHandlerError::from)?;
             format!("Wiped {wiped} enrichments. Run `/enrich discover` to re-enrich.")
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, content).await
     }
 
     async fn handle_wipe_match(
@@ -1177,10 +1160,7 @@ impl EnrichmentHandler {
         } else {
             format!("Match #{match_id} not found.")
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, content).await
     }
 
     async fn handle_rebuild_pairings(
@@ -1196,27 +1176,22 @@ impl EnrichmentHandler {
         }
         let pairings = self.pairings.clone();
         let guild_id = context.guild_id;
-        match blocking("enrichment", move || pairings.rebuild_all_pairings(guild_id)).await {
-            Ok(count) => responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "Rebuilt pairwise statistics. {count} pairings calculated from match history."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error),
+        match blocking("enrichment", move || {
+            pairings.rebuild_all_pairings(guild_id)
+        })
+        .await
+        {
+            Ok(count) => followup_ephemeral(
+                &responder,
+                format!(
+                    "Rebuilt pairwise statistics. {count} pairings calculated from match history."
+                ),
+            )
+            .await,
             Err(message) => {
                 error!(%message, "error rebuilding pairings");
-                responder
-                    .followup(
-                        InteractionResponse::message(format!(
-                            "Error rebuilding pairings: {message}"
-                        ))
-                        .ephemeral(),
-                    )
+                followup_ephemeral(&responder, format!("Error rebuilding pairings: {message}"))
                     .await
-                    .map_err(response_error)
             }
         }
     }
@@ -1395,7 +1370,7 @@ impl EnrichmentHandler {
         )
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 
     async fn handle_discover(
@@ -1442,8 +1417,7 @@ impl EnrichmentHandler {
                 ))
                 .ephemeral(),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
         let discovery = Arc::clone(&self.discovery);
         let result = blocking("enrichment", move || {
             Ok::<_, String>(
@@ -1458,7 +1432,7 @@ impl EnrichmentHandler {
                 InteractionResponse::message(format_discovery(&result, dry_run)).ephemeral(),
             )
             .await
-            .map_err(response_error)
+            .map_err(Into::into)
     }
 
     /// Re-enrich matches whose stored payload predates OpenDota parsing the
@@ -1486,15 +1460,7 @@ impl EnrichmentHandler {
             None
         } else {
             let Some(guard) = try_claim_parsed_refresh(&self.parsed_refresh_running) else {
-                return responder
-                    .followup(
-                        InteractionResponse::message(
-                            "A parsed-stats refresh is already running. Let it finish before starting another one.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await
-                    .map_err(response_error);
+                return followup_ephemeral(&responder, "A parsed-stats refresh is already running. Let it finish before starting another one.").await;
             };
             Some(guard)
         };
@@ -1509,15 +1475,7 @@ impl EnrichmentHandler {
         candidates.truncate(MAX_TOTAL);
 
         if candidates.is_empty() {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "No matches are missing parsed stats. Every enriched match already has lane and farm data.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, "No matches are missing parsed stats. Every enriched match already has lane and farm data.").await;
         }
 
         if dry_run {
@@ -1534,10 +1492,7 @@ impl EnrichmentHandler {
                     "At least one additional match is queued beyond the {MAX_TOTAL} match safety limit."
                 ));
             }
-            return responder
-                .followup(InteractionResponse::message(lines.join("\n")).ephemeral())
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, lines.join("\n")).await;
         }
 
         responder
@@ -1549,8 +1504,7 @@ impl EnrichmentHandler {
                 ))
                 .ephemeral(),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
 
         let mut processed = 0_usize;
         let mut refreshed = 0_usize;
@@ -1681,12 +1635,7 @@ impl EnrichmentHandler {
 
         if processed == 0 && quota_stopped {
             let quota = self.opendota.quota_snapshot().await;
-            return responder
-                .followup(
-                    InteractionResponse::message(opendota_quota_stop_message(&quota)).ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, opendota_quota_stop_message(&quota)).await;
         }
 
         let mut lines = vec![
@@ -1738,10 +1687,7 @@ impl EnrichmentHandler {
                     .map(|(match_id, error)| format!("  #{match_id}: {error}")),
             );
         }
-        responder
-            .followup(InteractionResponse::message(lines.join("\n")).ephemeral())
-            .await
-            .map_err(response_error)
+        followup_ephemeral(&responder, lines.join("\n")).await
     }
 
     async fn handle_refill_fantasy(
@@ -1757,15 +1703,11 @@ impl EnrichmentHandler {
         .await
         .map_err(InteractionHandlerError::from)?;
         if candidates.is_empty() {
-            return responder
-                .followup(
-                    InteractionResponse::message(
-                        "No matches need fantasy data refill. All enriched matches have fantasy points.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(
+                &responder,
+                "No matches need fantasy data refill. All enriched matches have fantasy points.",
+            )
+            .await;
         }
 
         responder
@@ -1781,8 +1723,7 @@ impl EnrichmentHandler {
                 ))
                 .ephemeral(),
             )
-            .await
-            .map_err(response_error)?;
+            .await?;
 
         let enrichment = Arc::clone(&self.enrichment);
         let opendota = Arc::clone(&self.opendota);
@@ -1872,7 +1813,7 @@ impl EnrichmentHandler {
         responder
             .edit_original(InteractionResponse::message(lines.join("\n")).ephemeral())
             .await
-            .map_err(response_error)
+            .map_err(Into::into)
     }
 }
 
@@ -2027,7 +1968,7 @@ impl EnrichmentHandler {
         })
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 
     async fn handle_recent(
@@ -2110,7 +2051,7 @@ impl EnrichmentHandler {
                 )
             }
         };
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 }
 
@@ -2265,10 +2206,7 @@ impl EnrichmentHandler {
         .await
         .map_err(InteractionHandlerError::from)?;
         let timeout_response = disabled_component_response(&response);
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(response_error)?;
+        let receipt = responder.followup_with_receipt(response).await?;
         if let (Some(receipt), Some(timeout_response)) = (receipt, timeout_response) {
             let responder = Arc::clone(&responder);
             let timeout = self.match_view_timeout;
@@ -2302,7 +2240,7 @@ impl EnrichmentHandler {
             .map(|id| signed_id(id, "guild"))
             .transpose()?;
         if interaction_guild_id != Some(route.guild_id) {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message("This match view belongs to another server.")
                     .ephemeral(),
@@ -2310,7 +2248,7 @@ impl EnrichmentHandler {
             .await;
         }
         if unix_now() >= route.expires_at {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message("This match view has expired.").ephemeral(),
             )
@@ -2335,7 +2273,7 @@ impl EnrichmentHandler {
             .await
             .map_err(InteractionHandlerError::from)?;
             let Some(image) = rendered else {
-                return respond_initial(&responder, InteractionResponse::message("Gold/XP timeline data is not available yet. Try again later, or reopen `/matches view` after this view expires.").ephemeral()).await;
+                return respond(&responder, InteractionResponse::message("Gold/XP timeline data is not available yet. Try again later, or reopen `/matches view` after this view expires.").ephemeral()).await;
             };
             return responder
                 .update(
@@ -2358,7 +2296,7 @@ impl EnrichmentHandler {
                         )),
                 )
                 .await
-                .map_err(response_error);
+                .map_err(Into::into);
         }
 
         let matches = self.matches.clone();
@@ -2397,7 +2335,7 @@ impl EnrichmentHandler {
         })
         .await
         .map_err(InteractionHandlerError::from)?;
-        responder.update(response).await.map_err(response_error)
+        responder.update(response).await.map_err(Into::into)
     }
 }
 
@@ -2481,17 +2419,6 @@ async fn defer(responder: &Arc<dyn InteractionResponder>, ephemeral: bool) -> bo
             false
         }
     }
-}
-
-async fn respond_initial(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder.respond(response).await.map_err(response_error)
-}
-
-fn response_error(error: crate::registration::InteractionResponseError) -> InteractionHandlerError {
-    error.to_string().into()
 }
 
 fn format_discovery(result: &BatchDiscoveryResult, dry_run: bool) -> String {

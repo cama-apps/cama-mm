@@ -105,7 +105,9 @@ impl EvolutionStore for PetEvolutionRepository {
         PetEvolutionRepository::callings_raised(self, discord_id, guild_id)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|value| parse_calling(&value).ok_or_else(|| format!("unknown calling: {value}")))
+            .map(|value| {
+                PetCalling::parse(&value).ok_or_else(|| format!("unknown calling: {value}"))
+            })
             .collect()
     }
 }
@@ -245,12 +247,6 @@ where
     fn hint_for(&mut self, pet: &Pet) -> Option<String> {
         PetEvolutionService::hint_for(self, pet).unwrap_or_default()
     }
-}
-
-fn parse_calling(value: &str) -> Option<PetCalling> {
-    PetCalling::ALL
-        .into_iter()
-        .find(|calling| calling.as_str() == value)
 }
 
 #[cfg(test)]

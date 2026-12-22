@@ -26,6 +26,14 @@ impl PetInstinct {
         Self::Wisdom,
     ];
 
+    /// The instinct a stored name stands for.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|instinct| instinct.as_str() == value)
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -91,6 +99,14 @@ impl PetCalling {
         Self::Mentor,
         Self::Wayfarer,
     ];
+
+    /// The calling a stored name stands for.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|calling| calling.as_str() == value)
+    }
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {

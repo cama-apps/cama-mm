@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::LedgerContext;
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -955,14 +956,7 @@ impl EconomyEventRepository {
             ],
         )?;
         let event_id = transaction.last_insert_rowid();
-        let available = transaction
-            .query_row(
-                "SELECT COALESCE(total_collected,0) FROM nonprofit_fund WHERE guild_id=?1",
-                [guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let available = balances::nonprofit_total(&transaction, guild_id)?;
 
         let wallet_burn_rate = effects.wallet_burn_rate.max(0.0);
         let mut collected = 0_i64;
@@ -994,7 +988,7 @@ impl EconomyEventRepository {
                             .checked_add(debit)
                             .ok_or(rusqlite::Error::InvalidQuery)?;
                     }
-                    cama_db_core::credit_nonprofit(&transaction, guild_id, collected)
+                    balances::credit_nonprofit(&transaction, guild_id, collected)
                 })?;
         }
 

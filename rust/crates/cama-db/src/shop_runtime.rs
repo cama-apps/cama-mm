@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::rating::cap_glicko_rd;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -392,7 +393,7 @@ impl ShopRuntimeRepository {
         let changed =
             transaction.execute(&sql, params![cost, now, discord_id, guild_id, cutoff])?;
         if changed == 1 {
-            cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+            balances::credit_nonprofit(&transaction, guild_id, cost)?;
         }
         ledger::clear(&transaction)?;
         if changed == 1 {
@@ -511,7 +512,7 @@ impl ShopRuntimeRepository {
         )?;
         update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
         let collected = if request.won { request.cost } else { balance };
-        cama_db_core::credit_nonprofit(&transaction, request.guild_id, collected)?;
+        balances::credit_nonprofit(&transaction, request.guild_id, collected)?;
         transaction.execute(
             "INSERT INTO double_or_nothing_spins
                  (guild_id,discord_id,cost,balance_before,balance_after,won,spin_time)
@@ -1008,18 +1009,12 @@ fn player_balance(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<i64, ShopRuntimeRepositoryError> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(ShopRuntimeRepositoryError::MissingPlayer {
+    balances::player_balance(connection, discord_id, guild_id)?.ok_or(
+        ShopRuntimeRepositoryError::MissingPlayer {
             discord_id,
             guild_id,
-        })
+        },
+    )
 }
 
 pub(crate) fn validate_hostile_request(
@@ -1103,16 +1098,9 @@ pub(crate) fn apply_hostile_loss_in(
                 .ok_or(ShopRuntimeRepositoryError::MissingRecipient)?,
             request.guild_id,
         )?),
-        HostileDestination::Reserve => Some(
-            connection
-                .query_row(
-                    "SELECT COALESCE(total_collected,0) FROM nonprofit_fund WHERE guild_id=?1",
-                    [request.guild_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or_default(),
-        ),
+        HostileDestination::Reserve => {
+            Some(balances::nonprofit_total(connection, request.guild_id)?)
+        }
     };
     let hostile_actor = request.actor_id != Some(request.victim_id);
     let shieldable = request.protect_self || hostile_actor;
@@ -1333,14 +1321,7 @@ pub(crate) fn apply_hostile_loss_in(
                 }
             }
             HostileDestination::Reserve => {
-                connection.execute(
-                    "INSERT INTO nonprofit_fund(guild_id,total_collected,updated_at)
-                     VALUES (?1,?2,CURRENT_TIMESTAMP)
-                     ON CONFLICT(guild_id) DO UPDATE SET
-                       total_collected=excluded.total_collected,
-                       updated_at=CURRENT_TIMESTAMP",
-                    params![request.guild_id, destination_after],
-                )?;
+                balances::credit_nonprofit(connection, request.guild_id, applied)?;
             }
         }
         ledger::clear(connection)?;

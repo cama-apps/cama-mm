@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::sql;
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
@@ -147,9 +148,7 @@ impl PairingsRepository {
             return Ok(BTreeMap::new());
         }
 
-        let placeholders = std::iter::repeat_n("?", unique_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = sql::placeholders(unique_ids.len());
         let sql = format!(
             "SELECT player1_id, player2_id, games_together, wins_together,
                     games_against, player1_wins_against, last_match_id

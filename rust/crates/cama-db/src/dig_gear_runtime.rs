@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::dig_gear::{Artifact, GearPiece, GearSlot, Tunnel};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -173,14 +174,7 @@ fn query_shop_snapshot(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<Option<DigGearShopSnapshot>, DigGearRuntimeRepositoryError> {
-    let balance = connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
+    let balance = balances::player_balance(connection, discord_id, guild_id)?;
     let Some(balance) = balance else {
         return Ok(None);
     };
@@ -233,14 +227,7 @@ fn query_snapshot(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<Option<DigGearRuntimeSnapshot>, DigGearRuntimeRepositoryError> {
-    let balance = connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
+    let balance = balances::player_balance(connection, discord_id, guild_id)?;
     let Some(balance) = balance else {
         return Ok(None);
     };
@@ -596,7 +583,7 @@ fn apply_balance(
         ));
     }
     if request.expected.balance > request.proposed.balance {
-        cama_db_core::credit_nonprofit(
+        balances::credit_nonprofit(
             transaction,
             request.expected.guild_id,
             request.expected.balance - request.proposed.balance,

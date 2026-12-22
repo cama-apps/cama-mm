@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::offload;
+use crate::replies::{followup, followup_ephemeral, respond, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::tax_commands::{
@@ -32,7 +33,7 @@ use cama_db::tax_repository::{
     TaxFineRequest, TaxGuildSnapshot, TaxLedgerEntry, TaxLedgerSourceTotal, TaxRepository,
 };
 use cama_domain::discord_content::UNKNOWN_PLAYER;
-use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped, format_grouped_signed};
+use cama_domain::formatting::{format_grouped, format_jc, format_signed_jc};
 use cama_domain::permissions::{
     DiscordPermissions, PermissionContext, has_admin_permission, has_tax_man_permission,
 };
@@ -418,7 +419,13 @@ impl TaxHandler {
         ) {
             Ok(true)
         } else {
-            respond_ephemeral(responder, "Only Tax Men can use this command.").await?;
+            responder
+                .respond(
+                    InteractionResponse::message("Only Tax Men can use this command.")
+                        .ephemeral()
+                        .without_mentions(),
+                )
+                .await?;
             Ok(false)
         }
     }
@@ -439,7 +446,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let guild_id = signed_id(command.guild_id, "guild")?;
         let snapshot_tax = Arc::clone(&self.tax);
         let sources_tax = Arc::clone(&self.tax);
@@ -478,7 +485,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
         let authorization = self.authorization(&command);
@@ -517,7 +524,7 @@ impl TaxHandler {
         };
         let default_rate = self.economy.config.normal_annual_rate;
         let rate = percent.map(|percent| percent / 100.0);
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
         let saved = offload("tax inflation", move || {
@@ -553,7 +560,7 @@ impl TaxHandler {
         command: TaxCommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        defer(&responder, false).await?;
+        responder.defer(false).await?;
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
         let response = offload("tax event", move || {
@@ -575,7 +582,7 @@ impl TaxHandler {
                 .await;
         }
         if taxable.is_some() {
-            defer(&responder, true).await?;
+            responder.defer(true).await?;
         }
         self.render_command_names(&mut command).await?;
         let target = user_option(&command.options, "user")?.unwrap_or_else(|| UserRef {
@@ -614,7 +621,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         self.render_command_names(&mut command).await?;
         let target = required_user_option(&command.options, "user")?;
         let tax = Arc::clone(&self.tax);
@@ -656,7 +663,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         self.render_command_names(&mut command).await?;
         let target = required_user_option(&command.options, "user")?;
         let amount = required_integer_option(&command.options, "amount")?;
@@ -692,7 +699,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         self.render_command_names(&mut command).await?;
         let target = required_user_option(&command.options, "user")?;
         let tax = Arc::clone(&self.tax);
@@ -724,7 +731,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         self.render_command_names(&mut command).await?;
         let target = required_user_option(&command.options, "user")?;
         let action = required_string_option(&command.options, "action")?;
@@ -769,7 +776,7 @@ impl TaxHandler {
         if !self.require_tax_man(&command, &responder).await? {
             return Ok(());
         }
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         self.render_command_names(&mut command).await?;
         let tax = Arc::clone(&self.tax);
         let permissions = self.permission_context(&command);
@@ -813,7 +820,7 @@ impl TaxHandler {
         let components = pager
             .as_ref()
             .map_or_else(Vec::new, |pager| pager_components(session_id, pager));
-        followup(responder, response.action_rows(components)).await?;
+        responder.followup(response.action_rows(components)).await?;
         if let Some(pager) = pager {
             self.store_view(
                 session_id,
@@ -862,7 +869,7 @@ impl TaxHandler {
         if actor_id != stored.pager.requester_id {
             return respond_ephemeral(&responder, foreign_view).await;
         }
-        defer(&responder, false).await?;
+        responder.defer(false).await?;
         let tax = Arc::clone(&self.tax);
         let (stored, page) = offload("tax pagination", move || {
             let page = direction.apply(stored.pager.page);
@@ -879,7 +886,7 @@ impl TaxHandler {
             .embed(tax_embed(embed))
             .action_rows(pager_components(session_id, &stored.pager));
         self.store_view(session_id, stored)?;
-        edit_original(&responder, response).await
+        responder.edit_original(response).await.map_err(Into::into)
     }
 
     fn store_view(
@@ -1525,14 +1532,6 @@ fn short_text(value: &str, limit: usize) -> String {
     }
 }
 
-fn format_jc(amount: i64) -> String {
-    format!("{} {JOPACOIN_EMOTE}", format_grouped(amount))
-}
-
-fn format_signed_jc(amount: i64) -> String {
-    format!("{} {JOPACOIN_EMOTE}", format_grouped_signed(amount))
-}
-
 fn tax_embed(embed: TaxEmbed) -> InteractionEmbed {
     let model = embed.model;
     let mut result = InteractionEmbed {
@@ -1676,60 +1675,6 @@ fn required_string_option(
     string_option(options, name)
         .map(str::to_owned)
         .ok_or_else(|| InteractionHandlerError::from(format!("/tax requires {name}")))
-}
-
-async fn defer(
-    responder: &Arc<dyn InteractionResponder>,
-    ephemeral: bool,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .defer(ephemeral)
-        .await
-        .map_err(|error| InteractionHandlerError::from(error.to_string()))
-}
-
-async fn respond(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .respond(response)
-        .await
-        .map_err(|error| InteractionHandlerError::from(error.to_string()))
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    message: &str,
-) -> Result<(), InteractionHandlerError> {
-    respond(responder, InteractionResponse::message(message).ephemeral()).await
-}
-
-async fn followup(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| InteractionHandlerError::from(error.to_string()))
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    message: &str,
-) -> Result<(), InteractionHandlerError> {
-    followup(responder, InteractionResponse::message(message).ephemeral()).await
-}
-
-async fn edit_original(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .edit_original(response)
-        .await
-        .map_err(|error| InteractionHandlerError::from(error.to_string()))
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

@@ -191,28 +191,20 @@ impl DotaBetSeedRepository {
         let pair_cost = daily_amount
             .checked_mul(2)
             .ok_or(DotaBetSeedRepositoryError::DailyAmountOverflow)?;
-        let target = CivilDate::parse(game_date)?;
+        validate_game_date(game_date)?;
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_fund_row(&transaction, guild_id)?;
 
-        let last_processed = transaction
-            .query_row(
-                "SELECT MAX(game_date) FROM first_game_pool_funding_days
+        let last_processed = transaction.query_row(
+            "SELECT MAX(game_date) FROM first_game_pool_funding_days
                   WHERE guild_id = ?1",
-                [guild_id],
-                |row| row.get::<_, Option<String>>(0),
-            )?
-            .map(|date| CivilDate::parse(&date))
-            .transpose()?;
-        let mut next = match last_processed {
-            Some(last) => last.next(),
-            None => target,
-        };
+            [guild_id],
+            |row| row.get::<_, Option<String>>(0),
+        )?;
         let mut outcome = FundingOutcome::default();
-        while next <= target {
-            let date_text = next.to_string();
+        for date_text in unprocessed_dates(last_processed.as_deref(), game_date)? {
             let funded = transaction.execute(
                 "UPDATE nonprofit_fund
                     SET total_collected = total_collected - ?1,
@@ -242,7 +234,6 @@ impl DotaBetSeedRepository {
             } else {
                 outcome.skipped_dates.push(date_text);
             }
-            next = next.next();
         }
         if queue_refresh && !outcome.processed_dates.is_empty() {
             transaction.execute(
@@ -304,7 +295,7 @@ impl DotaBetSeedRepository {
         game_date: &str,
         pending_match_id: i64,
     ) -> Result<i64, DotaBetSeedRepositoryError> {
-        CivilDate::parse(game_date)?;
+        validate_game_date(game_date)?;
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -379,7 +370,7 @@ impl DotaBetSeedRepository {
         game_date: &str,
         pending_match_id: i64,
     ) -> Result<i64, DotaBetSeedRepositoryError> {
-        CivilDate::parse(game_date)?;
+        validate_game_date(game_date)?;
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -522,11 +513,6 @@ impl DotaBetSeedRepository {
         game_date: Option<&str>,
         daily_amount: i64,
     ) -> Result<FirstGamePoolBalances, DotaBetSeedRepositoryError> {
-        let target = if daily_amount > 0 {
-            game_date.map(CivilDate::parse).transpose()?
-        } else {
-            None
-        };
         let guild_id = normalize_guild_id(guild_id);
         let connection = open_runtime_connection(&self.path)?;
         let row = connection
@@ -557,16 +543,11 @@ impl DotaBetSeedRepository {
             open: open.max(0),
             low_skill: low_skill.max(0),
         };
-        if let Some(target) = target {
-            let last_processed = last_processed
-                .as_deref()
-                .map(CivilDate::parse)
-                .transpose()?;
+        if let Some(target) = game_date.filter(|_| daily_amount > 0) {
             let pair_cost = daily_amount
                 .checked_mul(2)
                 .ok_or(DotaBetSeedRepositoryError::DailyAmountOverflow)?;
-            let mut next = last_processed.map_or(target, CivilDate::next);
-            while next <= target {
+            for _ in unprocessed_dates(last_processed.as_deref(), target)? {
                 let mut credit = FIRST_GAME_POOL_DAILY_BONUS;
                 if available >= pair_cost {
                     available -= pair_cost;
@@ -574,12 +555,10 @@ impl DotaBetSeedRepository {
                 }
                 previews.open = previews.open.saturating_add(credit);
                 previews.low_skill = previews.low_skill.saturating_add(credit);
-                next = next.next();
             }
         }
 
         if let Some(date) = game_date {
-            CivilDate::parse(date)?;
             let is_wednesday = cama_domain::game_date::is_wednesday_date(date)
                 .map_err(|_| DotaBetSeedRepositoryError::InvalidGameDate(date.to_owned()))?;
             if is_wednesday {
@@ -609,10 +588,10 @@ impl DotaBetSeedRepository {
 }
 
 /// Consume and route a pending seed inside a caller-owned match-settlement
-/// transaction. This is the single crash-safe path used when real bets must
-/// receive the losing-side pool seed or the house bonus before bets are
-/// tagged as settled.
-/// Split the daily lobby award away from regular betting seed atomically.
+/// transaction, splitting the daily lobby award away from the betting seed.
+///
+/// Real bets must receive the losing-side pool seed or the house bonus before
+/// they are tagged as settled.
 pub(crate) fn settle_seed_with_player_pool_in_transaction(
     transaction: &Transaction<'_>,
     guild_id: i64,
@@ -689,6 +668,20 @@ pub(crate) fn abort_seed_in_transaction(
         first_game_restored,
         returned_to_fund,
     })
+}
+
+fn validate_game_date(game_date: &str) -> Result<(), DotaBetSeedRepositoryError> {
+    cama_domain::game_date::validate_game_date(game_date)
+        .map_err(|_| DotaBetSeedRepositoryError::InvalidGameDate(game_date.to_owned()))
+}
+
+/// The game dates whose daily funding has not run yet, oldest first.
+fn unprocessed_dates(
+    last_processed: Option<&str>,
+    game_date: &str,
+) -> Result<Vec<String>, DotaBetSeedRepositoryError> {
+    cama_domain::game_date::game_dates_through(last_processed, game_date)
+        .map_err(|_| DotaBetSeedRepositoryError::InvalidGameDate(game_date.to_owned()))
 }
 
 fn ensure_fund_row(transaction: &Transaction<'_>, guild_id: i64) -> Result<(), rusqlite::Error> {
@@ -974,75 +967,6 @@ fn pool_balances_in_txn(
             })
         },
     )
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CivilDate {
-    year: i32,
-    month: u32,
-    day: u32,
-}
-
-impl CivilDate {
-    fn parse(value: &str) -> Result<Self, DotaBetSeedRepositoryError> {
-        let mut parts = value.split('-');
-        let parsed = (|| {
-            let year = parts.next()?.parse::<i32>().ok()?;
-            let month = parts.next()?.parse::<u32>().ok()?;
-            let day = parts.next()?.parse::<u32>().ok()?;
-            if parts.next().is_some() || year < 1 || !(1..=12).contains(&month) {
-                return None;
-            }
-            let date = Self { year, month, day };
-            (day >= 1 && day <= date.days_in_month()).then_some(date)
-        })();
-        parsed.ok_or_else(|| DotaBetSeedRepositoryError::InvalidGameDate(value.to_owned()))
-    }
-
-    const fn days_in_month(self) -> u32 {
-        match self.month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if is_leap_year(self.year) => 29,
-            2 => 28,
-            _ => 0,
-        }
-    }
-
-    const fn next(self) -> Self {
-        if self.day < self.days_in_month() {
-            Self {
-                day: self.day + 1,
-                ..self
-            }
-        } else if self.month < 12 {
-            Self {
-                year: self.year,
-                month: self.month + 1,
-                day: 1,
-            }
-        } else {
-            Self {
-                year: self.year + 1,
-                month: 1,
-                day: 1,
-            }
-        }
-    }
-}
-
-impl std::fmt::Display for CivilDate {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{:04}-{:02}-{:02}",
-            self.year, self.month, self.day
-        )
-    }
-}
-
-const fn is_leap_year(year: i32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 #[cfg(test)]

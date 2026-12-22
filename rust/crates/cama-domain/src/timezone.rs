@@ -58,6 +58,11 @@ pub const COMMON_TIMEZONES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The named zone, or New York for an unknown name.
+pub(crate) fn resolve_timezone(name: &str) -> Tz {
+    Tz::from_str(name).unwrap_or(chrono_tz::America::New_York)
+}
+
 /// Return whether `timezone` is a real IANA zone name.
 #[must_use]
 pub fn is_valid_timezone(timezone: &str) -> bool {

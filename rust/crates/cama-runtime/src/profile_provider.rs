@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::offload;
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::balance_history_service::BalanceHistoryService;
 use cama_app::drawing::{
@@ -239,15 +240,11 @@ impl ProfileHandler {
             .map_err(|_| "profile rate-limit lock was poisoned".to_owned())?
             .retry_after_seconds(guild_id, user_id);
         if let Some(retry_after) = retry_after {
-            return responder
-                .respond(
-                    InteractionResponse::message(format!(
-                        "⏳ Please wait {retry_after}s before using `/profile` again."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return respond_ephemeral(
+                &responder,
+                format!("⏳ Please wait {retry_after}s before using `/profile` again."),
+            )
+            .await;
         }
         if let Err(error) = responder.defer(false).await {
             warn!(%error, "unable to defer profile interaction");
@@ -273,18 +270,13 @@ impl ProfileHandler {
         .await??;
         if registered_name.is_none() {
             let target_name = names.resolve(target_id);
-            return responder
-                .followup(
-                    InteractionResponse::message("").embed(
+            return followup(&responder, InteractionResponse::message("").embed(
                         InteractionEmbed::titled("Not Registered")
                             .description(format!(
                                 "{target_name} is not registered.\nUse `/player register` to get started."
                             ))
                             .color(DISCORD_RED),
-                    ),
-                )
-                .await
-                .map_err(|error| error.to_string());
+                    )).await;
         };
         let target_name = names.resolve(target_id);
         let sources = self.sources.clone();
@@ -307,10 +299,7 @@ impl ProfileHandler {
             .map_err(|_| "profile view registry lock was poisoned".to_owned())?
             .insert(view_id, state);
         let response = profile_response(page, view_id, ProfileTab::Overview);
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.schedule_expiry(view_id, receipt, responder);
         Ok(())
     }
@@ -342,15 +331,11 @@ impl ProfileHandler {
             None => None,
         };
         let Some(mut state) = state.filter(|state| state.guild_id == guild_id) else {
-            return responder
-                .respond(
-                    InteractionResponse::message(
-                        "This profile view has expired. Run `/profile` again.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return respond_ephemeral(
+                &responder,
+                "This profile view has expired. Run `/profile` again.",
+            )
+            .await;
         };
 
         let now = Instant::now();
@@ -359,10 +344,7 @@ impl ProfileHandler {
             .get(&user_id)
             .is_some_and(|last| now.duration_since(*last) < PROFILE_CLICK_WINDOW)
         {
-            return responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string());
+            return responder.defer(false).await.map_err(Into::into);
         }
         state.last_click.insert(user_id, now);
         let cached = state.cache.get(&tab).cloned();

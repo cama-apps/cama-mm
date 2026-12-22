@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -955,14 +956,7 @@ fn query_snapshot(
     connection: &Connection,
     key: DigBossRuntimeKey,
 ) -> Result<Option<DigBossRuntimeSnapshot>, DigBossRuntimeRepositoryError> {
-    let balance = connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-              WHERE discord_id=?1 AND guild_id=?2",
-            params![key.discord_id, key.guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
+    let balance = balances::player_balance(connection, key.discord_id, key.guild_id)?;
     let Some(balance) = balance else {
         return Ok(None);
     };
@@ -1179,7 +1173,7 @@ fn apply_balance(
         } else {
             balance - next_balance
         };
-        cama_db_core::credit_nonprofit(transaction, request.expected.key.guild_id, collected)?;
+        balances::credit_nonprofit(transaction, request.expected.key.guild_id, collected)?;
         ledger::clear(transaction)?;
         balance = next_balance;
     }

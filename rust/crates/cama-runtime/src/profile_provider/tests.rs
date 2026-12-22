@@ -1378,6 +1378,7 @@ async fn profile_view_expires_deletes_message_and_rejects_late_buttons() {
         Some(
             &InteractionResponse::message("This profile view has expired. Run `/profile` again.")
                 .ephemeral()
+                .without_mentions()
         )
     );
 }

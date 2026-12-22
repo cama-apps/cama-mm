@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
     ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
@@ -323,11 +324,12 @@ impl PetBrawlRepository {
             return Err(PetBrawlRepositoryError::RecipientPetUnavailable);
         }
         if wager != 0 {
-            let challenger_balance = player_balance(&transaction, challenger_id, guild_id)?;
+            let challenger_balance =
+                balances::player_balance(&transaction, challenger_id, guild_id)?;
             if challenger_balance.is_none_or(|balance| balance < challenger_cost) {
                 return Err(PetBrawlRepositoryError::ChallengerFunds);
             }
-            let recipient_balance = player_balance(&transaction, recipient_id, guild_id)?;
+            let recipient_balance = balances::player_balance(&transaction, recipient_id, guild_id)?;
             if recipient_balance.is_none_or(|balance| balance < wager) {
                 return Err(PetBrawlRepositoryError::RecipientFunds);
             }
@@ -687,7 +689,7 @@ impl PetBrawlRepository {
             brawl_ledger(&brawl, "brawl_fee_reserve_credit")
                 .actor(settlement.winner_id)
                 .set(&transaction)?;
-            forfeit_to_nonprofit(&transaction, guild_id, brawl.fee)?;
+            balances::credit_nonprofit(&transaction, guild_id, brawl.fee)?;
             ledger::clear(&transaction)?;
         }
         transaction.execute(
@@ -874,21 +876,6 @@ fn unordered_pair_matches(left: (i64, i64), right: (i64, i64)) -> bool {
     (left.0 == right.0 && left.1 == right.1) || (left.0 == right.1 && left.1 == right.0)
 }
 
-fn player_balance(
-    transaction: &Transaction<'_>,
-    player_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0) FROM players
-             WHERE discord_id = ?1 AND guild_id = ?2",
-            params![player_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
-}
-
 fn update_player_balance(
     transaction: &Transaction<'_>,
     brawl: &PetBrawl,
@@ -927,8 +914,9 @@ fn update_player_balance(
                 FundsSide::Recipient => PetBrawlRepositoryError::RecipientFunds,
             });
         }
-        if delta > 0 && player_balance(transaction, player_id, brawl.guild_id)?.is_none() {
-            forfeit_to_nonprofit(transaction, brawl.guild_id, delta)?;
+        if delta > 0 && balances::player_balance(transaction, player_id, brawl.guild_id)?.is_none()
+        {
+            balances::credit_nonprofit(transaction, brawl.guild_id, delta)?;
             ledger::clear(transaction)?;
             return Ok(());
         }
@@ -977,22 +965,6 @@ fn brawl_ledger<'a>(brawl: &PetBrawl, reason: &'a str) -> LedgerContext<'a> {
             "{{\"wager\": {}, \"fee\": {}}}",
             brawl.wager, brawl.fee
         ))
-}
-
-fn forfeit_to_nonprofit(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-    amount: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO nonprofit_fund (guild_id, total_collected, updated_at)
-         VALUES (?1, ?2, CURRENT_TIMESTAMP)
-         ON CONFLICT(guild_id) DO UPDATE SET
-             total_collected = total_collected + excluded.total_collected,
-             updated_at = CURRENT_TIMESTAMP",
-        params![guild_id, amount],
-    )?;
-    Ok(())
 }
 
 fn apply_training_xp(

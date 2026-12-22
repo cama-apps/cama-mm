@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::sql::placeholders;
 use cama_domain::guild::normalize_guild_id;
 #[cfg(test)]
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -152,7 +153,7 @@ impl MatchDiscoveryRepository {
         )?;
         request_replay_for_cleared_fantasy(&transaction, &match_ids, "enrichment_wipe:all")?;
         clear_dependent_enrichment(&transaction, &match_ids)?;
-        let placeholders = repeat_placeholders(match_ids.len());
+        let placeholders = placeholders(match_ids.len());
         let sql = format!(
             "DELETE FROM wrapped_enrichment_facts
               WHERE guild_id = ? AND match_id IN ({placeholders})"
@@ -220,7 +221,7 @@ fn request_replay_for_cleared_fantasy(
     if match_ids.is_empty() {
         return Ok(());
     }
-    let placeholders = repeat_placeholders(match_ids.len());
+    let placeholders = placeholders(match_ids.len());
     let guild_ids = {
         let mut statement = transaction.prepare(&format!(
             "SELECT DISTINCT m.guild_id FROM matches m
@@ -262,7 +263,7 @@ fn clear_dependent_enrichment(
     if match_ids.is_empty() {
         return Ok(());
     }
-    let placeholders = repeat_placeholders(match_ids.len());
+    let placeholders = placeholders(match_ids.len());
     let participant_sql = format!(
         "UPDATE match_participants
             SET hero_id = NULL,
@@ -305,12 +306,6 @@ fn clear_dependent_enrichment(
         params_from_iter(match_ids.iter().copied()),
     )?;
     Ok(())
-}
-
-fn repeat_placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 #[cfg(test)]

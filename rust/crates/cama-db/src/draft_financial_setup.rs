@@ -5,6 +5,7 @@
 //! transaction consumes these exact intents; it never re-ranks players or
 //! re-sizes a wager from mutable configuration.
 
+use cama_db_core::{balances, sql};
 use cama_domain::dota_lobby::LobbyKind;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +53,12 @@ impl DraftFinancialSetupPolicy {
                 self.schema_version
             )));
         }
-        CivilDate::parse(&self.game_date)?;
+        cama_domain::game_date::validate_game_date(&self.game_date).map_err(|_| {
+            DraftFinancialSetupError::InvalidPolicy(format!(
+                "invalid ISO game date {}",
+                self.game_date
+            ))
+        })?;
         if !matches!(self.betting_mode.as_str(), "pool" | "house") {
             return Err(DraftFinancialSetupError::InvalidPolicy(
                 "betting_mode must be pool or house".to_owned(),
@@ -1167,9 +1173,7 @@ fn investment_snapshot(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = std::iter::repeat_n("?", targets.len())
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = sql::placeholders(targets.len());
     let sql = format!(
         "SELECT i.investor_id,i.target_id,i.direction,i.percentage,
                 COALESCE(p.jopacoin_balance,0)
@@ -1238,15 +1242,8 @@ fn balances_for(
 ) -> Result<BTreeMap<i64, i64>, DraftFinancialSetupError> {
     let mut balances = BTreeMap::new();
     for discord_id in ids {
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance,0) FROM players
-                  WHERE guild_id=?1 AND discord_id=?2",
-                params![guild_id, discord_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or_default();
+        let balance =
+            balances::player_balance(transaction, *discord_id, guild_id)?.unwrap_or_default();
         balances.insert(*discord_id, balance);
     }
     Ok(balances)
@@ -1351,18 +1348,15 @@ fn simulate_daily_funding(
     let pair_cost = daily_amount
         .checked_mul(2)
         .ok_or(DraftFinancialSetupError::Overflow)?;
-    let target = CivilDate::parse(game_date)?;
-    let last = transaction
-        .query_row(
-            "SELECT MAX(game_date) FROM first_game_pool_funding_days WHERE guild_id=?1",
-            [guild_id],
-            |row| row.get::<_, Option<String>>(0),
-        )?
-        .map(|value| CivilDate::parse(&value))
-        .transpose()?;
-    let mut next = last.map_or(target, CivilDate::next);
+    let last = transaction.query_row(
+        "SELECT MAX(game_date) FROM first_game_pool_funding_days WHERE guild_id=?1",
+        [guild_id],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    let dates = cama_domain::game_date::game_dates_through(last.as_deref(), game_date)
+        .map_err(|error| DraftFinancialSetupError::InvalidPolicy(error.to_string()))?;
     let mut steps = Vec::new();
-    while next <= target {
+    for date in dates {
         let funded = fund.total >= pair_cost;
         let pool_credit = if funded {
             fund.total -= pair_cost;
@@ -1381,12 +1375,11 @@ fn simulate_daily_funding(
             .checked_add(pool_credit)
             .ok_or(DraftFinancialSetupError::Overflow)?;
         steps.push(json!({
-            "game_date": next.to_string(),
+            "game_date": date,
             "daily_amount": daily_amount,
             "funded": funded,
             "pool_credit": pool_credit,
         }));
-        next = next.next();
     }
     Ok(FundingSimulation { after: fund, steps })
 }
@@ -1456,77 +1449,6 @@ fn spectator_team(
             }
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CivilDate {
-    year: i32,
-    month: u32,
-    day: u32,
-}
-
-impl CivilDate {
-    fn parse(value: &str) -> Result<Self, DraftFinancialSetupError> {
-        let mut parts = value.split('-');
-        let parsed = (|| {
-            let year = parts.next()?.parse::<i32>().ok()?;
-            let month = parts.next()?.parse::<u32>().ok()?;
-            let day = parts.next()?.parse::<u32>().ok()?;
-            if parts.next().is_some() || year < 1 || !(1..=12).contains(&month) {
-                return None;
-            }
-            let date = Self { year, month, day };
-            (day >= 1 && day <= date.days_in_month()).then_some(date)
-        })();
-        parsed.ok_or_else(|| {
-            DraftFinancialSetupError::InvalidPolicy(format!("invalid ISO game date {value}"))
-        })
-    }
-
-    const fn days_in_month(self) -> u32 {
-        match self.month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if is_leap_year(self.year) => 29,
-            2 => 28,
-            _ => 0,
-        }
-    }
-
-    const fn next(self) -> Self {
-        if self.day < self.days_in_month() {
-            Self {
-                day: self.day + 1,
-                ..self
-            }
-        } else if self.month < 12 {
-            Self {
-                year: self.year,
-                month: self.month + 1,
-                day: 1,
-            }
-        } else {
-            Self {
-                year: self.year + 1,
-                month: 1,
-                day: 1,
-            }
-        }
-    }
-}
-
-impl std::fmt::Display for CivilDate {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{:04}-{:02}-{:02}",
-            self.year, self.month, self.day
-        )
-    }
-}
-
-const fn is_leap_year(year: i32) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 #[cfg(test)]

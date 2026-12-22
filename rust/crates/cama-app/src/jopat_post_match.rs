@@ -6,6 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use cama_domain::discord_content::{compatibility_fold, is_unicode_format};
+
 use crate::neon_degen::ansi_block;
 
 const FALLBACK_PAYLOAD_LIMIT: usize = 1_800;
@@ -752,16 +754,6 @@ fn sanitize_terminal_label(value: &str) -> String {
         .collect()
 }
 
-fn compatibility_fold(character: char) -> char {
-    match character {
-        '\u{3000}' => ' ',
-        '\u{ff01}'..='\u{ff5e}' => {
-            char::from_u32(u32::from(character) - 0xfee0).unwrap_or(character)
-        }
-        _ => character,
-    }
-}
-
 fn skip_control_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     for character in characters.by_ref() {
         if ('@'..='~').contains(&character) {
@@ -783,33 +775,6 @@ fn skip_osc_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) 
             break;
         }
     }
-}
-
-fn is_unicode_format(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00ad}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-    )
 }
 
 fn render_template(template: &str, facts: &BTreeMap<&str, String>) -> String {

@@ -224,17 +224,11 @@ fn test_registration_projection_rejects_out_of_range_numeric_mmr() {
 
 #[test]
 fn test_mmr_float_truncation_rejects_non_finite_and_unsafe_values() {
-    assert_eq!(truncate_finite_f64_to_i64(f64::NAN), None);
-    assert_eq!(truncate_finite_f64_to_i64(f64::INFINITY), None);
-    assert_eq!(truncate_finite_f64_to_i64(f64::NEG_INFINITY), None);
-    assert_eq!(
-        truncate_finite_f64_to_i64(9_223_372_036_854_775_808.0),
-        None
-    );
-    assert_eq!(
-        truncate_finite_f64_to_i64(-9_223_372_036_854_777_000.0),
-        None
-    );
+    assert_eq!(checked_truncate_f64(f64::NAN), None);
+    assert_eq!(checked_truncate_f64(f64::INFINITY), None);
+    assert_eq!(checked_truncate_f64(f64::NEG_INFINITY), None);
+    assert_eq!(checked_truncate_f64(9_223_372_036_854_775_808.0), None);
+    assert_eq!(checked_truncate_f64(-9_223_372_036_854_777_000.0), None);
 }
 
 #[test]

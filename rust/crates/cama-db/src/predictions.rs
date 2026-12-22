@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::clock::unix_now;
 use cama_domain::guild::normalize_guild_id;
@@ -26,6 +27,14 @@ pub enum ContractSide {
 }
 
 impl ContractSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+        }
+    }
+
     const fn buy_book(self) -> (&'static str, &'static str) {
         match self {
             Self::Yes => ("yes_ask", "ASC"),
@@ -804,7 +813,7 @@ impl PredictionRepository {
             1.0
         };
         Ok(ActivePredictionEffects {
-            payout_multiplier_bps: python_round_i64(multiplier * 10_000.0),
+            payout_multiplier_bps: (multiplier * 10_000.0).round_ties_even() as i64,
             spread_ticks_delta,
         })
     }
@@ -982,17 +991,6 @@ fn validate_contracts(contracts: i64, maximum: i64) -> Result<(), PredictionRepo
         })
     } else {
         Ok(())
-    }
-}
-
-fn python_round_i64(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        let floor = floor as i64;
-        if floor % 2 == 0 { floor } else { floor + 1 }
-    } else {
-        value.round() as i64
     }
 }
 
@@ -1206,14 +1204,7 @@ fn player_balance(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<i64, PredictionRepositoryError> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
+    balances::player_balance(connection, discord_id, guild_id)?
         .ok_or(PredictionRepositoryError::PlayerNotFound)
 }
 

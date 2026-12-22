@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -1072,8 +1073,7 @@ impl BettingServiceRepository {
             return Ok(false);
         };
         if let Some(now) = expired_setup_at {
-            let document: serde_json::Value = serde_json::from_str(&payload)
-                .map_err(|_| BettingServiceRepositoryError::InvalidPendingPayload)?;
+            let document = pending_payload(&payload)?;
             let journal = &document["_cama_shuffle_setup"];
             if document["shuffle_setup_complete"].as_bool() != Some(false)
                 || journal["phase"].as_str() != Some("preparing")
@@ -1090,9 +1090,10 @@ impl BettingServiceRepository {
         ).optional()?.is_some() {
             return Err(BettingServiceRepositoryError::DraftFinalizationInProgress(pending_match_id));
         }
-        let participants = json_i64_array(&payload, "radiant_team_ids")
+        let pending = pending_payload(&payload)?;
+        let participants = team_ids(&pending, "radiant_team_ids")
             .into_iter()
-            .chain(json_i64_array(&payload, "dire_team_ids"))
+            .chain(team_ids(&pending, "dire_team_ids"))
             .collect::<BTreeSet<_>>();
         // Failed setup passes no participants; ordinary abort credits only
         // requested users that are still in the authoritative roster.
@@ -1125,8 +1126,8 @@ impl BettingServiceRepository {
             params![guild_id, pending_match_id],
         )?;
         abort_seed_in_transaction(&transaction, guild_id, pending_match_id)?;
-        let grant_exclusions = json_bool(&payload, "shuffle_setup_complete") != Some(false)
-            && !json_bool(&payload, "is_draft").unwrap_or(false);
+        let grant_exclusions =
+            pending["shuffle_setup_complete"] != false && pending["is_draft"] != true;
         for discord_id in participants
             .intersection(&requested_participants)
             .filter(|id| grant_exclusions && **id > 0)
@@ -1786,14 +1787,7 @@ fn balance_snapshot(
         if balances.contains_key(discord_id) {
             continue;
         }
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+        let balance = balances::player_balance(transaction, *discord_id, guild_id)?;
         if let Some(balance) = balance {
             balances.insert(*discord_id, balance);
         }
@@ -2062,18 +2056,12 @@ fn insert_bet_in_transaction_with_attribution(
         .amount
         .checked_mul(request.leverage)
         .ok_or(BettingServiceRepositoryError::WagerOverflow)?;
-    let balance = transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0) FROM players
-             WHERE discord_id = ?1 AND guild_id = ?2",
-            params![request.discord_id, guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .ok_or(BettingServiceRepositoryError::MissingPlayer {
+    let balance = balances::player_balance(transaction, request.discord_id, guild_id)?.ok_or(
+        BettingServiceRepositoryError::MissingPlayer {
             discord_id: request.discord_id,
             guild_id,
-        })?;
+        },
+    )?;
     if balance < 0 && !allow_negative {
         return Err(BettingServiceRepositoryError::PlayerInDebt(
             request.discord_id,
@@ -2175,6 +2163,19 @@ fn validate_pending_bet(
     validate_pending_bet_with_setup(transaction, payload, request, false)
 }
 
+fn pending_payload(payload: &str) -> Result<serde_json::Value, BettingServiceRepositoryError> {
+    serde_json::from_str(payload).map_err(|_| BettingServiceRepositoryError::InvalidPendingPayload)
+}
+
+fn team_ids(pending: &serde_json::Value, key: &str) -> Vec<i64> {
+    pending[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_i64)
+        .collect()
+}
+
 fn validate_setup_bet(
     transaction: &Transaction<'_>,
     payload: &str,
@@ -2189,12 +2190,12 @@ fn validate_pending_bet_with_setup(
     request: PlaceBetRequest,
     allow_setup: bool,
 ) -> Result<(), BettingServiceRepositoryError> {
-    if json_bool(payload, "dota_betting_suspended") == Some(true) {
+    let pending = pending_payload(payload)?;
+    if pending["dota_betting_suspended"] == true {
         return Err(BettingServiceRepositoryError::BettingClosed);
     }
     if !allow_setup
-        && (json_bool(payload, "shuffle_setup_complete") == Some(false)
-            || json_bool(payload, "draft_setup_complete") == Some(false))
+        && (pending["shuffle_setup_complete"] == false || pending["draft_setup_complete"] == false)
     {
         return Err(BettingServiceRepositoryError::BettingClosed);
     }
@@ -2216,15 +2217,14 @@ fn validate_pending_bet_with_setup(
     if already_recorded {
         return Err(BettingServiceRepositoryError::BettingClosed);
     }
-    {
-        let lock_until = json_i64(payload, "bet_lock_until")
-            .ok_or(BettingServiceRepositoryError::InvalidPendingPayload)?;
-        if request.bet_time >= lock_until {
-            return Err(BettingServiceRepositoryError::BettingClosed);
-        }
+    let lock_until = pending["bet_lock_until"]
+        .as_i64()
+        .ok_or(BettingServiceRepositoryError::InvalidPendingPayload)?;
+    if request.bet_time >= lock_until {
+        return Err(BettingServiceRepositoryError::BettingClosed);
     }
-    let radiant_ids = json_i64_array(payload, "radiant_team_ids");
-    let dire_ids = json_i64_array(payload, "dire_team_ids");
+    let radiant_ids = team_ids(&pending, "radiant_team_ids");
+    let dire_ids = team_ids(&pending, "dire_team_ids");
     if !allow_setup && radiant_ids.iter().chain(&dire_ids).any(|id| *id <= 0) {
         return Err(BettingServiceRepositoryError::BettingClosed);
     }
@@ -2668,37 +2668,6 @@ fn is_candidate_skip(error: &BettingServiceRepositoryError) -> bool {
             | BettingServiceRepositoryError::DebtLimit { .. }
             | BettingServiceRepositoryError::AutomaticBetAlreadyExists(_)
     )
-}
-
-fn json_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("\"{key}\"");
-    let start = raw.find(&marker)? + marker.len();
-    let remainder = raw[start..].trim_start().strip_prefix(':')?.trim_start();
-    if remainder.starts_with('[') {
-        let end = remainder.find(']')?;
-        return Some(&remainder[..=end]);
-    }
-    let end = remainder.find([',', '}']).unwrap_or(remainder.len());
-    Some(remainder[..end].trim())
-}
-
-fn json_i64(raw: &str, key: &str) -> Option<i64> {
-    json_value(raw, key)?.parse().ok()
-}
-
-fn json_bool(raw: &str, key: &str) -> Option<bool> {
-    json_value(raw, key)?.parse().ok()
-}
-
-fn json_i64_array(raw: &str, key: &str) -> Vec<i64> {
-    json_value(raw, key)
-        .and_then(|value| value.strip_prefix('[')?.strip_suffix(']'))
-        .map(|body| {
-            body.split(',')
-                .filter_map(|value| value.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

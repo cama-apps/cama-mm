@@ -1,5 +1,6 @@
 //! Guild and Discord identifiers shared by persistence and Discord-facing code.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// The stored guild ID: `0` stands for direct messages.
@@ -63,6 +64,13 @@ impl TryFrom<u64> for GuildId {
     fn try_from(value: u64) -> Result<Self, Self::Error> {
         signed_discord_id(value).map(Self)
     }
+}
+
+/// The distinct IDs in the order they first appear.
+#[must_use]
+pub fn unique_ids(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
 #[cfg(test)]

@@ -733,7 +733,7 @@ fn lifecycle_message(result: &DuelDueResult, flavor: &str) -> DiscordMessage {
             BTreeSet::new(),
         ),
         DuelDueKind::Unresolved => {
-            let trial = challenge.trial_type.map_or("The trial", trial_label);
+            let trial = challenge.trial_type.map_or("The trial", DuelTrial::label);
             (
                 format!(
                     "<@{}> <@{}>\n{flavor}\nChallenge #{} awaits its verdict: {trial}, {} JC a side. Settle it, then have an admin record the outcome with /duel resolve.",
@@ -796,13 +796,6 @@ fn flavor_details(challenge: &DuelChallenge) -> FlavorDetails {
         issuance_fee: challenge.issuance_fee,
         status: challenge.status.as_str(),
         trial: challenge.trial_type.map(DuelTrial::as_str),
-    }
-}
-
-fn trial_label(trial: DuelTrial) -> &'static str {
-    match trial {
-        DuelTrial::TrialByCombat => "Trial by Combat",
-        DuelTrial::TrialOfFive => "Trial of Five",
     }
 }
 

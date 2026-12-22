@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::replies::{followup, followup_ephemeral, respond};
 use cama_app::match_discovery::{MatchDiscoveryReadPort, ValveMatchId};
 use cama_db::match_draft::{
     DraftBackfillCandidate, DraftHistoryPage, DraftMatchEntry, DrafterLeaderboardPage, DrafterStats,
@@ -22,10 +23,7 @@ impl EnrichmentHandler {
         if boolean_option(options, "status").unwrap_or(false) {
             let message = draft_backfill_status(&self.draft_backfill_status, guild_id)
                 .unwrap_or_else(|| "No draft backfill has run for this server since startup. Run `/enrich drafts` to start or resume.".to_owned());
-            return responder
-                .followup(InteractionResponse::message(message).ephemeral())
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, message).await;
         }
         if self
             .draft_backfill_running
@@ -38,10 +36,7 @@ impl EnrichmentHandler {
                     "A draft backfill is already running. Please try again after it finishes."
                         .to_owned()
                 });
-            return responder
-                .followup(InteractionResponse::message(message).ephemeral())
-                .await
-                .map_err(response_error);
+            return followup_ephemeral(&responder, message).await;
         }
         let starting = "Backfilling all recorded drafts in the background. Check `/enrich drafts status:true` for progress. If the bot restarts, rerun `/enrich drafts` to resume from saved results.";
         set_draft_backfill_status(&self.draft_backfill_status, guild_id, starting.to_owned());
@@ -50,7 +45,7 @@ impl EnrichmentHandler {
             .await
         {
             self.draft_backfill_running.store(false, Ordering::Release);
-            return Err(response_error(error));
+            return Err(error.into());
         }
         let drafts = self.drafts.clone();
         let matches = self.matches.clone();
@@ -184,7 +179,7 @@ impl EnrichmentHandler {
             limit: integer_option(options, "limit").unwrap_or(5).clamp(1, 10) as usize,
         };
         let response = self.render_draft_history(route).await?.ephemeral();
-        responder.followup(response).await.map_err(response_error)
+        followup(&responder, response).await
     }
 
     pub(super) async fn handle_draft_page(
@@ -194,7 +189,7 @@ impl EnrichmentHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let Some(route) = DraftPageRoute::parse(custom_id) else {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message(
                     "This draft history control is invalid. Run `/matches drafts` again.",
@@ -204,7 +199,7 @@ impl EnrichmentHandler {
             .await;
         };
         if guild_id != Some(route.guild_id) {
-            return respond_initial(
+            return respond(
                 &responder,
                 InteractionResponse::message("This draft history belongs to another server.")
                     .ephemeral(),
@@ -215,7 +210,7 @@ impl EnrichmentHandler {
             return Ok(());
         }
         let response = self.render_draft_history(route).await?;
-        responder.update(response).await.map_err(response_error)
+        responder.update(response).await.map_err(Into::into)
     }
 
     async fn render_draft_history(

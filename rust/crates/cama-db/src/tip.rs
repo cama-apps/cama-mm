@@ -11,11 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::LedgerContext;
+use cama_db_core::{balances, sql};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::Value;
-use rusqlite::{
-    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
-};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -280,9 +279,7 @@ impl TipRepository {
         let connection = self.connection()?;
 
         for chunk in unique_ids.chunks(900) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sent_sql = format!(
                 "SELECT sender_id, COALESCE(SUM(amount), 0), COUNT(*),
                         COALESCE(SUM(fee), 0)
@@ -392,7 +389,7 @@ impl TipRepository {
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let from_balance = player_balance(&transaction, from_discord_id, guild_id)?
+        let from_balance = balances::player_balance(&transaction, from_discord_id, guild_id)?
             .ok_or(TipRepositoryError::SenderNotFound)?;
         if from_balance < total_cost {
             return Err(TipRepositoryError::InsufficientBalance {
@@ -403,7 +400,7 @@ impl TipRepository {
                 tithe,
             });
         }
-        let to_balance = player_balance(&transaction, to_discord_id, guild_id)?
+        let to_balance = balances::player_balance(&transaction, to_discord_id, guild_id)?
             .ok_or(TipRepositoryError::RecipientNotFound)?;
         // Checked under the same write lock as the debit so a loan taken
         // concurrently cannot slip past the check.
@@ -477,14 +474,7 @@ impl TipRepository {
             tip_ledger("tip fee and tithe reserve credit")
                 .metadata(&nonprofit_metadata)
                 .during(&transaction, || {
-                    transaction.execute(
-                        "INSERT INTO nonprofit_fund (guild_id, total_collected, updated_at)
-                 VALUES (?1, ?2, CURRENT_TIMESTAMP)
-                 ON CONFLICT(guild_id) DO UPDATE SET
-                     total_collected = total_collected + excluded.total_collected,
-                     updated_at = CURRENT_TIMESTAMP",
-                        params![guild_id, nonprofit_credit],
-                    )
+                    balances::credit_nonprofit(&transaction, guild_id, nonprofit_credit)
                 })?;
         }
 
@@ -544,21 +534,6 @@ fn query_user_tip_stats(
         total_received,
         tips_received_count,
     })
-}
-
-fn player_balance(
-    transaction: &Transaction<'_>,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0)
-             FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
 }
 
 #[cfg(test)]

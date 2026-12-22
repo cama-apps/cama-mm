@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
 
-use sha2::{Digest, Sha256};
+use crate::digest::sha256_hex;
 
 use crate::rating::{
     MAX_RATING_SWING_PER_GAME, STREAK_MULTIPLIER_PER_GAME, cap_rating_update,
@@ -804,13 +804,6 @@ fn python_json_number(value: f64) -> String {
         result.push_str(".0");
     }
     result
-}
-
-fn sha256_hex(input: &[u8]) -> String {
-    Sha256::digest(input)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

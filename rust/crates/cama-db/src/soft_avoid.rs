@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::{balances, sql};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
@@ -107,19 +108,12 @@ impl SoftAvoidRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                 FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![avoider_id, guild_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(SoftAvoidRepositoryError::MissingBuyer {
+        let balance = balances::player_balance(&transaction, avoider_id, guild_id)?.ok_or(
+            SoftAvoidRepositoryError::MissingBuyer {
                 avoider_id,
                 guild_id,
-            })?;
+            },
+        )?;
 
         let existing = find_avoid(&transaction, guild_id, avoider_id, avoided_id)?;
         if existing
@@ -162,7 +156,7 @@ impl SoftAvoidRepository {
         if changed == 0 {
             return Err(SoftAvoidRepositoryError::DebitFailed);
         }
-        cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        balances::credit_nonprofit(&transaction, guild_id, cost)?;
         ledger::clear(&transaction)?;
 
         transaction.execute(
@@ -212,9 +206,7 @@ impl SoftAvoidRepository {
             return Ok(Vec::new());
         }
         let guild_id = normalize_guild_id(guild_id);
-        let placeholders = std::iter::repeat_n("?", player_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = sql::placeholders(player_ids.len());
         let sql = format!(
             "SELECT id, guild_id, avoider_discord_id, avoided_discord_id,
                     games_remaining, created_at, updated_at

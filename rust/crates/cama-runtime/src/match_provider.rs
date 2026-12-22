@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
 use cama_app::ai_services::{
     AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, PlayerContextPort,
@@ -1552,14 +1553,10 @@ impl InteractionHandler for MatchHandler {
                     ))
                     .ephemeral(),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             return Ok(());
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         match name.as_str() {
             "shuffle" => self.handle_shuffle(context, responder).await,
             "record" => self.handle_record(context, responder).await,
@@ -2765,10 +2762,11 @@ impl MatchHandler {
             content.push('\n');
             content.push_str(&mentions);
         }
-        responder
-            .followup(InteractionResponse::message(content).with_user_mentions(users))
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(
+            &responder,
+            InteractionResponse::message(content).with_user_mentions(users),
+        )
+        .await
     }
 
     async fn finalize_abort_owned(
@@ -3024,8 +3022,7 @@ impl MatchHandler {
         for chunk in chunk_default_discord_content(&message) {
             responder
                 .followup(InteractionResponse::message(chunk).without_mentions())
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
 
         debug!(
@@ -5959,16 +5956,6 @@ fn monotonic_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |duration| duration.as_secs_f64())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string().into())
 }
 
 const RETIRED_MATCH_MESSAGE: &str = "This pending match contains retired test players. Use `/record` with the abort result to refund it.";

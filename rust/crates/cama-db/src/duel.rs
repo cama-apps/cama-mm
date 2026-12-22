@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
     ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
@@ -69,6 +70,15 @@ pub enum DuelTrial {
 }
 
 impl DuelTrial {
+    /// The name shown to players.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TrialByCombat => "Trial by Combat",
+            Self::TrialOfFive => "Trial of Five",
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -1337,7 +1347,7 @@ fn collect_issuance_fee(
         .related("duel_challenge", challenge.challenge_id)
         .metadata("{}")
         .set(transaction)?;
-    cama_db_core::credit_nonprofit(transaction, challenge.guild_id, challenge.issuance_fee)?;
+    balances::credit_nonprofit(transaction, challenge.guild_id, challenge.issuance_fee)?;
     ledger::clear(transaction)
 }
 

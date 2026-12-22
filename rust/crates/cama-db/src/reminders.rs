@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::sql;
 use rusqlite::params_from_iter;
 use thiserror::Error;
 
@@ -65,9 +66,7 @@ impl ReminderRepository {
         let connection = self.connection()?;
         let guild_id = guild_id.unwrap_or_default();
         for chunk in unique_ids.chunks(SQLITE_BIND_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sql = format!(
                 "SELECT discord_id,last_dig_at,mutations,injury_state,
                         COALESCE(stat_stamina,0),temp_curses

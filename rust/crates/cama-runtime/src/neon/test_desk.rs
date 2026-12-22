@@ -21,7 +21,8 @@ pub(crate) fn quiet_neon(database_path: impl AsRef<Path>) -> Arc<NeonDesk> {
     ))
 }
 
-/// Decide a desk's next rolls: 0.0 always fires a line and 1.0 never does.
+/// Decide a desk's next roll: 0.0 always fires a line and 1.0 never does. The
+/// wording of a line takes rolls too, so queue again before the next one.
 pub(crate) async fn queue_neon_rolls(neon: &NeonDesk, rolls: Vec<f64>) {
     neon.roll(move |neon| {
         neon.queue_rolls(rolls);

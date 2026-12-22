@@ -3,7 +3,9 @@
 //! The runtime `/draft` provider drives this state machine and persists it
 //! through [`SqliteDraftStatePersistence`].
 
+use cama_domain::digest::sha256_hex;
 use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::unique_ids;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -11,7 +13,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use cama_db::draft_finalization::DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE;
@@ -575,7 +576,7 @@ impl DraftFinalizationPlan {
             completion_key: completion_key.clone(),
             guild_id,
             session_id,
-            pending_payload_sha256: draft_pending_payload_sha256(pending_payload_json),
+            pending_payload_sha256: sha256_hex(pending_payload_json),
             started_at,
             shuffle_timestamp,
             bet_lock_until,
@@ -595,7 +596,7 @@ impl DraftFinalizationPlan {
 
     pub fn validate(&self, pending_payload_json: &str) -> Result<(), DraftPersistenceError> {
         self.validate_structure()?;
-        if self.pending_payload_sha256 != draft_pending_payload_sha256(pending_payload_json) {
+        if self.pending_payload_sha256 != sha256_hex(pending_payload_json) {
             return Err(DraftPersistenceError::InvalidEnvelope {
                 message: "Draft finalization pending payload hash does not match".to_owned(),
             });
@@ -853,12 +854,6 @@ impl DraftFinalizationPlanSeed {
         })?;
         Ok(seed)
     }
-}
-
-#[must_use]
-pub fn draft_pending_payload_sha256(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Errors crossing the draft persistence port.
@@ -1806,7 +1801,7 @@ impl DraftService {
         forced_include_ids: &[i64],
         pool_size: usize,
     ) -> Result<PoolSelectionResult, DraftError> {
-        let all_player_ids = deduplicated(
+        let all_player_ids = unique_ids(
             regular_player_ids
                 .iter()
                 .chain(conditional_player_ids)
@@ -1818,7 +1813,7 @@ impl DraftService {
                 all_player_ids.len()
             )));
         }
-        let forced = deduplicated(forced_include_ids.iter().copied());
+        let forced = unique_ids(forced_include_ids.iter().copied());
         if forced.len() > pool_size {
             return Err(DraftError::new(
                 "Too many forced-include players for pool size.",
@@ -1835,7 +1830,7 @@ impl DraftService {
         let forced_set = forced.iter().copied().collect::<BTreeSet<_>>();
         let mut selected = forced;
         for group in [regular_player_ids, conditional_player_ids] {
-            let mut ranked = deduplicated(group.iter().copied())
+            let mut ranked = unique_ids(group.iter().copied())
                 .into_iter()
                 .enumerate()
                 .filter(|(_, player_id)| !forced_set.contains(player_id))
@@ -1908,14 +1903,6 @@ fn closest_rating_captain(
                 best
             }
         }))
-}
-
-fn deduplicated(values: impl IntoIterator<Item = i64>) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    values
-        .into_iter()
-        .filter(|value| seen.insert(*value))
-        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2342,10 +2329,7 @@ mod tests {
         )
         .expect("build finalization plan");
         assert_eq!(plan.completion_key, format!("draft:{TEST_GUILD_ID}:9"));
-        assert_eq!(
-            plan.pending_payload_sha256,
-            draft_pending_payload_sha256(pending_payload)
-        );
+        assert_eq!(plan.pending_payload_sha256, sha256_hex(pending_payload));
         assert_eq!(plan.started_at, 1_700_000_000);
         assert_eq!(plan.shuffle_timestamp, 1_700_000_000);
         assert_eq!(plan.bet_lock_until, 1_700_000_600);

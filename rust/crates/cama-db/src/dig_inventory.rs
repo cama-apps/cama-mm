@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -706,15 +707,7 @@ fn query_balance(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<i64, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0)
-             FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map(Option::unwrap_or_default)
+    balances::player_balance(connection, discord_id, guild_id).map(Option::unwrap_or_default)
 }
 
 fn tunnel_exists(
@@ -790,7 +783,7 @@ fn debit_player(
         params![cost, discord_id, guild_id, required_balance],
     )?;
     if debit == 1 {
-        cama_db_core::credit_nonprofit(transaction, guild_id, cost)?;
+        balances::credit_nonprofit(transaction, guild_id, cost)?;
     }
     ledger::clear(transaction)?;
     Ok(debit == 1)

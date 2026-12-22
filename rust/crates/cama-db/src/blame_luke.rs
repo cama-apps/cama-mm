@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -172,14 +173,7 @@ impl BlameLukeRepository {
     ) -> Result<BlameLukeChargeOutcome, BlameLukeRepositoryError> {
         validate_spend_amount(BLAME_LUKE_COST)?;
         let connection = open_runtime_connection(&self.path)?;
-        let balance = connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                 FROM players WHERE discord_id=?1 AND guild_id=?2",
-                params![user_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+        let balance = balances::player_balance(&connection, user_id, guild_id)?;
         Ok(match balance {
             None => BlameLukeChargeOutcome::Unregistered,
             Some(balance) if balance < BLAME_LUKE_COST => BlameLukeChargeOutcome::InsufficientFunds,
@@ -344,7 +338,7 @@ impl BlameLukeRepository {
                 .actor(operation.user_id)
                 .related("blame_luke", operation.selected_reason_index)
                 .set(&transaction)?;
-            cama_db_core::credit_nonprofit(&transaction, guild_id, BLAME_LUKE_COST)?;
+            balances::credit_nonprofit(&transaction, guild_id, BLAME_LUKE_COST)?;
             ledger::clear(&transaction)?;
         }
         transaction.commit()?;

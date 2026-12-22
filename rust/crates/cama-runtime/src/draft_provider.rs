@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::blocking::blocking;
+use crate::replies::{followup_ephemeral, respond, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::draft::{
     DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE, DRAFT_FINANCIAL_SETUP_COMPLETE_STAGE,
@@ -2284,7 +2285,7 @@ impl DraftHandler {
             )
             .await;
         }
-        responder.defer(true).await.map_err(|e| e.to_string())?;
+        responder.defer(true).await?;
         let Some(envelope) = self.reload_durable_envelope(guild_id).await? else {
             return followup_ephemeral(&responder, "No saved Draft finalization needs recovery.")
                 .await;
@@ -2355,10 +2356,7 @@ impl DraftHandler {
             .await;
         };
 
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
 
         if self.drafts.has_active_draft(Some(context.guild_id)) {
             return followup_ephemeral(
@@ -2429,8 +2427,7 @@ impl DraftHandler {
                 "⚙️ {}: building the Immortal Draft player pool…",
                 kind.label()
             )))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         let result = self
             .execute_start(&context, kind, snapshot, responder.clone(), progress)
             .await;
@@ -2758,10 +2755,7 @@ impl DraftHandler {
         // Lock waits and the persistence delete can outlast Discord's
         // three-second initial-response window, so the interaction is
         // acknowledged before any of that work begins.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let Some(handle) = self.drafts.get_state(Some(guild_id)) else {
             return followup_ephemeral(&responder, "❌ No active draft to restart.").await;
         };
@@ -2858,12 +2852,9 @@ impl DraftHandler {
                 .await;
         }
         let user_name = self.player_names(guild_id, &[user_id]).resolve(user_id);
-        responder
-            .respond(InteractionResponse::message(format!(
+        respond(&responder, InteractionResponse::message(format!(
                 "🔄 **Draft Restarted** by {user_name}\n\nThe lobby has been preserved. Use `/draft start` to start a new draft."
-            )))
-            .await
-            .map_err(|error| error.to_string())
+            ))).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3013,7 +3004,7 @@ impl DraftHandler {
         responder
             .update(embed.action_rows(pre_choice_view(session, user_id, true, false)))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     async fn choice_hero(
@@ -3075,7 +3066,7 @@ impl DraftHandler {
         responder
             .update(embed.action_rows(pre_choice_view(session, loser, false, false)))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     async fn choose_side(
@@ -3167,10 +3158,7 @@ impl DraftHandler {
         // 1.5s deadline, and on the fast path Discord rejects a followup sent
         // while the interaction is still unacknowledged.
         let symmetry_session = drafting_session;
-        responder
-            .update(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.update(response).await?;
         if symmetry_session.is_some() {
             self.emit_captain_symmetry(guild_id, &handle, responder)
                 .await;
@@ -3260,10 +3248,7 @@ impl DraftHandler {
         // 1.5s deadline, and on the fast path Discord rejects a followup sent
         // while the interaction is still unacknowledged.
         let symmetry_session = drafting_session;
-        responder
-            .update(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.update(response).await?;
         if symmetry_session.is_some() {
             self.emit_captain_symmetry(guild_id, &handle, responder)
                 .await;
@@ -3336,7 +3321,7 @@ impl DraftHandler {
                         .action_rows(view),
                 )
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(Into::into)
         }
     }
 
@@ -3378,10 +3363,7 @@ impl DraftHandler {
         )
         .await?;
         let response = InteractionResponse::message(message).ephemeral();
-        responder
-            .respond(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.respond(response).await?;
         if let (Some(channel_id), Some(message_id)) =
             (snapshot.draft_channel_id, snapshot.draft_message_id)
         {
@@ -4664,34 +4646,6 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .followup(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
 }
 
 async fn delete_followup(

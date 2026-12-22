@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::guild::normalize_guild_id;
 use cama_domain::mana::{Land, ManaEffects, mana_day_label_at};
@@ -319,16 +320,7 @@ fn pay_plains_stipends(
     if white_stipend <= 0 || plains_ids.is_empty() {
         return Ok(());
     }
-    let mut remaining = transaction
-        .query_row(
-            "SELECT COALESCE(total_collected, 0)
-             FROM nonprofit_fund WHERE guild_id = ?1",
-            [guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .unwrap_or(0)
-        .max(0);
+    let mut remaining = balances::nonprofit_total(transaction, guild_id)?.max(0);
 
     for discord_id in plains_ids {
         if remaining == 0 {

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -396,7 +397,7 @@ impl PredictionResolutionRepository {
              SET status='resolved',outcome=?1,resolved_at=?2,resolved_by=?3,lp_pnl=?4
              WHERE prediction_id=?5",
             params![
-                side_name(outcome),
+                outcome.as_str(),
                 now,
                 resolved_by,
                 new_lp_pnl,
@@ -1015,14 +1016,7 @@ fn player_balance(
     guild_id: i64,
     discord_id: i64,
 ) -> Result<i64, PredictionResolutionError> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
+    balances::player_balance(transaction, discord_id, guild_id)?
         .ok_or(PredictionResolutionError::WinningPlayerNotFound)
 }
 
@@ -1043,7 +1037,7 @@ fn settlement_metadata(
          \"bankruptcy_penalty\":{bankruptcy_penalty},\"vanity_tax\":{vanity_tax},\
          \"low_priority_tax\":{low_priority_tax},\
          \"winning_contracts\":{winning_contracts}}}",
-        side_name(outcome)
+        outcome.as_str()
     )
 }
 
@@ -1085,13 +1079,6 @@ fn multiply_bps_round_ties_even(value: i64, bps: i64) -> Result<i64, PredictionR
         return Err(PredictionResolutionError::ArithmeticOverflow);
     }
     Ok(rounded as i64)
-}
-
-const fn side_name(side: ContractSide) -> &'static str {
-    match side {
-        ContractSide::Yes => "yes",
-        ContractSide::No => "no",
-    }
 }
 
 fn parse_side(value: Option<&str>) -> Result<ContractSide, PredictionResolutionError> {

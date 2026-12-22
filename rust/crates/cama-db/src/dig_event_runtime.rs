@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -1160,8 +1161,9 @@ impl DigEventRuntimeRepository {
             transaction.commit()?;
             return Ok(receipt);
         }
-        let balance_before = query_balance(&transaction, request.key.discord_id, guild_id)?
-            .ok_or(DigEventRuntimeRepositoryError::MissingFinalePlayer)?;
+        let balance_before =
+            balances::player_balance(&transaction, request.key.discord_id, guild_id)?
+                .ok_or(DigEventRuntimeRepositoryError::MissingFinalePlayer)?;
         let balance_after = balance_before
             .checked_add(request.net_jc)
             .ok_or(DigEventRuntimeRepositoryError::ArithmeticOverflow)?;
@@ -1414,7 +1416,7 @@ impl DigEventRuntimeRepository {
                 transaction.rollback()?;
                 return Ok(DigEventSettlementOutcome::Conflict);
             }
-            cama_db_core::credit_nonprofit(&transaction, guild_id, reserve_credit)?;
+            balances::credit_nonprofit(&transaction, guild_id, reserve_credit)?;
             ledger::clear(&transaction)?;
         }
 
@@ -1506,7 +1508,7 @@ impl DigEventRuntimeRepository {
             )
             .optional()?
         {
-            let balance = query_balance(&transaction, request.victim_id, guild_id)?;
+            let balance = balances::player_balance(&transaction, request.victim_id, guild_id)?;
             transaction.commit()?;
             return Ok(DigSplashVictimReceipt {
                 amount,
@@ -1516,7 +1518,7 @@ impl DigEventRuntimeRepository {
                 applied_now: false,
             });
         }
-        let balance_before = query_balance(&transaction, request.victim_id, guild_id)?
+        let balance_before = balances::player_balance(&transaction, request.victim_id, guild_id)?
             .ok_or(DigEventRuntimeRepositoryError::MissingSplashVictim)?;
         let balance_after = balance_before
             .checked_add(request.amount)
@@ -2006,21 +2008,6 @@ fn splash_detail(
         detail.insert("gross_jc".to_owned(), JsonValue::from(gross_jc));
     }
     Ok(JsonValue::Object(detail).to_string())
-}
-
-fn query_balance(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0) FROM players
-              WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
 }
 
 fn find_splash_action(

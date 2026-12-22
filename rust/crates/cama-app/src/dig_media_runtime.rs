@@ -17,9 +17,9 @@ use thiserror::Error;
 
 use crate::dig_assets::{
     AssetSource, Attachment, BossScene, DigAssetService, DigRenderPort, FilesystemAssetSource,
-    LAYER_PALETTES, LAYER_THUMBNAIL_SIZE, LayerPalette, MediaFormat, MediaInfo, PINNACLE_SIZE,
-    PINNACLE_THEMES, PixelMode, RenderFailure, RenderRequest, RenderedMedia, SCENE_SIZE,
-    SECRET_ACCENT, SECRET_HIGHLIGHT,
+    LAYER_THUMBNAIL_SIZE, LayerPalette, MediaFormat, MediaInfo, PINNACLE_SIZE, PINNACLE_THEMES,
+    PixelMode, RenderFailure, RenderRequest, RenderedMedia, SCENE_SIZE, SECRET_ACCENT,
+    SECRET_HIGHLIGHT, layer_palette,
 };
 use crate::dig_runtime::DigRuntimeConfig;
 
@@ -228,14 +228,14 @@ fn render_native(
 ) -> Result<RenderedMedia, DigMediaRuntimeError> {
     match request {
         RenderRequest::LayerThumbnail { layer_name } => {
-            let image = layer_thumbnail(runtime_layer_palette(layer_name));
+            let image = layer_thumbnail(layer_palette(layer_name));
             Ok(RenderedMedia {
                 bytes: encode_png(&image, PixelMode::Rgb),
                 info: MediaInfo::still(MediaFormat::Png, LAYER_THUMBNAIL_SIZE, PixelMode::Rgb),
             })
         }
         RenderRequest::BossScene { layer_name, won } => {
-            let image = scene(runtime_layer_palette(layer_name), "boss", *won);
+            let image = scene(layer_palette(layer_name), "boss", *won);
             Ok(RenderedMedia {
                 bytes: encode_png(&image, PixelMode::Rgb),
                 info: MediaInfo::still(MediaFormat::Png, SCENE_SIZE, PixelMode::Rgb),
@@ -245,7 +245,7 @@ fn render_native(
             layer_name,
             event_id,
         } => {
-            let image = scene(runtime_layer_palette(layer_name), event_id, None);
+            let image = scene(layer_palette(layer_name), event_id, None);
             Ok(RenderedMedia {
                 bytes: encode_png(&image, PixelMode::Rgb),
                 info: MediaInfo::still(MediaFormat::Png, SCENE_SIZE, PixelMode::Rgb),
@@ -277,13 +277,6 @@ fn layer_thumbnail(palette: &LayerPalette) -> RgbaImage {
         }
     }
     image
-}
-
-fn runtime_layer_palette(layer_name: &str) -> &'static LayerPalette {
-    LAYER_PALETTES
-        .iter()
-        .find(|palette| palette.name == layer_name)
-        .unwrap_or(&LAYER_PALETTES[0])
 }
 
 fn scene(palette: &LayerPalette, identity: &str, won: Option<bool>) -> RgbaImage {

@@ -16,6 +16,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+use cama_db::json_numeric::checked_truncate_f64;
 use chrono::Utc;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{Map, Value};
@@ -1284,7 +1285,7 @@ pub(crate) fn value_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
-        .or_else(|| value.as_f64().and_then(truncate_finite_f64_to_i64))
+        .or_else(|| value.as_f64().and_then(checked_truncate_f64))
         .or_else(|| value.as_str()?.trim().parse().ok())
 }
 
@@ -1481,7 +1482,7 @@ fn project_mmr_value(value: &Value) -> Option<OpenDotaMmrValue> {
             // non-finite or out-of-range values.
             number
                 .as_f64()
-                .and_then(truncate_finite_f64_to_i64)
+                .and_then(checked_truncate_f64)
                 .map(OpenDotaMmrValue::Integer)
                 // Keep an unsafe numeric scalar truthy and unparseable so the
                 // fallback policy reports it instead of silently skipping to a
@@ -1491,15 +1492,6 @@ fn project_mmr_value(value: &Value) -> Option<OpenDotaMmrValue> {
         Value::String(value) => Some(OpenDotaMmrValue::Text(value.to_owned())),
         _ => None,
     }
-}
-
-pub(crate) fn truncate_finite_f64_to_i64(value: f64) -> Option<i64> {
-    // `i64::MAX as f64` rounds up to 2^63, so the upper bound must be
-    // exclusive. i64::MIN is exactly representable as f64.
-    const I64_EXCLUSIVE_UPPER_BOUND: f64 = 9_223_372_036_854_775_808.0;
-
-    (value.is_finite() && value >= i64::MIN as f64 && value < I64_EXCLUSIVE_UPPER_BOUND)
-        .then(|| value.trunc() as i64)
 }
 
 impl OpenDotaPlayerApiPort for OpenDotaHttpClient {

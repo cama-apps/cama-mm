@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use cama_db_core::increment_openskill_revision;
 use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::{balances, increment_openskill_revision};
 use cama_domain::openskill::{CamaOpenSkillSystem, OPENSKILL_ALGORITHM_VERSION};
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, OPENSKILL_MIN_MU};
 use cama_domain::rating::{MAX_GLICKO_RD, cap_glicko_rd};
@@ -325,14 +325,7 @@ impl AdminRepository {
     ) -> Result<(i64, i64), AdminRepositoryError> {
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old_balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance,0) FROM players
-                  WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
+        let old_balance = balances::player_balance(&transaction, discord_id, guild_id)?
             .ok_or(AdminRepositoryError::PlayerNotFound)?;
         let new_balance = old_balance
             .checked_add(amount)

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::unified_leaderboard::{
     ApmEntry, BankruptcyState, ButtonStyle, GamblingEntry, GamblingServerStats, GamblingSnapshot,
@@ -315,19 +316,18 @@ impl InfoHandler {
             || member_permissions.is_some_and(|permissions| {
                 permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
             });
-        responder
-            .followup(
-                InteractionResponse::message("")
-                    .embed(help_embed(
-                        &self.leverage_tiers,
-                        self.pingedash_cost,
-                        self.pingedkevin_cost,
-                        is_admin,
-                    ))
-                    .ephemeral(),
-            )
-            .await
-            .map_err(response_error)
+        followup(
+            &responder,
+            InteractionResponse::message("")
+                .embed(help_embed(
+                    &self.leverage_tiers,
+                    self.pingedash_cost,
+                    self.pingedkevin_cost,
+                    is_admin,
+                ))
+                .ephemeral(),
+        )
+        .await
     }
 
     async fn handle_leaderboard(
@@ -352,15 +352,11 @@ impl InfoHandler {
                 .retry_after("leaderboard", guild_id, user_id, 3, Duration::from_secs(20))
         };
         if let Some(retry_after) = retry_after {
-            return responder
-                .respond(
-                    InteractionResponse::message(format!(
-                        "⏳ Please wait {retry_after}s before using `/leaderboard` again."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                format!("⏳ Please wait {retry_after}s before using `/leaderboard` again."),
+            )
+            .await;
         }
         if let Err(error) = responder.defer(false).await {
             warn!(%error, "unable to defer /leaderboard interaction; attempting followup fallback");
@@ -378,10 +374,7 @@ impl InfoHandler {
                 Ok(members) => Some(members),
                 Err(error) => {
                     warn!(%error, "unable to resolve /leaderboard guild members");
-                    return responder
-                        .followup(leaderboard_failure_response())
-                        .await
-                        .map_err(response_error);
+                    return followup(&responder, leaderboard_failure_response()).await;
                 }
             },
             None => None,
@@ -404,10 +397,7 @@ impl InfoHandler {
             Ok(view) => view,
             Err(error) => {
                 warn!(%error, "unable to load /leaderboard");
-                return responder
-                    .followup(leaderboard_failure_response())
-                    .await
-                    .map_err(response_error);
+                return followup(&responder, leaderboard_failure_response()).await;
             }
         };
 
@@ -431,7 +421,7 @@ impl InfoHandler {
                 if let Ok(mut views) = self.views.lock() {
                     views.remove(&view_id);
                 }
-                return Err(response_error(error));
+                return Err(error.into());
             }
         };
         if let Ok(views) = self.views.lock()
@@ -525,15 +515,11 @@ impl InfoHandler {
             .cloned();
         let guild_id = signed_optional_id(guild_id, "guild")?;
         let Some(session) = session.filter(|session| session.guild_id == guild_id) else {
-            return responder
-                .respond(
-                    InteractionResponse::message(
-                        "This leaderboard has expired. Run `/leaderboard` again.",
-                    )
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                "This leaderboard has expired. Run `/leaderboard` again.",
+            )
+            .await;
         };
         // The view is in use, so its deletion timer restarts from now -- before
         // any await, so a timer that would otherwise fire during this handler
@@ -556,7 +542,7 @@ impl InfoHandler {
                     throttled
                 };
                 if throttled {
-                    return responder.defer(false).await.map_err(response_error);
+                    return responder.defer(false).await.map_err(Into::into);
                 }
                 let needs_load = session
                     .view
@@ -616,8 +602,8 @@ impl InfoHandler {
                     changed.then(|| leaderboard_response(view_id, &view))
                 };
                 match response {
-                    Some(response) => responder.update(response).await.map_err(response_error),
-                    None => responder.defer(false).await.map_err(response_error),
+                    Some(response) => responder.update(response).await.map_err(Into::into),
+                    None => responder.defer(false).await.map_err(Into::into),
                 }
             }
         }
@@ -645,15 +631,11 @@ impl InfoHandler {
                 .retry_after("calibration", guild_id, user_id, 2, Duration::from_secs(30))
         };
         if let Some(retry_after) = retry_after {
-            return responder
-                .respond(
-                    InteractionResponse::message(format!(
-                        "⏳ Please wait {retry_after}s before using `/calibration` again."
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(response_error);
+            return respond_ephemeral(
+                &responder,
+                format!("⏳ Please wait {retry_after}s before using `/calibration` again."),
+            )
+            .await;
         }
         if let Err(error) = responder.defer(true).await {
             warn!(%error, "unable to defer /calibration interaction");
@@ -682,19 +664,14 @@ impl InfoHandler {
         .await
         .unwrap_or_else(|error| Err(format!("calibration task failed: {error}")));
         match response {
-            Ok(response) => responder.followup(response).await.map_err(response_error),
+            Ok(response) => followup(&responder, response).await,
             Err(error) => {
                 warn!(%error, "unable to render /calibration");
-                responder
-                    .followup(
-                        InteractionResponse::message(
-                            "❌ Couldn't render the calibration chart right now — try again in a moment.",
-                        )
-                        .ephemeral()
-                        .without_mentions(),
-                    )
-                    .await
-                    .map_err(response_error)
+                followup_ephemeral(
+                    &responder,
+                    "❌ Couldn't render the calibration chart right now — try again in a moment.",
+                )
+                .await
             }
         }
     }

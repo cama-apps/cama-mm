@@ -9,11 +9,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::{balances, sql};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
     types::Value,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -97,24 +99,53 @@ pub struct PurchaseRecord {
     pub updated_at: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
 pub struct BuffData {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity_remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rolling_retroactive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub caster_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ally_id: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub protected_user_ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub charges_remaining: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skimmed_total: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cap: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skim_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub amount_due: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub amount_paid: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_penalty: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_penalty_games: Option<i64>,
+}
+
+impl BuffData {
+    /// A buff stored without readable data has no limits or members.
+    fn from_stored(raw: Option<&str>) -> Self {
+        raw.and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("buff data has string keys and finite numbers")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,7 +195,7 @@ impl ManashopPurchaseEffects<'_> {
                 request.target_id,
                 request.granted_at,
                 request.expires_at,
-                request.data.map(buff_data_to_json)
+                request.data.map(BuffData::to_json)
             ],
         )?;
         Ok(self.connection.last_insert_rowid())
@@ -273,7 +304,7 @@ impl ManashopPurchaseEffects<'_> {
                 .actor(buyer_id)
                 .related("mana_spell", spell_id)
                 .set(self.connection)?;
-            cama_db_core::credit_nonprofit(self.connection, guild_id, amount)?;
+            balances::credit_nonprofit(self.connection, guild_id, amount)?;
             ledger::clear(self.connection)?;
         }
         Ok(())
@@ -355,14 +386,8 @@ impl ManashopRepository {
         let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(mut balance) = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![request.discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
+        let Some(mut balance) =
+            balances::player_balance(&transaction, request.discord_id, guild_id)?
         else {
             transaction.commit()?;
             return Ok(PurchaseResult::rejected(
@@ -747,9 +772,7 @@ impl ManashopRepository {
         if unique.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let placeholders = std::iter::repeat_n("?", unique.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = sql::placeholders(unique.len());
         let sql = format!(
             "SELECT DISTINCT target_id FROM manashop_buffs
              WHERE target_id IN ({placeholders})
@@ -804,7 +827,7 @@ impl ManashopRepository {
         let Some((buff_id, skimmer_id, raw_data)) = row else {
             return Ok(None);
         };
-        let mut data = buff_data_from_json(raw_data.as_deref().unwrap_or("{}"));
+        let mut data = BuffData::from_stored(raw_data.as_deref());
         let current = data.skimmed_total.unwrap_or(0);
         let rate = data.skim_rate.unwrap_or(0.0);
         let skim_amount = ((earning as f64 * rate) as i64).max(1);
@@ -825,7 +848,7 @@ impl ManashopRepository {
         data.skimmed_total = Some(new_total);
         connection.execute(
             "UPDATE manashop_buffs SET data = ?1 WHERE id = ?2",
-            params![buff_data_to_json(&data), buff_id],
+            params![data.to_json(), buff_id],
         )?;
         Ok(Some(BloodPactClaim {
             buff_id,
@@ -854,7 +877,7 @@ impl ManashopRepository {
         let Some(raw) = raw else {
             return Ok(0);
         };
-        let mut data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
+        let mut data = BuffData::from_stored(raw.as_deref());
         let current = data.skimmed_total.unwrap_or(0);
         // A missing cap means an uncapped pact, matching
         // `claim_blood_pact_skim_in`; it must never read as zero headroom.
@@ -865,7 +888,7 @@ impl ManashopRepository {
         data.skimmed_total = Some(current.saturating_add(granted));
         connection.execute(
             "UPDATE manashop_buffs SET data = ?1 WHERE id = ?2",
-            params![buff_data_to_json(&data), buff_id],
+            params![data.to_json(), buff_id],
         )?;
         Ok(granted)
     }
@@ -895,13 +918,13 @@ impl ManashopRepository {
         let Some(raw) = raw else {
             return Ok(());
         };
-        let mut data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
+        let mut data = BuffData::from_stored(raw.as_deref());
         let current = data.skimmed_total.unwrap_or(0);
         let released = current.saturating_sub(reserved_amount);
         data.skimmed_total = Some(released.saturating_add(applied_amount.max(0)));
         connection.execute(
             "UPDATE manashop_buffs SET data = ?1 WHERE id = ?2",
-            params![buff_data_to_json(&data), buff_id],
+            params![data.to_json(), buff_id],
         )?;
         Ok(())
     }
@@ -934,7 +957,7 @@ impl ManashopRepository {
         let Some((buff_id, raw)) = row else {
             return Ok(false);
         };
-        let mut data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
+        let mut data = BuffData::from_stored(raw.as_deref());
         let charges = data.charges_remaining.unwrap_or(0);
         if charges <= 0 {
             transaction.execute(
@@ -946,7 +969,7 @@ impl ManashopRepository {
         data.charges_remaining = Some(charges - 1);
         transaction.execute(
             "UPDATE manashop_buffs SET data = ?1, triggered = ?2 WHERE id = ?3",
-            params![buff_data_to_json(&data), i64::from(charges == 1), buff_id],
+            params![data.to_json(), i64::from(charges == 1), buff_id],
         )?;
         Ok(true)
     }
@@ -984,18 +1007,11 @@ impl ManashopRepository {
             if !guild_ids.contains(&guild_id) {
                 continue;
             }
-            let data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
+            let data = BuffData::from_stored(raw.as_deref());
             let amount_due = data.amount_due.unwrap_or(0).max(0);
             let default_penalty = data.default_penalty.unwrap_or(1_600).max(0);
             let penalty_games = data.default_penalty_games.unwrap_or(5);
-            let balance = transaction
-                .query_row(
-                    "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                     WHERE discord_id = ?1 AND guild_id = ?2",
-                    params![discord_id, guild_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
+            let balance = balances::player_balance(&transaction, discord_id, guild_id)?;
             let Some(balance) = balance else {
                 settlements.push(DarkBargainSettlement {
                     discord_id,
@@ -1030,7 +1046,7 @@ impl ManashopRepository {
                 params![balance_after, discord_id, guild_id],
             )?;
             if status == DarkBargainStatus::Defaulted && amount > amount_due {
-                cama_db_core::credit_nonprofit(&transaction, guild_id, amount - amount_due)?;
+                balances::credit_nonprofit(&transaction, guild_id, amount - amount_due)?;
             }
             ledger::clear(&transaction)?;
             transaction.execute(
@@ -1147,7 +1163,7 @@ fn complete_purchase_in(
         .actor(buyer_id)
         .related("purchase", purchase_id)
         .set(transaction)?;
-    cama_db_core::credit_nonprofit(transaction, guild_id, cost - rebate)?;
+    balances::credit_nonprofit(transaction, guild_id, cost - rebate)?;
     ledger::clear(transaction)?;
     Ok(true)
 }
@@ -1178,7 +1194,7 @@ fn map_buff(row: &rusqlite::Row<'_>) -> Result<BuffRecord, rusqlite::Error> {
         granted_at: row.get(5)?,
         expires_at: row.get(6)?,
         triggered: row.get::<_, i64>(7)? != 0,
-        data: buff_data_from_json(raw.as_deref().unwrap_or("{}")),
+        data: BuffData::from_stored(raw.as_deref()),
     })
 }
 
@@ -1195,114 +1211,6 @@ where
         .query_map(parameters, map_buff)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
-}
-
-fn buff_data_to_json(data: &BuffData) -> String {
-    let mut fields = Vec::new();
-    macro_rules! number {
-        ($name:literal, $value:expr) => {
-            if let Some(value) = $value {
-                fields.push(format!(concat!("\"", $name, "\":{}"), value));
-            }
-        };
-    }
-    macro_rules! boolean {
-        ($name:literal, $value:expr) => {
-            if let Some(value) = $value {
-                fields.push(format!(
-                    concat!("\"", $name, "\":{}"),
-                    if value { "true" } else { "false" }
-                ));
-            }
-        };
-    }
-    number!("capacity", data.capacity);
-    number!("capacity_remaining", data.capacity_remaining);
-    number!("rate", data.rate);
-    boolean!("shared", data.shared);
-    boolean!("rolling_retroactive", data.rolling_retroactive);
-    number!("caster_id", data.caster_id);
-    number!("ally_id", data.ally_id);
-    if !data.protected_user_ids.is_empty() {
-        fields.push(format!(
-            "\"protected_user_ids\":[{}]",
-            data.protected_user_ids
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-    }
-    number!("charges_remaining", data.charges_remaining);
-    number!("skimmed_total", data.skimmed_total);
-    number!("cap", data.cap);
-    number!("skim_rate", data.skim_rate);
-    number!("amount_due", data.amount_due);
-    number!("amount_paid", data.amount_paid);
-    number!("default_penalty", data.default_penalty);
-    number!("default_penalty_games", data.default_penalty_games);
-    format!("{{{}}}", fields.join(","))
-}
-
-fn buff_data_from_json(raw: &str) -> BuffData {
-    BuffData {
-        capacity: json_i64(raw, "capacity"),
-        capacity_remaining: json_i64(raw, "capacity_remaining"),
-        rate: json_f64(raw, "rate"),
-        shared: json_bool(raw, "shared"),
-        rolling_retroactive: json_bool(raw, "rolling_retroactive"),
-        caster_id: json_i64(raw, "caster_id"),
-        ally_id: json_i64(raw, "ally_id"),
-        protected_user_ids: json_i64_array(raw, "protected_user_ids"),
-        charges_remaining: json_i64(raw, "charges_remaining"),
-        skimmed_total: json_i64(raw, "skimmed_total"),
-        cap: json_i64(raw, "cap"),
-        skim_rate: json_f64(raw, "skim_rate"),
-        amount_due: json_i64(raw, "amount_due"),
-        amount_paid: json_i64(raw, "amount_paid"),
-        default_penalty: json_i64(raw, "default_penalty"),
-        default_penalty_games: json_i64(raw, "default_penalty_games"),
-    }
-}
-
-fn json_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("\"{key}\"");
-    let start = raw.find(&marker)? + marker.len();
-    let remainder = raw[start..].trim_start();
-    let remainder = remainder.strip_prefix(':')?.trim_start();
-    if remainder.starts_with('[') {
-        let end = remainder.find(']')?;
-        return Some(&remainder[..=end]);
-    }
-    let end = remainder.find([',', '}']).unwrap_or(remainder.len());
-    Some(remainder[..end].trim())
-}
-
-fn json_i64(raw: &str, key: &str) -> Option<i64> {
-    json_value(raw, key)?.parse().ok()
-}
-
-fn json_f64(raw: &str, key: &str) -> Option<f64> {
-    json_value(raw, key)?.parse().ok()
-}
-
-fn json_bool(raw: &str, key: &str) -> Option<bool> {
-    match json_value(raw, key)? {
-        "true" | "1" => Some(true),
-        "false" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-fn json_i64_array(raw: &str, key: &str) -> Vec<i64> {
-    json_value(raw, key)
-        .and_then(|value| value.strip_prefix('[')?.strip_suffix(']'))
-        .map(|body| {
-            body.split(',')
-                .filter_map(|value| value.trim().parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

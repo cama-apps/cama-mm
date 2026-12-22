@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
@@ -361,7 +362,7 @@ impl DigMinerRuntimeRepository {
             transaction.commit()?;
             return Ok(outcome(DigMinerMutationStatus::NoAllocatedPoints, snapshot));
         }
-        let balance = player_balance(&transaction, discord_id, guild_id)?;
+        let balance = balances::player_balance(&transaction, discord_id, guild_id)?;
         if balance.is_none_or(|balance| balance < cost) {
             let snapshot = snapshot_in(&transaction, discord_id, guild_id)?;
             transaction.commit()?;
@@ -399,7 +400,7 @@ impl DigMinerRuntimeRepository {
                 self.snapshot(discord_id, guild_id)?,
             ));
         }
-        cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        balances::credit_nonprofit(&transaction, guild_id, cost)?;
         ledger::clear(&transaction)?;
         if fail_after_debit {
             return Err(DigMinerRuntimeRepositoryError::InjectedFailure);
@@ -485,7 +486,7 @@ fn snapshot_in(
         discord_id,
         guild_id,
         player_exists: player_exists(connection, discord_id, guild_id)?,
-        balance: player_balance(connection, discord_id, guild_id)?,
+        balance: balances::player_balance(connection, discord_id, guild_id)?,
         tunnel: tunnel_in(connection, discord_id, guild_id)?,
     })
 }
@@ -503,21 +504,6 @@ fn player_exists(
         )
         .optional()
         .map(|row| row.is_some())
-}
-
-fn player_balance(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
 }
 
 fn tunnel_in(

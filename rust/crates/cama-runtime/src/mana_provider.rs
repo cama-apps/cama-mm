@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::blocking_named;
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::mana_service::{
     BankruptcyState, BoardRow, DegenScore, GuardianProtection, ManaDataSource, ManaDetails,
@@ -465,7 +466,7 @@ impl ManaInteractionHandler {
                     .action_row(board_controls(owner_id, page, pages.len())),
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     async fn require_gamba(
@@ -493,7 +494,13 @@ impl ManaInteractionHandler {
                 .map(|_| ())
         })
         .await?;
-        respond_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
+        responder
+            .respond(
+                InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(false)
     }
 
@@ -854,26 +861,6 @@ fn parse_board_component(custom_id: &str) -> Result<(i64, usize), String> {
 
 fn data_error(error: impl std::fmt::Display) -> ManaServiceError {
     ManaServiceError::Data(error.to_string())
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

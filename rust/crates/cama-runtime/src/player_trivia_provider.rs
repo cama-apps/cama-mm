@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::player_trivia_service::{PlayerLabels, PlayerTriviaService};
@@ -546,10 +547,7 @@ impl PlayerTriviaRuntimeState {
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let received_at_ms = unix_milliseconds()?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let _guard = self.player_lock(user_id, guild_id)?.lock_owned().await;
         let session = self
             .stored(move |repository| repository.get_session(parsed.session_id))
@@ -600,7 +598,7 @@ impl PlayerTriviaRuntimeState {
                     Some(answer_result(&question.question, false, 0, 0)),
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
 
         let scaled = scale_minigame_jc_delta(
@@ -657,7 +655,7 @@ impl PlayerTriviaRuntimeState {
                         ),
                     ))
                     .await
-                    .map_err(|error| error.to_string());
+                    .map_err(Into::into);
             }
         };
 
@@ -702,7 +700,7 @@ impl PlayerTriviaRuntimeState {
                     Some(previous),
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
 
         let refreshed = self
@@ -724,10 +722,7 @@ impl PlayerTriviaRuntimeState {
             Some(previous),
             self.config.answer_timeout,
         );
-        responder
-            .update(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.update(response).await?;
         self.arm_timeout(
             refreshed.session_id,
             next.question_number,
@@ -763,7 +758,13 @@ impl PlayerTriviaRuntimeState {
                 .map(|_| ())
         })
         .await?;
-        respond_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
+        responder
+            .respond(
+                InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(false)
     }
 
@@ -899,10 +900,9 @@ impl PlayerTriviaRuntimeState {
                 .edit_player_trivia_message(receipt, response)
                 .await
                 .map_err(|error| error.to_string()),
-            TimeoutTarget::Responder(responder) => responder
-                .update(response)
-                .await
-                .map_err(|error| error.to_string()),
+            TimeoutTarget::Responder(responder) => {
+                responder.update(response).await.map_err(Into::into)
+            }
         }
     }
 
@@ -1075,34 +1075,6 @@ fn unix_milliseconds() -> Result<i64, String> {
 
 fn duration_seconds(duration: Duration) -> i64 {
     i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .followup(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

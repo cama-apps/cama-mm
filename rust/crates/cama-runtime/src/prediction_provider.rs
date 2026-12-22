@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::blocking;
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::drawing::draw_prediction_market_chart;
 use cama_app::neon_bigwin_media::{BigWinFlavor, BigWinSource};
@@ -396,8 +397,7 @@ impl PredictionInteractionHandler {
                 subcommand.as_str(),
                 "create" | "mine" | "force_refresh" | "refresh_status"
             ))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         if !self.require_gamba_after_defer(&command, &responder).await? {
             return Ok(());
         }
@@ -450,10 +450,7 @@ impl PredictionInteractionHandler {
                             .await
                     }
                     MY_POSITION_ID => {
-                        responder
-                            .defer(true)
-                            .await
-                            .map_err(|error| error.to_string())?;
+                        responder.defer(true).await?;
                         if !self.require_gamba_after_defer(&context, &responder).await? {
                             return Ok(());
                         }
@@ -529,13 +526,13 @@ impl PredictionInteractionHandler {
             repository.charge_gamba_channel_penalty_atomic(user_id, guild_id)
         })
         .await?;
-        followup(
-            responder,
-            InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await?;
+        responder
+            .followup(
+                InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(false)
     }
 
@@ -559,10 +556,7 @@ impl PredictionInteractionHandler {
             }
             cooldowns.insert(user_id, now);
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let contract_value = self.config.contract_value;
         let body = format!(
             concat!(
@@ -780,14 +774,14 @@ impl PredictionInteractionHandler {
             .as_ref()
             .is_none_or(|market| market.guild_id != guild_id.unwrap_or_default())
         {
-            followup(
-                responder,
-                InteractionResponse::message(format!(
-                    "❌ Market #{prediction_id} not found in this server."
-                ))
-                .ephemeral(),
-            )
-            .await?;
+            responder
+                .followup(
+                    InteractionResponse::message(format!(
+                        "❌ Market #{prediction_id} not found in this server."
+                    ))
+                    .ephemeral(),
+                )
+                .await?;
             return Ok(None);
         }
         Ok(market)
@@ -963,7 +957,7 @@ impl PredictionInteractionHandler {
         let Some(thread_id) = command.channel_id else {
             return respond_ephemeral(&responder, "Could not identify market.").await;
         };
-        let side_label = side_name(side).to_ascii_uppercase();
+        let side_label = side.as_str().to_ascii_uppercase();
         let mut input = InteractionTextInput::short("contracts", "Contracts to buy (numbers only)");
         input.label = "How many contracts?".to_owned();
         input.placeholder = Some("Enter a positive whole number".to_owned());
@@ -971,12 +965,12 @@ impl PredictionInteractionHandler {
         input.max_length = Some(6);
         responder
             .show_modal(InteractionModal {
-                custom_id: format!("{BUY_MODAL_PREFIX}{thread_id}:{}", side_name(side)),
+                custom_id: format!("{BUY_MODAL_PREFIX}{thread_id}:{}", side.as_str()),
                 title: format!("Buy {side_label} contracts"),
                 inputs: vec![input],
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     async fn buy_submit(
@@ -994,10 +988,7 @@ impl PredictionInteractionHandler {
         if contracts <= 0 {
             return respond_ephemeral(&responder, "Contracts must be positive.").await;
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         if command.channel_id != Some(thread_id) {
             return followup(
                 &responder,
@@ -1069,17 +1060,14 @@ impl PredictionInteractionHandler {
             }
         };
         let average = (trade.vwap_x100 + 50) / 100;
-        followup(
-            &responder,
-            InteractionResponse::message(format!(
+        responder.followup(InteractionResponse::message(format!(
                 "✅ Bought **{} {}** @ avg price **{average}** — paid **{}** {JOPACOIN_EMOTE}. New balance: **{}**.",
                 trade.contracts,
-                side_name(side).to_ascii_uppercase(),
+                side.as_str().to_ascii_uppercase(),
                 trade.total,
                 trade.new_balance
             ))
-            .ephemeral(),
-        )
+            .ephemeral())
         .await?;
         self.record_prediction_trade(user_id, &trade).await;
         if let Err(error) = self.refresh_open_market_message(prediction_id).await {
@@ -1130,19 +1118,18 @@ impl PredictionInteractionHandler {
             return followup_ephemeral(&responder, "You don't hold any contracts in this market.")
                 .await;
         };
-        responder
-            .followup(
-                InteractionResponse::message("")
-                    .ephemeral()
-                    .embed(position_embed(
-                        prediction_id,
-                        position,
-                        &book,
-                        self.config.contract_value,
-                    )),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            InteractionResponse::message("")
+                .ephemeral()
+                .embed(position_embed(
+                    prediction_id,
+                    position,
+                    &book,
+                    self.config.contract_value,
+                )),
+        )
+        .await
     }
 
     async fn refresh_open_market_message(&self, prediction_id: i64) -> Result<(), String> {
@@ -1555,7 +1542,9 @@ impl PredictionInteractionHandler {
                 if refresh.trade_count == 1 { "" } else { "s" }
             )
         };
-        followup(&responder, admin_announcement(&announce, admin_id)).await?;
+        responder
+            .followup(admin_announcement(&announce, admin_id))
+            .await?;
         if let Err(error) = self.refresh_open_market_message(prediction_id).await {
             warn!(prediction_id, %error, "manual refresh market embed update failed");
         }
@@ -1610,7 +1599,9 @@ impl PredictionInteractionHandler {
         };
         let actor_name = self.player_name(market.guild_id, command.user_id).await;
         let announce = cancellation_announcement(&cancellation, &actor_name);
-        followup(&responder, admin_announcement(&announce, command.user_id)).await?;
+        responder
+            .followup(admin_announcement(&announce, command.user_id))
+            .await?;
         if let (Some(thread_id), Some(message_id)) = (market.thread_id, market.embed_message_id) {
             match self.market_message(prediction_id, None, false).await {
                 Ok(message) => {
@@ -1714,11 +1705,13 @@ impl PredictionInteractionHandler {
         let announce = format!(
             "↩️ Market #{prediction_id} resolution rolled back by {}. Previous outcome: **{}**. Reversed {} {JOPACOIN_EMOTE} across {} holder(s). Trading is open again.",
             self.player_name(guild_id, command.user_id).await,
-            side_name(rollback.previous_outcome).to_ascii_uppercase(),
+            rollback.previous_outcome.as_str().to_ascii_uppercase(),
             rollback.total_reversed,
             rollback.affected_players
         );
-        followup(&responder, admin_announcement(&announce, command.user_id)).await?;
+        responder
+            .followup(admin_announcement(&announce, command.user_id))
+            .await?;
         let repository = self.predictions.clone();
         let market = blocking("load rolled-back prediction", move || {
             repository.get_prediction(prediction_id)
@@ -2161,43 +2154,6 @@ async fn render_market_chart(
     .await
 }
 
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    followup(
-        responder,
-        InteractionResponse::message(content)
-            .ephemeral()
-            .without_mentions(),
-    )
-    .await
-}
-
-async fn followup(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
-}
-
 fn parse_side(value: &str) -> Result<ContractSide, String> {
     match value {
         "yes" => Ok(ContractSide::Yes),
@@ -2214,13 +2170,6 @@ fn prediction_trade_error_is_public(error: &PredictionRepositoryError) -> bool {
             | PredictionRepositoryError::InvalidLevel
             | PredictionRepositoryError::InvalidStatus(_)
     )
-}
-
-const fn side_name(side: ContractSide) -> &'static str {
-    match side {
-        ContractSide::Yes => "yes",
-        ContractSide::No => "no",
-    }
 }
 
 fn parse_buy_modal_id(custom_id: &str) -> Result<(i64, ContractSide), String> {
@@ -2630,7 +2579,7 @@ fn resolution_chunks(
     let mut lines = vec![format!(
         "📈 Market #{} resolved **{}** — {up} up, {down} down.",
         resolution.prediction_id,
-        side_name(resolution.outcome).to_ascii_uppercase()
+        resolution.outcome.as_str().to_ascii_uppercase()
     )];
     if !question.is_empty() {
         lines.push(format!("\"{question}\""));

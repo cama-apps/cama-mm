@@ -6,6 +6,7 @@ use crate::blocking::offload;
 use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResolver};
 use crate::embed_colors::DISCORD_BLUE;
 use crate::option_ext::{integer_option, lobby_choice_option, selected_lobby, string_option};
+use crate::replies::{followup, respond_ephemeral};
 use crate::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment, InteractionEmbed,
     InteractionHandler, InteractionHandlerError, InteractionRequest, InteractionResponder,
@@ -116,10 +117,7 @@ impl InteractionHandler for HeroGridHandler {
             return Err(format!("Hero Grid handler received command {name:?}").into());
         }
         let Some(guild_id) = guild_id else {
-            return responder
-                .respond(InteractionResponse::message(GUILD_ONLY_MESSAGE).ephemeral())
-                .await
-                .map_err(|error| error.to_string().into());
+            return respond_ephemeral(&responder, GUILD_ONLY_MESSAGE).await;
         };
         let guild_id = i64::try_from(guild_id)
             .map_err(|_| "Discord guild id exceeds SQLite's signed integer range".to_owned())?;
@@ -201,17 +199,15 @@ impl InteractionHandler for HeroGridHandler {
             Ok(outcome) => outcome,
             Err(HeroGridFailure::Render(message)) => {
                 error!(%message, "Hero Grid image generation failed");
-                return responder
-                    .followup(InteractionResponse::message(FRIENDLY_RENDER_ERROR))
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup(
+                    &responder,
+                    InteractionResponse::message(FRIENDLY_RENDER_ERROR),
+                )
+                .await;
             }
             Err(HeroGridFailure::Data(message)) => return Err(message.into()),
         };
-        responder
-            .followup(outcome_response(outcome))
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(&responder, outcome_response(outcome)).await
     }
 }
 
@@ -634,7 +630,9 @@ mod tests {
         assert!(captured.deferred.is_empty());
         assert_eq!(
             captured.immediate,
-            [InteractionResponse::message(GUILD_ONLY_MESSAGE).ephemeral()]
+            [InteractionResponse::message(GUILD_ONLY_MESSAGE)
+                .ephemeral()
+                .without_mentions()]
         );
     }
 }

@@ -288,6 +288,24 @@ pub fn python_round_decimals(value: f64, decimals: usize) -> f64 {
     format!("{value:.decimals$}").parse().unwrap_or(value)
 }
 
+/// `amount` with thousands separators and the Jopacoin emote.
+#[must_use]
+pub fn format_jc(amount: i64) -> String {
+    format!("{} {JOPACOIN_EMOTE}", format_grouped(amount))
+}
+
+/// Like [`format_jc`], with an explicit sign.
+#[must_use]
+pub fn format_signed_jc(amount: i64) -> String {
+    format!("{} {JOPACOIN_EMOTE}", format_grouped_signed(amount))
+}
+
+/// Join a text's words with single spaces.
+#[must_use]
+pub fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

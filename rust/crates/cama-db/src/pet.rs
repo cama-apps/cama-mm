@@ -11,6 +11,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::game_date::game_day_start_ts;
 use cama_domain::guild::normalize_guild_id;
@@ -1955,15 +1956,7 @@ impl PetRepository {
                  WHERE guild_id = ?2 AND status = 'active'",
                 params![total, guild_id],
             )?;
-            transaction.execute(
-                "INSERT INTO nonprofit_fund (guild_id, total_collected)
-                 VALUES (?2, ?1)
-                 ON CONFLICT(guild_id) DO UPDATE SET
-                     total_collected = COALESCE(nonprofit_fund.total_collected, 0)
-                         + excluded.total_collected,
-                     updated_at = CURRENT_TIMESTAMP",
-                params![total, guild_id],
-            )?;
+            balances::credit_nonprofit(&transaction, guild_id, total)?;
         }
         let debited = transaction.execute(
             "UPDATE nonprofit_fund
@@ -2243,7 +2236,7 @@ fn debit_player(
     if result == 0 {
         return Err(PetRepositoryFailure::InsufficientFunds.into());
     }
-    cama_db_core::credit_nonprofit(transaction, guild_id, amount)?;
+    balances::credit_nonprofit(transaction, guild_id, amount)?;
     ledger::clear(transaction)?;
     Ok(())
 }

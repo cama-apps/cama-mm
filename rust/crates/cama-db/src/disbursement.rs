@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::LedgerContext;
 use cama_domain::clock::unix_now;
 use cama_domain::disbursement::{
@@ -214,7 +215,7 @@ impl DisbursementRepository {
             ),
             None => proposal_id,
         };
-        let available = nonprofit_total(&transaction, guild_id)?;
+        let available = balances::nonprofit_total(&transaction, guild_id)?;
         let minimum_fund = minimum_fund.max(MINIMUM_PROPOSAL_BALANCE);
         if available < minimum_fund {
             return Err(DisbursementRepositoryError::InsufficientFunds {
@@ -229,7 +230,7 @@ impl DisbursementRepository {
             "Jopacoin Reserve funds locked for allocation vote",
         )
         .during(&transaction, || {
-            set_nonprofit_total(&transaction, guild_id, available - fund_amount)
+            balances::set_nonprofit_total(&transaction, guild_id, available - fund_amount)
         })?;
         // `guild_id` is the table primary key, so a completed or reset row still
         // occupies the slot. Drop it only after confirming there is no active vote.
@@ -404,13 +405,13 @@ impl DisbursementRepository {
             proposal_ledger(proposal_id, "cancelled proposal funds returned to reserve").during(
                 &transaction,
                 || {
-                    let current = nonprofit_total(&transaction, guild_id)?;
+                    let current = balances::nonprofit_total(&transaction, guild_id)?;
                     let updated = current.checked_add(fund_amount).ok_or(
                         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                             "fund overflow",
                         ))),
                     )?;
-                    set_nonprofit_total(&transaction, guild_id, updated)
+                    balances::set_nonprofit_total(&transaction, guild_id, updated)
                 },
             )?;
         }
@@ -530,18 +531,18 @@ impl DisbursementRepository {
             proposal_ledger(proposal_id, "Jopacoin Reserve proposal funds returned").during(
                 &transaction,
                 || {
-                    let current = nonprofit_total(&transaction, guild_id)?;
+                    let current = balances::nonprofit_total(&transaction, guild_id)?;
                     let updated = current.checked_add(fund_amount).ok_or(
                         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                             "fund overflow",
                         ))),
                     )?;
-                    set_nonprofit_total(&transaction, guild_id, updated)
+                    balances::set_nonprofit_total(&transaction, guild_id, updated)
                 },
             )?;
         }
         if total > 0 {
-            let available = nonprofit_total(&transaction, guild_id)?;
+            let available = balances::nonprofit_total(&transaction, guild_id)?;
             if available < total {
                 return Err(DisbursementRepositoryError::InsufficientDistributionFunds {
                     available,
@@ -550,7 +551,7 @@ impl DisbursementRepository {
             }
             proposal_ledger(proposal_id, "Jopacoin Reserve disbursement debit")
                 .during(&transaction, || {
-                    set_nonprofit_total(&transaction, guild_id, available - total)
+                    balances::set_nonprofit_total(&transaction, guild_id, available - total)
                 })?;
             proposal_ledger(proposal_id, "Jopacoin Reserve disbursement payout").during(&transaction, || {
                     for (discord_id, amount) in &distributions {
@@ -759,33 +760,6 @@ fn validate_method(method: &str) -> Result<(), DisbursementRepositoryError> {
         .contains(&method)
         .then_some(())
         .ok_or_else(|| DisbursementRepositoryError::InvalidMethod(method.to_owned()))
-}
-
-fn nonprofit_total(transaction: &Transaction<'_>, guild_id: i64) -> Result<i64, rusqlite::Error> {
-    Ok(transaction
-        .query_row(
-            "SELECT COALESCE(total_collected, 0) FROM nonprofit_fund WHERE guild_id = ?1",
-            [guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(0))
-}
-
-fn set_nonprofit_total(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-    total: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO nonprofit_fund(guild_id, total_collected, updated_at)
-         VALUES (?1, ?2, CURRENT_TIMESTAMP)
-         ON CONFLICT(guild_id) DO UPDATE SET
-             total_collected = excluded.total_collected,
-             updated_at = CURRENT_TIMESTAMP",
-        params![guild_id, total],
-    )?;
-    Ok(())
 }
 
 fn proposal_ledger(proposal_id: i64, reason: &str) -> LedgerContext<'_> {

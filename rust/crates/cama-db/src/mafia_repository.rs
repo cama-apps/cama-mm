@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
@@ -1298,14 +1299,7 @@ impl MafiaRepository {
             payout_result?;
         }
         if nonprofit_overflow > 0 {
-            transaction.execute(
-                "INSERT INTO nonprofit_fund(guild_id,total_collected,updated_at)
-                 VALUES (?1,?2,CURRENT_TIMESTAMP)
-                 ON CONFLICT(guild_id) DO UPDATE SET
-                   total_collected=total_collected+excluded.total_collected,
-                   updated_at=CURRENT_TIMESTAMP",
-                params![guild_id, nonprofit_overflow],
-            )?;
+            balances::credit_nonprofit(&transaction, guild_id, nonprofit_overflow)?;
         }
         let deduction_policy = ProfitDeductionPolicy {
             bankruptcy: bankruptcy_penalty,
@@ -1480,13 +1474,7 @@ impl MafiaRepository {
         if debited != 1 {
             return Ok(AddBountyResult::InsufficientFunds);
         }
-        transaction.execute(
-            "INSERT INTO nonprofit_fund(guild_id,total_collected,updated_at)
-             VALUES (?1,1,CURRENT_TIMESTAMP)
-             ON CONFLICT(guild_id) DO UPDATE SET
-                 total_collected=total_collected+1,updated_at=CURRENT_TIMESTAMP",
-            [guild_id],
-        )?;
+        balances::credit_nonprofit(&transaction, guild_id, 1)?;
         transaction.execute(
             "INSERT INTO mafia_bounties
              (game_id,guild_id,day_number,target_id,contributor_id,amount,created_at)
@@ -1542,7 +1530,7 @@ impl MafiaRepository {
             params![discord_id, guild_id],
         )?;
         if changed == 1 {
-            cama_db_core::credit_nonprofit(&transaction, guild_id, 1)?;
+            balances::credit_nonprofit(&transaction, guild_id, 1)?;
         }
         ledger::clear(&transaction)?;
         transaction.commit()?;

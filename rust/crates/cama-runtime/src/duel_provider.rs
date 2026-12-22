@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::duel::{
@@ -493,10 +494,7 @@ impl DuelInteractionHandler {
         let (recipient_id, recipient_is_bot) = (recipient.id, recipient.is_bot.unwrap_or(false));
         let wager = integer_option(options, "wager")
             .ok_or_else(|| "/duel issue requires wager".to_owned())?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
 
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
@@ -669,10 +667,7 @@ impl DuelInteractionHandler {
         let Some(guild_id) = context.guild_id else {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
         let recipient_id = context.user_id;
@@ -746,10 +741,7 @@ impl DuelInteractionHandler {
         let Some(guild_id) = context.guild_id else {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
         let challenges = blocking("duel list", move || {
             repository.list_outstanding(Some(guild_id))
@@ -781,7 +773,7 @@ impl DuelInteractionHandler {
             for challenge in page {
                 let trial = challenge.trial_type.map_or_else(
                     || format!(" • responds <t:{}:R>", challenge.expires_at),
-                    |trial| format!(" • {}", trial_label(trial)),
+                    |trial| format!(" • {}", trial.label()),
                 );
                 embed = embed.field(
                     format!(
@@ -804,8 +796,7 @@ impl DuelInteractionHandler {
                         .without_mentions()
                         .embed(embed),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
         }
         Ok(())
     }
@@ -835,10 +826,7 @@ impl DuelInteractionHandler {
         let outcome = string_option(options, "outcome")
             .ok_or_else(|| "/duel resolve requires outcome".to_owned())?
             .to_owned();
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
         let actor_id = context.user_id;
@@ -1052,7 +1040,7 @@ pub(crate) fn challenge_embed(
             );
     }
     if let Some(trial) = challenge.trial_type {
-        embed = embed.field("Trial", trial_label(trial), true);
+        embed = embed.field("Trial", trial.label(), true);
         if challenge.status == DuelStatus::Accepted && trial == DuelTrial::TrialByCombat {
             embed = embed.field("Rules", TRIAL_BY_COMBAT_RULES, false);
         }
@@ -1101,31 +1089,10 @@ const fn status_label(status: DuelStatus) -> &'static str {
     }
 }
 
-const fn trial_label(trial: DuelTrial) -> &'static str {
-    match trial {
-        DuelTrial::TrialByCombat => "Trial by Combat",
-        DuelTrial::TrialOfFive => "Trial of Five",
-    }
-}
-
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {
     crate::option_ext::subcommand_option(options)
         .map(|(name, children)| (name.to_owned(), children))
         .ok_or_else(|| "/duel requires a subcommand".to_owned())
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
 }
 
 async fn followup_silent(
@@ -1137,10 +1104,7 @@ async fn followup_silent(
     if ephemeral {
         response = response.ephemeral();
     }
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
+    followup(responder, response).await
 }
 
 #[cfg(all(test, feature = "runtime-test-draft"))]

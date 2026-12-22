@@ -22,7 +22,7 @@ pub use cama_runtime_core::{
     application_config, config, discord_transport, dota_host_config, embed_colors, gateway_events,
     global_hooks, option_ext, raw_reactions, registration, runtime_ports,
 };
-pub(crate) use cama_runtime_core::{blocking, ids};
+pub(crate) use cama_runtime_core::{blocking, ids, replies};
 pub mod betting_provider;
 pub mod command_tree_contract;
 pub mod curfew_sweep_worker;

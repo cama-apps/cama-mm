@@ -77,7 +77,7 @@ impl SqliteDigRuntimeStore {
         guild_id: i64,
     ) -> Result<DigRuntimeSnapshot, DigRuntimeStoreError> {
         let connection = self.connection()?;
-        let player = dig_runtime_store::player_balance(&connection, discord_id, guild_id)?;
+        let player = cama_db::balances::player_balance(&connection, discord_id, guild_id)?;
         let Some(balance) = player else {
             return Ok(DigRuntimeSnapshot {
                 registered: false,
@@ -350,7 +350,7 @@ impl SqliteDigRuntimeStore {
                 "claimed_at": claim.claimed_at,
             })
             .to_string();
-            let balance = dig_runtime_store::player_balance(
+            let balance = cama_db::balances::player_balance(
                 &transaction,
                 tunnel.discord_id,
                 tunnel.guild_id,
@@ -419,7 +419,7 @@ impl SqliteDigRuntimeStore {
     ) -> Result<DigRuntimeCommitReceipt, DigRuntimeStoreError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let player_balance = dig_runtime_store::player_balance(
+        let player_balance = cama_db::balances::player_balance(
             &transaction,
             request
                 .next

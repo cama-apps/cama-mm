@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use cama_domain::guild::normalize_guild_id;
+use cama_db_core::sql;
+use cama_domain::guild::{normalize_guild_id, unique_ids};
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 use thiserror::Error;
 
@@ -416,7 +417,7 @@ impl GamblingStatsRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, i64>, GamblingStatsError> {
-        let unique = unique_ids(discord_ids);
+        let unique = unique_ids(discord_ids.iter().copied());
         if unique.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -424,9 +425,7 @@ impl GamblingStatsRepository {
         let guild_id = normalize_guild_id(guild_id);
         let mut outcomes = BTreeMap::<i64, Vec<bool>>::new();
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sql = format!(
                 "SELECT b.discord_id, b.team_bet_on, b.winning_team FROM (
                  SELECT b.discord_id,b.guild_id,b.team_bet_on,m.winning_team,b.bet_time,b.bet_id
@@ -671,7 +670,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, i64>, GamblingStatsError> {
-        let unique = unique_ids(discord_ids);
+        let unique = unique_ids(discord_ids.iter().copied());
         let mut result = unique
             .iter()
             .copied()
@@ -680,9 +679,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         let connection = self.connection()?;
         let guild_id = normalize_guild_id(guild_id);
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sql = format!(
                 "SELECT discord_id, COALESCE(bankruptcy_count, 0)
                  FROM bankruptcy_state WHERE guild_id = ?
@@ -734,14 +731,12 @@ impl GamblingStatsPort for GamblingStatsRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, Option<i64>>, GamblingStatsError> {
-        let unique = unique_ids(discord_ids);
+        let unique = unique_ids(discord_ids.iter().copied());
         let connection = self.connection()?;
         let guild_id = normalize_guild_id(guild_id);
         let mut result = BTreeMap::new();
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sql = format!(
                 "SELECT discord_id, lowest_balance_ever FROM players
                  WHERE guild_id = ? AND discord_id IN ({placeholders})"
@@ -761,14 +756,12 @@ impl GamblingStatsPort for GamblingStatsRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, i64>, GamblingStatsError> {
-        let unique = unique_ids(discord_ids);
+        let unique = unique_ids(discord_ids.iter().copied());
         let connection = self.connection()?;
         let guild_id = normalize_guild_id(guild_id);
         let mut result = BTreeMap::new();
         for chunk in unique.chunks(SQLITE_ID_CHUNK) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sql = format!(
                 "SELECT discord_id, COALESCE(negative_loans_taken, 0)
                  FROM loan_state WHERE guild_id = ? AND discord_id IN ({placeholders})"
@@ -799,7 +792,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         guild_id: Option<i64>,
         discord_ids: Option<&[i64]>,
     ) -> Result<BTreeMap<i64, GamblingMetric>, GamblingStatsError> {
-        let unique = discord_ids.map(unique_ids);
+        let unique = discord_ids.map(|ids| unique_ids(ids.iter().copied()));
         if unique.as_ref().is_some_and(Vec::is_empty) {
             return Ok(BTreeMap::new());
         }
@@ -811,9 +804,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
         let mut result = BTreeMap::new();
         for chunk in chunks {
             let (player_clause, mut bindings) = if let Some(chunk) = chunk {
-                let placeholders = std::iter::repeat_n("?", chunk.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let placeholders = sql::placeholders(chunk.len());
                 (
                     format!("AND b.discord_id IN ({placeholders})"),
                     std::iter::once(Value::Integer(normalize_guild_id(guild_id)))
@@ -1067,7 +1058,7 @@ where
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, DegenScoreBreakdown>, GamblingStatsError> {
-        let unique = unique_ids(discord_ids);
+        let unique = unique_ids(discord_ids.iter().copied());
         if unique.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -1522,15 +1513,6 @@ const fn degen_tier(score: i64) -> (&'static str, &'static str, &'static str) {
         90..=100 => ("Legendary Degen", "They write songs about you", "👑"),
         _ => ("Unknown", "???", "❓"),
     }
-}
-
-fn unique_ids(discord_ids: &[i64]) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    discord_ids
-        .iter()
-        .copied()
-        .filter(|discord_id| seen.insert(*discord_id))
-        .collect()
 }
 
 #[cfg(test)]

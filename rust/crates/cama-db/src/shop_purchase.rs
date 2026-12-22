@@ -1,3 +1,4 @@
+use crate::balances;
 use crate::ledger::{self, LedgerContext};
 use rusqlite::{Transaction, params};
 
@@ -23,7 +24,7 @@ pub fn try_spend(
         params![cost, discord_id, guild_id],
     )?;
     if changed == 1 {
-        crate::credit_nonprofit(transaction, guild_id, cost)?;
+        balances::credit_nonprofit(transaction, guild_id, cost)?;
     }
     ledger::clear(transaction)?;
     Ok(changed == 1)

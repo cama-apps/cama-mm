@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::clock::unix_now;
 use cama_domain::rating::cap_glicko_rd;
@@ -804,14 +805,7 @@ impl PlayerTriviaRepository {
             transaction.commit()?;
             return Ok(None);
         }
-        let balance: Option<i64> = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-             WHERE guild_id = ?1 AND discord_id = ?2",
-                params![guild_id, discord_id],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let balance: Option<i64> = balances::player_balance(&transaction, discord_id, guild_id)?;
         let Some(balance) = balance else {
             return Err(PlayerTriviaRepositoryError::MissingPlayer);
         };

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{ProfitDeductionPolicy, withhold_profit_deductions};
+use cama_db_core::sql;
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::Value;
 use rusqlite::{
@@ -173,9 +174,7 @@ pub(crate) fn settle_first_match_referrals(
         return Ok(BTreeMap::new());
     }
 
-    let placeholders = std::iter::repeat_n("?", participant_ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = sql::placeholders(participant_ids.len());
     let sql = format!(
         "SELECT r.referred_id, r.referrer_id
          FROM referrals r

@@ -3,11 +3,12 @@
 //! This module owns no gateway connection and starts no Discord client. The
 //! report renderer lives in [`media`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use cama_db::scout_repository::ScoutDataPort;
+use cama_db::scout_repository::{ScoutDataPort, mode_or_default};
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
+use cama_domain::guild::unique_ids;
 
 #[path = "scout/media.rs"]
 pub mod media;
@@ -112,21 +113,6 @@ impl<P: ScoutDataPort> ScoutService<P> {
             heroes,
         })
     }
-}
-
-fn mode_or_default(values: &[i64], default: i64) -> i64 {
-    let mut counts = BTreeMap::new();
-    for value in values {
-        *counts.entry(*value).or_insert(0_usize) += 1;
-    }
-    counts
-        .into_iter()
-        .max_by(|(left_value, left_count), (right_value, right_count)| {
-            left_count
-                .cmp(right_count)
-                .then_with(|| right_value.cmp(left_value))
-        })
-        .map_or(default, |(value, _)| value)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -425,7 +411,7 @@ pub struct ReportRequest<'a> {
 #[must_use]
 pub fn plan_report(request: &ReportRequest<'_>) -> ReportOutcome {
     let mentioned = request.mentions.map(parse_mentions).unwrap_or_default();
-    let mentioned = stable_unique(&mentioned);
+    let mentioned = unique_ids(mentioned.iter().copied());
     let resolution = if mentioned.is_empty() {
         resolve_player_context(request.sources, request.team_filter, request.explicit_lobby)
     } else {
@@ -477,7 +463,7 @@ pub struct LinksRequest<'a> {
 #[must_use]
 pub fn plan_links(request: &LinksRequest<'_>) -> LinksOutcome {
     let mentioned = request.mentions.map(parse_mentions).unwrap_or_default();
-    let mentioned = stable_unique(&mentioned);
+    let mentioned = unique_ids(mentioned.iter().copied());
 
     let mut radiant = Vec::new();
     let mut dire = Vec::new();
@@ -562,17 +548,10 @@ pub fn plan_links(request: &LinksRequest<'_>) -> LinksOutcome {
     LinksOutcome::Embed(embed)
 }
 
-fn stable_unique(values: &[i64]) -> Vec<i64> {
-    let mut seen = BTreeSet::new();
-    values
-        .iter()
-        .copied()
-        .filter(|value| seen.insert(*value))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use std::convert::Infallible;
 
     use cama_db::scout_repository::HeroStat;

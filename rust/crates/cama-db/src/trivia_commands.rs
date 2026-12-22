@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::LedgerContext;
 use cama_db_core::profit_deductions::{ProfitDeductionPolicy, withhold_profit_deductions};
 use cama_domain::guild::normalize_guild_id;
@@ -131,14 +132,7 @@ impl TriviaCommandsRepository {
         guild_id: Option<i64>,
     ) -> Result<Option<i64>, TriviaCommandsRepositoryError> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, normalize_guild_id(guild_id)],
-                |row| row.get(0),
-            )
-            .optional()
+        balances::player_balance(&connection, discord_id, normalize_guild_id(guild_id))
             .map_err(Into::into)
     }
 
@@ -214,15 +208,7 @@ impl TriviaCommandsRepository {
                          WHERE discord_id=?2 AND guild_id=?3",
                         params![tithe, discord_id, guild_id],
                     )?;
-                    transaction.execute(
-                        "INSERT INTO nonprofit_fund (guild_id, total_collected, updated_at)
-                         VALUES (?1, ?2, CURRENT_TIMESTAMP)
-                         ON CONFLICT(guild_id) DO UPDATE SET
-                             total_collected = COALESCE(nonprofit_fund.total_collected, 0)
-                                 + excluded.total_collected,
-                             updated_at = CURRENT_TIMESTAMP",
-                        params![guild_id, tithe],
-                    )
+                    balances::credit_nonprofit(&transaction, guild_id, tithe)
                 })?;
         }
         let balance = transaction.query_row(

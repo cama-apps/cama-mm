@@ -1,6 +1,7 @@
 //! Guild-scoped Dota settings and durable operator requests.
 
 use crate::blocking::offload;
+use crate::replies::respond_ephemeral;
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_domain::dota_hosting::{DotaHostingOptions, FirstPick, HostingMode, StartMode};
 
@@ -53,7 +54,7 @@ impl AdminHandler {
             }
         };
         // Never persist a request whose interaction could not be acknowledged.
-        defer(&responder, true).await?;
+        responder.defer(true).await?;
         let path = self.monitoring.database_path.clone();
         let guild_id = context.guild_id;
         let result = match action {

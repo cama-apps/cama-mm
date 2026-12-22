@@ -2076,7 +2076,8 @@ impl DigFlavorService {
         if result.jc_earned == 0 || flavor_bonus_pct.abs() <= f64::EPSILON {
             return 0;
         }
-        let mut delta = python_round(result.jc_earned as f64 * flavor_bonus_pct / 100.0);
+        let mut delta =
+            (result.jc_earned as f64 * flavor_bonus_pct / 100.0).round_ties_even() as i64;
         if delta > 0 && !is_boss {
             let nonstreak = result
                 .nonstreak_jc
@@ -2085,17 +2086,6 @@ impl DigFlavorService {
             delta = delta.min((cap - nonstreak).max(0));
         }
         delta
-    }
-}
-
-fn python_round(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() <= f64::EPSILON {
-        let floor = floor as i64;
-        if floor % 2 == 0 { floor } else { floor + 1 }
-    } else {
-        value.round() as i64
     }
 }
 

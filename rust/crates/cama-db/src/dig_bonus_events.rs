@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{TransactionBehavior, params};
@@ -137,7 +138,7 @@ impl DigBonusRepository {
             });
         }
         if request.delta < 0 {
-            cama_db_core::credit_nonprofit(
+            balances::credit_nonprofit(
                 &transaction,
                 guild_id,
                 request

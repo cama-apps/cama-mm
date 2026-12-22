@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::{balances, sql};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
@@ -161,15 +162,7 @@ impl PackageDealRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                 FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![buyer_id, guild_id],
-                |row| row.get(0),
-            )
-            .optional()?
+        let balance = balances::player_balance(&transaction, buyer_id, guild_id)?
             .ok_or(PackageDealRepositoryError::MissingBuyer { buyer_id, guild_id })?;
 
         let active_deal_count = transaction.query_row(
@@ -233,7 +226,7 @@ impl PackageDealRepository {
         if changed == 0 {
             return Err(PackageDealRepositoryError::DebitFailed);
         }
-        cama_db_core::credit_nonprofit(&transaction, guild_id, cost)?;
+        balances::credit_nonprofit(&transaction, guild_id, cost)?;
         ledger::clear(&transaction)?;
 
         transaction.execute(
@@ -276,9 +269,7 @@ impl PackageDealRepository {
             return Ok(Vec::new());
         }
         let guild_id = normalize_guild_id(guild_id);
-        let placeholders = std::iter::repeat_n("?", player_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = sql::placeholders(player_ids.len());
         let sql = format!(
             "SELECT id, guild_id, buyer_discord_id, partner_discord_id,
                     games_remaining, cost_paid, created_at, updated_at

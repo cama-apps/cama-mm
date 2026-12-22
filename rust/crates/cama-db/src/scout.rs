@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::sql::placeholders;
 use rusqlite::params_from_iter;
 use thiserror::Error;
 
@@ -69,7 +70,7 @@ impl ScoutRepository {
         }
 
         let guild_id = guild_id.unwrap_or(0);
-        let placeholders = repeat_placeholders(discord_ids.len());
+        let placeholders = placeholders(discord_ids.len());
         let sql = format!(
             "SELECT mp.discord_id, mp.hero_id, mp.lane_role, mp.won
                FROM match_participants mp
@@ -148,7 +149,7 @@ impl ScoutRepository {
         }
 
         let guild_id = guild_id.unwrap_or(0);
-        let placeholders = repeat_placeholders(discord_ids.len());
+        let placeholders = placeholders(discord_ids.len());
         let sql = format!(
             "WITH scouted_match_teams AS (
                  SELECT DISTINCT match_id, team_number
@@ -184,7 +185,7 @@ impl ScoutRepository {
         }
 
         let guild_id = guild_id.unwrap_or(0);
-        let placeholders = repeat_placeholders(discord_ids.len());
+        let placeholders = placeholders(discord_ids.len());
         let sql = format!(
             "SELECT COUNT(DISTINCT mp.match_id)
                FROM match_participants mp
@@ -225,13 +226,9 @@ impl ScoutDataPort for ScoutRepository {
     }
 }
 
-fn repeat_placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn mode_or_default(values: &[i64], default: i64) -> i64 {
+/// The most common value, preferring the smallest on a tie.
+#[must_use]
+pub fn mode_or_default(values: &[i64], default: i64) -> i64 {
     let mut counts = BTreeMap::new();
     for value in values {
         *counts.entry(*value).or_insert(0_usize) += 1;

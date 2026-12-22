@@ -9,6 +9,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::LedgerContext;
 use cama_db_core::profit_deductions::{
     ProfitDeductionPolicy, ProfitDeductions, compute_profit_deductions, debit_profit_deductions,
@@ -229,14 +230,7 @@ impl PetEatingRepository {
             params![request.pet_id, guild_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![request.discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
+        let balance = balances::player_balance(&transaction, request.discord_id, guild_id)?
             .ok_or(PetEatingFailure::PlayerNotFound)?;
         let existing_penalty = penalty_games_remaining(&transaction, guild_id, request.discord_id)?;
         // Withhold against the sentence outstanding before this meal so the

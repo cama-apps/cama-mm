@@ -7,8 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::penalty_games_remaining;
+use cama_domain::formatting::collapse_whitespace;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use thiserror::Error;
@@ -374,14 +376,7 @@ impl TaxRepository {
                 ))
             },
         )?;
-        let nonprofit_available = connection
-            .query_row(
-                "SELECT COALESCE(total_collected,0) FROM nonprofit_fund WHERE guild_id=?1",
-                [guild_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let nonprofit_available = balances::nonprofit_total(&connection, guild_id)?;
         let loans = connection.query_row(
             "SELECT COALESCE(SUM(outstanding_principal),0),
                     COALESCE(SUM(outstanding_fee),0),
@@ -525,18 +520,11 @@ impl TaxRepository {
         let reason = request
             .reason
             .as_deref()
-            .map(normalize_whitespace)
+            .map(collapse_whitespace)
             .filter(|reason| !reason.is_empty());
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let balance = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance,0) FROM players
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![request.discord_id, request.guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
+        let balance = balances::player_balance(&transaction, request.discord_id, request.guild_id)?;
         let Some(balance_before) = balance else {
             transaction.commit()?;
             return Ok(TaxFineOutcome::TargetNotRegistered);
@@ -594,14 +582,7 @@ impl TaxRepository {
             .related("tax_fine", request.discord_id)
             .metadata(&metadata)
             .set(&transaction)?;
-        transaction.execute(
-            "INSERT INTO nonprofit_fund(guild_id,total_collected,updated_at)
-             VALUES (?1,?2,CURRENT_TIMESTAMP)
-             ON CONFLICT(guild_id) DO UPDATE SET
-                total_collected=total_collected+excluded.total_collected,
-                updated_at=CURRENT_TIMESTAMP",
-            params![request.guild_id, applied_amount],
-        )?;
+        balances::credit_nonprofit(&transaction, request.guild_id, applied_amount)?;
         ledger::clear(&transaction)?;
         transaction.execute(
             "INSERT INTO tax_fine_cooldowns(
@@ -980,10 +961,6 @@ fn expected_player_payout(yes: i64, no: i64, contract_value: i64, price: i64) ->
         .saturating_mul(100_i64.saturating_sub(price))
         / 100;
     yes_expected.saturating_add(no_expected)
-}
-
-fn normalize_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

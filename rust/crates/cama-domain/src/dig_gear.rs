@@ -1628,21 +1628,6 @@ impl GearService {
     }
 }
 
-fn python_round(value: f64) -> i64 {
-    let floor = value.floor();
-    let fraction = value - floor;
-    if (fraction - 0.5).abs() < f64::EPSILON {
-        let floor_i64 = floor as i64;
-        if floor_i64 % 2 == 0 {
-            floor_i64
-        } else {
-            floor_i64 + 1
-        }
-    } else {
-        value.round() as i64
-    }
-}
-
 #[must_use]
 pub fn repair_cost(
     slot: GearSlot,
@@ -1663,7 +1648,7 @@ pub fn repair_cost(
         };
         (definition.shop_price, GEAR_MAX_DURABILITY)
     };
-    let full_cost = python_round(repair_value as f64 * GEAR_REPAIR_COST_PCT);
+    let full_cost = (repair_value as f64 * GEAR_REPAIR_COST_PCT).round_ties_even() as i64;
     let full_cost = if item_id.is_none() {
         // Acquisition stays a progression sink; regular upkeep levels off at high tiers.
         full_cost.min(GEAR_REGULAR_REPAIR_COST_CAP)

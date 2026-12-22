@@ -6,10 +6,8 @@
 //! including the overnight wraparound and DST-safe timezone conversion — is
 //! unit-testable in isolation. Ports `utils/curfew.py`.
 
-use std::str::FromStr;
-
+use crate::timezone::resolve_timezone;
 use chrono::{DateTime, Datelike, LocalResult, TimeZone, Timelike, Utc, Weekday};
-use chrono_tz::Tz;
 
 pub const DEFAULT_TIMEZONE: &str = "America/New_York";
 
@@ -185,10 +183,6 @@ pub fn effective_timezone<'a>(
         .unwrap_or(DEFAULT_TIMEZONE)
 }
 
-fn resolve_tz(name: &str) -> Tz {
-    Tz::from_str(name).unwrap_or(chrono_tz::America::New_York)
-}
-
 /// The UTC instant of [`STAGED_CHANGE_APPLY_HOUR`] local time on the
 /// calendar day after `now`, in `timezone`. Used to compute when a staged
 /// strict-mode edit or delete takes effect: never today, always the next
@@ -198,7 +192,7 @@ fn resolve_tz(name: &str) -> Tz {
 /// window either.
 #[must_use]
 pub fn next_local_morning(timezone: &str, now: DateTime<Utc>) -> DateTime<Utc> {
-    let tz = resolve_tz(timezone);
+    let tz = resolve_timezone(timezone);
     let local_now = now.with_timezone(&tz);
     let next_date = local_now
         .date_naive()
@@ -223,7 +217,7 @@ pub fn is_within_window(
     general_timezone: Option<&str>,
     now: DateTime<Utc>,
 ) -> bool {
-    let tz = resolve_tz(effective_timezone(window, general_timezone));
+    let tz = resolve_timezone(effective_timezone(window, general_timezone));
     let moment = now.with_timezone(&tz);
     is_active_at_local(
         window,
@@ -347,12 +341,6 @@ pub fn format_window(window: &CurfewWindow, general_timezone: Option<&str>) -> S
         }
     }
     rendered
-}
-
-/// Return whether `timezone` is a real IANA zone name.
-#[must_use]
-pub fn is_valid_timezone(timezone: &str) -> bool {
-    Tz::from_str(timezone).is_ok()
 }
 
 #[cfg(test)]

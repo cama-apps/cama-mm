@@ -7,9 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_domain::digest::sha256_hex;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::draft_financial_execution::DRAFT_FINANCIAL_SETUP_COMPLETE_STAGE;
@@ -1055,11 +1055,6 @@ fn validate_plan_seed_json(
     Ok(())
 }
 
-fn pending_payload_sha256(raw: &str) -> String {
-    let digest = Sha256::digest(raw.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn parse_json_object(
     raw: &str,
     error: fn(String) -> DraftFinalizationError,
@@ -1082,7 +1077,7 @@ fn rebase_routing_plan(
         return Ok(plan_json.to_owned());
     }
     let mut plan = parse_json_object(plan_json, DraftFinalizationError::InvalidPlan)?;
-    plan["pending_payload_sha256"] = Value::String(pending_payload_sha256(routed));
+    plan["pending_payload_sha256"] = Value::String(sha256_hex(routed));
     Ok(plan.to_string())
 }
 
@@ -1297,7 +1292,7 @@ fn ensure_plan_pending_hash(
         .get("pending_payload_sha256")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let expected = pending_payload_sha256(pending_payload_json);
+    let expected = sha256_hex(pending_payload_json);
     if actual == expected {
         Ok(())
     } else {
@@ -1624,7 +1619,7 @@ mod tests {
             "completion_key": draft_completion_key(guild_id, session_id),
             "guild_id": guild_id,
             "session_id": session_id,
-            "pending_payload_sha256": pending_payload_sha256(payload),
+            "pending_payload_sha256": sha256_hex(payload),
             "started_at": 1_700_000_000,
             "shuffle_timestamp": 1_700_000_000,
             "bet_lock_until": 1_700_000_600,

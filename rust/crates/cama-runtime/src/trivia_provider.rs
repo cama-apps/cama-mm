@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
@@ -440,10 +441,7 @@ impl TriviaRuntimeState {
 
         // Slash commands get no automatic acknowledgement: defer before the
         // channel lookup, balance read, and cooldown claim below.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         if let Some(retry_after) = self.take_command_rate_limit(user_id)? {
             return followup_ephemeral(
                 &responder,
@@ -588,8 +586,7 @@ impl TriviaRuntimeState {
                     )
                     .ephemeral(),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await?;
             self.end_session(user_id, guild_id).await;
             return Ok(());
         };
@@ -605,8 +602,7 @@ impl TriviaRuntimeState {
         );
         let receipt = responder
             .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .ok_or_else(|| "trivia follow-up did not return a message receipt".to_owned())?;
         {
             let mut sessions = self.sessions_lock()?;
@@ -650,10 +646,7 @@ impl TriviaRuntimeState {
         }
         let (target_id, _target_name) = user_option(&options)?;
         let guild_id = guild_id.map_or(Ok(0), |value| signed_id(value, "guild"))?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let trivia = self.trivia.clone();
         let reset = blocking("trivia cooldown reset", move || {
             trivia.reset_trivia_cooldown(target_id, Some(guild_id))
@@ -713,10 +706,7 @@ impl TriviaRuntimeState {
                 .await;
         };
         let Some(snapshot) = snapshot else {
-            responder
-                .defer(false)
-                .await
-                .map_err(|error| error.to_string())?;
+            responder.defer(false).await?;
             return Ok(());
         };
 
@@ -1131,7 +1121,13 @@ impl TriviaRuntimeState {
             players.collect_channel_penalty(user_id, guild_id, "trivia")
         })
         .await;
-        followup_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
+        responder
+            .followup(
+                InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         Ok(false)
     }
 
@@ -1416,26 +1412,6 @@ fn capitalize(value: &str) -> String {
     characters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(characters).collect()
     })
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 struct TriviaImageCacheWarmObserver {

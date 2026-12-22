@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::LedgerContext;
 use cama_db_core::profit_deductions::penalty_games_remaining;
+use cama_db_core::{balances, sql};
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
@@ -106,9 +107,7 @@ impl BankruptcyRepository {
         let unique_ids = discord_ids.iter().copied().collect::<BTreeSet<_>>();
         let mut states = BTreeMap::new();
         for chunk in unique_ids.iter().copied().collect::<Vec<_>>().chunks(900) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = sql::placeholders(chunk.len());
             let sql = format!(
                 "SELECT discord_id, guild_id, last_bankruptcy_at,
                         COALESCE(penalty_games_remaining, 0),
@@ -160,7 +159,8 @@ impl BankruptcyRepository {
         let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(balance) = query_balance(&transaction, request.discord_id, guild_id)? else {
+        let Some(balance) = balances::player_balance(&transaction, request.discord_id, guild_id)?
+        else {
             transaction.commit()?;
             return Ok(DeclarationOutcome::PlayerNotFound);
         };
@@ -286,21 +286,6 @@ impl BankruptcyRepository {
         transaction.commit()?;
         Ok(remaining)
     }
-}
-
-fn query_balance(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0)
-               FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()
 }
 
 fn query_state(

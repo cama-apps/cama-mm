@@ -5,6 +5,7 @@
 //! while every policy decision remains deterministic and locally testable.
 
 use crate::duel::{FlavorDetails, FlavorEvent, FlavorPort};
+use cama_domain::discord_content::{compatibility_fold, is_unicode_format};
 use thiserror::Error;
 
 pub const SYSTEM_PROMPT: &str = concat!(
@@ -308,43 +309,6 @@ pub fn sanitize_output(value: &str, max_length: usize) -> String {
     } else {
         collapsed.replace('@', "＠")
     }
-}
-
-fn compatibility_fold(character: char) -> char {
-    match character {
-        '\u{3000}' => ' ',
-        '\u{ff01}'..='\u{ff5e}' => {
-            char::from_u32(u32::from(character) - 0xfee0).unwrap_or(character)
-        }
-        _ => character,
-    }
-}
-
-fn is_unicode_format(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00ad}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0001}'
-            | '\u{e0020}'..='\u{e007f}'
-    )
 }
 
 pub fn contains_link_or_markup(value: &str) -> bool {

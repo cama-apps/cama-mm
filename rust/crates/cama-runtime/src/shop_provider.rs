@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::blocking_named;
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::ai_services::{
     AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, Value as AiValue,
@@ -540,10 +541,7 @@ impl InteractionHandler for ShopInteractionHandler {
                     return Err("shop autocomplete received an unsupported option".into());
                 }
                 if guild_id.is_none() {
-                    return responder
-                        .autocomplete(Vec::new())
-                        .await
-                        .map_err(|error| error.to_string().into());
+                    return responder.autocomplete(Vec::new()).await.map_err(Into::into);
                 }
                 let (subcommand, _) = subcommand(&options)?;
                 if subcommand != "buy" {
@@ -663,10 +661,7 @@ impl ShopInteractionHandler {
                 value: value.to_owned(),
             })
             .collect();
-        responder
-            .autocomplete(choices)
-            .await
-            .map_err(|error| error.to_string().into())
+        responder.autocomplete(choices).await.map_err(Into::into)
     }
 
     fn item_choices(&self) -> Vec<(String, &'static str)> {
@@ -746,8 +741,7 @@ impl ShopInteractionHandler {
         // as ephemeral follow-ups.
         responder
             .defer(matches!(item.as_str(), "soft_avoid" | "package_deal"))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         let context = self.with_rendered_player_names(context).await?;
         let target = user_option(&context, "target")?;
         match item.as_str() {
@@ -834,10 +828,7 @@ impl ShopInteractionHandler {
             )
             .await;
         };
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = self.repository.clone();
         let now = unix_now();
         let user_id = context.user_id;
@@ -862,7 +853,14 @@ impl ShopInteractionHandler {
                 ),
                 _ => format!("{display_name} is unavailable right now."),
             };
-            if let Err(error) = followup_ephemeral(&responder, message).await {
+            if let Err(error) = responder
+                .followup(
+                    InteractionResponse::message(message)
+                        .ephemeral()
+                        .without_mentions(),
+                )
+                .await
+            {
                 warn!(user_id, %display_name, %error, "paid ping failure notice could not be sent");
             }
             return Ok(());
@@ -878,16 +876,15 @@ impl ShopInteractionHandler {
                 &BTreeMap::from([(user_id, context.user_display_name.clone())]),
             )
             .await;
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "{} used {display_name} on {}! <@{target}>\n{tenor_url}",
-                    names[&user_id], names[&target]
-                ))
-                .with_user_mentions(vec![unsigned_target]),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(
+            &responder,
+            InteractionResponse::message(format!(
+                "{} used {display_name} on {}! <@{target}>\n{tenor_url}",
+                names[&user_id], names[&target]
+            ))
+            .with_user_mentions(vec![unsigned_target]),
+        )
+        .await
     }
 
     async fn avoids(
@@ -895,10 +892,7 @@ impl ShopInteractionHandler {
         context: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let repository = self.soft_avoids.clone();
         let guild_id = context.guild_id;
         let user_id = context.user_id;
@@ -926,19 +920,18 @@ impl ShopInteractionHandler {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        responder
-            .followup(
-                InteractionResponse::message("")
-                    .ephemeral()
-                    .without_mentions()
-                    .embed(
-                        InteractionEmbed::titled("Your Active Soft Avoids")
-                            .description(description)
-                            .color(0x72_89_DA),
-                    ),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(
+            &responder,
+            InteractionResponse::message("")
+                .ephemeral()
+                .without_mentions()
+                .embed(
+                    InteractionEmbed::titled("Your Active Soft Avoids")
+                        .description(description)
+                        .color(0x72_89_DA),
+                ),
+        )
+        .await
     }
 
     async fn deals(
@@ -946,10 +939,7 @@ impl ShopInteractionHandler {
         context: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let repository = self.package_deals.clone();
         let guild_id = context.guild_id;
         let user_id = context.user_id;
@@ -977,19 +967,18 @@ impl ShopInteractionHandler {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        responder
-            .followup(
-                InteractionResponse::message("")
-                    .ephemeral()
-                    .without_mentions()
-                    .embed(
-                        InteractionEmbed::titled("Your Active Package Deals")
-                            .description(description)
-                            .color(0x2E_CC_71),
-                    ),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(
+            &responder,
+            InteractionResponse::message("")
+                .ephemeral()
+                .without_mentions()
+                .embed(
+                    InteractionEmbed::titled("Your Active Package Deals")
+                        .description(description)
+                        .color(0x2E_CC_71),
+                ),
+        )
+        .await
     }
 
     async fn cancel_package_deal(
@@ -1010,10 +999,7 @@ impl ShopInteractionHandler {
             )
             .await;
         }
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let repository = self.package_deals.clone();
         let guild_id = context.guild_id;
         let buyer_id = context.user_id;
@@ -1027,16 +1013,11 @@ impl ShopInteractionHandler {
             Ok(result) => result,
             Err(error) => {
                 warn!(%error, "package deal cancellation failed");
-                return responder
-                    .followup(
-                        InteractionResponse::message(
-                            "Package Deal cancellation could not be completed. Please try again.",
-                        )
-                        .ephemeral()
-                        .without_mentions(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string().into());
+                return followup_ephemeral(
+                    &responder,
+                    "Package Deal cancellation could not be completed. Please try again.",
+                )
+                .await;
             }
         };
         let message = match result.reason {
@@ -1056,14 +1037,7 @@ impl ShopInteractionHandler {
                 "You do not have an active Package Deal with that player.".to_owned()
             }
         };
-        responder
-            .followup(
-                InteractionResponse::message(message)
-                    .ephemeral()
-                    .without_mentions(),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+        followup_ephemeral(&responder, message).await
     }
 
     async fn mana_shop(
@@ -1093,10 +1067,7 @@ impl ShopInteractionHandler {
         }
         // Slash commands get no automatic acknowledgement: defer before the
         // pending-purchase recovery, member lookups, and debit below.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let now = unix_now();
         let repository = self.manashop.clone();
         let user_id = context.user_id;
@@ -1217,7 +1188,14 @@ impl ShopInteractionHandler {
                     spec.cost, spec.name, purchase.balance
                 ),
             };
-            if let Err(error) = followup_ephemeral(&responder, message).await {
+            if let Err(error) = responder
+                .followup(
+                    InteractionResponse::message(message)
+                        .ephemeral()
+                        .without_mentions(),
+                )
+                .await
+            {
                 warn!(user_id, %error, "manashop failure notice could not be sent");
             }
             return Ok(());
@@ -1262,8 +1240,7 @@ impl ShopInteractionHandler {
                     .unwrap_or_default();
                 responder
                     .followup(InteractionResponse::message(reason).with_user_mentions(allowed))
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .await?;
                 return Ok(());
             }
         };
@@ -1274,8 +1251,7 @@ impl ShopInteractionHandler {
             .unwrap_or_default();
         responder
             .followup(InteractionResponse::message(content).with_user_mentions(allowed))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         Ok(())
     }
 
@@ -1991,11 +1967,15 @@ impl ShopInteractionHandler {
         })
         .await?;
         if !spent {
-            if let Err(error) = followup_ephemeral(
-                &responder,
-                format!("You no longer have {cost} {JOPACOIN_EMOTE} for this."),
-            )
-            .await
+            if let Err(error) = responder
+                .followup(
+                    InteractionResponse::message(format!(
+                        "You no longer have {cost} {JOPACOIN_EMOTE} for this."
+                    ))
+                    .ephemeral()
+                    .without_mentions(),
+                )
+                .await
             {
                 warn!(user_id, %error, "shop shortfall notice could not be sent");
             }
@@ -2138,10 +2118,7 @@ impl ShopInteractionHandler {
         } else {
             response = response.without_mentions();
         }
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(&responder, response).await
     }
 
     async fn double_or_nothing(
@@ -2189,7 +2166,13 @@ impl ShopInteractionHandler {
                     self.config.double_or_nothing_cost
                 ),
             };
-            followup_ephemeral(&responder, message).await?;
+            responder
+                .followup(
+                    InteractionResponse::message(message)
+                        .ephemeral()
+                        .without_mentions(),
+                )
+                .await?;
             if settlement.reason == Some(PurchaseFailureReason::OnCooldown) {
                 let (user_id, guild_id) = (context.user_id, context.guild_id);
                 self.neon
@@ -2298,8 +2281,7 @@ impl ShopInteractionHandler {
                     .without_mentions()
                     .embed(embed),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         let (user_id, guild_id) = (context.user_id, context.guild_id);
         let (won, at_risk, balance) = (
             settlement.won,
@@ -2431,10 +2413,7 @@ impl ShopInteractionHandler {
                     )
             }
         };
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(&responder, response).await
     }
 
     async fn package_deal(
@@ -2539,10 +2518,7 @@ impl ShopInteractionHandler {
                     )
             }
         };
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string().into())
+        followup(&responder, response).await
     }
 
     async fn recalibrate(
@@ -2586,9 +2562,7 @@ impl ShopInteractionHandler {
                 return followup_ephemeral(&responder, message).await;
             }
         };
-        responder
-            .followup(
-                InteractionResponse::message("")
+        followup(&responder, InteractionResponse::message("")
                     .without_mentions()
                     .embed(
                         InteractionEmbed::titled("Rating Recalibration")
@@ -2610,10 +2584,7 @@ impl ShopInteractionHandler {
                                 format!("{} {JOPACOIN_EMOTE}", success.cost),
                                 true,
                             ),
-                    ),
-            )
-            .await
-            .map_err(|error| error.to_string().into())
+                    )).await
     }
 
     async fn load_player(
@@ -2867,34 +2838,6 @@ fn shop_seed() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0xCA5A_5A0F)
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .respond(
-            InteractionResponse::message(content.into())
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string().into())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(
-            InteractionResponse::message(content.into())
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string().into())
 }
 
 fn check_rate_limit(

@@ -745,6 +745,12 @@ impl InteractionResponseError {
     }
 }
 
+impl From<InteractionResponseError> for String {
+    fn from(error: InteractionResponseError) -> Self {
+        error.to_string()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InteractionMessageDelivery {
     InteractionFollowup,
@@ -882,6 +888,12 @@ impl InteractionHandlerError {
 impl From<String> for InteractionHandlerError {
     fn from(message: String) -> Self {
         Self::Handler(message)
+    }
+}
+
+impl From<InteractionResponseError> for InteractionHandlerError {
+    fn from(error: InteractionResponseError) -> Self {
+        Self::Handler(error.to_string())
     }
 }
 

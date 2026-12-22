@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
     ProfitDeductions, penalty_games_remaining, split_profit_deductions,
@@ -18,7 +19,10 @@ use serde_json::Value as JsonValue;
 use thiserror::Error;
 
 use crate::match_correction_repository::MATCH_ENRICHMENT_REPLAY_PREFIX;
-use crate::{json_numeric::coerce_i64_like_python, open_runtime_connection};
+use crate::{
+    json_numeric::{json_ban_integer, json_false_or_zero},
+    open_runtime_connection,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TeamSide {
@@ -310,17 +314,10 @@ impl MatchRecordingRepository {
                 continue;
             }
 
-            let current_balance = transaction
-                .query_row(
-                    "SELECT COALESCE(jopacoin_balance,0) FROM players
-                     WHERE discord_id=?1 AND guild_id=?2",
-                    params![award.discord_id, guild_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .ok_or(MatchRecordingRepositoryError::MissingPlayer(
-                    award.discord_id,
-                ))?;
+            let current_balance =
+                balances::player_balance(&transaction, award.discord_id, guild_id)?.ok_or(
+                    MatchRecordingRepositoryError::MissingPlayer(award.discord_id),
+                )?;
             let gross = award.gross;
             if gross <= 0 {
                 receipts.push(IncomeAwardReceipt {
@@ -829,17 +826,6 @@ fn replace_match_bans(
     Ok(())
 }
 
-fn json_false_or_zero(value: &JsonValue) -> bool {
-    matches!(value, JsonValue::Bool(false))
-        || matches!(value, JsonValue::Number(number) if number.as_f64() == Some(0.0))
-}
-
-fn json_ban_integer(value: &JsonValue) -> Option<i64> {
-    (!value.is_boolean())
-        .then(|| coerce_i64_like_python(value))
-        .flatten()
-}
-
 fn normalized_rate(rate: f64, maximum: f64) -> f64 {
     if rate.is_nan() {
         maximum
@@ -992,17 +978,9 @@ fn recover_income_award_receipt(
     let balance_delta = source_delta
         .saturating_sub(vanity_tax)
         .saturating_sub(low_priority_tax);
-    let balance_after = transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![award.discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(MatchRecordingRepositoryError::MissingPlayer(
-            award.discord_id,
-        ))?;
+    let balance_after = balances::player_balance(transaction, award.discord_id, guild_id)?.ok_or(
+        MatchRecordingRepositoryError::MissingPlayer(award.discord_id),
+    )?;
     let remaining = penalty_games_remaining(transaction, guild_id, award.discord_id)?;
     Ok(IncomeAwardReceipt {
         discord_id: award.discord_id,
@@ -1073,7 +1051,7 @@ fn store_derived_roles(
         let stats: [LaneStats; 5] = std::array::from_fn(|index| LaneStats {
             lane_role: team[index].2,
             last_hits_at_10: team[index].3,
-            wards: ward_total(team[index].4, team[index].5),
+            wards: crate::core_repositories::ward_total(team[index].4, team[index].5),
         });
         let derived = derive_positions(&stats);
         for (index, (discord_id, ..)) in team.iter().enumerate() {
@@ -1089,14 +1067,4 @@ fn store_derived_roles(
         }
     }
     Ok(())
-}
-
-/// `obs_placed + sen_placed`, or `None` if neither was ever captured — as
-/// opposed to `Some(0)`, which would misreport "captured as zero" for a row
-/// that simply predates ward tracking.
-fn ward_total(obs_placed: Option<i64>, sen_placed: Option<i64>) -> Option<i64> {
-    match (obs_placed, sen_placed) {
-        (None, None) => None,
-        (obs, sen) => Some(obs.unwrap_or(0) + sen.unwrap_or(0)),
-    }
 }

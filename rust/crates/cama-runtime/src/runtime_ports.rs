@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::replies::followup_ephemeral;
 use async_trait::async_trait;
 use cama_app::match_discovery::DiscoveryResult;
 use cama_app::match_recording::{GamesMilestone, RivalryRecord, WinStreakRecord};
@@ -320,12 +321,10 @@ pub trait DigBonusDispatchPort: Send + Sync {
         &self,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .followup(
-                InteractionResponse::message(cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE)
-                    .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(
+            &responder,
+            cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE,
+        )
+        .await
     }
 }

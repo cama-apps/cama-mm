@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::admin_low_priority::player_visible_reason;
 use cama_app::curfew_service::{
@@ -1050,7 +1051,13 @@ impl PlayerRegistrationHandler {
         if let Err(error) = result {
             return followup_ephemeral(&responder, format!("❌ {error}")).await;
         }
-        followup_ephemeral(&responder, "✅ Referral created.").await?;
+        responder
+            .followup(
+                InteractionResponse::message("✅ Referral created.")
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         let mut lobby_channels = Vec::new();
         for channel_id in [
             self.config.lobby_channel_id,
@@ -1091,18 +1098,13 @@ impl PlayerRegistrationHandler {
             resolve_guild_player_names(self.discord.as_ref(), Some(guild_id), &[target])
                 .await
                 .resolve(target);
-        responder
-            .followup(
-                InteractionResponse::message(format!(
+        followup(&responder, InteractionResponse::message(format!(
                     "**Referral: {target_name}** <@{target_id}>\n\
                      1. If needed, run `/player register` with your Steam32 ID (the number in your Dotabuff URL).\n\
                      2. Run `/player roles` with your Dota positions (1-5).\n\
                      3. React in {lobby_destination} to join an active lobby, or run `/lobby` to start one."
                 ))
-                .with_user_mentions(vec![target_id]),
-            )
-            .await
-            .map_err(|error| error.to_string())
+                .with_user_mentions(vec![target_id])).await
     }
 
     fn refer_retry_after(&self, user_id: u64) -> Result<Option<u64>, String> {
@@ -1161,9 +1163,7 @@ impl PlayerRegistrationHandler {
                     repository.save_mmr_prompt(&state)
                 })
                 .await?;
-                responder
-                    .followup(
-                        InteractionResponse::message(
+                followup(&responder, InteractionResponse::message(
                             "⚠️ OpenDota could not find your MMR. Click **Enter MMR** to finish registering.",
                         )
                         .ephemeral()
@@ -1171,10 +1171,7 @@ impl PlayerRegistrationHandler {
                         .action_row(InteractionActionRow::buttons(vec![InteractionButton::new(
                             format!("{MMR_COMPONENT_PREFIX}button:{guild_id}:{nonce}"),
                             "Enter MMR",
-                        )])),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
+                        )]))).await
             }
             Err(error) if is_user_registration_error(&error) => {
                 followup_ephemeral(&responder, format!("❌ {error}")).await
@@ -1254,8 +1251,7 @@ impl PlayerRegistrationHandler {
                 ))
                 .without_mentions(),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         self.neon
             .fire(
                 context.channel_id,
@@ -1293,7 +1289,7 @@ impl PlayerRegistrationHandler {
                 inputs: vec![input],
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     async fn handle_mmr_modal(
@@ -1331,13 +1327,31 @@ impl PlayerRegistrationHandler {
             .filter(|mmr| (1..=12_000).contains(mmr));
         let Some(mmr) = mmr else {
             let state = self.record_prompt_failure(encoded_guild, nonce).await?;
-            respond_ephemeral(&responder, "❌ Invalid MMR").await?;
+            responder
+                .respond(
+                    InteractionResponse::message("❌ Invalid MMR")
+                        .ephemeral()
+                        .without_mentions(),
+                )
+                .await?;
             if state.is_some_and(|state| state.attempts >= self.config.mmr_modal_retry_limit) {
-                followup_ephemeral(&responder, "❌ Invalid MMR").await?;
+                responder
+                    .followup(
+                        InteractionResponse::message("❌ Invalid MMR")
+                            .ephemeral()
+                            .without_mentions(),
+                    )
+                    .await?;
             }
             return Ok(());
         };
-        respond_ephemeral(&responder, "✅ MMR received").await?;
+        responder
+            .respond(
+                InteractionResponse::message("✅ MMR received")
+                    .ephemeral()
+                    .without_mentions(),
+            )
+            .await?;
         let context = CommandContext {
             interaction_id: nonce,
             name: "player".to_owned(),
@@ -1537,15 +1551,17 @@ impl PlayerRegistrationHandler {
             .await;
         }
         if ids.len() == 1 {
-            followup_ephemeral(
-                &responder,
-                format!(
-                    "⚠️ Steam ID `{steam_id}` is your only linked account.\n\
+            responder
+                .followup(
+                    InteractionResponse::message(format!(
+                        "⚠️ Steam ID `{steam_id}` is your only linked account.\n\
                      Unlinking it will disable match discovery and Dota stats.\n\
                      Are you sure? Run the command again to confirm."
-                ),
-            )
-            .await?;
+                    ))
+                    .ephemeral()
+                    .without_mentions(),
+                )
+                .await?;
         }
         let steam = self.steam.clone();
         let removed = offload("Steam unlink", move || {
@@ -1669,8 +1685,9 @@ impl PlayerRegistrationHandler {
             SetRolesOutcome::MissingPlayer => {
                 followup_ephemeral(&responder, "❌ Player not registered.").await
             }
-            SetRolesOutcome::Updated(roles) => responder
-                .followup(
+            SetRolesOutcome::Updated(roles) => {
+                followup(
+                    &responder,
                     InteractionResponse::message(format!(
                         "✅ Set your preferred roles for {} to: {}",
                         lobby.map_or("all lobbies", |kind| kind.display_name()),
@@ -1683,7 +1700,7 @@ impl PlayerRegistrationHandler {
                     .without_mentions(),
                 )
                 .await
-                .map_err(|error| error.to_string()),
+            }
         }
     }
 
@@ -2384,34 +2401,6 @@ async fn defer_ephemeral(responder: &Arc<dyn InteractionResponder>) -> bool {
     } else {
         true
     }
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    message: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .respond(
-            InteractionResponse::message(message)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    message: impl Into<String>,
-) -> Result<(), String> {
-    responder
-        .followup(
-            InteractionResponse::message(message)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string())
 }
 
 fn parse_mmr_custom_id(custom_id: &str) -> Result<(&str, u64, u64), String> {

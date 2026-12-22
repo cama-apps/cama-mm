@@ -13,7 +13,8 @@ use cama_domain::embed_safety::{
     DESCRIPTION_LIMIT, EmbedModel, FIELD_VALUE_LIMIT, add_lines_field, truncate_field,
 };
 use cama_domain::formatting::{
-    JOPACOIN_EMOTE, format_grouped, format_grouped_signed, format_grouped_unsigned,
+    collapse_whitespace, format_grouped, format_grouped_signed, format_grouped_unsigned, format_jc,
+    format_signed_jc,
 };
 use cama_domain::permissions::{PermissionContext, has_admin_permission, has_tax_man_permission};
 
@@ -668,7 +669,7 @@ fn ledger_detail(row: &LedgerRow) -> String {
     if let Some(reason) = row
         .reason
         .as_deref()
-        .map(normalize_whitespace)
+        .map(collapse_whitespace)
         .filter(|reason| !reason.is_empty())
     {
         return reason;
@@ -686,12 +687,12 @@ fn ledger_detail(row: &LedgerRow) -> String {
     let related_type = row
         .related_type
         .as_deref()
-        .map(normalize_whitespace)
+        .map(collapse_whitespace)
         .unwrap_or_default();
     let related_id = row
         .related_id
         .as_deref()
-        .map(normalize_whitespace)
+        .map(collapse_whitespace)
         .unwrap_or_default();
     match (related_type.is_empty(), related_id.is_empty()) {
         (false, false) => format!("{label} ({related_type} #{related_id})"),
@@ -830,7 +831,7 @@ fn format_prediction_positions(exposure: &PredictionExposure) -> String {
 }
 
 fn short_text(value: &str, limit: usize) -> String {
-    let value = normalize_whitespace(value);
+    let value = collapse_whitespace(value);
     if value.chars().count() <= limit {
         value
     } else {
@@ -841,18 +842,6 @@ fn short_text(value: &str, limit: usize) -> String {
         result.push_str("...");
         result
     }
-}
-
-fn normalize_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn format_jc(amount: i64) -> String {
-    format!("{} {JOPACOIN_EMOTE}", format_grouped(amount))
-}
-
-fn format_signed_jc(amount: i64) -> String {
-    format!("{} {JOPACOIN_EMOTE}", format_grouped_signed(amount))
 }
 
 fn grouped_usize(amount: usize) -> String {

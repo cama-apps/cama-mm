@@ -310,7 +310,7 @@ pub fn build_status_embed_with_details(request: StatusEmbedRequest<'_>) -> Embed
     let profile = pet
         .evolution_calling
         .as_deref()
-        .and_then(parse_calling)
+        .and_then(PetCalling::parse)
         .map(calling_profile);
     let color = profile.map_or_else(
         || {
@@ -547,7 +547,7 @@ pub fn build_evolution_embed(pet: &Pet, owner_name: &str) -> Embed {
     let calling = pet
         .evolution_calling
         .as_deref()
-        .and_then(parse_calling)
+        .and_then(PetCalling::parse)
         .unwrap_or(PetCalling::Wayfarer);
     let profile = calling_profile(calling);
     let paths = pet_calling_paths(pet);
@@ -642,18 +642,6 @@ pub fn build_eating_outcome_embed(pet: &Pet, outcome: &BTreeMap<String, i64>) ->
     )
 }
 
-fn parse_calling(value: &str) -> Option<PetCalling> {
-    PetCalling::ALL
-        .into_iter()
-        .find(|calling| calling.as_str() == value)
-}
-
-fn parse_instinct(value: &str) -> Option<PetInstinct> {
-    PetInstinct::ALL
-        .into_iter()
-        .find(|instinct| instinct.as_str() == value)
-}
-
 fn pet_species_label(pet: &Pet) -> String {
     let species = get_species(&pet.species);
     let badge = match species.tier {
@@ -668,7 +656,7 @@ fn pet_species_label(pet: &Pet) -> String {
 fn pet_calling_label(pet: &Pet) -> Option<String> {
     pet.evolution_calling
         .as_deref()
-        .and_then(parse_calling)
+        .and_then(PetCalling::parse)
         .map(|calling| {
             let profile = calling_profile(calling);
             format!("{} {}", profile.emoji, profile.label)
@@ -682,7 +670,7 @@ fn pet_calling_paths(pet: &Pet) -> String {
     ]
     .into_iter()
     .flatten()
-    .filter_map(parse_instinct)
+    .filter_map(PetInstinct::parse)
     .map(instinct_label)
     .collect::<Vec<_>>();
     if paths.is_empty() {

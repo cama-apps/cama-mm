@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
@@ -288,7 +289,7 @@ impl DigAbandonRuntimeRepository {
             } else {
                 request.boss_stake.escrow_forfeit
             };
-            cama_db_core::credit_nonprofit(&transaction, request.expected.key.guild_id, forfeit)?;
+            balances::credit_nonprofit(&transaction, request.expected.key.guild_id, forfeit)?;
             ledger::clear(&transaction)?;
         }
 

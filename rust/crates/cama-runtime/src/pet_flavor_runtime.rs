@@ -237,23 +237,14 @@ fn pet_tool_value(value: AiValue) -> ToolValue {
 }
 
 pub(crate) fn evolution_visual(pet: &Pet) -> Option<EvolutionVisual> {
-    let calling = parse_calling(pet.evolution_calling.as_deref()?)?;
-    let primary = parse_instinct(pet.evolution_primary.as_deref()?)?;
+    let calling = PetCalling::parse(pet.evolution_calling.as_deref()?)?;
+    let primary = PetInstinct::parse(pet.evolution_primary.as_deref()?)?;
     Some(EvolutionVisual {
         calling,
         primary,
-        secondary: pet.evolution_secondary.as_deref().and_then(parse_instinct),
+        secondary: pet
+            .evolution_secondary
+            .as_deref()
+            .and_then(PetInstinct::parse),
     })
-}
-
-fn parse_calling(value: &str) -> Option<PetCalling> {
-    PetCalling::ALL
-        .into_iter()
-        .find(|calling| calling.as_str() == value)
-}
-
-fn parse_instinct(value: &str) -> Option<PetInstinct> {
-    PetInstinct::ALL
-        .into_iter()
-        .find(|instinct| instinct.as_str() == value)
 }

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
 use cama_app::curfew_service::CurfewService;
 use cama_app::draft::DraftStateManager;
@@ -2306,10 +2307,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let Some((guild_id, channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -2349,17 +2347,16 @@ impl LobbyInteractionHandler {
                         .map(|user_id| format!("<@{user_id}>"))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    return responder
-                        .followup(
-                            InteractionResponse::message(format!(
-                                "⚔️ **{} ready check!** {tags}\n[React in the lobby thread]({})",
-                                kind.label(),
-                                result.jump_url
-                            ))
-                            .with_user_mentions(mention_ids),
-                        )
-                        .await
-                        .map_err(|error| error.to_string().into());
+                    return followup(
+                        &responder,
+                        InteractionResponse::message(format!(
+                            "⚔️ **{} ready check!** {tags}\n[React in the lobby thread]({})",
+                            kind.label(),
+                            result.jump_url
+                        ))
+                        .with_user_mentions(mention_ids),
+                    )
+                    .await;
                 }
                 let verb = if result.is_refresh {
                     "refreshed"
@@ -2809,10 +2806,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, _channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -2980,10 +2974,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3050,10 +3041,7 @@ impl LobbyInteractionHandler {
         // thread are the public announcement, then seat the caller exactly
         // like `/join`. Everything the command itself says is private, so a
         // curfew or suspension refusal never reaches the channel.
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3320,10 +3308,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, _channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3384,7 +3369,15 @@ impl LobbyInteractionHandler {
             SeatOutcome::Refused { warning, .. } => followup_ephemeral(&responder, &warning).await,
             SeatOutcome::Joined { event } => {
                 if button_source.is_none() {
-                    followup_ephemeral(&responder, &format!("✅ Joined {}!", scope.kind.label()))
+                    responder
+                        .followup(
+                            InteractionResponse::message(format!(
+                                "✅ Joined {}!",
+                                scope.kind.label()
+                            ))
+                            .ephemeral()
+                            .without_mentions(),
+                        )
                         .await?;
                 }
                 if let Some(event) = event {
@@ -3414,10 +3407,7 @@ impl LobbyInteractionHandler {
                 value: user_id.to_string(),
             }
         })?);
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some(source) = responder
             .component_message_id()
             .and_then(|id| i64::try_from(id).ok())
@@ -3472,10 +3462,7 @@ impl LobbyInteractionHandler {
         command: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let Some((guild_id, _channel_id)) = guild_channel(&command) else {
             return followup_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
@@ -3654,11 +3641,15 @@ impl LobbyInteractionHandler {
             .await?
             .filter(cama_domain::player::Player::has_dota_rating);
         if player.is_none() {
-            followup_ephemeral(
-                responder,
-                "❌ You're not registered! Use `/player register` first.",
-            )
-            .await?;
+            responder
+                .followup(
+                    InteractionResponse::message(
+                        "❌ You're not registered! Use `/player register` first.",
+                    )
+                    .ephemeral()
+                    .without_mentions(),
+                )
+                .await?;
         }
         Ok(player)
     }
@@ -4296,20 +4287,6 @@ fn selected_user(
         .transpose()
 }
 
-async fn followup_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), InteractionHandlerError> {
-    responder
-        .followup(
-            InteractionResponse::message(content)
-                .ephemeral()
-                .without_mentions(),
-        )
-        .await
-        .map_err(|error| error.to_string().into())
-}
-
 struct InteractionLobbyTransport {
     state: Arc<LobbyRuntimeState>,
     responder: Arc<dyn InteractionResponder>,
@@ -4364,10 +4341,7 @@ impl LobbyRuntimeTransport for InteractionLobbyTransport {
     }
 
     async fn respond_ephemerally(&self, content: &str) -> Result<(), String> {
-        self.responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&self.responder, content).await
     }
 }
 

@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
     ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
@@ -182,18 +183,13 @@ impl DotaStreakRepository {
                 .optional()?
                 .is_some();
             if already_applied {
-                let balance_after = transaction
-                    .query_row(
-                        "SELECT COALESCE(jopacoin_balance,0) FROM players
-                         WHERE discord_id=?1 AND guild_id=?2",
-                        params![credit.discord_id, guild_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .ok_or(DotaStreakRepositoryError::MissingPlayer {
-                        discord_id: credit.discord_id,
-                        guild_id,
-                    })?;
+                let balance_after =
+                    balances::player_balance(&transaction, credit.discord_id, guild_id)?.ok_or(
+                        DotaStreakRepositoryError::MissingPlayer {
+                            discord_id: credit.discord_id,
+                            guild_id,
+                        },
+                    )?;
                 // The withheld shares landed with the original credit. The
                 // bankruptcy state may have moved since (a later win in the
                 // same settlement decrements it), so report what that credit

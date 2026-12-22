@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::blocking;
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::vanity_tax_service::VanityTaxService;
@@ -417,10 +418,7 @@ impl InteractionHandler for DeadlockHandler {
                 .and_then(|id| positive_id(id).ok())
                 .filter(|id| self.config.allows(*id))
             else {
-                return responder
-                    .autocomplete(vec![])
-                    .await
-                    .map_err(|e| e.to_string().into());
+                return responder.autocomplete(vec![]).await.map_err(Into::into);
             };
             let repo = DeadlockRepository::new(&self.path);
             let matches = blocking("Deadlock", move || repo.active_matches(guild))
@@ -439,7 +437,7 @@ impl InteractionHandler for DeadlockHandler {
                         .collect(),
                 )
                 .await
-                .map_err(|e| e.to_string().into());
+                .map_err(Into::into);
         }
         if let InteractionRequest::Component { custom_id, .. } = &request
             && let Some(parts) = custom_id.strip_prefix("deadlock:bet:")
@@ -458,31 +456,18 @@ impl InteractionHandler for DeadlockHandler {
                     ],
                 })
                 .await
-                .map_err(|e| e.to_string().into());
+                .map_err(Into::into);
         }
         let context = match parse_context(request) {
             Ok(context) => context,
             Err(error) => {
-                return responder
-                    .respond(
-                        InteractionResponse::message(error)
-                            .ephemeral()
-                            .without_mentions(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string().into());
+                return respond_ephemeral(&responder, error).await;
             }
         };
         if !self.config.allows(context.guild) {
-            return responder
-                .respond(
-                    InteractionResponse::message("Deadlock is not enabled in this server.")
-                        .ephemeral(),
-                )
-                .await
-                .map_err(|e| e.to_string().into());
+            return respond_ephemeral(&responder, "Deadlock is not enabled in this server.").await;
         }
-        responder.defer(true).await.map_err(|e| e.to_string())?;
+        responder.defer(true).await?;
         let decision = self
             .rate_limiter
             .lock()
@@ -496,16 +481,14 @@ impl InteractionHandler for DeadlockHandler {
                 60,
             );
         if !decision.allowed {
-            return responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "Please wait {} seconds before trying again.",
-                        decision.retry_after_seconds
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|e| e.to_string().into());
+            return followup_ephemeral(
+                &responder,
+                format!(
+                    "Please wait {} seconds before trying again.",
+                    decision.retry_after_seconds
+                ),
+            )
+            .await;
         }
         let queue_action = matches!(
             context.action.as_str(),
@@ -519,14 +502,7 @@ impl InteractionHandler for DeadlockHandler {
         let in_channel = match in_channel {
             Ok(in_channel) => in_channel,
             Err(error) => {
-                return responder
-                    .followup(
-                        InteractionResponse::message(error)
-                            .ephemeral()
-                            .without_mentions(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string().into());
+                return followup_ephemeral(&responder, error).await;
             }
         };
         if !in_channel {
@@ -534,16 +510,11 @@ impl InteractionHandler for DeadlockHandler {
                 .lobby_channel(context.guild)
                 .await
                 .map_err(InteractionHandlerError::from)?;
-            return responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "Use #deadlock-mm for Deadlock matchmaking: <#{dedicated}>."
-                    ))
-                    .ephemeral()
-                    .without_mentions(),
-                )
-                .await
-                .map_err(|e| e.to_string().into());
+            return followup_ephemeral(
+                &responder,
+                format!("Use #deadlock-mm for Deadlock matchmaking: <#{dedicated}>."),
+            )
+            .await;
         }
         match self.execute(&context).await {
             Ok((response, publication)) => {
@@ -575,16 +546,17 @@ impl InteractionHandler for DeadlockHandler {
                 }
                 if let Some(match_id) = publication {
                     match self.publish_match(context.guild, match_id).await {
-                        Ok(thread) => responder
-                            .followup(
-                                InteractionResponse::message(format!(
-                                    "Deadlock #{match_id}: <#{thread}>"
-                                ))
-                                .ephemeral()
-                                .without_mentions(),
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?,
+                        Ok(thread) => {
+                            responder
+                                .followup(
+                                    InteractionResponse::message(format!(
+                                        "Deadlock #{match_id}: <#{thread}>"
+                                    ))
+                                    .ephemeral()
+                                    .without_mentions(),
+                                )
+                                .await?
+                        }
                         Err(error) => {
                             tracing::warn!(%error,match_id,"Deadlock publication pending recovery");
                             responder.followup(InteractionResponse::message(format!("Deadlock #{match_id} is saved. Posting its match thread needs recovery; use `/deadlock match match:{match_id}` to inspect it.")).ephemeral().without_mentions()).await.map_err(|e|e.to_string())?;
@@ -601,21 +573,11 @@ impl InteractionHandler for DeadlockHandler {
                             "\nYour change is saved. The lobby display will retry automatically.",
                         );
                     }
-                    responder
-                        .followup(response.without_mentions())
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    responder.followup(response.without_mentions()).await?;
                 }
                 Ok(())
             }
-            Err(error) => responder
-                .followup(
-                    InteractionResponse::message(error)
-                        .ephemeral()
-                        .without_mentions(),
-                )
-                .await
-                .map_err(|e| e.to_string().into()),
+            Err(error) => followup_ephemeral(&responder, error).await,
         }
     }
 }

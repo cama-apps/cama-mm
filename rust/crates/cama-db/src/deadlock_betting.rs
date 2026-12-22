@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -635,7 +636,7 @@ impl DeadlockBettingRepository {
             LedgerContext::new("deadlock_settlement", "unpaid pool and wager deductions")
                 .related("deadlock_market", &current.market_id)
                 .set(&tx)?;
-            cama_db_core::credit_nonprofit(&tx, guild_id, collected)?;
+            balances::credit_nonprofit(&tx, guild_id, collected)?;
             ledger::clear(&tx)?;
         }
         receipt(
@@ -939,13 +940,7 @@ fn participant_side(market: &DeadlockMarket, id: i64) -> Option<i64> {
     }
 }
 fn balance(connection: &Connection, guild: i64, id: i64) -> Result<i64> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players WHERE guild_id=?1 AND discord_id=?2",
-            params![guild, id],
-            |r| r.get(0),
-        )
-        .optional()?
+    balances::player_balance(connection, id, guild)?
         .ok_or_else(|| invalid("Player has no wallet in this guild"))
 }
 fn market(connection: &Connection, guild: i64, id: i64) -> Result<Option<DeadlockMarket>> {

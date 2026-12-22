@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::blocking::blocking;
+use crate::replies::followup;
 use async_trait::async_trait;
 use cama_app::survey_commands as policy;
 use cama_db::survey as db;
@@ -1013,10 +1014,7 @@ impl SurveyInteractionHandler {
                 "Admin only. You need Administrator or Manage Server permissions.".to_owned(),
             );
         }
-        responder
-            .defer_thinking(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer_thinking(true).await?;
         let (command, leaf) = leaf_command(&options)?;
         match command.as_str() {
             "create" => self.command_create(guild_id, leaf, responder).await,
@@ -1057,7 +1055,7 @@ impl SurveyInteractionHandler {
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Created survey **#{} — {}**. Add questions before sending it.",
                 survey.survey_id,
@@ -1085,7 +1083,7 @@ impl SurveyInteractionHandler {
         .await?;
         if surveys.is_empty() {
             return followup(
-                responder.as_ref(),
+                &responder,
                 InteractionResponse::message("No surveys found.")
                     .ephemeral()
                     .without_mentions(),
@@ -1104,7 +1102,7 @@ impl SurveyInteractionHandler {
             embed = embed.footer(format!("Showing 20 of {} surveys", surveys.len()));
         }
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message("")
                 .embed(embed)
                 .ephemeral()
@@ -1123,7 +1121,7 @@ impl SurveyInteractionHandler {
             let page = pages
                 .first()
                 .ok_or_else(|| "survey report has no pages".to_owned())?;
-            return followup(responder.as_ref(), page_response(page)).await;
+            return followup(&responder, page_response(page)).await;
         }
         let pager = self
             .state
@@ -1132,9 +1130,9 @@ impl SurveyInteractionHandler {
             let pager = pager.lock().await;
             pager_response(&pager, false)?
         };
-        if let Err(error) = followup(responder.as_ref(), response).await {
+        if let Err(error) = responder.followup(response).await {
             self.state.discard_pager(&pager).await;
-            return Err(error);
+            return Err(error.into());
         }
         self.state.arm_initial_pager_timeout(&pager).await;
         Ok(())
@@ -1182,7 +1180,7 @@ impl SurveyInteractionHandler {
             return Err("Survey not found in this server".to_owned());
         }
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!("✅ Deleted survey **#{survey_id}**."))
                 .ephemeral()
                 .without_mentions(),
@@ -1206,7 +1204,7 @@ impl SurveyInteractionHandler {
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Added question **{}** (ID `{}`).",
                 question.position, question.question_id
@@ -1246,7 +1244,7 @@ impl SurveyInteractionHandler {
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!("✅ Updated question **{}**.", question.position))
                 .ephemeral()
                 .without_mentions(),
@@ -1271,7 +1269,7 @@ impl SurveyInteractionHandler {
             return Err("Survey question not found".to_owned());
         }
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message("✅ Removed and resequenced the draft question.")
                 .ephemeral()
                 .without_mentions(),
@@ -1299,7 +1297,7 @@ impl SurveyInteractionHandler {
             .find(|question| question.question_id == question_id)
             .ok_or_else(|| "Survey question not found".to_owned())?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Moved question `{question_id}` to position **{}**.",
                 moved.position
@@ -1392,8 +1390,7 @@ impl SurveyInteractionHandler {
         })
         .await?;
         self.state.start_dispatch(Some((guild_id, survey_id)));
-        followup(
-            responder.as_ref(),
+        followup(&responder,
             InteractionResponse::message(format!(
                 "✅ Survey **#{survey_id}** opened for **{count}** recipients. Delivering by DM — check `/survey results` for delivery progress."
             ))
@@ -1422,7 +1419,7 @@ impl SurveyInteractionHandler {
         })
         .await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "Retry requested for **{queued}** failed deliveries. Delivered now: **{}/{}**.",
                 results.delivered_count, results.recipient_count
@@ -1476,7 +1473,7 @@ impl SurveyInteractionHandler {
         drop(_delivery);
         self.state.reconcile_response_messages(scope).await?;
         followup(
-            responder.as_ref(),
+            &responder,
             InteractionResponse::message(format!(
                 "✅ Closed survey **#{} — {}**.",
                 survey.survey_id,
@@ -1528,7 +1525,7 @@ impl SurveyInteractionHandler {
                     }],
                 })
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         let repository = self.state.repository.clone();
         let session = blocking("load survey interaction session", move || {
@@ -1539,10 +1536,7 @@ impl SurveyInteractionHandler {
         if session.recipient.discord_id != discord_id {
             return Err("This survey response isn't yours.".to_owned());
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let response_lock = self.state.response_lock(action.survey_id, discord_id);
         let _response = response_lock.lock().await;
         let next = match action.kind {
@@ -1647,10 +1641,7 @@ impl SurveyInteractionHandler {
             .get(TEXT_MODAL_FIELD)
             .cloned()
             .ok_or_else(|| "Text answer cannot be empty".to_owned())?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let response_lock = self.state.response_lock(action.survey_id, discord_id);
         let _response = response_lock.lock().await;
         let repository = self.state.repository.clone();
@@ -1689,14 +1680,14 @@ impl SurveyInteractionHandler {
             return responder
                 .update(stale_pager_response(&page))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         };
         let mut pager = pager_handle.lock().await;
         if pager.retired {
             return responder
                 .update(stale_pager_response(&page))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if pager.owner_id != user_id {
             drop(pager);
@@ -2440,16 +2431,6 @@ async fn respond_error(responder: &dyn InteractionResponder, message: &str) {
     if let Err(error) = result {
         warn!(%error, "survey error response could not be delivered");
     }
-}
-
-async fn followup(
-    responder: &dyn InteractionResponder,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .followup(response)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::{followup, followup_ephemeral, respond};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::pet::SeededPetRandom;
@@ -733,17 +734,11 @@ impl PetInteractionHandler {
             return Err("invalid pet autocomplete payload".to_owned());
         };
         if name != "pet" || !matches!(focused_option.as_str(), "wear" | "pet") {
-            return responder
-                .autocomplete(Vec::new())
-                .await
-                .map_err(|error| error.to_string());
+            return responder.autocomplete(Vec::new()).await.map_err(Into::into);
         }
         let user_id = signed_id(user_id, "user")?;
         let Some(guild_id) = guild_id else {
-            return responder
-                .autocomplete(Vec::new())
-                .await
-                .map_err(|error| error.to_string());
+            return responder.autocomplete(Vec::new()).await.map_err(Into::into);
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let subcommand = command_path(&options).map(|(name, _)| name.to_owned()).ok();
@@ -801,10 +796,7 @@ impl PetInteractionHandler {
                     .collect::<Vec<_>>())
             })
             .await?;
-        responder
-            .autocomplete(choices)
-            .await
-            .map_err(|error| error.to_string())
+        responder.autocomplete(choices).await.map_err(Into::into)
     }
 
     async fn handle_component(
@@ -961,10 +953,7 @@ impl PetInteractionHandler {
         let egg = optional_string(options, "egg")
             .map(str::to_owned)
             .unwrap_or_else(|| "standard".to_owned());
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let display_name = self.render_player_name(user_id, guild_id).await;
         let flavor = Arc::clone(&self.state.flavor);
         let result = self
@@ -982,10 +971,11 @@ impl PetInteractionHandler {
             Err(error) => return followup_error(&responder, error).await,
         };
         let attachment = self.render_egg(outcome.pet.pet_id).await?;
-        responder
-            .followup(response_embed(embed, Some(attachment), Vec::new(), false))
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            response_embed(embed, Some(attachment), Vec::new(), false),
+        )
+        .await
     }
 
     async fn command_status(
@@ -999,10 +989,7 @@ impl PetInteractionHandler {
         let target =
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
         let public = optional_bool(options, "public").unwrap_or(false);
-        responder
-            .defer(!public)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(!public).await?;
         let target_name = self.render_player_name(target.0, guild_id).await;
         let built = self
             .build_status(target.0, guild_id, &target_name, target.0 == user_id)
@@ -1013,10 +1000,7 @@ impl PetInteractionHandler {
             None
         };
         let response = status_response(built, token.as_deref(), public);
-        let receipt = responder
-            .followup_with_receipt(response.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response.clone()).await?;
         if let Some(token) = token {
             let mut views = self
                 .state
@@ -1047,22 +1031,15 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let entries = self
             .run_service(move |service| service.keepsake_album(user_id, guild_id))
             .await?;
-        responder
-            .followup(response_embed(
-                build_album_embed(&entries),
-                None,
-                Vec::new(),
-                true,
-            ))
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            response_embed(build_album_embed(&entries), None, Vec::new(), true),
+        )
+        .await
     }
 
     async fn command_diary(
@@ -1072,25 +1049,23 @@ impl PetInteractionHandler {
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let page = optional_integer(options, "page").unwrap_or(1);
         let mut entries = self
             .run_service(move |service| service.keepsake_diary(user_id, guild_id, page))
             .await?;
         let has_more = entries.len() > DIARY_PAGE_SIZE as usize;
         entries.truncate(DIARY_PAGE_SIZE as usize);
-        responder
-            .followup(response_embed(
+        followup(
+            &responder,
+            response_embed(
                 build_diary_embed(&entries, page, has_more),
                 None,
                 Vec::new(),
                 true,
-            ))
-            .await
-            .map_err(|error| error.to_string())
+            ),
+        )
+        .await
     }
 
     async fn command_stable(
@@ -1099,10 +1074,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| Ok(service.stable(user_id, Some(guild_id))?))
             .await;
@@ -1139,10 +1111,7 @@ impl PetInteractionHandler {
                 entries
             )
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_activate(
@@ -1155,10 +1124,7 @@ impl PetInteractionHandler {
         let pet_id = required_string(options, "pet")?
             .parse::<i64>()
             .map_err(|_| "invalid pet selection".to_owned())?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| Ok(service.activate(user_id, Some(guild_id), pet_id)?))
             .await;
@@ -1166,16 +1132,14 @@ impl PetInteractionHandler {
             Ok(outcome) => outcome,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "🏡 **{}** settles into the stable. **{}** is now active! (-{} {JOPACOIN_EMOTE})",
-                    outcome.previous_pet.name, outcome.active_pet.name, outcome.cost
-                ))
-                .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(
+            &responder,
+            format!(
+                "🏡 **{}** settles into the stable. **{}** is now active! (-{} {JOPACOIN_EMOTE})",
+                outcome.previous_pet.name, outcome.active_pet.name, outcome.cost
+            ),
+        )
+        .await
     }
 
     async fn command_upgrade(
@@ -1188,10 +1152,7 @@ impl PetInteractionHandler {
         let pet_id = required_string(options, "pet")?
             .parse::<i64>()
             .map_err(|_| "invalid pet selection".to_owned())?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| Ok(service.upgrade(user_id, Some(guild_id), pet_id)?))
             .await;
@@ -1199,16 +1160,14 @@ impl PetInteractionHandler {
             Ok(pet) => pet,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(
-                InteractionResponse::message(format!(
-                    "✨ **{}** is now a gilded egg! (-{GILDED_EGG_PREMIUM} {JOPACOIN_EMOTE})",
-                    pet.name
-                ))
-                .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(
+            &responder,
+            format!(
+                "✨ **{}** is now a gilded egg! (-{GILDED_EGG_PREMIUM} {JOPACOIN_EMOTE})",
+                pet.name
+            ),
+        )
+        .await
     }
 
     async fn command_train(
@@ -1217,10 +1176,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let display_name = self.render_player_name(user_id, guild_id).await;
         let response = self
             .run_brawl(move |commands| {
@@ -1232,10 +1188,7 @@ impl PetInteractionHandler {
                 Ok(outbound_response(message, true))
             })
             .await?;
-        responder
-            .followup(response)
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response).await
     }
 
     async fn command_feed(
@@ -1246,10 +1199,7 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let item = required_string(options, "item")?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let flavor = Arc::clone(&self.state.flavor);
         let result = self
             .run_service(move |service| {
@@ -1273,10 +1223,7 @@ impl PetInteractionHandler {
             .reminders
             .rearm(user_id, guild_id, ReminderKind::Pet)
             .await;
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_shop(
@@ -1285,10 +1232,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| {
                 let status = service
@@ -1306,10 +1250,7 @@ impl PetInteractionHandler {
                 ))
             })
             .await?;
-        responder
-            .followup(response_embed(result, None, Vec::new(), true))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response_embed(result, None, Vec::new(), true)).await
     }
 
     async fn command_buy(
@@ -1321,10 +1262,7 @@ impl PetInteractionHandler {
     ) -> Result<(), String> {
         let item = required_string(options, "item")?;
         let qty = optional_integer(options, "qty").unwrap_or(1);
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| {
                 let outcome = service.buy(user_id, Some(guild_id), &item, qty)?;
@@ -1335,10 +1273,7 @@ impl PetInteractionHandler {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_rename(
@@ -1349,10 +1284,7 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let name = required_string(options, "name")?;
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| {
                 let pet = service.rename(user_id, Some(guild_id), &name)?;
@@ -1366,10 +1298,7 @@ impl PetInteractionHandler {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_trinket(
@@ -1380,10 +1309,7 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let wear = optional_string(options, "wear").map(str::to_owned);
-        responder
-            .defer(true)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(true).await?;
         let result = self
             .run_service(move |service| {
                 if let Some(accessory_id) = wear {
@@ -1430,10 +1356,7 @@ impl PetInteractionHandler {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        responder
-            .followup(InteractionResponse::message(content).ephemeral())
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(&responder, content).await
     }
 
     async fn command_graveyard(
@@ -1446,10 +1369,7 @@ impl PetInteractionHandler {
     ) -> Result<(), String> {
         let target =
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let name = self.render_player_name(target.0, guild_id).await;
         let database_path = self.state.database_path.clone();
         let now = Utc::now().timestamp();
@@ -1472,10 +1392,7 @@ impl PetInteractionHandler {
             Some((&camadex, cama_domain::pet::SPECIES.len())),
             Some((&callingdex.0, callingdex.1)),
         );
-        responder
-            .followup(response_embed(embed, None, Vec::new(), false))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response_embed(embed, None, Vec::new(), false)).await
     }
 
     async fn command_aspca(
@@ -1483,10 +1400,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let database_path = self.state.database_path.clone();
         let decay = self.state.decay_per_day;
         let now = Utc::now().timestamp();
@@ -1501,10 +1415,11 @@ impl PetInteractionHandler {
         let embed = build_aspca_embed(&pets, decay, now, &|id| {
             escape_discord_text(&names.resolve(id))
         });
-        responder
-            .followup(response_embed(embed, None, Vec::new(), false).without_mentions())
-            .await
-            .map_err(|error| error.to_string())
+        followup(
+            &responder,
+            response_embed(embed, None, Vec::new(), false).without_mentions(),
+        )
+        .await
     }
 
     async fn command_leaderboard(
@@ -1512,10 +1427,7 @@ impl PetInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let now = Utc::now().timestamp();
         let decay = self.state.decay_per_day;
         let pets = self
@@ -1538,10 +1450,7 @@ impl PetInteractionHandler {
             build_leaderboard_embed_with_records(&pets, decay, now, Some(&records), &|id| {
                 escape_discord_text(&names.resolve(id))
             });
-        responder
-            .followup(response_embed(embed, None, Vec::new(), false))
-            .await
-            .map_err(|error| error.to_string())
+        followup(&responder, response_embed(embed, None, Vec::new(), false)).await
     }
 
     async fn command_brawl(
@@ -1563,21 +1472,16 @@ impl PetInteractionHandler {
         }
         // Defer before the channel check: it may fetch the thread parent from
         // Discord, and slash commands get no automatic acknowledgement.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         if !self.brawl_channel_allowed(guild_id, channel_id).await {
-            return responder
-                .followup(
-                    InteractionResponse::message(format!(
-                        "🐫 Pet brawls happen in <#{}> — take it to the arena.",
-                        self.state.pet_channel_id.unwrap_or_default()
-                    ))
-                    .ephemeral(),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            return followup_ephemeral(
+                &responder,
+                format!(
+                    "🐫 Pet brawls happen in <#{}> — take it to the arena.",
+                    self.state.pet_channel_id.unwrap_or_default()
+                ),
+            )
+            .await;
         }
         let display_name = self.render_player_name(user_id, guild_id).await;
         let mut interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
@@ -1604,10 +1508,7 @@ impl PetInteractionHandler {
             .await?;
         let Some(handle) = handle else {
             if let Some(message) = last_message(&recorder) {
-                return responder
-                    .followup(outbound_response(message, true))
-                    .await
-                    .map_err(|error| error.to_string());
+                return followup(&responder, outbound_response(message, true)).await;
             }
             return Ok(());
         };
@@ -1682,10 +1583,7 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let name = required_string(options, "name")?;
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let preview = self
             .run_service(move |service| Ok(service.sacrifice_preview(user_id, Some(guild_id))?))
             .await;
@@ -1706,10 +1604,7 @@ impl PetInteractionHandler {
             ],
             false,
         );
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.state
             .confirmations
             .lock()
@@ -1742,10 +1637,7 @@ impl PetInteractionHandler {
         // busy timeout, which can outlast Discord's three-second window, so the
         // interaction is acknowledged first -- the same order command_altar
         // uses for its preview.
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let repository = PetEatingRepository::new(&self.state.database_path);
         let preview = blocking("pet eating preview", move || {
             edible_pet(&repository, user_id, guild_id, Utc::now().timestamp())
@@ -1760,7 +1652,7 @@ impl PetInteractionHandler {
                 return responder
                     .edit_original(InteractionResponse::message(format!("❌ {error}")))
                     .await
-                    .map_err(|response_error| response_error.to_string());
+                    .map_err(Into::into);
             }
         };
         let token = self.next_token("eat");
@@ -1776,10 +1668,7 @@ impl PetInteractionHandler {
             ],
             false,
         );
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await
-            .map_err(|error| error.to_string())?;
+        let receipt = responder.followup_with_receipt(response).await?;
         self.state
             .confirmations
             .lock()
@@ -1948,12 +1837,9 @@ impl PetInteractionHandler {
                         .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
-        responder
-            .defer(false)
-            .await
-            .map_err(|error| error.to_string())?;
+        responder.defer(false).await?;
         let display_name = self.render_player_name(user_id, guild_id).await;
         let owner = state.owner_id;
         let result = self
@@ -2072,7 +1958,7 @@ impl PetInteractionHandler {
                     false,
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if decision != "confirm" {
             return respond(
@@ -2093,7 +1979,7 @@ impl PetInteractionHandler {
                         .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         self.state
             .confirmations
@@ -2218,7 +2104,7 @@ impl PetInteractionHandler {
                     false,
                 ))
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         if decision != "confirm" {
             return respond(
@@ -2239,7 +2125,7 @@ impl PetInteractionHandler {
                         .action_rows(Vec::new()),
                 )
                 .await
-                .map_err(|error| error.to_string());
+                .map_err(Into::into);
         }
         self.state
             .confirmations
@@ -2515,15 +2401,9 @@ impl PetInteractionHandler {
                 .iter()
                 .any(|event| matches!(event, DiscordEvent::Deferred { .. }));
             return if deferred {
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             } else {
-                responder
-                    .respond(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                respond(&responder, response).await
             };
         }
         Ok(())
@@ -2708,15 +2588,9 @@ impl PetInteractionHandler {
                 .iter()
                 .any(|event| matches!(event, DiscordEvent::Deferred { .. }));
             return if deferred {
-                responder
-                    .followup(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                followup(&responder, response).await
             } else {
-                responder
-                    .respond(response)
-                    .await
-                    .map_err(|error| error.to_string())
+                respond(&responder, response).await
             };
         }
         Ok(())
@@ -3291,16 +3165,6 @@ fn required_user(options: &[InteractionOption], name: &str) -> Result<(i64, Stri
     optional_user(options, name)?.ok_or_else(|| format!("missing /pet option {name}"))
 }
 
-async fn respond(
-    responder: &Arc<dyn InteractionResponder>,
-    response: InteractionResponse,
-) -> Result<(), String> {
-    responder
-        .respond(response)
-        .await
-        .map_err(|error| error.to_string())
-}
-
 async fn respond_battle_inactive(responder: &Arc<dyn InteractionResponder>) -> Result<(), String> {
     respond(
         responder,
@@ -3313,10 +3177,7 @@ async fn followup_error(
     responder: &Arc<dyn InteractionResponder>,
     error: String,
 ) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(format!("❌ {error}")).ephemeral())
-        .await
-        .map_err(|response_error| response_error.to_string())
+    followup_ephemeral(responder, format!("❌ {error}")).await
 }
 
 fn color(color: EmbedColor) -> u32 {

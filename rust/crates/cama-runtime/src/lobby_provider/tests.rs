@@ -1984,7 +1984,7 @@ async fn inferred_creator_reset_runs_cleanup_and_clears_the_existing_schema_row(
     assert_eq!(captured.deferred, [true]);
     assert!(captured.followups.iter().any(|response| {
         response.ephemeral
-            && response.allowed_mentions == InteractionAllowedMentions::Default
+            && response.allowed_mentions == InteractionAllowedMentions::None
             && response.content.to_lowercase().contains("reset")
     }));
 }

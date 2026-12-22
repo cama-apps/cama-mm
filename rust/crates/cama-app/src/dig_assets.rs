@@ -357,6 +357,15 @@ pub const LAYER_PALETTES: [LayerPalette; 8] = [
     },
 ];
 
+/// The palette of the named layer, or the first layer's for an unknown name.
+#[must_use]
+pub fn layer_palette(layer_name: &str) -> &'static LayerPalette {
+    LAYER_PALETTES
+        .iter()
+        .find(|palette| palette.name == layer_name)
+        .unwrap_or(&LAYER_PALETTES[0])
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PinnacleTheme {
     pub boss_id: &'static str,

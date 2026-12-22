@@ -108,7 +108,7 @@ fn player_balance_helpers_apply_the_exact_cas_semantics() {
     let mut db = open(&database);
     let connection = db.transaction().unwrap();
     assert_eq!(
-        player_balance(&connection, USER, GUILD).expect("balance"),
+        balances::player_balance(&connection, USER, GUILD).expect("balance"),
         Some(100)
     );
     assert_eq!(
@@ -124,7 +124,7 @@ fn player_balance_helpers_apply_the_exact_cas_semantics() {
         1
     );
     assert_eq!(
-        player_balance(&connection, USER, GUILD).expect("balance"),
+        balances::player_balance(&connection, USER, GUILD).expect("balance"),
         Some(50)
     );
     let collected = connection

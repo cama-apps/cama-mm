@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::followup_ephemeral;
 use async_trait::async_trait;
 use cama_app::dig_bonus_events::{
     DigBonus, DigTriviaSession, GuildMember, MessageUpdate, PackageBonusPresentation,
@@ -470,10 +471,10 @@ impl DigBonusRuntime {
         let session = match self.take_session(&parsed.key, actor_id, guild_id)? {
             SessionLookup::Ready(session) => *session,
             SessionLookup::WrongOwner => {
-                return respond_ephemeral(&responder, "This isn't your Dig bonus session.").await;
+                return followup_ephemeral(&responder, "This isn't your Dig bonus session.").await;
             }
             SessionLookup::Missing | SessionLookup::WrongGuild | SessionLookup::Expired => {
-                return respond_ephemeral(&responder, "This bonus is no longer active.").await;
+                return followup_ephemeral(&responder, "This bonus is no longer active.").await;
             }
         };
         let update = match (parsed.kind, session) {
@@ -505,7 +506,7 @@ impl DigBonusRuntime {
         responder
             .update(message_update_response(update))
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     fn take_session(
@@ -585,13 +586,11 @@ impl DigBonusDispatchPort for DigBonusRuntime {
         &self,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder
-            .followup(
-                InteractionResponse::message(cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE)
-                    .ephemeral(),
-            )
-            .await
-            .map_err(|error| error.to_string())
+        followup_ephemeral(
+            &responder,
+            cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE,
+        )
+        .await
     }
 }
 
@@ -859,16 +858,6 @@ fn session_kind(session: &LiveBonusSession) -> &'static str {
         LiveBonusSession::Package { .. } => "package",
         LiveBonusSession::Trivia { .. } => "trivia",
     }
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: &str,
-) -> Result<(), String> {
-    responder
-        .followup(InteractionResponse::message(content).ephemeral())
-        .await
-        .map_err(|error| error.to_string())
 }
 
 fn message_update_response(update: MessageUpdate) -> InteractionResponse {

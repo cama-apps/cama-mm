@@ -6,7 +6,9 @@
 //! one `BEGIN IMMEDIATE`, so `linked` can never describe a partially applied
 //! setup produced by this executor.
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
+use cama_domain::digest::sha256_hex;
 use cama_domain::dota_lobby::LobbyKind;
 use std::path::Path;
 
@@ -968,14 +970,7 @@ fn apply_wager(
     let discord_id = integer(&intended, "discord_id")?;
     let before = integer(&intended, "expected_balance_before")?;
     let after = integer(&intended, "expected_balance_after")?;
-    let current = transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-              WHERE guild_id=?1 AND discord_id=?2",
-            params![identity.guild_id, discord_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
+    let current = balances::player_balance(transaction, discord_id, identity.guild_id)?;
     if current != Some(before) {
         return conflict(
             identity.completion_key,
@@ -1697,13 +1692,6 @@ fn ledger_sha256(rows: &[LedgerRow]) -> String {
     }
     digest
         .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()

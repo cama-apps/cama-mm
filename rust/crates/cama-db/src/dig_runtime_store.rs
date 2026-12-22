@@ -7,6 +7,7 @@
 //! `rusqlite::Transaction` dereferences to `Connection`, so the same function
 //! serves both the in-transaction (`*_in`-style) and standalone paths.
 
+use cama_db_core::balances;
 use cama_domain::pet::PetDigWorkClaim;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -187,22 +188,6 @@ impl DigRuntimeTunnel {
 // players
 // ---------------------------------------------------------------------------
 
-/// Read one player's coalesced wallet balance.
-pub fn player_balance(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-}
-
 /// Unconditional wallet debit used by the channel-admission penalty.
 pub fn debit_player_balance(
     transaction: &Transaction<'_>,
@@ -217,7 +202,7 @@ pub fn debit_player_balance(
         params![amount, discord_id, guild_id],
     )?;
     if changed == 1 && amount > 0 {
-        cama_db_core::credit_nonprofit(transaction, guild_id, amount)?;
+        balances::credit_nonprofit(transaction, guild_id, amount)?;
     }
     Ok(changed)
 }
@@ -239,7 +224,7 @@ pub fn update_player_balance_coalesce_cas(
         let collected = expected_balance.checked_sub(new_balance).ok_or(
             rusqlite::Error::IntegralValueOutOfRange(0, expected_balance),
         )?;
-        cama_db_core::credit_nonprofit(transaction, guild_id, collected)?;
+        balances::credit_nonprofit(transaction, guild_id, collected)?;
     }
     Ok(changed)
 }

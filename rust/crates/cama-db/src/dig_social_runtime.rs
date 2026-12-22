@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
 use cama_db_core::profit_deductions::{
     ProfitDeductionPolicy, ProfitDeductions, withhold_profit_deductions,
@@ -670,7 +671,7 @@ impl DigSocialRuntimeRepository {
                 .related(settlement.action_type, expected.target_key.discord_id)
                 .metadata(settlement.detail_json)
                 .set(&transaction)?;
-            cama_db_core::credit_nonprofit(
+            balances::credit_nonprofit(
                 &transaction,
                 expected.actor_key.guild_id,
                 settlement.actor_jc_cost - target_credit,
@@ -861,7 +862,7 @@ impl DigSocialRuntimeRepository {
                 .related("vendetta_reflect", settlement.target_id)
                 .metadata(settlement.reflect_detail_json)
                 .set(&transaction)?;
-            cama_db_core::credit_nonprofit(
+            balances::credit_nonprofit(
                 &transaction,
                 settlement.guild_id,
                 reflected - bonus_credited,
@@ -1193,14 +1194,7 @@ fn player_balance(
     transaction: &Transaction<'_>,
     key: DigSocialKey,
 ) -> Result<Option<i64>, rusqlite::Error> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![key.discord_id, key.guild_id],
-            |row| row.get(0),
-        )
-        .optional()
+    balances::player_balance(transaction, key.discord_id, key.guild_id)
 }
 
 #[cfg(test)]

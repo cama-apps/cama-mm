@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cama_db_core::ledger::{self, LedgerContext};
-use cama_domain::guild::normalize_guild_id;
+use cama_db_core::sql::{is_truthy, placeholders};
+use cama_domain::guild::{normalize_guild_id, unique_ids};
 use chrono::{DateTime, NaiveDateTime, Utc};
 
-use cama_db_core::increment_openskill_revision;
 use cama_db_core::profit_deductions::OwnedProfitDeductionPolicy;
+use cama_db_core::{balances, increment_openskill_revision};
 use cama_domain::clock::unix_now;
 use cama_domain::openskill::{CamaOpenSkillSystem, OPENSKILL_ALGORITHM_VERSION};
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, Player};
@@ -311,7 +312,7 @@ impl PlayerRepository {
         if discord_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut players_by_id = HashMap::with_capacity(unique_ids.len());
@@ -399,7 +400,7 @@ impl PlayerRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<(OrderedMap<i64, MatchRatingInput>, i64), CoreRepositoryError> {
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
@@ -458,7 +459,7 @@ impl PlayerRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<OrderedMap<i64, i64>, CoreRepositoryError> {
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let mut result = OrderedMap::new();
         for discord_id in &unique_ids {
             result.insert(*discord_id, 0);
@@ -492,7 +493,7 @@ impl PlayerRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<OrderedMap<i64, ReminderTimestamps>, CoreRepositoryError> {
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let mut result = OrderedMap::new();
         for discord_id in &unique_ids {
             result.insert(*discord_id, ReminderTimestamps::default());
@@ -539,7 +540,7 @@ impl PlayerRepository {
                 exclusion_counts: OrderedMap::new(),
             });
         }
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut rows_by_id = HashMap::with_capacity(unique_ids.len());
@@ -592,7 +593,7 @@ impl PlayerRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<OrderedMap<i64, f64>, CoreRepositoryError> {
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let mut result = OrderedMap::new();
         if unique_ids.is_empty() {
             return Ok(result);
@@ -653,7 +654,7 @@ impl PlayerRepository {
             .related_type("wrong_channel_penalty")
             .set(&transaction)?;
         if add_player_balance(&transaction, discord_id, guild_id, -1)? == 1 {
-            cama_db_core::credit_nonprofit(&transaction, guild_id, 1)?;
+            balances::credit_nonprofit(&transaction, guild_id, 1)?;
         }
         ledger::clear(&transaction)?;
         transaction.commit()?;
@@ -1221,8 +1222,8 @@ fn player_from_row(row: &rusqlite::Row<'_>) -> Result<Player, rusqlite::Error> {
         steam_id: row.get(15)?,
         personal_best_win_streak: row.get(16)?,
         total_bets_placed: row.get(17)?,
-        first_leverage_used: python_truthy(row.get_ref(18)?),
-        is_solo_grinder: python_truthy(row.get_ref(19)?),
+        first_leverage_used: is_truthy(row.get_ref(18)?),
+        is_solo_grinder: is_truthy(row.get_ref(19)?),
         solo_grinder_checked_at: row.get(20)?,
     })
 }
@@ -1257,30 +1258,6 @@ fn python_optional_i64(value: ValueRef<'_>) -> Option<i64> {
             .map(|value| value as i64),
         _ => None,
     }
-}
-
-fn python_truthy(value: ValueRef<'_>) -> bool {
-    match value {
-        ValueRef::Null => false,
-        ValueRef::Integer(value) => value != 0,
-        ValueRef::Real(value) => value != 0.0,
-        ValueRef::Text(value) | ValueRef::Blob(value) => !value.is_empty(),
-    }
-}
-
-fn placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn unique_i64(values: &[i64]) -> Vec<i64> {
-    let mut seen = HashSet::with_capacity(values.len());
-    values
-        .iter()
-        .copied()
-        .filter(|value| seen.insert(*value))
-        .collect()
 }
 
 fn encode_i64_array(values: &[i64]) -> String {
@@ -1800,7 +1777,7 @@ fn last_hits_at_ten_by_hero(payload: &serde_json::Value) -> BTreeMap<i64, i64> {
 /// wards are read from the live `match_participants` row rather than the
 /// archived payload: they were already written by the original enrichment,
 /// well before role derivation existed.
-fn ward_total(obs_placed: Option<i64>, sen_placed: Option<i64>) -> Option<i64> {
+pub(crate) fn ward_total(obs_placed: Option<i64>, sen_placed: Option<i64>) -> Option<i64> {
     match (obs_placed, sen_placed) {
         (None, None) => None,
         (obs, sen) => Some(obs.unwrap_or(0) + sen.unwrap_or(0)),
@@ -2285,7 +2262,7 @@ impl MatchRepository {
         }
         let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
-        let placeholders = vec!["?"; discord_ids.len()].join(",");
+        let placeholders = placeholders(discord_ids.len());
         let mut statement = connection.prepare(&format!(
             "SELECT discord_id, derived_role,
                     SUM(CASE WHEN won THEN 1 ELSE 0 END),
@@ -2784,7 +2761,7 @@ impl MatchRepository {
         match_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<OrderedMap<i64, Vec<MatchParticipant>>, CoreRepositoryError> {
-        let unique_ids = unique_i64(match_ids);
+        let unique_ids = unique_ids(match_ids.iter().copied());
         let mut result = OrderedMap::new();
         for match_id in &unique_ids {
             result.insert(*match_id, Vec::new());
@@ -2856,7 +2833,7 @@ impl MatchRepository {
                         valve_match_id: row.get(5)?,
                         lobby_type: row.get(6)?,
                         player_team: row.get(7)?,
-                        player_won: python_truthy(row.get_ref(8)?),
+                        player_won: is_truthy(row.get_ref(8)?),
                         side: row.get(9)?,
                         hero_id: row.get(10)?,
                         kills: row.get(11)?,
@@ -2927,7 +2904,7 @@ impl MatchRepository {
         guild_id: Option<i64>,
         limit: i64,
     ) -> Result<OrderedMap<i64, Vec<bool>>, CoreRepositoryError> {
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let mut result = OrderedMap::new();
         for discord_id in &unique_ids {
             result.insert(*discord_id, Vec::new());
@@ -2957,7 +2934,7 @@ impl MatchRepository {
         match_id: i64,
         limit: i64,
     ) -> Result<OrderedMap<i64, Vec<bool>>, CoreRepositoryError> {
-        let unique_ids = unique_i64(discord_ids);
+        let unique_ids = unique_ids(discord_ids.iter().copied());
         let mut result = OrderedMap::new();
         for discord_id in &unique_ids {
             result.insert(*discord_id, Vec::new());
@@ -3004,7 +2981,7 @@ impl MatchRepository {
         while let Some(row) = rows.next()? {
             let discord_id = row.get::<_, i64>(0)?;
             if let Some(outcomes) = result.get_mut(&discord_id) {
-                outcomes.push(python_truthy(row.get_ref(1)?));
+                outcomes.push(is_truthy(row.get_ref(1)?));
             }
         }
         Ok(result)
@@ -3015,7 +2992,7 @@ impl MatchRepository {
         match_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<OrderedMap<i64, TeamOpenSkillRatings>, CoreRepositoryError> {
-        let unique_ids = unique_i64(match_ids);
+        let unique_ids = unique_ids(match_ids.iter().copied());
         if unique_ids.is_empty() {
             return Ok(OrderedMap::new());
         }
@@ -3453,14 +3430,15 @@ impl MatchRepository {
             }
         }
         if let Some(expected) = core.expected_low_priority.as_ref() {
-            let participant_ids = unique_i64(
-                &core
-                    .match_record
+            let participant_ids = unique_ids(
+                core.match_record
                     .team1_ids
                     .iter()
                     .chain(&core.match_record.team2_ids)
                     .copied()
-                    .collect::<Vec<_>>(),
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .copied(),
             );
             let current = match_low_priority(
                 &transaction,
@@ -3860,7 +3838,7 @@ fn query_outcomes<P: rusqlite::Params>(
 ) -> Result<Vec<bool>, CoreRepositoryError> {
     let mut statement = connection.prepare(sql)?;
     statement
-        .query_map(parameters, |row| Ok(python_truthy(row.get_ref(0)?)))?
+        .query_map(parameters, |row| Ok(is_truthy(row.get_ref(0)?)))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
 }
@@ -4062,7 +4040,7 @@ fn progress_low_priority_wins(
     match_id: i64,
     winning_ids: &[i64],
 ) -> Result<(), rusqlite::Error> {
-    let winning_ids = unique_i64(winning_ids);
+    let winning_ids = unique_ids(winning_ids.iter().copied());
     if winning_ids.is_empty() {
         return Ok(());
     }
