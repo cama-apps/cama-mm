@@ -363,9 +363,9 @@ pub fn animate_cave_in(layer_name: &str, depth_before: i64, depth_after: i64) ->
         canvas.text_centered(&layer_label, 50, shadow, 1);
         let current =
             (depth_before as f64 + (depth_after - depth_before) as f64 * progress).round();
-        canvas.text_centered(&format!("DEPTH {current:.0}"), 118, highlight, 3);
         let darkness = (progress * 150.0) as i32;
         canvas.fill_rect(48, 88 + darkness / 6, 352, 275, COLOR_DARK_RED);
+        canvas.text_centered(&format!("DEPTH {current:.0}"), 118, highlight, 3);
         for index in 0..12 {
             let mut state = seed
                 .wrapping_add(index as u64 * 0x517c_c1b7)

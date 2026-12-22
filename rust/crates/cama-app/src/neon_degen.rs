@@ -5,11 +5,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::raster::{rasterize_text, text_width};
 use cama_db::neon_events::NeonEventRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::formatting::format_grouped;
 use cama_domain::openskill::CamaOpenSkillSystem;
+use cama_domain::pixel_font;
 use fontdue::Font;
 use gif::{Encoder, Frame, Repeat};
 
@@ -694,10 +696,8 @@ impl NeonCanvas {
     }
 
     pub(crate) fn text_left(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32) {
-        let mut cursor = x;
-        for character in text.chars() {
-            self.glyph(character, cursor, y, color, scale);
-            cursor += 6 * scale;
+        for (left, top) in pixel_font::cells(text, x, y, scale) {
+            self.fill_rect(left, top, left + scale - 1, top + scale - 1, color);
         }
     }
 
@@ -718,56 +718,12 @@ impl NeonCanvas {
             self.text_centered(text, y, color, if pixel_size >= 16.0 { 2 } else { 1 });
             return;
         };
-        let width = neon_text_width(text, pixel_size, font);
-        let ascent = font
-            .horizontal_line_metrics(pixel_size)
-            .map_or(pixel_size, |metrics| metrics.ascent);
-        let baseline = y as f32 + ascent;
-        let mut pen_x = (f32::from(self.width) - width) / 2.0;
-        let mut previous = None;
-        for character in text.chars() {
-            if let Some(previous) = previous {
-                pen_x += font
-                    .horizontal_kern(previous, character, pixel_size)
-                    .unwrap_or_default();
+        let x = (f32::from(self.width) - text_width(font, text, pixel_size)) / 2.0;
+        rasterize_text(font, text, pixel_size, (x, y), |x, y, coverage| {
+            if coverage >= 48 {
+                self.pixel(x, y, color);
             }
-            let (metrics, bitmap) = font.rasterize(character, pixel_size);
-            let origin_x = pen_x.round() as i32 + metrics.xmin;
-            let origin_y = baseline.round() as i32
-                - metrics.ymin
-                - i32::try_from(metrics.height).unwrap_or_default();
-            for glyph_y in 0..metrics.height {
-                for glyph_x in 0..metrics.width {
-                    if bitmap[glyph_y * metrics.width + glyph_x] < 48 {
-                        continue;
-                    }
-                    self.pixel(
-                        origin_x + i32::try_from(glyph_x).unwrap_or_default(),
-                        origin_y + i32::try_from(glyph_y).unwrap_or_default(),
-                        color,
-                    );
-                }
-            }
-            pen_x += metrics.advance_width;
-            previous = Some(character);
-        }
-    }
-
-    pub(crate) fn glyph(&mut self, character: char, left: i32, top: i32, color: u8, scale: i32) {
-        let rows = glyph_rows(character);
-        for (row, bits) in rows.iter().copied().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) != 0 {
-                    self.fill_rect(
-                        left + column * scale,
-                        top + row as i32 * scale,
-                        left + (column + 1) * scale - 1,
-                        top + (row as i32 + 1) * scale - 1,
-                        color,
-                    );
-                }
-            }
-        }
+        });
     }
 }
 
@@ -777,70 +733,6 @@ fn neon_font(bold: bool) -> Option<&'static Font> {
     } else {
         DejaVuFace::SansMono
     })
-}
-
-fn neon_text_width(text: &str, pixel_size: f32, font: &Font) -> f32 {
-    let mut width = 0.0_f32;
-    let mut previous = None;
-    for character in text.chars() {
-        if let Some(previous) = previous {
-            width += font
-                .horizontal_kern(previous, character, pixel_size)
-                .unwrap_or_default();
-        }
-        width += font.metrics(character, pixel_size).advance_width;
-        previous = Some(character);
-    }
-    width
-}
-
-fn glyph_rows(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0F, 0x10, 0x10, 0x10, 0x10, 0x10, 0x0F],
-        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0F, 0x10, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F],
-        'J' => [0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0E],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E],
-        '6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '/' => [0x01, 0x02, 0x04, 0x08, 0x10, 0x00, 0x00],
-        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        _ => [0; 7],
-    }
 }
 
 fn score_color(score: i64) -> u8 {

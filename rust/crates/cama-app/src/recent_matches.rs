@@ -3,20 +3,17 @@
 //! item icons.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 
 use cama_domain::hero_catalog::hero_name;
 use chrono::{TimeZone, Utc};
-use flate2::Compression;
-use flate2::write::ZlibEncoder;
-use fontdue::Font;
 use serde_json::Value;
 
 use crate::dota_icon_lookup::DotaIconLookup;
-use crate::font_assets::{DejaVuFace, dejavu_font};
 use crate::hero_lookup::{HeroImageSize, HeroLookup};
+use crate::png_codec::DecodedPng;
+use crate::raster::{Raster, Rgba, TextStyle};
 use crate::trivia_image_cache::TriviaImageCache;
-use crate::wrapped_media::{DecodedPng, decode_png};
+use crate::wrapped_media::decode_png;
 
 pub const DEFAULT_RECENT_MATCH_COUNT: usize = 10;
 pub const MAX_RECENT_MATCH_COUNT: usize = 50;
@@ -500,9 +497,7 @@ pub fn render_recent_matches_card(
     )
     .unwrap_or(240);
 
-    let mut canvas = Canvas::new(width, height, BG_CANVAS);
-    let font_regular = dejavu_font(DejaVuFace::Sans);
-    let font_bold = dejavu_font(DejaVuFace::SansBold).or(font_regular);
+    let mut canvas = Raster::new(width, height, BG_CANVAS);
 
     let card_x = margin;
     let card_w = i32::try_from(width).unwrap_or(940) - margin * 2;
@@ -514,22 +509,20 @@ pub fn render_recent_matches_card(
 
     // Top-left: Player name + subtitle
     let display_name = truncate_chars(player_label, 28);
-    canvas.draw_text(
-        font_bold,
-        21.0,
+    canvas.styled_text(
         card_x + 18,
         header_y + 14,
         &display_name,
         TEXT_PRIMARY,
+        TextStyle::bold(21.0),
     );
     let subtitle = format!("Steam32 {steam_id}  ·  Last {} Matches", summary.total);
-    canvas.draw_text(
-        font_regular,
-        13.0,
+    canvas.styled_text(
         card_x + 18,
         header_y + 42,
         &subtitle,
         TEXT_MUTED,
+        TextStyle::regular(13.0),
     );
 
     // Top-right: Overall W-L + winrate bar
@@ -544,14 +537,13 @@ pub fn render_recent_matches_card(
     } else {
         TEXT_PRIMARY
     };
-    let record_w = measure_text(font_bold, 19.0, &record_text);
-    canvas.draw_text(
-        font_bold,
-        19.0,
+    let record_w = TextStyle::bold(19.0).width(&record_text);
+    canvas.styled_text(
         card_x + card_w - 18 - record_w,
         header_y + 14,
         &record_text,
         record_color,
+        TextStyle::bold(19.0),
     );
 
     let bar_w = 190_i32;
@@ -567,7 +559,13 @@ pub fn render_recent_matches_card(
     }
 
     // Divider line inside header
-    canvas.fill_rect(card_x + 18, header_y + 66, card_w - 36, 1, BORDER_SUBTLE);
+    canvas.fill_rect(
+        card_x + 18,
+        header_y + 66,
+        card_x + card_w - 18,
+        header_y + 67,
+        BORDER_SUBTLE,
+    );
 
     // Bottom strip of header: averages + page badge
     let mut avg_line = format!(
@@ -580,13 +578,12 @@ pub fn render_recent_matches_card(
     if let Some(xpm) = summary.avg_xpm {
         avg_line.push_str(&format!("    ·    XPM {xpm:.0}"));
     }
-    canvas.draw_text(
-        font_regular,
-        13.0,
+    canvas.styled_text(
         card_x + 18,
         header_y + 77,
         &avg_line,
         TEXT_SECONDARY,
+        TextStyle::regular(13.0),
     );
 
     let page_text = if slice.is_empty() {
@@ -598,14 +595,13 @@ pub fn render_recent_matches_card(
             summary.total
         )
     };
-    let page_w = measure_text(font_regular, 12.5, &page_text);
-    canvas.draw_text(
-        font_regular,
-        12.5,
+    let page_w = TextStyle::regular(12.5).width(&page_text);
+    canvas.styled_text(
         card_x + card_w - 18 - page_w,
         header_y + 78,
         &page_text,
         TEXT_MUTED,
+        TextStyle::regular(12.5),
     );
 
     // --------------------------------------------------------- Column headers
@@ -625,7 +621,7 @@ pub fn render_recent_matches_card(
         (col_dmg, "DMG"),
         (col_items, "ITEMS"),
     ] {
-        canvas.draw_text(font_bold, 11.0, x, col_y, label, TEXT_MUTED);
+        canvas.styled_text(x, col_y, label, TEXT_MUTED, TextStyle::bold(11.0));
     }
 
     // ------------------------------------------------------------- Match rows
@@ -647,14 +643,13 @@ pub fn render_recent_matches_card(
         } else {
             canvas.fill_rounded_rect(portrait_x, portrait_y, 68, 38, 4, BG_SLOT);
             let initials = hero_initials(&m.hero_name);
-            let iw = measure_text(font_bold, 14.0, &initials);
-            canvas.draw_text(
-                font_bold,
-                14.0,
+            let iw = TextStyle::bold(14.0).width(&initials);
+            canvas.styled_text(
                 portrait_x + (68 - iw) / 2,
                 portrait_y + 11,
                 &initials,
                 TEXT_SECONDARY,
+                TextStyle::bold(14.0),
             );
         }
         canvas.stroke_rect(portrait_x, portrait_y, 68, 38, BORDER_SUBTLE);
@@ -662,12 +657,12 @@ pub fn render_recent_matches_card(
         // Hero name + Date / Duration / Side
         let text_x = portrait_x + 78;
         let h_name = truncate_chars(&m.hero_name, 19);
-        canvas.draw_text(font_bold, 14.0, text_x, y + 11, &h_name, TEXT_PRIMARY);
+        canvas.styled_text(text_x, y + 11, &h_name, TEXT_PRIMARY, TextStyle::bold(14.0));
 
         let date_str = format_utc_date(m.start_time);
         let dur_str = format_duration(m.duration_secs);
         let meta = format!("{date_str} · {dur_str} · {}", m.side_label());
-        canvas.draw_text(font_regular, 11.0, text_x, y + 32, &meta, TEXT_MUTED);
+        canvas.styled_text(text_x, y + 32, &meta, TEXT_MUTED, TextStyle::regular(11.0));
 
         // Result pill
         let (pill_label, pill_fg, pill_bg) = if m.won {
@@ -679,21 +674,32 @@ pub fn render_recent_matches_card(
         let pill_h = 24_i32;
         let pill_y = y + (row_h - pill_h) / 2;
         canvas.fill_rounded_rect(col_result, pill_y, pill_w, pill_h, 6, pill_bg);
-        let pl_w = measure_text(font_bold, 12.0, pill_label);
-        canvas.draw_text(
-            font_bold,
-            12.0,
+        let pl_w = TextStyle::bold(12.0).width(pill_label);
+        canvas.styled_text(
             col_result + (pill_w - pl_w) / 2,
             pill_y + 5,
             pill_label,
             pill_fg,
+            TextStyle::bold(12.0),
         );
 
         // K / D / A + ratio
         let kda_str = format!("{} / {} / {}", m.kills, m.deaths, m.assists);
-        canvas.draw_text(font_bold, 13.5, col_kda, y + 11, &kda_str, TEXT_PRIMARY);
+        canvas.styled_text(
+            col_kda,
+            y + 11,
+            &kda_str,
+            TEXT_PRIMARY,
+            TextStyle::bold(13.5),
+        );
         let ratio_str = format!("{:.1} KDA", m.kda_ratio());
-        canvas.draw_text(font_regular, 11.0, col_kda, y + 32, &ratio_str, TEXT_MUTED);
+        canvas.styled_text(
+            col_kda,
+            y + 32,
+            &ratio_str,
+            TEXT_MUTED,
+            TextStyle::regular(11.0),
+        );
 
         // GPM / XPM + LH
         let gpm_xpm = match (m.gpm, m.xpm) {
@@ -701,22 +707,33 @@ pub fn render_recent_matches_card(
             (Some(g), None) => format!("{g} / -"),
             _ => "-".to_owned(),
         };
-        canvas.draw_text(
-            font_regular,
-            13.0,
+        canvas.styled_text(
             col_gpm,
             y + 12,
             &gpm_xpm,
             TEXT_SECONDARY,
+            TextStyle::regular(13.0),
         );
         if let Some(lh) = m.last_hits {
             let lh_str = format!("{lh} LH");
-            canvas.draw_text(font_regular, 11.0, col_gpm, y + 32, &lh_str, TEXT_MUTED);
+            canvas.styled_text(
+                col_gpm,
+                y + 32,
+                &lh_str,
+                TEXT_MUTED,
+                TextStyle::regular(11.0),
+            );
         }
 
         // Hero Damage
         let dmg_str = m.hero_damage.map_or_else(|| "-".to_owned(), format_damage);
-        canvas.draw_text(font_regular, 13.0, col_dmg, y + 20, &dmg_str, GOLD_TEXT);
+        canvas.styled_text(
+            col_dmg,
+            y + 20,
+            &dmg_str,
+            GOLD_TEXT,
+            TextStyle::regular(13.0),
+        );
 
         // Items: 6 main slots (34x25) + neutral slot (28x28 rounded)
         let slot_w = 34_i32;
@@ -739,9 +756,8 @@ pub fn render_recent_matches_card(
         let neutral_size = 28_i32;
         let neutral_x = col_items + 6 * (slot_w + slot_gap) + 6;
         let neutral_y = y + (row_h - neutral_size) / 2;
-        canvas.fill_circle(
-            neutral_x + neutral_size / 2,
-            neutral_y + neutral_size / 2,
+        canvas.circle(
+            (neutral_x + neutral_size / 2, neutral_y + neutral_size / 2),
             neutral_size / 2,
             BG_SLOT,
         );
@@ -768,15 +784,14 @@ pub fn render_recent_matches_card(
         canvas.stroke_rounded_rect(card_x, footer_y, card_w, footer_h, 8, BORDER_SUBTLE);
 
         let prefix = format!("Top Heroes (Last {}):  ", summary.total);
-        canvas.draw_text(
-            font_bold,
-            12.5,
+        canvas.styled_text(
             card_x + 16,
             footer_y + 14,
             &prefix,
             TEXT_SECONDARY,
+            TextStyle::bold(12.5),
         );
-        let mut hx = card_x + 16 + measure_text(font_bold, 12.5, &prefix);
+        let mut hx = card_x + 16 + TextStyle::bold(12.5).width(&prefix);
         let max_x = card_x + card_w - 20;
         for (i, h) in summary.heroes.iter().take(6).enumerate() {
             let chunk = if i == 0 {
@@ -784,7 +799,7 @@ pub fn render_recent_matches_card(
             } else {
                 format!("   ·   {} {}-{}", h.hero_name, h.wins, h.losses)
             };
-            let cw = measure_text(font_regular, 12.5, &chunk);
+            let cw = TextStyle::regular(12.5).width(&chunk);
             if hx + cw > max_x {
                 break;
             }
@@ -795,7 +810,7 @@ pub fn render_recent_matches_card(
             } else {
                 TEXT_PRIMARY
             };
-            canvas.draw_text(font_regular, 12.5, hx, footer_y + 14, &chunk, color);
+            canvas.styled_text(hx, footer_y + 14, &chunk, color, TextStyle::regular(12.5));
             hx += cw;
         }
     }
@@ -849,76 +864,9 @@ fn hero_initials(name: &str) -> String {
 
 // ------------------------------------------------------------------ Rasterizer
 
-#[derive(Clone, Copy, Debug)]
-struct Rgba([u8; 4]);
-
-impl Rgba {
-    const fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self([r, g, b, 0xff])
-    }
-}
-
-struct Canvas {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-}
-
-impl Canvas {
-    fn new(width: usize, height: usize, bg: Rgba) -> Self {
-        let mut pixels = vec![0_u8; width.saturating_mul(height).saturating_mul(4)];
-        for px in pixels.chunks_exact_mut(4) {
-            px.copy_from_slice(&bg.0);
-        }
-        Self {
-            width,
-            height,
-            pixels,
-        }
-    }
-
-    fn blend_pixel(&mut self, x: i32, y: i32, color: Rgba, alpha_scale: u8) {
-        if x < 0 || y < 0 {
-            return;
-        }
-        let (ux, uy) = (x as usize, y as usize);
-        if ux >= self.width || uy >= self.height {
-            return;
-        }
-        let src_a = (u32::from(color.0[3]) * u32::from(alpha_scale)) / 255;
-        if src_a == 0 {
-            return;
-        }
-        let idx = (uy * self.width + ux) * 4;
-        if src_a == 255 {
-            self.pixels[idx] = color.0[0];
-            self.pixels[idx + 1] = color.0[1];
-            self.pixels[idx + 2] = color.0[2];
-            self.pixels[idx + 3] = 255;
-            return;
-        }
-        let inv = 255 - src_a;
-        for c in 0..3 {
-            let dst = u32::from(self.pixels[idx + c]);
-            let src = u32::from(color.0[c]);
-            self.pixels[idx + c] = ((src * src_a + dst * inv + 127) / 255) as u8;
-        }
-        self.pixels[idx + 3] = 255;
-    }
-
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgba) {
-        for py in y..(y + h) {
-            for px in x..(x + w) {
-                self.blend_pixel(px, py, color, 255);
-            }
-        }
-    }
-
+impl Raster {
     fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgba) {
-        self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h - 1, w, 1, color);
-        self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w - 1, y, 1, h, color);
+        self.outline_rect(x, y, x + w - 1, y + h - 1, color, 1);
     }
 
     fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: Rgba) {
@@ -926,7 +874,7 @@ impl Canvas {
         for dy in 0..h {
             for dx in 0..w {
                 if inside_rounded_rect(dx, dy, w, h, r) {
-                    self.blend_pixel(x + dx, y + dy, color, 255);
+                    self.set_pixel(x + dx, y + dy, color);
                 }
             }
         }
@@ -943,18 +891,7 @@ impl Canvas {
                     && dy < h - 1
                     && inside_rounded_rect(dx - 1, dy - 1, w - 2, h - 2, (r - 1).max(0));
                 if inside_outer && !inside_inner {
-                    self.blend_pixel(x + dx, y + dy, color, 255);
-                }
-            }
-        }
-    }
-
-    fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, color: Rgba) {
-        let r2 = radius * radius;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                if dx * dx + dy * dy <= r2 {
-                    self.blend_pixel(cx + dx, cy + dy, color, 255);
+                    self.set_pixel(x + dx, y + dy, color);
                 }
             }
         }
@@ -968,7 +905,7 @@ impl Canvas {
             for dx in -radius..=radius {
                 let d2 = dx * dx + dy * dy;
                 if d2 <= outer2 && d2 >= inner2 {
-                    self.blend_pixel(cx + dx, cy + dy, color, 255);
+                    self.set_pixel(cx + dx, cy + dy, color);
                 }
             }
         }
@@ -984,7 +921,7 @@ impl Canvas {
                     image.pixels[idx + 2],
                     image.pixels[idx + 3],
                 ]);
-                self.blend_pixel(dst_x + sx as i32, dst_y + sy as i32, px, 255);
+                self.set_pixel(dst_x + sx as i32, dst_y + sy as i32, px);
             }
         }
     }
@@ -1008,73 +945,9 @@ impl Canvas {
                     image.pixels[idx + 2],
                     image.pixels[idx + 3],
                 ]);
-                self.blend_pixel(dst_x + sx as i32, dst_y + sy as i32, px, 255);
+                self.set_pixel(dst_x + sx as i32, dst_y + sy as i32, px);
             }
         }
-    }
-
-    fn draw_text(
-        &mut self,
-        font: Option<&Font>,
-        px_size: f32,
-        x: i32,
-        y: i32,
-        text: &str,
-        color: Rgba,
-    ) {
-        let Some(font) = font else {
-            return;
-        };
-        let ascent = font
-            .horizontal_line_metrics(px_size)
-            .map_or(px_size * 0.8, |m| m.ascent);
-        let baseline = y as f32 + ascent;
-        let mut cursor = x as f32;
-        let mut prev: Option<char> = None;
-        for ch in text.chars() {
-            if let Some(p) = prev
-                && let Some(kern) = font.horizontal_kern(p, ch, px_size)
-            {
-                cursor += kern;
-            }
-            let (metrics, bitmap) = font.rasterize(ch, px_size);
-            let gx = (cursor + metrics.xmin as f32).round() as i32;
-            let gy = (baseline - metrics.height as f32 - metrics.ymin as f32).round() as i32;
-            for by in 0..metrics.height {
-                for bx in 0..metrics.width {
-                    let coverage = bitmap[by * metrics.width + bx];
-                    if coverage > 0 {
-                        self.blend_pixel(gx + bx as i32, gy + by as i32, color, coverage);
-                    }
-                }
-            }
-            cursor += metrics.advance_width;
-            prev = Some(ch);
-        }
-    }
-
-    fn encode_png(&self) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((self.width * 4 + 1) * self.height);
-        for row in 0..self.height {
-            raw.push(0); // filter type None
-            let start = row * self.width * 4;
-            raw.extend_from_slice(&self.pixels[start..start + self.width * 4]);
-        }
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        let _ = encoder.write_all(&raw);
-        let compressed = encoder.finish().unwrap_or_default();
-
-        let mut png = Vec::with_capacity(compressed.len() + 64);
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&(self.width as u32).to_be_bytes());
-        ihdr.extend_from_slice(&(self.height as u32).to_be_bytes());
-        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
-        write_png_chunk(&mut png, b"IHDR", &ihdr);
-        write_png_chunk(&mut png, b"IDAT", &compressed);
-        write_png_chunk(&mut png, b"IEND", &[]);
-        png
     }
 }
 
@@ -1097,24 +970,6 @@ fn inside_rounded_rect(dx: i32, dy: i32, w: i32, h: i32, r: i32) -> bool {
         0
     };
     rx * rx + ry * ry <= r * r
-}
-
-fn measure_text(font: Option<&Font>, px_size: f32, text: &str) -> i32 {
-    let Some(font) = font else {
-        return 0;
-    };
-    let mut width = 0.0_f32;
-    let mut prev: Option<char> = None;
-    for ch in text.chars() {
-        if let Some(p) = prev
-            && let Some(kern) = font.horizontal_kern(p, ch, px_size)
-        {
-            width += kern;
-        }
-        width += font.metrics(ch, px_size).advance_width;
-        prev = Some(ch);
-    }
-    width.ceil() as i32
 }
 
 fn resample_png(image: &DecodedPng, width: usize, height: usize) -> DecodedPng {
@@ -1167,24 +1022,6 @@ fn resample_png(image: &DecodedPng, width: usize, height: usize) -> DecodedPng {
         height,
         pixels,
     }
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc = 0xffff_ffff_u32;
-    for &byte in kind.iter().chain(data.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if crc & 1 == 1 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
 #[cfg(test)]
@@ -1301,7 +1138,7 @@ mod tests {
         let matches = vec![sample_match(101, 101, true), sample_match(102, 45, false)];
         let summary = RecentMatchesSummary::from_matches(&matches);
         let icon =
-            || decode_png(&Canvas::new(4, 4, GREEN_ACCENT).encode_png()).expect("a small icon");
+            || decode_png(&Raster::new(4, 4, GREEN_ACCENT).encode_png()).expect("a small icon");
         let assets = RecentMatchAssets {
             heroes: BTreeMap::from([(101, icon())]),
             items: BTreeMap::from([(96, icon()), (1873, icon())]),

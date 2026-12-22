@@ -1371,7 +1371,7 @@ fn recording_image_server(
     let base = format!("http://{}", listener.local_addr().expect("server address"));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
-    let body = cama_app::png_encoder::encode_rgba_png(1, 1, &[255, 0, 0, 255]);
+    let body = cama_app::png_codec::encode_rgba_png(1, 1, &[255, 0, 0, 255]);
     let handle = std::thread::spawn(move || {
         for _ in 0..count {
             let (mut stream, _) = listener.accept().expect("accept image request");

@@ -1,7 +1,7 @@
 //! Discord-neutral Hero Grid source selection, command policy, and PNG renderer.
 //!
 //! The renderer intentionally has no image dependency.  It rasterizes an RGBA
-//! image and emits it through the shared [`crate::png_encoder`].  Tests pin the
+//! image and emits it through the shared [`crate::png_codec`].  Tests pin the
 //! layout and policy without starting a Discord client.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +13,7 @@ use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
 
 use crate::hero_lookup::hero_short_name;
+use crate::raster::{Raster, Rgba};
 
 pub const NO_LOBBY_SOURCE_MESSAGE: &str = "No active lobby, pending match, draft, or recent match found. Use `source: All Players` to show all players.";
 pub const NO_ENRICHED_PLAYERS_MESSAGE: &str = "No players with enriched match data found.";
@@ -30,7 +31,7 @@ const GRID_MIN_CIRCLE_RADIUS: i32 = 4;
 const GRID_MAX_CIRCLE_RADIUS: i32 = 18;
 const GRID_LABEL_REPEAT_INTERVAL: usize = 10;
 const GRID_MAX_WIDTH: usize = 3_900;
-const MAX_RASTER_BYTES: usize = 512 * 1024 * 1024;
+const MAX_RASTER_PIXELS: usize = 128 * 1024 * 1024;
 
 const DISCORD_BG: Rgba = Rgba::rgb(0x36, 0x39, 0x3f);
 const DISCORD_DARKER: Rgba = Rgba::rgb(0x2f, 0x31, 0x36);
@@ -131,15 +132,6 @@ fn resolve_players(
         (None, HeroGridSource::Lobby) => Some(ResolvedPlayers::default()),
         (resolved, _) => resolved,
     })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Rgba([u8; 4]);
-
-impl Rgba {
-    const fn rgb(red: u8, green: u8, blue: u8) -> Self {
-        Self([red, green, blue, 0xff])
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -252,170 +244,28 @@ fn compute_layout(
     })
 }
 
-#[derive(Clone, Debug)]
-struct Raster {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-}
-
 impl Raster {
-    fn new(width: usize, height: usize, color: Rgba) -> Result<Self, HeroGridRenderError> {
-        let byte_count = width
-            .checked_mul(height)
-            .and_then(|value| value.checked_mul(4))
-            .ok_or(HeroGridRenderError::DimensionOverflow)?;
-        if byte_count > MAX_RASTER_BYTES {
-            return Err(HeroGridRenderError::RasterTooLarge { width, height });
-        }
-        let mut pixels = vec![0_u8; byte_count];
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&color.0);
-        }
-        Ok(Self {
-            width,
-            height,
-            pixels,
-        })
-    }
-
-    fn set_pixel(&mut self, x: i32, y: i32, color: Rgba) {
-        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
-            return;
-        };
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let offset = (y * self.width + x) * 4;
-        self.pixels[offset..offset + 4].copy_from_slice(&color.0);
-    }
-
-    fn fill_rect(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: Rgba) {
-        let left = left.max(0) as usize;
-        let top = top.max(0) as usize;
-        let right = usize::try_from(right.max(0))
-            .unwrap_or(usize::MAX)
-            .min(self.width);
-        let bottom = usize::try_from(bottom.max(0))
-            .unwrap_or(usize::MAX)
-            .min(self.height);
-        for y in top.min(bottom)..bottom {
-            for x in left.min(right)..right {
-                let offset = (y * self.width + x) * 4;
-                self.pixels[offset..offset + 4].copy_from_slice(&color.0);
-            }
-        }
-    }
-
     fn horizontal_line(&mut self, left: i32, right: i32, y: i32, color: Rgba) {
-        for x in left.min(right)..=left.max(right) {
-            self.set_pixel(x, y, color);
-        }
+        self.line((left, y), (right, y), color, 1);
     }
 
     fn vertical_line(&mut self, x: i32, top: i32, bottom: i32, color: Rgba, width: i32) {
-        for offset in 0..width.max(1) {
-            for y in top.min(bottom)..=top.max(bottom) {
-                self.set_pixel(x + offset, y, color);
-            }
-        }
-    }
-
-    fn circle(&mut self, center_x: i32, center_y: i32, radius: i32, color: Rgba) {
-        let radius_squared = radius * radius;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                if dx * dx + dy * dy <= radius_squared {
-                    self.set_pixel(center_x + dx, center_y + dy, color);
-                }
-            }
-        }
-    }
-
-    fn draw_glyph(&mut self, x: i32, y: i32, character: char, color: Rgba, scale: i32) {
-        let glyph = glyph(character);
-        for (row, bits) in glyph.into_iter().enumerate() {
-            for column in 0..5_u8 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let pixel_x = x + i32::from(column) * scale;
-                let pixel_y = y + i32::try_from(row).unwrap_or(0) * scale;
-                self.fill_rect(pixel_x, pixel_y, pixel_x + scale, pixel_y + scale, color);
-            }
-        }
-    }
-
-    fn draw_text(&mut self, x: i32, y: i32, text: &str, color: Rgba, scale: i32) {
-        let mut cursor_x = x;
-        for character in text.chars() {
-            self.draw_glyph(cursor_x, y, character, color, scale);
-            cursor_x += 6 * scale;
+        for x in x..x + width {
+            self.line((x, top), (x, bottom), color, 1);
         }
     }
 
     fn draw_vertical_text(&mut self, center_x: i32, bottom: i32, text: &str, color: Rgba) {
-        let characters = text.chars().collect::<Vec<_>>();
-        let height = i32::try_from(characters.len().saturating_mul(8)).unwrap_or(i32::MAX);
-        let mut y = bottom - height - 2;
-        for character in characters {
-            self.draw_glyph(center_x - 2, y, character, color, 1);
-            y += 8;
+        let height = text.chars().count() as i32 * 8;
+        for (y, character) in (bottom - height - 2..).step_by(8).zip(text.chars()) {
+            self.bitmap_text(
+                center_x - 2,
+                y,
+                character.encode_utf8(&mut [0; 4]),
+                color,
+                1,
+            );
         }
-    }
-}
-
-fn glyph(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [14, 17, 17, 31, 17, 17, 17],
-        'B' => [30, 17, 17, 30, 17, 17, 30],
-        'C' => [14, 17, 16, 16, 16, 17, 14],
-        'D' => [30, 17, 17, 17, 17, 17, 30],
-        'E' => [31, 16, 16, 30, 16, 16, 31],
-        'F' => [31, 16, 16, 30, 16, 16, 16],
-        'G' => [14, 17, 16, 23, 17, 17, 15],
-        'H' => [17, 17, 17, 31, 17, 17, 17],
-        'I' => [31, 4, 4, 4, 4, 4, 31],
-        'J' => [7, 2, 2, 2, 18, 18, 12],
-        'K' => [17, 18, 20, 24, 20, 18, 17],
-        'L' => [16, 16, 16, 16, 16, 16, 31],
-        'M' => [17, 27, 21, 21, 17, 17, 17],
-        'N' => [17, 25, 21, 19, 17, 17, 17],
-        'O' => [14, 17, 17, 17, 17, 17, 14],
-        'P' => [30, 17, 17, 30, 16, 16, 16],
-        'Q' => [14, 17, 17, 17, 21, 18, 13],
-        'R' => [30, 17, 17, 30, 20, 18, 17],
-        'S' => [15, 16, 16, 14, 1, 1, 30],
-        'T' => [31, 4, 4, 4, 4, 4, 4],
-        'U' => [17, 17, 17, 17, 17, 17, 14],
-        'V' => [17, 17, 17, 17, 17, 10, 4],
-        'W' => [17, 17, 17, 21, 21, 21, 10],
-        'X' => [17, 17, 10, 4, 10, 17, 17],
-        'Y' => [17, 17, 10, 4, 4, 4, 4],
-        'Z' => [31, 1, 2, 4, 8, 16, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14],
-        '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31],
-        '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2],
-        '5' => [31, 16, 16, 30, 1, 1, 30],
-        '6' => [14, 16, 16, 30, 17, 17, 14],
-        '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14],
-        '9' => [14, 17, 17, 15, 1, 1, 14],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
-        '.' => [0, 0, 0, 0, 0, 12, 12],
-        ':' => [0, 12, 12, 0, 12, 12, 0],
-        '=' => [0, 0, 31, 0, 31, 0, 0],
-        '<' => [2, 4, 8, 16, 8, 4, 2],
-        '>' => [8, 4, 2, 1, 2, 4, 8],
-        '%' => [25, 25, 2, 4, 8, 19, 19],
-        '|' => [4, 4, 4, 4, 4, 4, 4],
-        '/' => [1, 2, 2, 4, 8, 8, 16],
-        '(' => [2, 4, 8, 8, 8, 4, 2],
-        ')' => [8, 4, 2, 2, 2, 4, 8],
-        ' ' => [0; 7],
-        _ => [14, 17, 1, 2, 4, 0, 4],
     }
 }
 
@@ -445,9 +295,9 @@ fn win_rate_color(games: i64, wins: i64) -> Rgba {
 }
 
 fn render_empty(message: &str) -> Result<Cursor<Vec<u8>>, HeroGridRenderError> {
-    let mut raster = Raster::new(450, 100, DISCORD_BG)?;
-    raster.draw_text(20, 40, message, DISCORD_GREY, 1);
-    Ok(Cursor::new(encode_png(&raster)))
+    let mut raster = Raster::new(450, 100, DISCORD_BG);
+    raster.bitmap_text(20, 40, message, DISCORD_GREY, 1);
+    Ok(Cursor::new(raster.encode_png()))
 }
 
 /// Render a deterministic, seekable RGBA PNG using Python's tested geometry.
@@ -529,7 +379,13 @@ pub fn draw_hero_grid(
         .map(|aggregate| aggregate.hero_id)
         .collect::<Vec<_>>();
     let layout = compute_layout(&player_ids, &raw_hero_ids)?;
-    let mut raster = Raster::new(layout.width, layout.height, DISCORD_BG)?;
+    if layout.width.saturating_mul(layout.height) > MAX_RASTER_PIXELS {
+        return Err(HeroGridRenderError::RasterTooLarge {
+            width: layout.width,
+            height: layout.height,
+        });
+    }
+    let mut raster = Raster::new(layout.width, layout.height, DISCORD_BG);
 
     let data = pivot.into_iter().collect::<BTreeMap<_, _>>();
     let names = player_names
@@ -548,7 +404,7 @@ pub fn draw_hero_grid(
         .unwrap_or(1)
         .max(1);
 
-    raster.draw_text(
+    raster.bitmap_text(
         i32::try_from(GRID_PADDING).unwrap_or(0),
         i32::try_from(GRID_PADDING).unwrap_or(0),
         title,
@@ -575,7 +431,7 @@ pub fn draw_hero_grid(
                 .copied()
                 .and_then(readable_player_name)
                 .unwrap_or(UNKNOWN_PLAYER);
-            raster.draw_text(
+            raster.bitmap_text(
                 i32::try_from(left).unwrap_or(i32::MAX),
                 i32::try_from(row_y + 18).unwrap_or(i32::MAX),
                 &truncate_player_name(name),
@@ -656,15 +512,17 @@ pub fn draw_hero_grid(
             let center_x = layout.hero_column_x(hero_index) + GRID_CELL_SIZE / 2;
             let center_y = layout.player_row_y(player_index) + GRID_CELL_SIZE / 2;
             raster.circle(
-                i32::try_from(center_x).unwrap_or(i32::MAX),
-                i32::try_from(center_y).unwrap_or(i32::MAX),
+                (
+                    i32::try_from(center_x).unwrap_or(i32::MAX),
+                    i32::try_from(center_y).unwrap_or(i32::MAX),
+                ),
                 radius,
                 win_rate_color(games, wins),
             );
             if radius >= 10 {
                 let count = games.to_string();
                 let width = i32::try_from(count.chars().count().saturating_mul(6)).unwrap_or(0);
-                raster.draw_text(
+                raster.bitmap_text(
                     i32::try_from(center_x).unwrap_or(i32::MAX) - width / 2,
                     i32::try_from(center_y).unwrap_or(i32::MAX) - 3,
                     &count,
@@ -703,14 +561,14 @@ pub fn draw_hero_grid(
     }
 
     let legend_y = grid_bottom + 25;
-    raster.draw_text(
+    raster.bitmap_text(
         i32::try_from(GRID_PADDING).unwrap_or(0),
         i32::try_from(legend_y).unwrap_or(i32::MAX),
         "Size = games:  few   some   many",
         DISCORD_GREY,
         1,
     );
-    raster.draw_text(
+    raster.bitmap_text(
         i32::try_from(GRID_PADDING).unwrap_or(0),
         i32::try_from(legend_y + 45).unwrap_or(i32::MAX),
         "Color = WR:",
@@ -727,18 +585,16 @@ pub fn draw_hero_grid(
     .enumerate()
     {
         raster.circle(
-            i32::try_from(GRID_PADDING + 90 + index * 58).unwrap_or(i32::MAX),
-            i32::try_from(legend_y + 52).unwrap_or(i32::MAX),
+            (
+                i32::try_from(GRID_PADDING + 90 + index * 58).unwrap_or(i32::MAX),
+                i32::try_from(legend_y + 52).unwrap_or(i32::MAX),
+            ),
             6,
             color,
         );
     }
 
-    Ok(Cursor::new(encode_png(&raster)))
-}
-
-fn encode_png(raster: &Raster) -> Vec<u8> {
-    crate::png_encoder::encode_rgba_png(raster.width, raster.height, &raster.pixels)
+    Ok(Cursor::new(raster.encode_png()))
 }
 
 #[derive(Clone, Debug)]
@@ -890,6 +746,7 @@ mod tests {
     use cama_db::herogrid_repository::EnrichedPlayer;
 
     use super::*;
+    use crate::png_codec::DecodedPng;
 
     const GUILD: i64 = 99;
 
@@ -941,99 +798,15 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct DecodedPng {
-        raster: Raster,
-        color_type: u8,
-    }
-
-    fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-        u32::from_be_bytes(
-            bytes[offset..offset + 4]
-                .try_into()
-                .expect("four-byte integer"),
-        )
-    }
-
-    /// Decode the exact PNG subset emitted above while checking every chunk
-    /// CRC and the zlib stream (including its Adler-32 trailer).
     fn decode_png(bytes: &[u8]) -> DecodedPng {
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-        let mut offset = 8;
-        let mut width = None;
-        let mut height = None;
-        let mut color_type = None;
-        let mut idat = Vec::new();
-        let mut saw_end = false;
-        while offset < bytes.len() {
-            let length = read_u32(bytes, offset) as usize;
-            offset += 4;
-            let kind = &bytes[offset..offset + 4];
-            offset += 4;
-            let data = &bytes[offset..offset + length];
-            offset += length;
-            let expected_crc = read_u32(bytes, offset);
-            offset += 4;
-            let mut checksum = Vec::with_capacity(4 + data.len());
-            checksum.extend_from_slice(kind);
-            checksum.extend_from_slice(data);
-            assert_eq!(
-                crate::png_encoder::crc32(&checksum),
-                expected_crc,
-                "invalid PNG chunk CRC"
-            );
-            match kind {
-                b"IHDR" => {
-                    assert_eq!(data.len(), 13);
-                    width = Some(read_u32(data, 0) as usize);
-                    height = Some(read_u32(data, 4) as usize);
-                    assert_eq!(data[8], 8);
-                    color_type = Some(data[9]);
-                    assert_eq!(&data[10..], &[0, 0, 0]);
-                }
-                b"IDAT" => idat.extend_from_slice(data),
-                b"IEND" => {
-                    assert!(data.is_empty());
-                    saw_end = true;
-                }
-                _ => panic!("unexpected PNG chunk"),
-            }
-        }
-        assert!(saw_end);
-        assert_eq!(offset, bytes.len());
-        let mut filtered = Vec::new();
-        let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
-        std::io::Read::read_to_end(&mut decoder, &mut filtered).expect("valid zlib stream");
-        assert_eq!(
-            decoder.total_in(),
-            idat.len() as u64,
-            "no trailing IDAT bytes"
-        );
-
-        let width = width.expect("IHDR width");
-        let height = height.expect("IHDR height");
-        let row_bytes = width * 4;
-        assert_eq!(filtered.len(), height * (row_bytes + 1));
-        let mut pixels = Vec::with_capacity(width * height * 4);
-        for row in filtered.chunks_exact(row_bytes + 1) {
-            assert_eq!(row[0], 0, "unexpected PNG row filter");
-            pixels.extend_from_slice(&row[1..]);
-        }
-        DecodedPng {
-            raster: Raster {
-                width,
-                height,
-                pixels,
-            },
-            color_type: color_type.expect("IHDR color type"),
-        }
+        crate::png_codec::decode_png(bytes, MAX_RASTER_PIXELS).expect("a valid PNG")
     }
 
     fn render(data: &[HeroGridStat], names: &[HeroGridPlayer], min_games: i64) -> Cursor<Vec<u8>> {
         draw_hero_grid(data, names, min_games, "Hero Grid").expect("render hero grid")
     }
 
-    fn pixel(raster: &Raster, x: usize, y: usize) -> Rgba {
+    fn pixel(raster: &DecodedPng, x: usize, y: usize) -> Rgba {
         let offset = (y * raster.width + x) * 4;
         Rgba(
             raster.pixels[offset..offset + 4]
@@ -1043,7 +816,7 @@ mod tests {
     }
 
     fn region_contains(
-        raster: &Raster,
+        raster: &DecodedPng,
         left: usize,
         top: usize,
         right: usize,
@@ -1070,21 +843,21 @@ mod tests {
         let image = render(&[], &[], 2);
         assert_eq!(image.position(), 0);
         let decoded = decode_png(image.get_ref());
-        assert_eq!((decoded.raster.width, decoded.raster.height), (450, 100));
+        assert_eq!((decoded.width, decoded.height), (450, 100));
     }
 
     #[test]
     fn test_empty_player_names_returns_image() {
         let image = render(&[stat(1, 1, 5, 3)], &[], 2);
         let decoded = decode_png(image.get_ref());
-        assert_eq!((decoded.raster.width, decoded.raster.height), (450, 100));
+        assert_eq!((decoded.width, decoded.height), (450, 100));
     }
 
     #[test]
     fn test_single_player_single_hero() {
         let image = render(&[stat(1, 1, 5, 3)], &[player(1, "TestPlayer")], 1);
         let decoded = decode_png(image.get_ref());
-        assert_eq!((decoded.raster.width, decoded.raster.height), (194, 274));
+        assert_eq!((decoded.width, decoded.height), (194, 274));
     }
 
     #[test]
@@ -1097,8 +870,7 @@ mod tests {
         ];
         let image = render(&data, &[player(1, "Alice"), player(2, "Bob")], 1);
         let decoded = decode_png(image.get_ref());
-        assert_eq!(decoded.color_type, 6, "PNG must be RGBA");
-        assert_eq!((decoded.raster.width, decoded.raster.height), (282, 318));
+        assert_eq!((decoded.width, decoded.height), (282, 318));
     }
 
     #[test]
@@ -1115,7 +887,7 @@ mod tests {
         assert_eq!(image.position(), 0);
         assert!(image.get_ref().len() > 8);
         let decoded = decode_png(image.get_ref());
-        assert!(decoded.raster.width > 0 && decoded.raster.height > 0);
+        assert!(decoded.width > 0 && decoded.height > 0);
     }
 
     #[test]
@@ -1124,7 +896,7 @@ mod tests {
         assert_eq!(image.position(), 0);
         assert!(image.get_ref().len() > 8);
         let decoded = decode_png(image.get_ref());
-        assert!(decoded.raster.width > 0 && decoded.raster.height > 0);
+        assert!(decoded.width > 0 && decoded.height > 0);
     }
 
     #[test]
@@ -1134,7 +906,7 @@ mod tests {
         assert_eq!(image.position(), 0);
         assert!(image.get_ref().len() > 8);
         let decoded = decode_png(image.get_ref());
-        assert!(decoded.raster.width > 0 && decoded.raster.height > 0);
+        assert!(decoded.width > 0 && decoded.height > 0);
     }
 
     #[test]
@@ -1143,16 +915,16 @@ mod tests {
         let names = [player(1, "TestPlayer")];
         let filtered = decode_png(render(&data, &names, 2).get_ref());
         let all = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!(filtered.raster.width, 194);
-        assert_eq!(all.raster.width, 238);
-        assert!(filtered.raster.width < all.raster.width);
+        assert_eq!(filtered.width, 194);
+        assert_eq!(all.width, 238);
+        assert!(filtered.width < all.width);
     }
 
     #[test]
     fn test_no_heroes_meet_threshold() {
         let image = render(&[stat(1, 1, 1, 0)], &[player(1, "TestPlayer")], 5);
         let decoded = decode_png(image.get_ref());
-        assert_eq!((decoded.raster.width, decoded.raster.height), (450, 100));
+        assert_eq!((decoded.width, decoded.height), (450, 100));
     }
 
     #[test]
@@ -1160,8 +932,8 @@ mod tests {
         let data = (1..=80).map(|hero| stat(1, hero, 3, 1)).collect::<Vec<_>>();
         let image = render(&data, &[player(1, "TestPlayer")], 1);
         let decoded = decode_png(image.get_ref());
-        assert_eq!(decoded.raster.width, 3_390, "60-hero cap geometry");
-        assert!(decoded.raster.width <= 4_000);
+        assert_eq!(decoded.width, 3_390, "60-hero cap geometry");
+        assert!(decoded.width <= 4_000);
     }
 
     #[test]
@@ -1185,7 +957,7 @@ mod tests {
         .enumerate()
         {
             let center_x = 135 + index * 44 + 22;
-            assert_eq!(pixel(&decoded.raster, center_x + 17, center_y), expected);
+            assert_eq!(pixel(&decoded, center_x + 17, center_y), expected);
         }
     }
 
@@ -1220,7 +992,7 @@ mod tests {
             .map(|player_id| player(player_id, &format!("Player{player_id}")))
             .collect::<Vec<_>>();
         let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!(decoded.raster.height, 1_200);
+        assert_eq!(decoded.height, 1_200);
     }
 
     #[test]
@@ -1229,11 +1001,8 @@ mod tests {
         let decoded =
             decode_png(render(&data, &[player(2, "Bob"), player(1, "Alice")], 1).get_ref());
         let center_x = 135 + 22;
-        assert_eq!(pixel(&decoded.raster, center_x + 17, 135 + 22), DISCORD_RED);
-        assert_eq!(
-            pixel(&decoded.raster, center_x + 17, 135 + 44 + 22),
-            DISCORD_GREEN
-        );
+        assert_eq!(pixel(&decoded, center_x + 17, 135 + 22), DISCORD_RED);
+        assert_eq!(pixel(&decoded, center_x + 17, 135 + 44 + 22), DISCORD_GREEN);
     }
 
     #[test]
@@ -1267,7 +1036,7 @@ mod tests {
         );
         assert_eq!(attachment.filename, "hero_grid.png");
         let decoded = decode_png(&attachment.png);
-        assert_eq!((decoded.raster.width, decoded.raster.height), (238, 318));
+        assert_eq!((decoded.width, decoded.height), (238, 318));
         let expected = draw_hero_grid(
             &[stat(100, 1, 1, 1), stat(200, 2, 1, 0)],
             // Supplied Discord names are authoritative; a miss is never the
@@ -1501,24 +1270,17 @@ mod tests {
     fn test_no_repeat_small_grid() {
         let (data, names) = dense_grid(5, 5);
         let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!((decoded.raster.width, decoded.raster.height), (370, 450));
+        assert_eq!((decoded.width, decoded.height), (370, 450));
     }
 
     #[test]
     fn test_repeat_bands_many_players() {
         let (data, names) = dense_grid(25, 5);
         let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!(decoded.raster.height, 1_510);
+        assert_eq!(decoded.height, 1_510);
+        assert!(region_contains(&decoded, 150, 575, 165, 665, DISCORD_WHITE,));
         assert!(region_contains(
-            &decoded.raster,
-            150,
-            575,
-            165,
-            665,
-            DISCORD_WHITE,
-        ));
-        assert!(region_contains(
-            &decoded.raster,
+            &decoded,
             150,
             1_105,
             165,
@@ -1531,38 +1293,24 @@ mod tests {
     fn test_repeat_cols_many_heroes() {
         let (data, names) = dense_grid(5, 25);
         let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!(decoded.raster.width, 1_490);
-        assert!(region_contains(
-            &decoded.raster,
-            575,
-            150,
-            695,
-            180,
-            DISCORD_WHITE,
-        ));
-        assert_eq!(pixel(&decoded.raster, 574, 200), SEPARATOR_COLOR);
+        assert_eq!(decoded.width, 1_490);
+        assert!(region_contains(&decoded, 575, 150, 695, 180, DISCORD_WHITE,));
+        assert_eq!(pixel(&decoded, 574, 200), SEPARATOR_COLOR);
     }
 
     #[test]
     fn test_exactly_10_no_repeat() {
         let (data, names) = dense_grid(10, 10);
         let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!((decoded.raster.width, decoded.raster.height), (590, 670));
+        assert_eq!((decoded.width, decoded.height), (590, 670));
     }
 
     #[test]
     fn test_11_players_one_repeat() {
         let (data, names) = dense_grid(11, 5);
         let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!(decoded.raster.height, 804);
-        assert!(region_contains(
-            &decoded.raster,
-            150,
-            575,
-            165,
-            665,
-            DISCORD_WHITE,
-        ));
+        assert_eq!(decoded.height, 804);
+        assert!(region_contains(&decoded, 150, 575, 165, 665, DISCORD_WHITE,));
     }
 
     #[test]
@@ -1573,7 +1321,7 @@ mod tests {
         let second = render(&data, &names, 1).into_inner();
         assert_eq!(first, second);
         let decoded = decode_png(&first);
-        assert_eq!((decoded.raster.width, decoded.raster.height), (194, 274));
+        assert_eq!((decoded.width, decoded.height), (194, 274));
     }
 
     #[test]

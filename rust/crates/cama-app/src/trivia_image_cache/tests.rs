@@ -44,7 +44,7 @@ fn png(width: usize, height: usize) -> Vec<u8> {
             pixels.extend_from_slice(&pixel);
         }
     }
-    crate::png_encoder::encode_rgba_png(width, height, &pixels)
+    crate::png_codec::encode_rgba_png(width, height, &pixels)
 }
 
 fn one_shot_image_server(body: &[u8]) -> (String, thread::JoinHandle<()>) {

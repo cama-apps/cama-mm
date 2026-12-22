@@ -8,15 +8,15 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use cama_domain::pet::{PetMood, PetStage};
 use cama_domain::pet_evolution::{PetCalling, PetInstinct};
-use flate2::read::ZlibDecoder;
+use cama_domain::pixel_font;
 use gif::{ColorOutput, DecodeOptions};
 
-use crate::png_encoder::PNG_SIGNATURE;
+use crate::png_codec::{PNG_SIGNATURE, decode_png};
 
 pub const CARD_WIDTH: usize = 512;
 pub const CARD_HEIGHT: usize = 288;
@@ -288,28 +288,9 @@ impl RasterImage {
         output
     }
 
-    fn draw_glyph(&mut self, x: i32, y: i32, character: char, color: Rgba, scale: i32) {
-        for (row, bits) in glyph(character).into_iter().enumerate() {
-            for column in 0..5_u8 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let left = x + i32::from(column) * scale;
-                let top = y + i32::try_from(row).unwrap_or_default() * scale;
-                self.fill_rect(left, top, left + scale, top + scale, color);
-            }
-        }
-    }
-
     fn text(&mut self, x: i32, y: i32, text: &str, color: Rgba, scale: i32) {
-        for (index, character) in text.chars().enumerate() {
-            self.draw_glyph(
-                x + i32::try_from(index).unwrap_or(i32::MAX) * 6 * scale,
-                y,
-                character,
-                color,
-                scale,
-            );
+        for (left, top) in pixel_font::cells(text, x, y, scale) {
+            self.fill_rect(left, top, left + scale, top + scale, color);
         }
     }
 }
@@ -1937,121 +1918,13 @@ pub struct PngInfo {
 }
 
 /// Decode a bounded, non-interlaced 8-bit PNG into the renderer's RGBA model.
-/// Authored pet overrides currently use RGB/RGBA, while palette/greyscale
-/// support keeps the adapter faithful to Pillow's accepted input surface.
 #[must_use]
 pub fn decode_png_raster(bytes: &[u8]) -> Option<RasterImage> {
-    if !bytes.starts_with(PNG_SIGNATURE) {
-        return None;
-    }
-    let mut cursor = PNG_SIGNATURE.len();
-    let mut width = 0_usize;
-    let mut height = 0_usize;
-    let mut bit_depth = 0_u8;
-    let mut color_type = 0_u8;
-    let mut interlace = 0_u8;
-    let mut compressed = Vec::new();
-    let mut palette = Vec::new();
-    let mut transparency = Vec::new();
-    while cursor.checked_add(12).is_some_and(|end| end <= bytes.len()) {
-        let length = usize::try_from(read_u32(bytes, cursor)?).ok()?;
-        let kind = bytes.get(cursor + 4..cursor + 8)?;
-        let start = cursor + 8;
-        let end = start.checked_add(length)?;
-        let data = bytes.get(start..end)?;
-        match kind {
-            b"IHDR" if data.len() == 13 => {
-                width = usize::try_from(read_u32(data, 0)?).ok()?;
-                height = usize::try_from(read_u32(data, 4)?).ok()?;
-                bit_depth = data[8];
-                color_type = data[9];
-                interlace = data[12];
-            }
-            b"PLTE" => palette.extend_from_slice(data),
-            b"tRNS" => transparency.extend_from_slice(data),
-            b"IDAT" => compressed.extend_from_slice(data),
-            b"IEND" => break,
-            _ => {}
-        }
-        cursor = end.checked_add(4)?;
-    }
-    let channels = match color_type {
-        0 | 3 => 1_usize,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return None,
-    };
-    if width == 0
-        || height == 0
-        || bit_depth != 8
-        || interlace != 0
-        || width
-            .checked_mul(height)
-            .is_none_or(|pixels| pixels > MAX_AUTHORED_PIXELS)
-    {
-        return None;
-    }
-    let row_bytes = width.checked_mul(channels)?;
-    let expected = height.checked_mul(row_bytes.checked_add(1)?)?;
-    let mut raw = Vec::with_capacity(expected);
-    ZlibDecoder::new(Cursor::new(compressed))
-        .take(u64::try_from(expected).ok()?.saturating_add(1))
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() != expected {
-        return None;
-    }
-    let mut decoded = vec![0_u8; row_bytes.checked_mul(height)?];
-    for y in 0..height {
-        let source = y * (row_bytes + 1);
-        let filter = raw[source];
-        for x in 0..row_bytes {
-            let byte = raw[source + 1 + x];
-            let left = x
-                .checked_sub(channels)
-                .map_or(0, |at| decoded[y * row_bytes + at]);
-            let up = y
-                .checked_sub(1)
-                .map_or(0, |row| decoded[row * row_bytes + x]);
-            let upper_left = match (y.checked_sub(1), x.checked_sub(channels)) {
-                (Some(row), Some(column)) => decoded[row * row_bytes + column],
-                _ => 0,
-            };
-            decoded[y * row_bytes + x] = match filter {
-                0 => byte,
-                1 => byte.wrapping_add(left),
-                2 => byte.wrapping_add(up),
-                3 => byte.wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => byte.wrapping_add(paeth_predictor(left, up, upper_left)),
-                _ => return None,
-            };
-        }
-    }
-    let mut pixels = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
-    for pixel in decoded.chunks_exact(channels) {
-        match color_type {
-            0 => pixels.extend_from_slice(&[pixel[0], pixel[0], pixel[0], u8::MAX]),
-            2 => pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], u8::MAX]),
-            3 => {
-                let index = usize::from(pixel[0]);
-                let start = index.checked_mul(3)?;
-                pixels.extend_from_slice(&[
-                    *palette.get(start)?,
-                    *palette.get(start + 1)?,
-                    *palette.get(start + 2)?,
-                    transparency.get(index).copied().unwrap_or(u8::MAX),
-                ]);
-            }
-            4 => pixels.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]),
-            6 => pixels.extend_from_slice(pixel),
-            _ => return None,
-        }
-    }
+    let image = decode_png(bytes, MAX_AUTHORED_PIXELS)?;
     Some(RasterImage {
-        width,
-        height,
-        pixels,
+        width: image.width,
+        height: image.height,
+        pixels: image.pixels,
     })
 }
 
@@ -2172,23 +2045,6 @@ fn lanczos_kernel(value: f64) -> f64 {
     (pi_value.sin() / pi_value) * ((pi_value / 3.0).sin() / (pi_value / 3.0))
 }
 
-fn paeth_predictor(left: u8, up: u8, upper_left: u8) -> u8 {
-    let left = i32::from(left);
-    let up = i32::from(up);
-    let upper_left = i32::from(upper_left);
-    let prediction = left + up - upper_left;
-    let left_distance = (prediction - left).abs();
-    let up_distance = (prediction - up).abs();
-    let diagonal_distance = (prediction - upper_left).abs();
-    if left_distance <= up_distance && left_distance <= diagonal_distance {
-        left as u8
-    } else if up_distance <= diagonal_distance {
-        up as u8
-    } else {
-        upper_left as u8
-    }
-}
-
 /// Validate the PNG signature, chunk framing/CRCs, RGBA IHDR, and IEND.
 pub fn inspect_png(bytes: &[u8]) -> Result<PngInfo, &'static str> {
     if !bytes.starts_with(PNG_SIGNATURE) {
@@ -2214,7 +2070,7 @@ pub fn inspect_png(bytes: &[u8]) -> Result<PngInfo, &'static str> {
         let mut checksum = Vec::with_capacity(4 + length);
         checksum.extend_from_slice(kind);
         checksum.extend_from_slice(data);
-        if crate::png_encoder::crc32(&checksum) != expected {
+        if crate::png_codec::crc32(&checksum) != expected {
             return Err("invalid PNG chunk CRC");
         }
         match kind {
@@ -2245,7 +2101,7 @@ pub fn inspect_png(bytes: &[u8]) -> Result<PngInfo, &'static str> {
 }
 
 fn encode_png(image: &RasterImage) -> Vec<u8> {
-    crate::png_encoder::encode_rgba_png(image.width, image.height, &image.pixels)
+    crate::png_codec::encode_rgba_png(image.width, image.height, &image.pixels)
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -2282,51 +2138,6 @@ impl DeterministicRandom {
     fn range(&mut self, start: i32, end: i32) -> i32 {
         let width = u64::try_from(end.saturating_sub(start).max(1)).unwrap_or(1);
         start + i32::try_from(self.next() % width).unwrap_or_default()
-    }
-}
-
-fn glyph(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [14, 17, 17, 31, 17, 17, 17],
-        'B' => [30, 17, 17, 30, 17, 17, 30],
-        'C' => [14, 17, 16, 16, 16, 17, 14],
-        'D' => [30, 17, 17, 17, 17, 17, 30],
-        'E' => [31, 16, 16, 30, 16, 16, 31],
-        'F' => [31, 16, 16, 30, 16, 16, 16],
-        'G' => [14, 17, 16, 23, 17, 17, 15],
-        'H' => [17, 17, 17, 31, 17, 17, 17],
-        'I' => [31, 4, 4, 4, 4, 4, 31],
-        'J' => [7, 2, 2, 2, 18, 18, 12],
-        'K' => [17, 18, 20, 24, 20, 18, 17],
-        'L' => [16, 16, 16, 16, 16, 16, 31],
-        'M' => [17, 27, 21, 21, 17, 17, 17],
-        'N' => [17, 25, 21, 19, 17, 17, 17],
-        'O' => [14, 17, 17, 17, 17, 17, 14],
-        'P' => [30, 17, 17, 30, 16, 16, 16],
-        'Q' => [14, 17, 17, 17, 21, 18, 13],
-        'R' => [30, 17, 17, 30, 20, 18, 17],
-        'S' => [15, 16, 16, 14, 1, 1, 30],
-        'T' => [31, 4, 4, 4, 4, 4, 4],
-        'U' => [17, 17, 17, 17, 17, 17, 14],
-        'V' => [17, 17, 17, 17, 17, 10, 4],
-        'W' => [17, 17, 17, 21, 21, 21, 10],
-        'X' => [17, 17, 10, 4, 10, 17, 17],
-        'Y' => [17, 17, 10, 4, 4, 4, 4],
-        'Z' => [31, 1, 2, 4, 8, 16, 31],
-        '0' => [14, 17, 19, 21, 25, 17, 14],
-        '1' => [4, 12, 4, 4, 4, 4, 14],
-        '2' => [14, 17, 1, 2, 4, 8, 31],
-        '3' => [30, 1, 1, 14, 1, 1, 30],
-        '4' => [2, 6, 10, 18, 31, 2, 2],
-        '5' => [31, 16, 16, 30, 1, 1, 30],
-        '6' => [14, 16, 16, 30, 17, 17, 14],
-        '7' => [31, 1, 2, 4, 8, 8, 8],
-        '8' => [14, 17, 17, 14, 17, 17, 14],
-        '9' => [14, 17, 17, 15, 1, 1, 14],
-        '.' => [0, 0, 0, 0, 0, 12, 12],
-        '-' => [0, 0, 0, 31, 0, 0, 0],
-        ' ' => [0; 7],
-        _ => [14, 17, 1, 2, 4, 0, 4],
     }
 }
 

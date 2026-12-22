@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 
+use cama_domain::pixel_font;
 use gif::{Encoder, Frame};
 use thiserror::Error;
 
@@ -216,7 +217,7 @@ fn draw_frame(
         true,
     );
     let counter = format!("{:02}/{:02}", candidate_index + 1, candidate_count);
-    let counter_x = 655 - text_width(&counter, 2);
+    let counter_x = 655 - pixel_font::text_width(&counter, 2);
     canvas.text(&counter, counter_x, 125, MUTED_INK, 2, true);
     canvas.fill_rect(63, 153, 657, 155, PAPER_LINE);
 
@@ -224,7 +225,7 @@ fn draw_frame(
     let block_height = i32::try_from(lines.len()).unwrap_or_default() * 38;
     let mut y = 175 + (120 - block_height).max(0) / 2;
     for line in lines {
-        let x = 360 - text_width(&line, 4) / 2;
+        let x = 360 - pixel_font::text_width(&line, 4) / 2;
         canvas.text(&line, x, y, INK, 4, true);
         y += 38;
     }
@@ -276,7 +277,7 @@ fn wrapped_lines(text: &str, max_width: i32, scale: i32) -> Vec<String> {
         } else {
             format!("{current} {word}")
         };
-        if !current.is_empty() && text_width(&candidate, scale) > max_width {
+        if !current.is_empty() && pixel_font::text_width(&candidate, scale) > max_width {
             lines.push(std::mem::take(&mut current));
             current.push_str(word);
         } else {
@@ -287,13 +288,6 @@ fn wrapped_lines(text: &str, max_width: i32, scale: i32) -> Vec<String> {
         lines.push(current);
     }
     lines
-}
-
-fn text_width(text: &str, scale: i32) -> i32 {
-    i32::try_from(text.chars().count())
-        .unwrap_or(i32::MAX)
-        .saturating_mul(6 * scale)
-        .saturating_sub(scale)
 }
 
 struct Canvas {
@@ -374,7 +368,7 @@ impl Canvas {
     fn text_centered(&mut self, text: &str, y: i32, color: u8, scale: i32, bold: bool) {
         self.text(
             text,
-            360 - text_width(text, scale) / 2,
+            360 - pixel_font::text_width(text, scale) / 2,
             y,
             color,
             scale,
@@ -383,30 +377,10 @@ impl Canvas {
     }
 
     fn text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        let advance = 6 * scale;
-        for (index, character) in text.chars().enumerate() {
-            let offset = i32::try_from(index)
-                .unwrap_or(i32::MAX)
-                .saturating_mul(advance);
-            self.glyph(character, x.saturating_add(offset), y, color, scale, bold);
-        }
-    }
-
-    fn glyph(&mut self, character: char, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        for (row, bits) in glyph_rows(character).into_iter().enumerate() {
-            for column in 0..5 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
-                }
-                let base_x = x + column * scale;
-                let base_y = y + i32::try_from(row).unwrap_or_default() * scale;
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        self.set(base_x + dx, base_y + dy, color);
-                    }
-                    if bold {
-                        self.set(base_x + scale, base_y + dy, color);
-                    }
+        for (left, top) in pixel_font::cells(text, x, y, scale) {
+            for y in top..top + scale {
+                for x in left..left + scale + i32::from(bold) {
+                    self.set(x, y, color);
                 }
             }
         }
@@ -415,57 +389,6 @@ impl Canvas {
 
 fn edge(a: (i32, i32), b: (i32, i32), point: (i32, i32)) -> i32 {
     (point.0 - a.0) * (b.1 - a.1) - (point.1 - a.1) * (b.0 - a.0)
-}
-
-#[allow(clippy::too_many_lines)]
-fn glyph_rows(character: char) -> [u8; 7] {
-    match character.to_ascii_uppercase() {
-        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
-        'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-        'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
-        'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-        'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
-        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
-        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
-        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
-        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
-        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
-        'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
-        'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
-        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a],
-        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
-        '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-        '1' => [0x04, 0x0c, 0x14, 0x04, 0x04, 0x04, 0x1f],
-        '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-        '3' => [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
-        '4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-        '5' => [0x1f, 0x10, 0x10, 0x1e, 0x01, 0x01, 0x1e],
-        '6' => [0x0e, 0x10, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-        '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x08],
-        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-        ' ' => [0; 7],
-        _ => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-    }
 }
 
 #[cfg(test)]
