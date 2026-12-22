@@ -6,7 +6,9 @@ use chrono::{TimeZone, Utc};
 
 use super::*;
 use crate::embeds::LobbyPlayer;
-use crate::lobby_service::{LobbyClock, LobbyPlayerPort, PendingMatchPort, PendingMatchState};
+use crate::lobby_service::{
+    LobbyClock, LobbyPlayerPort, LobbyScope, PendingMatchPort, PendingMatchState,
+};
 
 const GUILD: i64 = 0;
 // 11pm ET, safely inside a 10pm-6am curfew window and outside a 9am-5pm one.
@@ -608,9 +610,9 @@ mod sweep {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::dedicated_lobby_channel::{GuildId, LobbyScope, UserId};
-    use crate::embeds::LobbyKind;
     use crate::lobby_service::LobbyService;
+    use cama_domain::dota_lobby::LobbyKind;
+    use cama_domain::guild::{GuildId, UserId};
 
     #[derive(Clone, Debug, Default)]
     struct FakePlayers;

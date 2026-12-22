@@ -592,26 +592,6 @@ impl ShopRuntimeRepository {
             .map_err(Into::into)
     }
 
-    pub fn shave_dig_cooldown(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        seconds: i64,
-    ) -> Result<i64, ShopRuntimeRepositoryError> {
-        let connection = self.connection()?;
-        shave_dig_cooldown_in(&connection, discord_id, guild_id, seconds)
-    }
-
-    pub fn set_dig_temp_buff(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        payload: &Value,
-    ) -> Result<(), ShopRuntimeRepositoryError> {
-        let connection = self.connection()?;
-        set_dig_temp_buff_in(&connection, discord_id, guild_id, payload)
-    }
-
     pub fn has_equipped_relic(
         &self,
         discord_id: i64,
@@ -795,22 +775,6 @@ impl ShopRuntimeRepository {
         })
     }
 
-    /// Match Python's ordered batch/savepoint semantics. Invalid victims are
-    /// returned in place while valid settlements remain committed.
-    pub fn apply_hostile_losses(
-        &self,
-        requests: &[HostileLossRequest],
-    ) -> Result<Vec<Result<HostileLossSettlement, String>>, ShopRuntimeRepositoryError> {
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let results = apply_hostile_losses_in(&transaction, requests)?;
-        transaction.commit()?;
-        Ok(results)
-    }
-
     /// [`Self::apply_hostile_losses`] for an outcome that may be retried
     /// after part of it committed: a request whose event key is already
     /// recorded for its victim returns that stored settlement, even when the
@@ -828,28 +792,6 @@ impl ShopRuntimeRepository {
         let results = apply_hostile_losses_with(&transaction, requests, true)?;
         transaction.commit()?;
         Ok(results)
-    }
-
-    pub fn reconcile_purchased_pool(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        buff_id: i64,
-        since_ts: i64,
-        now: i64,
-    ) -> Result<i64, ShopRuntimeRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let refunded = reconcile_purchased_pool_in(
-            &transaction,
-            discord_id,
-            guild_id,
-            buff_id,
-            since_ts,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(refunded)
     }
 }
 

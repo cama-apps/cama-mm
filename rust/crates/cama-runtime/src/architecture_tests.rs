@@ -469,12 +469,12 @@ fn function_body(source: &str, name: &str) -> Range<usize> {
 /// `std::sync::Mutex`, and startup recovery holds the service lock across a
 /// bulk per-guild rescan. Taking either lock on a Tokio async worker therefore
 /// stalls every other task on that worker, so every acquisition must sit
-/// inside a `spawn_blocking` closure or inside a helper documented as
-/// blocking-only.
+/// inside a closure run by `blocking` or `spawn_blocking`, or inside a helper
+/// whose name ends in `_blocking`.
 #[test]
 fn reminder_runtime_locks_stay_off_async_workers() {
     let source = read("rust/crates/cama-runtime/src/reminder_provider.rs");
-    let mut allowed: Vec<Range<usize>> = ["task_snapshot", "cancel_dig", "cancel_pet"]
+    let mut allowed: Vec<Range<usize>> = ["task_snapshot"]
         .into_iter()
         .chain(
             source
@@ -490,7 +490,7 @@ fn reminder_runtime_locks_stay_off_async_workers() {
         .collect();
     allowed.extend(
         source
-            .match_indices("spawn_blocking(")
+            .match_indices("blocking(")
             .map(|(index, needle)| call_region(&source, index + needle.len() - 1)),
     );
 
@@ -515,31 +515,22 @@ fn reminder_runtime_locks_stay_off_async_workers() {
     }
 }
 
-/// Betting's Neon hooks read SQLite through the event port and can render a
-/// multi-frame GIF while holding the service's `std::sync::Mutex`, so the lock
-/// may only be taken inside `run_neon`, which runs the hook on the blocking
-/// pool.
+/// Neon hooks read SQLite and can render an animation while they hold the
+/// service's `std::sync::Mutex`, so only the desk's blocking `roll` takes it.
 #[test]
-fn betting_neon_hooks_stay_off_async_workers() {
-    let source = read("rust/crates/cama-runtime/src/betting_provider.rs");
-    let allowed = block_region(
+fn neon_hooks_stay_off_async_workers() {
+    let source = read("rust/crates/cama-runtime/src/neon.rs");
+    let roll = block_region(
         &source,
-        source
-            .find("async fn run_neon<")
-            .expect("run_neon is declared"),
+        source.find("async fn roll<").expect("roll is declared"),
     );
-    let mut locks = 0;
-    for (index, _) in source.match_indices(".lock()") {
-        if !source[..index].trim_end().ends_with("neon") {
-            continue;
-        }
-        locks += 1;
-        assert!(
-            allowed.contains(&index),
-            "betting_provider.rs locks the Neon service outside run_neon at byte {index}"
-        );
-    }
-    assert_eq!(locks, 1, "run_neon is the single Neon lock site");
+    let locks = source
+        .match_indices(".lock()")
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    assert_eq!(locks.len(), 1, "roll is the single Neon lock site");
+    assert!(roll.contains(&locks[0]));
+    assert!(source[roll].contains("blocking("));
 }
 
 #[test]

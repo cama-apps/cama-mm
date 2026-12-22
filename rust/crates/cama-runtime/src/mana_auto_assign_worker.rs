@@ -16,10 +16,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cama_app::mana_service::AssignmentBoard;
 use cama_db::mana_service_repository::ManaRepository;
+use cama_domain::clock::{SharedClock, SystemClock};
+use cama_domain::mana::{mana_day_label_at, mana_day_start_at};
 use tracing::{info, warn};
 
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
-use crate::mana_provider::{ManaClock, ManaDiscordPort, ManaMoment, SystemManaClock, live_service};
+use crate::mana_provider::{ManaDiscordPort, live_service};
 use crate::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 
 pub const MANA_AUTO_ASSIGN_WORKER_NAME: &str = "mana_auto_assign";
@@ -35,7 +37,7 @@ pub struct ManaAutoAssignWorker {
     database_path: PathBuf,
     guild_source: Arc<dyn FirstGamePoolGuildSource>,
     discord: Arc<dyn ManaDiscordPort>,
-    clock: Arc<dyn ManaClock>,
+    clock: SharedClock,
     white_stipend: i64,
     wake_interval: Duration,
     cold_cache_deferrals: Mutex<BTreeMap<i64, u32>>,
@@ -53,7 +55,7 @@ impl ManaAutoAssignWorker {
             database_path: database_path.as_ref().to_path_buf(),
             guild_source,
             discord,
-            clock: Arc::new(SystemManaClock),
+            clock: Arc::new(SystemClock),
             white_stipend,
             wake_interval: MANA_AUTO_ASSIGN_WAKE_INTERVAL,
             cold_cache_deferrals: Mutex::new(BTreeMap::new()),
@@ -62,13 +64,13 @@ impl ManaAutoAssignWorker {
 
     async fn assign_once(&self) -> Result<Vec<AssignmentBoard>, String> {
         let guild_ids = self.guild_source.live_guild_ids()?;
-        let moment = self.clock.moment()?;
-        let today = moment.today()?;
+        let now = self.clock.now();
+        let today = mana_day_label_at(now);
         let guild_count = guild_ids.len();
         let mut boards = Vec::with_capacity(guild_count);
         let mut failures = Vec::new();
         for guild_id in guild_ids {
-            match self.assign_guild(guild_id, &today, moment).await {
+            match self.assign_guild(guild_id, &today, now).await {
                 Ok(Some(board)) => {
                     if !board.assignments.is_empty() {
                         info!(
@@ -117,7 +119,7 @@ impl ManaAutoAssignWorker {
         &self,
         guild_id: i64,
         today: &str,
-        moment: ManaMoment,
+        now: i64,
     ) -> Result<Option<AssignmentBoard>, String> {
         let members = self
             .discord
@@ -161,11 +163,11 @@ impl ManaAutoAssignWorker {
 
         let path = self.database_path.clone();
         let today_for_task = today.to_owned();
-        let day_start_ts = moment.day_start()?;
+        let day_start_ts = mana_day_start_at(now);
         let white_stipend = self.white_stipend;
         tokio::task::spawn_blocking(move || {
             let repository = ManaRepository::new(&path);
-            let mut service = live_service(repository, &path, moment);
+            let mut service = live_service(repository, &path, now);
             service.assign_all_daily_mana_with_board(
                 guild_id,
                 &today_for_task,
@@ -186,7 +188,7 @@ impl ManaAutoAssignWorker {
         white_stipend: i64,
         guild_source: Arc<dyn FirstGamePoolGuildSource>,
         discord: Arc<dyn ManaDiscordPort>,
-        clock: Arc<dyn ManaClock>,
+        clock: SharedClock,
         wake_interval: Duration,
     ) -> Self {
         Self {

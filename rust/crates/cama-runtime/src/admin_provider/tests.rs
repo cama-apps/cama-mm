@@ -1,3 +1,4 @@
+use crate::registration::CommandOptionChoice;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2195,7 +2196,7 @@ async fn test_lowprio_add_dms_the_player_after_acknowledging_with_the_reason_onl
     assert!(acknowledgement.content.contains("4 wins required"));
     let ejections = fixture.lobby.0.lock().unwrap().clone();
     assert_eq!(ejections.len(), 1);
-    assert_eq!(ejections[0].scope, AdminLobbyScope::All);
+    assert_eq!(ejections[0].scope, SuspensionScope::All);
     assert_eq!(ejections[0].announcement_name, None);
     assert_eq!(ejections[0].guild_id, i64::try_from(GUILD).unwrap());
     assert_eq!(ejections[0].player_id, i64::try_from(TARGET).unwrap());

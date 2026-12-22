@@ -7,7 +7,6 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use thiserror::Error;
@@ -18,8 +17,6 @@ use crate::open_runtime_connection;
 pub enum VanityTaxRepositoryError {
     #[error("vanity-tax SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("system clock precedes the Unix epoch")]
-    ClockBeforeEpoch,
 }
 
 /// Persistent manual-enforcement rows from Python's
@@ -59,23 +56,6 @@ impl VanityTaxRepository {
 
     /// Force or clear one enforcement and return the authoritative guild set.
     pub fn set_vanity_tax_enforcement(
-        &self,
-        guild_id: Option<i64>,
-        discord_id: i64,
-        enforced: bool,
-        actor_id: i64,
-    ) -> Result<BTreeSet<i64>, VanityTaxRepositoryError> {
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| VanityTaxRepositoryError::ClockBeforeEpoch)?
-            .as_secs()
-            .try_into()
-            .unwrap_or(i64::MAX);
-        self.set_vanity_tax_enforcement_at(guild_id, discord_id, enforced, actor_id, created_at)
-    }
-
-    /// Deterministic form used by adapters that already own a clock.
-    pub fn set_vanity_tax_enforcement_at(
         &self,
         guild_id: Option<i64>,
         discord_id: i64,

@@ -6,10 +6,9 @@
 //! checks, book fills, positions, trades, and market state commit together on
 //! the shared SQLite database.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use cama_domain::clock::unix_now;
 use cama_domain::prediction_ladder::{LadderLevel, LadderSide};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -17,8 +16,6 @@ use thiserror::Error;
 use crate::open_runtime_connection;
 
 pub const CONTRACT_VALUE: i64 = 10;
-pub const MAX_CONTRACTS_PER_TRADE: i64 = 1_000;
-pub const REFRESH_SECONDS: i64 = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContractSide {
@@ -34,26 +31,10 @@ impl ContractSide {
         }
     }
 
-    #[cfg(test)]
-    const fn sell_book(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Yes => ("yes_bid", "DESC"),
-            Self::No => ("yes_ask", "ASC"),
-        }
-    }
-
     const fn buy_action(self) -> &'static str {
         match self {
             Self::Yes => "buy_yes",
             Self::No => "buy_no",
-        }
-    }
-
-    #[cfg(test)]
-    const fn sell_action(self) -> &'static str {
-        match self {
-            Self::Yes => "sell_yes",
-            Self::No => "sell_no",
         }
     }
 }
@@ -264,8 +245,6 @@ pub enum PredictionRepositoryError {
     PredictionNotFound,
     #[error("Market is not open for trading.")]
     MarketNotOpen,
-    #[error("side must be 'yes' or 'no'")]
-    InvalidSide,
     #[error("contracts must be positive")]
     InvalidContracts,
     #[error("contracts capped at {maximum} per trade.")]
@@ -276,26 +255,16 @@ pub enum PredictionRepositoryError {
         "Insufficient depth: only {available} contracts available (requested {requested}). Wait for next refresh."
     )]
     InsufficientDepth { available: i64, requested: i64 },
-    #[error(
-        "Insufficient depth on the bid side: only {available} contracts can be sold (requested {requested}). Wait for next refresh."
-    )]
-    InsufficientSellDepth { available: i64, requested: i64 },
     #[error("Player not found. Use /player register first.")]
     PlayerNotFound,
     #[error("You cannot trade contracts while in debt. Win some games first.")]
     InDebt,
     #[error("Insufficient balance: need {needed}, have {available}.")]
     InsufficientBalance { needed: i64, available: i64 },
-    #[error("You only hold {held} contracts (requested to sell {requested}).")]
-    InsufficientHoldings { held: i64, requested: i64 },
     #[error("Cannot cancel market in status '{0}'.")]
     CannotCancel(String),
-    #[error("Invalid outcome")]
-    InvalidOutcome,
     #[error("Invalid book level: price and size must be non-negative SQLite integers")]
     InvalidLevel,
-    #[error("system clock is before the Unix epoch")]
-    ClockBeforeUnixEpoch,
     #[error("prediction arithmetic exceeded SQLite's signed 64-bit range")]
     ArithmeticOverflow,
     #[error("prediction SQLite operation failed: {0}")]
@@ -303,15 +272,11 @@ pub enum PredictionRepositoryError {
 }
 
 /// Python's 10:1-split quote rounding. Ties favor the house.
-pub fn quote_total(raw_jopa_x10: i64, buy: bool) -> i64 {
+fn quote_total(raw_jopa_x10: i64) -> i64 {
     if raw_jopa_x10 <= 0 {
         return 0;
     }
-    if buy {
-        ((raw_jopa_x10 + 5) / 10).max(1)
-    } else {
-        (raw_jopa_x10 + 4) / 10
-    }
+    ((raw_jopa_x10 + 5) / 10).max(1)
 }
 
 #[derive(Clone, Debug)]
@@ -339,36 +304,6 @@ impl PredictionRepository {
         open_runtime_connection(&self.path)
     }
 
-    /// Verify the order-book migration is present without changing schema.
-    pub fn schema_contract(&self) -> Result<bool, PredictionRepositoryError> {
-        let connection = self.connection()?;
-        let tables = [
-            "predictions",
-            "prediction_levels",
-            "prediction_positions",
-            "prediction_trades",
-            "prediction_fair_snapshots",
-        ];
-        for table in tables {
-            let exists: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Ok(false);
-            }
-        }
-        let prediction_columns = table_columns(&connection, "predictions")?;
-        let trade_columns = table_columns(&connection, "prediction_trades")?;
-        Ok(
-            ["current_price", "initial_fair", "last_refresh_at", "lp_pnl"]
-                .into_iter()
-                .all(|column| prediction_columns.contains_key(column))
-                && trade_columns.contains_key("last_fill_price"),
-        )
-    }
-
     pub fn create_orderbook_prediction(
         &self,
         guild_id: Option<i64>,
@@ -379,7 +314,7 @@ impl PredictionRepository {
         initial_levels: &[NewLevel],
     ) -> Result<i64, PredictionRepositoryError> {
         validate_levels(initial_levels)?;
-        let now = unix_timestamp()?;
+        let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
@@ -498,26 +433,6 @@ impl PredictionRepository {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Test fixture: replace a market's book with explicit levels.
-    #[cfg(test)]
-    pub(crate) fn replace_levels(
-        &self,
-        prediction_id: i64,
-        levels: &[NewLevel],
-    ) -> Result<(), PredictionRepositoryError> {
-        validate_levels(levels)?;
-        let now = unix_timestamp()?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "DELETE FROM prediction_levels WHERE prediction_id=?1",
-            [prediction_id],
-        )?;
-        insert_levels(&transaction, prediction_id, levels, now)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     pub fn get_book(&self, prediction_id: i64) -> Result<Book, PredictionRepositoryError> {
         let connection = self.connection()?;
         read_book(&connection, prediction_id).map_err(Into::into)
@@ -532,24 +447,6 @@ impl PredictionRepository {
         read_position(&connection, prediction_id, discord_id).map_err(Into::into)
     }
 
-    /// Test fixture: buy with the default trade-size cap.
-    #[cfg(test)]
-    pub(crate) fn buy_contracts_atomic(
-        &self,
-        prediction_id: i64,
-        discord_id: i64,
-        side: ContractSide,
-        contracts: i64,
-    ) -> Result<TradeReceipt, PredictionRepositoryError> {
-        self.buy_contracts_atomic_with_max(
-            prediction_id,
-            discord_id,
-            side,
-            contracts,
-            MAX_CONTRACTS_PER_TRADE,
-        )
-    }
-
     pub fn buy_contracts_atomic_with_max(
         &self,
         prediction_id: i64,
@@ -559,18 +456,12 @@ impl PredictionRepository {
         maximum: i64,
     ) -> Result<TradeReceipt, PredictionRepositoryError> {
         validate_contracts(contracts, maximum)?;
-        let now = unix_timestamp()?;
+        let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let guild_id = open_market_guild(&transaction, prediction_id)?;
-        let fills = plan_fills(
-            &transaction,
-            prediction_id,
-            side.buy_book(),
-            contracts,
-            false,
-        )?;
-        let quote = quote_from_fills(side, contracts, &fills, true);
+        let fills = plan_fills(&transaction, prediction_id, side.buy_book(), contracts)?;
+        let quote = quote_from_fills(side, contracts, &fills);
         let balance = player_balance(&transaction, discord_id, guild_id)?;
         if balance < 0 {
             return Err(PredictionRepositoryError::InDebt);
@@ -650,117 +541,6 @@ impl PredictionRepository {
             vwap_x100,
             fills: quote.fills,
             new_balance: balance - quote.total,
-            yes_contracts: position.yes_contracts,
-            no_contracts: position.no_contracts,
-        })
-    }
-
-    /// Test fixture: produce legacy sell trades; production has no early sell.
-    #[cfg(test)]
-    pub(crate) fn sell_contracts_atomic(
-        &self,
-        prediction_id: i64,
-        discord_id: i64,
-        side: ContractSide,
-        contracts: i64,
-    ) -> Result<TradeReceipt, PredictionRepositoryError> {
-        validate_contracts(contracts, MAX_CONTRACTS_PER_TRADE)?;
-        let now = unix_timestamp()?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let guild_id = open_market_guild(&transaction, prediction_id)?;
-        let mut position =
-            read_position(&transaction, prediction_id, discord_id)?.unwrap_or(Position {
-                prediction_id,
-                discord_id,
-                ..Position::default()
-            });
-        let (old_qty, old_basis) = match side {
-            ContractSide::Yes => (position.yes_contracts, position.yes_cost_basis_total),
-            ContractSide::No => (position.no_contracts, position.no_cost_basis_total),
-        };
-        if old_qty < contracts {
-            return Err(PredictionRepositoryError::InsufficientHoldings {
-                held: old_qty,
-                requested: contracts,
-            });
-        }
-        let fills = plan_fills(
-            &transaction,
-            prediction_id,
-            side.sell_book(),
-            contracts,
-            true,
-        )?;
-        let quote = quote_from_fills(side, contracts, &fills, false);
-        // Match Python's failure order: a missing player aborts before book or
-        // position mutations and rolls the complete transaction back.
-        player_balance(&transaction, discord_id, guild_id)?;
-        set_ledger_context(
-            &transaction,
-            "prediction",
-            prediction_id,
-            "prediction contract sale",
-        )?;
-        let credit_result = transaction.execute(
-            "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
-                 updated_at=CURRENT_TIMESTAMP
-             WHERE discord_id=?2 AND guild_id=?3",
-            params![quote.total, discord_id, guild_id],
-        );
-        clear_ledger_context(&transaction)?;
-        if credit_result? != 1 {
-            return Err(PredictionRepositoryError::PlayerNotFound);
-        }
-        consume_fills(&transaction, prediction_id, &fills)?;
-        let basis_reduction = old_basis * contracts / old_qty;
-        match side {
-            ContractSide::Yes => {
-                position.yes_contracts -= contracts;
-                position.yes_cost_basis_total -= basis_reduction;
-            }
-            ContractSide::No => {
-                position.no_contracts -= contracts;
-                position.no_cost_basis_total -= basis_reduction;
-            }
-        }
-        write_position(&transaction, position)?;
-        let weighted = weighted_pct(side, &fills)?;
-        let vwap_x100 = (weighted * 100 + contracts / 2) / contracts;
-        let last_fill_price = fills.last().map_or(0, |fill| fill.price);
-        transaction.execute(
-            "INSERT INTO prediction_trades (
-                 prediction_id, discord_id, action, contracts, jopacoins,
-                 vwap_x100, last_fill_price, trade_time
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                prediction_id,
-                discord_id,
-                side.sell_action(),
-                contracts,
-                -quote.total,
-                vwap_x100,
-                last_fill_price,
-                now
-            ],
-        )?;
-        let trade_id = transaction.last_insert_rowid();
-        transaction.execute(
-            "UPDATE predictions SET lp_pnl=COALESCE(lp_pnl,0)-?1 WHERE prediction_id=?2",
-            params![quote.total, prediction_id],
-        )?;
-        let new_balance = player_balance(&transaction, discord_id, guild_id)?;
-        transaction.commit()?;
-        Ok(TradeReceipt {
-            guild_id,
-            trade_id,
-            trade_time: now,
-            side,
-            contracts,
-            total: quote.total,
-            vwap_x100,
-            fills: quote.fills,
-            new_balance,
             yes_contracts: position.yes_contracts,
             no_contracts: position.no_contracts,
         })
@@ -1040,46 +820,6 @@ impl PredictionRepository {
             payout_multiplier_bps: python_round_i64(multiplier * 10_000.0),
             spread_ticks_delta,
         })
-    }
-
-    #[cfg(test)]
-    fn apply_refresh(
-        &self,
-        prediction_id: i64,
-        new_price: i64,
-        levels: &[NewLevel],
-        now: i64,
-        reason: &str,
-        min_quote_offset: i64,
-    ) -> Result<bool, PredictionRepositoryError> {
-        validate_levels(levels)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(market) =
-            select_market(&transaction, prediction_id)?.filter(|market| market.status == "open")
-        else {
-            return Ok(false);
-        };
-        write_refresh(
-            &transaction,
-            &market,
-            new_price,
-            levels,
-            now,
-            reason,
-            min_quote_offset,
-        )?;
-        transaction.commit()?;
-        Ok(true)
-    }
-
-    pub fn recent_trades(
-        &self,
-        prediction_id: i64,
-        limit: i64,
-    ) -> Result<Vec<Trade>, PredictionRepositoryError> {
-        let connection = self.connection()?;
-        read_recent_trades(&connection, prediction_id, limit).map_err(Into::into)
     }
 
     pub fn fair_history(
@@ -1397,7 +1137,6 @@ fn plan_fills(
     prediction_id: i64,
     book: (&str, &str),
     contracts: i64,
-    selling: bool,
 ) -> Result<Vec<Fill>, PredictionRepositoryError> {
     let sql = if book.1 == "ASC" {
         "SELECT level_id,price,remaining_size FROM prediction_levels
@@ -1426,17 +1165,9 @@ fn plan_fills(
         remaining -= size;
     }
     if remaining > 0 {
-        let available = contracts - remaining;
-        return Err(if selling {
-            PredictionRepositoryError::InsufficientSellDepth {
-                available,
-                requested: contracts,
-            }
-        } else {
-            PredictionRepositoryError::InsufficientDepth {
-                available,
-                requested: contracts,
-            }
+        return Err(PredictionRepositoryError::InsufficientDepth {
+            available: contracts - remaining,
+            requested: contracts,
         });
     }
     Ok(fills)
@@ -1458,11 +1189,11 @@ fn weighted_pct(side: ContractSide, fills: &[Fill]) -> Result<i64, PredictionRep
     })
 }
 
-fn quote_from_fills(side: ContractSide, contracts: i64, fills: &[Fill], buy: bool) -> TradeQuote {
+fn quote_from_fills(side: ContractSide, contracts: i64, fills: &[Fill]) -> TradeQuote {
     let weighted = weighted_pct(side, fills).expect("validated market arithmetic");
     TradeQuote {
         contracts,
-        total: quote_total(weighted, buy),
+        total: quote_total(weighted),
         fills: fills.iter().map(|fill| (fill.price, fill.size)).collect(),
     }
 }
@@ -1672,20 +1403,6 @@ fn market_from_row(row: &Row<'_>) -> Result<Market, rusqlite::Error> {
     })
 }
 
-fn table_columns(
-    connection: &Connection,
-    table: &str,
-) -> Result<BTreeMap<String, i64>, rusqlite::Error> {
-    let sql = match table {
-        "predictions" => "PRAGMA table_info(predictions)",
-        "prediction_trades" => "PRAGMA table_info(prediction_trades)",
-        _ => return Ok(BTreeMap::new()),
-    };
-    let mut statement = connection.prepare(sql)?;
-    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(1)?, row.get(0)?)))?;
-    rows.collect()
-}
-
 fn set_ledger_context(
     transaction: &Transaction<'_>,
     source: &str,
@@ -1709,31 +1426,27 @@ fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::E
     Ok(())
 }
 
-fn unix_timestamp() -> Result<i64, PredictionRepositoryError> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| PredictionRepositoryError::ClockBeforeUnixEpoch)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| PredictionRepositoryError::ArithmeticOverflow)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::{Arc, Barrier, OnceLock};
     use std::thread;
 
-    use rusqlite::{Connection, params};
+    use rusqlite::{Connection, TransactionBehavior, params};
     use tempfile::NamedTempFile;
 
     use super::{
         BookSide, CONTRACT_VALUE, ContractSide, NewLevel, Position, PredictionRepository,
-        PredictionRepositoryError, REFRESH_SECONDS, quote_total,
+        PredictionRepositoryError, TradeReceipt, insert_levels, quote_total, select_market,
+        unix_now, validate_levels, write_refresh,
     };
     use crate::test_support::FastTestDatabase;
 
     const GUILD: i64 = 101;
     const OTHER_GUILD: i64 = 202;
+
+    const MAX_CONTRACTS_PER_TRADE: i64 = 1_000;
+    const REFRESH_SECONDS: i64 = 86_400;
 
     static FIXTURE_DATABASE_TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
 
@@ -1982,6 +1695,77 @@ mod tests {
         }
     }
 
+    impl PredictionRepository {
+        /// Replace a market's book with explicit levels.
+        fn replace_levels(
+            &self,
+            prediction_id: i64,
+            levels: &[NewLevel],
+        ) -> Result<(), PredictionRepositoryError> {
+            validate_levels(levels)?;
+            let now = unix_now();
+            let mut connection = self.connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "DELETE FROM prediction_levels WHERE prediction_id=?1",
+                [prediction_id],
+            )?;
+            insert_levels(&transaction, prediction_id, levels, now)?;
+            transaction.commit()?;
+            Ok(())
+        }
+
+        /// Buy with the default trade-size cap.
+        pub(crate) fn buy_contracts_atomic(
+            &self,
+            prediction_id: i64,
+            discord_id: i64,
+            side: ContractSide,
+            contracts: i64,
+        ) -> Result<TradeReceipt, PredictionRepositoryError> {
+            self.buy_contracts_atomic_with_max(
+                prediction_id,
+                discord_id,
+                side,
+                contracts,
+                MAX_CONTRACTS_PER_TRADE,
+            )
+        }
+
+        /// Refresh one open market without the worker around it.
+        fn apply_refresh(
+            &self,
+            prediction_id: i64,
+            new_price: i64,
+            levels: &[NewLevel],
+            now: i64,
+            reason: &str,
+            min_quote_offset: i64,
+        ) -> Result<bool, PredictionRepositoryError> {
+            validate_levels(levels)?;
+            let mut connection = self.connection()?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(market) = select_market(&transaction, prediction_id)?
+                .filter(|market| market.status == "open")
+            else {
+                return Ok(false);
+            };
+            write_refresh(
+                &transaction,
+                &market,
+                new_price,
+                levels,
+                now,
+                reason,
+                min_quote_offset,
+            )?;
+            transaction.commit()?;
+            Ok(true)
+        }
+    }
+
     fn initial_levels() -> Vec<NewLevel> {
         [50, 50, 50, 20, 15, 10, 5]
             .into_iter()
@@ -2004,17 +1788,6 @@ mod tests {
             yes_cost_basis_total: yes_basis,
             ..Position::default()
         }
-    }
-
-    #[test]
-    fn test_schema_has_orderbook_tables() {
-        let fixture = Fixture::new();
-        assert!(
-            fixture
-                .repository
-                .schema_contract()
-                .expect("inspect schema")
-        );
     }
 
     #[test]
@@ -2228,16 +2001,12 @@ mod tests {
                 "INSERT INTO prediction_trades(prediction_id,discord_id,action,contracts,
              jopacoins,vwap_x100,last_fill_price,trade_time)
              VALUES (?1,1,'buy_yes',10,50,5000,50,?2)",
-                params![market, super::unix_timestamp().expect("clock")],
+                params![market, unix_now()],
             )
             .expect("insert trade");
         let markets = fixture
             .repository
-            .list_open_markets_with_refresh(
-                Some(GUILD),
-                super::unix_timestamp().expect("clock"),
-                REFRESH_SECONDS,
-            )
+            .list_open_markets_with_refresh(Some(GUILD), unix_now(), REFRESH_SECONDS)
             .expect("list markets");
         assert_eq!(markets[0].top_ask, Some(55));
         assert_eq!(markets[0].top_bid, Some(47));
@@ -2276,7 +2045,7 @@ mod tests {
             .buy_contracts_atomic(market, 1, ContractSide::Yes, 3)
             .expect("buy yes");
         assert_eq!(receipt.fills, vec![(52, 3)]);
-        assert_eq!(receipt.total, quote_total(3 * 52, true));
+        assert_eq!(receipt.total, quote_total(3 * 52));
         assert_eq!(
             fixture
                 .repository
@@ -2342,7 +2111,7 @@ mod tests {
             .repository
             .buy_contracts_atomic(market, 1, ContractSide::No, 3)
             .expect("buy no");
-        assert_eq!(receipt.total, quote_total(3 * (100 - 48), true));
+        assert_eq!(receipt.total, quote_total(3 * (100 - 48)));
         assert_eq!(receipt.fills, vec![(48, 3)]);
     }
 
@@ -2556,10 +2325,7 @@ mod tests {
             fixture.balance(1, GUILD) + fixture.balance(2, GUILD),
             before + refunded
         );
-        assert_eq!(
-            refunded,
-            quote_total(3 * 52, true) + quote_total(2 * 52, true)
-        );
+        assert_eq!(refunded, quote_total(3 * 52) + quote_total(2 * 52));
     }
 
     #[test]
@@ -2583,32 +2349,6 @@ mod tests {
             .repository
             .cancel_orderbook_detailed(market, GUILD)
             .expect("owning guild cancels");
-    }
-
-    #[test]
-    fn test_cancel_with_round_trip_keeps_realized_pnl() {
-        let fixture = Fixture::new();
-        fixture.player(1, GUILD, 1_000);
-        let market = fixture.market();
-        fixture
-            .repository
-            .buy_contracts_atomic(market, 1, ContractSide::Yes, 5)
-            .expect("buy");
-        fixture
-            .repository
-            .sell_contracts_atomic(market, 1, ContractSide::Yes, 2)
-            .expect("sell");
-        let before_cancel = fixture.balance(1, GUILD);
-        let refund = fixture
-            .repository
-            .cancel_orderbook_detailed(market, GUILD)
-            .expect("cancel")
-            .total_refunded;
-        assert_eq!(fixture.balance(1, GUILD), before_cancel + refund);
-        assert_eq!(
-            refund,
-            quote_total(5 * 52, true) - quote_total(5 * 52, true) * 2 / 5
-        );
     }
 
     #[test]
@@ -2887,10 +2627,9 @@ mod tests {
 
     #[test]
     fn test_quote_total_rounding_core_boundaries() {
-        assert_eq!(quote_total(205, true), 21);
-        assert_eq!(quote_total(205, false), 20);
-        assert_eq!(quote_total(4, true), 1);
-        assert_eq!(quote_total(4, false), 0);
+        assert_eq!(quote_total(205), 21);
+        assert_eq!(quote_total(4), 1);
+        assert_eq!(quote_total(0), 0);
     }
 
     #[test]
@@ -3004,18 +2743,9 @@ mod tests {
         let path = std::env::var_os("CAMA_PREDICTION_DB_PATH")
             .expect("set CAMA_PREDICTION_DB_PATH to a disposable clone");
         let repository = PredictionRepository::new(path);
-        assert!(
-            repository
-                .schema_contract()
-                .expect("inspect migrated dev DB")
-        );
         for guild_id in [None, Some(0)] {
             let markets = repository
-                .list_open_markets_with_refresh(
-                    guild_id,
-                    super::unix_timestamp().expect("clock"),
-                    REFRESH_SECONDS,
-                )
+                .list_open_markets_with_refresh(guild_id, unix_now(), REFRESH_SECONDS)
                 .expect("read open market summaries");
             if let Some(market) = markets.first() {
                 let snapshot = repository

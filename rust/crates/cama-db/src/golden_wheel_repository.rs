@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
-use crate::wheel_spin_repository::{
-    NewWheelSpin, WheelSpinRecord, WheelSpinRepository, WheelSpinRepositoryError,
-};
+use crate::wheel_spin_repository::WheelSpinRepositoryError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GoldenBalanceRow {
@@ -21,33 +19,6 @@ pub struct GoldenBalanceRow {
     pub balance: i64,
     pub wins: i64,
     pub glicko_rating: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct GoldenSpinLog {
-    pub discord_id: i64,
-    pub guild_id: Option<i64>,
-    pub result: i64,
-    pub spin_time: i64,
-    pub is_golden: bool,
-}
-
-impl GoldenSpinLog {
-    #[must_use]
-    pub const fn legacy(
-        discord_id: i64,
-        guild_id: Option<i64>,
-        result: i64,
-        spin_time: i64,
-    ) -> Self {
-        Self {
-            discord_id,
-            guild_id,
-            result,
-            spin_time,
-            is_golden: false,
-        }
-    }
 }
 
 #[derive(Debug, Error)]
@@ -136,25 +107,6 @@ impl GoldenWheelRepository {
                 [Self::normalize_guild_id(guild_id)],
                 |row| row.get(0),
             )
-            .map_err(Into::into)
-    }
-
-    /// Persist a spin through the existing wheel-spins adapter.
-    pub fn log_wheel_spin(&self, spin: GoldenSpinLog) -> Result<i64, GoldenWheelRepositoryError> {
-        let mut record =
-            NewWheelSpin::legacy(spin.discord_id, spin.guild_id, spin.result, spin.spin_time);
-        record.is_golden = spin.is_golden;
-        WheelSpinRepository::new(&self.path)
-            .log_wheel_spin(&record)
-            .map_err(Into::into)
-    }
-
-    pub fn get_wheel_spin(
-        &self,
-        spin_id: i64,
-    ) -> Result<Option<WheelSpinRecord>, GoldenWheelRepositoryError> {
-        WheelSpinRepository::new(&self.path)
-            .get_wheel_spin(spin_id)
             .map_err(Into::into)
     }
 }

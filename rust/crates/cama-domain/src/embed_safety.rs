@@ -1,11 +1,9 @@
 //! Discord embed-size validation and lossless line packing.
 
 pub const TITLE_LIMIT: usize = 256;
-pub const AUTHOR_NAME_LIMIT: usize = 256;
 pub const FIELD_VALUE_LIMIT: usize = 1_024;
 pub const FIELD_NAME_LIMIT: usize = 256;
 pub const DESCRIPTION_LIMIT: usize = 4_096;
-pub const FOOTER_LIMIT: usize = 2_048;
 pub const TOTAL_LIMIT: usize = 6_000;
 pub const MAX_FIELDS: usize = 25;
 
@@ -92,6 +90,12 @@ pub fn add_lines_field(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub const AUTHOR_NAME_LIMIT: usize = 256;
+#[cfg(any(test, feature = "test-support"))]
+pub const FOOTER_LIMIT: usize = 2_048;
+
+#[cfg(any(test, feature = "test-support"))]
 /// Return every Discord embed-limit violation in Python-compatible order.
 #[must_use]
 pub fn validate_embed(embed: &EmbedModel) -> Vec<String> {

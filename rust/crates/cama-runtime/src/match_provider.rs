@@ -23,18 +23,13 @@ use cama_app::betting_service::{
     AutomaticSpectatorConfig, WealthSnapshot, plan_automatic_spectator_bets,
 };
 use cama_app::dota_streak::{dota_streak_bonus, previous_game_date};
-use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
-use cama_app::embeds::LobbyKind;
-use cama_app::loan::{LoanPolicy, LoanService};
-use cama_app::lobby_runtime::AMBIGUOUS_LOBBY_MESSAGE;
-use cama_app::manashop_rework::BuffService;
+use cama_app::loan::repay_match_loans;
 use cama_app::match_recording::{GamesMilestone, RivalryRecord, WinStreakRecord};
 use cama_app::match_voting_service::{MatchVotingService, MatchVotingServiceError};
 use cama_app::neon_degen::{RatingHistorySnapshot, choose_notable_winner};
 use cama_app::queue_hype::{HypeFacts, QueueHype, should_post_hype};
-use cama_app::reminders::LobbyKind as ReminderLobbyKind;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::autobet_investments::AutobetInvestmentRepository;
 use cama_db::betting_service_repository::{
     AutomaticBasisPointBetRequest, AutomaticBetOutcome, BetSettlementAdjustments,
@@ -48,7 +43,7 @@ use cama_db::core_repositories::{
 };
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
 use cama_db::dota_bet_seed_repository::{
-    BettingMode as SeedBettingMode, BettingTeam, DotaBetSeedRepository, FirstGameLobby,
+    BettingMode as SeedBettingMode, BettingTeam, DotaBetSeedRepository,
 };
 use cama_db::dota_session_repository::DotaSessionRepository;
 use cama_db::dota_streak_repository::{DotaStreakCredit, DotaStreakRepository};
@@ -73,9 +68,12 @@ use cama_db::rating_history_repository::RatingHistoryRepository;
 use cama_db::shop_runtime::ShopRuntimeRepository;
 use cama_db::soft_avoid_repository::SoftAvoidRepository;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{chunk_default_discord_content, chunk_discord_content};
 use cama_domain::dota_hosting::DotaHostingOptions;
-use cama_domain::dota_lobby::{STEAM_INDIVIDUAL_BASE, account_id as dota_account_id};
+use cama_domain::dota_lobby::{
+    AMBIGUOUS_LOBBY_MESSAGE, LobbyKind, STEAM_INDIVIDUAL_BASE, account_id as dota_account_id,
+};
 use cama_domain::economy_scaling::{
     rate_basis_points, rate_percentage_points, scale_minigame_jc_delta,
 };
@@ -109,21 +107,22 @@ use crate::discord_transport::{
     DiscordDeliveryError, DiscordMessage, DiscordTransport, GuildPlayerNameDirectory,
     GuildPlayerNameResolver, resolve_guild_player_names,
 };
+use crate::dota_options::{FIRST_PICKS, GAME_MODES, VISIBILITIES, has_settings, parse_settings};
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_ORANGE};
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
 use crate::ids::signed_id;
 use crate::lobby_provider::{MatchLobbyPort, NewMatchReservation};
-use crate::option_ext::string_option;
+use crate::option_ext::{lobby_choice_option, selected_lobby, string_option};
 use crate::push_notification_provider::PushNotificationHooks;
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionEmbed,
     InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
+    InteractionResponder, InteractionResponse, MAX_INTEGER_OPTION, RegistrationError,
     RegistrationProvider, RegistryBuilder,
 };
-use crate::reminder_provider::{ReminderDeliveryReport, ReminderHooks};
+use crate::reminder_provider::ReminderHooks;
 use crate::runtime_ports::{
     AdminExtendBettingRequest, AdminExtendBettingResult, AdminMatchControl,
     AdminRoleBackfillResult, CorrectionWinRewardControl, CorrectionWinRewardRequest,
@@ -305,8 +304,8 @@ trait MatchReminderPort: Send + Sync {
         guild_id: i64,
         bet_lock_until: i64,
         pending_match_id: i64,
-        lobby_kind: ReminderLobbyKind,
-    ) -> Result<ReminderDeliveryReport, String>;
+        lobby_kind: LobbyKind,
+    ) -> Result<(), String>;
 }
 
 #[async_trait]
@@ -316,15 +315,10 @@ impl MatchReminderPort for ReminderHooks {
         guild_id: i64,
         bet_lock_until: i64,
         pending_match_id: i64,
-        lobby_kind: ReminderLobbyKind,
-    ) -> Result<ReminderDeliveryReport, String> {
-        self.notify_betting(
-            guild_id,
-            bet_lock_until,
-            Some(pending_match_id),
-            Some(lobby_kind),
-        )
-        .await
+        lobby_kind: LobbyKind,
+    ) -> Result<(), String> {
+        self.notify_betting(guild_id, bet_lock_until, pending_match_id, lobby_kind)
+            .await
     }
 }
 
@@ -334,7 +328,7 @@ impl MatchRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         lobbies: MatchLobbyPort,
         recorded_match_discovery: Arc<dyn RecordedMatchDiscovery>,
         discord: Arc<dyn DiscordTransport>,
@@ -366,7 +360,7 @@ impl MatchRegistrationProvider {
         let path = database_path.as_ref().to_path_buf();
         let economy = Arc::new(SqliteEconomyEventService::new(
             &path,
-            match_economy_config(config),
+            config.economy_events(),
         ));
         let correction_rewards = Arc::new(ProductionMatchRewardControl {
             database_path: path.clone(),
@@ -375,7 +369,8 @@ impl MatchRegistrationProvider {
             vanity_tax_rate: config.values.vanity_tax_rate,
             low_priority_tax_rate: config.values.low_priority_profit_tax_rate,
             minigame_scale: config.values.minigame_jc_delta_scale,
-            vanity_tax: Arc::new(PersistentMatchVanityTax(vanity_tax)),
+            vanity_tax,
+            saved_vanity_taxable_ids: None,
             economy: Arc::clone(&economy),
         });
         let handler = Arc::new(MatchHandler {
@@ -670,204 +665,109 @@ impl MatchRegistrationProvider {
 
 fn shuffle_options() -> Vec<CommandOptionSpec> {
     let mut options = vec![
-        choices(
-            CommandOptionSpec::new(
-                "rating_system",
-                "Rating system for team balancing (experimental)",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("Glicko-2 (default)", "glicko"),
-                ("OpenSkill (experimental)", "openskill"),
-                ("Jopacoin Balance", "jopacoin"),
-            ],
-        ),
-        choices(
-            CommandOptionSpec::new(
-                "lobby",
-                "Lobby to shuffle (defaults to the lobby you're in)",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("🍽️ All You Can Feed", "open"),
-                ("🧀 Whine & Cheese", "lowskill"),
-            ],
-        ),
+        CommandOptionSpec::new(
+            "rating_system",
+            "Rating system for team balancing (experimental)",
+            CommandOptionKind::String,
+        )
+        .string_choices([
+            ("Glicko-2 (default)", "glicko"),
+            ("OpenSkill (experimental)", "openskill"),
+            ("Jopacoin Balance", "jopacoin"),
+        ]),
+        lobby_choice_option("Lobby to shuffle (defaults to the lobby you're in)"),
     ];
     options.extend(dota_shuffle_options());
     options
 }
 
-const DOTA_SHUFFLE_OPTIONS: &[(&str, &str)] = &[
-    ("hosting", "hosting"),
-    ("server_region", "region"),
-    ("game_mode", "game_mode"),
-    ("first_pick", "first_pick"),
-    ("start", "start"),
-    ("tv_delay", "tv_delay"),
-    ("league_id", "league_id"),
-    ("visibility", "visibility"),
-];
-
 fn dota_shuffle_options() -> Vec<CommandOptionSpec> {
-    let integer = |name: &str, description: &str, minimum, maximum| {
-        let mut option = CommandOptionSpec::new(name, description, CommandOptionKind::Integer);
-        option.min_integer = Some(minimum);
-        option.max_integer = Some(maximum);
-        option
-    };
-    let integer_choices = |name: &str, description: &str, values: &[(&str, i64)]| {
-        let mut option = CommandOptionSpec::new(name, description, CommandOptionKind::Integer);
-        option.choices = values
-            .iter()
-            .map(|(name, value)| CommandOptionChoice::Integer {
-                name: (*name).to_owned(),
-                value: *value,
-            })
-            .collect();
-        option
-    };
     vec![
-        choices(
-            CommandOptionSpec::new(
-                "hosting",
-                "Admin: who creates this match's Dota lobby",
-                CommandOptionKind::String,
-            ),
-            &[("Bot hosted", "bot"), ("Manual (no Dota bot)", "manual")],
-        ),
-        integer(
+        CommandOptionSpec::new(
+            "hosting",
+            "Admin: who creates this match's Dota lobby",
+            CommandOptionKind::String,
+        )
+        .string_choices([("Bot hosted", "bot"), ("Manual (no Dota bot)", "manual")]),
+        CommandOptionSpec::new(
             "server_region",
             "Admin: Dota server region ID for this match",
-            1,
-            100,
-        ),
-        integer_choices(
+            CommandOptionKind::Integer,
+        )
+        .integer_range(1, 100),
+        CommandOptionSpec::new(
             "game_mode",
             "Admin: Dota game mode for this match",
-            &[
-                ("All Pick", 1),
-                ("Captains Mode", 2),
-                ("Random Draft", 3),
-                ("Single Draft", 4),
-                ("All Random", 5),
-                ("Least Played", 12),
-                ("Captains Draft", 16),
-                ("Ability Draft", 18),
-                ("All Random Deathmatch", 20),
-                ("Ranked All Pick", 22),
-                ("Turbo", 23),
-            ],
-        ),
-        choices(
-            CommandOptionSpec::new(
-                "first_pick",
-                "Admin: first-pick side for this match",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("Radiant", "radiant"),
-                ("Dire", "dire"),
-                ("Random", "random"),
-            ],
-        ),
-        choices(
-            CommandOptionSpec::new(
-                "start",
-                "Admin: automatic start or wait for /admin dota start",
-                CommandOptionKind::String,
-            ),
-            &[
-                ("Automatic when everyone is ready", "automatic"),
-                ("Admin starts manually", "manual"),
-            ],
-        ),
-        integer_choices(
+            CommandOptionKind::Integer,
+        )
+        .integer_choices(GAME_MODES),
+        CommandOptionSpec::new(
+            "first_pick",
+            "Admin: first-pick side for this match",
+            CommandOptionKind::String,
+        )
+        .string_choices(FIRST_PICKS),
+        CommandOptionSpec::new(
+            "start",
+            "Admin: automatic start or wait for /admin dota start",
+            CommandOptionKind::String,
+        )
+        .string_choices([
+            ("Automatic when everyone is ready", "automatic"),
+            ("Admin starts manually", "manual"),
+        ]),
+        CommandOptionSpec::new(
             "tv_delay",
             "Admin: Dota TV delay for this match",
-            &[
-                ("No added delay (0)", 0),
-                ("1 minute", 1),
-                ("2 minutes", 2),
-                ("5 minutes", 3),
-                ("15 minutes", 4),
-            ],
-        ),
-        integer(
+            CommandOptionKind::Integer,
+        )
+        .integer_choices([
+            ("No added delay (0)", 0),
+            ("1 minute", 1),
+            ("2 minutes", 2),
+            ("5 minutes", 3),
+            ("15 minutes", 4),
+        ]),
+        CommandOptionSpec::new(
             "league_id",
             "Admin: league ID for this match",
-            1,
-            i64::from(u32::MAX),
-        ),
-        integer_choices(
+            CommandOptionKind::Integer,
+        )
+        .integer_range(1, i64::from(u32::MAX)),
+        CommandOptionSpec::new(
             "visibility",
             "Admin: Dota lobby visibility for this match",
-            &[("Public", 0), ("Unlisted", 2)],
-        ),
+            CommandOptionKind::Integer,
+        )
+        .integer_choices(VISIBILITIES),
     ]
-}
-
-fn requested_dota_hosting(options: &[InteractionOption]) -> Result<DotaHostingOptions, String> {
-    let mut values = serde_json::Map::new();
-    for (name, field) in DOTA_SHUFFLE_OPTIONS {
-        let Some(option) = options.iter().find(|option| option.name == *name) else {
-            continue;
-        };
-        let value = match &option.value {
-            InteractionValue::String(value) => json!(value),
-            InteractionValue::Integer(value) => json!(value),
-            _ => return Err(format!("Invalid value for {name}.")),
-        };
-        values.insert((*field).to_owned(), value);
-    }
-    let options: DotaHostingOptions = serde_json::from_value(values.into())
-        .map_err(|error| format!("Invalid Dota lobby options: {error}"))?;
-    options.validate()?;
-    Ok(options)
 }
 
 fn record_options() -> Vec<CommandOptionSpec> {
     vec![
-        choices(
-            CommandOptionSpec::new(
-                "result",
-                "Match result: Radiant won, Dire won, or Abort",
-                CommandOptionKind::String,
-            )
-            .required(true),
-            &[
-                ("Radiant Won", "radiant"),
-                ("Dire Won", "dire"),
-                ("Abort Match", "abort"),
-            ],
-        ),
+        CommandOptionSpec::new(
+            "result",
+            "Match result: Radiant won, Dire won, or Abort",
+            CommandOptionKind::String,
+        )
+        .required(true)
+        .string_choices([
+            ("Radiant Won", "radiant"),
+            ("Dire Won", "dire"),
+            ("Abort Match", "abort"),
+        ]),
         CommandOptionSpec::new(
             "dotabuff_match_id",
             "Dotabuff match ID (optional)",
             CommandOptionKind::String,
         ),
-        {
-            let mut option = CommandOptionSpec::new(
-                "pending_match",
-                "Admin only: select the pending match to record",
-                CommandOptionKind::Integer,
-            );
-            option.min_integer = Some(1);
-            option.max_integer = Some(9_007_199_254_740_991);
-            option
-        },
+        CommandOptionSpec::new(
+            "pending_match",
+            "Admin only: select the pending match to record",
+            CommandOptionKind::Integer,
+        )
+        .integer_range(1, MAX_INTEGER_OPTION),
     ]
-}
-
-fn choices(mut option: CommandOptionSpec, values: &[(&str, &str)]) -> CommandOptionSpec {
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: (*name).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
 }
 
 #[derive(Clone)]
@@ -878,34 +778,11 @@ struct ProductionMatchRewardControl {
     vanity_tax_rate: f64,
     low_priority_tax_rate: f64,
     minigame_scale: f64,
-    vanity_tax: Arc<dyn MatchVanityTaxSource>,
+    vanity_tax: Arc<VanityTaxService>,
+    /// The roster saved with a match whose recording is being resumed. It
+    /// replaces the live one.
+    saved_vanity_taxable_ids: Option<BTreeSet<i64>>,
     economy: Arc<SqliteEconomyEventService>,
-}
-
-trait MatchVanityTaxSource: Send + Sync {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64>;
-}
-
-struct FrozenMatchVanityTax {
-    guild_id: i64,
-    ids: BTreeSet<i64>,
-}
-impl MatchVanityTaxSource for FrozenMatchVanityTax {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        if guild_id == self.guild_id {
-            self.ids.clone()
-        } else {
-            BTreeSet::new()
-        }
-    }
-}
-
-struct PersistentMatchVanityTax(Arc<PersistentVanityTaxService>);
-
-impl MatchVanityTaxSource for PersistentMatchVanityTax {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        self.0.taxable_ids(guild_id)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1020,10 +897,10 @@ impl ProductionMatchRewardControl {
                 *profit = profit.saturating_sub(loser.effective_amount);
             }
         }
-        let now = unix_seconds();
+        let now = unix_now();
         let target_ids = profits.keys().copied().collect::<Vec<_>>();
-        let targets = BuffService::new(ManashopRepository::new(&self.database_path), now)
-            .blood_pact_targets(&target_ids, guild_id)
+        let targets = ManashopRepository::new(&self.database_path)
+            .blood_pact_targets(&target_ids, guild_id, now)
             .unwrap_or_default();
         let mut skims = BTreeMap::new();
         for (discord_id, profit) in profits {
@@ -1062,6 +939,12 @@ impl ProductionMatchRewardControl {
         Ok(skims)
     }
 
+    fn vanity_taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
+        self.saved_vanity_taxable_ids
+            .clone()
+            .unwrap_or_else(|| self.vanity_tax.taxable_ids(guild_id))
+    }
+
     fn award_generated_batch(
         &self,
         batch: GeneratedRewardBatch<'_>,
@@ -1069,13 +952,11 @@ impl ProductionMatchRewardControl {
         if batch.player_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let now = unix_seconds();
-        let buff_service = BuffService::new(ManashopRepository::new(&self.database_path), now)
-            .with_minigame_scale(self.minigame_scale);
-        let pact_targets = buff_service
-            .blood_pact_targets(batch.player_ids, batch.guild_id)
+        let now = unix_now();
+        let pact_targets = ManashopRepository::new(&self.database_path)
+            .blood_pact_targets(batch.player_ids, batch.guild_id, now)
             .map_err(|error| error.to_string())?;
-        let vanity_taxable_ids = self.vanity_tax.taxable_ids(batch.guild_id);
+        let vanity_taxable_ids = self.vanity_taxable_ids(batch.guild_id);
         let queried_low_priority_taxable_ids = match batch.low_priority_taxable_ids {
             Some(_) => None,
             None => Some(
@@ -1205,7 +1086,7 @@ impl ProductionMatchRewardControl {
                 event_key,
                 minigame_jc_delta_scale: self.minigame_scale,
                 occurred_at: now,
-                mana_date: pacific_mana_day(now)?,
+                mana_date: cama_domain::mana::mana_day_label_at(now),
             })
             .map_err(|error| error.to_string())?;
         Ok(settlement.applied_amount)
@@ -1234,8 +1115,7 @@ impl ProductionMatchRewardControl {
         low_priority_taxable_ids: Option<&BTreeSet<i64>>,
     ) -> Result<MatchWinRewardOutcome, String> {
         let vanity_tax_rate = if self
-            .vanity_tax
-            .taxable_ids(request.guild_id)
+            .vanity_taxable_ids(request.guild_id)
             .contains(&request.discord_id)
         {
             self.vanity_tax_rate
@@ -1294,7 +1174,7 @@ impl ProductionMatchRewardControl {
                 )
                 .unwrap_or_default()
         };
-        let now = unix_seconds();
+        let now = unix_now();
         let manashop = ManashopRepository::new(&self.database_path);
         let communion = manashop
             .active_for(
@@ -1367,25 +1247,6 @@ impl CorrectionWinRewardControl for ProductionMatchRewardControl {
             snapshot_balance_delta: outcome.snapshot_balance_delta(),
         })
     }
-}
-
-pub(crate) fn match_economy_config(config: &ApplicationConfig) -> EconomyEventConfig {
-    let values = &config.values;
-    EconomyEventConfig {
-        enabled: values.economy_events_enabled,
-        normal_annual_rate: values.economy_normal_annual_rate,
-        lookback_days: values.economy_event_lookback_days,
-        max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
-        trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
-            .unwrap_or(10),
-    }
-    .normalized()
-}
-
-/// The mana day for a timestamp, as a provider-facing `Result`.
-pub(crate) fn pacific_mana_day(timestamp: i64) -> Result<String, String> {
-    cama_domain::mana::mana_day_label_at(timestamp)
-        .ok_or_else(|| format!("invalid Unix timestamp {timestamp}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2352,24 +2213,17 @@ impl MatchHandler {
         context: MatchCommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        if context.options.iter().any(|option| {
-            DOTA_SHUFFLE_OPTIONS
-                .iter()
-                .any(|(name, _)| option.name == *name)
-        }) && !self.is_admin(&context)
-        {
+        if has_settings(&context.options) && !self.is_admin(&context) {
             return followup_ephemeral(
                 &responder,
                 "❌ Only admins can override Dota lobby settings. Omit those options to use the server defaults.",
             ).await;
         }
-        let dota_hosting = match requested_dota_hosting(&context.options) {
+        let dota_hosting = match parse_settings(&context.options) {
             Ok(options) => options,
             Err(error) => return followup_ephemeral(&responder, &format!("❌ {error}")).await,
         };
-        let explicit_kind = string_option(&context.options, "lobby")
-            .map(parse_lobby_kind)
-            .transpose()?;
+        let explicit_kind = selected_lobby(&context.options)?;
         let memberships = self
             .lobbies
             .lobby_kinds_for_player(context.guild_id, context.user_id);
@@ -2524,7 +2378,7 @@ impl MatchHandler {
                     "glicko".to_owned()
                 }
             });
-        let shuffle_timestamp = unix_seconds();
+        let shuffle_timestamp = unix_now();
         let lobby_wait_minutes = lobby_wait_minutes(&snapshot, &player_ids, shuffle_timestamp);
         let request = PrepareShuffleRequest {
             source_lobby_message_id: snapshot.lobby_message_id,
@@ -2981,7 +2835,7 @@ impl MatchHandler {
             .thread_shuffle_thread_id
             .and_then(|thread_id| u64::try_from(thread_id).ok())
         {
-            let lobby = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
+            let lobby = pending.state.lobby();
             if let Err(error) = self
                 .discord
                 .send_message(
@@ -3062,7 +2916,7 @@ impl MatchHandler {
                         pending_id,
                         replacement_match_id,
                         actor,
-                        unix_seconds(),
+                        unix_now(),
                     )
                     .map_err(|error| error.to_string())
             })
@@ -3233,7 +3087,7 @@ impl MatchHandler {
             .and_then(|policy| policy.get("recorded_at"))
             .and_then(serde_json::Value::as_i64)
             .or(pending.state.shuffle_timestamp)
-            .unwrap_or_else(unix_seconds);
+            .unwrap_or_else(unix_now);
         let path = self.database_path.clone();
         tokio::task::spawn_blocking(move || {
             let repository = PetEvolutionRepository::new(path);
@@ -3820,7 +3674,7 @@ impl MatchHandler {
         .into_iter()
         .flatten()
         .filter_map(|id| u64::try_from(id).ok());
-        let lobby = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
+        let lobby = pending.state.lobby();
         let winner = if winning_result == "radiant" {
             "Radiant"
         } else {
@@ -4265,10 +4119,8 @@ impl MatchHandler {
                 rewards.minigame_scale = value;
             }
             if let Some(ids) = policy.get("vanity_taxable_ids") {
-                rewards.vanity_tax = Arc::new(FrozenMatchVanityTax {
-                    guild_id: pending.guild_id,
-                    ids: serde_json::from_value(ids.clone()).map_err(|error| error.to_string())?,
-                });
+                rewards.saved_vanity_taxable_ids =
+                    Some(serde_json::from_value(ids.clone()).map_err(|error| error.to_string())?);
             }
             self.rewards = Arc::new(rewards);
         }
@@ -4678,7 +4530,7 @@ impl MatchHandler {
         core.openskill_updates = os_updates.values().copied().collect();
         core.openskill_algorithm_fingerprint = self.openskill.algorithm_fingerprint();
         core.first_calibration_ids = first_calibration_ids;
-        core.first_calibration_unix = unix_seconds();
+        core.first_calibration_unix = unix_now();
         if pending.state.exclusion_updates_deferred {
             core.exclusion_decay_ids = participant_ids.clone();
             core.full_exclusion_increment_ids = pending.state.full_exclusion_increment_ids.clone();
@@ -4690,7 +4542,7 @@ impl MatchHandler {
         core.expected_openskill_revision = Some(expected_openskill_revision);
         core.expected_low_priority = Some(low_priority);
         core.win_reward_jc = Some(self.config.jopacoin_win_reward);
-        core.settle_referrals_at = Some(unix_seconds());
+        core.settle_referrals_at = Some(unix_now());
         let vanity_taxable_ids: BTreeSet<i64> = match pending
             .state
             .extra
@@ -4699,7 +4551,7 @@ impl MatchHandler {
         {
             Some(ids) => serde_json::from_value(ids.clone())
                 .map_err(|error| format!("invalid saved vanity policy: {error}"))?,
-            None => self.rewards.vanity_tax.taxable_ids(pending.guild_id),
+            None => self.rewards.vanity_taxable_ids(pending.guild_id),
         };
         let payout_multiplier = pending
             .state
@@ -4709,7 +4561,7 @@ impl MatchHandler {
             .and_then(serde_json::Value::as_f64)
             .unwrap_or_else(|| {
                 self.economy
-                    .effects_at(pending.guild_id, unix_seconds())
+                    .effects_at(pending.guild_id, unix_now())
                     .map_or(1.0, |effects| effects.bet_payout_multiplier)
             });
         core.recording_policy = Some(
@@ -4845,16 +4697,12 @@ impl MatchHandler {
             &settlement,
             &self.profit_deductions(&vanity_taxable_ids, &low_priority_taxable_ids),
         )?;
-        LoanService::new(
-            LoanRepository::new(&self.database_path),
-            LoanPolicy {
-                cooldown_seconds: self.config.loan_cooldown_seconds,
-                max_amount: self.config.loan_max_amount,
-                fee_rate: self.config.loan_fee_rate,
-                max_debt: self.config.max_debt,
-            },
+        repay_match_loans(
+            &LoanRepository::new(&self.database_path),
+            &participant_ids,
+            Some(pending.guild_id),
+            match_id,
         )
-        .repay_outstanding_match_loans(&participant_ids, Some(pending.guild_id), match_id)
         .map_err(|error| error.to_string())?;
         let easter_eggs = self.collect_match_easter_eggs(
             &participant_ids,
@@ -5243,14 +5091,15 @@ impl MatchHandler {
                 })
             })
             .collect::<Vec<_>>();
-        let now = unix_seconds();
-        let targets = BuffService::new(ManashopRepository::new(&self.database_path), now)
+        let now = unix_now();
+        let targets = ManashopRepository::new(&self.database_path)
             .blood_pact_targets(
                 &credits
                     .iter()
                     .map(|credit| credit.discord_id)
                     .collect::<Vec<_>>(),
                 guild_id,
+                now,
             )
             .unwrap_or_default();
         if targets.is_empty() {
@@ -5332,7 +5181,7 @@ impl MatchHandler {
         player_ids.sort_unstable();
         player_ids.dedup();
         let player_ids_for_query = player_ids.clone();
-        let lobby_kind = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
+        let lobby_kind = pending.state.lobby();
         let (players, low_priority_ids) = tokio::task::spawn_blocking(move || {
             let mut players =
                 players_repository.get_by_ids(&player_ids_for_query, Some(guild_id))?;
@@ -5580,7 +5429,7 @@ impl MatchHandler {
             &pending.state.betting_mode,
             BettingDisplayOptions {
                 lock_until: pending.state.bet_lock_until,
-                locked: recorded || !pending.state.betting_open(unix_seconds()),
+                locked: recorded || !pending.state.betting_open(unix_now()),
                 seed_radiant: betting_seed.radiant,
                 seed_dire: betting_seed.dire,
                 seed_bonus: betting_seed.bonus,
@@ -5606,17 +5455,14 @@ impl MatchHandler {
         let Some(lock_until) = pending.state.bet_lock_until else {
             return;
         };
-        let seconds_until_close = lock_until.saturating_sub(unix_seconds());
+        let seconds_until_close = lock_until.saturating_sub(unix_now());
         if seconds_until_close <= 0 {
             return;
         }
         if notify_subscribers && let Some(reminders) = self.betting_reminders.get().cloned() {
             let guild_id = pending.guild_id;
             let pending_match_id = pending.pending_match_id;
-            let lobby_kind = match parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref()) {
-                LobbyKind::Open => ReminderLobbyKind::Open,
-                LobbyKind::LowSkill => ReminderLobbyKind::LowSkill,
-            };
+            let lobby_kind = pending.state.lobby();
             tokio::spawn(async move {
                 if let Err(error) = reminders
                     .notify_betting(guild_id, lock_until, pending_match_id, lobby_kind)
@@ -5778,7 +5624,7 @@ impl MatchHandler {
                     lock_until: Some(expected_lock_until),
                     pending_match_id: Some(pending_match_id),
                     is_final_warning,
-                    now: unix_seconds(),
+                    now: unix_now(),
                     pending_state: &pending_state,
                     message_info: &message_info,
                     totals: ReminderPotTotals {
@@ -5981,7 +5827,7 @@ impl AdminMatchControl for MatchHandler {
             repository.extend_betting_atomic(
                 request.guild_id,
                 request.pending_match_id,
-                unix_seconds(),
+                unix_now(),
                 extension_seconds,
             )
         })
@@ -5997,11 +5843,7 @@ impl AdminMatchControl for MatchHandler {
             pending_match_id: request.pending_match_id,
             old_bet_lock_until: extension.old_lock_until,
             new_bet_lock_until: extension.new_lock_until,
-            lobby_label: parse_persisted_lobby_kind(
-                extension.pending_match.state.lobby_kind.as_deref(),
-            )
-            .label()
-            .to_owned(),
+            lobby_label: extension.pending_match.state.lobby().label().to_owned(),
             jump_url: extension.pending_match.state.shuffle_message_jump_url,
             refreshed_routes,
             refresh_failures,
@@ -6049,13 +5891,6 @@ impl AdminMatchControl for MatchHandler {
 
 fn checked_i32(value: i64, name: &'static str) -> Result<i32, MatchProviderBuildError> {
     i32::try_from(value).map_err(|_| MatchProviderBuildError::InvalidConfig(name))
-}
-
-fn unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
 }
 
 fn reminder_type(kind: BettingReminderType) -> MessageReminderType {
@@ -6123,7 +5958,7 @@ fn reminder_pending_state(pending: &PendingMatchRecord) -> PendingBettingState {
         },
         bet_lock_until: pending.state.bet_lock_until,
         pending_match_id: Some(pending.pending_match_id),
-        lobby_kind: parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref()),
+        lobby_kind: pending.state.lobby(),
         bet_seed_radiant: betting_seed.radiant,
         bet_seed_dire: betting_seed.dire,
         bet_seed_bonus: betting_seed.bonus,
@@ -6181,21 +6016,6 @@ async fn followup_ephemeral(
 }
 
 const RETIRED_MATCH_MESSAGE: &str = "This pending match contains retired test players. Use `/record` with the abort result to refund it.";
-
-fn parse_lobby_kind(value: &str) -> Result<LobbyKind, InteractionHandlerError> {
-    match value {
-        "open" => Ok(LobbyKind::Open),
-        "lowskill" => Ok(LobbyKind::LowSkill),
-        value => Err(format!("unknown lobby kind {value:?}").into()),
-    }
-}
-
-fn parse_persisted_lobby_kind(value: Option<&str>) -> LobbyKind {
-    match value {
-        Some("lowskill") => LobbyKind::LowSkill,
-        _ => LobbyKind::Open,
-    }
-}
 
 const fn first_pick_team(radiant: bool) -> &'static str {
     if radiant { "Radiant" } else { "Dire" }
@@ -6308,13 +6128,6 @@ fn lobby_wait_minutes(
             })
         })
         .collect()
-}
-
-fn lobby_kind_value(kind: LobbyKind) -> &'static str {
-    match kind {
-        LobbyKind::Open => "open",
-        LobbyKind::LowSkill => "lowskill",
-    }
 }
 
 fn sql_datetime(value: &SqlValue) -> Option<DateTime<Utc>> {

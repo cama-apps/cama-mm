@@ -5,9 +5,8 @@
 
 use std::fmt;
 
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::JOPACOIN_EMOTE;
-
-use crate::embeds::LobbyKind;
 
 pub type DiscordId = i64;
 pub type GuildId = i64;

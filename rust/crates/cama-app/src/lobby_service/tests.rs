@@ -233,14 +233,7 @@ impl LobbyModerationPort for FakeModeration {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         Ok(state
-            .filter(|state| {
-                state.scope == SuspensionScope::All
-                    || state.scope
-                        == match lobby_scope.kind {
-                            LobbyKind::Open => SuspensionScope::Open,
-                            LobbyKind::LowSkill => SuspensionScope::Lowskill,
-                        }
-            })
+            .filter(|state| state.scope.covers(lobby_scope.kind))
             .map(Into::into))
     }
 }
@@ -389,14 +382,7 @@ impl LobbyModerationPort for HookModeration {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-            .filter(|state| {
-                state.scope == SuspensionScope::All
-                    || state.scope
-                        == match lobby_scope.kind {
-                            LobbyKind::Open => SuspensionScope::Open,
-                            LobbyKind::LowSkill => SuspensionScope::Lowskill,
-                        }
-            });
+            .filter(|state| state.scope.covers(lobby_scope.kind));
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let hook = self
             .hook
@@ -421,19 +407,15 @@ fn persisted_record(service: &TestService, lobby_scope: LobbyScope) -> Persisted
 
 #[derive(Debug, Default)]
 struct FakePreviews {
-    calls: Mutex<Vec<(GuildId, i64)>>,
+    calls: Mutex<Vec<GuildId>>,
 }
 
 impl FirstGamePoolPreviewPort for FakePreviews {
-    fn first_game_pool_previews(
-        &self,
-        guild_id: GuildId,
-        seed_amount: i64,
-    ) -> FirstGamePoolPreviews {
+    fn first_game_pool_previews(&self, guild_id: GuildId) -> FirstGamePoolPreviews {
         self.calls
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push((guild_id, seed_amount));
+            .push(guild_id);
         FirstGamePoolPreviews {
             open: 125,
             low_skill: 275,
@@ -464,7 +446,7 @@ fn assert_bonus_pool(kind: LobbyKind, expected_amount: i64) {
             .calls
             .lock()
             .unwrap_or_else(|error| error.into_inner()),
-        vec![(GUILD, DOTA_BET_SEED_AMOUNT)]
+        vec![GUILD]
     );
 }
 
@@ -625,7 +607,10 @@ fn test_reserved_player_cannot_leave_or_join_the_other_lobby_until_released() {
         .expect("low-skill lobby");
     assert_joined(&service.join_lobby(UserId(1), scope(LobbyKind::Open)));
     assert!(service.reserve_lobby_players(&users(&[1]), scope(LobbyKind::Open)));
-    assert!(!service.leave_lobby(UserId(1), scope(LobbyKind::Open)));
+    assert_eq!(
+        service.leave_lobby(UserId(1), scope(LobbyKind::Open)),
+        Ok(false)
+    );
     assert_eq!(
         service
             .join_lobby(UserId(1), scope(LobbyKind::LowSkill))
@@ -634,7 +619,10 @@ fn test_reserved_player_cannot_leave_or_join_the_other_lobby_until_released() {
     );
     service.release_lobby_players(&users(&[1]), scope(LobbyKind::Open));
     assert_joined(&service.join_lobby(UserId(1), scope(LobbyKind::LowSkill)));
-    assert!(service.leave_lobby(UserId(1), scope(LobbyKind::Open)));
+    assert_eq!(
+        service.leave_lobby(UserId(1), scope(LobbyKind::Open)),
+        Ok(true)
+    );
 }
 
 #[test]
@@ -649,8 +637,14 @@ fn test_open_reservation_does_not_pin_the_lowskill_seat() {
     assert_joined(&service.join_lobby(UserId(1), scope(LobbyKind::Open)));
     assert_joined(&service.join_lobby(UserId(1), scope(LobbyKind::LowSkill)));
     assert!(service.reserve_lobby_players(&users(&[1]), scope(LobbyKind::Open)));
-    assert!(service.leave_lobby(UserId(1), scope(LobbyKind::LowSkill)));
-    assert!(!service.leave_lobby(UserId(1), scope(LobbyKind::Open)));
+    assert_eq!(
+        service.leave_lobby(UserId(1), scope(LobbyKind::LowSkill)),
+        Ok(true)
+    );
+    assert_eq!(
+        service.leave_lobby(UserId(1), scope(LobbyKind::Open)),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -661,7 +655,7 @@ fn test_remove_players_from_lobby_drops_only_the_seated_ids_it_was_given() {
     }
     assert_eq!(
         service.remove_players_from_lobby(&users(&[1, 2, 4]), scope(LobbyKind::Open)),
-        users(&[1, 2])
+        Ok(users(&[1, 2]))
     );
     assert_eq!(
         service
@@ -678,10 +672,9 @@ fn test_remove_players_from_lobby_is_a_no_op_when_the_lobby_is_absent() {
     service
         .get_or_create_lobby(None, scope(LobbyKind::Open))
         .expect("open lobby");
-    assert!(
-        service
-            .remove_players_from_lobby(&users(&[1, 2]), scope(LobbyKind::LowSkill))
-            .is_empty()
+    assert_eq!(
+        service.remove_players_from_lobby(&users(&[1, 2]), scope(LobbyKind::LowSkill)),
+        Ok(BTreeSet::new())
     );
     assert_eq!(service.get_lobby(scope(LobbyKind::LowSkill)), None);
 }
@@ -694,7 +687,7 @@ fn test_remove_players_from_lobby_skips_players_its_own_match_reserved() {
     assert!(service.reserve_lobby_players(&users(&[1]), scope(LobbyKind::Open)));
     assert_eq!(
         service.remove_players_from_lobby(&users(&[1, 2]), scope(LobbyKind::Open)),
-        users(&[2])
+        Ok(users(&[2]))
     );
     assert_eq!(
         service
@@ -749,7 +742,7 @@ fn test_lobby_metadata_is_isolated_by_kind() {
         .get_or_create_lobby(None, low_skill)
         .expect("low-skill lobby");
     assert!(
-        service.try_set_lobby_message_ids(
+        service.set_lobby_message_ids(
             open,
             LobbyMessageIds {
                 message_id: Some(MessageId(101)),
@@ -759,7 +752,7 @@ fn test_lobby_metadata_is_isolated_by_kind() {
         ) == Ok(true)
     );
     assert!(
-        service.try_set_lobby_message_ids(
+        service.set_lobby_message_ids(
             low_skill,
             LobbyMessageIds {
                 message_id: Some(MessageId(102)),
@@ -797,7 +790,7 @@ fn test_resetting_one_lobby_kind_leaves_the_other_open() {
     service
         .get_or_create_lobby(None, low_skill)
         .expect("low-skill lobby");
-    assert!(service.reset_lobby(low_skill));
+    assert_eq!(service.reset_lobby(low_skill), Ok(true));
     assert_eq!(service.get_lobby(low_skill), None);
     assert!(service.get_lobby(open).is_some());
 }
@@ -861,7 +854,7 @@ fn suspension_gate_is_kind_scoped_and_preserves_exact_context() {
                 );
             } else {
                 assert_joined(&outcome);
-                assert!(service.leave_lobby(UserId(10), scope(kind)));
+                assert_eq!(service.leave_lobby(UserId(10), scope(kind)), Ok(true));
             }
         }
     }
@@ -977,7 +970,7 @@ fn assert_scoped_suspension(suspension_scope: SuspensionScope, blocked: &[LobbyK
             );
         } else {
             assert_joined(&outcome);
-            assert!(service.leave_lobby(UserId(10), scope(kind)));
+            assert_eq!(service.leave_lobby(UserId(10), scope(kind)), Ok(true));
         }
     }
 }
@@ -1274,23 +1267,23 @@ fn test_durable_writes_never_hold_the_reader_lock() {
     assert_joined(&service.join_lobby(UserId(11), scope(LobbyKind::Open)));
     assert!(
         service
-            .try_set_lobby_message_ids(scope(LobbyKind::Open), LobbyMessageIds::default())
+            .set_lobby_message_ids(scope(LobbyKind::Open), LobbyMessageIds::default())
             .expect("set message ids")
     );
     assert_eq!(
         service
-            .try_remove_players_from_lobby(&users(&[11]), scope(LobbyKind::Open))
+            .remove_players_from_lobby(&users(&[11]), scope(LobbyKind::Open))
             .expect("remove players"),
         users(&[11])
     );
     assert!(
         service
-            .try_leave_lobby(UserId(10), scope(LobbyKind::Open))
+            .leave_lobby(UserId(10), scope(LobbyKind::Open))
             .expect("leave lobby")
     );
     assert!(
         service
-            .try_reset_lobby(scope(LobbyKind::Open))
+            .reset_lobby(scope(LobbyKind::Open))
             .expect("reset lobby")
     );
 }
@@ -1339,7 +1332,7 @@ fn test_a_join_survives_a_concurrent_removal_that_cloned_before_it() {
 
     assert_eq!(
         service
-            .try_remove_players_from_lobby(&users(&[11]), scope(LobbyKind::Open))
+            .remove_players_from_lobby(&users(&[11]), scope(LobbyKind::Open))
             .expect("remove players"),
         users(&[11])
     );

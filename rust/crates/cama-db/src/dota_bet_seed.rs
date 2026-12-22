@@ -4,9 +4,10 @@
 //! module only opens an already-migrated database through
 //! [`crate::open_runtime_connection`]. DDL is confined to disposable tests.
 
+use cama_domain::dota_lobby::LobbyKind;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -17,42 +18,17 @@ pub enum BettingMode {
     House,
 }
 
-impl BettingMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pool => "pool",
-            Self::House => "house",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BettingTeam {
     Radiant,
     Dire,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FirstGameLobby {
-    Open,
-    LowSkill,
-}
-
-impl FirstGameLobby {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::LowSkill => "lowskill",
-        }
-    }
-
-    const fn pool_column(self) -> &'static str {
-        match self {
-            Self::Open => "first_game_open_pool",
-            Self::LowSkill => "first_game_lowskill_pool",
-        }
+/// The `nonprofit_fund` column holding a lobby's stacked first-game pool.
+pub(crate) const fn first_game_pool_column(lobby: LobbyKind) -> &'static str {
+    match lobby {
+        LobbyKind::Open => "first_game_open_pool",
+        LobbyKind::LowSkill => "first_game_lowskill_pool",
     }
 }
 
@@ -147,24 +123,6 @@ pub struct SeedAbort {
     pub consumed: SeedReservation,
     pub first_game_restored: i64,
     pub returned_to_fund: i64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SeedStock {
-    pub available: i64,
-    pub queued: i64,
-    pub first_game_pools: i64,
-    pub active_first_game_claims: i64,
-}
-
-impl SeedStock {
-    #[must_use]
-    pub const fn monetary_stock(self) -> i64 {
-        self.available
-            .saturating_add(self.queued)
-            .saturating_add(self.first_game_pools)
-            .saturating_add(self.active_first_game_claims)
-    }
 }
 
 #[derive(Debug, Error)]
@@ -349,7 +307,7 @@ impl DotaBetSeedRepository {
     pub fn claim_first_game_pool(
         &self,
         guild_id: Option<i64>,
-        lobby: FirstGameLobby,
+        lobby: LobbyKind,
         game_date: &str,
         pending_match_id: i64,
     ) -> Result<i64, DotaBetSeedRepositoryError> {
@@ -388,7 +346,7 @@ impl DotaBetSeedRepository {
         ensure_fund_row(&transaction, guild_id)?;
         let select_pool = format!(
             "SELECT COALESCE({}, 0) FROM nonprofit_fund WHERE guild_id = ?1",
-            lobby.pool_column()
+            first_game_pool_column(lobby)
         );
         let amount = transaction
             .query_row(&select_pool, [guild_id], |row| row.get::<_, i64>(0))?
@@ -397,7 +355,7 @@ impl DotaBetSeedRepository {
             let clear_pool = format!(
                 "UPDATE nonprofit_fund SET {} = 0, updated_at = CURRENT_TIMESTAMP
                   WHERE guild_id = ?1",
-                lobby.pool_column()
+                first_game_pool_column(lobby)
             );
             transaction.execute(&clear_pool, [guild_id])?;
         }
@@ -424,7 +382,7 @@ impl DotaBetSeedRepository {
     pub fn claim_wednesday_pool(
         &self,
         guild_id: Option<i64>,
-        lobby: FirstGameLobby,
+        lobby: LobbyKind,
         game_date: &str,
         pending_match_id: i64,
     ) -> Result<i64, DotaBetSeedRepositoryError> {
@@ -497,7 +455,7 @@ impl DotaBetSeedRepository {
         let guild_id = Self::normalize_guild_id(guild_id);
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = seed_state_in_txn(&transaction, guild_id, pending_match_id)?;
+        let existing = read_seed_state(&transaction, guild_id, pending_match_id)?;
         if existing.reserved > 0 {
             transaction.commit()?;
             return Ok(existing);
@@ -560,101 +518,16 @@ impl DotaBetSeedRepository {
         Ok(reservation)
     }
 
-    /// Test fixture: read a pending match's persisted seed reservation.
-    #[cfg(test)]
-    pub(crate) fn seed_state(
-        &self,
-        guild_id: Option<i64>,
-        pending_match_id: i64,
-    ) -> Result<SeedReservation, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let connection = open_runtime_connection(&self.path)?;
-        seed_state_on_connection(&connection, guild_id, pending_match_id)
-    }
-
-    /// Atomically zero the pending payload, restore any unsettled first-game
-    /// claim to its lobby pool, and return the remaining seed to the nonprofit
-    /// reserve. Repeating an abort is a no-op.
-    pub fn abort_seed_atomic(
-        &self,
-        guild_id: Option<i64>,
-        pending_match_id: i64,
-    ) -> Result<SeedAbort, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = abort_seed_in_transaction(&transaction, guild_id, pending_match_id)?;
-        transaction.commit()?;
-        Ok(result)
-    }
-
-    pub fn nonprofit_balance(
-        &self,
-        guild_id: Option<i64>,
-    ) -> Result<i64, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let connection = open_runtime_connection(&self.path)?;
-        Ok(connection
-            .query_row(
-                "SELECT COALESCE(total_collected, 0) FROM nonprofit_fund
-                  WHERE guild_id = ?1",
-                [guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0))
-    }
-
-    pub fn pool_balances(
-        &self,
-        guild_id: Option<i64>,
-    ) -> Result<FirstGamePoolBalances, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let connection = open_runtime_connection(&self.path)?;
-        pool_balances_on_connection(&connection, guild_id)
-    }
-
-    /// Return the amount each lobby could seed if it shuffled
-    /// immediately, without changing any persisted state.
+    /// Preview the daily award each lobby would claim if it shuffled now.
     ///
-    /// When a current game date and positive daily amount are supplied, the
-    /// preview simulates the same oldest-first daily funding
-    /// performed by [`Self::fund_first_game_pools`]. A queued next-match pot
-    /// takes precedence over the regular capped seed exactly as it does during
-    /// reservation.
-    pub fn first_game_pool_previews(
-        &self,
-        guild_id: Option<i64>,
-        regular_seed_amount: i64,
-        game_date: Option<&str>,
-        daily_amount: i64,
-    ) -> Result<FirstGamePoolBalances, DotaBetSeedRepositoryError> {
-        self.first_game_pool_previews_inner(
-            guild_id,
-            regular_seed_amount,
-            game_date,
-            daily_amount,
-            true,
-        )
-    }
-
-    /// Preview daily player awards, excluding betting seed and queued pots.
+    /// With a game date and a positive daily amount, this simulates the
+    /// oldest-first funding of [`Self::fund_first_game_pools`]. Betting seed
+    /// and queued pots are not part of the award. Nothing is persisted.
     pub fn first_game_player_pool_previews(
         &self,
         guild_id: Option<i64>,
         game_date: Option<&str>,
         daily_amount: i64,
-    ) -> Result<FirstGamePoolBalances, DotaBetSeedRepositoryError> {
-        self.first_game_pool_previews_inner(guild_id, 0, game_date, daily_amount, false)
-    }
-
-    fn first_game_pool_previews_inner(
-        &self,
-        guild_id: Option<i64>,
-        regular_seed_amount: i64,
-        game_date: Option<&str>,
-        daily_amount: i64,
-        include_regular: bool,
     ) -> Result<FirstGamePoolBalances, DotaBetSeedRepositoryError> {
         let target = if daily_amount > 0 {
             game_date.map(CivilDate::parse).transpose()?
@@ -666,7 +539,6 @@ impl DotaBetSeedRepository {
         let row = connection
             .query_row(
                 "SELECT COALESCE(fund.total_collected, 0),
-                        COALESCE(fund.next_match_pot, 0),
                         COALESCE(fund.first_game_open_pool, 0),
                         COALESCE(fund.first_game_lowskill_pool, 0),
                         (SELECT MAX(days.game_date)
@@ -680,20 +552,19 @@ impl DotaBetSeedRepository {
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let (available, queued, open, low_skill, last_processed) = row.unwrap_or_default();
+        let (available, open, low_skill, last_processed) = row.unwrap_or_default();
 
         let mut available = available.max(0);
         let mut previews = FirstGamePoolBalances {
             open: open.max(0),
             low_skill: low_skill.max(0),
         };
-        if let (Some(target), true) = (target, daily_amount > 0) {
+        if let Some(target) = target {
             let last_processed = last_processed
                 .as_deref()
                 .map(CivilDate::parse)
@@ -726,10 +597,13 @@ impl DotaBetSeedRepository {
                 let claimed = statement
                     .query_map(params![guild_id, date], |row| row.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?;
-                if !claimed.iter().any(|kind| kind == "open") {
+                if !claimed.iter().any(|kind| kind == LobbyKind::Open.as_str()) {
                     previews.open = previews.open.saturating_add(WEDNESDAY_MATCH_POOL_BONUS);
                 }
-                if !claimed.iter().any(|kind| kind == "lowskill") {
+                if !claimed
+                    .iter()
+                    .any(|kind| kind == LobbyKind::LowSkill.as_str())
+                {
                     previews.low_skill = previews
                         .low_skill
                         .saturating_add(WEDNESDAY_MATCH_POOL_BONUS);
@@ -737,59 +611,7 @@ impl DotaBetSeedRepository {
             }
         }
 
-        let regular_seed = if !include_regular {
-            0
-        } else if queued > 0 {
-            queued
-        } else {
-            available.min(regular_seed_amount.max(0))
-        };
-        previews.open = previews.open.saturating_add(regular_seed);
-        previews.low_skill = previews.low_skill.saturating_add(regular_seed);
         Ok(previews)
-    }
-
-    /// Narrow monetary-stock view used to prove that a claimed first-game pool
-    /// remains reserve stock while its pending match exists.
-    #[cfg(test)]
-    pub(crate) fn seed_stock(
-        &self,
-        guild_id: Option<i64>,
-    ) -> Result<SeedStock, DotaBetSeedRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let connection = open_runtime_connection(&self.path)?;
-        connection
-            .query_row(
-                "WITH reserve AS (
-                     SELECT COALESCE(total_collected, 0) AS available,
-                            COALESCE(next_match_pot, 0) AS queued,
-                            COALESCE(first_game_open_pool, 0)
-                              + COALESCE(first_game_lowskill_pool, 0)
-                              AS first_game_pools
-                       FROM nonprofit_fund WHERE guild_id = ?1
-                 ), claims AS (
-                     SELECT COALESCE(SUM(c.amount), 0) AS active
-                       FROM first_game_pool_claims c
-                       JOIN pending_matches p
-                         ON p.guild_id = c.guild_id
-                        AND p.pending_match_id = c.pending_match_id
-                      WHERE c.guild_id = ?1 AND c.settled = 0
-                 )
-                 SELECT COALESCE((SELECT available FROM reserve), 0),
-                        COALESCE((SELECT queued FROM reserve), 0),
-                        COALESCE((SELECT first_game_pools FROM reserve), 0),
-                        COALESCE((SELECT active FROM claims), 0)",
-                [guild_id],
-                |row| {
-                    Ok(SeedStock {
-                        available: row.get(0)?,
-                        queued: row.get(1)?,
-                        first_game_pools: row.get(2)?,
-                        active_first_game_claims: row.get(3)?,
-                    })
-                },
-            )
-            .map_err(Into::into)
     }
 }
 
@@ -912,74 +734,49 @@ fn ensure_pending_match(
     }
 }
 
-#[cfg(test)]
-fn seed_state_on_connection(
-    connection: &rusqlite::Connection,
+fn read_seed_state(
+    connection: &Connection,
     guild_id: i64,
     pending_match_id: i64,
 ) -> Result<SeedReservation, DotaBetSeedRepositoryError> {
     connection
         .query_row(
-            seed_state_sql(),
+            "SELECT
+                 CASE WHEN json_valid(payload)
+                      THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_reserved'), 0) AS INTEGER)
+                      ELSE 0 END,
+                 CASE WHEN json_valid(payload)
+                      THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_radiant'), 0) AS INTEGER)
+                      ELSE 0 END,
+                 CASE WHEN json_valid(payload)
+                      THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_dire'), 0) AS INTEGER)
+                      ELSE 0 END,
+                 CASE WHEN json_valid(payload)
+                      THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_bonus'), 0) AS INTEGER)
+                      ELSE 0 END,
+                 CASE WHEN json_valid(payload)
+                      THEN CAST(COALESCE(json_extract(payload, '$.first_game_pool_reserved'), 0) AS INTEGER)
+                      ELSE 0 END
+               FROM pending_matches
+              WHERE guild_id = ?1 AND pending_match_id = ?2",
             params![guild_id, pending_match_id],
-            seed_state_from_row,
+            |row| {
+                Ok(SeedReservation {
+                    reserved: row.get::<_, i64>(0)?.max(0),
+                    split: SeedSplit {
+                        radiant: row.get::<_, i64>(1)?.max(0),
+                        dire: row.get::<_, i64>(2)?.max(0),
+                        bonus: row.get::<_, i64>(3)?.max(0),
+                    },
+                    first_game_reserved: row.get::<_, i64>(4)?.max(0),
+                })
+            },
         )
         .optional()?
         .ok_or(DotaBetSeedRepositoryError::MissingPendingMatch {
             guild_id,
             pending_match_id,
         })
-}
-
-fn seed_state_in_txn(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-    pending_match_id: i64,
-) -> Result<SeedReservation, DotaBetSeedRepositoryError> {
-    transaction
-        .query_row(
-            seed_state_sql(),
-            params![guild_id, pending_match_id],
-            seed_state_from_row,
-        )
-        .optional()?
-        .ok_or(DotaBetSeedRepositoryError::MissingPendingMatch {
-            guild_id,
-            pending_match_id,
-        })
-}
-
-fn seed_state_sql() -> &'static str {
-    "SELECT
-         CASE WHEN json_valid(payload)
-              THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_reserved'), 0) AS INTEGER)
-              ELSE 0 END,
-         CASE WHEN json_valid(payload)
-              THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_radiant'), 0) AS INTEGER)
-              ELSE 0 END,
-         CASE WHEN json_valid(payload)
-              THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_dire'), 0) AS INTEGER)
-              ELSE 0 END,
-         CASE WHEN json_valid(payload)
-              THEN CAST(COALESCE(json_extract(payload, '$.bet_seed_bonus'), 0) AS INTEGER)
-              ELSE 0 END,
-         CASE WHEN json_valid(payload)
-              THEN CAST(COALESCE(json_extract(payload, '$.first_game_pool_reserved'), 0) AS INTEGER)
-              ELSE 0 END
-       FROM pending_matches
-      WHERE guild_id = ?1 AND pending_match_id = ?2"
-}
-
-fn seed_state_from_row(row: &rusqlite::Row<'_>) -> Result<SeedReservation, rusqlite::Error> {
-    Ok(SeedReservation {
-        reserved: row.get::<_, i64>(0)?.max(0),
-        split: SeedSplit {
-            radiant: row.get::<_, i64>(1)?.max(0),
-            dire: row.get::<_, i64>(2)?.max(0),
-            bonus: row.get::<_, i64>(3)?.max(0),
-        },
-        first_game_reserved: row.get::<_, i64>(4)?.max(0),
-    })
 }
 
 fn write_seed_state(
@@ -1025,7 +822,7 @@ fn consume_seed_state(
     guild_id: i64,
     pending_match_id: i64,
 ) -> Result<SeedReservation, DotaBetSeedRepositoryError> {
-    let seed = seed_state_in_txn(transaction, guild_id, pending_match_id)?;
+    let seed = read_seed_state(transaction, guild_id, pending_match_id)?;
     if seed != SeedReservation::default() {
         write_seed_state(
             transaction,
@@ -1079,11 +876,10 @@ fn release_first_game_claim(
         return Ok(0);
     };
     let amount = amount.max(0);
-    let pool_column = match lobby_kind.as_str() {
-        "open" => FirstGameLobby::Open.pool_column(),
-        "lowskill" => FirstGameLobby::LowSkill.pool_column(),
-        _ => return Ok(0),
+    let Some(lobby) = LobbyKind::parse(&lobby_kind) else {
+        return Ok(0);
     };
+    let pool_column = first_game_pool_column(lobby);
     if amount > 0 {
         let restore = format!(
             "UPDATE nonprofit_fund
@@ -1167,27 +963,6 @@ fn credit_fund(
         params![amount, guild_id],
     )?;
     Ok(())
-}
-
-fn pool_balances_on_connection(
-    connection: &rusqlite::Connection,
-    guild_id: i64,
-) -> Result<FirstGamePoolBalances, DotaBetSeedRepositoryError> {
-    Ok(connection
-        .query_row(
-            "SELECT COALESCE(first_game_open_pool, 0),
-                    COALESCE(first_game_lowskill_pool, 0)
-               FROM nonprofit_fund WHERE guild_id = ?1",
-            [guild_id],
-            |row| {
-                Ok(FirstGamePoolBalances {
-                    open: row.get(0)?,
-                    low_skill: row.get(1)?,
-                })
-            },
-        )
-        .optional()?
-        .unwrap_or_default())
 }
 
 fn pool_balances_in_txn(

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cama_app::drawing::draw_prediction_market_chart;
@@ -19,6 +19,7 @@ use cama_db::prediction_worker_repository::{
     PredictionRefreshSettings, PredictionWorkerRepository, RefreshRequest,
 };
 use cama_db::predictions_repository::{Book, MarketSnapshot};
+use cama_domain::clock::{SharedClock, SystemClock};
 use cama_domain::discord_content::UNKNOWN_PLAYER;
 use chrono::{DateTime, TimeZone, Utc};
 use tracing::{info, warn};
@@ -147,22 +148,6 @@ pub(crate) fn unresolved_prediction_text(text: &str) -> String {
     )
 }
 
-trait PredictionClock: Send + Sync {
-    fn now_seconds(&self) -> i64;
-}
-
-#[derive(Default)]
-struct SystemPredictionClock;
-
-impl PredictionClock for SystemPredictionClock {
-    fn now_seconds(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs().try_into().unwrap_or(i64::MAX))
-            .unwrap_or_default()
-    }
-}
-
 trait PredictionDriftSource: Send + Sync {
     fn drift(&self, minimum: i64, maximum: i64) -> i64;
 }
@@ -187,7 +172,7 @@ pub struct PredictionRefreshWorker {
     wake_interval: Duration,
     contract_value: i64,
     discord: Arc<dyn PredictionDiscordPort>,
-    clock: Arc<dyn PredictionClock>,
+    clock: SharedClock,
     drift: Arc<dyn PredictionDriftSource>,
 }
 
@@ -207,7 +192,7 @@ impl PredictionRefreshWorker {
             wake_interval: worker_config.refresh_wake_interval,
             contract_value: worker_config.contract_value,
             discord,
-            clock: Arc::new(SystemPredictionClock),
+            clock: Arc::new(SystemClock),
             drift: Arc::new(UniformPredictionDrift),
         }
     }
@@ -218,7 +203,7 @@ impl PredictionRefreshWorker {
         settings: PredictionRefreshSettings,
         wake_interval: Duration,
         discord: Arc<dyn PredictionDiscordPort>,
-        clock: Arc<dyn PredictionClock>,
+        clock: SharedClock,
         drift: Arc<dyn PredictionDriftSource>,
     ) -> Self {
         Self {
@@ -440,7 +425,7 @@ impl PredictionRefreshWorker {
     }
 
     async fn wake_once(&self, context: &WorkerContext) -> Result<(), String> {
-        let now = self.clock.now_seconds();
+        let now = self.clock.now();
         let live_guilds = self
             .discord
             .live_guild_ids()?
@@ -530,7 +515,7 @@ pub struct PredictionDigestWorker {
     refresh_seconds: i64,
     anchor_hour_utc: u32,
     wake_interval: Duration,
-    clock: Arc<dyn PredictionClock>,
+    clock: SharedClock,
 }
 
 impl PredictionDigestWorker {
@@ -549,7 +534,7 @@ impl PredictionDigestWorker {
             refresh_seconds: worker_config.refresh.refresh_seconds,
             anchor_hour_utc: worker_config.digest_hour_utc,
             wake_interval: worker_config.digest_wake_interval,
-            clock: Arc::new(SystemPredictionClock),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -561,7 +546,7 @@ impl PredictionDigestWorker {
         refresh_seconds: i64,
         anchor_hour_utc: u32,
         wake_interval: Duration,
-        clock: Arc<dyn PredictionClock>,
+        clock: SharedClock,
     ) -> Self {
         Self {
             repository: PredictionWorkerRepository::new(database_path),
@@ -712,7 +697,7 @@ impl PredictionDigestWorker {
             .iter()
             .map(|destination| (destination.guild_id, destination.channel_id))
             .collect::<BTreeMap<_, _>>();
-        let now = self.clock.now_seconds();
+        let now = self.clock.now();
         let slot = latest_digest_slot(now, self.anchor_hour_utc)?;
         let mut failures = Vec::new();
         for destination in destinations {

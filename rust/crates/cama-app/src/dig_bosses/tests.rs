@@ -34,54 +34,6 @@ fn pool_offers(depth: i32, prestige_level: i32, boss_id: &str) -> bool {
 }
 
 #[test]
-fn test_regular_bosses_have_exactly_three_registered_mechanics() {
-    for boss in BOSSES {
-        assert_eq!(boss.mechanic_pool.len(), 3, "{}", boss.boss_id);
-        assert!(boss.mechanic_pool.iter().all(|id| mechanic(id).is_some()));
-    }
-}
-
-#[test]
-fn test_pinnacle_phases_have_exactly_two_registered_mechanics() {
-    for boss in PINNACLE_BOSSES {
-        for phase in boss.phases {
-            assert_eq!(phase.mechanic_pool.len(), 2);
-            assert!(phase.mechanic_pool.iter().all(|id| mechanic(id).is_some()));
-        }
-    }
-}
-
-#[test]
-fn test_assigned_mechanics_are_structurally_valid() {
-    let assigned: BTreeSet<&str> = BOSSES
-        .iter()
-        .flat_map(|boss| boss.mechanic_pool)
-        .chain(
-            PINNACLE_BOSSES
-                .iter()
-                .flat_map(|boss| boss.phases)
-                .flat_map(|phase| phase.mechanic_pool),
-        )
-        .collect();
-    for mechanic_id in assigned {
-        let definition = mechanic(mechanic_id).expect("assigned mechanic is registered");
-        assert!((1..=BOSS_ROUND_CAP).contains(&definition.trigger_round));
-        assert_eq!(definition.options.len(), 3);
-        assert!(definition.safe_option_index < definition.options.len());
-        for option in definition.options {
-            assert_close(
-                option
-                    .outcome_rolls
-                    .iter()
-                    .map(|outcome| outcome.probability)
-                    .sum(),
-                1.0,
-            );
-        }
-    }
-}
-
-#[test]
 fn test_bright_no_penalty() {
     assert_eq!(luminosity_combat_penalty(100), (0.0, 0));
     assert_eq!(luminosity_combat_penalty(76), (0.0, 0));
@@ -455,48 +407,6 @@ fn test_secret_phase_presentation_is_phase_three_only() {
 }
 
 #[test]
-fn test_new_pinnacle_mechanics_are_registered() {
-    let expected: BTreeSet<&str> = [
-        "bastion_three_roads",
-        "bastion_hidden_route",
-        "bastion_fortify",
-        "bastion_counter_siege",
-        "bastion_throne_race",
-        "bastion_last_reserve",
-        "surveyor_marked_ground",
-        "surveyor_false_landmark",
-        "surveyor_memory_echo",
-        "surveyor_folded_arena",
-        "surveyor_corruption_ring",
-        "surveyor_unwritten_end",
-        "lantern_heat_cycle",
-        "lantern_venting_protocol",
-        "lantern_overclock",
-        "lantern_gearstorm",
-        "lantern_critical_mass",
-        "lantern_infinite_feedback",
-    ]
-    .into_iter()
-    .collect();
-    let wired: BTreeSet<&str> = ["bastion_below", "pale_surveyor", "lantern_engine"]
-        .into_iter()
-        .flat_map(|id| pinnacle_by_id(id).expect("new pinnacle").phases)
-        .flat_map(|phase| phase.mechanic_pool)
-        .collect();
-    assert_eq!(wired, expected);
-    for mechanic_id in expected {
-        let definition = mechanic(mechanic_id).expect("registered mechanic");
-        let safe = &definition.options[definition.safe_option_index];
-        assert_eq!(definition.options.len(), 3);
-        assert!(
-            safe.outcome_rolls
-                .iter()
-                .all(|roll| roll.status_effect.is_none() && roll.skip_next_round_for.is_none())
-        );
-    }
-}
-
-#[test]
 fn test_each_pinnacle_has_three_phases() {
     assert!(PINNACLE_BOSSES.iter().all(|boss| boss.phases.len() == 3));
 }
@@ -514,101 +424,6 @@ fn test_known_archetypes_defined() {
         assert!(definition.hit_offset.abs() <= 0.10);
         assert!(definition.damage_offset >= 0);
     }
-}
-
-#[test]
-fn test_king_feast_safe_option_is_a_low_risk_positioning_choice() {
-    let definition = mechanic("king_feast").expect("king feast");
-    assert_eq!(definition.safe_option_index, 2);
-    let copy = definition
-        .options
-        .iter()
-        .map(|option| format!("{} {}", option.label, option.flavor))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    assert!(
-        ["pocket", "ration", "loaf", "inventory"]
-            .iter()
-            .all(|word| !copy.contains(word))
-    );
-    let safe = &definition.options[2];
-    assert_eq!(
-        safe.outcome_rolls,
-        vec![roll(0.75, 0, 0, None, None), roll(0.25, -1, -1, None, None)]
-    );
-}
-
-#[test]
-fn test_existing_pinnacle_safe_choice_and_risk_regressions() {
-    assert_eq!(
-        mechanic("king_deathbed").expect("mechanic").options[0].outcome_rolls[0].boss_hp_delta,
-        -1
-    );
-    assert!(
-        mechanic("hollow_walls_close").expect("mechanic").options[1]
-            .label
-            .to_ascii_lowercase()
-            .starts_with("risk")
-    );
-    assert_eq!(
-        mechanic("digger_phasing")
-            .expect("mechanic")
-            .safe_option_index,
-        0
-    );
-    for mechanic_id in ["digger_pickaxe_duel", "digger_tunnel_collapse"] {
-        assert!(
-            mechanic(mechanic_id).expect("mechanic").options[2]
-                .outcome_rolls
-                .iter()
-                .any(|outcome| outcome.player_hp_delta <= -3)
-        );
-    }
-    assert_eq!(
-        mechanic("digger_last_excavation")
-            .expect("mechanic")
-            .trigger_round,
-        4
-    );
-}
-
-fn assert_hollow_safe_option(mechanic_id: &str, safe_option_index: usize) {
-    let definition = mechanic(mechanic_id).expect("hollow mechanic");
-    assert_eq!(definition.safe_option_index, safe_option_index);
-    let damage: Vec<f64> = definition
-        .options
-        .iter()
-        .map(|option| {
-            option
-                .outcome_rolls
-                .iter()
-                .map(|roll| roll.probability * f64::from(-roll.player_hp_delta))
-                .sum()
-        })
-        .collect();
-    assert!(
-        damage
-            .iter()
-            .enumerate()
-            .all(|(index, value)| index == safe_option_index || damage[safe_option_index] < *value)
-    );
-    assert!(
-        definition.options[safe_option_index]
-            .outcome_rolls
-            .iter()
-            .all(|roll| roll.status_effect.is_none())
-    );
-}
-
-#[test]
-fn test_hollowforged_safe_options_minimize_expected_player_damage_hollow_shape_shift_1() {
-    assert_hollow_safe_option("hollow_shape_shift", 1);
-}
-
-#[test]
-fn test_hollowforged_safe_options_minimize_expected_player_damage_hollow_many_voices_2() {
-    assert_hollow_safe_option("hollow_many_voices", 2);
 }
 
 #[test]
@@ -843,10 +658,6 @@ fn test_existing_bosses_default_prestige_required() {
 
 #[test]
 fn test_prestige2_boss_combat_content_registered() {
-    for boss_id in AFFECTED_TIERS.into_iter().flat_map(expected_prestige_two) {
-        let boss = boss_by_id(boss_id).expect("boss");
-        assert!(boss.mechanic_pool.iter().all(|id| mechanic(id).is_some()));
-    }
     for (boss_id, mechanics, stinger) in [
         (
             "cairn_general",

@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -18,6 +17,7 @@ use cama_db_core::profit_deductions::{
     DeductionLedgerContext, ProfitDeductionPolicy, withhold_profit_deductions,
 };
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 
 use crate::open_runtime_connection;
 
@@ -128,6 +128,7 @@ pub struct MafiaPlayer {
     pub acted: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MafiaPlayer {
     #[must_use]
     pub fn new(game_id: i64, discord_id: i64, guild_id: i64, role: MafiaRole) -> Self {
@@ -303,6 +304,7 @@ impl MafiaRepository {
         open_runtime_connection(&self.path)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_game(
         &self,
         guild_id: Option<i64>,
@@ -336,23 +338,6 @@ impl MafiaRepository {
             .query_row(
                 "SELECT * FROM mafia_games WHERE game_id = ?1",
                 [game_id],
-                row_to_game,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn get_game_for_date(
-        &self,
-        guild_id: Option<i64>,
-        game_date: &str,
-    ) -> Result<Option<MafiaGame>, MafiaRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT * FROM mafia_games WHERE guild_id = ?1 AND game_date = ?2
-                 ORDER BY game_id LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), game_date],
                 row_to_game,
             )
             .optional()
@@ -571,7 +556,7 @@ impl MafiaRepository {
                 game_id,
                 day_number,
                 phase.as_str(),
-                now_seconds(),
+                unix_now(),
             ],
         )? == 1)
     }
@@ -596,6 +581,7 @@ impl MafiaRepository {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_phase(
         &self,
         game_id: i64,
@@ -628,7 +614,7 @@ impl MafiaRepository {
             "UPDATE mafia_games
              SET phase='DAY', phase_started_at=?1
              WHERE game_id=?2 AND phase!='RESOLVED'",
-            params![now_seconds(), game_id],
+            params![unix_now(), game_id],
         )? == 1)
     }
 
@@ -773,6 +759,7 @@ impl MafiaRepository {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn add_players(
         &self,
         game_id: i64,
@@ -810,29 +797,7 @@ impl MafiaRepository {
             .map_err(Into::into)
     }
 
-    pub fn get_alive_players(
-        &self,
-        game_id: i64,
-        role: Option<MafiaRole>,
-    ) -> Result<Vec<MafiaPlayer>, MafiaRepositoryError> {
-        let connection = self.connection()?;
-        if let Some(role) = role {
-            query_players(
-                &connection,
-                "SELECT * FROM mafia_players
-                 WHERE game_id=?1 AND is_alive=1 AND role=?2 ORDER BY discord_id",
-                params![game_id, role.as_str()],
-            )
-        } else {
-            query_players(
-                &connection,
-                "SELECT * FROM mafia_players
-                 WHERE game_id=?1 AND is_alive=1 ORDER BY discord_id",
-                params![game_id],
-            )
-        }
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_player_alive(
         &self,
         game_id: i64,
@@ -846,7 +811,7 @@ impl MafiaRepository {
             params![
                 i64::from(alive),
                 eliminated_phase.map(MafiaPhase::as_str),
-                (!alive).then(now_seconds),
+                (!alive).then(unix_now),
                 game_id,
                 discord_id,
             ],
@@ -873,7 +838,7 @@ impl MafiaRepository {
                 action.action_type.as_str(),
                 action.phase.as_str(),
                 action.day_number,
-                now_seconds(),
+                unix_now(),
                 action.result,
             ],
         )?;
@@ -942,7 +907,7 @@ impl MafiaRepository {
                 action.action_type.as_str(),
                 action.phase.as_str(),
                 action.day_number,
-                now_seconds(),
+                unix_now(),
                 action.result,
             ],
         )?;
@@ -1054,22 +1019,6 @@ impl MafiaRepository {
         Ok(())
     }
 
-    pub fn is_opted_out(
-        &self,
-        guild_id: Option<i64>,
-        discord_id: i64,
-    ) -> Result<bool, MafiaRepositoryError> {
-        Ok(self
-            .connection()?
-            .query_row(
-                "SELECT 1 FROM mafia_optout WHERE discord_id=?1 AND guild_id=?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    }
-
     pub fn get_opted_out_player_ids(
         &self,
         guild_id: Option<i64>,
@@ -1094,24 +1043,10 @@ impl MafiaRepository {
                 Self::normalize_guild_id(guild_id),
                 SIGNUP_BUCKET,
                 discord_id,
-                now_seconds(),
+                unix_now(),
             ],
         )?;
         Ok(())
-    }
-
-    pub fn get_signups(&self, guild_id: Option<i64>) -> Result<Vec<i64>, MafiaRepositoryError> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT discord_id FROM mafia_signups
-             WHERE guild_id=?1 AND week_start=?2 ORDER BY created_at,discord_id",
-        )?;
-        Ok(statement
-            .query_map(
-                params![Self::normalize_guild_id(guild_id), SIGNUP_BUCKET],
-                |row| row.get(0),
-            )?
-            .collect::<Result<_, _>>()?)
     }
 
     pub fn get_eligible_signups(
@@ -1141,29 +1076,6 @@ impl MafiaRepository {
                 |row| row.get(0),
             )?
             .collect::<Result<_, _>>()?)
-    }
-
-    /// Test fixture: mark a game resolved without settlement.
-    #[cfg(test)]
-    pub(crate) fn finalize_game(
-        &self,
-        game_id: i64,
-        winner: MafiaWinner,
-        payout_per_winner: i64,
-        mvp_id: Option<i64>,
-    ) -> Result<(), MafiaRepositoryError> {
-        self.connection()?.execute(
-            "UPDATE mafia_games SET phase='RESOLVED',winner=?1,payout_per_winner=?2,
-                 mvp_id=?3,day_ended_at=?4 WHERE game_id=?5",
-            params![
-                winner.as_str(),
-                payout_per_winner,
-                mvp_id,
-                now_seconds(),
-                game_id
-            ],
-        )?;
-        Ok(())
     }
 
     pub fn cancel_game(
@@ -1612,48 +1524,14 @@ impl MafiaRepository {
                 day_number,
                 target_id,
                 contributor_id,
-                now_seconds()
+                unix_now()
             ],
         )?;
         transaction.commit()?;
         Ok(AddBountyResult::Added)
     }
 
-    pub fn bounty_count(&self, game_id: i64, day_number: i64) -> Result<i64, MafiaRepositoryError> {
-        Ok(self.connection()?.query_row(
-            "SELECT COUNT(*) FROM mafia_bounties WHERE game_id=?1 AND day_number=?2",
-            params![game_id, day_number],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// Resolve a correct-read bounty without allowing its parked stake to
-    /// consume unrelated nonprofit revenue.
-    #[cfg(test)]
-    pub(crate) fn resolve_day_bounties(
-        &self,
-        game_id: i64,
-        guild_id: Option<i64>,
-        day_number: i64,
-        lynched_id: Option<i64>,
-        lynched_was_mafia: bool,
-        alive_count: i64,
-    ) -> Result<BountyResolution, MafiaRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = resolve_bounties(
-            &transaction,
-            game_id,
-            Self::normalize_guild_id(guild_id),
-            day_number,
-            lynched_id,
-            lynched_was_mafia,
-            alive_count,
-        )?;
-        transaction.commit()?;
-        Ok(result)
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub fn player_balance(
         &self,
         discord_id: i64,
@@ -1702,6 +1580,7 @@ impl MafiaRepository {
         Ok(changed == 1)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn nonprofit_fund(&self, guild_id: Option<i64>) -> Result<i64, MafiaRepositoryError> {
         Ok(self
             .connection()?
@@ -1928,14 +1807,6 @@ fn count_stat(
     guild_id: i64,
 ) -> Result<i64, rusqlite::Error> {
     connection.query_row(sql, params![discord_id, guild_id], |row| row.get(0))
-}
-
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or(0)
 }
 
 const LEADERBOARD_SQL: &str = "

@@ -53,24 +53,6 @@ impl ManaAssignmentStore for MockStore {
             .collect())
     }
 
-    fn claim_mana_atomic(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        land: Land,
-        assigned_date: &str,
-    ) -> Result<bool, ManaServiceError> {
-        if self
-            .rows
-            .get(&(discord_id, guild_id))
-            .is_some_and(|row| row.assigned_date == assigned_date)
-        {
-            return Ok(false);
-        }
-        self.seed(discord_id, guild_id, land, assigned_date);
-        Ok(true)
-    }
-
     fn claim_mana_batch_atomic(
         &mut self,
         assignments: &[(DiscordId, Land)],
@@ -112,13 +94,7 @@ impl ManaAssignmentStore for MockStore {
 
 #[derive(Default)]
 struct DataCalls {
-    player: usize,
     players: usize,
-    lowest: usize,
-    history: usize,
-    degen: usize,
-    bankruptcy: usize,
-    tips: usize,
     lowest_bulk: usize,
     degen_bulk: usize,
     bankruptcy_bulk: usize,
@@ -126,106 +102,21 @@ struct DataCalls {
     streaks_bulk: usize,
 }
 
+#[derive(Default)]
 struct MockData {
-    default_player: PlayerProfile,
     players: Vec<PlayerProfile>,
-    history: Vec<BetOutcome>,
-    lowest: Option<i64>,
-    degen: DegenScore,
-    bankruptcy: BankruptcyState,
-    tips: TipStats,
     lowest_bulk: BTreeMap<DiscordId, Option<i64>>,
     degen_bulk: BTreeMap<DiscordId, DegenScore>,
     bankruptcy_bulk: BTreeMap<DiscordId, BankruptcyState>,
     tips_bulk: BTreeMap<DiscordId, TipStats>,
     streaks_bulk: BTreeMap<DiscordId, i64>,
-    degen_history_seen: Vec<BetOutcome>,
     calls: DataCalls,
 }
 
-impl Default for MockData {
-    fn default() -> Self {
-        Self {
-            default_player: player(None, 10),
-            players: Vec::new(),
-            history: Vec::new(),
-            lowest: None,
-            degen: DegenScore::default(),
-            bankruptcy: BankruptcyState::default(),
-            tips: TipStats::default(),
-            lowest_bulk: BTreeMap::new(),
-            degen_bulk: BTreeMap::new(),
-            bankruptcy_bulk: BTreeMap::new(),
-            tips_bulk: BTreeMap::new(),
-            streaks_bulk: BTreeMap::new(),
-            degen_history_seen: Vec::new(),
-            calls: DataCalls::default(),
-        }
-    }
-}
-
 impl ManaDataSource for MockData {
-    fn player(
-        &mut self,
-        discord_id: DiscordId,
-        _guild_id: GuildId,
-    ) -> Result<Option<PlayerProfile>, ManaServiceError> {
-        self.calls.player += 1;
-        let mut profile = self.default_player.clone();
-        profile.discord_id = Some(discord_id);
-        Ok(Some(profile))
-    }
-
     fn players(&mut self, _guild_id: GuildId) -> Result<Vec<PlayerProfile>, ManaServiceError> {
         self.calls.players += 1;
         Ok(self.players.clone())
-    }
-
-    fn lowest_balance(
-        &mut self,
-        _discord_id: DiscordId,
-        _guild_id: GuildId,
-    ) -> Result<Option<i64>, ManaServiceError> {
-        self.calls.lowest += 1;
-        Ok(self.lowest)
-    }
-
-    fn bet_history(
-        &mut self,
-        _discord_id: DiscordId,
-        _guild_id: GuildId,
-    ) -> Result<Vec<BetOutcome>, ManaServiceError> {
-        self.calls.history += 1;
-        Ok(self.history.clone())
-    }
-
-    fn degen_score(
-        &mut self,
-        _discord_id: DiscordId,
-        _guild_id: GuildId,
-        history: &[BetOutcome],
-    ) -> Result<DegenScore, ManaServiceError> {
-        self.calls.degen += 1;
-        self.degen_history_seen = history.to_vec();
-        Ok(self.degen.clone())
-    }
-
-    fn bankruptcy_state(
-        &mut self,
-        _discord_id: DiscordId,
-        _guild_id: GuildId,
-    ) -> Result<BankruptcyState, ManaServiceError> {
-        self.calls.bankruptcy += 1;
-        Ok(self.bankruptcy.clone())
-    }
-
-    fn tip_stats(
-        &mut self,
-        _discord_id: DiscordId,
-        _guild_id: GuildId,
-    ) -> Result<TipStats, ManaServiceError> {
-        self.calls.tips += 1;
-        Ok(self.tips.clone())
     }
 
     fn lowest_balances_bulk(
@@ -295,23 +186,11 @@ impl LandEntropy for ScriptedEntropy {
 
 #[derive(Default)]
 struct MockProtection {
-    refund: i64,
     batch_refunds: BTreeMap<DiscordId, i64>,
-    single_calls: Vec<(DiscordId, GuildId, i64)>,
     batch_calls: Vec<(Vec<DiscordId>, GuildId, i64)>,
 }
 
 impl GuardianProtection for MockProtection {
-    fn reconcile_guardian(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        since: i64,
-    ) -> Result<i64, ManaServiceError> {
-        self.single_calls.push((discord_id, guild_id, since));
-        Ok(self.refund)
-    }
-
     fn reconcile_guardians(
         &mut self,
         discord_ids: &[DiscordId],
@@ -416,29 +295,25 @@ fn test_batches_claims_and_reuses_loaded_players_and_bulk_stats() {
         .assign_all_daily_mana_with_board(GUILD, TODAY, 1_750_000_000, &BTreeSet::from([3]), 7)
         .expect("batch assignment");
 
-    assert_eq!(service.repository().all_calls, 1);
-    assert_eq!(service.repository().get_calls, 0);
-    assert_eq!(service.repository().batch_calls, 1);
+    assert_eq!(service.repository.all_calls, 1);
+    assert_eq!(service.repository.get_calls, 0);
+    assert_eq!(service.repository.batch_calls, 1);
     assert_eq!(
-        service.repository().last_stipend,
-        7,
+        service.repository.last_stipend, 7,
         "White stipend must reach the atomic batch claim"
     );
     assert_eq!(
-        service.repository().last_batch,
+        service.repository.last_batch,
         [(2, Land::Plains), (3, Land::Forest)]
     );
-    assert_eq!(service.data().calls.players, 1);
-    assert_eq!(service.data().calls.player, 0);
-    assert_eq!(service.data().calls.lowest_bulk, 1);
-    assert_eq!(service.data().calls.degen_bulk, 1);
-    assert_eq!(service.data().calls.bankruptcy_bulk, 1);
-    assert_eq!(service.data().calls.tips_bulk, 1);
-    assert_eq!(service.data().calls.streaks_bulk, 1);
-    assert_eq!(service.data().calls.history, 0);
-    assert_eq!(service.data().calls.degen, 0);
+    assert_eq!(service.data.calls.players, 1);
+    assert_eq!(service.data.calls.lowest_bulk, 1);
+    assert_eq!(service.data.calls.degen_bulk, 1);
+    assert_eq!(service.data.calls.bankruptcy_bulk, 1);
+    assert_eq!(service.data.calls.tips_bulk, 1);
+    assert_eq!(service.data.calls.streaks_bulk, 1);
     assert_eq!(
-        service.protection().batch_calls,
+        service.protection.batch_calls,
         [(vec![2], GUILD, 1_750_000_000)]
     );
     assert_eq!(result.assignments.len(), 1);
@@ -471,6 +346,10 @@ fn test_high_balance_boosts_island() {
     assert!(weights.get(Land::Island) > weights.get(Land::Forest));
 }
 
+fn strongest(weights: &LandWeights) -> f64 {
+    weights.values.values().copied().fold(0.0, f64::max)
+}
+
 #[test]
 fn test_high_degen_boosts_mountain() {
     let mut inputs = baseline_inputs();
@@ -481,7 +360,7 @@ fn test_high_degen_boosts_mountain() {
         ..DegenScore::default()
     };
     let weights = calculate_land_weights(&inputs);
-    assert_eq!(weights.get(Land::Mountain), weights.max());
+    assert_eq!(weights.get(Land::Mountain), strongest(&weights));
 }
 
 #[test]
@@ -493,7 +372,7 @@ fn test_bankruptcy_boosts_swamp() {
         last_bankruptcy_at: Some(1_000),
     };
     let weights = calculate_land_weights(&inputs);
-    assert_eq!(weights.get(Land::Swamp), weights.max());
+    assert_eq!(weights.get(Land::Swamp), strongest(&weights));
 }
 
 #[test]
@@ -505,7 +384,7 @@ fn test_heavy_tipper_boosts_plains() {
         tips_sent_count: 25,
     };
     let weights = calculate_land_weights(&inputs);
-    assert_eq!(weights.get(Land::Plains), weights.max());
+    assert_eq!(weights.get(Land::Plains), strongest(&weights));
 }
 
 #[test]
@@ -516,7 +395,7 @@ fn test_average_player_forest_leads() {
     inputs.player.glicko_rating = None;
     inputs.degen.total = 5;
     let weights = calculate_land_weights(&inputs);
-    assert!(weights.get(Land::Forest) >= weights.max() - 0.01);
+    assert!(weights.get(Land::Forest) >= strongest(&weights) - 0.01);
 }
 
 #[test]

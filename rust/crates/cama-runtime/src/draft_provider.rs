@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cama_app::draft::{
@@ -18,14 +18,15 @@ use cama_app::draft::{
     DRAFT_FINANCIAL_SETUP_PLAN_VERSION, DRAFT_TOTAL_PICKS, DRAFTING_TIMEOUT_SECONDS, DraftEmbed,
     DraftEmbedField, DraftFinalizationJobSnapshot, DraftFinalizationPlan,
     DraftFinalizationPlanSeed, DraftFinancialSetupPolicy, DraftFinancialSetupStage, DraftPhase,
-    DraftState, DraftStateEnvelope, DraftStateManager, DraftStatePersistencePort,
-    LobbyKind as DraftLobbyKind, PRE_DRAFT_TIMEOUT_SECONDS, PlayerPoolEntry,
-    draft_finalization_process_owner,
+    DraftState, DraftStateEnvelope, DraftStateManager, PRE_DRAFT_TIMEOUT_SECONDS, PlayerPoolEntry,
+    SqliteDraftStatePersistence, draft_finalization_process_owner,
 };
-use cama_app::embeds::LobbyKind as AppLobbyKind;
+use cama_app::neon_degen::{NeonDegenService, NeonResult};
 use cama_db::core_repositories::{CoreRepositoryError, PlayerRepository};
 use cama_db::match_runtime::{PendingMatchRecord, PendingMatchRepository, PendingMatchState};
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
 use cama_domain::player::Player;
 use serde_json::{Value, json};
@@ -44,15 +45,16 @@ use crate::gateway_events::{
 use crate::ids::{signed_id, unsigned_id};
 use crate::lobby_provider::{MatchLobbyPort, NewMatchReservation};
 use crate::match_provider::MatchRegistrationProvider;
+use crate::neon::{NeonDesk, neon_response};
+use crate::option_ext::{lobby_choice_option, selected_lobby};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionEmbedField, InteractionHandler, InteractionHandlerError, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionValue,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionEmbedField,
+    InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 use crate::runtime_ports::MatchLobbySnapshot;
-pub use crate::runtime_ports::{DraftNeonObserver, DraftNeonResult};
 
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
 const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
@@ -77,8 +79,6 @@ pub enum DraftProviderBuildError {
     ReadyThreshold,
     #[error("invalid draft bet lock seconds")]
     BetLockSeconds,
-    #[error("invalid draft database path: {0}")]
-    Database(String),
 }
 
 /// Narrow completion hook implemented by the live match provider at
@@ -102,15 +102,6 @@ pub trait DraftReminderScheduler: Send + Sync {
     }
 }
 
-struct NoopDraftReminderScheduler;
-
-#[async_trait]
-impl DraftReminderScheduler for NoopDraftReminderScheduler {
-    async fn schedule_betting_reminders(&self, _pending: PendingMatchRecord) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl DraftReminderScheduler for MatchRegistrationProvider {
     async fn schedule_betting_reminders(&self, pending: PendingMatchRecord) -> Result<(), String> {
@@ -122,39 +113,6 @@ impl DraftReminderScheduler for MatchRegistrationProvider {
         pending: PendingMatchRecord,
     ) -> Result<(), String> {
         self.schedule_draft_betting_reminders_recovery(pending)
-    }
-}
-
-struct NoopDraftNeonObserver;
-
-#[async_trait]
-impl DraftNeonObserver for NoopDraftNeonObserver {
-    async fn on_draft_coinflip(
-        &self,
-        _guild_id: i64,
-        _winner_id: i64,
-        _loser_id: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        Ok(None)
-    }
-
-    async fn on_captain_symmetry(
-        &self,
-        _guild_id: i64,
-        _radiant_captain_id: i64,
-        _dire_captain_id: i64,
-        _rating_diff: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        Ok(None)
-    }
-
-    async fn on_bomb_pot(
-        &self,
-        _guild_id: i64,
-        _pool_amount: i64,
-        _contributor_count: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        Ok(None)
     }
 }
 
@@ -200,88 +158,16 @@ struct CompletionMessageContext<'a> {
 }
 
 impl DraftRegistrationProvider {
-    /// Build a draft provider over the already-admitted SQLite database and
-    /// the same lobby/draft handles used by `/lobby` and `/shuffle`.
+    /// Drafts are saved as they progress; [`Self::gateway_observer`] restores
+    /// them after a restart.
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
         lobbies: MatchLobbyPort,
         drafts: Arc<DraftStateManager>,
         discord: Arc<dyn DiscordTransport>,
-    ) -> Result<Self, DraftProviderBuildError> {
-        Self::new_with_reminder_scheduler(
-            database_path,
-            config,
-            lobbies,
-            drafts,
-            discord,
-            Arc::new(NoopDraftReminderScheduler),
-        )
-    }
-
-    /// Build with the live MatchProvider reminder owner. This additive
-    /// constructor keeps the old five-argument constructor source-compatible
-    /// while allowing composition to install the exact runtime scheduler.
-    pub fn new_with_reminder_scheduler(
-        database_path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        lobbies: MatchLobbyPort,
-        drafts: Arc<DraftStateManager>,
-        discord: Arc<dyn DiscordTransport>,
         reminders: Arc<dyn DraftReminderScheduler>,
-    ) -> Result<Self, DraftProviderBuildError> {
-        Self::new_with_reminder_scheduler_and_neon(
-            database_path,
-            config,
-            lobbies,
-            drafts,
-            discord,
-            reminders,
-            Arc::new(NoopDraftNeonObserver),
-        )
-    }
-
-    /// Build with both the live reminder owner and an injectable Neon event
-    /// observer.  Runtime composition can install the production Neon
-    /// adapter without changing Draft's command/state ownership.
-    pub fn new_with_reminder_scheduler_and_neon(
-        database_path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        lobbies: MatchLobbyPort,
-        drafts: Arc<DraftStateManager>,
-        discord: Arc<dyn DiscordTransport>,
-        reminders: Arc<dyn DraftReminderScheduler>,
-        neon: Arc<dyn DraftNeonObserver>,
-    ) -> Result<Self, DraftProviderBuildError> {
-        Self::new_with_reminder_scheduler_and_neon_and_persistence(
-            database_path,
-            config,
-            lobbies,
-            drafts,
-            discord,
-            reminders,
-            neon,
-            None,
-        )
-    }
-
-    /// Build a provider with an optional durable draft-state port.
-    ///
-    /// Existing constructors intentionally pass `None` so source-compatible
-    /// unit fixtures can continue to create process-local drafts. Production
-    /// composition should pass [`SqliteDraftStatePersistence`] (or another
-    /// implementation) here and call [`Self::hydrate`] before registering
-    /// gateway routes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_reminder_scheduler_and_neon_and_persistence(
-        database_path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        lobbies: MatchLobbyPort,
-        drafts: Arc<DraftStateManager>,
-        discord: Arc<dyn DiscordTransport>,
-        reminders: Arc<dyn DraftReminderScheduler>,
-        neon: Arc<dyn DraftNeonObserver>,
-        persistence: Option<Arc<dyn DraftStatePersistencePort>>,
+        neon: Arc<NeonDesk>,
     ) -> Result<Self, DraftProviderBuildError> {
         if config.values.lobby_ready_threshold <= 0 {
             return Err(DraftProviderBuildError::ReadyThreshold);
@@ -289,16 +175,11 @@ impl DraftRegistrationProvider {
         if config.values.bet_lock_seconds < 0 {
             return Err(DraftProviderBuildError::BetLockSeconds);
         }
-        let path = database_path.as_ref().to_path_buf();
-        if path.as_os_str().is_empty() {
-            return Err(DraftProviderBuildError::Database(
-                "database path is empty".to_owned(),
-            ));
-        }
+        let path = database_path.as_ref();
         let handler = Arc::new(DraftHandler {
             config: DraftConfig::from_application(config),
-            players: PlayerRepository::new(&path),
-            pending: PendingMatchRepository::new(&path),
+            players: PlayerRepository::new(path),
+            pending: PendingMatchRepository::new(path),
             lobbies,
             drafts,
             discord,
@@ -308,29 +189,11 @@ impl DraftRegistrationProvider {
             draft_messages: Arc::new(Mutex::new(BTreeMap::new())),
             timeout_tasks: Mutex::new(BTreeMap::new()),
             completing: Mutex::new(BTreeSet::new()),
-            persistence,
+            persistence: SqliteDraftStatePersistence::new(path),
             persisted_envelopes: Arc::new(Mutex::new(BTreeMap::new())),
             draft_operation_locks: Arc::new(Mutex::new(BTreeMap::new())),
         });
         Ok(Self { handler })
-    }
-
-    /// Attach an already-constructed durable persistence port.  Production
-    /// composition uses this to make the canonical SQLite path visible at
-    /// the process boundary; tests may inject an in-memory/failing adapter.
-    pub fn with_persistence(
-        self,
-        persistence: Arc<dyn DraftStatePersistencePort>,
-    ) -> Result<Self, DraftProviderBuildError> {
-        let mut handler = Arc::try_unwrap(self.handler).map_err(|_| {
-            DraftProviderBuildError::Database(
-                "draft persistence must be attached before the provider is cloned".to_owned(),
-            )
-        })?;
-        handler.persistence = Some(persistence);
-        Ok(Self {
-            handler: Arc::new(handler),
-        })
     }
 
     /// Register the Draft READY/resume recovery observer.  Serenity attaches
@@ -344,35 +207,10 @@ impl DraftRegistrationProvider {
         })
     }
 
-    /// Explicitly resume only the durable financial-setup stage for a
-    /// finalizing Draft after process recreation.
-    ///
-    /// This deliberately does not publish Discord output, restore lobby
-    /// reservations, or run terminal reconciliation; those remain owned by a
-    /// future recovery worker rather than READY composition.
-    pub async fn resume_finalizing_financial_setup(
-        &self,
-        guild_id: i64,
-    ) -> Result<PendingMatchRecord, String> {
-        self.handler
-            .resume_finalizing_financial_setup(guild_id)
-            .await
-    }
-
-    async fn recover_finalizing_for_guilds(
-        &self,
-        guild_ids: &BTreeSet<i64>,
-    ) -> Result<usize, String> {
-        self.recover_finalizing_scoped(Some(guild_ids)).await
-    }
-
-    async fn recover_finalizing_scoped(
-        &self,
-        guild_ids: Option<&BTreeSet<i64>>,
-    ) -> Result<usize, String> {
-        let Some(persistence) = self.handler.persistence.clone() else {
-            return Ok(0);
-        };
+    /// Finish the drafts of `guild_ids` whose match was being created when the
+    /// process stopped.
+    async fn recover_finalizing(&self, guild_ids: &BTreeSet<i64>) -> Result<usize, String> {
+        let persistence = self.handler.persistence.clone();
         let envelopes = spawn_blocking(move || persistence.load_all())
             .await
             .map_err(|error| format!("draft finalization load task failed: {error}"))?
@@ -380,7 +218,7 @@ impl DraftRegistrationProvider {
         let mut recovered = 0usize;
         let mut failures = Vec::new();
         for envelope in envelopes {
-            if guild_ids.is_some_and(|guild_ids| !guild_ids.contains(&envelope.guild_id)) {
+            if !guild_ids.contains(&envelope.guild_id) {
                 continue;
             }
             if !envelope.finalizing && envelope.pending_match_id.is_none() {
@@ -388,7 +226,7 @@ impl DraftRegistrationProvider {
             }
             let guild_id = envelope.guild_id;
             let session_id = envelope.session_id;
-            let kind = to_runtime_kind(envelope.state.as_state().lobby_kind);
+            let kind = envelope.state.as_state().lobby_kind;
             let draft_operation_lock = self.handler.draft_operation_lock(guild_id, session_id);
             let _draft_operation_guard = draft_operation_lock.lock().await;
             let lobby_operation_lock = self.handler.lobbies.operation_lock(guild_id, kind);
@@ -415,25 +253,10 @@ impl DraftRegistrationProvider {
         Ok(recovered)
     }
 
-    /// Hydrate active, non-finalizing drafts from the configured persistence
-    /// port and restore their timeout ownership.
-    ///
-    /// Finalization recovery is deliberately not attempted here.  A row with
-    /// `finalizing` or `pending_match_id` requires an idempotent pending-match
-    /// reconciliation protocol before it can safely be published or cleared.
-    pub async fn hydrate(&self) -> Result<usize, String> {
-        self.hydrate_scoped(None).await
-    }
-
-    async fn hydrate_for_guilds(&self, guild_ids: &BTreeSet<i64>) -> Result<usize, String> {
-        self.hydrate_scoped(Some(guild_ids)).await
-    }
-
-    async fn hydrate_scoped(&self, guild_ids: Option<&BTreeSet<i64>>) -> Result<usize, String> {
-        let Some(persistence) = self.handler.persistence.clone() else {
-            return Ok(0);
-        };
-        let loader = Arc::clone(&persistence);
+    /// Restore the saved drafts of `guild_ids`.
+    async fn hydrate(&self, guild_ids: &BTreeSet<i64>) -> Result<usize, String> {
+        let persistence = self.handler.persistence.clone();
+        let loader = persistence.clone();
         let envelopes = spawn_blocking(move || loader.load_all())
             .await
             .map_err(|error| format!("draft state load task failed: {error}"))?
@@ -441,7 +264,7 @@ impl DraftRegistrationProvider {
         let mut restored = 0usize;
         let mut failures = Vec::new();
         for envelope in envelopes {
-            if guild_ids.is_some_and(|guild_ids| !guild_ids.contains(&envelope.guild_id)) {
+            if !guild_ids.contains(&envelope.guild_id) {
                 continue;
             }
             // One guild's durable row must not abort recovery for every other
@@ -451,7 +274,7 @@ impl DraftRegistrationProvider {
             let hydrated: Result<bool, String> = async {
                 let guild_id = envelope.guild_id;
                 let session_id = envelope.session_id;
-                let initial_kind = to_runtime_kind(envelope.state.as_state().lobby_kind);
+                let initial_kind = envelope.state.as_state().lobby_kind;
                 let operation_lock = self.handler.draft_operation_lock(guild_id, session_id);
                 let _operation_guard = operation_lock.lock().await;
                 let lobby_operation_lock = self.handler.lobbies.operation_lock(guild_id, initial_kind);
@@ -506,7 +329,7 @@ impl DraftRegistrationProvider {
                     .chain(&state.dire_player_ids)
                     .any(|id| *id <= 0);
                 if envelope.pending_match_id.is_none() && has_retired_player {
-                    let persistence = Arc::clone(&persistence);
+                    let persistence = persistence.clone();
                     let revision = envelope.revision;
                     let deleted = spawn_blocking(move || {
                         persistence.delete_if_revision(guild_id, session_id, revision)
@@ -573,7 +396,7 @@ impl DraftRegistrationProvider {
                     return Ok(false);
                 }
                 let state = envelope.state.clone().into_state();
-                let kind = to_runtime_kind(state.lobby_kind);
+                let kind = state.lobby_kind;
                 if kind != initial_kind {
                     self.handler.cleanup_unused_draft_operation_lock(
                         guild_id,
@@ -670,12 +493,6 @@ impl DraftRegistrationProvider {
         }
         Ok(restored)
     }
-
-    /// Expose the shared manager for composition and readiness diagnostics.
-    #[must_use]
-    pub fn state_manager(&self) -> Arc<DraftStateManager> {
-        Arc::clone(&self.handler.drafts)
-    }
 }
 
 impl RegistrationProvider for DraftRegistrationProvider {
@@ -750,12 +567,12 @@ struct DraftHandler {
     drafts: Arc<DraftStateManager>,
     discord: Arc<dyn DiscordTransport>,
     reminders: Arc<dyn DraftReminderScheduler>,
-    neon: Arc<dyn DraftNeonObserver>,
+    neon: Arc<NeonDesk>,
     service: Mutex<cama_app::draft::DraftService>,
     draft_messages: Arc<Mutex<BTreeMap<(i64, u64), DiscordMessageReceipt>>>,
     timeout_tasks: Mutex<BTreeMap<i64, JoinHandle<()>>>,
     completing: Mutex<BTreeSet<(i64, u64)>>,
-    persistence: Option<Arc<dyn DraftStatePersistencePort>>,
+    persistence: SqliteDraftStatePersistence,
     persisted_envelopes: Arc<Mutex<BTreeMap<(i64, u64), DraftStateEnvelope>>>,
     draft_operation_locks: DraftOperationLocks,
 }
@@ -785,13 +602,9 @@ impl GatewayEventObserver for DraftGatewayObserver {
             .iter()
             .filter_map(|guild_id| i64::try_from(*guild_id).ok())
             .collect::<BTreeSet<_>>();
-        match self.provider.hydrate_for_guilds(&guild_ids).await {
+        match self.provider.hydrate(&guild_ids).await {
             Ok(_restored) => {
-                if let Err(error) = self
-                    .provider
-                    .recover_finalizing_for_guilds(&guild_ids)
-                    .await
-                {
+                if let Err(error) = self.provider.recover_finalizing(&guild_ids).await {
                     for guild_id in context.guild_ids() {
                         report.failures.push(ReadyRecoveryFailure {
                             guild_id: *guild_id,
@@ -860,24 +673,13 @@ impl InteractionHandler for DraftHandler {
                 user_id,
                 user_display_name,
                 guild_id,
-                channel_id,
-                member_permissions,
                 ..
             } => {
                 let user_id = signed_id(user_id, "user")?;
                 let guild_id = guild_id.map(|id| signed_id(id, "guild")).transpose()?;
-                let channel_id = channel_id.map(|id| signed_id(id, "channel")).transpose()?;
-                self.handle_component(
-                    user_id,
-                    user_display_name,
-                    guild_id,
-                    channel_id,
-                    member_permissions,
-                    &custom_id,
-                    responder,
-                )
-                .await
-                .map_err(Into::into)
+                self.handle_component(user_id, user_display_name, guild_id, &custom_id, responder)
+                    .await
+                    .map_err(Into::into)
             }
             _ => Err("draft extension only handles commands and components".into()),
         }
@@ -959,9 +761,7 @@ impl DraftHandler {
         &self,
         guild_id: i64,
     ) -> Result<Option<DraftStateEnvelope>, String> {
-        let Some(persistence) = self.persistence.clone() else {
-            return Ok(None);
-        };
+        let persistence = self.persistence.clone();
         spawn_blocking(move || persistence.load_all())
             .await
             .map_err(|error| format!("draft state reload task failed: {error}"))?
@@ -984,7 +784,7 @@ impl DraftHandler {
     ) -> Result<Arc<Mutex<DraftState>>, String> {
         let guild_id = state.guild_id;
         let session_id = state.session_id;
-        let kind = to_runtime_kind(state.lobby_kind);
+        let kind = state.lobby_kind;
         let player_ids = state
             .player_pool_ids
             .iter()
@@ -1035,11 +835,8 @@ impl DraftHandler {
             .copied()
             .collect::<BTreeSet<_>>();
         if !player_ids.is_empty() {
-            self.lobbies.release_players(
-                state.guild_id,
-                to_runtime_kind(state.lobby_kind),
-                &player_ids,
-            );
+            self.lobbies
+                .release_players(state.guild_id, state.lobby_kind, &player_ids);
         }
         self.cleanup_unused_draft_operation_lock(state.guild_id, state.session_id, operation_lock);
     }
@@ -1159,9 +956,7 @@ impl DraftHandler {
         let snapshot = lock_state(handle).clone();
         let mut requested = snapshot.to_snapshot().envelope(1);
         requested.deadline_at = deadline_at;
-        let Some(persistence) = self.persistence.clone() else {
-            return Ok(requested);
-        };
+        let persistence = self.persistence.clone();
         let returned = spawn_blocking(move || persistence.create_envelope(&requested))
             .await
             .map_err(|error| format!("draft persistence create task failed: {error}"))?
@@ -1192,9 +987,7 @@ impl DraftHandler {
         deadline_at: Option<i64>,
         finalizing: bool,
     ) -> Result<(), String> {
-        let Some(persistence) = self.persistence.clone() else {
-            return Ok(());
-        };
+        let persistence = self.persistence.clone();
         let key = (next.guild_id, next.session_id);
         let Some(current) = lock_recover(&self.persisted_envelopes).get(&key).cloned() else {
             *lock_state(handle) = previous;
@@ -1228,9 +1021,7 @@ impl DraftHandler {
     }
 
     async fn delete_persisted(&self, state: &DraftState) -> Result<bool, String> {
-        let Some(persistence) = self.persistence.clone() else {
-            return Ok(true);
-        };
+        let persistence = self.persistence.clone();
         let key = (state.guild_id, state.session_id);
         let Some(current) = lock_recover(&self.persisted_envelopes).get(&key).cloned() else {
             return Ok(false);
@@ -1252,9 +1043,7 @@ impl DraftHandler {
         state: &DraftState,
         pending_match_id: i64,
     ) -> Result<(), String> {
-        let Some(persistence) = self.persistence.clone() else {
-            return Ok(());
-        };
+        let persistence = self.persistence.clone();
         let guild_id = state.guild_id;
         let session_id = state.session_id;
         let key = (guild_id, session_id);
@@ -1294,9 +1083,7 @@ impl DraftHandler {
         state: &DraftState,
         pending_match_id: Option<i64>,
     ) -> Result<(), String> {
-        let Some(persistence) = self.persistence.clone() else {
-            return Ok(());
-        };
+        let persistence = self.persistence.clone();
         let key = (state.guild_id, state.session_id);
         let Some(current) = lock_recover(&self.persisted_envelopes).get(&key).cloned() else {
             return Err(format!(
@@ -1343,10 +1130,7 @@ impl DraftHandler {
         origin_channel_id: Option<u64>,
         thread_id: Option<u64>,
     ) -> Result<LinkedDraftFinalization, String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let key = (state.guild_id, state.session_id);
         let current = lock_recover(&self.persisted_envelopes)
             .get(&key)
@@ -1358,7 +1142,7 @@ impl DraftHandler {
                 )
             })?;
         if let Some(pending_match_id) = current.pending_match_id {
-            let pending_persistence = Arc::clone(&persistence);
+            let pending_persistence = persistence.clone();
             let guild_id = state.guild_id;
             let session_id = state.session_id;
             let pending_payload_json = spawn_blocking(move || {
@@ -1367,7 +1151,7 @@ impl DraftHandler {
             .await
             .map_err(|error| format!("draft raw pending-load task failed: {error}"))?
             .map_err(|error| error.to_string())?;
-            let plan_persistence = Arc::clone(&persistence);
+            let plan_persistence = persistence.clone();
             let plan_json = spawn_blocking(move || {
                 plan_persistence.linked_finalization_plan(guild_id, session_id, pending_match_id)
             })
@@ -1381,7 +1165,7 @@ impl DraftHandler {
             }
             let guild_id = state.guild_id;
             let session_id = state.session_id;
-            let stage_loader = Arc::clone(&persistence);
+            let stage_loader = persistence.clone();
             let stage = spawn_blocking(move || {
                 stage_loader.finalizing_financial_setup_stage(
                     guild_id,
@@ -1555,13 +1339,10 @@ impl DraftHandler {
         state: &DraftState,
         pending_match_id: i64,
     ) -> Result<(), String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let guild_id = state.guild_id;
         let session_id = state.session_id;
-        let stage_loader = Arc::clone(&persistence);
+        let stage_loader = persistence.clone();
         let stage = spawn_blocking(move || {
             stage_loader.finalizing_financial_setup_stage(guild_id, session_id, pending_match_id)
         })
@@ -1587,70 +1368,11 @@ impl DraftHandler {
         Ok(())
     }
 
-    async fn resume_finalizing_financial_setup(
-        &self,
-        guild_id: i64,
-    ) -> Result<PendingMatchRecord, String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
-        let loader = Arc::clone(&persistence);
-        let envelope = spawn_blocking(move || loader.load_all())
-            .await
-            .map_err(|error| format!("Draft finalization resume load task failed: {error}"))?
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|envelope| envelope.guild_id == guild_id)
-            .ok_or_else(|| format!("draft does not exist for guild {guild_id}"))?;
-        let pending_match_id = envelope
-            .pending_match_id
-            .filter(|_| envelope.finalizing)
-            .ok_or_else(|| "Draft envelope is not linked for finalization".to_owned())?;
-        let session_id = envelope.session_id;
-        let raw_loader = Arc::clone(&persistence);
-        let _pending_payload = spawn_blocking(move || {
-            raw_loader.linked_pending_payload(guild_id, session_id, pending_match_id)
-        })
-        .await
-        .map_err(|error| format!("Draft resume pending-load task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
-        let plan_loader = Arc::clone(&persistence);
-        let plan_json = spawn_blocking(move || {
-            plan_loader.linked_finalization_plan(guild_id, session_id, pending_match_id)
-        })
-        .await
-        .map_err(|error| format!("Draft resume plan-load task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
-        let plan =
-            DraftFinalizationPlan::from_json(&plan_json).map_err(|error| error.to_string())?;
-        if plan.schema_version != cama_app::draft::DRAFT_FINALIZATION_PLAN_SCHEMA_VERSION {
-            return Err("linked Draft finalization plan is not schema v2".to_owned());
-        }
-        if plan
-            .financial_setup
-            .as_ref()
-            .map(|financial| financial.pending_match_id)
-            != Some(pending_match_id)
-        {
-            return Err("linked Draft financial plan names another pending match".to_owned());
-        }
-        let state = envelope.state.clone().into_state();
-        self.run_persisted_financial_setup(&state, pending_match_id)
-            .await?;
-        self.load_pending_match(guild_id, pending_match_id)
-            .await?
-            .ok_or_else(|| format!("linked pending match {pending_match_id} disappeared"))
-    }
-
     async fn recover_finalizing_envelope(
         &self,
         envelope: DraftStateEnvelope,
     ) -> Result<(), String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let guild_id = envelope.guild_id;
         let session_id = envelope.session_id;
         let pending_match_id = envelope
@@ -1661,14 +1383,14 @@ impl DraftHandler {
                     "draft guild {guild_id} has recovery metadata without a finalizing pending match"
                 )
             })?;
-        let pending_payload_loader = Arc::clone(&persistence);
+        let pending_payload_loader = persistence.clone();
         let pending_payload_json = spawn_blocking(move || {
             pending_payload_loader.linked_pending_payload(guild_id, session_id, pending_match_id)
         })
         .await
         .map_err(|error| format!("Draft recovery pending-load task failed: {error}"))?
         .map_err(|error| error.to_string())?;
-        let plan_loader = Arc::clone(&persistence);
+        let plan_loader = persistence.clone();
         let plan_json = spawn_blocking(move || {
             plan_loader.linked_finalization_plan(guild_id, session_id, pending_match_id)
         })
@@ -1689,7 +1411,7 @@ impl DraftHandler {
             return Err("linked Draft financial plan names another pending match".to_owned());
         }
         let state = envelope.state.clone().into_state();
-        let job_loader = Arc::clone(&persistence);
+        let job_loader = persistence.clone();
         let mut job = spawn_blocking(move || {
             job_loader.finalization_job(guild_id, session_id, pending_match_id)
         })
@@ -1710,7 +1432,7 @@ impl DraftHandler {
                 .map_err(|error| format!("Draft recovery pending payload is invalid: {error}"))?;
             self.run_persisted_financial_setup(&state, pending_match_id)
                 .await?;
-            let job_loader = Arc::clone(&persistence);
+            let job_loader = persistence.clone();
             job = spawn_blocking(move || {
                 job_loader.finalization_job(guild_id, session_id, pending_match_id)
             })
@@ -1735,7 +1457,7 @@ impl DraftHandler {
         if job.lease_owner.as_deref() != Some(owner.as_str())
             || job.lease_until.is_none_or(|until| until <= now)
         {
-            let claim_persistence = Arc::clone(&persistence);
+            let claim_persistence = persistence.clone();
             let claim_owner = owner.clone();
             let lease_until = now
                 .checked_add(DRAFT_FINALIZATION_LEASE_SECONDS)
@@ -1818,7 +1540,7 @@ impl DraftHandler {
         let _ = thread_ping_receipt;
         self.schedule_persisted_betting_reminders(&mut job, &owner, pending.clone(), true)
             .await?;
-        let completion_persistence = Arc::clone(&persistence);
+        let completion_persistence = persistence.clone();
         let completed_job = spawn_blocking(move || {
             completion_persistence.advance_finalization_job(
                 guild_id,
@@ -1852,10 +1574,7 @@ impl DraftHandler {
         envelope: DraftStateEnvelope,
         operation_lock: &Arc<tokio::sync::Mutex<()>>,
     ) -> Result<(), String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let guild_id = envelope.guild_id;
         let session_id = envelope.session_id;
         let restored = rollback_final_pick_state(envelope.state.as_state())?;
@@ -1928,15 +1647,6 @@ impl DraftHandler {
         responder: &Arc<dyn InteractionResponder>,
         deferred: bool,
     ) -> Result<(), String> {
-        if self.persistence.is_none() {
-            return completion_response(
-                responder,
-                None,
-                "draft completion stopped before match setup".to_owned(),
-                deferred,
-            )
-            .await;
-        }
         let content = match self.reopen_unlinked_final_pick(state).await {
             Ok(()) => FINAL_PICK_REOPENED,
             Err(error) => {
@@ -1956,7 +1666,7 @@ impl DraftHandler {
     }
 
     async fn reconcile_finalizing_lobby(&self, state: &DraftState) {
-        let kind = to_runtime_kind(state.lobby_kind);
+        let kind = state.lobby_kind;
         let matched = state
             .radiant_player_ids
             .iter()
@@ -1990,14 +1700,11 @@ impl DraftHandler {
         pending: &PendingMatchRecord,
         plan: &DraftFinalizationPlan,
     ) -> Result<(), String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let guild_id = state.guild_id;
         let session_id = state.session_id;
         let pending_match_id = pending.pending_match_id;
-        let job_loader = Arc::clone(&persistence);
+        let job_loader = persistence.clone();
         let mut job = spawn_blocking(move || {
             job_loader.finalization_job(guild_id, session_id, pending_match_id)
         })
@@ -2019,7 +1726,7 @@ impl DraftHandler {
         if job.lease_owner.as_deref() != Some(owner.as_str())
             || job.lease_until.is_none_or(|until| until <= now)
         {
-            let claim_persistence = Arc::clone(&persistence);
+            let claim_persistence = persistence.clone();
             let claim_owner = owner.clone();
             let lease_until = now
                 .checked_add(DRAFT_FINALIZATION_LEASE_SECONDS)
@@ -2084,7 +1791,7 @@ impl DraftHandler {
         .await?;
         self.schedule_persisted_betting_reminders(&mut job, &owner, pending.clone(), false)
             .await?;
-        let completion_persistence = Arc::clone(&persistence);
+        let completion_persistence = persistence.clone();
         let completed_job = spawn_blocking(move || {
             completion_persistence.advance_finalization_job(
                 guild_id,
@@ -2155,10 +1862,7 @@ impl DraftHandler {
         pending_match_id: i64,
         expected_draft_revision: u64,
     ) -> Result<(), String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let guild_id = state.guild_id;
         let session_id = state.session_id;
         spawn_blocking(move || {
@@ -2396,7 +2100,7 @@ impl DraftHandler {
         };
         let name = format!(
             "🔒 {} Draft Complete - Awaiting Results",
-            to_runtime_kind(state.lobby_kind).label()
+            state.lobby_kind.label()
         );
         if let Err(error) = self
             .discord
@@ -2503,10 +2207,7 @@ impl DraftHandler {
         owner: &str,
         patch: &Value,
     ) -> Result<(), String> {
-        let persistence = self
-            .persistence
-            .clone()
-            .ok_or_else(|| "draft persistence is not configured".to_owned())?;
+        let persistence = self.persistence.clone();
         let guild_id = job.guild_id;
         let session_id = job.session_id;
         let pending_match_id = job.pending_match_id;
@@ -2535,20 +2236,16 @@ impl DraftHandler {
         Ok(())
     }
 
-    async fn send_neon_followup(
+    /// Reply with Neon's word on a draft event, when it has one.
+    async fn reply_with_neon(
         &self,
         responder: &Arc<dyn InteractionResponder>,
-        result: DraftNeonResult,
+        hook: impl FnOnce(&mut NeonDegenService) -> Option<NeonResult> + Send + 'static,
     ) {
-        if result.text_block.is_empty() && result.attachment.is_none() {
-            return;
-        }
-        let mut response = InteractionResponse::message(result.text_block);
-        if let Some(attachment) = result.attachment {
-            response = response.attachment(attachment);
-        }
-        if let Err(error) = responder.followup(response).await {
-            warn!(%error, "draft Neon Discord follow-up failed");
+        if let Some(line) = self.neon.roll(hook).await
+            && let Err(error) = responder.followup(neon_response(line)).await
+        {
+            warn!(%error, "could not send a draft Neon line");
         }
     }
 
@@ -2567,18 +2264,10 @@ impl DraftHandler {
         let rating_diff = (state.captain1_rating - state.captain2_rating)
             .abs()
             .floor() as i64;
-        if rating_diff > 50 {
-            return;
-        }
-        match self
-            .neon
-            .on_captain_symmetry(guild_id, radiant_captain_id, dire_captain_id, rating_diff)
-            .await
-        {
-            Ok(Some(result)) => self.send_neon_followup(responder, result).await,
-            Ok(None) => {}
-            Err(error) => warn!(%error, guild_id, "draft captain-symmetry Neon hook failed"),
-        }
+        self.reply_with_neon(responder, move |neon| {
+            neon.on_captain_symmetry(guild_id, radiant_captain_id, dire_captain_id, rating_diff)
+        })
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2598,7 +2287,7 @@ impl DraftHandler {
         };
         match subcommand {
             "start" => {
-                let explicit_kind = optional_lobby_kind(sub_options)?;
+                let explicit_kind = selected_lobby(sub_options)?;
                 let captain1 = optional_user(sub_options, "captain1")?;
                 let captain2 = optional_user(sub_options, "captain2")?;
                 self.start(
@@ -2660,10 +2349,9 @@ impl DraftHandler {
         }
         let operation = self.draft_operation_lock(guild_id, envelope.session_id);
         let _guard = operation.lock().await;
-        let lobby_operation = self.lobbies.operation_lock(
-            guild_id,
-            to_runtime_kind(envelope.state.as_state().lobby_kind),
-        );
+        let lobby_operation = self
+            .lobbies
+            .operation_lock(guild_id, envelope.state.as_state().lobby_kind);
         let _lobby_guard = lobby_operation.lock().await;
         let Some(current) = self.reload_durable_envelope(guild_id).await? else {
             return followup_ephemeral(&responder, "Draft finalization already completed.").await;
@@ -2807,7 +2495,7 @@ impl DraftHandler {
     async fn execute_start(
         &self,
         context: &StartContext,
-        kind: AppLobbyKind,
+        kind: LobbyKind,
         snapshot: MatchLobbySnapshot,
         responder: Arc<dyn InteractionResponder>,
         progress: Option<crate::registration::InteractionMessageReceipt>,
@@ -2885,10 +2573,7 @@ impl DraftHandler {
             return followup_ephemeral(&responder, message).await;
         }
 
-        let state = match self
-            .drafts
-            .create_draft(Some(guild_id), to_draft_kind(kind))
-        {
+        let state = match self.drafts.create_draft(Some(guild_id), kind) {
             Ok(state) => state,
             Err(error) => {
                 self.lobbies.release_players(guild_id, kind, &selected);
@@ -2947,7 +2632,7 @@ impl DraftHandler {
     async fn finish_start(
         &self,
         context: &StartContext,
-        kind: AppLobbyKind,
+        kind: LobbyKind,
         snapshot: MatchLobbySnapshot,
         players: Vec<Player>,
         pool: cama_app::draft::PoolSelectionResult,
@@ -3107,21 +2792,12 @@ impl DraftHandler {
         } else {
             captain_pair.captain1_id
         };
-        match self
-            .neon
-            .on_draft_coinflip(context.guild_id, coinflip_winner, loser_id)
-            .await
-        {
-            Ok(Some(result)) => {
-                self.send_neon_followup(&responder, result).await;
-                Ok(())
-            }
-            Ok(None) => Ok(()),
-            Err(error) => {
-                warn!(%error, guild_id = context.guild_id, "draft coinflip Neon hook failed");
-                Ok(())
-            }
-        }
+        let guild_id = context.guild_id;
+        self.reply_with_neon(&responder, move |neon| {
+            neon.on_draft_coinflip(guild_id, coinflip_winner, loser_id)
+        })
+        .await;
+        Ok(())
     }
 
     async fn restart(
@@ -3143,7 +2819,7 @@ impl DraftHandler {
             return followup_ephemeral(&responder, "❌ No active draft to restart.").await;
         };
         let initial = lock_state(&handle).clone();
-        let kind = to_runtime_kind(initial.lobby_kind);
+        let kind = initial.lobby_kind;
         let draft_operation_lock = self.draft_operation_lock(guild_id, initial.session_id);
         let Ok(_draft_operation_guard) =
             tokio::time::timeout(OPERATION_LOCK_TIMEOUT, draft_operation_lock.lock()).await
@@ -3199,24 +2875,22 @@ impl DraftHandler {
             )
             .await;
         }
-        if self.persistence.is_some() {
-            match self.delete_persisted(&snapshot).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return followup_ephemeral(
-                        &responder,
-                        "❌ This draft is no longer active — use the controls on the current draft.",
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    warn!(%error, guild_id, session_id = snapshot.session_id, "draft restart persistence cleanup failed");
-                    return followup_ephemeral(
-                        &responder,
-                        "⚠️ Draft restart could not be saved. Please try again.",
-                    )
-                    .await;
-                }
+        match self.delete_persisted(&snapshot).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return followup_ephemeral(
+                    &responder,
+                    "❌ This draft is no longer active — use the controls on the current draft.",
+                )
+                .await;
+            }
+            Err(error) => {
+                warn!(%error, guild_id, session_id = snapshot.session_id, "draft restart persistence cleanup failed");
+                return followup_ephemeral(
+                    &responder,
+                    "⚠️ Draft restart could not be saved. Please try again.",
+                )
+                .await;
             }
         }
         self.drafts.clear_state(Some(guild_id), Some(&handle));
@@ -3251,15 +2925,12 @@ impl DraftHandler {
         user_id: i64,
         user_name: String,
         guild_id: Option<i64>,
-        _channel_id: Option<i64>,
-        permissions: Option<u64>,
         custom_id: &str,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let Some(guild_id) = guild_id else {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
-        let component = parse_component(custom_id)?;
         let Some(handle) = self.drafts.get_state(Some(guild_id)) else {
             return respond_ephemeral(
                 &responder,
@@ -3268,27 +2939,15 @@ impl DraftHandler {
             .await;
         };
         let session = lock_state(&handle).session_id;
-        if self.persistence.is_some() && component.session_id.is_none() {
-            // Legacy ids have no durable session fence and may be replayed
-            // after a restart.  Keep them accepted by the in-memory fixture
-            // path, but reject them once the production persistence port is
-            // installed.
-            return respond_ephemeral(
-                &responder,
-                "❌ This draft control is no longer valid — use the controls on the current draft.",
-            )
-            .await;
-        }
-        if component
-            .session_id
-            .is_some_and(|expected| expected != session)
-        {
+        let Some((_, component)) =
+            parse_component(custom_id).filter(|(expected, _)| *expected == session)
+        else {
             return respond_ephemeral(
                 &responder,
                 "❌ This draft is no longer active — use the controls on the current draft.",
             )
             .await;
-        }
+        };
         let participant = {
             let state = lock_state(&handle);
             state.player_pool_ids.is_empty()
@@ -3326,7 +2985,7 @@ impl DraftHandler {
             )
             .await;
         }
-        match component.action {
+        match component {
             DraftComponent::ChoiceSide => {
                 self.choice_side(guild_id, user_id, handle, &responder)
                     .await
@@ -3350,10 +3009,6 @@ impl DraftHandler {
             DraftComponent::Preference(side) => {
                 self.side_preference(guild_id, user_id, handle, side, &responder)
                     .await
-            }
-            DraftComponent::Unknown => {
-                let _ = permissions;
-                respond_ephemeral(&responder, "❌ This draft control is no longer valid.").await
             }
         }
     }
@@ -3715,14 +3370,9 @@ impl DraftHandler {
             // the interactive drafting timeout before any fallible Discord
             // defer so it cannot delete the fenced row while publication is
             // awaiting explicit finalization recovery.
-            if self.persistence.is_some() {
-                self.cancel_timeout(guild_id);
-            }
+            self.cancel_timeout(guild_id);
             if let Err(error) = responder.defer(false).await {
-                if self.persistence.is_some()
-                    && let Err(reopen_error) =
-                        self.reopen_unlinked_final_pick(&state_snapshot).await
-                {
+                if let Err(reopen_error) = self.reopen_unlinked_final_pick(&state_snapshot).await {
                     warn!(%reopen_error, guild_id, session_id = session, "final draft pick could not be reopened after a failed acknowledgement");
                 }
                 return Err(error.to_string());
@@ -3841,7 +3491,7 @@ impl DraftHandler {
         responder: Arc<dyn InteractionResponder>,
         deferred: bool,
     ) -> Result<(), String> {
-        let kind = to_runtime_kind(state.lobby_kind);
+        let kind = state.lobby_kind;
         let operation_lock = self.lobbies.operation_lock(guild_id, kind);
         let Ok(_operation_guard) =
             tokio::time::timeout(COMPLETION_LOBBY_LOCK_TIMEOUT, operation_lock.lock()).await
@@ -3939,17 +3589,10 @@ impl DraftHandler {
                 .and_then(Value::as_i64)
                 .unwrap_or_default();
             if contributor_count > 0 {
-                match self
-                    .neon
-                    .on_bomb_pot(guild_id, pool_amount, contributor_count)
-                    .await
-                {
-                    Ok(Some(result)) => self.send_neon_followup(&responder, result).await,
-                    Ok(None) => {}
-                    Err(error) => {
-                        warn!(%error, guild_id, "draft bomb-pot Neon hook failed");
-                    }
-                }
+                self.reply_with_neon(&responder, move |neon| {
+                    neon.on_bomb_pot(pool_amount, contributor_count)
+                })
+                .await;
             }
         }
 
@@ -4019,7 +3662,7 @@ impl DraftHandler {
         self.remove_draft_operation_lock(state.guild_id, state.session_id);
         self.lobbies.release_players(
             state.guild_id,
-            to_runtime_kind(state.lobby_kind),
+            state.lobby_kind,
             &state.player_pool_ids.iter().copied().collect(),
         );
     }
@@ -4125,7 +3768,7 @@ impl DraftHandler {
             // publication.  Acquire it before the lobby lock so completion
             // (which takes the reverse order) cannot deadlock at expiry.
             let _draft_operation_guard = draft_operation_lock.lock().await;
-            let kind = to_runtime_kind(snapshot.lobby_kind);
+            let kind = snapshot.lobby_kind;
             let operation_lock = lobbies.operation_lock(guild_id, kind);
             let _operation_guard = operation_lock.lock().await;
             let Some(current) = drafts.get_state(Some(guild_id)) else {
@@ -4148,38 +3791,36 @@ impl DraftHandler {
                 );
                 return;
             }
-            if let Some(persistence) = persistence {
-                let key = (guild_id, session_id);
-                let Some(envelope) = lock_recover(&persisted_envelopes).get(&key).cloned() else {
-                    warn!(
-                        guild_id,
-                        session_id, "draft timeout has no durable session fence"
-                    );
-                    return;
-                };
-                let expected_revision = envelope.revision;
-                let deleted = match spawn_blocking(move || {
-                    persistence.delete_if_revision(key.0, key.1, expected_revision)
-                })
-                .await
-                {
-                    Ok(Ok(deleted)) => deleted,
-                    Ok(Err(error)) => {
-                        warn!(%error, guild_id, session_id, "draft timeout persistence cleanup failed");
-                        return;
-                    }
-                    Err(error) => {
-                        warn!(%error, guild_id, session_id, "draft timeout persistence task failed");
-                        return;
-                    }
-                };
-                if !deleted {
-                    // A replacement session won the CAS race.  Never clear
-                    // local state or publish a timeout for that replacement.
+            let key = (guild_id, session_id);
+            let Some(envelope) = lock_recover(&persisted_envelopes).get(&key).cloned() else {
+                warn!(
+                    guild_id,
+                    session_id, "draft timeout has no durable session fence"
+                );
+                return;
+            };
+            let expected_revision = envelope.revision;
+            let deleted = match spawn_blocking(move || {
+                persistence.delete_if_revision(key.0, key.1, expected_revision)
+            })
+            .await
+            {
+                Ok(Ok(deleted)) => deleted,
+                Ok(Err(error)) => {
+                    warn!(%error, guild_id, session_id, "draft timeout persistence cleanup failed");
                     return;
                 }
-                lock_recover(&persisted_envelopes).remove(&key);
+                Err(error) => {
+                    warn!(%error, guild_id, session_id, "draft timeout persistence task failed");
+                    return;
+                }
+            };
+            if !deleted {
+                // A replacement session won the CAS race.  Never clear
+                // local state or publish a timeout for that replacement.
+                return;
             }
+            lock_recover(&persisted_envelopes).remove(&key);
             lock_recover(&draft_messages).remove(&(guild_id, session_id));
             drafts.clear_state(Some(guild_id), Some(&state));
             let ids = snapshot
@@ -4248,7 +3889,7 @@ struct StartContext {
     user_id: i64,
     guild_id: i64,
     channel_id: i64,
-    explicit_kind: Option<AppLobbyKind>,
+    explicit_kind: Option<LobbyKind>,
     captain1: Option<i64>,
     captain2: Option<i64>,
 }
@@ -4298,13 +3939,6 @@ enum DraftComponent {
     Hero(HeroOrder),
     Pick(i64),
     Preference(Option<Side>),
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ParsedComponent {
-    session_id: Option<u64>,
-    action: DraftComponent,
 }
 
 fn draft_options() -> Vec<CommandOptionSpec> {
@@ -4323,17 +3957,7 @@ fn draft_options() -> Vec<CommandOptionSpec> {
                     "(Optional) Specify second captain",
                     CommandOptionKind::User,
                 ),
-                choices(
-                    CommandOptionSpec::new(
-                        "lobby",
-                        "Lobby to draft from (defaults to the lobby you're in)",
-                        CommandOptionKind::String,
-                    ),
-                    &[
-                        ("🍽️ All You Can Feed", "open"),
-                        ("🧀 Whine & Cheese", "lowskill"),
-                    ],
-                ),
+                lobby_choice_option("Lobby to draft from (defaults to the lobby you're in)"),
             ],
         ),
         CommandOptionSpec::subcommand(
@@ -4349,34 +3973,9 @@ fn draft_options() -> Vec<CommandOptionSpec> {
     ]
 }
 
-fn choices(mut option: CommandOptionSpec, values: &[(&str, &str)]) -> CommandOptionSpec {
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: (*name).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
-}
-
 fn leaf_command(options: &[InteractionOption]) -> Result<(&str, &[InteractionOption]), String> {
     crate::option_ext::subcommand_option(options)
         .ok_or_else(|| "/draft requires a subcommand".to_owned())
-}
-
-fn optional_lobby_kind(options: &[InteractionOption]) -> Result<Option<AppLobbyKind>, String> {
-    let Some(value) = options.iter().find(|option| option.name == "lobby") else {
-        return Ok(None);
-    };
-    let InteractionValue::String(value) = &value.value else {
-        return Err("draft lobby option must be a string".to_owned());
-    };
-    match value.as_str() {
-        "open" => Ok(Some(AppLobbyKind::Open)),
-        "lowskill" => Ok(Some(AppLobbyKind::LowSkill)),
-        _ => Err("draft lobby option must be open or lowskill".to_owned()),
-    }
 }
 
 fn optional_user(options: &[InteractionOption], name: &str) -> Result<Option<i64>, String> {
@@ -4384,80 +3983,37 @@ fn optional_user(options: &[InteractionOption], name: &str) -> Result<Option<i64
 }
 
 fn resolve_lobby_kind(
-    memberships: &[AppLobbyKind],
-    explicit: Option<AppLobbyKind>,
-) -> Result<AppLobbyKind, String> {
+    memberships: &[LobbyKind],
+    explicit: Option<LobbyKind>,
+) -> Result<LobbyKind, String> {
     if let Some(kind) = explicit {
         return Ok(kind);
     }
     match memberships {
         [] => Err("❌ Join a lobby before using `/draft start`.".to_owned()),
         [kind] => Ok(*kind),
-        _ => Err(cama_app::draft::AMBIGUOUS_LOBBY_MESSAGE.to_owned()),
+        _ => Err(AMBIGUOUS_LOBBY_MESSAGE.to_owned()),
     }
 }
 
-fn parse_component(custom_id: &str) -> Result<ParsedComponent, String> {
-    if let Some(action) = custom_id.strip_prefix("draft_") {
-        let action = match action {
-            "choice_side" => DraftComponent::ChoiceSide,
-            "choice_hero_pick" => DraftComponent::ChoiceHero,
-            value if value.starts_with("pick_") => value[5..]
-                .parse::<i64>()
-                .map_or(DraftComponent::Unknown, DraftComponent::Pick),
-            "pref_radiant" => DraftComponent::Preference(Some(Side::Radiant)),
-            "pref_dire" => DraftComponent::Preference(Some(Side::Dire)),
-            "pref_clear" => DraftComponent::Preference(None),
-            _ => DraftComponent::Unknown,
-        };
-        return Ok(ParsedComponent {
-            session_id: None,
-            action,
-        });
-    }
-    let mut parts = custom_id.split(':');
-    if parts.next() != Some("draft") {
-        return Err("invalid draft component prefix".to_owned());
-    }
-    let first = parts
-        .next()
-        .ok_or_else(|| "draft component is incomplete".to_owned())?;
-    let (session_id, action_name) = if let Ok(session) = first.parse::<u64>() {
-        (
-            Some(session),
-            parts
-                .next()
-                .ok_or_else(|| "draft component is incomplete".to_owned())?,
-        )
-    } else {
-        (None, first)
+/// Read `draft:<session>:<action>[:<choice>]`; other IDs belong to no draft.
+fn parse_component(custom_id: &str) -> Option<(u64, DraftComponent)> {
+    let (session, action) = custom_id.strip_prefix("draft:")?.split_once(':')?;
+    let (action, choice) = action.split_once(':').unwrap_or((action, ""));
+    let component = match (action, choice) {
+        ("choice_side", _) => DraftComponent::ChoiceSide,
+        ("choice_hero", _) => DraftComponent::ChoiceHero,
+        ("side", "radiant") => DraftComponent::Side(Side::Radiant),
+        ("side", "dire") => DraftComponent::Side(Side::Dire),
+        ("hero", "first") => DraftComponent::Hero(HeroOrder::First),
+        ("hero", "second") => DraftComponent::Hero(HeroOrder::Second),
+        ("pick", player_id) => DraftComponent::Pick(player_id.parse().ok()?),
+        ("pref", "radiant") => DraftComponent::Preference(Some(Side::Radiant)),
+        ("pref", "dire") => DraftComponent::Preference(Some(Side::Dire)),
+        ("pref", "clear") => DraftComponent::Preference(None),
+        _ => return None,
     };
-    let action = match action_name {
-        "choice_side" => DraftComponent::ChoiceSide,
-        "choice_hero" => DraftComponent::ChoiceHero,
-        "side" => match parts.next() {
-            Some("radiant") => DraftComponent::Side(Side::Radiant),
-            Some("dire") => DraftComponent::Side(Side::Dire),
-            _ => DraftComponent::Unknown,
-        },
-        "hero" => match parts.next() {
-            Some("first") => DraftComponent::Hero(HeroOrder::First),
-            Some("second") => DraftComponent::Hero(HeroOrder::Second),
-            _ => DraftComponent::Unknown,
-        },
-        "pick" => parts
-            .next()
-            .and_then(|id| id.parse::<i64>().ok())
-            .map_or(DraftComponent::Unknown, DraftComponent::Pick),
-        "pref" => match parts.next() {
-            Some("radiant") => DraftComponent::Preference(Some(Side::Radiant)),
-            Some("dire") => DraftComponent::Preference(Some(Side::Dire)),
-            Some("clear") => DraftComponent::Preference(None),
-            _ => DraftComponent::Unknown,
-        },
-        _ => DraftComponent::Unknown,
-    };
-    Ok(ParsedComponent { session_id, action })
+    Some((session.parse().ok()?, component))
 }
 
 fn pre_choice_view(
@@ -4592,10 +4148,7 @@ fn opening_embed(state: &DraftState, starter: &str) -> InteractionEmbed {
         captain2
     };
     interaction_embed(DraftEmbed {
-        title: format!(
-            "🎲 IMMORTAL DRAFT — {}",
-            to_runtime_kind(state.lobby_kind).label()
-        ),
+        title: format!("🎲 IMMORTAL DRAFT — {}", state.lobby_kind.label()),
         description: String::new(),
         footer: Some(format!("Started by {starter}")),
         fields: vec![
@@ -4628,10 +4181,7 @@ fn opening_embed(state: &DraftState, starter: &str) -> InteractionEmbed {
 
 fn choice_embed(state: &DraftState, title: &str, description: &str) -> InteractionResponse {
     InteractionResponse::message("").embed(interaction_embed(DraftEmbed {
-        title: format!(
-            "🎲 IMMORTAL DRAFT — {}",
-            to_runtime_kind(state.lobby_kind).label()
-        ),
+        title: format!("🎲 IMMORTAL DRAFT — {}", state.lobby_kind.label()),
         description: description.to_owned(),
         fields: vec![
             DraftEmbedField {
@@ -4664,7 +4214,7 @@ fn live_embed(state: &DraftState) -> InteractionEmbed {
     interaction_embed(DraftEmbed {
         title: format!(
             "⚔️ IMMORTAL DRAFT — {} - Player Selection",
-            to_runtime_kind(state.lobby_kind).label()
+            state.lobby_kind.label()
         ),
         description: format!(
             "**Round {}/4:** {first} → {second}\n**Team Totals:** 🟢 {:.0} • 🔴 {:.0}\n\n**{current}** ({}) to pick! (Pick {}/2)",
@@ -4793,7 +4343,7 @@ fn completion_embed(state: &DraftState, pending: &PendingMatchRecord) -> Interac
             } else {
                 "⚔️"
             },
-            to_runtime_kind(state.lobby_kind).label(),
+            state.lobby_kind.label(),
             pending.pending_match_id
         ),
         description: format!("**{first_team}** picks first in hero draft"),
@@ -4999,7 +4549,7 @@ fn db_pending_state(
         betting_mode: "pool".to_owned(),
         is_bomb_pot,
         is_draft: true,
-        lobby_kind: Some(state.lobby_kind.value().to_owned()),
+        lobby_kind: Some(state.lobby_kind.as_str().to_owned()),
         exclusion_updates_deferred: true,
         full_exclusion_increment_ids: state.full_exclusion_increment_ids.clone(),
         shuffle_message_id: state.draft_message_id,
@@ -5095,20 +4645,6 @@ fn other_captain(state: &DraftState, captain: i64) -> Option<i64> {
     }
 }
 
-fn to_draft_kind(kind: AppLobbyKind) -> DraftLobbyKind {
-    match kind {
-        AppLobbyKind::Open => DraftLobbyKind::Open,
-        AppLobbyKind::LowSkill => DraftLobbyKind::LowSkill,
-    }
-}
-
-fn to_runtime_kind(kind: DraftLobbyKind) -> AppLobbyKind {
-    match kind {
-        DraftLobbyKind::Open => AppLobbyKind::Open,
-        DraftLobbyKind::LowSkill => AppLobbyKind::LowSkill,
-    }
-}
-
 fn is_admin(config: &DraftConfig, user_id: i64, permissions: Option<u64>) -> bool {
     config.admin_user_ids.contains(&user_id)
         || permissions.is_some_and(|permissions| {
@@ -5125,14 +4661,6 @@ fn title_case(value: &str) -> String {
 
 fn f64_bits(value: f64) -> String {
     format!("{:016x}", value.to_bits())
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
 }
 
 fn discord_jump_url(guild_id: i64, channel_id: u64, message_id: u64) -> String {

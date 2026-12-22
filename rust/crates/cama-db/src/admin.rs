@@ -8,12 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
+use cama_db_core::increment_openskill_revision;
 use cama_domain::openskill::{CamaOpenSkillSystem, OPENSKILL_ALGORITHM_VERSION};
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, OPENSKILL_MIN_MU};
 use cama_domain::rating::{MAX_GLICKO_RD, cap_glicko_rd};
 use chrono::Utc;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::Value;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -71,27 +71,12 @@ pub struct SetBothDisplayRatingsRequest<'a> {
     pub openskill_algorithm_fingerprint: &'a str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BettingExtension {
-    pub pending_match_id: i64,
-    pub old_lock_until: i64,
-    pub new_lock_until: i64,
-    pub lobby_kind: Option<String>,
-    pub jump_url: Option<String>,
-}
-
 #[derive(Debug, Error)]
 pub enum AdminRepositoryError {
     #[error("admin SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("player not found")]
     PlayerNotFound,
-    #[error("pending match {0} was not found")]
-    PendingMatchNotFound(i64),
-    #[error("pending match {0} contains malformed JSON: {1}")]
-    MalformedPendingMatch(i64, String),
-    #[error("pending match {0} has no betting window")]
-    MissingBettingWindow(i64),
     #[error("integer arithmetic overflow")]
     ArithmeticOverflow,
 }
@@ -390,93 +375,6 @@ impl AdminRepository {
         )?;
         Ok(changed == 1)
     }
-
-    /// Extend the selected pending match from `max(current_lock, now)` and
-    /// persist the complete JSON document under one immediate writer lock.
-    pub fn extend_betting(
-        &self,
-        guild_id: i64,
-        pending_match_id: i64,
-        minutes: i64,
-        now: i64,
-    ) -> Result<BettingExtension, AdminRepositoryError> {
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let raw = transaction
-            .query_row(
-                "SELECT payload FROM pending_matches
-                  WHERE guild_id=?1 AND pending_match_id=?2",
-                params![guild_id, pending_match_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or(AdminRepositoryError::PendingMatchNotFound(pending_match_id))?;
-        let mut payload = serde_json::from_str::<Value>(&raw).map_err(|error| {
-            AdminRepositoryError::MalformedPendingMatch(pending_match_id, error.to_string())
-        })?;
-        let object = payload.as_object_mut().ok_or_else(|| {
-            AdminRepositoryError::MalformedPendingMatch(
-                pending_match_id,
-                "root value is not an object".to_owned(),
-            )
-        })?;
-        let old_lock_until = object
-            .get("bet_lock_until")
-            .and_then(Value::as_i64)
-            .filter(|value| *value != 0)
-            .ok_or(AdminRepositoryError::MissingBettingWindow(pending_match_id))?;
-        let seconds = minutes
-            .checked_mul(60)
-            .ok_or(AdminRepositoryError::ArithmeticOverflow)?;
-        let new_lock_until = old_lock_until
-            .max(now)
-            .checked_add(seconds)
-            .ok_or(AdminRepositoryError::ArithmeticOverflow)?;
-        object.insert("bet_lock_until".to_owned(), Value::from(new_lock_until));
-        let lobby_kind = object
-            .get("lobby_kind")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let jump_url = object
-            .get("shuffle_message_jump_url")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let encoded = serde_json::to_string(&payload).map_err(|error| {
-            AdminRepositoryError::MalformedPendingMatch(pending_match_id, error.to_string())
-        })?;
-        let changed = transaction.execute(
-            "UPDATE pending_matches SET payload=?1
-              WHERE guild_id=?2 AND pending_match_id=?3",
-            params![encoded, guild_id, pending_match_id],
-        )?;
-        if changed != 1 {
-            return Err(AdminRepositoryError::PendingMatchNotFound(pending_match_id));
-        }
-        transaction.commit()?;
-        Ok(BettingExtension {
-            pending_match_id,
-            old_lock_until,
-            new_lock_until,
-            lobby_kind,
-            jump_url,
-        })
-    }
-}
-
-fn increment_openskill_revision(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO openskill_rating_revisions (guild_id,revision,updated_at)
-         VALUES (?1,1,CURRENT_TIMESTAMP)
-         ON CONFLICT(guild_id) DO UPDATE SET
-             revision=openskill_rating_revisions.revision+1,
-             updated_at=CURRENT_TIMESTAMP",
-        [guild_id],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

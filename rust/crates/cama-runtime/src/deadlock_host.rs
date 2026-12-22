@@ -7,6 +7,7 @@ use cama_db::{
     deadlock_betting::DeadlockBettingRepository,
     deadlock_host::{DeadlockHostJob, DeadlockHostRepository},
 };
+use cama_domain::clock::unix_now;
 use cama_domain::deadlock::DeadlockFormat;
 use cama_steam::{
     SteamAuthConfig,
@@ -20,7 +21,7 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
@@ -540,7 +541,7 @@ impl DeadlockHostWorker {
                         let path = self.path.clone();
                         let copy = job.clone();
                         blocking(move || {
-                            DeadlockHostRepository::new(path).running(&copy, external, now())
+                            DeadlockHostRepository::new(path).running(&copy, external, unix_now())
                         })
                         .await?;
                     }
@@ -581,7 +582,7 @@ impl DeadlockHostWorker {
                     let path = self.path.clone();
                     let copy = job.clone();
                     if blocking(move || {
-                        DeadlockHostRepository::new(path).claim_explicit_start(&copy, now())
+                        DeadlockHostRepository::new(path).claim_explicit_start(&copy, unix_now())
                     })
                     .await?
                         && let Err(error) = client.start_match(expected, mode, &roster).await
@@ -650,7 +651,7 @@ impl DeadlockHostWorker {
                 {
                     return self.review(&job,"Betting market was not published before its deadline; organizer review required").await;
                 }
-                if market.status == "open" && now() < market.deadline {
+                if market.status == "open" && unix_now() < market.deadline {
                     return Ok(());
                 }
                 self.close_market(job.guild_id, job.match_id).await?;
@@ -721,12 +722,12 @@ impl DeadlockHostWorker {
         };
         let external =
             i64::try_from(external).map_err(|_| "External match ID exceeds storage range")?;
-        let evidence = serde_json::json!({"source":"valve_gc_metadata","match_id":external,"winner":winner,"format":game.format.as_str(),"start_time":result.start_time,"duration_seconds":result.duration_seconds,"players":roster,"brawl_rounds":result.brawl_rounds,"verified_at":now()}).to_string();
+        let evidence = serde_json::json!({"source":"valve_gc_metadata","match_id":external,"winner":winner,"format":game.format.as_str(),"start_time":result.start_time,"duration_seconds":result.duration_seconds,"players":roster,"brawl_rounds":result.brawl_rounds,"verified_at":unix_now()}).to_string();
         let path = self.path.clone();
         let job = job.clone();
         blocking(move || {
             DeadlockHostRepository::new(&path)
-                .record_evidence(&job, &evidence, now())
+                .record_evidence(&job, &evidence, unix_now())
                 .map_err(|e| e.to_string())?;
             DeadlockRepository::new(&path)
                 .record_result(
@@ -735,11 +736,11 @@ impl DeadlockHostWorker {
                     winner,
                     actor,
                     Some(external),
-                    now(),
+                    unix_now(),
                 )
                 .map_err(|e| e.to_string())?;
             DeadlockBettingRepository::new(path)
-                .settle_recorded(job.guild_id, job.match_id, now())
+                .settle_recorded(job.guild_id, job.match_id, unix_now())
                 .map_err(|e| e.to_string())?;
             Ok::<_, String>(())
         })
@@ -748,7 +749,8 @@ impl DeadlockHostWorker {
     async fn transition(&self, job: &DeadlockHostJob, phase: &'static str) -> Result<bool, String> {
         let path = self.path.clone();
         let job = job.clone();
-        blocking(move || DeadlockHostRepository::new(path).transition(&job, phase, now())).await
+        blocking(move || DeadlockHostRepository::new(path).transition(&job, phase, unix_now()))
+            .await
     }
     async fn store_party(
         &self,
@@ -758,13 +760,14 @@ impl DeadlockHostWorker {
     ) -> Result<(), String> {
         let path = self.path.clone();
         let job = job.clone();
-        blocking(move || DeadlockHostRepository::new(path).party(&job, party, code, now())).await
+        blocking(move || DeadlockHostRepository::new(path).party(&job, party, code, unix_now()))
+            .await
     }
     async fn close_market(&self, guild: i64, id: i64) -> Result<(), String> {
         let path = self.path.clone();
         blocking(move || {
             DeadlockBettingRepository::new(path)
-                .close_market(guild, id, now())
+                .close_market(guild, id, unix_now())
                 .map(|_| ())
         })
         .await
@@ -781,11 +784,11 @@ impl DeadlockHostWorker {
                 .is_some_and(|market| market.status == "open")
             {
                 economy
-                    .close_market(job.guild_id, job.match_id, now())
+                    .close_market(job.guild_id, job.match_id, unix_now())
                     .map_err(|e| e.to_string())?;
             }
             DeadlockHostRepository::new(path)
-                .manual_review(&job, &reason, now())
+                .manual_review(&job, &reason, unix_now())
                 .map_err(|e| e.to_string())
         })
         .await
@@ -813,11 +816,6 @@ fn expected_roster(game: &DeadlockMatch) -> Result<Vec<(u32, DeadlockTeam)>, Str
 }
 fn discord_message_unix_seconds(message_id: i64) -> i64 {
     ((message_id >> 22) + 1_420_070_400_000) / 1000
-}
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
     call: impl FnOnce() -> Result<T, E> + Send + 'static,
@@ -1145,7 +1143,7 @@ mod tests {
             connection.execute("INSERT INTO players(discord_id,guild_id,discord_username,jopacoin_balance) VALUES(?1,10,'Fixture',0)",[id]).unwrap();
         }
         connection.execute("INSERT INTO deadlock_matches(match_id,guild_id,format,status,roster_json,created_by,created_at,updated_at) VALUES(1,10,'street_brawl','economic_setup',?1,1,100,100)",[serde_json::to_string(&teams).unwrap()]).unwrap();
-        let published_snowflake = ((now() - 10) * 1000 - 1_420_070_400_000) << 22;
+        let published_snowflake = ((unix_now() - 10) * 1000 - 1_420_070_400_000) << 22;
         connection.execute("UPDATE deadlock_matches SET publication_channel_id=99,publication_message_id=?1,publication_thread_id=?1,thread_message_id=?1 WHERE match_id=1",[published_snowflake]).unwrap();
         let repo = DeadlockHostRepository::new(db.path());
         repo.reserve(10, 1, 42, 100).unwrap();
@@ -1159,7 +1157,16 @@ mod tests {
             ..Default::default()
         };
         DeadlockBettingRepository::new(db.path())
-            .open_market(10, 1, &terms, if future_window { now() } else { now() - 2 })
+            .open_market(
+                10,
+                1,
+                &terms,
+                if future_window {
+                    unix_now()
+                } else {
+                    unix_now() - 2
+                },
+            )
             .unwrap();
         let config = DeadlockHostConfig::from_lookup(|key| values().get(key).cloned())
             .unwrap()
@@ -1294,7 +1301,7 @@ mod tests {
             .unwrap();
         worker.tick(&fake).await.unwrap();
         assert_eq!(fake.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let published = ((now() - 10) * 1000 - 1_420_070_400_000) << 22;
+        let published = ((unix_now() - 10) * 1000 - 1_420_070_400_000) << 22;
         cama_db::open_runtime_connection(db.path())
             .unwrap()
             .execute(
@@ -1316,7 +1323,7 @@ mod tests {
     #[tokio::test]
     async fn publication_after_betting_deadline_requires_review() {
         let (db, worker, fake) = fixture(false, false);
-        let published = (now() * 1000 - 1_420_070_400_000) << 22;
+        let published = (unix_now() * 1000 - 1_420_070_400_000) << 22;
         cama_db::open_runtime_connection(db.path())
             .unwrap()
             .execute(

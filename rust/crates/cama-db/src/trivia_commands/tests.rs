@@ -214,35 +214,6 @@ fn test_get_last_trivia_session_after_claim() {
 }
 
 #[test]
-fn test_balance_increases_on_correct_answer() {
-    let fixture = Fixture::new();
-    fixture.seed_default();
-    let initial = fixture.balance(PLAYER, GUILD);
-    assert_eq!(
-        fixture
-            .repository
-            .adjust_balance(PLAYER, Some(GUILD), 1)
-            .expect("credit answer"),
-        initial + 1
-    );
-    assert_eq!(fixture.balance(PLAYER, GUILD), initial + 1);
-}
-
-#[test]
-fn test_multiple_correct_answers() {
-    let fixture = Fixture::new();
-    fixture.seed_default();
-    let initial = fixture.balance(PLAYER, GUILD);
-    for _ in 0..5 {
-        fixture
-            .repository
-            .adjust_balance(PLAYER, Some(GUILD), 1)
-            .expect("credit answer");
-    }
-    assert_eq!(fixture.balance(PLAYER, GUILD), initial + 5);
-}
-
-#[test]
 fn test_credit_trivia_reward_preserves_trigger_context_and_lowest_balance() {
     let fixture = Fixture::new();
     fixture.seed_default();

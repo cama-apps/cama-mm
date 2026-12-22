@@ -1,22 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Barrier, OnceLock};
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use cama_domain::openskill::{CamaOpenSkillSystem, Player as OpenSkillPlayer, WinningTeam};
-use cama_domain::rating::{CamaRatingSystem, MatchUpdateOptions, RatingConfig, TeamPlayer};
+use cama_domain::rating::{
+    CamaRatingSystem, MatchUpdateOptions, NEW_PLAYER_MMR_DISCOUNT, RatingConfig, TeamPlayer,
+};
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::FastTestDatabase;
+use crate::match_recording_repository::{
+    IncomeAwardRequest, MatchRecordingRepository, MatchRecordingRepositoryError,
+};
+use crate::test_support::{
+    FastTestDatabase, copy_migrated_database, fast_migrated_database, open_test_database,
+};
+
 const GUILD: i64 = 7_777;
 const ADMIN: i64 = 88_888;
 const WIN_REWARD: i64 = 10;
 const PARTICIPATION_REWARD: i64 = 5;
 const NOW: i64 = 1_786_051_200;
-
-static FIXTURE_DATABASE_TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
 
 enum FixtureDatabase {
     Fast(FastTestDatabase),
@@ -44,30 +50,76 @@ struct SeededMatch {
     dire_ids: Vec<i64>,
 }
 
+impl MatchSide {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Radiant => "radiant",
+            Self::Dire => "dire",
+        }
+    }
+}
+
+impl<'a> BetCorrectionOptions<'a> {
+    /// Pool settlement that withholds nothing for bankruptcy.
+    const fn pool(
+        vanity_tax_rate: f64,
+        vanity_taxable_ids: &'a BTreeSet<i64>,
+        low_priority_tax_rate: f64,
+        low_priority_taxable_ids: &'a BTreeSet<i64>,
+    ) -> Self {
+        Self {
+            pool_mode: true,
+            house_payout_multiplier: 1.0,
+            bankruptcy: None,
+            vanity_tax_rate,
+            vanity_taxable_ids,
+            low_priority_tax_rate,
+            low_priority_taxable_ids,
+        }
+    }
+}
+
+impl MatchCorrectionRepository {
+    /// Recompute a correction with the default systems.
+    fn prepare_rating_correction(
+        &self,
+        match_id: i64,
+        guild_id: Option<i64>,
+        new_winning_team: MatchSide,
+    ) -> Result<Vec<RatingCorrection>, MatchCorrectionError> {
+        self.prepare_rating_correction_configured(
+            match_id,
+            guild_id,
+            new_winning_team,
+            &CamaOpenSkillSystem::default(),
+            &CamaRatingSystem::default(),
+        )
+    }
+
+    /// Replay a guild's whole history with the default systems.
+    pub(crate) fn replay_openskill_atomic(
+        &self,
+        guild_id: Option<i64>,
+    ) -> Result<OpenSkillReplaySummary, MatchCorrectionError> {
+        self.replay_openskill_atomic_configured(
+            guild_id,
+            &CamaOpenSkillSystem::default(),
+            &CamaRatingSystem::default(),
+            NEW_PLAYER_MMR_DISCOUNT,
+        )
+        .map(|(summary, _)| summary)
+    }
+}
+
 impl Fixture {
     fn new() -> Self {
-        Self::from_database(FixtureDatabase::Fast(FastTestDatabase::from_template(
-            Self::template().path(),
-        )))
+        Self::from_database(FixtureDatabase::Fast(fast_migrated_database()))
     }
 
     fn new_durable() -> Self {
         let file = NamedTempFile::new().expect("temporary match correction database");
-        std::fs::copy(Self::template().path(), file.path())
-            .expect("copy match correction database template");
+        copy_migrated_database(file.path()).expect("copy migrated database");
         Self::from_database(FixtureDatabase::Durable(file))
-    }
-
-    fn template() -> &'static NamedTempFile {
-        FIXTURE_DATABASE_TEMPLATE.get_or_init(|| {
-            let file = NamedTempFile::new().expect("match correction database template");
-            let connection = Connection::open(file.path()).expect("open correction template");
-            connection
-                .execute_batch(FIXTURE_SCHEMA)
-                .expect("create Python-compatible disposable schema template");
-            drop(connection);
-            file
-        })
     }
 
     fn from_database(file: FixtureDatabase) -> Self {
@@ -78,7 +130,7 @@ impl Fixture {
     }
 
     fn connection(&self) -> Connection {
-        Connection::open(self.file.path()).expect("open correction fixture")
+        open_test_database(self.file.path())
     }
 
     fn seed_match(&self, start_id: i64) -> SeededMatch {
@@ -337,6 +389,44 @@ impl Fixture {
             .expect("player counters")
     }
 
+    fn correction_count(&self, match_id: i64) -> i64 {
+        self.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM match_corrections WHERE match_id=?1",
+                [match_id],
+                |row| row.get(0),
+            )
+            .expect("count corrections")
+    }
+
+    /// Pay the win bonus through the live award path; false when it already stood.
+    fn award_win_bonus(
+        &self,
+        match_id: i64,
+        discord_id: i64,
+    ) -> Result<bool, MatchRecordingRepositoryError> {
+        MatchRecordingRepository::new(self.file.path())
+            .credit_income_awards_atomic(
+                Some(GUILD),
+                &[IncomeAwardRequest {
+                    discord_id,
+                    gross: WIN_REWARD,
+                    garnishment_rate: 0.0,
+                    apply_bankruptcy_penalty: false,
+                    bankruptcy_penalty_rate_per_game: 0.0,
+                    vanity_tax_rate: 0.0,
+                    low_priority_tax_rate: 0.0,
+                    decrement_bankruptcy_penalty: false,
+                    source: "match_win_bonus",
+                    related_type: Some("match_win_bonus"),
+                    related_id: Some(match_id),
+                    reason: "match win bonus",
+                    exact_once: true,
+                }],
+            )
+            .map(|receipts| receipts[0].applied)
+    }
+
     fn win_bonus(&self, match_id: i64, discord_id: i64) -> Option<i64> {
         self.connection()
             .query_row(
@@ -543,8 +633,7 @@ fn move_win_bonuses(fixture: &Fixture, seeded: &SeededMatch, new_winner: MatchSi
     };
     for &discord_id in new_ids {
         if fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), discord_id, WIN_REWARD)
+            .award_win_bonus(seeded.match_id, discord_id)
             .expect("award corrected winner")
         {
             fixture
@@ -678,8 +767,8 @@ fn test_correction_uses_recorded_low_priority_gain_after_state_clears() {
     fixture
         .connection()
         .execute(
-            "INSERT INTO low_priority_state(discord_id,guild_id,active)
-             VALUES (?1,?2,0)",
+            "INSERT INTO low_priority_state(discord_id,guild_id,active,set_by)
+             VALUES (?1,?2,0,1)",
             params![target, GUILD],
         )
         .expect("cleared low-priority state");
@@ -726,18 +815,6 @@ fn test_correction_uses_recorded_low_priority_gain_after_state_clears() {
     assert_eq!(active, 0);
     approx(rating, target_update.rating);
     approx(mu, target_update.os_mu.unwrap());
-}
-
-#[test]
-fn test_match_repository_requires_exact_once_bonus_capabilities() {
-    fn construction_requires_contract<T: MatchCorrectionPersistence>() {}
-    construction_requires_contract::<MatchCorrectionRepository>();
-}
-
-#[test]
-fn test_bet_repository_requires_correction_capabilities() {
-    fn construction_requires_contract<T: BetCorrectionPersistence>() {}
-    construction_requires_contract::<MatchCorrectionRepository>();
 }
 
 #[test]
@@ -818,14 +895,7 @@ fn test_concurrent_match_corrections_apply_transition_once() {
             .unwrap(),
         MatchSide::Dire
     );
-    assert_eq!(
-        fixture
-            .repository
-            .corrections(seeded.match_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(fixture.correction_count(seeded.match_id), 1);
     for discord_id in seeded.radiant_ids {
         assert_eq!(fixture.counters(discord_id), (0, 1));
     }
@@ -874,14 +944,7 @@ fn test_correction_lifecycle_updates_counters_ratings_and_audit() {
         )
         .expect("audit id");
     assert!(first_id > 0);
-    assert_eq!(
-        fixture
-            .repository
-            .corrections(seeded.match_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(fixture.correction_count(seeded.match_id), 1);
     assert!(
         fixture
             .repository
@@ -898,14 +961,7 @@ fn test_correction_lifecycle_updates_counters_ratings_and_audit() {
         "second",
         &second_updates,
     );
-    assert_eq!(
-        fixture
-            .repository
-            .corrections(seeded.match_id)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(fixture.correction_count(seeded.match_id), 2);
     for discord_id in seeded.radiant_ids {
         assert_eq!(fixture.counters(discord_id), (1, 0));
     }
@@ -1227,12 +1283,6 @@ fn test_retry_finishes_bets_before_recovering_openskill() {
         )
         .unwrap();
     assert_eq!(resumed.state, ClaimState::CoreApplied);
-    assert!(
-        !fixture
-            .repository
-            .bet_correction_complete(seeded.match_id, MatchSide::Dire)
-            .unwrap()
-    );
     fixture
         .repository
         .settle_bet_correction_atomic(
@@ -1243,12 +1293,6 @@ fn test_retry_finishes_bets_before_recovering_openskill() {
         )
         .unwrap();
     let balances_after_settlement = (fixture.balance(radiant_bettor), fixture.balance(spectator));
-    assert!(
-        fixture
-            .repository
-            .bet_correction_complete(seeded.match_id, MatchSide::Dire)
-            .unwrap()
-    );
     let duplicate = fixture
         .repository
         .settle_bet_correction_atomic(
@@ -1263,11 +1307,16 @@ fn test_retry_finishes_bets_before_recovering_openskill() {
         (fixture.balance(radiant_bettor), fixture.balance(spectator)),
         balances_after_settlement
     );
-    assert!(
+    fixture
+        .repository
+        .replay_openskill_atomic(Some(GUILD))
+        .unwrap();
+    assert_eq!(
         fixture
             .repository
-            .complete_openskill_replay(Some(GUILD))
-            .unwrap()
+            .pending_openskill_replay(Some(GUILD))
+            .unwrap(),
+        None
     );
     assert!(
         fixture
@@ -1279,14 +1328,7 @@ fn test_retry_finishes_bets_before_recovering_openskill() {
         (fixture.balance(radiant_bettor), fixture.balance(spectator)),
         balances_after_settlement
     );
-    assert_eq!(
-        fixture
-            .repository
-            .corrections(seeded.match_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(fixture.correction_count(seeded.match_id), 1);
 }
 
 #[test]
@@ -2265,19 +2307,15 @@ fn test_replay_honors_recorded_streak_threshold() {
 }
 
 #[test]
-fn test_replay_uses_legacy_streak_rate_when_match_rate_is_unavailable() {
+fn test_replay_uses_legacy_streak_rate_for_matches_without_rating_history() {
     let fixture = Fixture::new();
     let first = fixture.seed_match_at(12_500, NOW, MatchSide::Radiant);
     fixture.add_match_for_teams(&first, NOW + 1, MatchSide::Radiant);
     fixture.add_match_for_teams(&first, NOW + 2, MatchSide::Radiant);
     fixture
         .connection()
-        .execute(
-            "UPDATE rating_history SET streak_multiplier_per_game=NULL
-             WHERE guild_id=?1",
-            [GUILD],
-        )
-        .expect("remove recording-time streak rate");
+        .execute("DELETE FROM rating_history WHERE guild_id=?1", [GUILD])
+        .expect("remove recorded ratings");
     fixture.request_openskill_replay("legacy-streak-rate");
     let summary = fixture
         .repository
@@ -2303,7 +2341,7 @@ fn test_replay_uses_legacy_streak_rate_when_match_rate_is_unavailable() {
             );
         }
     }
-    let rate = recorded_streak_rate(RecordedValue::Null);
+    let rate = recorded_streak_rate(None);
     let multipliers = replay_streak_multipliers(
         &rating_system,
         &all_ids,
@@ -2515,9 +2553,10 @@ fn test_replay_persist_skips_unchanged_history_rows() {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("begin replay persistence proof");
-    persist_openskill_replay(
+    persist_openskill_replay_window(
         &transaction,
         GUILD,
+        None,
         &history,
         &predictions,
         &current,
@@ -2546,9 +2585,10 @@ fn test_replay_persist_skips_unchanged_history_rows() {
         )
         .expect("install replay write audit");
 
-    persist_openskill_replay(
+    persist_openskill_replay_window(
         &transaction,
         GUILD,
+        None,
         &history,
         &predictions,
         &current,
@@ -2622,16 +2662,18 @@ fn test_admin_mu_and_sigma_events_survive_full_replay() {
     connection
         .execute(
             "INSERT INTO openskill_rating_events (
-                 guild_id,discord_id,event_type,value,event_at
-             ) VALUES (?1,?2,'set_mu',60.0,datetime(?3,'unixepoch'))",
+                 guild_id,discord_id,event_type,value,event_at,
+                 os_algorithm_version,os_algorithm_fingerprint
+             ) VALUES (?1,?2,'set_mu',60.0,datetime(?3,'unixepoch'),1,'test')",
             params![GUILD, target, NOW + 1],
         )
         .expect("record administrator mu event");
     connection
         .execute(
             "INSERT INTO openskill_rating_events (
-                 guild_id,discord_id,event_type,value,event_at
-             ) VALUES (?1,?2,'add_sigma',2.5,datetime(?3,'unixepoch'))",
+                 guild_id,discord_id,event_type,value,event_at,
+                 os_algorithm_version,os_algorithm_fingerprint
+             ) VALUES (?1,?2,'add_sigma',2.5,datetime(?3,'unixepoch'),1,'test')",
             params![GUILD, target, NOW + 2],
         )
         .expect("record administrator sigma event");
@@ -2671,8 +2713,9 @@ fn test_recalibration_sigma_event_survives_full_replay() {
     connection
         .execute(
             "INSERT INTO openskill_rating_events (
-                 guild_id,discord_id,event_type,value,event_at
-             ) VALUES (?1,?2,'set_sigma',7.5,datetime(?3,'unixepoch'))",
+                 guild_id,discord_id,event_type,value,event_at,
+                 os_algorithm_version,os_algorithm_fingerprint
+             ) VALUES (?1,?2,'set_sigma',7.5,datetime(?3,'unixepoch'),1,'test')",
             params![GUILD, target, NOW + 1],
         )
         .expect("record recalibration sigma event");
@@ -2711,22 +2754,12 @@ fn test_correction_finishes_after_partial_win_bonus_failure() {
              BEGIN SELECT RAISE(ABORT,'database is locked'); END;"
         ))
         .unwrap();
-    assert!(
-        fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), first, WIN_REWARD)
-            .unwrap()
-    );
+    assert!(fixture.award_win_bonus(seeded.match_id, first).unwrap());
     fixture
         .repository
         .snapshot_win_bonus(seeded.match_id, Some(GUILD), first, WIN_REWARD)
         .unwrap();
-    assert!(
-        fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), second, WIN_REWARD)
-            .is_err()
-    );
+    assert!(fixture.award_win_bonus(seeded.match_id, second).is_err());
     assert_eq!(
         fixture
             .repository
@@ -2740,8 +2773,7 @@ fn test_correction_finishes_after_partial_win_bonus_failure() {
         .unwrap();
     for &discord_id in &seeded.dire_ids {
         if fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), discord_id, WIN_REWARD)
+            .award_win_bonus(seeded.match_id, discord_id)
             .unwrap()
         {
             fixture
@@ -2823,8 +2855,10 @@ fn test_correcting_older_match_preserves_current_glicko() {
     let connection = fixture.connection();
     connection
         .execute(
-            "INSERT INTO matches(guild_id,winning_team,match_date,win_reward_jc,betting_mode)
-             VALUES (?1,1,?2,?3,'pool')",
+            "INSERT INTO matches(
+                 guild_id,winning_team,match_date,win_reward_jc,betting_mode,
+                 team1_players,team2_players
+             ) VALUES (?1,1,?2,?3,'pool','[]','[]')",
             params![GUILD, NOW, WIN_REWARD],
         )
         .unwrap();
@@ -2889,58 +2923,14 @@ fn test_correcting_older_match_preserves_current_glicko() {
 }
 
 #[test]
-fn test_ledger_marks_the_bonus_as_paid_within_the_credit_transaction() {
-    let fixture = Fixture::new();
-    let seeded = fixture.seed_match(8_100);
-    let player = seeded.dire_ids[0];
-    assert!(
-        !fixture
-            .repository
-            .win_bonus_credited_ids(seeded.match_id, Some(GUILD))
-            .unwrap()
-            .contains(&player)
-    );
-    assert!(
-        fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), player, WIN_REWARD)
-            .unwrap()
-    );
-    assert!(
-        fixture
-            .repository
-            .win_bonus_credited_ids(seeded.match_id, Some(GUILD))
-            .unwrap()
-            .contains(&player)
-    );
-    assert!(
-        !fixture
-            .repository
-            .win_bonus_credited_ids(seeded.match_id + 1, Some(GUILD))
-            .unwrap()
-            .contains(&player)
-    );
-}
-
-#[test]
 fn test_correction_retry_does_not_repay_a_credited_winner() {
     let fixture = Fixture::new();
     let seeded = fixture.seed_match(8_200);
     let victim = seeded.dire_ids[0];
-    assert!(
-        fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), victim, WIN_REWARD)
-            .unwrap()
-    );
+    assert!(fixture.award_win_bonus(seeded.match_id, victim).unwrap());
     let after_first = fixture.balance(victim);
     assert_eq!(fixture.win_bonus(seeded.match_id, victim), None);
-    assert!(
-        !fixture
-            .repository
-            .credit_resolved_win_bonus(seeded.match_id, Some(GUILD), victim, WIN_REWARD)
-            .unwrap()
-    );
+    assert!(!fixture.award_win_bonus(seeded.match_id, victim).unwrap());
     assert_eq!(fixture.balance(victim), after_first);
 }
 
@@ -3083,8 +3073,9 @@ fn resume_fixture() -> (Fixture, Vec<i64>) {
         connection
             .execute(
                 "INSERT INTO openskill_rating_events (
-                     guild_id,discord_id,event_type,value,event_at
-                 ) VALUES (?1,?2,?3,?4,datetime(?5,'unixepoch'))",
+                     guild_id,discord_id,event_type,value,event_at,
+                     os_algorithm_version,os_algorithm_fingerprint
+                 ) VALUES (?1,?2,?3,?4,datetime(?5,'unixepoch'),1,'test')",
                 params![
                     GUILD,
                     RESUME_FIRST_PLAYER + offset,
@@ -3299,226 +3290,6 @@ fn test_enriched_replay_is_full_unless_that_match_is_the_only_reason() {
         "a job for another match is not this match's resume point"
     );
 }
-
-const FIXTURE_SCHEMA: &str = r#"
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=OFF;
-CREATE TABLE players (
-    discord_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    discord_username TEXT NOT NULL,
-    initial_mmr INTEGER,
-    jopacoin_balance INTEGER DEFAULT 0,
-    lowest_balance_ever INTEGER,
-    wins INTEGER DEFAULT 0,
-    losses INTEGER DEFAULT 0,
-    glicko_rating REAL,
-    glicko_rd REAL,
-    glicko_volatility REAL,
-    os_mu REAL,
-    os_sigma REAL,
-    os_rating_version INTEGER,
-    os_algorithm_fingerprint TEXT,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY(discord_id,guild_id)
-);
-CREATE TABLE matches (
-    match_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    winning_team INTEGER,
-    match_date INTEGER NOT NULL,
-    team1_players TEXT,
-    team2_players TEXT,
-    win_reward_jc INTEGER,
-    betting_mode TEXT,
-    bonuses_paid INTEGER DEFAULT 0,
-    pending_match_id INTEGER,
-    glicko_max_rating_swing REAL NOT NULL DEFAULT 400.0,
-    openskill_max_rating_swing REAL
-);
-CREATE TABLE pending_matches(pending_match_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,payload TEXT NOT NULL);
-CREATE TABLE match_participants (
-    match_id INTEGER NOT NULL,
-    discord_id INTEGER NOT NULL,
-    team_number INTEGER,
-    won INTEGER,
-    side TEXT,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    fantasy_points REAL,
-    bonus_jc INTEGER,
-    win_bonus_jc INTEGER,
-    PRIMARY KEY(match_id,discord_id)
-);
-CREATE TABLE rating_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    discord_id INTEGER NOT NULL,
-    rating REAL,
-    rating_before REAL,
-    rd_before REAL,
-    rd_after REAL,
-    volatility_before REAL,
-    volatility_after REAL,
-    team_number INTEGER,
-    won INTEGER,
-    match_id INTEGER,
-    timestamp INTEGER DEFAULT 0,
-    os_mu_before REAL,
-    os_mu_after REAL,
-    os_sigma_before REAL,
-    os_sigma_after REAL,
-    fantasy_weight REAL,
-    streak_length INTEGER,
-    streak_multiplier REAL,
-    streak_multiplier_per_game REAL,
-    streak_threshold INTEGER,
-    base_rating_delta_multiplier REAL,
-    low_priority_gain_multiplier REAL,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    os_algorithm_version INTEGER,
-    os_algorithm_fingerprint TEXT
-);
-CREATE TABLE player_pairings (
-    guild_id INTEGER NOT NULL,
-    player1_id INTEGER NOT NULL,
-    player2_id INTEGER NOT NULL,
-    games_together INTEGER NOT NULL DEFAULT 0,
-    wins_together INTEGER NOT NULL DEFAULT 0,
-    games_against INTEGER NOT NULL DEFAULT 0,
-    player1_wins_against INTEGER NOT NULL DEFAULT 0,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY(guild_id,player1_id,player2_id)
-);
-CREATE TABLE match_corrections (
-    correction_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    match_id INTEGER NOT NULL,
-    old_winning_team INTEGER NOT NULL,
-    new_winning_team INTEGER NOT NULL,
-    corrected_by INTEGER NOT NULL,
-    corrected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE match_correction_claims (
-    match_id INTEGER PRIMARY KEY,
-    guild_id INTEGER NOT NULL,
-    old_winning_team INTEGER NOT NULL,
-    new_winning_team INTEGER NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending'
-        CHECK(state IN ('pending','core_applied')),
-    owner_token TEXT,
-    claimed_at INTEGER NOT NULL DEFAULT 0,
-    correction_id INTEGER
-);
-CREATE TABLE bets (
-    bet_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    discord_id INTEGER NOT NULL,
-    match_id INTEGER NOT NULL,
-    team_bet_on TEXT NOT NULL,
-    amount INTEGER NOT NULL,
-    leverage INTEGER DEFAULT 1,
-    payout INTEGER,
-    bet_time INTEGER NOT NULL
-);
-CREATE TABLE bet_settlement_taxes (
-    match_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL,
-    discord_id INTEGER NOT NULL,
-    vanity_tax INTEGER NOT NULL,
-    low_priority_tax INTEGER NOT NULL DEFAULT 0,
-    bankruptcy_penalty INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY(match_id,guild_id,discord_id)
-);
-CREATE TABLE bankruptcy_state (
-    discord_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    last_bankruptcy_at INTEGER,
-    penalty_games_remaining INTEGER DEFAULT 0,
-    bankruptcy_count INTEGER DEFAULT 0,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (discord_id, guild_id)
-);
-CREATE TABLE economy_ledger_context (
-    id INTEGER PRIMARY KEY CHECK(id=1),
-    source TEXT,
-    actor_id INTEGER,
-    related_type TEXT,
-    related_id TEXT,
-    reason TEXT,
-    metadata TEXT
-);
-CREATE TABLE economy_ledger_entries (
-    ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    guild_id INTEGER NOT NULL,
-    account_type TEXT NOT NULL,
-    account_id INTEGER,
-    delta INTEGER NOT NULL,
-    balance_before INTEGER NOT NULL,
-    balance_after INTEGER NOT NULL,
-    source TEXT NOT NULL,
-    actor_id INTEGER,
-    related_type TEXT,
-    related_id TEXT,
-    reason TEXT,
-    metadata TEXT,
-    created_at INTEGER NOT NULL DEFAULT 0
-);
-CREATE TRIGGER correction_balance_ledger
-AFTER UPDATE OF jopacoin_balance ON players
-WHEN COALESCE(OLD.jopacoin_balance,0) != COALESCE(NEW.jopacoin_balance,0)
-BEGIN
-    INSERT INTO economy_ledger_entries (
-        guild_id,account_type,account_id,delta,balance_before,balance_after,
-        source,actor_id,related_type,related_id,reason,metadata
-    ) VALUES (
-        NEW.guild_id,'player',NEW.discord_id,
-        COALESCE(NEW.jopacoin_balance,0)-COALESCE(OLD.jopacoin_balance,0),
-        COALESCE(OLD.jopacoin_balance,0),COALESCE(NEW.jopacoin_balance,0),
-        COALESCE((SELECT source FROM economy_ledger_context WHERE id=1),'balance_update'),
-        (SELECT actor_id FROM economy_ledger_context WHERE id=1),
-        (SELECT related_type FROM economy_ledger_context WHERE id=1),
-        (SELECT related_id FROM economy_ledger_context WHERE id=1),
-        (SELECT reason FROM economy_ledger_context WHERE id=1),
-        (SELECT metadata FROM economy_ledger_context WHERE id=1)
-    );
-END;
-CREATE TABLE openskill_replay_jobs (
-    guild_id INTEGER PRIMARY KEY,
-    reason TEXT NOT NULL,
-    requested_at TIMESTAMP NOT NULL,
-    last_error TEXT
-);
-CREATE TABLE openskill_rating_revisions (
-    guild_id INTEGER PRIMARY KEY,
-    revision INTEGER NOT NULL,
-    updated_at TIMESTAMP NOT NULL
-);
-CREATE TABLE openskill_rating_events (
-    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    discord_id INTEGER NOT NULL,
-    event_type TEXT NOT NULL,
-    value REAL NOT NULL,
-    event_at TIMESTAMP NOT NULL
-);
-CREATE TABLE match_predictions (
-    match_id INTEGER PRIMARY KEY,
-    openskill_radiant_win_prob REAL,
-    openskill_raw_radiant_win_prob REAL,
-    openskill_algorithm_version INTEGER,
-    openskill_algorithm_fingerprint TEXT
-);
-CREATE TABLE low_priority_state (
-    discord_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL,
-    active INTEGER NOT NULL,
-    PRIMARY KEY(discord_id,guild_id)
-);
-CREATE TABLE app_kv (
-    guild_id INTEGER NOT NULL,
-    key TEXT NOT NULL,
-    value TEXT NOT NULL,
-    PRIMARY KEY (guild_id, key)
-);
-"#;
-
 #[test]
 fn correction_waits_until_original_recording_is_fully_finalized() {
     let fixture = Fixture::new();

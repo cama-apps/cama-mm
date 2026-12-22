@@ -109,7 +109,6 @@ pub struct DigRuntimeTunnel {
     pub retreat_cooldown_until: Option<i64>,
     pub last_cheer_at: Option<i64>,
     pub cavein_free_streak: i64,
-    pub relic_trim_notice: bool,
 }
 
 impl DigRuntimeTunnel {
@@ -180,7 +179,6 @@ impl DigRuntimeTunnel {
             retreat_cooldown_until: None,
             last_cheer_at: None,
             cavein_free_streak: 0,
-            relic_trim_notice: false,
         }
     }
 }
@@ -203,22 +201,6 @@ pub fn player_balance(
             |row| row.get::<_, i64>(0),
         )
         .optional()
-}
-
-/// True when a registered player row exists.
-pub fn player_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    Ok(connection
-        .query_row(
-            "SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
 }
 
 /// Unconditional wallet debit used by the channel-admission penalty.
@@ -312,7 +294,7 @@ const TUNNEL_SELECT: &str = "SELECT depth,max_depth,total_digs,total_jc_earned,l
         mutations,engine_mode,miner_origin,miner_about,stat_boss_awards,
         stinger_curse,last_lum_update_at,pinnacle_boss_id,pinnacle_phase,
         pinnacle_hp_remaining,pinnacle_last_engaged_at,retreat_cooldown_until,
-        last_cheer_at,cavein_free_streak,relic_trim_notice,
+        last_cheer_at,cavein_free_streak,
         auto_buy_grappling_hook,COALESCE(stat_survival,0)
  FROM tunnels WHERE discord_id=?1 AND guild_id=?2";
 
@@ -356,8 +338,8 @@ fn load_tunnel_row(
         streak_days: row.get(29)?,
         auto_buy_torch: row.get::<_, i64>(30)? != 0,
         auto_buy_hard_hat: row.get::<_, i64>(31)? != 0,
-        auto_buy_grappling_hook: row.get::<_, i64>(61)? != 0,
-        stat_survival: row.get(62)?,
+        auto_buy_grappling_hook: row.get::<_, i64>(60)? != 0,
+        stat_survival: row.get(61)?,
         best_run_score: row.get(32)?,
         total_prestige_score: row.get(33)?,
         streak_last_date: row.get(34)?,
@@ -386,7 +368,6 @@ fn load_tunnel_row(
         retreat_cooldown_until: row.get(57)?,
         last_cheer_at: row.get(58)?,
         cavein_free_streak: row.get(59)?,
-        relic_trim_notice: row.get::<_, i64>(60)? != 0,
     })
 }
 
@@ -453,11 +434,11 @@ pub fn insert_tunnel(
           mutations,engine_mode,miner_origin,miner_about,stat_boss_awards,
           stinger_curse,last_lum_update_at,pinnacle_boss_id,pinnacle_phase,
           pinnacle_hp_remaining,pinnacle_last_engaged_at,retreat_cooldown_until,
-          last_cheer_at,cavein_free_streak,relic_trim_notice,stat_survival)
+          last_cheer_at,cavein_free_streak,stat_survival)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
                  ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,
                  ?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,
-                 ?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63,?64)",
+                 ?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63)",
         params![
             tunnel.discord_id,
             tunnel.guild_id,
@@ -521,7 +502,6 @@ pub fn insert_tunnel(
             tunnel.retreat_cooldown_until,
             tunnel.last_cheer_at,
             tunnel.cavein_free_streak,
-            i64::from(tunnel.relic_trim_notice),
             tunnel.stat_survival,
         ],
     )
@@ -553,8 +533,7 @@ pub fn update_tunnel_cas(
             stat_boss_awards=?56,stinger_curse=?57,last_lum_update_at=?58,
             pinnacle_boss_id=?59,pinnacle_phase=?60,pinnacle_hp_remaining=?61,
             pinnacle_last_engaged_at=?62,retreat_cooldown_until=?63,
-            last_cheer_at=?64,cavein_free_streak=?65,relic_trim_notice=?66
-            ,stat_survival=?67
+            last_cheer_at=?64,cavein_free_streak=?65,stat_survival=?66
          WHERE discord_id=?33 AND guild_id=?34
            AND depth=?35 AND total_digs=?36 AND last_dig_at IS ?37",
         params![
@@ -623,7 +602,6 @@ pub fn update_tunnel_cas(
             tunnel.retreat_cooldown_until,
             tunnel.last_cheer_at,
             tunnel.cavein_free_streak,
-            i64::from(tunnel.relic_trim_notice),
             tunnel.stat_survival,
         ],
     )

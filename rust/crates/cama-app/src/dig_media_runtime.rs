@@ -16,10 +16,10 @@ use gif::{ColorOutput, DecodeOptions, Encoder, Frame};
 use thiserror::Error;
 
 use crate::dig_assets::{
-    AssetSource, Attachment, BossIdentity, BossScene, DigAssetService, DigRenderPort,
-    FilesystemAssetSource, LAYER_PALETTES, LAYER_THUMBNAIL_SIZE, LayerPalette, MediaFormat,
-    MediaInfo, PINNACLE_SIZE, PINNACLE_THEMES, PixelMode, RenderFailure, RenderRequest,
-    RenderedMedia, SCENE_SIZE, SECRET_ACCENT, SECRET_HIGHLIGHT,
+    AssetSource, Attachment, BossScene, DigAssetService, DigRenderPort, FilesystemAssetSource,
+    LAYER_PALETTES, LAYER_THUMBNAIL_SIZE, LayerPalette, MediaFormat, MediaInfo, PINNACLE_SIZE,
+    PINNACLE_THEMES, PixelMode, RenderFailure, RenderRequest, RenderedMedia, SCENE_SIZE,
+    SECRET_ACCENT, SECRET_HIGHLIGHT,
 };
 use crate::dig_runtime::DigRuntimeConfig;
 
@@ -99,11 +99,6 @@ impl DigMediaRuntime {
     }
 
     #[must_use]
-    pub const fn assets(&self) -> &DigAssetService {
-        &self.assets
-    }
-
-    #[must_use]
     pub fn layer_thumbnail(&self, layer_name: &str) -> Option<Attachment> {
         self.assets.get_layer_thumbnail(layer_name)
     }
@@ -116,11 +111,11 @@ impl DigMediaRuntime {
     #[must_use]
     pub fn boss_art(
         &self,
-        identity: BossIdentity<'_>,
+        boss_id: &str,
         scene: BossScene,
         layer_name: &str,
     ) -> Option<Attachment> {
-        self.assets.get_boss_art(identity, scene, layer_name)
+        self.assets.get_boss_art(boss_id, scene, layer_name)
     }
 
     #[must_use]

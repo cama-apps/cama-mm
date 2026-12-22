@@ -263,7 +263,10 @@ async fn connected_guild_scope_leaves_foreign_delivery_and_edit_work_untouched()
             false,
         )
         .unwrap();
-    let sent = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let sent = repository
+        .claim_deliveries(99, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(sent.recipient_id, sent.attempt_count, 55, 66)
         .unwrap();
@@ -292,7 +295,10 @@ async fn permanent_edit_rejection_retires_terminal_controls_once() {
     let (_directory, path, provider, discord, _registry) = fixture();
     let repository = db::SurveyRepository::new(&path);
     let survey = open_survey(&repository, &[44]);
-    let claimed = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let claimed = repository
+        .claim_deliveries(22, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(claimed.recipient_id, claimed.attempt_count, 55, 66)
         .unwrap();
@@ -315,7 +321,10 @@ async fn transient_edit_rejection_uses_backoff_instead_of_tight_retrying() {
     let (_directory, path, provider, discord, _registry) = fixture();
     let repository = db::SurveyRepository::new(&path);
     let survey = open_survey(&repository, &[44]);
-    let claimed = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let claimed = repository
+        .claim_deliveries(22, None, 1, 300)
+        .unwrap()
+        .remove(0);
     repository
         .mark_delivery_sent(claimed.recipient_id, claimed.attempt_count, 55, 66)
         .unwrap();
@@ -718,7 +727,7 @@ fn active_recovery_guilds(provider: &SurveyRegistrationProvider) -> Vec<i64> {
         .state
         .recovery_scopes(None)
         .into_iter()
-        .map(SurveyRecoveryScope::guild_id)
+        .map(|scope| scope.guild_id)
         .collect()
 }
 
@@ -763,7 +772,10 @@ async fn ambiguous_history_receipt_is_recovered_without_resending() {
     let repository = db::SurveyRepository::new(&path);
     let survey = open_survey(&repository, &[44]);
     let question = repository.get_questions(22, survey.survey_id).unwrap()[0].clone();
-    let claim = repository.claim_deliveries(1, 300).unwrap().remove(0);
+    let claim = repository
+        .claim_deliveries(22, None, 1, 300)
+        .unwrap()
+        .remove(0);
     rusqlite::Connection::open(directory.path().join("survey.db"))
         .unwrap()
         .execute(

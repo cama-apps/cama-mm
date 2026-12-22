@@ -415,25 +415,13 @@ impl BlameLukeRepository {
         Ok(true)
     }
 
-    /// Refund all charged operations left by an interrupted provider.  Each
-    /// operation gets its own idempotent transaction so one malformed/missing
-    /// player cannot make the rest of the durable queue invisible forever.
+    /// Refund every charged operation an interrupted provider left behind in these guilds.
+    ///
+    /// Each operation gets its own idempotent transaction, so one malformed row or missing
+    /// player cannot strand the rest of the queue.
     pub fn recover_pending_interactions(
         &self,
-    ) -> Result<BlameLukeRecoverySummary, BlameLukeRepositoryError> {
-        self.recover_pending_interactions_scoped(None)
-    }
-
-    pub fn recover_pending_interactions_for_guilds(
-        &self,
         guild_ids: &BTreeSet<i64>,
-    ) -> Result<BlameLukeRecoverySummary, BlameLukeRepositoryError> {
-        self.recover_pending_interactions_scoped(Some(guild_ids))
-    }
-
-    fn recover_pending_interactions_scoped(
-        &self,
-        guild_ids: Option<&BTreeSet<i64>>,
     ) -> Result<BlameLukeRecoverySummary, BlameLukeRepositoryError> {
         let connection = open_runtime_connection(&self.path)?;
         let mut statement = connection.prepare(
@@ -456,7 +444,7 @@ impl BlameLukeRepository {
                     continue;
                 }
             };
-            if guild_ids.is_some_and(|guild_ids| !guild_ids.contains(&operation.guild_id)) {
+            if !guild_ids.contains(&operation.guild_id) {
                 continue;
             }
             if operation.status == BlameLukeOperationStatus::Charged {
@@ -942,7 +930,7 @@ mod tests {
         let restarted = BlameLukeRepository::new(&fixture.path);
         assert_eq!(
             restarted
-                .recover_pending_interactions()
+                .recover_pending_interactions(&BTreeSet::from([GUILD]))
                 .expect("READY pending refund"),
             BlameLukeRecoverySummary {
                 operations_recovered: 1,
@@ -952,7 +940,7 @@ mod tests {
         assert_eq!(fixture.balance(), 25);
         assert_eq!(
             restarted
-                .recover_pending_interactions()
+                .recover_pending_interactions(&BTreeSet::from([GUILD]))
                 .expect("repeat READY recovery"),
             BlameLukeRecoverySummary::default()
         );
@@ -979,7 +967,7 @@ mod tests {
             .expect("second pending charge");
 
         let summary = repository
-            .recover_pending_interactions()
+            .recover_pending_interactions(&BTreeSet::from([GUILD]))
             .expect("recover both pending operations");
         assert_eq!(
             summary,
@@ -1009,7 +997,7 @@ mod tests {
             .expect("inject malformed durable row");
 
         let error = repository
-            .recover_pending_interactions()
+            .recover_pending_interactions(&BTreeSet::from([GUILD]))
             .expect_err("surface malformed row after processing all operations");
         assert!(matches!(error, BlameLukeRepositoryError::OperationJson(_)));
         assert_eq!(fixture.balance(), 25);
@@ -1022,7 +1010,7 @@ mod tests {
             .expect("remove malformed durable row");
         assert_eq!(
             repository
-                .recover_pending_interactions()
+                .recover_pending_interactions(&BTreeSet::from([GUILD]))
                 .expect("repeat recovery"),
             BlameLukeRecoverySummary::default()
         );

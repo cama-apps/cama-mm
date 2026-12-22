@@ -16,17 +16,44 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cama_db::moderation::LobbySuspension;
 use cama_db::readycheck_repository::PersistedLobbyState;
-pub use cama_domain::dota_lobby::LOWSKILL_RATING_CUTOFF;
-use cama_domain::dota_lobby::is_lowskill_eligible;
+use cama_domain::dota_lobby::{LobbyKind, is_lowskill_eligible};
 use cama_domain::embed_safety::EmbedModel;
+use cama_domain::guild::{ChannelId, GuildId, MessageId, UserId};
 use thiserror::Error;
 
-use crate::dedicated_lobby_channel::{
-    ChannelId, GuildId, LobbyMessageIds, LobbyScope, MessageId, UserId,
-};
-use crate::embeds::{LobbyEmbedRequest, LobbyKind, LobbyPlayer, create_lobby_embed};
+use crate::embeds::{LobbyEmbedRequest, LobbyPlayer, create_lobby_embed};
 
-pub const DOTA_BET_SEED_AMOUNT: i64 = 50;
+/// One of the two lobbies of a guild.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LobbyScope {
+    pub guild_id: GuildId,
+    pub kind: LobbyKind,
+}
+
+impl LobbyScope {
+    #[must_use]
+    pub const fn new(guild_id: GuildId, kind: LobbyKind) -> Self {
+        Self { guild_id, kind }
+    }
+
+    #[must_use]
+    pub const fn lobby_id(self) -> i64 {
+        match self.kind {
+            LobbyKind::Open => 1,
+            LobbyKind::LowSkill => 2,
+        }
+    }
+}
+
+/// Where a lobby's posted messages live.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LobbyMessageIds {
+    pub message_id: Option<MessageId>,
+    pub channel_id: Option<ChannelId>,
+    pub thread_id: Option<ChannelId>,
+    pub embed_message_id: Option<MessageId>,
+    pub origin_channel_id: Option<ChannelId>,
+}
 
 /// Existing-schema persistence boundary used by the production runtime.
 ///
@@ -159,11 +186,7 @@ impl FirstGamePoolPreviews {
 }
 
 pub trait FirstGamePoolPreviewPort {
-    fn first_game_pool_previews(
-        &self,
-        guild_id: GuildId,
-        seed_amount: i64,
-    ) -> FirstGamePoolPreviews;
+    fn first_game_pool_previews(&self, guild_id: GuildId) -> FirstGamePoolPreviews;
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -817,11 +840,7 @@ where
             .any(|((guild_id, _), kind)| *guild_id == scope.guild_id && *kind == scope.kind)
     }
 
-    pub fn leave_lobby(&self, player_id: UserId, scope: LobbyScope) -> bool {
-        self.try_leave_lobby(player_id, scope).unwrap_or(false)
-    }
-
-    pub fn try_leave_lobby(
+    pub fn leave_lobby(
         &self,
         player_id: UserId,
         scope: LobbyScope,
@@ -850,29 +869,20 @@ where
         &self,
         player_ids: &BTreeSet<UserId>,
         scope: LobbyScope,
-    ) -> BTreeSet<UserId> {
-        self.try_remove_players_from_lobby(player_ids, scope)
-            .unwrap_or_default()
-    }
-
-    pub fn try_remove_players_from_lobby(
-        &self,
-        player_ids: &BTreeSet<UserId>,
-        scope: LobbyScope,
     ) -> Result<BTreeSet<UserId>, LobbyPersistenceError> {
-        self.try_remove_players_from_lobby_with_notice(player_ids, scope, None)
+        self.remove_players(player_ids, scope, None)
     }
 
-    pub fn try_remove_players_from_lobby_with_readycheck_notice(
+    pub fn remove_players_from_lobby_with_readycheck_notice(
         &self,
         player_ids: &BTreeSet<UserId>,
         scope: LobbyScope,
         channel_id: ChannelId,
     ) -> Result<BTreeSet<UserId>, LobbyPersistenceError> {
-        self.try_remove_players_from_lobby_with_notice(player_ids, scope, Some(channel_id))
+        self.remove_players(player_ids, scope, Some(channel_id))
     }
 
-    fn try_remove_players_from_lobby_with_notice(
+    fn remove_players(
         &self,
         player_ids: &BTreeSet<UserId>,
         scope: LobbyScope,
@@ -924,12 +934,7 @@ where
         Ok(removed)
     }
 
-    #[must_use]
-    pub const fn ready_threshold(&self) -> usize {
-        self.ready_threshold
-    }
-
-    pub fn try_set_lobby_message_ids(
+    pub fn set_lobby_message_ids(
         &self,
         scope: LobbyScope,
         ids: LobbyMessageIds,
@@ -948,11 +953,7 @@ where
         Ok(true)
     }
 
-    pub fn reset_lobby(&self, scope: LobbyScope) -> bool {
-        self.try_reset_lobby(scope).unwrap_or(false)
-    }
-
-    pub fn try_reset_lobby(&self, scope: LobbyScope) -> Result<bool, LobbyPersistenceError> {
+    pub fn reset_lobby(&self, scope: LobbyScope) -> Result<bool, LobbyPersistenceError> {
         let _writes = self.lock_writes();
         if !self.lock_state().lobbies.contains_key(&scope) {
             return Ok(false);
@@ -1007,7 +1008,7 @@ where
             player.low_priority = low_priority.contains(&player.discord_id);
         }
         let bonus_pool_preview = preview_port.map(|port| {
-            port.first_game_pool_previews(lobby.scope.guild_id, DOTA_BET_SEED_AMOUNT)
+            port.first_game_pool_previews(lobby.scope.guild_id)
                 .for_kind(lobby.scope.kind)
         });
         create_lobby_embed(

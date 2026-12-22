@@ -15,13 +15,6 @@ pub const POST_MATCH_GIF_WIDTH: u16 = 400;
 pub const POST_MATCH_GIF_HEIGHT: u16 = 300;
 pub const POST_MATCH_GIF_FRAME_COUNT: usize = 18;
 pub const POST_MATCH_GIF_FINAL_HOLD_MS: u32 = 60_000;
-pub const POST_MATCH_GIF_THEMES: [&str; 5] = [
-    "divine_rapier_position",
-    "buyback_denied",
-    "ancient_liquidated",
-    "beyond_godlike",
-    "odds_anomaly",
-];
 
 const PIXEL_COUNT: usize = POST_MATCH_GIF_WIDTH as usize * POST_MATCH_GIF_HEIGHT as usize;
 const CRT_BLACK: u8 = 0;
@@ -172,7 +165,6 @@ pub fn render_post_match_gif(
         kind: theme.key(),
         bytes,
         frame_durations_ms: durations,
-        shared_palette: true,
     })
 }
 
@@ -572,7 +564,6 @@ mod tests {
         )
         .expect("render post-match theme");
         assert_eq!(asset.kind, theme);
-        assert!(asset.shared_palette);
         assert_eq!(asset.frame_durations_ms, frame_durations_ms());
         assert!(asset.bytes.len() < 4 * 1_024 * 1_024);
 
@@ -621,20 +612,6 @@ mod tests {
     #[test]
     fn test_post_match_gif_theme_is_seekable_animated_gif_odds_anomaly() {
         assert_theme("odds_anomaly");
-    }
-
-    #[test]
-    fn test_post_match_gif_exports_all_supported_themes() {
-        assert_eq!(
-            POST_MATCH_GIF_THEMES,
-            [
-                "divine_rapier_position",
-                "buyback_denied",
-                "ancient_liquidated",
-                "beyond_godlike",
-                "odds_anomaly",
-            ]
-        );
     }
 
     #[test]

@@ -15,11 +15,8 @@ use cama_app::ai_services::{
     AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, Value as AiValue,
 };
 use cama_app::dig_loot::artifact_catalog;
-use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
-use cama_app::mana_service::Land;
 use cama_app::manashop_rework::BuffService;
-use cama_app::neon_degen::{NeonDegenService, NeonResult};
 use cama_app::shop_commands::{
     DARK_BARGAIN_AMOUNT_DUE, DARK_BARGAIN_PRINCIPAL, HostileEffectContext, ManaItemSpec,
     ManaShopEffectConfig, ManaTier, PYROCLASM_ROLL_RANGE, PYROCLASM_TARGETS, PairingRecord,
@@ -42,32 +39,33 @@ use cama_db::package_deal_repository::{
     PackageDealPurchaseFailureReason, PackageDealRepository,
 };
 use cama_db::pairings_repository::PairingsRepository;
-use cama_db::rating_history_repository::{
-    RatingHistoryRepository, RecalibrationEligibility, RecalibrationExecution,
-    RecalibrationService, RecalibrationServiceConfig,
-};
+use cama_db::rating_history_repository::{RecalibrationRejection, RecalibrationRepository};
 use cama_db::shop_runtime::{
     DoubleOrNothingRequest, PaidPingKind, PurchaseFailureReason, ShopPlayer, ShopRuntimeRepository,
 };
-use cama_db::soft_avoid_repository::{SoftAvoidPurchaseFailureReason, SoftAvoidRepository};
+use cama_db::soft_avoid_repository::{
+    SOFT_AVOID_GAMES, SoftAvoidPurchaseFailureReason, SoftAvoidRepository,
+};
+use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
 use cama_domain::formatting::JOPACOIN_EMOTE;
 use cama_domain::guild_config::GuildConfigStore;
+use cama_domain::mana::Land;
+use cama_domain::mana::mana_day_label_at;
 use serde_json::json;
 use thiserror::Error;
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 
 use crate::ApplicationConfig;
 use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResolver};
 use crate::ids::signed_id;
-use crate::match_provider::pacific_mana_day;
-use crate::neon_llm::NeonLlm;
+use crate::neon::NeonDesk;
 use crate::player_context::ProductionPlayerContext;
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionValue,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 
 const SHOP_RATE_LIMIT: usize = 3;
@@ -78,8 +76,6 @@ const MANA_RATE_LIMIT: usize = 1;
 const MANA_RATE_PERIOD: Duration = Duration::from_secs(10);
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
 const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
-const RECALIBRATION_MIN_GAMES: i64 = 5;
-const SOFT_AVOID_GAMES: i64 = 10;
 const PACKAGE_DEAL_MAX_GAMES: i64 = 10;
 const PACKAGE_DEAL_NO_ACTIVE_COST: i64 = 1;
 const BOUNTY_HUNTER_ANNOUNCE_COLOR: u32 = 0xDD_C9_3F;
@@ -147,14 +143,6 @@ pub trait ShopDiscordPort: Send + Sync {
         guild_id: i64,
         user_id: i64,
     ) -> Result<Option<String>, String>;
-
-    /// Send a process-local Neon side message and delete it after `delete_after`.
-    async fn shop_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String>;
 }
 
 #[derive(Debug, Error)]
@@ -163,8 +151,6 @@ pub enum ShopProviderBuildError {
     Database(#[from] cama_db::shop_runtime::ShopRuntimeRepositoryError),
     #[error("shop purchase recovery failed: {0}")]
     PurchaseRecovery(#[from] ManashopRepositoryError),
-    #[error("shop recovery clock failed: {0}")]
-    Clock(String),
 }
 
 #[derive(Clone)]
@@ -179,30 +165,17 @@ impl ShopRegistrationProvider {
         config: &ApplicationConfig,
         discord: Arc<dyn ShopDiscordPort>,
         ai_service: Option<Arc<AIService>>,
+        neon: Arc<NeonDesk>,
     ) -> Result<Self, ShopProviderBuildError> {
         let path = database_path.as_ref().to_path_buf();
         let repository = ShopRuntimeRepository::new(&path);
         repository.verify_schema()?;
         let manashop = ManashopRepository::new(&path);
-        manashop.recover_stale_pending_purchases(
-            unix_timestamp().map_err(ShopProviderBuildError::Clock)?,
-        )?;
-        let economy_config = shop_economy_config(config);
+        manashop.recover_stale_pending_purchases(unix_now())?;
         let runtime_config = ShopRuntimeConfig::from_application_config(config);
         let player_names = Arc::new(SharedGuildPlayerNameResolver::default());
         let player_name_resolver: Arc<dyn GuildPlayerNameResolver> = player_names.clone();
-        let recalibration = RecalibrationService::new(
-            RatingHistoryRepository::new(&path),
-            RecalibrationServiceConfig {
-                cooldown_seconds: runtime_config.recalibration_cooldown,
-                initial_rd: runtime_config.recalibration_initial_rd,
-                initial_volatility: runtime_config.recalibration_initial_volatility,
-                min_games: RECALIBRATION_MIN_GAMES,
-                openskill_algorithm_fingerprint: config.migration.openskill.algorithm_fingerprint(),
-            },
-        );
-        let neon_llm =
-            NeonLlm::production(&path, ai_service.clone(), Arc::clone(&player_name_resolver));
+        let recalibration = RecalibrationRepository::new(&path, config.recalibration());
         let flavor = ai_service.map(|ai| {
             Arc::new(
                 FlavorTextService::new(
@@ -220,14 +193,6 @@ impl ShopRegistrationProvider {
                 })),
             )
         });
-        let mut neon = NeonDegenService::new(shop_seed());
-        neon.set_player_names(Arc::new(crate::discord_transport::GuildCacheNeonNames(
-            Arc::clone(&player_name_resolver),
-        )));
-        neon.set_enabled(config.values.neon_degen_enabled);
-        neon.set_cooldown_seconds(
-            u64::try_from(config.values.neon_cooldown_seconds.max(0)).unwrap_or(u64::MAX),
-        );
         Ok(Self {
             handler: Arc::new(ShopInteractionHandler {
                 repository,
@@ -238,18 +203,19 @@ impl ShopRegistrationProvider {
                 manashop,
                 recalibration,
                 gambling: GamblingStatsRepository::new(&path),
-                economy_events: Arc::new(SqliteEconomyEventService::new(&path, economy_config)),
+                economy_events: Arc::new(SqliteEconomyEventService::new(
+                    &path,
+                    config.economy_events(),
+                )),
                 discord,
                 player_names: player_name_resolver,
                 flavor,
                 config: runtime_config,
-                clock: Arc::new(SystemShopClock),
                 entropy: Mutex::new(FastrandShopEntropy::new(shop_seed())),
                 buy_rates: Mutex::new(BTreeMap::new()),
                 package_deal_cancellation_rates: Mutex::new(BTreeMap::new()),
                 mana_rates: Mutex::new(BTreeMap::new()),
-                neon: Mutex::new(neon),
-                neon_llm,
+                neon,
             }),
             player_names,
         })
@@ -327,9 +293,6 @@ struct ShopRuntimeConfig {
     double_or_nothing_cost: i64,
     double_or_nothing_cooldown: i64,
     recalibrate_cost: i64,
-    recalibration_cooldown: i64,
-    recalibration_initial_rd: f64,
-    recalibration_initial_volatility: f64,
     soft_avoid_cost: i64,
     package_deal_base_cost: i64,
     package_deal_rating_divisor: f64,
@@ -356,9 +319,6 @@ impl ShopRuntimeConfig {
             double_or_nothing_cost: values.shop_double_or_nothing_cost,
             double_or_nothing_cooldown: values.double_or_nothing_cooldown_seconds,
             recalibrate_cost: values.shop_recalibrate_cost,
-            recalibration_cooldown: values.recalibration_cooldown_seconds,
-            recalibration_initial_rd: values.recalibration_initial_rd,
-            recalibration_initial_volatility: values.recalibration_initial_volatility,
             soft_avoid_cost: values.shop_soft_avoid_cost,
             package_deal_base_cost: values.shop_package_deal_base_cost,
             package_deal_rating_divisor: values.shop_package_deal_rating_divisor,
@@ -383,32 +343,18 @@ struct ShopInteractionHandler {
     package_deals: PackageDealRepository,
     mana: ManaRepository,
     manashop: ManashopRepository,
-    recalibration: RecalibrationService,
+    recalibration: RecalibrationRepository,
     gambling: GamblingStatsRepository,
     economy_events: Arc<SqliteEconomyEventService>,
     discord: Arc<dyn ShopDiscordPort>,
     player_names: Arc<dyn GuildPlayerNameResolver>,
     flavor: Option<Arc<FlavorTextService>>,
     config: ShopRuntimeConfig,
-    clock: Arc<dyn ShopClock>,
     entropy: Mutex<FastrandShopEntropy>,
     buy_rates: Mutex<BTreeMap<(i64, i64), VecDeque<Instant>>>,
     package_deal_cancellation_rates: Mutex<BTreeMap<(i64, i64), VecDeque<Instant>>>,
     mana_rates: Mutex<BTreeMap<(i64, i64), VecDeque<Instant>>>,
-    neon: Mutex<NeonDegenService>,
-    neon_llm: Option<NeonLlm>,
-}
-
-trait ShopClock: Send + Sync {
-    fn now(&self) -> Result<i64, String>;
-}
-
-struct SystemShopClock;
-
-impl ShopClock for SystemShopClock {
-    fn now(&self) -> Result<i64, String> {
-        unix_timestamp()
-    }
+    neon: Arc<NeonDesk>,
 }
 
 struct FastrandShopEntropy {
@@ -453,6 +399,14 @@ struct CommandContext {
     subcommand: String,
     options: Vec<InteractionOption>,
     rendered_user_names: BTreeMap<i64, String>,
+}
+
+impl CommandContext {
+    /// Where the command's Neon lines go.
+    fn neon_channel(&self) -> Option<u64> {
+        self.channel_id
+            .and_then(|channel_id| u64::try_from(channel_id).ok())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -698,15 +652,13 @@ impl ShopInteractionHandler {
             // Autocomplete must answer inside Discord's short callback window.
             // Keep this path storage-free; the purchase handler performs the
             // authoritative recalibration cooldown check after selection.
-            .item_choices(false)
+            .item_choices()
             .into_iter()
-            .filter(|choice| {
-                current.is_empty() || choice.name.to_ascii_lowercase().contains(&current)
-            })
+            .filter(|(name, _)| current.is_empty() || name.to_ascii_lowercase().contains(&current))
             .take(25)
-            .map(|choice| CommandOptionChoice::String {
-                name: choice.name,
-                value: choice.value,
+            .map(|(name, value)| CommandOptionChoice::String {
+                name,
+                value: value.to_owned(),
             })
             .collect();
         responder
@@ -715,62 +667,57 @@ impl ShopInteractionHandler {
             .map_err(|error| error.to_string().into())
     }
 
-    fn item_choices(&self, recalibration_on_cooldown: bool) -> Vec<ShopChoice> {
+    fn item_choices(&self) -> Vec<(String, &'static str)> {
         let package_games = self
             .config
             .package_deal_games
             .clamp(1, PACKAGE_DEAL_MAX_GAMES);
-        let mut choices = vec![
-            ShopChoice::new(
+        vec![
+            (
                 format!("Announce Balance ({} jopacoin)", self.config.announce_cost),
                 "announce",
             ),
-            ShopChoice::new(
+            (
                 format!(
                     "Announce Balance + Tag User ({} jopacoin)",
                     self.config.announce_target_cost
                 ),
                 "announce_target",
             ),
-            ShopChoice::new(
+            (
                 format!("Jopa Coin(TM) ({} jopacoin)", self.config.jopa_coin_cost),
                 "jopa_coin",
             ),
-            ShopChoice::new(
+            (
                 format!(
                     "Arcana/Immortal Gift ({} jopacoin)",
                     self.config.mystery_gift_cost
                 ),
                 "mystery_gift",
             ),
-            ShopChoice::new(
+            (
                 format!(
                     "Double or Nothing ({} jopacoin)",
                     self.config.double_or_nothing_cost
                 ),
                 "double_or_nothing",
             ),
-            ShopChoice::new(
+            (
                 soft_avoid_choice_name(self.config.soft_avoid_cost),
                 "soft_avoid",
             ),
-            ShopChoice::new(
+            (
                 format!(
                     "Package Deal ({PACKAGE_DEAL_NO_ACTIVE_COST} JC at 0 active, {}+ after for {package_games} games)",
                     self.config.package_deal_base_cost
                 ),
                 "package_deal",
             ),
-        ];
-        choices.push(if recalibration_on_cooldown {
-            ShopChoice::new("Recalibrate (ON COOLDOWN)", "recalibrate_cooldown")
-        } else {
-            ShopChoice::new(
+            (
                 format!("Recalibrate ({} jopacoin)", self.config.recalibrate_cost),
                 "recalibrate",
-            )
-        });
-        choices
+            ),
+        ]
     }
 
     async fn buy(
@@ -796,10 +743,7 @@ impl ShopInteractionHandler {
         // replies are all private defer ephemerally; the rest send rejections
         // as ephemeral follow-ups.
         responder
-            .defer(matches!(
-                item.as_str(),
-                "soft_avoid" | "package_deal" | "recalibrate_cooldown"
-            ))
+            .defer(matches!(item.as_str(), "soft_avoid" | "package_deal"))
             .await
             .map_err(|error| error.to_string())?;
         let context = self.with_rendered_player_names(context).await?;
@@ -855,7 +799,6 @@ impl ShopInteractionHandler {
                 self.package_deal(context, responder, target).await
             }
             "recalibrate" => self.recalibrate(context, responder).await,
-            "recalibrate_cooldown" => self.recalibration_cooldown(context, responder).await,
             _ => followup_ephemeral(&responder, "That shop item is no longer available.").await,
         }
     }
@@ -894,7 +837,7 @@ impl ShopInteractionHandler {
             .await
             .map_err(|error| error.to_string())?;
         let repository = self.repository.clone();
-        let now = self.clock.now()?;
+        let now = unix_now();
         let user_id = context.user_id;
         let guild_id = context.guild_id;
         let result = run_blocking("paid ping", move || {
@@ -1073,7 +1016,7 @@ impl ShopInteractionHandler {
         let guild_id = context.guild_id;
         let buyer_id = context.user_id;
         let partner_id = target.id;
-        let now = self.clock.now()?;
+        let now = unix_now();
         let result = match run_blocking("package deal cancellation", move || {
             repository.cancel_deal(Some(guild_id), buyer_id, partner_id, now)
         })
@@ -1152,7 +1095,7 @@ impl ShopInteractionHandler {
             .defer(false)
             .await
             .map_err(|error| error.to_string())?;
-        let now = self.clock.now()?;
+        let now = unix_now();
         let repository = self.manashop.clone();
         let user_id = context.user_id;
         let guild_id = context.guild_id;
@@ -1169,7 +1112,7 @@ impl ShopInteractionHandler {
         };
         let context = self.with_rendered_player_names(context).await?;
         let target = user_option(&context, "target")?;
-        let today = pacific_mana_day(now)?;
+        let today = mana_day_label_at(now);
         let mana = self.mana.clone();
         let current = run_blocking("manashop mana lookup", move || {
             mana.get_mana(user_id, Some(guild_id))
@@ -1193,14 +1136,14 @@ impl ShopInteractionHandler {
             )
             .await;
         };
-        if land.color() != spec.color {
+        if land != spec.land {
             return followup_ephemeral(
                 &responder,
                 format!(
                     "**{}** requires **{}** mana ({}). Your current mana is **{}**.",
                     spec.name,
-                    spec.color,
-                    land_for_color(spec.color),
+                    spec.land.color(),
+                    spec.land,
                     land.color()
                 ),
             )
@@ -2207,7 +2150,7 @@ impl ShopInteractionHandler {
         context: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        let now = self.clock.now()?;
+        let now = unix_now();
         let won = self
             .entropy
             .lock()
@@ -2249,7 +2192,15 @@ impl ShopInteractionHandler {
             };
             followup_ephemeral(&responder, message).await?;
             if settlement.reason == Some(PurchaseFailureReason::OnCooldown) {
-                self.emit_neon_cooldown(&context, now).await;
+                let (user_id, guild_id) = (context.user_id, context.guild_id);
+                self.neon
+                    .fire(
+                        context.neon_channel(),
+                        guild_id,
+                        Some(user_id),
+                        move |neon| neon.on_cooldown_hit(user_id, guild_id, "double_or_nothing"),
+                    )
+                    .await;
             }
             return Ok(());
         }
@@ -2350,7 +2301,20 @@ impl ShopInteractionHandler {
             )
             .await
             .map_err(|error| error.to_string())?;
-        self.emit_neon_double(&context, now, &settlement).await;
+        let (user_id, guild_id) = (context.user_id, context.guild_id);
+        let (won, at_risk, balance) = (
+            settlement.won,
+            settlement.balance_at_risk,
+            settlement.balance_after,
+        );
+        self.neon
+            .fire(
+                context.neon_channel(),
+                guild_id,
+                Some(user_id),
+                move |neon| neon.on_double_or_nothing(user_id, guild_id, won, at_risk, balance),
+            )
+            .await;
         Ok(())
     }
 
@@ -2582,70 +2546,43 @@ impl ShopInteractionHandler {
             .map_err(|error| error.to_string().into())
     }
 
-    async fn recalibration_cooldown(
-        &self,
-        context: CommandContext,
-        responder: Arc<dyn InteractionResponder>,
-    ) -> Result<(), InteractionHandlerError> {
-        let recalibration = self.recalibration.clone();
-        let user_id = context.user_id;
-        let guild_id = context.guild_id;
-        let now = self.clock.now()?;
-        let state = run_blocking("recalibration cooldown lookup", move || {
-            recalibration.get_state_at(user_id, Some(guild_id), now)
-        })
-        .await?;
-        let message = state.cooldown_ends_at.map_or_else(
-            || "Recalibration is on cooldown.".to_owned(),
-            |ends| format!("Recalibration is on cooldown. You can recalibrate again <t:{ends}:R>."),
-        );
-        followup_ephemeral(&responder, message).await
-    }
-
     async fn recalibrate(
         &self,
         context: CommandContext,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        let now = self.clock.now()?;
+        let now = unix_now();
         let user_id = context.user_id;
         let guild_id = context.guild_id;
-        let today = pacific_mana_day(now)?;
+        let today = mana_day_label_at(now);
         let base_cost = self.config.recalibrate_cost;
         let recalibration = self.recalibration.clone();
-        let result = run_blocking("rating recalibration purchase", move || {
-            recalibration.purchase_at(user_id, guild_id, now, base_cost, &today)
+        let outcome = run_blocking("rating recalibration purchase", move || {
+            recalibration.purchase(user_id, guild_id, now, base_cost, &today)
         })
         .await?;
-        let success = match result {
-            RecalibrationExecution::Success(success) => success,
-            RecalibrationExecution::InsufficientBalance { cost, balance } => {
-                return followup_ephemeral(
-                    &responder,
-                    format!("You need **{cost}** {JOPACOIN_EMOTE} to recalibrate but only have **{balance}** {JOPACOIN_EMOTE}."),
-                )
-                .await;
-            }
-            RecalibrationExecution::Rejected(reason) => {
-                let message = match reason {
-                    RecalibrationEligibility::NotRegistered => {
+        let success = match outcome {
+            Ok(success) => success,
+            Err(rejection) => {
+                let message = match rejection {
+                    RecalibrationRejection::NotRegistered => {
                         "You need to `/player register` before you can recalibrate.".to_owned()
                     }
-                    RecalibrationEligibility::NoRating => {
+                    RecalibrationRejection::NoRating => {
                         "You don't have a rating yet. Play some games first!".to_owned()
                     }
-                    RecalibrationEligibility::InsufficientGames {
+                    RecalibrationRejection::InsufficientGames {
                         games_played,
                         min_games,
                     } => format!(
                         "You need at least {min_games} games to recalibrate (you have {games_played})."
                     ),
-                    RecalibrationEligibility::OnCooldown { cooldown_ends_at } => format!(
+                    RecalibrationRejection::OnCooldown { cooldown_ends_at } => format!(
                         "Recalibration is on cooldown. You can recalibrate again <t:{cooldown_ends_at}:R>."
                     ),
-                    RecalibrationEligibility::Allowed { .. } => {
-                        unreachable!("eligible recalibration was rejected")
-                    }
+                    RecalibrationRejection::InsufficientBalance { cost, balance } => format!(
+                        "You need **{cost}** {JOPACOIN_EMOTE} to recalibrate but only have **{balance}** {JOPACOIN_EMOTE}."
+                    ),
                 };
                 return followup_ephemeral(&responder, message).await;
             }
@@ -2662,7 +2599,7 @@ impl ShopInteractionHandler {
                             ))
                             .color(0xE7_4C_3C)
                             .thumbnail("https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/bounty_hunter.png")
-                            .field("Rating", format!("{:.0} (unchanged)", success.old_rating), true)
+                            .field("Rating", format!("{:.0} (unchanged)", success.rating), true)
                             .field("RD", format!("{:.0} → {:.0}", success.old_rd, success.new_rd), true)
                             .field(
                                 "Next Recalibration",
@@ -2707,79 +2644,6 @@ impl ShopInteractionHandler {
         .ok()
         .flatten()
     }
-
-    async fn emit_neon_cooldown(&self, context: &CommandContext, now: i64) {
-        let (Ok(user_id), Ok(guild_id), Some(channel_id)) = (
-            u64::try_from(context.user_id),
-            u64::try_from(context.guild_id),
-            context.channel_id,
-        ) else {
-            return;
-        };
-        let result = self.neon.lock().ok().and_then(|mut neon| {
-            neon.set_now_seconds(u64::try_from(now).unwrap_or_default());
-            neon.on_cooldown_hit(user_id, Some(guild_id), "double_or_nothing")
-        });
-        if let Some(result) = result {
-            self.send_neon(context, channel_id, result).await;
-        }
-    }
-
-    async fn emit_neon_double(
-        &self,
-        context: &CommandContext,
-        now: i64,
-        settlement: &cama_db::shop_runtime::DoubleOrNothingSettlement,
-    ) {
-        let (Ok(user_id), Ok(guild_id), Some(channel_id)) = (
-            u64::try_from(context.user_id),
-            u64::try_from(context.guild_id),
-            context.channel_id,
-        ) else {
-            return;
-        };
-        let result = self.neon.lock().ok().and_then(|mut neon| {
-            neon.set_now_seconds(u64::try_from(now).unwrap_or_default());
-            neon.on_double_or_nothing(
-                user_id,
-                Some(guild_id),
-                settlement.won,
-                settlement.balance_at_risk,
-                settlement.balance_after,
-            )
-        });
-        if let Some(result) = result {
-            self.send_neon(context, channel_id, result).await;
-        }
-    }
-
-    async fn send_neon(&self, context: &CommandContext, channel_id: i64, mut result: NeonResult) {
-        if let Some(llm) = &self.neon_llm
-            && let Some(canned) = result.text_block.take()
-        {
-            result.text_block = Some(
-                llm.text(context.guild_id, Some(context.user_id), canned)
-                    .await,
-            );
-        }
-        let mut response = InteractionResponse::message(
-            result.text_block.or(result.footer_text).unwrap_or_default(),
-        )
-        .without_mentions();
-        if let Some(gif) = result.gif_file {
-            response = response.attachment(InteractionAttachment::bytes(
-                "jopat_terminal.gif",
-                gif.bytes,
-            ));
-        }
-        if let Err(error) = self
-            .discord
-            .shop_send_temporary(channel_id, response, Duration::from_secs(60))
-            .await
-        {
-            debug!(%error, "failed to deliver temporary Neon shop message");
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2817,21 +2681,6 @@ impl SimpleProduct {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ShopChoice {
-    name: String,
-    value: String,
-}
-
-impl ShopChoice {
-    fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            value: value.into(),
-        }
-    }
-}
-
 struct ProductionShopGuildAiConfig {
     repository: GuildConfigRepository,
 }
@@ -2844,22 +2693,72 @@ impl GuildAiConfigPort for ProductionShopGuildAiConfig {
     }
 }
 
-fn shop_economy_config(config: &ApplicationConfig) -> EconomyEventConfig {
-    let values = &config.values;
-    EconomyEventConfig {
-        enabled: values.economy_events_enabled,
-        normal_annual_rate: values.economy_normal_annual_rate,
-        lookback_days: values.economy_event_lookback_days,
-        max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
-        trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
-            .unwrap_or(10),
-    }
-    .normalized()
-}
+const MANA_ITEM_CHOICES: [(&str, &str); 15] = [
+    (
+        "Red • Cheap • Pyroclasm (25 JC) — drain up to 3 players and split the JC with the reserve",
+        "pyroclasm",
+    ),
+    (
+        "Red • Mid • Dynamite Cache (35 JC) — next 3 digs +75% yield",
+        "dynamite_cache",
+    ),
+    (
+        "Red • Ult • Wildfire (150 JC, taps mana) — drain players and split the JC with the reserve",
+        "wildfire",
+    ),
+    (
+        "Blue • Cheap • Insight (10 JC) — peek at any digger's stats",
+        "insight",
+    ),
+    (
+        "Blue • Mid • Mana Shield (35 JC) — refund 60% of largest 24h loss",
+        "mana_shield",
+    ),
+    (
+        "Blue • Ult • Counterspell (75 JC, taps mana) — 24h PvP immunity",
+        "counterspell",
+    ),
+    (
+        "Green • Cheap • Sapling (10 JC) — shave 45min off /dig cooldown",
+        "sapling",
+    ),
+    (
+        "Green • Mid • Regrowth (25 JC) — recover 35% of last 24h losses",
+        "regrowth",
+    ),
+    (
+        "Green • Ult • Overgrowth (90 JC, taps mana) — 12h dig overdrive",
+        "overgrowth",
+    ),
+    (
+        "White • Cheap • Reprieve (15 JC) — 50% shield, 25 JC pool, rolling 24h recovery",
+        "reprieve",
+    ),
+    (
+        "White • Mid • Aegis (35 JC) — fully absorb 75 JC of hostile losses for 24h",
+        "aegis",
+    ),
+    (
+        "White • Ult • Sanctuary (90 JC, taps mana) — shared 150 JC shield for you + an ally",
+        "sanctuary",
+    ),
+    (
+        "Black • Cheap • Soul Harvest (25 JC) — drain 2 JC (20% chance 3) from each 50+ JC player",
+        "soul_harvest",
+    ),
+    (
+        "Black • Mid • Blood Pact (75 JC) — skim 25% of target's earnings 24h",
+        "blood_pact",
+    ),
+    (
+        "Black • Ult • Dark Bargain (150 JC, taps mana) — 800 JC now, 700 due later",
+        "dark_bargain",
+    ),
+];
 
 fn shop_subcommands(config: &ShopRuntimeConfig) -> Vec<CommandOptionSpec> {
     vec![
-        subcommand_spec(
+        CommandOptionSpec::subcommand(
             "buy",
             "Spend jopacoin in the shop",
             vec![
@@ -2873,25 +2772,25 @@ fn shop_subcommands(config: &ShopRuntimeConfig) -> Vec<CommandOptionSpec> {
                 ),
             ],
         ),
-        subcommand_spec(
+        CommandOptionSpec::subcommand(
             "pingedash",
-            &format!(
+            format!(
                 "Spend {} jopacoin to send the Pingedash",
                 config.pingedash_cost
             ),
             vec![],
         ),
-        subcommand_spec(
+        CommandOptionSpec::subcommand(
             "pingedkevin",
-            &format!(
+            format!(
                 "Spend {} jopacoin to send the PingedKevin",
                 config.pingedkevin_cost
             ),
             vec![],
         ),
-        subcommand_spec("avoids", "View your active soft avoids", vec![]),
-        subcommand_spec("deals", "View your active package deals", vec![]),
-        subcommand_spec(
+        CommandOptionSpec::subcommand("avoids", "View your active soft avoids", vec![]),
+        CommandOptionSpec::subcommand("deals", "View your active package deals", vec![]),
+        CommandOptionSpec::subcommand(
             "cancel-deal",
             "Cancel a package deal with an inactive player",
             vec![
@@ -2903,19 +2802,17 @@ fn shop_subcommands(config: &ShopRuntimeConfig) -> Vec<CommandOptionSpec> {
                 .required(true),
             ],
         ),
-        subcommand_spec(
+        CommandOptionSpec::subcommand(
             "mana",
             "Spend mana on color-exclusive items",
             vec![
-                CommandOptionSpec {
-                    choices: mana_choices(),
-                    ..CommandOptionSpec::new(
-                        "item",
-                        "The mana item to purchase",
-                        CommandOptionKind::String,
-                    )
-                    .required(true)
-                },
+                CommandOptionSpec::new(
+                    "item",
+                    "The mana item to purchase",
+                    CommandOptionKind::String,
+                )
+                .required(true)
+                .string_choices(MANA_ITEM_CHOICES),
                 CommandOptionSpec::new(
                     "target",
                     "Target player (Sanctuary, Blood Pact, Insight)",
@@ -2924,86 +2821,6 @@ fn shop_subcommands(config: &ShopRuntimeConfig) -> Vec<CommandOptionSpec> {
             ],
         ),
     ]
-}
-
-fn mana_choices() -> Vec<CommandOptionChoice> {
-    const NAMES: &[(&str, &str)] = &[
-        (
-            "pyroclasm",
-            "Red • Cheap • Pyroclasm (25 JC) — drain up to 3 players and split the JC with the reserve",
-        ),
-        (
-            "dynamite_cache",
-            "Red • Mid • Dynamite Cache (35 JC) — next 3 digs +75% yield",
-        ),
-        (
-            "wildfire",
-            "Red • Ult • Wildfire (150 JC, taps mana) — drain players and split the JC with the reserve",
-        ),
-        (
-            "insight",
-            "Blue • Cheap • Insight (10 JC) — peek at any digger's stats",
-        ),
-        (
-            "mana_shield",
-            "Blue • Mid • Mana Shield (35 JC) — refund 60% of largest 24h loss",
-        ),
-        (
-            "counterspell",
-            "Blue • Ult • Counterspell (75 JC, taps mana) — 24h PvP immunity",
-        ),
-        (
-            "sapling",
-            "Green • Cheap • Sapling (10 JC) — shave 45min off /dig cooldown",
-        ),
-        (
-            "regrowth",
-            "Green • Mid • Regrowth (25 JC) — recover 35% of last 24h losses",
-        ),
-        (
-            "overgrowth",
-            "Green • Ult • Overgrowth (90 JC, taps mana) — 12h dig overdrive",
-        ),
-        (
-            "reprieve",
-            "White • Cheap • Reprieve (15 JC) — 50% shield, 25 JC pool, rolling 24h recovery",
-        ),
-        (
-            "aegis",
-            "White • Mid • Aegis (35 JC) — fully absorb 75 JC of hostile losses for 24h",
-        ),
-        (
-            "sanctuary",
-            "White • Ult • Sanctuary (90 JC, taps mana) — shared 150 JC shield for you + an ally",
-        ),
-        (
-            "soul_harvest",
-            "Black • Cheap • Soul Harvest (25 JC) — drain 2 JC (20% chance 3) from each 50+ JC player",
-        ),
-        (
-            "blood_pact",
-            "Black • Mid • Blood Pact (75 JC) — skim 25% of target's earnings 24h",
-        ),
-        (
-            "dark_bargain",
-            "Black • Ult • Dark Bargain (150 JC, taps mana) — 800 JC now, 700 due later",
-        ),
-    ];
-    NAMES
-        .iter()
-        .map(|(value, name)| CommandOptionChoice::String {
-            name: (*name).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect()
-}
-
-fn subcommand_spec(
-    name: &str,
-    description: &str,
-    options: Vec<CommandOptionSpec>,
-) -> CommandOptionSpec {
-    CommandOptionSpec::new(name, description, CommandOptionKind::Subcommand).options(options)
 }
 
 fn subcommand(
@@ -3045,30 +2862,11 @@ fn is_admin(context: &CommandContext, config: &ShopRuntimeConfig) -> bool {
             permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0
         })
 }
-fn unix_timestamp() -> Result<i64, String> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is before the Unix epoch".to_owned())?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| "system clock exceeds SQLite range".to_owned())
-}
-
 fn shop_seed() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0xCA5A_5A0F)
-}
-
-fn land_for_color(color: &str) -> &'static str {
-    match color {
-        "Red" => "Mountain",
-        "Blue" => "Island",
-        "Green" => "Forest",
-        "White" => "Plains",
-        "Black" => "Swamp",
-        _ => "?",
-    }
 }
 
 async fn respond_ephemeral(

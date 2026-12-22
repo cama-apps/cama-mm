@@ -8,15 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Cursor;
 
-use cama_db::herogrid_repository::{
-    EnrichedPlayer, HeroGridDataPort, HeroGridPlayer, HeroGridStat,
-};
+use cama_db::herogrid_repository::{HeroGridDataPort, HeroGridPlayer, HeroGridStat};
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
 
-use crate::embeds::LobbyKind;
 use crate::hero_lookup::hero_short_name;
 
-pub const AMBIGUOUS_LOBBY_MESSAGE: &str = "❓ You're queued in both 🍽️ All You Can Feed and 🧀 Whine & Cheese — add the `lobby` option to pick one.";
 pub const NO_LOBBY_SOURCE_MESSAGE: &str = "No active lobby, pending match, draft, or recent match found. Use `source: All Players` to show all players.";
 pub const NO_ENRICHED_PLAYERS_MESSAGE: &str = "No players with enriched match data found.";
 pub const NO_SELECTED_HERO_DATA_MESSAGE: &str =
@@ -68,10 +65,6 @@ impl Teams {
             .copied()
             .collect()
     }
-
-    fn is_empty(&self) -> bool {
-        self.radiant.is_empty() && self.dire.is_empty()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,130 +74,63 @@ pub enum HeroGridSource {
     All,
 }
 
+/// Where the invoking player's grid can take its players from.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HeroGridSources {
     pub open_lobby: Vec<i64>,
     pub low_skill_lobby: Vec<i64>,
-    /// Retained so adapters can pass the legacy field explicitly.  Resolution
-    /// never includes it, matching Python's `lobby.players`-only behavior.
-    pub legacy_conditional_players: Vec<i64>,
     pub invoking_user_lobbies: Vec<LobbyKind>,
-    pub invoking_pending_match: Option<Teams>,
-    pub guild_pending_match: Option<Teams>,
-    /// Python uses the per-player state-service lookup when that method exists,
-    /// even when it returns `None`, instead of falling back to last-shuffle.
-    pub invoking_pending_lookup_available: bool,
-    pub draft_pool_ids: Option<Vec<i64>>,
+    pub pending_match: Option<Teams>,
+    pub draft_pool_ids: Vec<i64>,
     pub last_match_ids: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ResolvedPlayers {
-    pub player_ids: Vec<i64>,
-    pub source_label: Option<String>,
+struct ResolvedPlayers {
+    player_ids: Vec<i64>,
+    source_label: Option<&'static str>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PlayerResolutionError {
-    AmbiguousLobby,
-}
-
-enum ResolutionStage {
-    Resolved(ResolvedPlayers),
-    NeedEnrichedPlayers,
-}
-
-fn resolve_before_enriched_fallback(
+/// The players the grid covers and what to call them, or `None` for everyone
+/// with enriched matches. The error is the reply to an ambiguous lobby.
+fn resolve_players(
     source: HeroGridSource,
     sources: &HeroGridSources,
-    invoking_user_id: Option<i64>,
     explicit_lobby: Option<LobbyKind>,
-) -> Result<ResolutionStage, PlayerResolutionError> {
+) -> Result<Option<ResolvedPlayers>, &'static str> {
     if source == HeroGridSource::All {
-        return Ok(ResolutionStage::NeedEnrichedPlayers);
+        return Ok(None);
     }
-
-    let lobby_kind = if let Some(kind) = explicit_lobby {
-        kind
-    } else if invoking_user_id.is_some() {
-        if sources.invoking_user_lobbies.len() > 1 {
-            return Err(PlayerResolutionError::AmbiguousLobby);
-        }
-        sources
-            .invoking_user_lobbies
-            .first()
-            .copied()
-            .unwrap_or(LobbyKind::Open)
-    } else {
-        LobbyKind::Open
+    let lobby = match (explicit_lobby, sources.invoking_user_lobbies.as_slice()) {
+        (Some(lobby), _) | (None, &[lobby]) => lobby,
+        (None, []) => LobbyKind::Open,
+        (None, _) => return Err(AMBIGUOUS_LOBBY_MESSAGE),
     };
-
-    let lobby_players = match lobby_kind {
+    let lobby_players = match lobby {
         LobbyKind::Open => &sources.open_lobby,
         LobbyKind::LowSkill => &sources.low_skill_lobby,
     };
-    if !lobby_players.is_empty() {
-        return Ok(ResolutionStage::Resolved(ResolvedPlayers {
-            player_ids: lobby_players.clone(),
-            source_label: Some(lobby_kind.label().to_owned()),
-        }));
-    }
-
-    let pending_match = if invoking_user_id.is_some() && sources.invoking_pending_lookup_available {
-        sources.invoking_pending_match.as_ref()
-    } else {
-        sources.guild_pending_match.as_ref()
-    };
-    if let Some(teams) = pending_match.filter(|teams| !teams.is_empty()) {
-        return Ok(ResolutionStage::Resolved(ResolvedPlayers {
-            player_ids: teams.player_ids(),
-            source_label: Some("Active Match".to_owned()),
-        }));
-    }
-
-    if let Some(player_ids) = sources
-        .draft_pool_ids
+    let pending_players = sources
+        .pending_match
         .as_ref()
-        .filter(|player_ids| !player_ids.is_empty())
-    {
-        return Ok(ResolutionStage::Resolved(ResolvedPlayers {
-            player_ids: player_ids.clone(),
-            source_label: Some("Draft".to_owned()),
-        }));
-    }
-
-    if !sources.last_match_ids.is_empty() {
-        return Ok(ResolutionStage::Resolved(ResolvedPlayers {
-            player_ids: sources.last_match_ids.clone(),
-            source_label: Some("Last Match".to_owned()),
-        }));
-    }
-
-    if source == HeroGridSource::Auto {
-        Ok(ResolutionStage::NeedEnrichedPlayers)
-    } else {
-        Ok(ResolutionStage::Resolved(ResolvedPlayers::default()))
-    }
-}
-
-/// Resolve the Python source-priority chain from an already-read snapshot.
-pub fn resolve_player_ids(
-    source: HeroGridSource,
-    sources: &HeroGridSources,
-    invoking_user_id: Option<i64>,
-    explicit_lobby: Option<LobbyKind>,
-    enriched_players: &[EnrichedPlayer],
-) -> Result<ResolvedPlayers, PlayerResolutionError> {
-    match resolve_before_enriched_fallback(source, sources, invoking_user_id, explicit_lobby)? {
-        ResolutionStage::Resolved(resolved) => Ok(resolved),
-        ResolutionStage::NeedEnrichedPlayers => Ok(ResolvedPlayers {
-            player_ids: enriched_players
-                .iter()
-                .map(|player| player.discord_id)
-                .collect(),
-            source_label: None,
-        }),
-    }
+        .map(Teams::player_ids)
+        .unwrap_or_default();
+    let resolved = [
+        (lobby_players, lobby.label()),
+        (&pending_players, "Active Match"),
+        (&sources.draft_pool_ids, "Draft"),
+        (&sources.last_match_ids, "Last Match"),
+    ]
+    .into_iter()
+    .find(|(player_ids, _)| !player_ids.is_empty())
+    .map(|(player_ids, label)| ResolvedPlayers {
+        player_ids: player_ids.clone(),
+        source_label: Some(label),
+    });
+    Ok(match (resolved, source) {
+        (None, HeroGridSource::Lobby) => Some(ResolvedPlayers::default()),
+        (resolved, _) => resolved,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -819,7 +745,6 @@ fn encode_png(raster: &Raster) -> Vec<u8> {
 pub struct HeroGridCommandRequest<'a> {
     pub source: HeroGridSource,
     pub guild_id: Option<i64>,
-    pub invoking_user_id: Option<i64>,
     pub explicit_lobby: Option<LobbyKind>,
     pub min_games: i64,
     pub limit: Option<i64>,
@@ -879,35 +804,21 @@ impl<P: HeroGridDataPort> HeroGridCommandService<P> {
         &self,
         request: &HeroGridCommandRequest<'_>,
     ) -> Result<HeroGridCommandOutcome, HeroGridCommandError<P::Error>> {
-        let stage = match resolve_before_enriched_fallback(
-            request.source,
-            request.sources,
-            request.invoking_user_id,
-            request.explicit_lobby,
-        ) {
-            Ok(stage) => stage,
-            Err(PlayerResolutionError::AmbiguousLobby) => {
-                return Ok(HeroGridCommandOutcome::Message(
-                    AMBIGUOUS_LOBBY_MESSAGE.to_owned(),
-                ));
-            }
-        };
-        let resolved = match stage {
-            ResolutionStage::Resolved(resolved) => resolved,
-            ResolutionStage::NeedEnrichedPlayers => {
-                let players = self
-                    .port
-                    .players_with_enriched_data(request.guild_id)
-                    .map_err(HeroGridCommandError::Data)?;
-                ResolvedPlayers {
-                    player_ids: players
+        let resolved =
+            match resolve_players(request.source, request.sources, request.explicit_lobby) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => ResolvedPlayers {
+                    player_ids: self
+                        .port
+                        .players_with_enriched_data(request.guild_id)
+                        .map_err(HeroGridCommandError::Data)?
                         .into_iter()
                         .map(|player| player.discord_id)
                         .collect(),
                     source_label: None,
-                }
-            }
-        };
+                },
+                Err(message) => return Ok(HeroGridCommandOutcome::Message(message.to_owned())),
+            };
 
         if resolved.player_ids.is_empty() {
             let message = if request.source == HeroGridSource::Lobby {
@@ -975,6 +886,8 @@ impl<P: HeroGridDataPort> HeroGridCommandService<P> {
 mod tests {
     use std::cell::Cell;
     use std::convert::Infallible;
+
+    use cama_db::herogrid_repository::EnrichedPlayer;
 
     use super::*;
 
@@ -1338,7 +1251,6 @@ mod tests {
             .execute(&HeroGridCommandRequest {
                 source: HeroGridSource::Auto,
                 guild_id: Some(GUILD),
-                invoking_user_id: None,
                 explicit_lobby: None,
                 min_games: 1,
                 limit: None,
@@ -1383,70 +1295,56 @@ mod tests {
     fn test_resolve_lobby_priority() {
         let sources = HeroGridSources {
             open_lobby: vec![1, 2, 3],
-            guild_pending_match: Some(Teams::new(&[10, 11], &[20, 21])),
+            pending_match: Some(Teams::new(&[10, 11], &[20, 21])),
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("resolve lobby");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
+            .expect("resolve lobby")
+            .expect("a source with players");
         assert_eq!(
             resolved.player_ids.into_iter().collect::<BTreeSet<_>>(),
             BTreeSet::from([1, 2, 3])
         );
-        assert_eq!(
-            resolved.source_label.as_deref(),
-            Some(LobbyKind::Open.label())
-        );
-    }
-
-    #[test]
-    fn test_resolve_lobby_ignores_legacy_conditional_players() {
-        let sources = HeroGridSources {
-            open_lobby: vec![1, 2],
-            legacy_conditional_players: vec![99],
-            ..HeroGridSources::default()
-        };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("resolve lobby");
-        assert_eq!(resolved.player_ids, [1, 2]);
-        assert!(!resolved.player_ids.contains(&99));
+        assert_eq!(resolved.source_label, Some(LobbyKind::Open.label()));
     }
 
     #[test]
     fn test_resolve_pending_match_fallback() {
         let sources = HeroGridSources {
-            guild_pending_match: Some(Teams::new(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10])),
+            pending_match: Some(Teams::new(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10])),
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("resolve pending match");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
+            .expect("resolve pending match")
+            .expect("a source with players");
         assert_eq!(resolved.player_ids, (1..=10).collect::<Vec<_>>());
-        assert_eq!(resolved.source_label.as_deref(), Some("Active Match"));
+        assert_eq!(resolved.source_label, Some("Active Match"));
     }
 
     #[test]
     fn test_resolve_invokers_pending_match_when_two_are_active() {
         let sources = HeroGridSources {
-            invoking_pending_match: Some(Teams::new(&[7, 9], &[8, 10])),
-            guild_pending_match: Some(Teams::new(&[101], &[102])),
-            invoking_pending_lookup_available: true,
+            pending_match: Some(Teams::new(&[7, 9], &[8, 10])),
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, Some(7), None, &[])
-            .expect("resolve invoking player's pending match");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
+            .expect("resolve invoking player's pending match")
+            .expect("a source with players");
         assert_eq!(resolved.player_ids, [7, 9, 8, 10]);
-        assert_eq!(resolved.source_label.as_deref(), Some("Active Match"));
+        assert_eq!(resolved.source_label, Some("Active Match"));
     }
 
     #[test]
     fn test_resolve_draft_fallback() {
         let sources = HeroGridSources {
-            draft_pool_ids: Some(vec![100, 200, 300]),
+            draft_pool_ids: vec![100, 200, 300],
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("resolve draft");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
+            .expect("resolve draft")
+            .expect("a source with players");
         assert_eq!(resolved.player_ids, [100, 200, 300]);
-        assert_eq!(resolved.source_label.as_deref(), Some("Draft"));
+        assert_eq!(resolved.source_label, Some("Draft"));
     }
 
     #[test]
@@ -1455,98 +1353,26 @@ mod tests {
             last_match_ids: vec![50, 51, 52, 53, 54],
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("resolve last match");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
+            .expect("resolve last match")
+            .expect("a source with players");
         assert_eq!(resolved.player_ids, [50, 51, 52, 53, 54]);
-        assert_eq!(resolved.source_label.as_deref(), Some("Last Match"));
-    }
-
-    #[test]
-    fn test_resolve_all_fallback() {
-        let resolved = resolve_player_ids(
-            HeroGridSource::Auto,
-            &HeroGridSources::default(),
-            None,
-            None,
-            &enriched(&[1_000, 2_000, 3_000]),
-        )
-        .expect("resolve all fallback");
-        assert_eq!(resolved.player_ids, [1_000, 2_000, 3_000]);
-        assert_eq!(resolved.source_label, None);
+        assert_eq!(resolved.source_label, Some("Last Match"));
     }
 
     #[test]
     fn test_resolve_priority_order() {
         let sources = HeroGridSources {
             open_lobby: vec![1, 2],
-            guild_pending_match: Some(Teams::new(&[10], &[20])),
+            pending_match: Some(Teams::new(&[10], &[20])),
             last_match_ids: vec![50, 51],
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("resolve priority");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
+            .expect("resolve priority")
+            .expect("a source with players");
         assert_eq!(resolved.player_ids, [1, 2]);
-        assert_eq!(
-            resolved.source_label.as_deref(),
-            Some(LobbyKind::Open.label())
-        );
-    }
-
-    #[test]
-    fn test_draft_state_manager_none() {
-        let sources = HeroGridSources {
-            draft_pool_ids: None,
-            last_match_ids: vec![70, 71],
-            ..HeroGridSources::default()
-        };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("skip absent draft manager");
-        assert_eq!(resolved.player_ids, [70, 71]);
-        assert_eq!(resolved.source_label.as_deref(), Some("Last Match"));
-    }
-
-    #[test]
-    fn test_match_service_no_shuffle() {
-        let sources = HeroGridSources {
-            guild_pending_match: None,
-            last_match_ids: vec![80, 81],
-            ..HeroGridSources::default()
-        };
-        let resolved = resolve_player_ids(HeroGridSource::Auto, &sources, None, None, &[])
-            .expect("skip absent shuffle");
-        assert_eq!(resolved.player_ids, [80, 81]);
-        assert_eq!(resolved.source_label.as_deref(), Some("Last Match"));
-    }
-
-    #[test]
-    fn test_source_all_skips_chain() {
-        let sources = HeroGridSources {
-            open_lobby: vec![1, 2, 3],
-            ..HeroGridSources::default()
-        };
-        let resolved = resolve_player_ids(
-            HeroGridSource::All,
-            &sources,
-            None,
-            None,
-            &enriched(&[100, 200]),
-        )
-        .expect("all skips source chain");
-        assert_eq!(resolved.player_ids, [100, 200]);
-        assert_eq!(resolved.source_label, None);
-    }
-
-    #[test]
-    fn test_source_lobby_fails_gracefully() {
-        let resolved = resolve_player_ids(
-            HeroGridSource::Lobby,
-            &HeroGridSources::default(),
-            None,
-            None,
-            &enriched(&[100, 200]),
-        )
-        .expect("empty lobby resolution");
-        assert!(resolved.player_ids.is_empty());
+        assert_eq!(resolved.source_label, Some(LobbyKind::Open.label()));
     }
 
     #[test]
@@ -1565,7 +1391,6 @@ mod tests {
             .execute(&HeroGridCommandRequest {
                 source: HeroGridSource::Lobby,
                 guild_id: Some(GUILD),
-                invoking_user_id: Some(7),
                 explicit_lobby: None,
                 min_games: 1,
                 limit: None,
@@ -1584,19 +1409,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dual_membership_without_explicit_lobby_is_ambiguous() {
-        let sources = HeroGridSources {
-            open_lobby: vec![1, 2],
-            invoking_user_lobbies: vec![LobbyKind::Open, LobbyKind::LowSkill],
-            ..HeroGridSources::default()
-        };
-        assert_eq!(
-            resolve_player_ids(HeroGridSource::Auto, &sources, Some(7), None, &[],),
-            Err(PlayerResolutionError::AmbiguousLobby)
-        );
-    }
-
-    #[test]
     fn test_explicit_lobby_kind_beats_dual_membership() {
         let sources = HeroGridSources {
             open_lobby: vec![1, 2],
@@ -1604,37 +1416,59 @@ mod tests {
             invoking_user_lobbies: vec![LobbyKind::Open, LobbyKind::LowSkill],
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(
-            HeroGridSource::Auto,
-            &sources,
-            Some(7),
-            Some(LobbyKind::LowSkill),
-            &[],
-        )
-        .expect("explicit kind resolves ambiguity");
+        let resolved = resolve_players(HeroGridSource::Auto, &sources, Some(LobbyKind::LowSkill))
+            .expect("explicit kind resolves ambiguity")
+            .expect("a lobby with players");
         assert_eq!(resolved.player_ids, [7, 8]);
+        assert_eq!(resolved.source_label, Some(LobbyKind::LowSkill.label()));
+    }
+
+    #[test]
+    fn only_an_explicit_lobby_choice_settles_for_no_players() {
+        let empty = HeroGridSources::default();
         assert_eq!(
-            resolved.source_label.as_deref(),
-            Some(LobbyKind::LowSkill.label())
+            resolve_players(HeroGridSource::Auto, &empty, None),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_players(HeroGridSource::Lobby, &empty, None),
+            Ok(Some(ResolvedPlayers::default()))
         );
     }
 
     #[test]
-    fn test_source_all_short_circuits_before_the_lobby_branch() {
-        let sources = HeroGridSources {
+    fn the_grid_covers_everyone_with_enriched_matches_when_asked_or_when_nothing_is_running() {
+        let in_two_lobbies = HeroGridSources {
             open_lobby: vec![1, 2],
             invoking_user_lobbies: vec![LobbyKind::Open, LobbyKind::LowSkill],
             ..HeroGridSources::default()
         };
-        let resolved = resolve_player_ids(
-            HeroGridSource::All,
-            &sources,
-            Some(7),
-            None,
-            &enriched(&[100, 200]),
-        )
-        .expect("all source cannot be ambiguous");
-        assert_eq!(resolved.player_ids, [100, 200]);
+        for (source, sources) in [
+            (HeroGridSource::Auto, HeroGridSources::default()),
+            (HeroGridSource::All, in_two_lobbies),
+        ] {
+            let service = HeroGridCommandService::new(MemoryPort {
+                stats: vec![stat(100, 1, 3, 2), stat(200, 1, 2, 1)],
+                enriched: enriched(&[100, 200]),
+                ..MemoryPort::default()
+            });
+            let outcome = service
+                .execute(&HeroGridCommandRequest {
+                    source,
+                    guild_id: Some(GUILD),
+                    explicit_lobby: None,
+                    min_games: 1,
+                    limit: None,
+                    sources: &sources,
+                    player_name_overrides: &BTreeMap::new(),
+                })
+                .expect("execute the all-player grid");
+            let HeroGridCommandOutcome::Attachment(attachment) = outcome else {
+                panic!("expected attachment for {source:?}");
+            };
+            assert_eq!(attachment.title, "Hero Grid");
+            assert_eq!(attachment.description, "2 players | min 1 games per hero");
+        }
     }
 
     #[test]
@@ -1649,7 +1483,6 @@ mod tests {
             .execute(&HeroGridCommandRequest {
                 source: HeroGridSource::Lobby,
                 guild_id: Some(GUILD),
-                invoking_user_id: Some(7),
                 explicit_lobby: None,
                 min_games: 2,
                 limit: None,
@@ -1758,7 +1591,6 @@ mod tests {
             .execute(&HeroGridCommandRequest {
                 source: HeroGridSource::Auto,
                 guild_id: Some(GUILD),
-                invoking_user_id: None,
                 explicit_lobby: None,
                 min_games: 1,
                 limit: None,

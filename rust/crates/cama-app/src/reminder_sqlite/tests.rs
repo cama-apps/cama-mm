@@ -1,8 +1,5 @@
-use std::collections::BTreeMap;
-
 use crate::test_support::copy_migrated_database as initialize_or_migrate;
-use cama_db::pet_repository::PetRepository;
-use cama_domain::pet::WARNING_HUNGER;
+use cama_domain::mana::{Land, ManaEffects};
 use rusqlite::Connection;
 use tempfile::NamedTempFile;
 
@@ -24,8 +21,7 @@ fn dig_reminder_reads_mana_on_the_day_the_mana_service_assigned_it() {
     const WITHOUT_MANA: i64 = 712;
     let file = migrated_database();
     let store = SqliteReminderStore::new(file.path(), 20);
-    let reduction =
-        ManaEffects::for_color(Some("Green"), Some("Forest")).dig_cooldown_reduction_seconds;
+    let reduction = ManaEffects::for_land(Land::Forest).dig_cooldown_reduction_seconds;
     assert!(reduction > 0);
     // 04:30 PDT (summer) and 04:30 PST (winter).
     for instant in ["2026-07-18T11:30:00Z", "2026-01-15T12:30:00Z"] {
@@ -52,15 +48,14 @@ fn dig_reminder_reads_mana_on_the_day_the_mana_service_assigned_it() {
                  VALUES (?1,?2,'Forest',?3,0)
                  ON CONFLICT(discord_id,guild_id) DO UPDATE SET
                     assigned_date=excluded.assigned_date",
-                (WITH_MANA, GUILD, mana_day_label_at(now).expect("mana day")),
+                (WITH_MANA, GUILD, mana_day_label_at(now)),
             )
             .expect("seed mana");
         drop(connection);
         let ready = |user: i64| {
             store
-                .get_free_dig_ready_at(UserId::new(user), GuildId::new(GUILD), now)
-                .expect("dig ready time")
-                .expect("cooling down")
+                .dig_ready_times(&[UserId(user)], GuildId(GUILD), now)
+                .expect("dig ready times")[&UserId(user)]
         };
         assert_eq!(
             ready(WITHOUT_MANA) - ready(WITH_MANA),
@@ -89,7 +84,7 @@ fn pet_warning_waits_for_a_hatched_species() {
     let store = SqliteReminderStore::new(file.path(), 20);
     let warning = |store: &SqliteReminderStore| {
         store
-            .get_pet_warning(UserId::new(USER), GuildId::new(GUILD), NOW)
+            .pet_warning(UserId(USER), GuildId(GUILD), NOW)
             .expect("pet warning")
     };
     assert!(warning(&store).is_none(), "an unhatched egg has no warning");
@@ -105,7 +100,7 @@ fn pet_warning_waits_for_a_hatched_species() {
 }
 
 #[test]
-fn migrated_sqlite_adapter_persists_preferences_and_reads_every_recovery_anchor() {
+fn every_stored_cooldown_input_reaches_its_reminder() {
     let file = migrated_database();
     let connection = Connection::open(file.path()).expect("open migrated database");
     connection
@@ -140,7 +135,7 @@ fn migrated_sqlite_adapter_persists_preferences_and_reads_every_recovery_anchor(
             "INSERT INTO player_mana
                 (discord_id,guild_id,current_land,assigned_date,consumed_today)
              VALUES (?1,?2,'Forest',?3,0)",
-            (USER, GUILD, mana_day_label_at(NOW).expect("mana day")),
+            (USER, GUILD, mana_day_label_at(NOW)),
         )
         .expect("seed mana");
     connection
@@ -155,73 +150,36 @@ fn migrated_sqlite_adapter_persists_preferences_and_reads_every_recovery_anchor(
     drop(connection);
 
     let store = SqliteReminderStore::new(file.path(), 20);
+    let user = UserId(USER);
+    let guild = GuildId(GUILD);
     assert_eq!(
         store
-            .get_preferences(UserId::new(USER), GuildId::new(GUILD))
-            .expect("default preferences"),
-        ReminderPreferences::default()
-    );
-    store
-        .set_preference(
-            UserId::new(USER),
-            GuildId::new(GUILD),
-            ReminderKind::Wheel,
-            true,
-        )
-        .expect("set wheel preference");
-    store
-        .set_preference(
-            UserId::new(USER),
-            GuildId::new(GUILD),
-            ReminderKind::Dig,
-            true,
-        )
-        .expect("set dig preference");
-    let preferences = store
-        .get_preferences(UserId::new(USER), GuildId::new(GUILD))
-        .expect("stored preferences");
-    assert!(preferences.enabled(ReminderKind::Wheel));
-    assert!(preferences.enabled(ReminderKind::Dig));
-    assert!(!preferences.enabled(ReminderKind::Trivia));
-    assert_eq!(
-        store
-            .get_enabled_users_by_type_bulk(
-                GuildId::new(GUILD),
-                &[ReminderKind::Wheel, ReminderKind::Trivia, ReminderKind::Dig],
-            )
-            .expect("bulk preferences"),
-        BTreeMap::from([
-            (ReminderKind::Wheel, vec![UserId::new(USER)]),
-            (ReminderKind::Trivia, Vec::new()),
-            (ReminderKind::Dig, vec![UserId::new(USER)]),
-        ])
-    );
-
-    assert_eq!(
-        store
-            .get_reminder_timestamps_bulk(&[UserId::new(USER)], GuildId::new(GUILD))
-            .expect("timestamp snapshot")
-            .get(&UserId::new(USER)),
-        Some(&ReminderTimestamps {
-            last_wheel_spin: Some(NOW - 30),
-            last_trivia_session: Some(NOW - 60),
-        })
+            .cooldown_anchors(&[user], guild)
+            .expect("wheel and trivia anchors"),
+        [(
+            user,
+            ReminderTimestamps {
+                last_wheel_spin: Some(NOW - 30),
+                last_trivia_session: Some(NOW - 60),
+            }
+        )]
     );
 
     // Injury override (6h), then 40% stamina reduction, 25% curse, and the
     // active Forest-mana 30-second reduction: 21600*0.6*1.25-30 = 16170.
     assert_eq!(
         store
-            .get_free_dig_ready_at(UserId::new(USER), GuildId::new(GUILD), NOW)
-            .expect("dig ready time"),
-        Some(NOW + 16_170)
+            .dig_ready_times(&[user], guild, NOW)
+            .expect("dig ready times"),
+        [(user, NOW + 16_170)].into()
     );
 
     let warning = store
-        .get_pet_warning(UserId::new(USER), GuildId::new(GUILD), NOW)
+        .pet_warning(user, guild, NOW)
         .expect("pet warning")
         .expect("living pet warning");
-    let pet = PetRepository::new(file.path())
+    let pet = store
+        .pets
         .get_active_pet(USER, Some(GUILD))
         .expect("read pet")
         .expect("seeded pet");

@@ -1,7 +1,7 @@
 //! Exact Rust counterparts for `tests/test_pet_dig_integration.py`.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::test_support::{FastTestDatabase, fast_migrated_database};
 use cama_domain::pet::{DIG_WORK_UNITS_PER_BLOCK, PetDigWorkClaim};
@@ -9,10 +9,10 @@ use rusqlite::{Connection, params};
 
 use crate::dig_loot::{LootEntropy, SeededLootEntropy};
 use crate::dig_runtime::{
-    DigRuntimeCommit, DigRuntimeConfig, DigRuntimeRequest, DigRuntimeService, DigRuntimeSnapshot,
-    DigRuntimeStore, DigRuntimeStoreError, DigRuntimeVersion, DigRuntimeWeather,
-    SqliteDigRuntimeStore,
+    DigRuntimeCommit, DigRuntimeConfig, DigRuntimeOutcome, DigRuntimeRequest, DigRuntimeService,
+    DigRuntimeStoreError, DigRuntimeVersion, SqliteDigRuntimeStore,
 };
+use crate::profit_tax::ProfitTax;
 
 const DAY: i64 = DIG_WORK_UNITS_PER_BLOCK;
 const USER_ID: i64 = 10_001;
@@ -25,104 +25,45 @@ enum Race {
     PaidCounter { date: String },
 }
 
-#[derive(Clone, Debug)]
-struct TestStore {
-    inner: SqliteDigRuntimeStore,
+/// Changes the database while a dig is between its snapshot and its commit,
+/// which is when the dig asks for the tax.
+#[derive(Debug)]
+struct RacingTax {
     path: PathBuf,
-    race: Arc<Mutex<Option<Race>>>,
+    race: Race,
 }
 
-impl TestStore {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            inner: SqliteDigRuntimeStore::new(&path),
-            path,
-            race: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    fn arm(&self, race: Race) {
-        *self.race.lock().expect("race lock") = Some(race);
-    }
-
-    fn run_race(&self) {
-        let Some(race) = self.race.lock().expect("race lock").take() else {
-            return;
-        };
+impl ProfitTax for RacingTax {
+    fn calculate_tax(&self, _discord_id: i64, _guild_id: i64, _gross_profit: i64) -> i64 {
         let connection = Connection::open(&self.path).expect("race connection");
         connection
             .pragma_update(None, "foreign_keys", false)
             .expect("Python foreign-key behavior");
-        match race {
-            Race::PetUnits { pet_id, units } => {
-                connection
-                    .execute(
-                        "UPDATE pets SET dig_work_units=?1 WHERE pet_id=?2",
-                        params![units, pet_id],
-                    )
-                    .expect("race pet work");
-            }
-            Race::PaidCounter { date } => {
-                connection
-                    .execute(
-                        "UPDATE tunnels SET paid_dig_date=?1,paid_digs_today=1
-                          WHERE discord_id=?2 AND guild_id=?3",
-                        params![date, USER_ID, GUILD_ID],
-                    )
-                    .expect("race paid counter");
-            }
+        match &self.race {
+            Race::PetUnits { pet_id, units } => connection.execute(
+                "UPDATE pets SET dig_work_units=?1 WHERE pet_id=?2",
+                params![units, pet_id],
+            ),
+            Race::PaidCounter { date } => connection.execute(
+                "UPDATE tunnels SET paid_dig_date=?1,paid_digs_today=1
+                  WHERE discord_id=?2 AND guild_id=?3",
+                params![date, USER_ID, GUILD_ID],
+            ),
         }
-    }
-}
-
-impl DigRuntimeStore for TestStore {
-    fn snapshot(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<DigRuntimeSnapshot, DigRuntimeStoreError> {
-        self.inner.snapshot(discord_id, guild_id)
-    }
-
-    fn commit(
-        &self,
-        request: DigRuntimeCommit,
-    ) -> Result<crate::dig_runtime::DigRuntimeCommitReceipt, DigRuntimeStoreError> {
-        self.run_race();
-        self.inner.commit(request)
-    }
-
-    fn ensure_weather(
-        &self,
-        _guild_id: i64,
-        _game_date: &str,
-        _now: i64,
-    ) -> Result<Vec<DigRuntimeWeather>, DigRuntimeStoreError> {
-        Ok(Vec::new())
-    }
-
-    fn preview_pet_dig_work(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-        now: i64,
-        decay_per_day: i64,
-        entropy_secret: u64,
-    ) -> Result<Option<cama_domain::pet::PetDigWork>, DigRuntimeStoreError> {
-        self.inner
-            .preview_pet_dig_work(discord_id, guild_id, now, decay_per_day, entropy_secret)
+        .expect("race the dig");
+        0
     }
 }
 
 struct Fixture {
     database: FastTestDatabase,
-    store: TestStore,
+    store: SqliteDigRuntimeStore,
 }
 
 impl Fixture {
     fn new() -> Self {
         let database = fast_migrated_database();
-        let store = TestStore::new(database.path().to_path_buf());
+        let store = SqliteDigRuntimeStore::new(database.path());
         let fixture = Self { database, store };
         fixture
             .connection()
@@ -144,12 +85,57 @@ impl Fixture {
         connection
     }
 
-    fn service(&self) -> DigRuntimeService<TestStore> {
+    fn service(&self) -> DigRuntimeService {
         let config = DigRuntimeConfig {
             pet_decay_per_day: 20,
             ..DigRuntimeConfig::default()
         };
-        DigRuntimeService::with_config(self.store.clone(), config)
+        DigRuntimeService::sqlite_with_config(self.database.path(), config)
+    }
+
+    fn dig(&self, now: i64, paid: bool) -> Result<DigRuntimeOutcome, DigRuntimeStoreError> {
+        self.dig_with(&self.service(), now, paid)
+    }
+
+    /// Dig while `race` changes the database before the dig commits.
+    fn dig_racing(
+        &self,
+        race: Race,
+        now: i64,
+        paid: bool,
+    ) -> Result<DigRuntimeOutcome, DigRuntimeStoreError> {
+        let service = self.service().with_vanity_tax(Arc::new(RacingTax {
+            path: self.database.path().to_path_buf(),
+            race,
+        }));
+        self.dig_with(&service, now, paid)
+    }
+
+    fn dig_with(
+        &self,
+        service: &DigRuntimeService,
+        now: i64,
+        paid: bool,
+    ) -> Result<DigRuntimeOutcome, DigRuntimeStoreError> {
+        // Unknown weather changes nothing, so only the pet and the roll count.
+        let date =
+            cama_domain::game_date::game_date_for_timestamp(now as f64).expect("weather date");
+        for layer in ["Dirt", "Stone"] {
+            self.connection()
+                .execute(
+                    "INSERT INTO dig_weather(guild_id,game_date,layer_name,weather_id)
+                     VALUES (?1,?2,?3,'calm')",
+                    params![GUILD_ID, date, layer],
+                )
+                .expect("calm weather");
+        }
+        service.dig_outcome(DigRuntimeRequest {
+            discord_id: USER_ID,
+            guild_id: GUILD_ID,
+            now,
+            paid,
+            forced_event: false,
+        })
     }
 
     fn seed_tunnel(&self, depth: i64, last_dig_at: i64) {
@@ -264,16 +250,6 @@ fn normal_dig_time(cave_in: bool, base_advance: Option<i64>, paid: bool) -> i64 
         .expect("deterministic normal-dig seed")
 }
 
-fn dig(now: i64, paid: bool) -> DigRuntimeRequest {
-    DigRuntimeRequest {
-        discord_id: USER_ID,
-        guild_id: GUILD_ID,
-        now,
-        paid,
-        forced_event: false,
-    }
-}
-
 #[test]
 fn first_dig_spends_at_most_twelve_pet_blocks() {
     let fixture = Fixture::new();
@@ -281,7 +257,7 @@ fn first_dig_spends_at_most_twelve_pet_blocks() {
     let hatched_at = now - 2 * DAY;
     let pet_id = fixture.seed_pet(hatched_at, 0, hatched_at);
 
-    let result = fixture.service().dig(dig(now, false)).expect("first dig");
+    let result = fixture.dig(now, false).expect("first dig");
 
     assert_eq!(result.advance, 17);
     assert_eq!(result.pet_dig_bonus, 12);
@@ -490,10 +466,7 @@ fn live_normal_dig_claims_stale_pet_death_without_using_its_work() {
         hunger_anchor,
     );
 
-    let result = fixture
-        .service()
-        .dig(dig(now, false))
-        .expect("live Dig with stale pet");
+    let result = fixture.dig(now, false).expect("live Dig with stale pet");
     assert!(result.success && !result.cave_in);
     assert_eq!(result.pet_dig_bonus, 0);
     assert_eq!(result.pet_name, None);
@@ -527,7 +500,7 @@ fn pet_bonus_stops_at_boss_boundary_and_retains_the_rest() {
     fixture.seed_tunnel(20, 0);
     let pet_id = fixture.seed_pet(now, 12 * DAY, now);
 
-    let result = fixture.service().dig(dig(now, false)).expect("boss dig");
+    let result = fixture.dig(now, false).expect("boss dig");
 
     assert_eq!(result.depth_after, 24);
     assert_eq!(result.pet_dig_bonus, 3);
@@ -542,7 +515,7 @@ fn cave_in_does_not_consume_pet_work() {
     fixture.seed_tunnel(10, 0);
     let pet_id = fixture.seed_pet(now, 12 * DAY, now);
 
-    let result = fixture.service().dig(dig(now, false)).expect("cave-in dig");
+    let result = fixture.dig(now, false).expect("cave-in dig");
 
     assert!(result.cave_in);
     assert_eq!(result.pet_dig_bonus, 0);
@@ -557,7 +530,7 @@ fn paid_normal_dig_uses_pet_work_once() {
     let pet_id = fixture.seed_pet(now, 12 * DAY, now);
     let balance_before = fixture.balance();
 
-    let result = fixture.service().dig(dig(now, true)).expect("paid dig");
+    let result = fixture.dig(now, true).expect("paid dig");
 
     assert!(result.success);
     assert_eq!(result.pet_dig_bonus, 12);
@@ -583,7 +556,7 @@ fn stale_pet_work_claim_rolls_back_tunnel_advance() {
         .commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: Some(PetDigWorkClaim {
                 pet_id,
@@ -616,10 +589,7 @@ fn deterministic_dig_applies_pet_work() {
     fixture.seed_tunnel(10, 0);
     let pet_id = fixture.seed_pet(now, 12 * DAY, now);
 
-    let result = fixture
-        .service()
-        .dig(dig(now, false))
-        .expect("deterministic dig");
+    let result = fixture.dig(now, false).expect("deterministic dig");
 
     assert_eq!(result.pet_dig_bonus, 12);
     assert_eq!(result.pet_name.as_deref(), Some("Blep"));
@@ -633,10 +603,7 @@ fn deterministic_cave_in_does_not_consume_pet_work() {
     fixture.seed_tunnel(10, 0);
     let pet_id = fixture.seed_pet(now, 12 * DAY, now);
 
-    let result = fixture
-        .service()
-        .dig(dig(now, false))
-        .expect("deterministic cave in");
+    let result = fixture.dig(now, false).expect("deterministic cave in");
 
     assert!(result.cave_in);
     assert_eq!(result.pet_dig_bonus, 0);
@@ -662,7 +629,7 @@ fn applied_outcome_stops_pet_work_at_boss_boundary() {
         .commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: Some(work.claim(3).expect("boss-capped claim")),
             consume_overgrowth: false,
@@ -696,7 +663,7 @@ fn applied_cave_in_does_not_consume_pet_work() {
         .commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: None,
             consume_overgrowth: false,
@@ -723,14 +690,13 @@ fn pet_work_race_does_not_charge_a_paid_dig() {
     fixture.seed_tunnel(10, now);
     let pet_id = fixture.seed_pet(now, 12 * DAY, now);
     let balance_before = fixture.balance();
-    fixture.store.arm(Race::PetUnits {
+    let race = Race::PetUnits {
         pet_id,
         units: 13 * DAY,
-    });
+    };
 
     let error = fixture
-        .service()
-        .dig(dig(now, true))
+        .dig_racing(race, now, true)
         .expect_err("pet race must reject paid dig");
 
     assert!(matches!(error, DigRuntimeStoreError::PetWorkConflict));
@@ -747,11 +713,10 @@ fn paid_dig_counter_race_rolls_back_the_dig() {
     fixture.seed_tunnel(10, now);
     let balance_before = fixture.balance();
     let date = cama_domain::game_date::game_date_for_timestamp(now as f64).expect("game date");
-    fixture.store.arm(Race::PaidCounter { date: date.clone() });
+    let race = Race::PaidCounter { date: date.clone() };
 
     let error = fixture
-        .service()
-        .dig(dig(now, true))
+        .dig_racing(race, now, true)
         .expect_err("paid counter race must reject dig");
 
     assert!(matches!(error, DigRuntimeStoreError::Conflict));

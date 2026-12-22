@@ -1,11 +1,9 @@
-//! Production `/setreminder` provider and startup reminder recovery.
+//! `/setreminder`, the timers behind reminder DMs and their recovery at startup.
 //!
-//! Preferences and authoritative cooldown anchors live in the existing SQLite
-//! schema. All such calls are offloaded with `spawn_blocking`, including the
-//! in-memory service and timer locks a startup recovery pass can hold for the
-//! length of a bulk rescan; Tokio async workers own only generation-checked
-//! sleeps and Discord delivery. A scheduled DM is consumed
-//! after exactly one attempt, including a Discord failure, matching Python.
+//! The service and timer locks can be held through a whole recovery pass and
+//! every preference or cooldown read opens SQLite, so all of it runs on the
+//! blocking pool. A reminder is consumed by its first delivery attempt, even
+//! if Discord refuses the DM.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -15,9 +13,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cama_app::reminder_sqlite::SqliteReminderStore;
 use cama_app::reminders::{
-    GuildId, LobbyKind, ReminderCooldowns, ReminderDelivery, ReminderKind, ReminderPreferences,
-    ReminderService, ReminderTaskKey, SystemReminderClock, TaskId, UserId,
+    ReminderKind, ReminderPreferences, ReminderService, ReminderTaskKey, TaskId,
 };
+use cama_domain::clock::unix_now;
+use cama_domain::dota_lobby::LobbyKind;
+use cama_domain::guild::{GuildId, UserId};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -29,6 +29,7 @@ use crate::discord_transport::{DiscordMessage, DiscordTransport};
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
+use crate::ids::blocking;
 use crate::registration::{
     CommandSpec, ComponentRoute, InteractionActionRow, InteractionButton, InteractionButtonStyle,
     InteractionHandler, InteractionHandlerError, InteractionRequest, InteractionResponder,
@@ -37,8 +38,6 @@ use crate::registration::{
 
 const OBSERVER_NAME: &str = "stored-reminders";
 const COMPONENT_PREFIX: &str = "reminder_";
-
-type LiveReminderService = ReminderService<SqliteReminderStore, SystemReminderClock>;
 
 #[derive(Clone, Copy)]
 struct ReminderLabel {
@@ -75,13 +74,6 @@ const DISPLAYED_REMINDERS: [ReminderLabel; 5] = [
     },
 ];
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ReminderDeliveryReport {
-    pub attempted: usize,
-    pub delivered: usize,
-    pub failures: Vec<(i64, String)>,
-}
-
 #[derive(Clone)]
 pub struct ReminderRegistrationProvider {
     handler: Arc<ReminderHandler>,
@@ -96,15 +88,16 @@ impl ReminderRegistrationProvider {
         config: &ApplicationConfig,
         discord: Arc<dyn DiscordTransport>,
     ) -> Self {
-        let store = SqliteReminderStore::new(database_path, config.values.pet_hunger_decay_per_day);
-        let service =
-            ReminderService::new(store, SystemReminderClock).with_cooldowns(ReminderCooldowns {
-                trivia_seconds: config.values.trivia_cooldown_seconds,
-            });
-        Self::from_service(service, discord)
+        Self::from_service(
+            ReminderService::new(
+                SqliteReminderStore::new(database_path, config.values.pet_hunger_decay_per_day),
+                config.values.trivia_cooldown_seconds,
+            ),
+            discord,
+        )
     }
 
-    fn from_service(service: LiveReminderService, discord: Arc<dyn DiscordTransport>) -> Self {
+    fn from_service(service: ReminderService, discord: Arc<dyn DiscordTransport>) -> Self {
         let state = Arc::new(ReminderRuntimeState {
             service: Mutex::new(service),
             timers: Mutex::new(BTreeMap::new()),
@@ -160,7 +153,7 @@ struct TimerGeneration {
 }
 
 struct ReminderRuntimeState {
-    service: Mutex<LiveReminderService>,
+    service: Mutex<ReminderService>,
     timers: Mutex<BTreeMap<ReminderTaskKey, TimerGeneration>>,
     discord: Arc<dyn DiscordTransport>,
     recovery_guard: tokio::sync::Mutex<()>,
@@ -173,7 +166,7 @@ struct ReminderRuntimeState {
 }
 
 impl ReminderRuntimeState {
-    fn lock_service(&self) -> Result<std::sync::MutexGuard<'_, LiveReminderService>, String> {
+    fn lock_service(&self) -> Result<std::sync::MutexGuard<'_, ReminderService>, String> {
         self.service
             .lock()
             .map_err(|_| "reminder service lock was poisoned".to_owned())
@@ -192,12 +185,7 @@ impl ReminderRuntimeState {
         Ok(self.lock_service()?.task(key).cloned())
     }
 
-    /// Reconcile one timer generation with the durable service.
-    ///
-    /// This takes the service and timer locks, so it must only run in a
-    /// blocking context (`spawn_blocking`), never on a Tokio async worker: the
-    /// startup recovery pass holds the same service lock across a bulk
-    /// per-guild rescan.
+    /// Make one timer match the service: start, replace or stop it.
     fn sync_task_blocking(self: &Arc<Self>, key: ReminderTaskKey) -> Result<(), String> {
         // Hold the authoritative generation until its timer is installed.
         // Always acquire service before timers; replacement and firing cannot
@@ -227,7 +215,8 @@ impl ReminderRuntimeState {
 
         let state = Arc::clone(self);
         let task_id = task.id;
-        let delay = Duration::from_secs(u64::try_from(task.delay_seconds).unwrap_or_default());
+        let remaining = task.due_at.saturating_sub(unix_now());
+        let delay = Duration::from_secs(u64::try_from(remaining).unwrap_or_default());
         let handle = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             state.fire_task(key, task_id).await;
@@ -236,8 +225,7 @@ impl ReminderRuntimeState {
         Ok(())
     }
 
-    /// Reconcile every timer generation with the durable service. Blocking:
-    /// see [`Self::sync_task_blocking`].
+    /// Make every timer match the service.
     fn sync_all_tasks_blocking(self: &Arc<Self>) -> Result<(), String> {
         let service_keys: BTreeSet<_> = self.lock_service()?.tasks().keys().copied().collect();
         let timer_keys: BTreeSet<_> = self.lock_timers()?.keys().copied().collect();
@@ -261,7 +249,7 @@ impl ReminderRuntimeState {
                 }
             };
             let claimed = service.claim_task(key, task_id).filter(|_| {
-                match service.get_preferences(key.user_id, Some(key.guild_id)) {
+                match service.preferences(key.user_id, key.guild_id) {
                     Ok(prefs) => prefs.enabled(key.kind),
                     Err(error) => {
                         warn!(%error, ?key, "could not verify reminder DM preference");
@@ -297,24 +285,19 @@ impl ReminderRuntimeState {
         let Some(task) = claimed else {
             return;
         };
-        let Ok(user_id) = u64::try_from(task.key.user_id.value()) else {
-            debug!(
-                user_id = task.key.user_id.value(),
-                "invalid reminder DM recipient"
-            );
-            return;
+        self.send_reminder(key.user_id, key.kind, task.message)
+            .await;
+    }
+
+    /// Send one DM. A refused DM is logged and never retried.
+    async fn send_reminder(&self, user_id: UserId, kind: ReminderKind, message: String) {
+        let message = DiscordMessage::silent(InteractionResponse::message(message));
+        let sent = match u64::try_from(user_id.0) {
+            Ok(user_id) => self.discord.send_direct_message(user_id, message).await,
+            Err(error) => Err(error.to_string()),
         };
-        if let Err(error) = self
-            .discord
-            .send_direct_message(
-                user_id,
-                DiscordMessage::silent(InteractionResponse::message(task.message)),
-            )
-            .await
-        {
-            // Python consumes a cooldown reminder after one attempt and does
-            // not persist or retry Discord failures.
-            debug!(%error, user_id, kind = %task.key.kind, "reminder DM attempt failed");
+        if let Err(error) = sent {
+            debug!(%error, user_id = user_id.0, %kind, "reminder DM attempt failed");
         }
     }
 
@@ -324,76 +307,39 @@ impl ReminderRuntimeState {
         guild_id: GuildId,
     ) -> Result<ReminderPreferences, String> {
         let state = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        blocking("reminder preference", move || {
             state
                 .lock_service()?
-                .get_preferences(user_id, Some(guild_id))
+                .preferences(user_id, guild_id)
                 .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| format!("reminder preference task failed: {error}"))?
     }
 
-    async fn toggle(
-        self: &Arc<Self>,
-        user_id: UserId,
-        guild_id: GuildId,
-        kind: ReminderKind,
-    ) -> Result<bool, String> {
+    async fn toggle(self: &Arc<Self>, key: ReminderTaskKey) -> Result<bool, String> {
         let state = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        blocking("reminder toggle", move || {
             let enabled = state
                 .lock_service()?
-                .toggle_preference(user_id, Some(guild_id), kind)
+                .toggle_preference(key)
                 .map_err(|error| error.to_string())?;
-            state.sync_task_blocking(ReminderTaskKey::new(user_id, guild_id, kind))?;
-            Ok::<bool, String>(enabled)
+            state.sync_task_blocking(key)?;
+            Ok(enabled)
         })
         .await
-        .map_err(|error| format!("reminder toggle task failed: {error}"))?
     }
 
-    async fn arm(
-        self: &Arc<Self>,
-        user_id: UserId,
-        guild_id: GuildId,
-        kind: ReminderKind,
-    ) -> Result<(), String> {
+    /// Rebuild one reminder and its timer from the stored cooldown.
+    fn rearm_blocking(self: &Arc<Self>, key: ReminderTaskKey) -> Result<(), String> {
+        self.lock_service()?
+            .rearm(key, unix_now())
+            .map_err(|error| error.to_string())?;
+        self.sync_task_blocking(key)
+    }
+
+    async fn rearm(self: &Arc<Self>, key: ReminderTaskKey) -> Result<(), String> {
         let state = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            state
-                .lock_service()?
-                .arm_preference(user_id, Some(guild_id), kind)
-                .map_err(|error| error.to_string())?;
-            state.sync_task_blocking(ReminderTaskKey::new(user_id, guild_id, kind))
-        })
-        .await
-        .map_err(|error| format!("reminder arm task failed: {error}"))?
-    }
-
-    async fn send_delivery(&self, delivery: ReminderDelivery) -> ReminderDeliveryReport {
-        let mut report = ReminderDeliveryReport::default();
-        for recipient in delivery.recipients {
-            report.attempted += 1;
-            let result = match u64::try_from(recipient.value()) {
-                Ok(user_id) => {
-                    self.discord
-                        .send_direct_message(
-                            user_id,
-                            DiscordMessage::silent(InteractionResponse::message(
-                                delivery.message.clone(),
-                            )),
-                        )
-                        .await
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            match result {
-                Ok(()) => report.delivered += 1,
-                Err(error) => report.failures.push((recipient.value(), error)),
-            }
-        }
-        report
+        blocking("reminder rearm", move || state.rearm_blocking(key)).await
     }
 }
 
@@ -441,11 +387,12 @@ impl InteractionHandler for ReminderHandler {
             } => {
                 let kind = component_kind(&custom_id)?;
                 let (user_id, guild_id) = signed_ids(user_id, guild_id)?;
-                let enabled = self.state.toggle(user_id, guild_id, kind).await?;
-                if enabled && let Err(error) = self.state.arm(user_id, guild_id, kind).await {
-                    // Python persists the toggle and still refreshes the UI if
-                    // immediate arming fails.
-                    warn!(%error, %kind, user_id = user_id.value(), "failed to arm enabled reminder");
+                let key = ReminderTaskKey::new(user_id, guild_id, kind);
+                let enabled = self.state.toggle(key).await?;
+                // The toggle is already stored, so the menu still refreshes if
+                // arming fails.
+                if enabled && let Err(error) = self.state.rearm(key).await {
+                    warn!(%error, %kind, user_id = user_id.0, "failed to arm enabled reminder");
                 }
                 let preferences = self.state.preferences(user_id, guild_id).await?;
                 responder
@@ -473,93 +420,39 @@ impl GatewayEventObserver for ReminderRecoveryObserver {
     async fn ready_recovery(&self, context: ReadyRecoveryContext) -> ReadyRecoveryReport {
         let _recovery = self.state.recovery_guard.lock().await;
         let mut report = ReadyRecoveryReport::empty(OBSERVER_NAME, context.guild_ids().len());
-        let converted = context
-            .guild_ids()
-            .iter()
-            .copied()
-            .map(|guild_id| {
-                i64::try_from(guild_id)
-                    .map(|signed| (guild_id, Some(GuildId::new(signed))))
-                    .map_err(|_| ReadyRecoveryFailure {
-                        guild_id,
-                        message: format!(
-                            "Discord guild snowflake {guild_id} exceeds SQLite INTEGER range"
-                        ),
-                    })
-            })
-            .collect::<Vec<_>>();
-        let guilds: Vec<_> = converted
-            .iter()
-            .filter_map(|item| item.as_ref().ok().map(|v| v.1))
-            .collect();
-        report
-            .failures
-            .extend(converted.into_iter().filter_map(Result::err));
-
+        let mut guilds = Vec::new();
+        for &guild_id in context.guild_ids() {
+            match GuildId::try_from(guild_id) {
+                Ok(guild_id) => guilds.push(guild_id),
+                Err(error) => report.failures.push(ReadyRecoveryFailure {
+                    guild_id,
+                    message: error.to_string(),
+                }),
+            }
+        }
         let state = Arc::clone(&self.state);
-        let recovered = tokio::task::spawn_blocking(move || {
-            Ok::<_, String>(state.lock_service()?.reschedule_all(&guilds))
+        let recovered = blocking("reminder recovery", move || {
+            let failures = state.lock_service()?.reschedule_all(&guilds, unix_now());
+            state.sync_all_tasks_blocking()?;
+            let failed: BTreeSet<_> = failures.iter().map(|(guild_id, _)| *guild_id).collect();
+            Ok((guilds.len() - failed.len(), failures))
         })
         .await;
         match recovered {
-            Ok(Ok(recovery)) => {
-                let failed_guilds: BTreeSet<_> = recovery
-                    .failures
-                    .iter()
-                    .map(|failure| failure.guild_id.value())
-                    .collect();
+            Ok((refreshed, failures)) => {
+                report.guilds_refreshed = refreshed;
                 report
                     .failures
                     .extend(
-                        recovery
-                            .failures
+                        failures
                             .into_iter()
-                            .map(|failure| ReadyRecoveryFailure {
-                                guild_id: u64::try_from(failure.guild_id.value())
-                                    .unwrap_or_default(),
-                                message: format!("{:?}: {}", failure.stage, failure.error),
-                            }),
-                    );
-                report.guilds_refreshed = context
-                    .guild_ids()
-                    .iter()
-                    .filter(|guild_id| {
-                        i64::try_from(**guild_id)
-                            .is_ok_and(|guild_id| !failed_guilds.contains(&guild_id))
-                    })
-                    .count();
-                let sync_state = Arc::clone(&self.state);
-                let synced =
-                    tokio::task::spawn_blocking(move || sync_state.sync_all_tasks_blocking())
-                        .await
-                        .unwrap_or_else(|error| {
-                            Err(format!("reminder timer sync task failed: {error}"))
-                        });
-                if let Err(error) = synced {
-                    for &guild_id in context.guild_ids() {
-                        report.failures.push(ReadyRecoveryFailure {
-                            guild_id,
-                            message: error.clone(),
-                        });
-                    }
-                    report.guilds_refreshed = 0;
-                }
-            }
-            Ok(Err(message)) => {
-                report
-                    .failures
-                    .extend(
-                        context
-                            .guild_ids()
-                            .iter()
-                            .map(|&guild_id| ReadyRecoveryFailure {
-                                guild_id,
-                                message: message.clone(),
+                            .map(|(guild_id, error)| ReadyRecoveryFailure {
+                                guild_id: u64::try_from(guild_id.0).unwrap_or_default(),
+                                message: error.to_string(),
                             }),
                     );
             }
-            Err(error) => {
-                let message = format!("reminder recovery task failed: {error}");
+            Err(message) => {
                 report
                     .failures
                     .extend(
@@ -577,8 +470,7 @@ impl GatewayEventObserver for ReminderRecoveryObserver {
     }
 }
 
-/// Typed integration surface for future Rust action providers. Retaining the
-/// command and ready observer does not itself wire these action-time calls.
+/// How the other providers keep reminders in step with the game.
 #[derive(Clone)]
 pub struct ReminderHooks {
     state: Arc<ReminderRuntimeState>,
@@ -597,7 +489,7 @@ impl ReminderHooks {
         let changed = self
             .state
             .lock_service()?
-            .transfer_pending_tasks(UserId::new(old), UserId::new(new));
+            .transfer_pending_tasks(UserId(old), UserId(new));
         for key in changed {
             self.state.sync_task_blocking(key)?;
         }
@@ -612,181 +504,69 @@ impl ReminderHooks {
         self.state.task_snapshot(key)
     }
 
-    /// Read the durable per-guild pet-DM preference without blocking Tokio.
     pub async fn pet_enabled(&self, user_id: i64, guild_id: i64) -> Result<bool, String> {
         self.state
-            .preferences(UserId::new(user_id), GuildId::new(guild_id))
+            .preferences(UserId(user_id), GuildId(guild_id))
             .await
             .map(|preferences| preferences.enabled(ReminderKind::Pet))
     }
 
-    pub async fn schedule_wheel(
+    /// Rebuild one reminder after the cooldown it waits on was stored. It is
+    /// dropped if nothing is cooling down or the player has it switched off.
+    pub async fn rearm(
         &self,
         user_id: i64,
         guild_id: i64,
-        ready_at: i64,
-    ) -> Result<(), String> {
-        self.schedule_cooldown(ReminderKind::Wheel, user_id, guild_id, ready_at)
-            .await
-    }
-
-    pub async fn schedule_trivia(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-        ready_at: i64,
-    ) -> Result<(), String> {
-        self.schedule_cooldown(ReminderKind::Trivia, user_id, guild_id, ready_at)
-            .await
-    }
-
-    async fn schedule_cooldown(
-        &self,
         kind: ReminderKind,
-        user_id: i64,
-        guild_id: i64,
-        ready_at: i64,
     ) -> Result<(), String> {
-        let hooks = self.clone();
-        tokio::task::spawn_blocking(move || {
-            hooks.schedule_cooldown_blocking(kind, user_id, guild_id, ready_at)
-        })
-        .await
-        .map_err(|error| format!("reminder schedule task failed: {error}"))?
-    }
-
-    /// Blocking: takes the service and timer locks, so it must be called from
-    /// a blocking context, never from a Tokio async worker.
-    fn schedule_cooldown_blocking(
-        &self,
-        kind: ReminderKind,
-        user_id: i64,
-        guild_id: i64,
-        ready_at: i64,
-    ) -> Result<(), String> {
-        let user_id = UserId::new(user_id);
-        let guild_id = GuildId::new(guild_id);
-        let key = ReminderTaskKey::new(user_id, guild_id, kind);
-        {
-            // The named guard has to die before the sync re-locks: the
-            // service mutex is not reentrant.
-            let mut service = self.state.lock_service()?;
-            match kind {
-                ReminderKind::Wheel => {
-                    service.schedule_wheel_reminder(user_id, Some(guild_id), ready_at, None)
-                }
-                ReminderKind::Trivia => {
-                    service.schedule_trivia_reminder(user_id, Some(guild_id), ready_at, None)
-                }
-                _ => unreachable!("typed cooldown hook has a closed kind"),
-            }
-            .map_err(|error| error.to_string())?;
-        }
-        self.state.sync_task_blocking(key)
-    }
-
-    pub async fn reconcile_dig(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-        reference_now: Option<i64>,
-    ) -> Result<(), String> {
-        let user_id = UserId::new(user_id);
-        let guild_id = GuildId::new(guild_id);
-        let state = Arc::clone(&self.state);
-        let key = ReminderTaskKey::new(user_id, guild_id, ReminderKind::Dig);
-        tokio::task::spawn_blocking(move || {
-            state
-                .lock_service()?
-                .reconcile_dig_reminder(user_id, Some(guild_id), reference_now, None)
-                .map_err(|error| error.to_string())?;
-            state.sync_task_blocking(key)
-        })
-        .await
-        .map_err(|error| format!("dig reminder reconcile task failed: {error}"))?
-    }
-
-    /// Blocking: takes the service and timer locks, so it must be called from
-    /// a blocking context, never from a Tokio async worker.
-    pub fn cancel_dig(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        let key = ReminderTaskKey::new(
-            UserId::new(user_id),
-            GuildId::new(guild_id),
-            ReminderKind::Dig,
-        );
         self.state
-            .lock_service()?
-            .cancel_dig_reminder(key.user_id, Some(key.guild_id));
-        self.state.sync_task_blocking(key)
-    }
-
-    pub async fn rearm_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        self.state
-            .arm(
-                UserId::new(user_id),
-                GuildId::new(guild_id),
-                ReminderKind::Pet,
-            )
+            .rearm(ReminderTaskKey::new(
+                UserId(user_id),
+                GuildId(guild_id),
+                kind,
+            ))
             .await
     }
 
-    /// Blocking: takes the service and timer locks. Async callers go through
-    /// [`Self::cancel_pet_async`].
-    pub fn cancel_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        let key = ReminderTaskKey::new(
-            UserId::new(user_id),
-            GuildId::new(guild_id),
-            ReminderKind::Pet,
-        );
-        self.state
-            .lock_service()?
-            .cancel_pet_reminder(key.user_id, Some(key.guild_id));
-        self.state.sync_task_blocking(key)
-    }
-
-    /// Cancel the durable pet reminder and its in-memory timer off Tokio's
-    /// async worker threads.
-    pub async fn cancel_pet_async(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        let hooks = self.clone();
-        tokio::task::spawn_blocking(move || hooks.cancel_pet(user_id, guild_id))
-            .await
-            .map_err(|error| format!("pet reminder cancellation task failed: {error}"))?
-    }
-
+    /// Tell everyone who asked for it that a match is open for betting.
     pub async fn notify_betting(
         &self,
         guild_id: i64,
         bet_lock_until: i64,
-        pending_match_id: Option<i64>,
-        lobby_kind: Option<LobbyKind>,
-    ) -> Result<ReminderDeliveryReport, String> {
+        pending_match_id: i64,
+        lobby: LobbyKind,
+    ) -> Result<(), String> {
         let state = Arc::clone(&self.state);
         let _delivery = self.state.delivery_gate.read().await;
-        let delivery = tokio::task::spawn_blocking(move || {
+        let delivery = blocking("betting reminder", move || {
             state
                 .lock_service()?
-                .prepare_betting_delivery(
-                    Some(GuildId::new(guild_id)),
-                    bet_lock_until,
+                .betting_delivery(
+                    GuildId(guild_id),
+                    lobby,
                     pending_match_id,
-                    lobby_kind,
+                    bet_lock_until,
+                    unix_now(),
                 )
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("betting reminder task failed: {error}"))??;
-        Ok(match delivery {
-            Some(delivery) => self.state.send_delivery(delivery).await,
-            None => ReminderDeliveryReport::default(),
-        })
+        .await?;
+        for user_id in delivery.recipients {
+            self.state
+                .send_reminder(user_id, ReminderKind::Betting, delivery.message.clone())
+                .await;
+        }
+        Ok(())
     }
 }
 
-/// Wheel settlement schedules the wheel-ready DM from its blocking worker,
-/// after the spin's cooldown is recorded.
 impl cama_app::wheel_settlement::WheelReminderPort for ReminderHooks {
-    fn schedule_wheel(&self, user_id: i64, guild_id: i64, ready_at: i64) -> Result<(), String> {
-        self.schedule_cooldown_blocking(ReminderKind::Wheel, user_id, guild_id, ready_at)
+    fn rearm_wheel(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
+        self.state.rearm_blocking(ReminderTaskKey::new(
+            UserId(user_id),
+            GuildId(guild_id),
+            ReminderKind::Wheel,
+        ))
     }
 }
 
@@ -796,7 +576,7 @@ fn signed_ids(user_id: u64, guild_id: Option<u64>) -> Result<(UserId, GuildId), 
         .map(|guild_id| crate::ids::signed_id(guild_id, "guild"))
         .transpose()?
         .unwrap_or_default();
-    Ok((UserId::new(user_id), GuildId::new(guild_id)))
+    Ok((UserId(user_id), GuildId(guild_id)))
 }
 
 fn component_kind(custom_id: &str) -> Result<ReminderKind, String> {

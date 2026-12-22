@@ -1,13 +1,24 @@
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
 
+impl BankruptcyRepository {
+    fn balance(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<Option<i64>, BankruptcyRepositoryError> {
+        let connection = self.connection()?;
+        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
+            .map_err(Into::into)
+    }
+}
+
 const GUILD: i64 = 12_345;
-const OTHER_GUILD: i64 = 54_321;
 
 struct Fixture {
     database: NamedTempFile,
@@ -312,55 +323,6 @@ fn test_concurrent_declarations_do_not_double_bump() {
 }
 
 #[test]
-fn test_penalty_wins_decrement() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .upsert_state(1_001, Some(GUILD), 1_700_000_000, 5)
-        .unwrap();
-
-    for expected in [4, 3, 2] {
-        assert_eq!(
-            fixture
-                .repository
-                .decrement_penalty_games(1_001, Some(GUILD))
-                .unwrap(),
-            expected
-        );
-    }
-}
-
-#[test]
-fn test_penalty_expires_after_wins() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .upsert_state(1_001, Some(GUILD), 1_700_000_000, 5)
-        .unwrap();
-
-    for _ in 0..5 {
-        fixture
-            .repository
-            .decrement_penalty_games(1_001, Some(GUILD))
-            .unwrap();
-    }
-    assert_eq!(
-        fixture
-            .repository
-            .get_penalty_games(1_001, Some(GUILD))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .decrement_penalty_games(1_001, Some(GUILD))
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
 fn test_first_bankruptcy_sets_count_to_one() {
     let fixture = Fixture::new();
     fixture.add_player(1_001, GUILD, -200);
@@ -454,49 +416,4 @@ fn test_get_bulk_states_repo_returns_only_existing() {
     assert_eq!(states.len(), 1);
     assert!(states.contains_key(&1_001));
     assert!(!states.contains_key(&1_002));
-}
-
-#[test]
-fn test_bulk_decrement_preserves_duplicates_and_guild() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .upsert_state(1_201, Some(GUILD), 1_700_000_000, 3)
-        .unwrap();
-    fixture
-        .repository
-        .upsert_state(1_202, Some(GUILD), 1_700_000_000, 1)
-        .unwrap();
-    fixture
-        .repository
-        .upsert_state(1_201, Some(OTHER_GUILD), 1_700_000_000, 4)
-        .unwrap();
-
-    let remaining = fixture
-        .repository
-        .decrement_penalty_games_bulk(&[1_201, 1_202, 1_201, 1_299], Some(GUILD))
-        .unwrap();
-    assert_eq!(
-        remaining,
-        BTreeMap::from([(1_201, 1), (1_202, 0), (1_299, 0)])
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .get_penalty_games(1_201, Some(OTHER_GUILD))
-            .unwrap(),
-        4
-    );
-
-    let missing: Option<i64> = fixture
-        .connection()
-        .query_row(
-            "SELECT penalty_games_remaining FROM bankruptcy_state
-              WHERE discord_id = 1299 AND guild_id = ?1",
-            [GUILD],
-            |row| row.get(0),
-        )
-        .optional()
-        .unwrap();
-    assert_eq!(missing, None);
 }

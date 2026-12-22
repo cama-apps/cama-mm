@@ -282,20 +282,6 @@ pub struct SoloTrainingOutcome {
     pub stat_gain: Option<String>,
 }
 
-impl AnchorGuard {
-    #[must_use]
-    pub const fn new(expected_last_fed_at: i64, expected_hunger: i64) -> Self {
-        Self {
-            expected_last_fed_at,
-            expected_hunger,
-            expected_dig_work_units: None,
-            expected_dig_work_at: None,
-            new_dig_work_units: None,
-            new_dig_work_at: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedPetRequest<'a> {
     pub pet_id: i64,
@@ -1940,20 +1926,6 @@ impl PetRepository {
             .is_some())
     }
 
-    pub fn get_nonprofit_balance(&self, guild_id: Option<i64>) -> Result<i64, PetRepositoryError> {
-        let connection = self.connection()?;
-        let balance = connection
-            .query_row(
-                "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
-                [Self::normalize_guild_id(guild_id)],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten()
-            .unwrap_or(0);
-        Ok(balance)
-    }
-
     /// Coins the weekly care refund can draw on: the reserve locked in an
     /// active disburse vote or the available reserve budget, whichever is
     /// greater.
@@ -2607,6 +2579,35 @@ mod tests {
     const WEEK: &str = "2026-W30";
     const TODAY: &str = "2026-07-26";
     const TEST_GUILD_ID: i64 = 987_654_321;
+
+    impl AnchorGuard {
+        const fn new(expected_last_fed_at: i64, expected_hunger: i64) -> Self {
+            Self {
+                expected_last_fed_at,
+                expected_hunger,
+                expected_dig_work_units: None,
+                expected_dig_work_at: None,
+                new_dig_work_units: None,
+                new_dig_work_at: None,
+            }
+        }
+    }
+
+    impl PetRepository {
+        fn get_nonprofit_balance(&self, guild_id: Option<i64>) -> Result<i64, PetRepositoryError> {
+            let connection = self.connection()?;
+            let balance = connection
+                .query_row(
+                    "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
+                    [Self::normalize_guild_id(guild_id)],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or(0);
+            Ok(balance)
+        }
+    }
 
     static FIXTURE_DATABASE_TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -5097,6 +5098,14 @@ mod tests {
                     .species_raised(100, Some(TEST_GUILD_ID), second.hatched_at)
                     .unwrap(),
                 ["common_cama", "moon_cama"]
+            );
+            assert_eq!(
+                fixture
+                    .repository
+                    .species_raised(100, Some(TEST_GUILD_ID), second.hatched_at - 1)
+                    .unwrap(),
+                ["common_cama"],
+                "an egg is not raised until it hatches"
             );
             assert_eq!(
                 fixture

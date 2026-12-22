@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use cama_app::vanity_tax_service::VanityEligibility;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -54,9 +54,7 @@ impl GuildMemberPageSource for MockMemberHttp {
     }
 }
 
-fn persistent_service(
-    database_path: &Path,
-) -> Arc<cama_app::service_container::PersistentVanityTaxService> {
+fn persistent_service(database_path: &Path) -> Arc<VanityTaxService> {
     let connection = Connection::open(database_path).expect("open vanity fixture");
     connection
         .execute_batch(
@@ -70,14 +68,10 @@ fn persistent_service(
         )
         .expect("create vanity fixture schema");
     drop(connection);
-    let mut container = ServiceContainer::new(database_path, ServiceContainerOptions::default());
-    container.initialize();
-    Arc::clone(
-        &container
-            .components()
-            .expect("initialized components")
-            .vanity_tax_service,
-    )
+    Arc::new(VanityTaxService::new(
+        database_path,
+        DEFAULT_VANITY_TAX_RATE,
+    ))
 }
 
 #[tokio::test]

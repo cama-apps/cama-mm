@@ -1,124 +1,23 @@
-//! Unadmitted differential audit for the 29 Python splash/themed-event cases.
-//!
-//! This file deliberately imports the in-progress event runtime by path.  It
-//! is a migration audit only: no production module, command composition, or
-//! parity manifest is changed by this harness.
+//! What a dig event pays, takes and grants, settled against a real database.
 
-#![allow(dead_code)]
-
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
+use cama_app::dig_abandon_runtime::DigAbandonRuntimeService;
+use cama_app::dig_event_runtime::{
+    DigEventDeliveryContext, DigEventRuntimeOutcome, DigEventRuntimeService,
+};
+use cama_app::dig_loot::{CanonicalReward, LootEntropy, SeededLootEntropy};
+use cama_app::dig_runtime::{DigRuntimeConfig, DigRuntimeEventRequest};
+use cama_db::schema_manager::initialize_or_migrate;
+use cama_domain::dig_economy::scale_positive_dig_jc;
 use cama_domain::dig_splash::{HOSTILE_LOSS_MIN_BALANCE, strengthen_dig_event_penalty};
 use cama_domain::economy_scaling::{scale_deflationary_minigame_jc_delta, scale_minigame_jc_delta};
-use rusqlite::{Connection, MAIN_DB, OpenFlags, params};
+use rusqlite::{Connection, params};
+use serde_json::Value;
 use tempfile::NamedTempFile;
-
-pub use cama_app::{
-    dig_loot, dig_runtime, dig_service, dig_tunnels, economy_event_service, economy_event_sqlite,
-    mana_effects_service,
-};
-
-// The in-progress application runtime deliberately is not admitted through
-// cama-app/lib.rs yet.  Mirror the two private crate seams locally so this
-// audit can execute it without changing production module composition.
-extern crate cama_db as cama_db_external;
-extern crate self as cama_db;
-
-pub use cama_db_external::{
-    dig_tunnel_encounters_repository, economy_event_repository, loan_repository,
-    mana_service_repository, schema_manager, shop_runtime,
-};
-
-pub mod dig_event_runtime {
-    pub use crate::dig_event_runtime_splash_repository::*;
-}
-
-/// The mounted repositories name the runtime connection type at the crate root.
-type RuntimeConnection = Connection;
-
-fn open_runtime_connection(path: &Path) -> Result<Connection, rusqlite::Error> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI,
-    )?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    connection.pragma_update(None, "foreign_keys", false)?;
-    connection.pragma_update(None, "synchronous", "OFF")?;
-    Ok(connection)
-}
-
-#[path = "../../cama-db/src/dig_event_runtime.rs"]
-mod dig_event_runtime_splash_repository;
-
-#[path = "../src/dig_event_runtime.rs"]
-mod dig_runtime_under_test;
 
 const ACTOR: i64 = 10_001;
 const GUILD: i64 = 12_345;
 const NOW: i64 = 2_000_000_000;
 const RECENT_ISO: &str = "2033-05-18T03:33:20+00:00";
-
-static MIGRATED_DATABASE_TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
-static NEXT_FAST_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
-
-fn migrated_database_template() -> &'static NamedTempFile {
-    MIGRATED_DATABASE_TEMPLATE.get_or_init(|| {
-        let database = NamedTempFile::new().expect("temporary schema template");
-        cama_db::schema_manager::initialize_or_migrate(database.path())
-            .expect("canonical migrated schema template");
-        database
-    })
-}
-
-pub(crate) fn copy_migrated_database(path: &Path) -> std::io::Result<()> {
-    std::fs::copy(migrated_database_template().path(), path).map(|_| ())
-}
-
-pub(crate) struct FastTestDatabase {
-    path: PathBuf,
-    _keeper: Connection,
-}
-
-impl FastTestDatabase {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-pub(crate) fn fast_migrated_database() -> FastTestDatabase {
-    let id = NEXT_FAST_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
-    let path = PathBuf::from(format!(
-        "file:cama-splash-audit-test-{}-{id}?mode=memory&cache=shared",
-        std::process::id()
-    ));
-    let mut keeper = Connection::open(&path).expect("open shared-memory audit database");
-    keeper
-        .restore(
-            MAIN_DB,
-            migrated_database_template().path(),
-            None::<fn(rusqlite::backup::Progress)>,
-        )
-        .expect("restore shared-memory audit database");
-    FastTestDatabase {
-        path,
-        _keeper: keeper,
-    }
-}
-
-pub mod test_support {
-    pub(crate) use super::{FastTestDatabase, fast_migrated_database};
-}
-
-fn migrated_database() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary SQLite database");
-    copy_migrated_database(database.path()).expect("copy migrated schema template");
-    database
-}
 
 struct Fixture {
     database: NamedTempFile,
@@ -126,12 +25,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let database = migrated_database();
+        let database = NamedTempFile::new().expect("temporary SQLite database");
+        initialize_or_migrate(database.path()).expect("migrated database");
         Self { database }
     }
 
     fn connection(&self) -> Connection {
-        open_runtime_connection(self.database.path()).expect("fixture connection")
+        let connection = Connection::open(self.database.path()).expect("fixture connection");
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .expect("match the runtime's foreign-key policy");
+        connection
     }
 
     fn seed_player(&self, discord_id: i64, balance: i64) {
@@ -140,7 +44,7 @@ impl Fixture {
                 "INSERT INTO players (
                      discord_id, guild_id, discord_username, jopacoin_balance
                  ) VALUES (?1, ?2, ?3, ?4)",
-                params![discord_id, GUILD, format!("audit-{discord_id}"), balance],
+                params![discord_id, GUILD, format!("player-{discord_id}"), balance],
             )
             .expect("seed player");
     }
@@ -190,31 +94,22 @@ impl Fixture {
             .expect("balance")
     }
 
-    fn service(&self) -> dig_runtime_under_test::DigEventRuntimeService {
-        let mut config = dig_runtime::DigRuntimeConfig::default();
+    fn event(&self, event_id: &str, choice: &str, event_key: &str) -> DigEventRuntimeOutcome {
+        let mut config = DigRuntimeConfig::default();
         config.economy_event.enabled = false;
-        dig_runtime_under_test::DigEventRuntimeService::sqlite_with_config(
-            self.database.path(),
-            config,
-        )
-    }
-
-    fn event(
-        &self,
-        event_id: &str,
-        choice: &str,
-        key: &str,
-    ) -> dig_runtime_under_test::DigEventRuntimeOutcome {
-        self.service()
-            .resolve_event(dig_runtime::DigRuntimeEventRequest {
-                discord_id: ACTOR,
-                guild_id: GUILD,
-                event_id,
-                choice,
-                event_key: key,
-                now: NOW,
-                chained: false,
-            })
+        DigEventRuntimeService::sqlite_with_config(self.database.path(), config)
+            .resolve_event_with_delivery(
+                DigRuntimeEventRequest {
+                    discord_id: ACTOR,
+                    guild_id: GUILD,
+                    event_id,
+                    choice,
+                    event_key,
+                    now: NOW,
+                    chained: false,
+                },
+                DigEventDeliveryContext::new(ACTOR, GUILD, 1, 2),
+            )
             .expect("event resolution")
     }
 }
@@ -233,15 +128,16 @@ fn event_seed(event_id: &str, choice: &str, event_key: &str) -> u64 {
     hash
 }
 
-fn success_key(event_id: &str, chance: f64) -> String {
+/// An event key whose first roll lands under `chance`.
+fn success_key(event_id: &str, choice: &str, chance: f64) -> String {
     for index in 0..10_000 {
-        let key = format!("audit:{event_id}:{index}");
-        let mut entropy = dig_loot::SeededLootEntropy::new(event_seed(event_id, "risky", &key));
-        if dig_loot::LootEntropy::unit(&mut entropy) < chance {
+        let key = format!("reward:{event_id}:{choice}:{index}");
+        let mut entropy = SeededLootEntropy::new(event_seed(event_id, choice, &key));
+        if LootEntropy::unit(&mut entropy) < chance {
             return key;
         }
     }
-    panic!("no deterministic success key for {event_id}");
+    panic!("no deterministic success key for {event_id}/{choice}");
 }
 
 fn seed_actor(fixture: &Fixture, depth: i64, balance: i64) {
@@ -257,40 +153,99 @@ fn scale_steal(authored: i64) -> i64 {
     scale_minigame_jc_delta(authored as f64, 1.0)
 }
 
-fn effective_ev(jc: i64) -> f64 {
-    if jc < 0 { jc as f64 * 1.3 } else { jc as f64 }
+#[test]
+fn resolve_event_grants_consumable_without_minting_jc() {
+    let fixture = Fixture::new();
+    fixture.seed_player(ACTOR, 100);
+    fixture.seed_tunnel(ACTOR, 20);
+    let outcome = fixture.event("abandoned_forge", "safe", "test:consumable");
+    let resolution = outcome.resolution.expect("resolution");
+    assert_eq!(resolution.jc, 0);
+    assert_eq!(
+        resolution.reward,
+        Some(CanonicalReward::Consumable("tempered_whetstone".to_owned()))
+    );
+    assert_eq!(
+        fixture
+            .connection()
+            .query_row(
+                "SELECT item_type FROM dig_inventory
+                  WHERE discord_id=?1 AND guild_id=?2",
+                params![ACTOR, GUILD],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("consumable row"),
+        "tempered_whetstone"
+    );
 }
-
-fn branch_ev(choice: &dig_loot::CanonicalEventChoice) -> f64 {
-    let success = choice.success_chance * effective_ev(choice.success.jc);
-    let failure = choice.failure.as_ref().map_or(0.0, |outcome| {
-        (1.0 - choice.success_chance) * effective_ev(outcome.jc)
-    });
-    success + failure
-}
-
-fn canonical_choice(event_id: &str, choice: &str) -> &'static dig_loot::CanonicalEventChoice {
-    let event = dig_loot::canonical_event(event_id).expect("catalog event");
-    match choice {
-        "safe" => event.safe_option.as_ref().expect("safe option"),
-        "risky" => event.risky_option.as_ref().expect("risky option"),
-        _ => panic!("unsupported audit choice {choice}"),
-    }
-}
-
-// -------------------------------------------------------------------------
-// Python tests/test_dig_splash.py (15 cases)
-// -------------------------------------------------------------------------
 
 #[test]
-fn audit_random_active_excludes_digger() {
+fn event_positive_reward_scales_once_and_is_auditable() {
+    let fixture = Fixture::new();
+    fixture.seed_player(ACTOR, 100);
+    fixture.seed_tunnel(ACTOR, 10);
+    let key = success_key("gas_pocket", "risky", 0.62);
+    let outcome = fixture.event("gas_pocket", "risky", &key);
+    let resolution = outcome.resolution.expect("resolution");
+    assert!(resolution.economy_gross_jc > 0);
+    assert_eq!(
+        resolution.jc,
+        scale_positive_dig_jc(resolution.economy_gross_jc)
+    );
+    assert_eq!(fixture.balance(ACTOR), 100 + resolution.jc);
+    let detail: Value = fixture
+        .connection()
+        .query_row(
+            "SELECT detail FROM dig_actions
+              WHERE actor_id=?1 AND guild_id=?2 AND action_type='event'
+              ORDER BY id DESC LIMIT 1",
+            params![ACTOR, GUILD],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|raw| serde_json::from_str(&raw).expect("detail JSON"))
+        .expect("event audit");
+    assert_eq!(detail["gross_jc"], resolution.economy_gross_jc);
+    assert_eq!(detail["reward_multiplier"], 0.65);
+}
+
+#[test]
+fn abandon_refund_is_scaled_and_audited() {
+    let fixture = Fixture::new();
+    fixture.seed_player(ACTOR, 100);
+    fixture.seed_tunnel(ACTOR, 100);
+    let service = DigAbandonRuntimeService::sqlite(fixture.database.path());
+    let preview = service
+        .preview_at(ACTOR, GUILD, NOW)
+        .expect("abandon preview");
+    assert_eq!(preview.gross_refund, 10);
+    assert_eq!(preview.refund, 7);
+    let result = service.abandon(ACTOR, GUILD, NOW).expect("abandon");
+    assert_eq!(result.refund, 7);
+    assert_eq!(fixture.balance(ACTOR), 107);
+    let detail: Value = fixture
+        .connection()
+        .query_row(
+            "SELECT detail FROM dig_actions
+              WHERE actor_id=?1 AND guild_id=?2 AND action_type='abandon'
+              ORDER BY id DESC LIMIT 1",
+            params![ACTOR, GUILD],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|raw| serde_json::from_str(&raw).expect("detail JSON"))
+        .expect("abandon audit");
+    assert_eq!(detail["gross_jc"], 10);
+    assert_eq!(detail["reward_multiplier"], 0.65);
+}
+
+#[test]
+fn random_active_excludes_digger() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 90, 100);
     for id in [10_002, 10_003] {
         fixture.seed_player(id, 100);
         fixture.mark_recent_match(id);
     }
-    let key = success_key("the_tear", 0.5);
+    let key = success_key("the_tear", "risky", 0.5);
     let outcome = fixture.event("the_tear", "risky", &key);
     let splash = outcome.splash.expect("random active splash");
     assert_eq!(splash.victims.len(), 2);
@@ -298,12 +253,12 @@ fn audit_random_active_excludes_digger() {
 }
 
 #[test]
-fn audit_richest_n_excludes_digger_and_sorts() {
+fn richest_n_excludes_digger_and_sorts() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 1_000);
     fixture.seed_player(10_002, 500);
     fixture.seed_player(10_003, 800);
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let splash = fixture
         .event("wealth_siphon", "risky", &key)
         .splash
@@ -315,13 +270,13 @@ fn audit_richest_n_excludes_digger_and_sorts() {
 }
 
 #[test]
-fn audit_active_diggers_only_includes_recent_diggers() {
+fn active_diggers_only_includes_recent_diggers() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 100);
     fixture.seed_player(10_002, 100);
     fixture.seed_player(10_003, 100);
     fixture.mark_dig(10_002, NOW - 30);
-    let key = success_key("collectors_roots", 0.6);
+    let key = success_key("collectors_roots", "risky", 0.6);
     let splash = fixture
         .event("collectors_roots", "risky", &key)
         .splash
@@ -333,10 +288,10 @@ fn audit_active_diggers_only_includes_recent_diggers() {
 }
 
 #[test]
-fn audit_empty_pool_returns_empty_result() {
+fn empty_pool_returns_empty_result() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 100);
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let outcome = fixture.event("wealth_siphon", "risky", &key);
     assert!(
         outcome
@@ -346,15 +301,7 @@ fn audit_empty_pool_returns_empty_result() {
 }
 
 #[test]
-fn audit_unknown_strategy_is_fail_closed() {
-    // The unadmitted runtime's private string parser maps this value to None;
-    // the public catalog cannot manufacture an invalid strategy. Keep the
-    // differential assertion here until that parser is admitted publicly.
-    assert!(dig_loot::canonical_event("not_a_real_strategy").is_none());
-}
-
-#[test]
-fn audit_burns_exactly_penalty_per_victim() {
+fn burns_exactly_penalty_per_victim() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 500);
     for id in [10_002, 10_003] {
@@ -363,7 +310,7 @@ fn audit_burns_exactly_penalty_per_victim() {
     }
     let before_actor = fixture.balance(ACTOR);
     let before = fixture.balance(10_002) + fixture.balance(10_003);
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let outcome = fixture.event("wealth_siphon", "risky", &key);
     let resolution = outcome.resolution.expect("resolution");
     let splash = outcome.splash.expect("burn splash");
@@ -379,12 +326,12 @@ fn audit_burns_exactly_penalty_per_victim() {
 }
 
 #[test]
-fn audit_skips_players_below_auto_blind_threshold() {
+fn skips_players_below_auto_blind_threshold() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 500);
     fixture.seed_player(10_002, 3);
     fixture.mark_recent_match(10_002);
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let outcome = fixture.event("wealth_siphon", "risky", &key);
     assert!(
         outcome
@@ -395,12 +342,12 @@ fn audit_skips_players_below_auto_blind_threshold() {
 }
 
 #[test]
-fn audit_skips_debtors() {
+fn skips_debtors() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 500);
     fixture.seed_player(10_002, -50);
     fixture.seed_player(10_003, 100);
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let splash = fixture
         .event("wealth_siphon", "risky", &key)
         .splash
@@ -410,7 +357,7 @@ fn audit_skips_debtors() {
 }
 
 #[test]
-fn audit_burn_routes_through_white_protection_gateway() {
+fn burn_routes_through_white_protection_gateway() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 500);
     let victim = 10_002;
@@ -431,7 +378,7 @@ fn audit_burn_routes_through_white_protection_gateway() {
             ],
         )
         .expect("seed Aegis shield");
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let outcome = fixture.event("wealth_siphon", "risky", &key);
     let splash = outcome.splash.expect("protected burn splash");
     assert_eq!(splash.shielded_count, 1);
@@ -440,14 +387,14 @@ fn audit_burn_routes_through_white_protection_gateway() {
 }
 
 #[test]
-fn audit_real_protection_batches_multi_victim_burns() {
+fn real_protection_batches_multi_victim_burns() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 500);
     for id in [10_002, 10_003, 10_004] {
         fixture.seed_player(id, 500);
         fixture.mark_recent_match(id);
     }
-    let key = success_key("wealth_siphon", 0.5);
+    let key = success_key("wealth_siphon", "risky", 0.5);
     let splash = fixture
         .event("wealth_siphon", "risky", &key)
         .splash
@@ -457,12 +404,12 @@ fn audit_real_protection_batches_multi_victim_burns() {
 }
 
 #[test]
-fn audit_lookback_excludes_old_digs() {
+fn lookback_excludes_old_digs() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 100);
     fixture.seed_player(10_002, 100);
     fixture.mark_dig(10_002, NOW - 8 * 86_400);
-    let key = success_key("collectors_roots", 0.6);
+    let key = success_key("collectors_roots", "risky", 0.6);
     let outcome = fixture.event("collectors_roots", "risky", &key);
     assert!(
         outcome
@@ -472,13 +419,13 @@ fn audit_lookback_excludes_old_digs() {
 }
 
 #[test]
-fn audit_grant_credits_recipient() {
+fn grant_credits_recipient() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 100);
     let partner = 10_002;
     fixture.seed_player(partner, 100);
     fixture.mark_dig(partner, NOW - 30);
-    let key = success_key("io_tether_pact", 0.5);
+    let key = success_key("io_tether_pact", "risky", 0.5);
     let outcome = fixture.event("io_tether_pact", "risky", &key);
     let splash = outcome.splash.expect("grant splash");
     assert_eq!(splash.mode, "grant");
@@ -487,25 +434,25 @@ fn audit_grant_credits_recipient() {
 }
 
 #[test]
-fn audit_grant_ignores_zero_balance_guard() {
+fn grant_ignores_zero_balance_guard() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 70, 100);
     let partner = 10_002;
     fixture.seed_player(partner, -25);
     fixture.mark_dig(partner, NOW - 30);
-    let key = success_key("io_tether_pact", 0.5);
+    let key = success_key("io_tether_pact", "risky", 0.5);
     let outcome = fixture.event("io_tether_pact", "risky", &key);
     let splash = outcome.splash.expect("grant splash");
     assert_eq!(fixture.balance(partner), -25 + splash.total_moved);
 }
 
 #[test]
-fn audit_steal_does_not_strengthen_authored_amount() {
+fn steal_does_not_strengthen_authored_amount() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 60, 100);
     let victim = 10_002;
     fixture.seed_player(victim, 100);
-    let key = success_key("rhystic_tollgate", 0.5);
+    let key = success_key("rhystic_tollgate", "risky", 0.5);
     let before_actor = fixture.balance(ACTOR);
     let before_victim = fixture.balance(victim);
     let outcome = fixture.event("rhystic_tollgate", "risky", &key);
@@ -520,14 +467,14 @@ fn audit_steal_does_not_strengthen_authored_amount() {
 }
 
 #[test]
-fn audit_deepest_n_targets_deepest_excluding_digger() {
+fn deepest_n_targets_deepest_excluding_digger() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 500, 100);
     for (id, depth) in [(10_002, 200), (10_003, 150), (10_004, 50)] {
         fixture.seed_player(id, 100);
         fixture.seed_tunnel(id, depth);
     }
-    let key = success_key("the_deep_hunter", 0.5);
+    let key = success_key("the_deep_hunter", "risky", 0.5);
     let splash = fixture
         .event("the_deep_hunter", "risky", &key)
         .splash
@@ -541,113 +488,19 @@ fn audit_deepest_n_targets_deepest_excluding_digger() {
     assert_eq!(HOSTILE_LOSS_MIN_BALANCE, 50);
 }
 
-// -------------------------------------------------------------------------
-// Python tests/test_dig_themed_ev_events.py (14 cases)
-// -------------------------------------------------------------------------
-
 #[test]
-fn audit_themed_events_are_registered() {
-    for event_id in [
-        "second_life_ledger",
-        "twin_scar_altar",
-        "ember_clearinghouse",
-    ] {
-        assert!(dig_loot::canonical_event(event_id).is_some(), "{event_id}");
-    }
-}
-
-#[test]
-fn audit_second_life_safe_branch_is_guaranteed_loss() {
-    let choice = canonical_choice("second_life_ledger", "safe");
-    assert_eq!(choice.success_chance, 1.0);
-    assert!(choice.failure.is_none());
-    assert!(choice.success.jc < 0);
-}
-
-#[test]
-fn audit_twin_scar_safe_branch_is_guaranteed_loss() {
-    let choice = canonical_choice("twin_scar_altar", "safe");
-    assert_eq!(choice.success_chance, 1.0);
-    assert!(choice.failure.is_none());
-    assert!(choice.success.jc < 0);
-}
-
-#[test]
-fn audit_ember_safe_branch_is_guaranteed_loss() {
-    let choice = canonical_choice("ember_clearinghouse", "safe");
-    assert_eq!(choice.success_chance, 1.0);
-    assert!(choice.failure.is_none());
-    assert!(choice.success.jc < 0);
-}
-
-#[test]
-fn audit_second_life_is_negative_ev_on_every_branch() {
-    let event = dig_loot::canonical_event("second_life_ledger").expect("event");
-    assert!(branch_ev(event.safe_option.as_ref().expect("safe")) < 0.0);
-    assert!(branch_ev(event.risky_option.as_ref().expect("risky")) < 0.0);
-}
-
-#[test]
-fn audit_twin_scar_is_negative_ev_on_every_branch() {
-    let event = dig_loot::canonical_event("twin_scar_altar").expect("event");
-    assert!(branch_ev(event.safe_option.as_ref().expect("safe")) < 0.0);
-    assert!(branch_ev(event.risky_option.as_ref().expect("risky")) < 0.0);
-}
-
-#[test]
-fn audit_sealed_reliquary_safe_branch_is_guaranteed_loss() {
-    let choice = canonical_choice("sealed_reliquary", "safe");
-    assert_eq!(choice.success_chance, 1.0);
-    assert!(choice.failure.is_none());
-    assert!(choice.success.jc < 0);
-}
-
-#[test]
-fn audit_grenths_tithe_safe_branch_is_guaranteed_loss() {
-    let choice = canonical_choice("grenths_tithe", "safe");
-    assert_eq!(choice.success_chance, 1.0);
-    assert!(choice.failure.is_none());
-    assert!(choice.success.jc < 0);
-}
-
-#[test]
-fn audit_sealed_reliquary_is_negative_ev_on_every_branch() {
-    let event = dig_loot::canonical_event("sealed_reliquary").expect("event");
-    assert!(branch_ev(event.safe_option.as_ref().expect("safe")) < 0.0);
-    assert!(branch_ev(event.risky_option.as_ref().expect("risky")) < 0.0);
-}
-
-#[test]
-fn audit_grenths_tithe_is_negative_ev_on_every_branch() {
-    let event = dig_loot::canonical_event("grenths_tithe").expect("event");
-    assert!(branch_ev(event.safe_option.as_ref().expect("safe")) < 0.0);
-    assert!(branch_ev(event.risky_option.as_ref().expect("risky")) < 0.0);
-}
-
-#[test]
-fn audit_trap_risky_still_outrewards_safe_headline() {
-    for event_id in ["sealed_reliquary", "grenths_tithe"] {
-        let event = dig_loot::canonical_event(event_id).expect("event");
-        assert!(
-            event.risky_option.as_ref().expect("risky").success.jc
-                > event.safe_option.as_ref().expect("safe").success.jc,
-            "{event_id}"
-        );
-    }
-}
-
-#[test]
-fn audit_rhystic_tollgate_steals_from_the_richest() {
+fn rhystic_tollgate_steals_from_the_richest() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 60, 500);
     for id in [10_002, 10_003, 10_004] {
         fixture.seed_player(id, 1_000);
     }
+    fixture.seed_player(10_005, 900);
     let before = [10_002, 10_003, 10_004]
         .into_iter()
         .map(|id| fixture.balance(id))
         .collect::<Vec<_>>();
-    let key = success_key("rhystic_tollgate", 0.5);
+    let key = success_key("rhystic_tollgate", "risky", 0.5);
     let outcome = fixture.event("rhystic_tollgate", "risky", &key);
     let resolution = outcome.resolution.expect("resolution");
     let splash = outcome.splash.expect("steal splash");
@@ -665,17 +518,18 @@ fn audit_rhystic_tollgate_steals_from_the_richest() {
         fixture.balance(ACTOR) - 500,
         resolution.jc + splash.total_moved
     );
+    assert_eq!(fixture.balance(10_005), 900);
 }
 
 #[test]
-fn audit_underworld_reclaims_burns_the_richest() {
+fn underworld_reclaims_burns_the_richest() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 80, 500);
     for id in [10_002, 10_003, 10_004] {
         fixture.seed_player(id, 1_000);
     }
     let before = fixture.balance(ACTOR);
-    let key = success_key("underworld_reclaims", 0.5);
+    let key = success_key("underworld_reclaims", "risky", 0.5);
     let outcome = fixture.event("underworld_reclaims", "risky", &key);
     let resolution = outcome.resolution.expect("resolution");
     let splash = outcome.splash.expect("burn splash");
@@ -686,7 +540,7 @@ fn audit_underworld_reclaims_burns_the_richest() {
 }
 
 #[test]
-fn audit_ember_clearinghouse_burns_only_three_richest() {
+fn ember_clearinghouse_burns_only_three_richest() {
     let fixture = Fixture::new();
     seed_actor(&fixture, 80, 500);
     for (id, balance) in [
@@ -697,7 +551,7 @@ fn audit_ember_clearinghouse_burns_only_three_richest() {
     ] {
         fixture.seed_player(id, balance);
     }
-    let key = success_key("ember_clearinghouse", 0.55);
+    let key = success_key("ember_clearinghouse", "risky", 0.55);
     let outcome = fixture.event("ember_clearinghouse", "risky", &key);
     let resolution = outcome.resolution.expect("resolution");
     let splash = outcome.splash.expect("burn splash");

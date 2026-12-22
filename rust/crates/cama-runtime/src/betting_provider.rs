@@ -7,25 +7,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::ai_services::{FlavorEvent, Value as FlavorValue};
-use cama_app::dig_neon::{BigWinFlavor, BigWinSource};
 use cama_app::dota_bet_seed::{BetTotals, bets_overview, betting_seed_without_lobby_bonus};
 use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::flavor_lines::roast_line;
 use cama_app::jopat_post_match::{JopatPostMatchContext, NumericFact};
-use cama_app::loan::{LoanPolicy, LoanService};
-use cama_app::neon_degen::{EventKey, NeonDegenService, NeonEventPort, NeonResult, StoreError};
+use cama_app::loan::{LoanTerms, issue_loan};
+use cama_app::neon_bigwin_media::{BigWinFlavor, BigWinSource};
+use cama_app::neon_degen::{NeonDegenService, NeonResult};
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_app::wheel::{WheelKind, WheelMechanic, WheelValue, wheel_spin_is_available};
-pub(crate) use cama_app::wheel_settlement::active_mana_effects;
 use cama_app::wheel_settlement::{
     NoWheelReminders, PendingWheelPlan, PendingWheelRequest, SettledWheelSpin, WheelAttemptMemo,
-    WheelInteractionKind, WheelOption, WheelPlayerNameSource, WheelReminderPort,
-    WheelSettlementConfig, WheelSpinOutcome, WheelSpinRequest, apply_hostile_wheel_loss,
-    pin_wheel_selection, record_betting_pet_activity, spin_wheel, wheel_cooldown_message,
+    WheelInteractionKind, WheelOption, WheelOutcomeSummary, WheelPlayerNameSource,
+    WheelReminderPort, WheelSettlementConfig, WheelSpinOutcome, WheelSpinRequest,
+    apply_hostile_wheel_loss, pin_wheel_selection, record_betting_pet_activity, spin_wheel,
+    wheel_cooldown_message,
 };
 use cama_db::autobet_investments::AutobetInvestmentRepository;
 use cama_db::bankruptcy_repository::{
@@ -43,16 +44,17 @@ use cama_db::dota_bet_seed_repository::{BettingMode, BettingTeam, SeedSplit};
 use cama_db::gambling_stats_repository::{GamblingStatsRepository, GamblingStatsService};
 use cama_db::loan_repository::{DebtPayment, LoanRepository};
 use cama_db::low_priority_repository::LowPriorityRepository;
+use cama_db::mana_service_repository::ManaRepository;
 use cama_db::match_runtime::{PendingMatchRecord, PendingMatchRepository};
-use cama_db::neon_events::NeonEventRepository;
 use cama_db::shop_runtime::{HostileDestination as DbHostileDestination, ShopRuntimeRepository};
 use cama_db::tax_repository::{TaxLedgerEntry, TaxPlayerSnapshot, TaxRepository};
 use cama_db::tip_repository::{TipRepository, TipRepositoryError};
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::{FIELD_VALUE_LIMIT, MAX_FIELDS, TOTAL_LIMIT, truncate_field};
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
 use cama_domain::game_date::next_game_day_start_ts;
-use cama_domain::mana::{ManaEffects, format_mana_badge};
+use cama_domain::mana::{Land, ManaEffects, format_mana_badge};
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::tip_service::tip_fee_and_tithe;
 use chrono::Utc;
@@ -67,7 +69,7 @@ use crate::discord_transport::{
 use crate::gateway_events::{GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryReport};
 use crate::ids::{blocking as sqlite, signed_id};
 use crate::match_provider::MatchRegistrationProvider;
-use crate::neon_llm::NeonLlm;
+use crate::neon::NeonDesk;
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionActionRow, InteractionAttachment, InteractionButton, InteractionButtonStyle,
@@ -81,28 +83,6 @@ use crate::runtime_ports::{
     MatchPostMatchDebriefPort, MatchPostMatchDebriefRequest,
 };
 use crate::worker::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
-
-/// Narrow dependency seam for the existing vanity-tax cache.  The betting
-/// provider only needs the current taxable-id snapshot at the point a wheel
-/// reward is credited; tax eligibility remains owned by the shared service.
-pub trait BettingVanityTaxPort: Send + Sync {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64>;
-}
-
-impl BettingVanityTaxPort for cama_app::service_container::PersistentVanityTaxService {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        Self::taxable_ids(self, guild_id)
-    }
-}
-
-#[derive(Debug, Default)]
-struct NoVanityTax;
-
-impl BettingVanityTaxPort for NoVanityTax {
-    fn taxable_ids(&self, _guild_id: i64) -> BTreeSet<i64> {
-        BTreeSet::new()
-    }
-}
 
 /// Match-owned Discord presentation hook for Python's
 /// `update_shuffle_message_wagers` helper.  Betting owns when a successful
@@ -237,158 +217,134 @@ impl BettingWagerRefreshPort for MatchBettingWagerRefreshPort {
     }
 }
 
+/// The line for a match's settled bets, and the player it is about: the biggest
+/// win, else the first loser the match left in trouble.
+fn settlement_line(
+    neon: &mut NeonDegenService,
+    guild_id: i64,
+    participants: &[MatchBetSettlementParticipant],
+) -> Option<(i64, NeonResult)> {
+    if let Some(winner) = select_match_big_win(participants)
+        && let Some(line) = neon.on_big_win(
+            winner.discord_id,
+            guild_id,
+            BigWinSource::Match,
+            winner.payout,
+            winner.flavor,
+        )
+    {
+        return Some((winner.discord_id, line));
+    }
+    participants
+        .iter()
+        .filter(|participant| !participant.won && !participant.refunded)
+        .find_map(|loser| {
+            let player = loser.discord_id;
+            neon.on_leverage_loss(player, guild_id, loser.leverage, loser.balance_after)
+                .or_else(|| neon.on_bet_lost(player, guild_id, loser.balance_after))
+                .map(|line| (player, line))
+        })
+}
+
+/// The line for a match's milestones, and the player it is about; a rivalry is
+/// about two.
+fn easter_egg_line(
+    neon: &mut NeonDegenService,
+    request: &MatchEasterEggRequest,
+) -> Option<(Option<i64>, NeonResult)> {
+    let guild_id = request.guild_id;
+    for milestone in &request.games_milestones {
+        let player = milestone.discord_id;
+        if let Some(line) = neon.on_games_milestone(player, guild_id, milestone.games_played) {
+            return Some((Some(player), line));
+        }
+    }
+    for streak in &request.win_streak_records {
+        let player = streak.discord_id;
+        if let Some(line) = neon.on_win_streak_record(
+            player,
+            guild_id,
+            streak.current_streak,
+            streak.previous_best,
+        ) {
+            return Some((Some(player), line));
+        }
+    }
+    request.rivalries_detected.iter().find_map(|rivalry| {
+        neon.on_rivalry_detected(
+            guild_id,
+            rivalry.player1_id,
+            rivalry.player2_id,
+            rivalry.games_against,
+            rivalry.winrate_vs,
+        )
+        .map(|line| (None, line))
+    })
+}
+
+impl MatchBettingPostMatchDebriefPort {
+    /// Claim one step of a match; false when an earlier run already did.
+    async fn claim(&self, guild_id: i64, step: String) -> Result<bool, String> {
+        self.handler.neon.claim(0, guild_id, step, 2).await
+    }
+
+    async fn is_claimed(&self, guild_id: i64, step: String) -> Result<bool, String> {
+        self.handler.neon.is_claimed(0, guild_id, step).await
+    }
+
+    /// Post a match's line. One about a single player may be reworded.
+    async fn post(&self, channel_id: u64, guild_id: i64, player: Option<i64>, line: NeonResult) {
+        let neon = &self.handler.neon;
+        if player.is_some() {
+            neon.post(channel_id, guild_id, player, line).await;
+        } else {
+            neon.post_as_written(channel_id, line).await;
+        }
+    }
+}
+
+/// A match posts at most one Neon line: about its bets, else about a milestone,
+/// else a debrief. Every step is claimed before it rolls and marked `fired`
+/// before it posts, so replaying a recorded match never posts again.
 #[async_trait]
 impl MatchPostMatchDebriefPort for MatchBettingPostMatchDebriefPort {
     async fn on_bet_settlement(&self, request: MatchBetSettlementRequest) -> Result<(), String> {
-        let Some(channel_id) = request.channel_id else {
+        let MatchBetSettlementRequest {
+            guild_id,
+            match_id,
+            channel_id: Some(channel_id),
+            participants,
+        } = request
+        else {
             return Ok(());
         };
-        let event_type = format!("match_settlement:{}", request.match_id);
-        let repository = NeonEventRepository::new(&self.handler.database_path);
-        let guild_id = request.guild_id;
-        let claimed = sqlite("claim match settlement Neon event", {
-            let repository = repository.clone();
-            let event_type = event_type.clone();
-            move || {
-                repository
-                    .claim_one_time_event(
-                        0,
-                        guild_id,
-                        &event_type,
-                        2,
-                        unix_seconds().unwrap_or_default(),
-                    )
-                    .map_err(|error| error.to_string())
-            }
-        })
-        .await?;
-        if !claimed {
-            return Ok(());
-        }
-
-        let participants = request.participants.clone();
-        let max_debt = self.handler.config.max_debt;
-        let mut selected = self
-            .handler
-            .run_neon(move |neon| {
-                let mut selected = None;
-                let mut subject = None;
-                if let Some(winner) = select_match_big_win(&participants) {
-                    selected = neon.on_big_win(
-                        u64::try_from(winner.discord_id).unwrap_or_default(),
-                        Some(u64::try_from(guild_id).unwrap_or_default()),
-                        BigWinSource::Match,
-                        winner.payout,
-                        winner.flavor,
-                    );
-                    subject = Some(winner.discord_id);
-                }
-                if selected.is_none() {
-                    for loser in participants
-                        .iter()
-                        .filter(|participant| !participant.won && !participant.refunded)
-                    {
-                        let discord_id = u64::try_from(loser.discord_id).unwrap_or_default();
-                        let guild = Some(u64::try_from(guild_id).unwrap_or_default());
-                        if loser.leverage >= 5 && loser.balance_after < 0 {
-                            selected = neon.on_leverage_loss(
-                                discord_id,
-                                guild,
-                                loser.amount,
-                                loser.leverage,
-                                loser.balance_after,
-                            );
-                        }
-                        if selected.is_none()
-                            && (loser.balance_after <= -max_debt
-                                || (loser.balance_after == 0 && !loser.won))
-                        {
-                            selected = neon.on_bet_settled(
-                                discord_id,
-                                guild,
-                                loser.won,
-                                loser.balance_after,
-                            );
-                        }
-                        if selected.is_some() {
-                            subject = Some(loser.discord_id);
-                            break;
-                        }
-                    }
-                }
-                selected.map(|result| (result, subject))
-            })
-            .await?;
-        if selected.is_none() {
-            let loser_ids = active_settlement_loser_ids(&request.participants);
-            let mut degen_scores = Vec::new();
-            for discord_id in loser_ids {
-                let path = self.handler.database_path.clone();
-                let score = sqlite("match degen milestone score", move || {
-                    GamblingStatsService::new(GamblingStatsRepository::new(path))
-                        .calculate_degen_score(discord_id, Some(guild_id))
-                        .map(|score| u8::try_from(score.total.clamp(0, 100)).unwrap_or_default())
-                        .map_err(|error| error.to_string())
-                })
-                .await
-                .ok();
-                if let Some(score) = score.filter(|score| *score >= 90) {
-                    degen_scores.push((discord_id, score));
-                }
-            }
-            selected = self
-                .handler
-                .run_neon(move |neon| {
-                    for (discord_id, score) in degen_scores {
-                        let selected = neon.on_degen_milestone(
-                            u64::try_from(discord_id).unwrap_or_default(),
-                            Some(u64::try_from(guild_id).unwrap_or_default()),
-                            score,
-                        );
-                        if selected.is_some() {
-                            // A degen milestone keeps its rendered text.
-                            return selected.map(|result| (result, None));
-                        }
-                    }
-                    None
-                })
-                .await?;
-        }
-        let Some((result, subject)) = selected else {
-            warn!(
-                match_id = request.match_id,
-                guild_id, "match settlement Neon claim declined; terminal marker retained"
-            );
-            return Ok(());
-        };
-        let fired_event_type = format!("match_settlement:fired:{}", request.match_id);
-        let repository = NeonEventRepository::new(&self.handler.database_path);
-        sqlite("mark match settlement Neon decision", move || {
-            repository
-                .persist_one_time_event(
-                    0,
-                    guild_id,
-                    &fired_event_type,
-                    2,
-                    unix_seconds().unwrap_or_default(),
-                )
-                .map_err(|error| error.to_string())
-        })
-        .await?;
         if !self
-            .handler
-            .emit_match_neon(channel_id, result, guild_id, subject)
-            .await
+            .claim(guild_id, format!("match_settlement:{match_id}"))
+            .await?
         {
-            warn!(
-                match_id = request.match_id,
-                guild_id, "match settlement Neon delivery failed; terminal marker retained"
-            );
+            return Ok(());
         }
+        let losers = active_settlement_loser_ids(&participants);
+        let settlement = self
+            .handler
+            .neon
+            .roll(move |neon| settlement_line(neon, guild_id, &participants))
+            .await;
+        let (player, line) = match settlement {
+            Some((player, line)) => (Some(player), line),
+            None => match self.handler.degen_milestone(guild_id, losers).await {
+                Some(line) => (None, line),
+                None => return Ok(()),
+            },
+        };
+        self.claim(guild_id, format!("match_settlement:fired:{match_id}"))
+            .await?;
+        self.post(channel_id, guild_id, player, line).await;
         Ok(())
     }
 
     async fn on_match_easter_eggs(&self, request: MatchEasterEggRequest) -> Result<(), String> {
+        let (guild_id, match_id) = (request.guild_id, request.match_id);
         let Some(channel_id) = request.channel_id else {
             return Ok(());
         };
@@ -398,137 +354,26 @@ impl MatchPostMatchDebriefPort for MatchBettingPostMatchDebriefPort {
         {
             return Ok(());
         }
-        let guild_id = request.guild_id;
-        let event_type = format!("match_easter_eggs:{}", request.match_id);
-        let repository = NeonEventRepository::new(&self.handler.database_path);
-        let settlement_fired_event_type = format!("match_settlement:fired:{}", request.match_id);
-        if repository
-            .check_one_time_event(0, guild_id, &settlement_fired_event_type)
-            .map_err(|error| error.to_string())?
+        if self
+            .is_claimed(guild_id, format!("match_settlement:fired:{match_id}"))
+            .await?
+            || !self
+                .claim(guild_id, format!("match_easter_eggs:{match_id}"))
+                .await?
         {
             return Ok(());
         }
-        let claimed = sqlite("claim match Easter-egg Neon event", {
-            let repository = repository.clone();
-            let event_type = event_type.clone();
-            move || {
-                repository
-                    .claim_one_time_event(
-                        0,
-                        guild_id,
-                        &event_type,
-                        2,
-                        unix_seconds().unwrap_or_default(),
-                    )
-                    .map_err(|error| error.to_string())
-            }
-        })
-        .await?;
-        if !claimed {
-            return Ok(());
-        }
-
-        let now = unix_seconds().unwrap_or_default();
-        let hook_request = request.clone();
-        let selected = self
+        let Some((player, line)) = self
             .handler
-            .run_neon(move |neon| {
-                let request = hook_request;
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                let mut selected = None;
-                for milestone in &request.games_milestones {
-                    if selected.is_some() {
-                        break;
-                    }
-                    let Ok(discord_id) = u64::try_from(milestone.discord_id) else {
-                        continue;
-                    };
-                    selected = neon
-                        .on_games_milestone(
-                            discord_id,
-                            u64::try_from(guild_id).ok(),
-                            milestone.games_played,
-                        )
-                        .map(|result| (result, Some(milestone.discord_id)));
-                    if selected.is_some() {
-                        break;
-                    }
-                }
-                if selected.is_none() {
-                    for streak in &request.win_streak_records {
-                        let Ok(discord_id) = u64::try_from(streak.discord_id) else {
-                            continue;
-                        };
-                        selected = neon
-                            .on_win_streak_record(
-                                discord_id,
-                                u64::try_from(guild_id).ok(),
-                                streak.current_streak,
-                                streak.previous_best,
-                            )
-                            .map(|result| (result, Some(streak.discord_id)));
-                        if selected.is_some() {
-                            break;
-                        }
-                    }
-                }
-                if selected.is_none() {
-                    for rivalry in &request.rivalries_detected {
-                        let Ok(player1_id) = u64::try_from(rivalry.player1_id) else {
-                            continue;
-                        };
-                        let Ok(player2_id) = u64::try_from(rivalry.player2_id) else {
-                            continue;
-                        };
-                        selected = neon
-                            .on_rivalry_detected(
-                                u64::try_from(guild_id).ok(),
-                                player1_id,
-                                player2_id,
-                                rivalry.games_against,
-                                rivalry.winrate_vs,
-                            )
-                            .map(|result| (result, None));
-                        if selected.is_some() {
-                            break;
-                        }
-                    }
-                }
-                selected
-            })
-            .await?;
-
-        let Some((result, subject)) = selected else {
-            warn!(
-                match_id = request.match_id,
-                guild_id, "match Easter-egg Neon claim declined; terminal marker retained"
-            );
+            .neon
+            .roll(move |neon| easter_egg_line(neon, &request))
+            .await
+        else {
             return Ok(());
         };
-        let fired_event_type = format!("match_easter_eggs:fired:{}", request.match_id);
-        let repository = NeonEventRepository::new(&self.handler.database_path);
-        sqlite("mark match Easter-egg Neon decision", move || {
-            repository
-                .persist_one_time_event(
-                    0,
-                    guild_id,
-                    &fired_event_type,
-                    2,
-                    unix_seconds().unwrap_or_default(),
-                )
-                .map_err(|error| error.to_string())
-        })
-        .await?;
-        if !self
-            .handler
-            .emit_match_neon(channel_id, result, guild_id, subject)
-            .await
-        {
-            warn!(
-                match_id = request.match_id,
-                guild_id, "match Easter-egg Neon delivery failed; terminal marker retained"
-            );
-        }
+        self.claim(guild_id, format!("match_easter_eggs:fired:{match_id}"))
+            .await?;
+        self.post(channel_id, guild_id, player, line).await;
         Ok(())
     }
 
@@ -536,90 +381,55 @@ impl MatchPostMatchDebriefPort for MatchBettingPostMatchDebriefPort {
         &self,
         request: MatchPostMatchDebriefRequest,
     ) -> Result<(), String> {
+        let (guild_id, match_id) = (request.guild_id, request.match_id);
         let Some(channel_id) = request.channel_id else {
             return Ok(());
         };
-        let guild_id = request.guild_id;
-        let winner_id = request.winner_id;
-        let loser_id = request.loser_id;
-        let player_ids = [winner_id, loser_id]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let player_names = self
-            .handler
-            .render_player_names(&player_ids, Some(guild_id))
-            .await;
-        let winner_name = winner_id.and_then(|id| player_names.get(&id).cloned());
-        let loser_name = loser_id.and_then(|id| player_names.get(&id).cloned());
-        let repository = NeonEventRepository::new(&self.handler.database_path);
-        let event_type = format!("match_debrief:{}", request.match_id);
-        for fired_event_type in [
-            format!("match_settlement:fired:{}", request.match_id),
-            format!("match_easter_eggs:fired:{}", request.match_id),
-        ] {
-            if repository
-                .check_one_time_event(0, guild_id, &fired_event_type)
-                .map_err(|error| error.to_string())?
+        for step in ["match_settlement", "match_easter_eggs"] {
+            if self
+                .is_claimed(guild_id, format!("{step}:fired:{match_id}"))
+                .await?
             {
                 return Ok(());
             }
         }
-        let claimed = sqlite("claim match debrief Neon event", {
-            let repository = repository.clone();
-            let event_type = event_type.clone();
-            move || {
-                repository
-                    .claim_one_time_event(
-                        0,
-                        guild_id,
-                        &event_type,
-                        2,
-                        unix_seconds().unwrap_or_default(),
-                    )
-                    .map_err(|error| error.to_string())
-            }
-        })
-        .await?;
-        if !claimed {
+        if !self
+            .claim(guild_id, format!("match_debrief:{match_id}"))
+            .await?
+        {
             return Ok(());
         }
+        let players = [request.winner_id, request.loser_id]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let names = self
+            .handler
+            .render_player_names(&players, Some(guild_id))
+            .await;
+        let name = |player: Option<i64>| player.and_then(|player| names.get(&player).cloned());
+        let fact = |value: Option<f64>| {
+            value
+                .filter(|value| value.is_finite())
+                .map(NumericFact::from)
+        };
         let context = JopatPostMatchContext {
-            winner_name,
-            loser_name,
-            rating_change: request
-                .rating_change
-                .filter(|value| value.is_finite())
-                .map(NumericFact::from),
-            expected_win_prob: request
-                .expected_win_prob
-                .filter(|value| value.is_finite())
-                .map(NumericFact::from),
+            winner_name: name(request.winner_id),
+            loser_name: name(request.loser_id),
+            rating_change: fact(request.rating_change),
+            expected_win_prob: fact(request.expected_win_prob),
             payout: request.payout.max(0),
             loss: request.loss.max(0),
             leverage: request.leverage.max(1),
             ..JopatPostMatchContext::default()
         };
-        let result = self
+        if let Some(line) = self
             .handler
-            .run_neon(move |neon| neon.on_post_match_debrief(&context))
-            .await?;
-        if let Some(result) = result {
-            if !self
-                .handler
-                .emit_neon_result_checked(channel_id, result)
-                .await
-            {
-                warn!(
-                    match_id = request.match_id,
-                    guild_id, "match debrief Neon delivery failed; terminal marker retained"
-                );
-            }
-        } else {
-            warn!(
-                match_id = request.match_id,
-                guild_id, "match debrief Neon claim declined; terminal marker retained"
-            );
+            .neon
+            .roll(move |neon| neon.on_post_match_debrief(&context))
+            .await
+        {
+            self.handler.neon.post_as_written(channel_id, line).await;
         }
         Ok(())
     }
@@ -641,102 +451,6 @@ fn roast_seed(user_id: i64, count: i64) -> u64 {
     user_id.unsigned_abs().wrapping_add(count.unsigned_abs())
 }
 
-/// Send one Neon result and schedule its deletion. Returns whether it was
-/// delivered; a rejected attachment is retried as text only.
-async fn deliver_neon(
-    discord: &Arc<dyn DiscordTransport>,
-    channel_id: u64,
-    result: NeonResult,
-) -> bool {
-    let mut response =
-        InteractionResponse::message(result.text_block.or(result.footer_text).unwrap_or_default())
-            .without_mentions();
-    if let Some(gif) = result.gif_file {
-        response = response.attachment(InteractionAttachment::bytes(
-            "jopat_terminal.gif",
-            gif.bytes,
-        ));
-    }
-    let has_attachment = !response.attachments.is_empty();
-    let first = discord
-        .send_message(channel_id, DiscordMessage::silent(response.clone()))
-        .await;
-    let receipt = match first {
-        Ok(receipt) => Some(receipt),
-        Err(_) if has_attachment => {
-            let mut text_only = response;
-            text_only.attachments.clear();
-            discord
-                .send_message(channel_id, DiscordMessage::silent(text_only))
-                .await
-                .ok()
-        }
-        Err(_) => None,
-    };
-    let delivered = receipt.is_some();
-    if let Some(receipt) = receipt {
-        let discord = Arc::clone(discord);
-        tokio::spawn(async move {
-            tokio::time::sleep(BETTING_NEON_DELETE_DELAY).await;
-            let _ = discord
-                .delete_message(receipt.channel_id, receipt.message_id)
-                .await;
-        });
-    }
-    delivered
-}
-
-/// Existing-schema Neon event storage for the betting provider.  Cooldowns
-/// remain process-local just like Python's service, while one-time milestone
-/// events survive a restart through the shared `neon_events` table.
-#[derive(Clone, Debug)]
-struct BettingSqliteNeonEventPort {
-    repository: NeonEventRepository,
-}
-
-impl NeonEventPort for BettingSqliteNeonEventPort {
-    fn load_one_time_events(&self) -> Result<Vec<EventKey>, StoreError> {
-        self.repository
-            .load_one_time_events()
-            .map_err(|error| StoreError(error.to_string()))?
-            .into_iter()
-            .map(|record| {
-                let discord_id = u64::try_from(record.discord_id)
-                    .map_err(|_| StoreError("Neon discord id exceeds unsigned range".to_owned()))?;
-                let guild_id = u64::try_from(record.guild_id)
-                    .map_err(|_| StoreError("Neon guild id exceeds unsigned range".to_owned()))?;
-                Ok(EventKey::new(discord_id, Some(guild_id), record.event_type))
-            })
-            .collect()
-    }
-
-    fn check_one_time_event(&self, key: &EventKey) -> Result<bool, StoreError> {
-        let discord_id = i64::try_from(key.discord_id)
-            .map_err(|_| StoreError("Neon discord id exceeds SQLite range".to_owned()))?;
-        let guild_id = i64::try_from(key.guild_id)
-            .map_err(|_| StoreError("Neon guild id exceeds SQLite range".to_owned()))?;
-        self.repository
-            .check_one_time_event(discord_id, guild_id, &key.event_type)
-            .map_err(|error| StoreError(error.to_string()))
-    }
-
-    fn persist_one_time_event(&self, key: EventKey, layer: u8) -> Result<(), StoreError> {
-        let discord_id = i64::try_from(key.discord_id)
-            .map_err(|_| StoreError("Neon discord id exceeds SQLite range".to_owned()))?;
-        let guild_id = i64::try_from(key.guild_id)
-            .map_err(|_| StoreError("Neon guild id exceeds SQLite range".to_owned()))?;
-        self.repository
-            .persist_one_time_event(
-                discord_id,
-                guild_id,
-                &key.event_type,
-                i64::from(layer),
-                unix_seconds().unwrap_or_default(),
-            )
-            .map_err(|error| StoreError(error.to_string()))
-    }
-}
-
 const COMPONENT_PREFIX: &str = "betting:";
 const BALANCE_COMPONENT_PREFIX: &str = "betting:balance:";
 const DISBURSE_COMPONENT_PREFIX: &str = "disburse:";
@@ -751,7 +465,6 @@ const DISBURSE_VOTES_TTL: Duration = Duration::from_secs(300);
 const BALANCE_MARKET_PAGE_SIZE: usize = 4;
 const BALANCE_LEDGER_PAGE_SIZE: usize = 6;
 const BALANCE_VIEW_TTL: Duration = Duration::from_secs(300);
-const BETTING_NEON_DELETE_DELAY: Duration = Duration::from_secs(60);
 // Python waits for the animation and then gives Discord half a second before
 // adding the result embed to the attachment-only message.
 const BETTING_WHEEL_DISPLAY_DELAY: Duration = Duration::from_millis(15_500);
@@ -786,19 +499,7 @@ pub struct BettingRuntimeConfig {
     pub disburse_min_fund: i64,
     /// Recency window that admits a player to the `lottery` disbursement draw.
     pub lottery_activity_days: i64,
-    /// Daily economy-event policy is read from the same existing-schema
-    /// controller used by match/shop settlement.  Keeping the configuration
-    /// here makes `/gamba` use the active event without a second event model.
-    pub economy_events_enabled: bool,
-    pub economy_normal_annual_rate: f64,
-    pub economy_event_lookback_days: i64,
-    pub economy_event_max_wallet_burn_pct: f64,
-    pub economy_event_trigger_hour_local: u8,
-    pub neon_degen_enabled: bool,
-    pub neon_cooldown_seconds: i64,
-    pub neon_bigwin_floor: f64,
-    pub neon_bigwin_full_payout: i64,
-    pub neon_bigwin_min_payout: i64,
+    pub economy_events: EconomyEventConfig,
     pub admin_user_ids: BTreeSet<i64>,
     pub tax_man_user_ids: BTreeSet<i64>,
 }
@@ -844,34 +545,11 @@ impl BettingRuntimeConfig {
             prediction_initial_fair_default: values.prediction_initial_fair_default,
             disburse_min_fund: values.disburse_min_fund,
             lottery_activity_days: values.lottery_activity_days,
-            economy_events_enabled: values.economy_events_enabled,
-            economy_normal_annual_rate: values.economy_normal_annual_rate,
-            economy_event_lookback_days: values.economy_event_lookback_days,
-            economy_event_max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
-            economy_event_trigger_hour_local: u8::try_from(
-                values.economy_event_trigger_hour_local.clamp(0, 23),
-            )
-            .unwrap_or(10),
-            neon_degen_enabled: values.neon_degen_enabled,
-            neon_cooldown_seconds: values.neon_cooldown_seconds,
-            neon_bigwin_floor: values.neon_bigwin_floor,
-            neon_bigwin_full_payout: values.neon_bigwin_full_payout,
-            neon_bigwin_min_payout: values.neon_bigwin_min_payout,
+            economy_events: config.economy_events(),
             admin_user_ids: config.identities.admin_user_ids.iter().copied().collect(),
             tax_man_user_ids: config.identities.tax_man_user_ids.iter().copied().collect(),
         }
     }
-}
-
-fn economy_event_config(config: &BettingRuntimeConfig) -> EconomyEventConfig {
-    EconomyEventConfig {
-        enabled: config.economy_events_enabled,
-        normal_annual_rate: config.economy_normal_annual_rate,
-        lookback_days: config.economy_event_lookback_days,
-        max_wallet_burn_pct: config.economy_event_max_wallet_burn_pct,
-        trigger_hour_local: config.economy_event_trigger_hour_local,
-    }
-    .normalized()
 }
 
 #[derive(Clone)]
@@ -888,58 +566,15 @@ impl BettingRegistrationProvider {
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
         discord: Arc<dyn DiscordTransport>,
+        vanity_tax: Arc<VanityTaxService>,
+        neon: Arc<NeonDesk>,
     ) -> Self {
-        Self::with_runtime_config(
-            database_path.as_ref().to_path_buf(),
-            BettingRuntimeConfig::from_application_config(config),
-            discord,
-        )
-    }
-
-    #[must_use]
-    pub fn with_runtime_config(
-        database_path: PathBuf,
-        config: BettingRuntimeConfig,
-        discord: Arc<dyn DiscordTransport>,
-    ) -> Self {
-        Self::with_runtime_config_and_vanity_tax(
-            database_path,
-            config,
-            discord,
-            Arc::new(NoVanityTax),
-        )
-    }
-
-    #[must_use]
-    pub fn with_runtime_config_and_vanity_tax(
-        database_path: PathBuf,
-        config: BettingRuntimeConfig,
-        discord: Arc<dyn DiscordTransport>,
-        vanity_tax: Arc<dyn BettingVanityTaxPort>,
-    ) -> Self {
-        let neon_port: Arc<dyn NeonEventPort> = Arc::new(BettingSqliteNeonEventPort {
-            repository: NeonEventRepository::new(&database_path),
-        });
+        let database_path = database_path.as_ref().to_path_buf();
+        let config = BettingRuntimeConfig::from_application_config(config);
         let tax_repository = TaxRepository::new(
             &database_path,
             config.prediction_contract_value,
             config.prediction_initial_fair_default,
-        );
-        let mut neon = NeonDegenService::with_event_port(fastrand::u64(..), neon_port);
-        neon.set_player_names(Arc::new(crate::discord_transport::GuildCacheNeonNames(
-            Arc::new(
-                crate::discord_transport::DiscordGuildPlayerNameResolver::new(Arc::clone(&discord)),
-            ),
-        )));
-        neon.set_enabled(config.neon_degen_enabled);
-        neon.set_cooldown_seconds(
-            u64::try_from(config.neon_cooldown_seconds.max(0)).unwrap_or(u64::MAX),
-        );
-        neon.set_max_debt(config.max_debt);
-        neon.set_bigwin_policy(
-            config.neon_bigwin_floor,
-            config.neon_bigwin_full_payout,
-            config.neon_bigwin_min_payout,
         );
         Self {
             handler: Arc::new(BettingInteractionHandler {
@@ -948,9 +583,8 @@ impl BettingRegistrationProvider {
                 config,
                 discord,
                 vanity_tax,
-                neon: Arc::new(Mutex::new(neon)),
+                neon,
                 wheel_reminders: OnceLock::new(),
-                neon_llm: OnceLock::new(),
                 wager_refresh: Mutex::new(None),
                 rates: Mutex::new(BTreeMap::new()),
                 wheel_interactions: Mutex::new(BTreeMap::new()),
@@ -980,15 +614,6 @@ impl BettingRegistrationProvider {
             .map_err(|_| "betting reminder hooks were already attached".to_owned())
     }
 
-    /// Let a model write Neon terminal text and bankruptcy/loan roasts.
-    /// Without this every message keeps its prewritten text.
-    pub fn attach_neon_llm(&self, llm: NeonLlm) -> Result<(), String> {
-        self.handler
-            .neon_llm
-            .set(llm)
-            .map_err(|_| "betting Neon model was already attached".to_owned())
-    }
-
     /// Gateway observation hook for the process-local Discord views owned by
     /// this provider. Money, cooldown claims, and Neon one-time events are
     /// durable in the existing schema. Views intentionally survive READY,
@@ -1004,18 +629,6 @@ impl BettingRegistrationProvider {
         Arc::new(BettingGatewayObserver {
             handler: Arc::clone(&self.handler),
         })
-    }
-
-    /// Resolve any wheel views whose Python-equivalent timeout has elapsed.
-    ///
-    /// This is also the one-shot operation used by the supervised timeout
-    /// worker; exposing it keeps deterministic recovery tests independent of
-    /// the runtime supervisor. The wallet settlement remains the same
-    /// exact-once SQLite operation used by a button click. The process-local
-    /// entry is claimed while SQLite is in flight and retained on failure so
-    /// a transient error can be retried without permitting a double settle.
-    pub async fn expire_pending_views(&self) -> Result<usize, String> {
-        self.handler.expire_pending_views().await
     }
 
     /// Build the supervised timeout worker for the process-local wheel views.
@@ -1070,7 +683,7 @@ struct DisbursementQuorumWorker(Arc<BettingInteractionHandler>);
 impl BackgroundWorker for DisbursementQuorumWorker {
     async fn run(&self, mut context: WorkerContext) -> Result<(), String> {
         while !context.shutdown_requested() {
-            let now = unix_seconds()?;
+            let now = unix_now();
             let reset = next_game_day_start_ts(now).map_err(|error| error.to_string())?;
             if !context
                 .sleep(Duration::from_secs(reset.abs_diff(now)))
@@ -1137,14 +750,14 @@ impl BettingRegistrationProvider {
     ) -> Result<(), RegistrationError> {
         let mut options = bet_options(self.handler.config.min_bet);
         let handler: Arc<dyn InteractionHandler> = if let Some(deadlock) = deadlock {
-            options.push(choices_string(
+            options.push(
                 CommandOptionSpec::new(
                     "game",
                     "Game to bet on (default Dota)",
                     CommandOptionKind::String,
-                ),
-                &[("Dota", "dota"), ("Deadlock", "deadlock")],
-            ));
+                )
+                .string_choices([("Dota", "dota"), ("Deadlock", "deadlock")]),
+            );
             if let Some(team) = options.iter_mut().find(|option| option.name == "team") {
                 team.description = "Team shown on the selected match".to_owned();
                 for (name, value) in [("Deadlock Team 1", "team1"), ("Deadlock Team 2", "team2")] {
@@ -1223,28 +836,6 @@ impl BettingRegistrationProvider {
     }
 }
 
-fn choices_string(mut option: CommandOptionSpec, values: &[(&str, &str)]) -> CommandOptionSpec {
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: (*name).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
-}
-
-fn choices_integer(mut option: CommandOptionSpec, values: &[(&str, i64)]) -> CommandOptionSpec {
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::Integer {
-            name: (*name).to_owned(),
-            value: *value,
-        })
-        .collect();
-    option
-}
-
 fn match_option(description: &str) -> CommandOptionSpec {
     CommandOptionSpec::new("match", description, CommandOptionKind::Integer).autocomplete()
 }
@@ -1258,26 +849,22 @@ fn bet_options(min_bet: i64) -> Vec<CommandOptionSpec> {
     .required(true);
     amount.min_integer = Some(min_bet);
     vec![
-        choices_string(
-            CommandOptionSpec::new("team", "Radiant or Dire", CommandOptionKind::String)
-                .required(true),
-            &[("Radiant", "radiant"), ("Dire", "dire")],
-        ),
+        CommandOptionSpec::new("team", "Radiant or Dire", CommandOptionKind::String)
+            .required(true)
+            .string_choices([("Radiant", "radiant"), ("Dire", "dire")]),
         amount,
-        choices_integer(
-            CommandOptionSpec::new(
-                "leverage",
-                "Leverage multiplier (2x, 3x, 5x) - can cause debt!",
-                CommandOptionKind::Integer,
-            ),
-            &[
-                ("None (1x)", 1),
-                ("2x", 2),
-                ("3x", 3),
-                ("5x", 5),
-                ("10x", 10),
-            ],
-        ),
+        CommandOptionSpec::new(
+            "leverage",
+            "Leverage multiplier (2x, 3x, 5x) - can cause debt!",
+            CommandOptionKind::Integer,
+        )
+        .integer_choices([
+            ("None (1x)", 1),
+            ("2x", 2),
+            ("3x", 3),
+            ("5x", 5),
+            ("10x", 10),
+        ]),
         match_option(
             "Match to bet on (optional - auto-selects if you're a participant or only one match exists)",
         ),
@@ -1285,26 +872,24 @@ fn bet_options(min_bet: i64) -> Vec<CommandOptionSpec> {
 }
 
 fn economy_options() -> Vec<CommandOptionSpec> {
-    let mut percentage = CommandOptionSpec::new(
+    let percentage = CommandOptionSpec::new(
         "percentage",
         "Whole percentage of your balance (1-10)",
         CommandOptionKind::Integer,
-    );
-    percentage.min_integer = Some(1);
-    percentage.max_integer = Some(10);
-    let mut position = CommandOptionSpec::new(
+    )
+    .integer_range(1, 10);
+    let position = CommandOptionSpec::new(
         "position",
         "Number shown by List (for removing a position)",
         CommandOptionKind::Integer,
-    );
-    position.min_integer = Some(1);
-    position.max_integer = Some(50);
-    let mut loan_amount = CommandOptionSpec::new(
+    )
+    .integer_range(1, 50);
+    let loan_amount = CommandOptionSpec::new(
         "amount",
         "Amount to borrow (max 100)",
         CommandOptionKind::Integer,
-    );
-    loan_amount.required = true;
+    )
+    .required(true);
     vec![
         CommandOptionSpec::subcommand(
             "tip",
@@ -1324,28 +909,28 @@ fn economy_options() -> Vec<CommandOptionSpec> {
             "invest",
             "Configure free automatic long or short match investments",
             vec![
-                choices_string(
-                    CommandOptionSpec::new(
-                        "action",
-                        "Set, remove, or list investments",
-                        CommandOptionKind::String,
-                    )
-                    .required(true),
-                    &[("Set", "set"), ("Remove", "remove"), ("List", "list")],
-                ),
+                CommandOptionSpec::new(
+                    "action",
+                    "Set, remove, or list investments",
+                    CommandOptionKind::String,
+                )
+                .required(true)
+                .string_choices([
+                    ("Set", "set"),
+                    ("Remove", "remove"),
+                    ("List", "list"),
+                ]),
                 CommandOptionSpec::new(
                     "player",
                     "Player whose team you want to back or fade",
                     CommandOptionKind::User,
                 ),
-                choices_string(
-                    CommandOptionSpec::new(
-                        "direction",
-                        "Long backs the player; short backs their opponent",
-                        CommandOptionKind::String,
-                    ),
-                    &[("Long", "long"), ("Short", "short")],
-                ),
+                CommandOptionSpec::new(
+                    "direction",
+                    "Long backs the player; short backs their opponent",
+                    CommandOptionKind::String,
+                )
+                .string_choices([("Long", "long"), ("Short", "short")]),
                 percentage,
                 position,
             ],
@@ -1378,16 +963,16 @@ fn economy_options() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "disburse",
             "Propose or manage Jopacoin Reserve allocation",
-            vec![choices_string(
-                CommandOptionSpec::new("action", "Action to perform", CommandOptionKind::String),
-                &[
-                    ("propose", "propose"),
-                    ("status", "status"),
-                    ("reset", "reset"),
-                    ("votes", "votes"),
-                    ("execute", "execute"),
-                ],
-            )],
+            vec![
+                CommandOptionSpec::new("action", "Action to perform", CommandOptionKind::String)
+                    .string_choices([
+                        ("propose", "propose"),
+                        ("status", "status"),
+                        ("reset", "reset"),
+                        ("votes", "votes"),
+                        ("execute", "execute"),
+                    ]),
+            ],
         ),
     ]
 }
@@ -1429,28 +1014,6 @@ fn render_wheel_attachment(
 fn render_explosion_attachment() -> Result<InteractionAttachment, String> {
     cama_app::wheel_media::render_explosion_gif()
         .map(|bytes| InteractionAttachment::bytes("explosion.gif", bytes))
-}
-
-/// Emit the exact wheel attachment used by the production provider for the
-/// cross-language visual-equivalence runner.  Keeping this façade adjacent to
-/// the provider's renderer prevents the harness from reimplementing
-/// presentation or accidentally bypassing the upload-limit checks.
-#[doc(hidden)]
-pub fn render_wheel_attachment_for_visual_equivalence(
-    wedges: &[cama_app::wheel::WheelWedge],
-    target_index: usize,
-    golden: bool,
-    display_name: Option<&str>,
-) -> Result<InteractionAttachment, String> {
-    render_wheel_attachment(wedges, target_index, golden, display_name)
-}
-
-/// Emit the exact explosion attachment used by the production provider for
-/// the cross-language visual-equivalence runner.
-#[doc(hidden)]
-pub fn render_explosion_attachment_for_visual_equivalence() -> Result<InteractionAttachment, String>
-{
-    render_explosion_attachment()
 }
 
 #[derive(Clone)]
@@ -1596,6 +1159,26 @@ fn timeout_option_score(option: &WheelOption) -> f64 {
     }
 }
 
+/// What a settled spin gives Neon to talk about.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SpinNeon {
+    /// The amount lost, and the balance before and after.
+    loss: Option<(i64, i64, i64)>,
+    /// The lightning tax, and how many players paid it.
+    lightning: Option<(i64, usize)>,
+}
+
+impl SpinNeon {
+    fn new(outcome: &WheelOutcomeSummary) -> Self {
+        Self {
+            loss: outcome
+                .neon_wheel_loss()
+                .map(|loss| (loss, outcome.balance_before, outcome.balance)),
+            lightning: outcome.neon_lightning,
+        }
+    }
+}
+
 struct SpinResult {
     message: String,
     embeds: Vec<InteractionEmbed>,
@@ -1604,10 +1187,7 @@ struct SpinResult {
     completion_delay: Duration,
     pending: Option<(String, PendingWheelInteraction)>,
     attachment: Option<InteractionAttachment>,
-    neon_wheel_result: Option<i64>,
-    neon_wheel_balance_before: Option<i64>,
-    neon_wheel_balance: Option<i64>,
-    neon_lightning: Option<(i64, usize)>,
+    neon: SpinNeon,
     golden_announcement: Option<InteractionResponse>,
 }
 
@@ -1627,10 +1207,7 @@ enum GambaResponseRoute {
 struct PendingWheelResolution {
     message: String,
     completion_embed: InteractionEmbed,
-    neon_wheel_result: Option<i64>,
-    neon_wheel_balance_before: Option<i64>,
-    neon_wheel_balance: Option<i64>,
-    neon_lightning: Option<(i64, usize)>,
+    neon: SpinNeon,
 }
 
 #[derive(Clone, Debug)]
@@ -1729,11 +1306,10 @@ struct BettingInteractionHandler {
     tax_repository: TaxRepository,
     config: BettingRuntimeConfig,
     discord: Arc<dyn DiscordTransport>,
-    vanity_tax: Arc<dyn BettingVanityTaxPort>,
-    neon: Arc<Mutex<NeonDegenService>>,
+    vanity_tax: Arc<VanityTaxService>,
+    neon: Arc<NeonDesk>,
     /// Schedules the wheel-ready reminder after every settled spin.
     wheel_reminders: OnceLock<Arc<dyn WheelReminderPort>>,
-    neon_llm: OnceLock<NeonLlm>,
     wager_refresh: Mutex<Option<Arc<dyn BettingWagerRefreshPort>>>,
     rates: Mutex<BTreeMap<RateKey, Vec<Instant>>>,
     wheel_interactions: Mutex<BTreeMap<String, PendingWheelInteraction>>,
@@ -1945,7 +1521,7 @@ impl BettingInteractionHandler {
                     &config,
                     &event_id,
                     &option_for_settlement,
-                    unix_seconds()?,
+                    unix_now(),
                     use_reroll,
                     pending.bonus_spin,
                     pending.last_regular_spin,
@@ -2427,7 +2003,7 @@ impl BettingInteractionHandler {
                         &config,
                         &event_id,
                         &option_for_settlement,
-                        unix_seconds()?,
+                        unix_now(),
                         use_reroll,
                         pending.bonus_spin,
                         pending.last_regular_spin,
@@ -2480,7 +2056,7 @@ impl BettingInteractionHandler {
                         .await
                         .map_err(|error| error.to_string())?;
                 }
-                self.emit_pending_neon(channel_id, user_id, guild_id, &result)
+                self.emit_spin_neon(channel_id, user_id, guild_id, result.neon)
                     .await;
                 return Ok(());
             }
@@ -2541,7 +2117,7 @@ impl BettingInteractionHandler {
                 &config,
                 &event_id,
                 &option,
-                unix_seconds()?,
+                unix_now(),
                 use_reroll,
                 pending.bonus_spin,
                 pending.last_regular_spin,
@@ -2598,7 +2174,7 @@ impl BettingInteractionHandler {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        self.emit_pending_neon(channel_id, user_id, guild_id, &result)
+        self.emit_spin_neon(channel_id, user_id, guild_id, result.neon)
             .await;
         Ok(())
     }
@@ -2660,7 +2236,7 @@ impl BettingInteractionHandler {
         let effects = {
             let path = self.database_path.clone();
             sqlite("bet mana effects", move || {
-                active_mana_effects(&path, user_id, Some(guild_id), unix_seconds()?)
+                active_mana_effects(&path, user_id, Some(guild_id))
             })
             .await
             .unwrap_or_default()
@@ -2674,7 +2250,7 @@ impl BettingInteractionHandler {
         }
         let pending_match_id = pending.pending_match_id;
         let betting_mode = pending.state.betting_mode.clone();
-        let now = unix_seconds()?;
+        let now = unix_now();
         let max_debt = self.config.max_debt;
         let path = self.database_path.clone();
         let result = sqlite("betting place wager", move || {
@@ -2728,11 +2304,11 @@ impl BettingInteractionHandler {
                         effects.match_bet_steady_bonus as f64,
                         self.config.minigame_jc_delta_scale,
                     );
-                    let event_config = economy_event_config(&self.config);
+                    let event_config = self.config.economy_events.clone();
                     let event_path = self.database_path.clone();
                     let bonus = sqlite("bet economy-event reward", move || {
                         SqliteEconomyEventService::new(event_path, event_config)
-                            .adjust_reward_at(guild_id, base_bonus, unix_seconds()?)
+                            .adjust_reward_at(guild_id, base_bonus, unix_now())
                             .map_err(|error| error.to_string())
                     })
                     .await
@@ -2762,7 +2338,7 @@ impl BettingInteractionHandler {
                         .await;
                     }
                 }
-                let badge = format_mana_badge(Some(&effects));
+                let badge = format_mana_badge(&effects);
                 let prefix = if badge.is_empty() {
                     String::new()
                 } else {
@@ -3097,10 +2673,7 @@ impl BettingInteractionHandler {
         })
         .await?;
         let lock_until = pending.state.bet_lock_until.or(pending.state.lock_time);
-        let betting_open = !recorded
-            && pending
-                .state
-                .betting_open(unix_seconds().unwrap_or_default());
+        let betting_open = !recorded && pending.state.betting_open(unix_now());
         let total = totals.total();
         let mode = if pending.state.betting_mode == "house" {
             BettingMode::House
@@ -3244,8 +2817,7 @@ impl BettingInteractionHandler {
         let path = self.database_path.clone();
         let loaded = sqlite("betting balance portfolio read", move || {
             let statement = load_balance_statement(&tax, user_id, guild_id, 1)?;
-            let effects = active_mana_effects(&path, user_id, Some(guild_id), unix_seconds()?)
-                .unwrap_or_default();
+            let effects = active_mana_effects(&path, user_id, Some(guild_id)).unwrap_or_default();
             Ok::<_, String>((statement, effects))
         })
         .await;
@@ -3266,7 +2838,7 @@ impl BettingInteractionHandler {
             )
             .await;
         };
-        let badge = format_mana_badge(Some(&effects));
+        let badge = format_mana_badge(&effects);
         let response = balance_statement_response(
             interaction_id,
             &display_name,
@@ -3293,7 +2865,11 @@ impl BettingInteractionHandler {
                         created_at: Instant::now(),
                     },
                 );
-            self.emit_balance_neon(channel_id, user_id, guild_id, statement.snapshot.balance)
+            let balance = statement.snapshot.balance;
+            self.neon
+                .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                    neon.on_balance_check(user_id, guild_id, balance)
+                })
                 .await;
         }
         result
@@ -3347,8 +2923,7 @@ impl BettingInteractionHandler {
         let path = self.database_path.clone();
         let loaded = sqlite("betting balance page read", move || {
             let statement = load_balance_statement(&tax, user_id, guild_id, requested_page)?;
-            let effects = active_mana_effects(&path, user_id, Some(guild_id), unix_seconds()?)
-                .unwrap_or_default();
+            let effects = active_mana_effects(&path, user_id, Some(guild_id)).unwrap_or_default();
             Ok::<_, String>((statement, effects))
         })
         .await;
@@ -3369,7 +2944,7 @@ impl BettingInteractionHandler {
             )
             .await;
         };
-        let badge = format_mana_badge(Some(&effects));
+        let badge = format_mana_badge(&effects);
         responder
             .edit_original(balance_statement_response(
                 session_id,
@@ -3393,55 +2968,12 @@ impl BettingInteractionHandler {
         Ok(())
     }
 
-    /// Run one Neon hook on the blocking pool. Hooks read and write SQLite
-    /// through the event port and can render a multi-frame GIF while holding
-    /// the service lock, none of which may stall a Tokio worker.
-    async fn run_neon<T, F>(&self, hook: F) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut NeonDegenService) -> T + Send + 'static,
-    {
-        let neon = Arc::clone(&self.neon);
-        sqlite("betting Neon hook", move || {
-            let mut neon = neon
-                .lock()
-                .map_err(|_| "betting Neon lock poisoned".to_owned())?;
-            Ok(hook(&mut neon))
-        })
-        .await
-    }
-
     /// The reminder port a spin settlement schedules through.
     fn wheel_reminders(&self) -> Arc<dyn WheelReminderPort> {
         self.wheel_reminders
             .get()
             .cloned()
             .unwrap_or_else(|| Arc::new(NoWheelReminders))
-    }
-
-    /// Send a Neon result about `subject`. With a model attached its terminal
-    /// text is rewritten first, off the caller's path, so no interaction or
-    /// match recording ever waits on the model.
-    async fn emit_neon_result(
-        &self,
-        channel_id: u64,
-        mut result: NeonResult,
-        guild_id: i64,
-        subject: Option<i64>,
-    ) {
-        let Some(llm) = self.neon_llm.get().cloned() else {
-            let _ = self.emit_neon_result_checked(channel_id, result).await;
-            return;
-        };
-        let discord = Arc::clone(&self.discord);
-        tokio::spawn(async move {
-            if let Some(canned) = result.text_block.take() {
-                result.text_block = Some(llm.text(guild_id, subject, canned).await);
-            }
-            if !deliver_neon(&discord, channel_id, result).await {
-                warn!(channel_id, guild_id, "Neon delivery failed");
-            }
-        });
     }
 
     /// Send a reply that carries a roast line. Without a model the prewritten
@@ -3459,7 +2991,7 @@ impl BettingInteractionHandler {
         fallback: Option<String>,
         render: impl Fn(Option<&str>) -> InteractionResponse + Send + 'static,
     ) -> Result<(), String> {
-        let Some(llm) = self.neon_llm.get().cloned() else {
+        let Some(llm) = self.neon.llm().cloned() else {
             return responder
                 .followup(render(fallback.as_deref()))
                 .await
@@ -3486,174 +3018,67 @@ impl BettingInteractionHandler {
         Ok(())
     }
 
-    /// Deliver a post-match Neon result. Results about one player are
-    /// rewritten by the attached model; the rest are sent as rendered.
-    async fn emit_match_neon(
-        &self,
-        channel_id: u64,
-        result: NeonResult,
-        guild_id: i64,
-        subject: Option<i64>,
-    ) -> bool {
-        if subject.is_some() && self.neon_llm.get().is_some() {
-            self.emit_neon_result(channel_id, result, guild_id, subject)
-                .await;
-            true
-        } else {
-            self.emit_neon_result_checked(channel_id, result).await
-        }
-    }
-
-    async fn emit_neon_result_checked(&self, channel_id: u64, result: NeonResult) -> bool {
-        deliver_neon(&self.discord, channel_id, result).await
-    }
-
-    async fn emit_gamba_neon(
-        &self,
-        channel_id: u64,
-        user_id: i64,
-        guild_id: i64,
-        value: i64,
-        prior_balance: i64,
-        new_balance: i64,
-    ) -> bool {
-        let Ok(discord_id) = u64::try_from(user_id) else {
-            return false;
-        };
-        let Ok(guild_id) = u64::try_from(guild_id) else {
-            return false;
-        };
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                (value < 0).then(|| {
-                    neon.on_wheel_result_with_prior_balance(
-                        discord_id,
-                        Some(guild_id),
-                        value,
-                        Some(prior_balance),
-                        new_balance,
-                    )
-                })?
-            })
-            .await
-            .ok()
-            .flatten();
-        let fired = result.is_some();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
-        fired
-    }
-
-    async fn emit_gamba_lightning(
-        &self,
-        channel_id: u64,
-        user_id: i64,
-        guild_id: i64,
-        total_taxed: i64,
-        players_hit: usize,
-    ) -> bool {
-        let (Ok(discord_id), Ok(guild_id)) = (u64::try_from(user_id), u64::try_from(guild_id))
-        else {
-            return false;
-        };
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_lightning_bolt(discord_id, Some(guild_id), total_taxed, players_hit)
-            })
-            .await
-            .ok()
-            .flatten();
-        let fired = result.is_some();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, None)
-                .await;
-        }
-        fired
-    }
-
-    async fn emit_pending_neon(
+    /// Neon's word on a settled spin: the loss, else the lightning tax, else a
+    /// Degen Score milestone.
+    async fn emit_spin_neon(
         &self,
         channel_id: Option<u64>,
         user_id: i64,
         guild_id: i64,
-        result: &PendingWheelResolution,
+        spin: SpinNeon,
     ) {
-        let Some(channel_id) = channel_id else {
-            return;
-        };
-        let wheel_fired =
-            result
-                .neon_wheel_result
-                .filter(|value| *value < 0)
-                .map(|value| async move {
-                    self.emit_gamba_neon(
-                        channel_id,
-                        user_id,
-                        guild_id,
-                        value,
-                        result.neon_wheel_balance_before.unwrap_or_default(),
-                        result.neon_wheel_balance.unwrap_or_default(),
-                    )
-                    .await
-                });
-        let wheel_fired = match wheel_fired {
-            Some(future) => future.await,
-            None => false,
-        };
-        if wheel_fired {
+        if let Some((loss, before, after)) = spin.loss
+            && self
+                .neon
+                .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                    neon.on_wheel_loss(user_id, guild_id, loss, before, after)
+                })
+                .await
+        {
             return;
         }
-        let lightning_fired = if let Some((total, players)) = result.neon_lightning {
-            self.emit_gamba_lightning(channel_id, user_id, guild_id, total, players)
+        if let Some((total, players)) = spin.lightning
+            && self
+                .neon
+                .fire(channel_id, guild_id, None, move |neon| {
+                    neon.on_lightning_bolt(user_id, guild_id, total, players)
+                })
                 .await
-        } else {
-            false
-        };
-        if !lightning_fired {
-            self.emit_gamba_milestone(channel_id, user_id, guild_id)
-                .await;
+        {
+            return;
+        }
+        if let Some(channel_id) = channel_id
+            && let Some(line) = self.degen_milestone(guild_id, vec![user_id]).await
+        {
+            self.neon.post_as_written(channel_id, line).await;
         }
     }
 
-    async fn emit_gamba_milestone(&self, channel_id: u64, user_id: i64, guild_id: i64) -> bool {
-        let (Ok(discord_id), Ok(guild_id)) = (u64::try_from(user_id), u64::try_from(guild_id))
-        else {
-            return false;
-        };
+    /// The Degen Score milestone of the first of `players` to reach one.
+    async fn degen_milestone(&self, guild_id: i64, players: Vec<i64>) -> Option<NeonResult> {
         let path = self.database_path.clone();
-        let score = sqlite("gamba degen score", move || {
-            GamblingStatsService::new(GamblingStatsRepository::new(path))
-                .calculate_degen_score(user_id, Some(guild_id as i64))
-                .map(|score| u8::try_from(score.total.clamp(0, 100)).unwrap_or(0))
-                .map_err(|error| error.to_string())
+        let scores = sqlite("Degen Scores", move || {
+            let stats = GamblingStatsService::new(GamblingStatsRepository::new(path));
+            Ok(players
+                .into_iter()
+                .filter_map(|player| {
+                    let score = stats.calculate_degen_score(player, Some(guild_id)).ok()?;
+                    Some((player, u8::try_from(score.total.clamp(0, 100)).ok()?))
+                })
+                .collect::<Vec<_>>())
         })
         .await
-        .ok();
-        let Some(score) = score else {
-            return false;
-        };
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_degen_milestone(discord_id, Some(guild_id), score)
+        .ok()?;
+        self.neon
+            .roll(move |neon| {
+                scores
+                    .into_iter()
+                    .find_map(|(player, score)| neon.on_degen_milestone(player, guild_id, score))
             })
             .await
-            .ok()
-            .flatten();
-        let fired = result.is_some();
-        if let Some(result) = result {
-            let _ = self.emit_neon_result_checked(channel_id, result).await;
-        }
-        fired
     }
 
+    /// Neon's word on a new bet: a first, then the unusual, then the ordinary.
     #[allow(clippy::too_many_arguments)]
     async fn emit_bet_neon(
         &self,
@@ -3666,111 +3091,43 @@ impl BettingInteractionHandler {
         counter: Option<BetCounterReceipt>,
         seconds_remaining: i64,
     ) {
-        let Some(channel_id) = channel_id else {
+        let Ok(leverage) = u8::try_from(leverage) else {
             return;
         };
-        let (Ok(discord_id), Ok(guild_id), Ok(leverage)) = (
-            u64::try_from(user_id),
-            u64::try_from(guild_id),
-            u8::try_from(leverage),
-        ) else {
-            return;
-        };
-        let database_guild_id = i64::try_from(guild_id).unwrap_or_default();
-        let now = unix_seconds().unwrap_or_default();
-        let (result, first_leverage_fired) = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                let mut first_leverage_fired = false;
-                let result = counter.and_then(|receipt| {
-                    if receipt.first_leverage_candidate
-                        && let Some(result) =
-                            neon.on_first_leverage_bet(discord_id, Some(guild_id), leverage)
-                    {
-                        first_leverage_fired = true;
-                        return Some(result);
-                    }
-                    if receipt.total_bets_placed == 100
-                        && let Some(result) = neon.on_100_bets_milestone(
-                            discord_id,
-                            Some(guild_id),
-                            receipt.total_bets_placed,
-                        )
-                    {
-                        return Some(result);
-                    }
-                    let balance_before = receipt.balance_after.saturating_add(amount);
-                    if balance_before > 0
-                        && let Some(result) =
-                            neon.on_all_in_bet(discord_id, Some(guild_id), amount, balance_before)
-                    {
-                        return Some(result);
-                    }
-                    if seconds_remaining > 0
-                        && seconds_remaining <= 60
-                        && let Some(result) =
-                            neon.on_last_second_bet(discord_id, Some(guild_id), seconds_remaining)
-                    {
-                        return Some(result);
-                    }
-                    None
-                });
-                let result = result.or_else(|| {
-                    neon.on_bet_placed(
-                        discord_id,
-                        Some(guild_id),
-                        amount,
-                        leverage,
-                        team_name(team),
-                    )
-                });
-                (result, first_leverage_fired)
-            })
-            .await
-            .unwrap_or((None, false));
-        if first_leverage_fired {
+        if counter.is_some_and(|receipt| receipt.first_leverage_candidate)
+            && self
+                .neon
+                .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                    neon.on_first_leverage_bet(user_id, guild_id, leverage)
+                })
+                .await
+        {
             let path = self.database_path.clone();
             let _ = sqlite("bet first leverage marker", move || {
                 BettingServiceRepository::new(path)
-                    .mark_first_leverage_used(user_id, Some(database_guild_id))
+                    .mark_first_leverage_used(user_id, Some(guild_id))
                     .map(|_| ())
                     .map_err(|error| error.to_string())
             })
             .await;
-        }
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
-    }
-
-    async fn emit_balance_neon(
-        &self,
-        channel_id: Option<u64>,
-        user_id: i64,
-        guild_id: i64,
-        balance: i64,
-    ) {
-        let Some(channel_id) = channel_id else {
             return;
-        };
-        let (Ok(discord_id), Ok(guild_id)) = (u64::try_from(user_id), u64::try_from(guild_id))
-        else {
-            return;
-        };
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_balance_check(discord_id, Some(guild_id), balance)
+        }
+        self.neon
+            .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                counter
+                    .and_then(|receipt| {
+                        let balance_before = receipt.balance_after.saturating_add(amount);
+                        neon.on_100_bets_milestone(user_id, guild_id, receipt.total_bets_placed)
+                            .or_else(|| {
+                                neon.on_all_in_bet(user_id, guild_id, amount, balance_before)
+                            })
+                    })
+                    .or_else(|| neon.on_last_second_bet(user_id, guild_id, seconds_remaining))
+                    .or_else(|| {
+                        neon.on_bet_placed(user_id, guild_id, amount, leverage, team_name(team))
+                    })
             })
-            .await
-            .ok()
-            .flatten();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
+            .await;
     }
 
     async fn emit_cooldown_neon(
@@ -3778,150 +3135,14 @@ impl BettingInteractionHandler {
         channel_id: Option<u64>,
         user_id: i64,
         guild_id: Option<i64>,
-        scope: &str,
-    ) -> bool {
-        let Some(channel_id) = channel_id else {
-            return false;
-        };
-        let (Ok(discord_id), Ok(guild_id)) = (
-            u64::try_from(user_id),
-            guild_id.map_or(Ok(0), u64::try_from),
-        ) else {
-            return false;
-        };
-        let scope = scope.to_owned();
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_cooldown_hit(discord_id, Some(guild_id), &scope)
-            })
-            .await
-            .ok()
-            .flatten();
-        let fired = result.is_some();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
-        fired
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn emit_tip_neon(
-        &self,
-        channel_id: Option<u64>,
-        user_id: i64,
-        guild_id: i64,
-        sender_name: &str,
-        recipient_name: &str,
-        amount: i64,
-        fee: i64,
+        command: &'static str,
     ) {
-        let Some(channel_id) = channel_id else {
-            return;
-        };
-        let (Ok(discord_id), Ok(guild_id)) = (u64::try_from(user_id), u64::try_from(guild_id))
-        else {
-            return;
-        };
-        let (sender_name, recipient_name) = (sender_name.to_owned(), recipient_name.to_owned());
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_tip(
-                    discord_id,
-                    Some(guild_id),
-                    &sender_name,
-                    &recipient_name,
-                    amount,
-                    fee,
-                )
+        let guild_id = guild_id.unwrap_or_default();
+        self.neon
+            .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                neon.on_cooldown_hit(user_id, guild_id, command)
             })
-            .await
-            .ok()
-            .flatten();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
-    }
-
-    async fn emit_loan_neon(
-        &self,
-        channel_id: Option<u64>,
-        user_id: i64,
-        guild_id: Option<i64>,
-        amount: i64,
-        total_owed: i64,
-        is_negative: bool,
-    ) {
-        let Some(channel_id) = channel_id else {
-            return;
-        };
-        let (Ok(discord_id), Ok(guild_id)) = (
-            u64::try_from(user_id),
-            guild_id.map_or(Ok(0), u64::try_from),
-        ) else {
-            return;
-        };
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_loan(discord_id, Some(guild_id), amount, total_owed, is_negative)
-            })
-            .await
-            .ok()
-            .flatten();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
-    }
-
-    async fn emit_bankruptcy_neon(
-        &self,
-        channel_id: Option<u64>,
-        user_id: i64,
-        user_display_name: &str,
-        guild_id: Option<i64>,
-        debt_cleared: i64,
-        filing_number: i64,
-    ) -> bool {
-        let Some(channel_id) = channel_id else {
-            return false;
-        };
-        let (Ok(discord_id), Ok(guild_id), Ok(filing_number)) = (
-            u64::try_from(user_id),
-            guild_id.map_or(Ok(0), u64::try_from),
-            u32::try_from(filing_number),
-        ) else {
-            return false;
-        };
-        let user_display_name = user_display_name.to_owned();
-        let now = unix_seconds().unwrap_or_default();
-        let result = self
-            .run_neon(move |neon| {
-                neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                neon.on_bankruptcy_named(
-                    discord_id,
-                    Some(guild_id),
-                    &user_display_name,
-                    debt_cleared,
-                    filing_number,
-                )
-            })
-            .await
-            .ok()
-            .flatten();
-        let fired = result.is_some();
-        if let Some(result) = result {
-            self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                .await;
-        }
-        fired
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3966,31 +3187,15 @@ impl BettingInteractionHandler {
                 )
                 .await
                 .map_err(|error| error.to_string());
-            if response.is_ok()
-                && let (Ok(discord_id), Ok(guild_id)) =
-                    (u64::try_from(user_id), u64::try_from(guild_id))
-            {
-                let now = unix_seconds().unwrap_or_default();
-                let result = self
-                    .run_neon(move |neon| {
-                        neon.set_now_seconds(u64::try_from(now.max(0)).unwrap_or_default());
-                        neon.on_cooldown_hit(discord_id, Some(guild_id), "gamba")
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                if let Some(result) = result
-                    && let Some(channel_id) = channel_id
-                {
-                    self.emit_neon_result(channel_id, result, guild_id as i64, Some(user_id))
-                        .await;
-                }
+            if response.is_ok() {
+                self.emit_cooldown_neon(channel_id, user_id, Some(guild_id), "gamba")
+                    .await;
             }
             return response;
         }
         let admin_bypass = self.config.admin_user_ids.contains(&user_id)
             || member_permissions & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0;
-        let now = unix_seconds()?;
+        let now = unix_now();
         if !bonus_spin {
             let path = self.database_path.clone();
             let preflight = sqlite("gamba interaction preflight", move || {
@@ -4007,7 +3212,7 @@ impl BettingInteractionHandler {
         let user_display_name = self.render_player_name(user_id, Some(guild_id)).await;
         let config = self.config.clone();
         let path = self.database_path.clone();
-        let event_config = economy_event_config(&config);
+        let event_config = config.economy_events.clone();
         let event_path = self.database_path.clone();
         let vanity_taxable_ids = self.vanity_tax.taxable_ids(guild_id);
         let wheel_display_name = user_display_name.clone();
@@ -4058,10 +3263,7 @@ impl BettingInteractionHandler {
         let completion_message = outcome.completion_message.clone();
         let completion_embed = outcome.completion_embed.clone();
         let completion_delay = outcome.completion_delay;
-        let neon_wheel_result = outcome.neon_wheel_result;
-        let neon_wheel_balance_before = outcome.neon_wheel_balance_before;
-        let neon_wheel_balance = outcome.neon_wheel_balance;
-        let neon_lightning = outcome.neon_lightning;
+        let neon = outcome.neon;
         if let (Some(announcement), Some(channel_id)) =
             (outcome.golden_announcement.clone(), channel_id)
             && let Err(error) = self
@@ -4071,7 +3273,6 @@ impl BettingInteractionHandler {
         {
             tracing::warn!(%error, user_id, guild_id, "golden wheel announcement failed");
         }
-        let neon_channel_id = channel_id.unwrap_or_default();
         // Python sends the wheel reveal publicly in the configured gamba
         // channel. Errors (wrong channel/cooldown/registration) remain
         // ephemeral above; only the successful reveal is public.
@@ -4136,36 +3337,8 @@ impl BettingInteractionHandler {
             let _ = responder.edit_original(completion).await;
         }
         if delivery.is_ok() {
-            let wheel_fired =
-                neon_wheel_result
-                    .filter(|value| *value < 0)
-                    .map(|value| async move {
-                        self.emit_gamba_neon(
-                            neon_channel_id,
-                            user_id,
-                            guild_id,
-                            value,
-                            neon_wheel_balance_before.unwrap_or_default(),
-                            neon_wheel_balance.unwrap_or_default(),
-                        )
-                        .await
-                    });
-            let wheel_fired = match wheel_fired {
-                Some(future) => future.await,
-                None => false,
-            };
-            if !wheel_fired {
-                let lightning_fired = if let Some((total, players)) = neon_lightning {
-                    self.emit_gamba_lightning(neon_channel_id, user_id, guild_id, total, players)
-                        .await
-                } else {
-                    false
-                };
-                if !lightning_fired {
-                    self.emit_gamba_milestone(neon_channel_id, user_id, guild_id)
-                        .await;
-                }
-            }
+            self.emit_spin_neon(channel_id, user_id, guild_id, neon)
+                .await;
         }
         delivery.map(drop)
     }
@@ -4249,7 +3422,7 @@ impl BettingInteractionHandler {
         let effects = {
             let path = self.database_path.clone();
             sqlite("tip mana effects", move || {
-                active_mana_effects(&path, user_id, Some(guild_id), unix_seconds()?)
+                active_mana_effects(&path, user_id, Some(guild_id))
             })
             .await
             .unwrap_or_default()
@@ -4335,7 +3508,7 @@ impl BettingInteractionHandler {
                 if let Some(tip_id) = tip_id {
                     let activity_path = self.database_path.clone();
                     let activity_source = format!("tip:{tip_id}");
-                    let activity_now = unix_seconds().unwrap_or_default();
+                    let activity_now = unix_now();
                     let _ = sqlite("tip pet activity", move || {
                         record_betting_pet_activity(
                             &activity_path,
@@ -4355,11 +3528,11 @@ impl BettingInteractionHandler {
                         effects.green_steady_bonus as f64,
                         self.config.minigame_jc_delta_scale,
                     );
-                    let event_config = economy_event_config(&self.config);
+                    let event_config = self.config.economy_events.clone();
                     let event_path = self.database_path.clone();
                     let bonus = sqlite("tip economy-event reward", move || {
                         SqliteEconomyEventService::new(event_path, event_config)
-                            .adjust_reward_at(guild_id, base_bonus, unix_seconds()?)
+                            .adjust_reward_at(guild_id, base_bonus, unix_now())
                             .map_err(|error| error.to_string())
                     })
                     .await
@@ -4420,7 +3593,7 @@ impl BettingInteractionHandler {
                 }
                 if effects.swamp_siphon {
                     let path = self.database_path.clone();
-                    let event_id = format!("tip:{user_id}:{target}:{}", unix_seconds()?);
+                    let event_id = format!("tip:{user_id}:{target}:{}", unix_now());
                     let scale = self.config.minigame_jc_delta_scale;
                     if let Ok(Some(siphoned)) = sqlite("tip Swamp siphon", move || {
                         apply_swamp_siphon(&path, guild_id, user_id, scale, &event_id)
@@ -4438,7 +3611,7 @@ impl BettingInteractionHandler {
                 } else {
                     format!("\n{}", mana_notes.join(" | "))
                 };
-                let badge = format_mana_badge(Some(&effects));
+                let badge = format_mana_badge(&effects);
                 let prefix = if badge.is_empty() {
                     String::new()
                 } else {
@@ -4457,16 +3630,18 @@ impl BettingInteractionHandler {
                     .await
                     .map_err(|error| error.to_string());
                 if response.is_ok() {
-                    self.emit_tip_neon(
-                        channel_id,
-                        user_id,
-                        guild_id,
-                        &user_display_name,
-                        &target_name,
-                        amount,
-                        fee,
-                    )
-                    .await;
+                    self.neon
+                        .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                            neon.on_tip(
+                                user_id,
+                                guild_id,
+                                &user_display_name,
+                                &target_name,
+                                amount,
+                                fee,
+                            )
+                        })
+                        .await;
                 }
                 response
             }
@@ -4568,7 +3743,7 @@ impl BettingInteractionHandler {
         let path = self.database_path.clone();
         let effects_path = self.database_path.clone();
         let effects = sqlite("bankruptcy mana effects", move || {
-            active_mana_effects(&effects_path, user_id, guild_id, unix_seconds()?)
+            active_mana_effects(&effects_path, user_id, guild_id)
         })
         .await
         .unwrap_or_default();
@@ -4578,7 +3753,7 @@ impl BettingInteractionHandler {
             fresh_start_balance: self.config.bankruptcy_fresh_start_balance,
             cooldown_seconds: self.config.bankruptcy_cooldown_seconds,
             penalty_games: bankruptcy_penalty_games(self.config.bankruptcy_penalty_games, &effects),
-            now: unix_seconds()?,
+            now: unix_now(),
         };
         let result = sqlite("economy bankruptcy", move || {
             BankruptcyRepository::new(path)
@@ -4635,7 +3810,7 @@ impl BettingInteractionHandler {
             ),
             DeclarationOutcome::Cooldown { remaining_seconds } => format!(
                 "{user_display_name} cannot file again yet. Try again <t:{}:R>.",
-                unix_seconds()?.saturating_add(remaining_seconds)
+                unix_now().saturating_add(remaining_seconds)
             ),
         };
         let response = match roast_details {
@@ -4669,20 +3844,19 @@ impl BettingInteractionHandler {
         if response.is_ok()
             && let Some((debt_cleared, filing_number)) = neon_data
         {
-            let fired = self
-                .emit_bankruptcy_neon(
-                    channel_id,
-                    user_id,
-                    &user_display_name,
-                    guild_id,
-                    debt_cleared,
-                    filing_number,
-                )
+            let guild_id = guild_id.unwrap_or_default();
+            let filing_number = u32::try_from(filing_number).unwrap_or(u32::MAX);
+            self.neon
+                .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                    neon.on_bankruptcy(
+                        user_id,
+                        guild_id,
+                        &user_display_name,
+                        debt_cleared,
+                        filing_number,
+                    )
+                })
                 .await;
-            if !fired && let (Some(channel_id), Some(guild_id)) = (channel_id, guild_id) {
-                self.emit_gamba_milestone(channel_id, user_id, guild_id)
-                    .await;
-            }
         } else if response.is_ok() && bankruptcy_cooldown_hit {
             self.emit_cooldown_neon(channel_id, user_id, guild_id, "bankruptcy")
                 .await;
@@ -4723,7 +3897,7 @@ impl BettingInteractionHandler {
         let effects = {
             let path = self.database_path.clone();
             sqlite("loan mana effects", move || {
-                active_mana_effects(&path, user_id, guild_id, unix_seconds()?)
+                active_mana_effects(&path, user_id, guild_id)
             })
             .await
             .unwrap_or_default()
@@ -4733,23 +3907,22 @@ impl BettingInteractionHandler {
             self.config.loan_fee_rate,
             self.config.loan_max_amount,
         );
-        let policy = LoanPolicy {
+        let terms = LoanTerms {
             cooldown_seconds: self.config.loan_cooldown_seconds,
-            max_amount: self.config.loan_max_amount,
-            fee_rate: self.config.loan_fee_rate,
-            max_debt: self.config.max_debt,
+            max_amount: modifiers.limit,
+            fee_rate: modifiers.fee_rate,
         };
         let path = self.database_path.clone();
         let result = sqlite("economy loan", move || {
-            LoanService::new(LoanRepository::new(path), policy)
-                .execute_loan(
-                    user_id,
-                    amount,
-                    guild_id,
-                    Some(modifiers.fee_rate),
-                    Some(modifiers.limit),
-                )
-                .map_err(|error| error.to_string())
+            issue_loan(
+                &LoanRepository::new(path),
+                user_id,
+                guild_id,
+                amount,
+                terms,
+                unix_now(),
+            )
+            .map_err(|error| error.to_string())
         })
         .await;
         match result {
@@ -4782,7 +3955,7 @@ impl BettingInteractionHandler {
                 }
                 if effects.swamp_siphon {
                     let path = self.database_path.clone();
-                    let event_id = format!("loan:{user_id}:{}", unix_seconds()?);
+                    let event_id = format!("loan:{user_id}:{}", unix_now());
                     let scale = self.config.minigame_jc_delta_scale;
                     if let Ok(Some(siphoned)) = sqlite("loan Swamp siphon", move || {
                         apply_swamp_siphon(
@@ -4803,7 +3976,7 @@ impl BettingInteractionHandler {
                 } else {
                     format!("\n{}", mana_notes.join(" | "))
                 };
-                let badge = format_mana_badge(Some(&effects));
+                let badge = format_mana_badge(&effects);
                 let title_prefix = if badge.is_empty() {
                     String::new()
                 } else {
@@ -4900,15 +4073,18 @@ impl BettingInteractionHandler {
                     )
                     .await;
                 if response.is_ok() {
-                    self.emit_loan_neon(
-                        channel_id,
-                        user_id,
-                        guild_id,
-                        loan.amount,
-                        loan.total_owed,
-                        loan.was_negative_loan,
-                    )
-                    .await;
+                    let guild_id = guild_id.unwrap_or_default();
+                    self.neon
+                        .fire(channel_id, guild_id, Some(user_id), move |neon| {
+                            neon.on_loan(
+                                user_id,
+                                guild_id,
+                                loan.amount,
+                                loan.total_owed,
+                                loan.was_negative_loan,
+                            )
+                        })
+                        .await;
                 }
                 response
             }
@@ -5213,10 +4389,10 @@ impl BettingInteractionHandler {
 
     async fn reserve_voting_restricted(&self, guild_id: i64) -> Result<bool, String> {
         let path = self.database_path.clone();
-        let event_config = economy_event_config(&self.config);
+        let event_config = self.config.economy_events.clone();
         sqlite("reserve voting restriction", move || {
             SqliteEconomyEventService::new(path, event_config)
-                .effects_at(guild_id, unix_seconds()?)
+                .effects_at(guild_id, unix_now())
                 .map(|effects| effects.reserve_voting_disabled)
                 .map_err(|error| error.to_string())
         })
@@ -5279,11 +4455,7 @@ impl BettingInteractionHandler {
                         return Err("No players with negative balance to receive funds.".to_owned());
                     }
                     repository
-                        .create_proposal_atomic(
-                            Some(guild_id),
-                            unix_seconds().map_err(|error| error.to_string())?,
-                            minimum,
-                        )
+                        .create_proposal_atomic(Some(guild_id), unix_now(), minimum)
                         .map_err(|error| error.to_string())
                 })
                 .await;
@@ -6351,13 +5523,7 @@ fn load_balance_statement(
     requested_page: usize,
 ) -> Result<Option<BalanceStatement>, String> {
     let Some(mut snapshot) = repository
-        .player_snapshot(
-            user_id,
-            guild_id,
-            BALANCE_LEDGER_PAGE_SIZE,
-            0,
-            unix_seconds()?,
-        )
+        .player_snapshot(user_id, guild_id, BALANCE_LEDGER_PAGE_SIZE, 0, unix_now())
         .map_err(|error| error.to_string())?
     else {
         return Ok(None);
@@ -6934,20 +6100,20 @@ async fn charge_wrong_channel(path: &Path, user_id: i64, guild_id: i64) -> Resul
     .await
 }
 
-fn unix_seconds() -> Result<i64, String> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is before Unix epoch".to_owned())
-        .and_then(|duration| {
-            i64::try_from(duration.as_secs())
-                .map_err(|_| "system timestamp exceeds SQLite range".to_owned())
-        })
+fn active_mana_effects(
+    path: &Path,
+    user_id: i64,
+    guild_id: Option<i64>,
+) -> Result<ManaEffects, String> {
+    ManaRepository::new(path)
+        .active_effects(user_id, guild_id, unix_now())
+        .map_err(|error| error.to_string())
 }
 
 /// Penalty games a new bankruptcy filing records: Black mana's Swamp effect
 /// caps the configured count, so the declaration writes it in one step.
 fn bankruptcy_penalty_games(configured: i64, effects: &ManaEffects) -> i64 {
-    if effects.color.as_deref() == Some("Black") {
+    if effects.land == Some(Land::Swamp) {
         configured.min(effects.swamp_bankruptcy_games.max(0))
     } else {
         configured
@@ -7035,7 +6201,7 @@ fn apply_swamp_siphon(
         Some(50),
         true,
         false,
-        unix_seconds()?.max(0),
+        unix_now().max(0),
     )?;
     Ok((settled.applied > 0).then_some(settled.applied))
 }
@@ -7140,10 +6306,7 @@ fn spin_once(
                 // Python presents only the choice embed/buttons at this stage
                 // and renders the selected wedge after the button resolves.
                 attachment: None,
-                neon_wheel_result: None,
-                neon_wheel_balance_before: None,
-                neon_wheel_balance: None,
-                neon_lightning: None,
+                neon: SpinNeon::default(),
                 golden_announcement: None,
             })
         }
@@ -7192,16 +6355,7 @@ fn spin_once(
             }
             result.completion_embed = Some(result_embed);
             result.completion_delay = BETTING_WHEEL_DISPLAY_DELAY;
-            // Python evaluates Neon against the post-policy wedge. This avoids
-            // firing the bankrupt hook after a Comeback pardon changed a
-            // negative wedge into LOSE/zero, and preserves the event-adjusted
-            // loss amount.
-            if let Some(value) = outcome.neon_wheel_loss() {
-                result.neon_wheel_result = Some(value);
-                result.neon_wheel_balance_before = Some(outcome.balance_before);
-                result.neon_wheel_balance = Some(outcome.balance);
-            }
-            result.neon_lightning = outcome.neon_lightning;
+            result.neon = SpinNeon::new(&outcome);
             result.golden_announcement = golden_announcement;
             Ok(result)
         }
@@ -7288,10 +6442,7 @@ fn spin_result_with_attachment(
         completion_delay: Duration::ZERO,
         pending: None,
         attachment,
-        neon_wheel_result: None,
-        neon_wheel_balance_before: None,
-        neon_wheel_balance: None,
-        neon_lightning: None,
+        neon: SpinNeon::default(),
         golden_announcement: None,
     }
 }
@@ -7982,17 +7133,13 @@ fn resolve_pending_wheel(
             false,
         );
     }
-    let neon_loss = outcome.neon_wheel_loss();
     Ok(PendingWheelResolution {
         message: format!(
             "🎡 **{}**\nYou spun **{}** {}. Balance: **{}** {}.{presentation_note}",
             outcome.landed.label, result_label, JOPACOIN_EMOTE, outcome.balance, JOPACOIN_EMOTE
         ),
         completion_embed,
-        neon_wheel_result: neon_loss,
-        neon_wheel_balance_before: neon_loss.map(|_| outcome.balance_before),
-        neon_wheel_balance: neon_loss.map(|_| outcome.balance),
-        neon_lightning: outcome.neon_lightning,
+        neon: SpinNeon::new(&outcome),
     })
 }
 

@@ -40,6 +40,8 @@ impl DeadlockHostRepository {
             path: path.as_ref().to_owned(),
         }
     }
+
+    #[cfg(any(test, feature = "test-support"))]
     /// Called once at match creation. `false` is a permanent manual fallback;
     /// the worker never scans and adopts unreserved matches later.
     pub fn reserve(

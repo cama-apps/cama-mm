@@ -76,9 +76,15 @@ fn is_known_tunnel_name(name: &str) -> bool {
         })
 }
 
+fn seeded_service(seed: u64) -> DigTunnelNamingService {
+    DigTunnelNamingService::new(FastrandTunnelNameEntropy {
+        rng: fastrand::Rng::with_seed(seed),
+    })
+}
+
 #[test]
 fn test_always_returns_a_known_pool_name() {
-    let mut service = DigTunnelNamingService::new(FastrandTunnelNameEntropy::seeded(2_024));
+    let mut service = seeded_service(2_024);
     for _ in 0..500 {
         assert!(is_known_tunnel_name(&service.generate_tunnel_name()));
     }
@@ -86,7 +92,7 @@ fn test_always_returns_a_known_pool_name() {
 
 #[test]
 fn test_names_are_non_blank_strings() {
-    let mut service = DigTunnelNamingService::new(FastrandTunnelNameEntropy::seeded(11));
+    let mut service = seeded_service(11);
     for _ in 0..200 {
         assert!(!service.generate_tunnel_name().trim().is_empty());
     }
@@ -94,7 +100,7 @@ fn test_names_are_non_blank_strings() {
 
 #[test]
 fn test_all_three_pools_are_reachable() {
-    let mut service = DigTunnelNamingService::new(FastrandTunnelNameEntropy::seeded(777));
+    let mut service = seeded_service(777);
     let mut saw_adjective_noun = false;
     let mut saw_title = false;
     let mut saw_silly = false;
@@ -114,7 +120,7 @@ fn test_all_three_pools_are_reachable() {
 #[test]
 fn test_seeded_generation_is_deterministic() {
     let sequence = |seed| {
-        let mut service = DigTunnelNamingService::new(FastrandTunnelNameEntropy::seeded(seed));
+        let mut service = seeded_service(seed);
         (0..20)
             .map(|_| service.generate_tunnel_name())
             .collect::<Vec<_>>()
@@ -124,7 +130,7 @@ fn test_seeded_generation_is_deterministic() {
 
 #[test]
 fn test_weighting_roughly_matches_40_35_25() {
-    let mut service = DigTunnelNamingService::new(FastrandTunnelNameEntropy::seeded(20_260_516));
+    let mut service = seeded_service(20_260_516);
     let mut adjective_noun = 0_u64;
     let mut title = 0_u64;
     let mut silly = 0_u64;

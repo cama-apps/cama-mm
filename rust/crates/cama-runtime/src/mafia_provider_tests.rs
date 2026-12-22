@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use cama_db::low_priority_repository::SetLowPriorityInput;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
@@ -284,15 +284,10 @@ async fn migrated_sqlite_resolution_wires_bookie_mvp_overflow_and_taxes() {
         })
         .expect("record Bookie wager");
 
-    let mut container =
-        ServiceContainer::new(fixture.database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("economy service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        fixture.database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     vanity_tax.update_member(77, 2, None);
     let discord = Arc::new(RecordingDiscord::default());
     let mafia_port = Arc::new(RecordingMafiaPort::default());
@@ -472,15 +467,10 @@ async fn migrated_sqlite_resolution_taxes_active_low_priority_profit() {
         })
         .expect("record lynch vote");
 
-    let mut container =
-        ServiceContainer::new(fixture.database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("economy service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        fixture.database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     let discord = Arc::new(RecordingDiscord::default());
     let mafia_port = Arc::new(RecordingMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
@@ -1104,14 +1094,10 @@ fn media_fixture() -> MediaFixture {
         .expect("read media game")
         .expect("media game");
 
-    let mut container = ServiceContainer::new(database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("media service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     let discord = Arc::new(RecordingDiscord::default());
     let mafia_port = Arc::new(RecordingMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
@@ -1132,15 +1118,10 @@ fn media_fixture() -> MediaFixture {
 }
 
 fn second_media_provider(fixture: &MediaFixture) -> MafiaRegistrationProvider {
-    let mut container =
-        ServiceContainer::new(fixture._database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("second Mafia service components")
-            .vanity_tax_service,
-    );
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        fixture._database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
     let discord: Arc<dyn DiscordTransport> = fixture.discord.clone();
     let mafia_port: Arc<dyn MafiaDiscordPort> = fixture.mafia_port.clone();
     MafiaRegistrationProvider::new_with_mafia_port(
@@ -2367,15 +2348,11 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
     let database = NamedTempFile::new().expect("composition database");
     crate::test_support::initialize_test_database(database.path())
         .expect("initialize composition schema");
-    let mut container = ServiceContainer::new(database.path(), ServiceContainerOptions::default());
-    container.initialize();
-    let vanity_tax = Arc::clone(
-        &container
-            .components()
-            .expect("service container components")
-            .vanity_tax_service,
-    );
-    let discord = Arc::new(crate::serenity_transport::SerenityDiscordTransport::new());
+    let vanity_tax = Arc::new(VanityTaxService::new(
+        database.path(),
+        DEFAULT_VANITY_TAX_RATE,
+    ));
+    let discord = Arc::new(crate::serenity_transport::SerenityDiscordTransport::default());
     let mafia_port = Arc::new(CompositionMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
         database.path(),
@@ -2392,7 +2369,7 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
         database.path(),
         &composition_config(),
         Arc::clone(&provider.handler.vanity_tax),
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::new()),
+        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
     );
     let mut default_builder = RegistryBuilder::default();
     default_builder

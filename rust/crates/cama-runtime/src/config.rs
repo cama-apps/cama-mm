@@ -1,4 +1,3 @@
-use std::env;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,10 +48,6 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| env::var(name).ok())
-    }
-
     pub fn from_lookup(
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {

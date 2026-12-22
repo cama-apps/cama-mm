@@ -7,6 +7,96 @@ use tempfile::NamedTempFile;
 use super::*;
 use crate::test_support::FastTestDatabase;
 
+impl MafiaRepository {
+    fn is_opted_out(
+        &self,
+        guild_id: Option<i64>,
+        discord_id: i64,
+    ) -> Result<bool, MafiaRepositoryError> {
+        Ok(self
+            .connection()?
+            .query_row(
+                "SELECT 1 FROM mafia_optout WHERE discord_id=?1 AND guild_id=?2",
+                params![discord_id, Self::normalize_guild_id(guild_id)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn get_signups(&self, guild_id: Option<i64>) -> Result<Vec<i64>, MafiaRepositoryError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT discord_id FROM mafia_signups
+             WHERE guild_id=?1 AND week_start=?2 ORDER BY created_at,discord_id",
+        )?;
+        Ok(statement
+            .query_map(
+                params![Self::normalize_guild_id(guild_id), SIGNUP_BUCKET],
+                |row| row.get(0),
+            )?
+            .collect::<Result<_, _>>()?)
+    }
+
+    fn bounty_count(&self, game_id: i64, day_number: i64) -> Result<i64, MafiaRepositoryError> {
+        Ok(self.connection()?.query_row(
+            "SELECT COUNT(*) FROM mafia_bounties WHERE game_id=?1 AND day_number=?2",
+            params![game_id, day_number],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+impl MafiaRepository {
+    /// Test fixture: mark a game resolved without settlement.
+    fn finalize_game(
+        &self,
+        game_id: i64,
+        winner: MafiaWinner,
+        payout_per_winner: i64,
+        mvp_id: Option<i64>,
+    ) -> Result<(), MafiaRepositoryError> {
+        self.connection()?.execute(
+            "UPDATE mafia_games SET phase='RESOLVED',winner=?1,payout_per_winner=?2,
+                 mvp_id=?3,day_ended_at=?4 WHERE game_id=?5",
+            params![
+                winner.as_str(),
+                payout_per_winner,
+                mvp_id,
+                unix_now(),
+                game_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Resolve a correct-read bounty without allowing its parked stake to
+    /// consume unrelated nonprofit revenue.
+    fn resolve_day_bounties(
+        &self,
+        game_id: i64,
+        guild_id: Option<i64>,
+        day_number: i64,
+        lynched_id: Option<i64>,
+        lynched_was_mafia: bool,
+        alive_count: i64,
+    ) -> Result<BountyResolution, MafiaRepositoryError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = resolve_bounties(
+            &transaction,
+            game_id,
+            Self::normalize_guild_id(guild_id),
+            day_number,
+            lynched_id,
+            lynched_was_mafia,
+            alive_count,
+        )?;
+        transaction.commit()?;
+        Ok(result)
+    }
+}
+
 const GUILD: i64 = 42_424;
 const OTHER_GUILD: i64 = 42_425;
 
@@ -173,15 +263,6 @@ fn test_create_and_fetch_game() {
     assert_eq!(game.phase, MafiaPhase::Night);
     assert_eq!(game.twist_event, Some(MafiaTwist::BloodMoon));
     assert_eq!(game.roster_size, 8);
-    assert_eq!(
-        fixture
-            .repository
-            .get_game_for_date(Some(GUILD), "2026-04-24")
-            .expect("date")
-            .expect("same")
-            .game_id,
-        game_id
-    );
 }
 
 #[test]
@@ -369,40 +450,6 @@ fn test_add_and_get_players() {
     assert!(fetched[0].is_godfather);
     assert_eq!(fetched[0].role, MafiaRole::Mafia);
     assert_eq!(fetched[1].hero_name.as_deref(), Some("CM"));
-}
-
-#[test]
-fn test_get_alive_players_filters() {
-    let fixture = Fixture::new();
-    let game_id = fixture.game(MafiaPhase::Night);
-    fixture
-        .repository
-        .add_players(
-            game_id,
-            &[
-                player(game_id, 1, MafiaRole::Mafia),
-                player(game_id, 2, MafiaRole::Townie),
-                player(game_id, 3, MafiaRole::Townie),
-            ],
-        )
-        .expect("players");
-    fixture
-        .repository
-        .set_player_alive(game_id, 2, false, Some(MafiaPhase::Night))
-        .expect("kill");
-    let alive = fixture
-        .repository
-        .get_alive_players(game_id, None)
-        .expect("alive");
-    assert_eq!(
-        alive.iter().map(|p| p.discord_id).collect::<BTreeSet<_>>(),
-        BTreeSet::from([1, 3])
-    );
-    let town = fixture
-        .repository
-        .get_alive_players(game_id, Some(MafiaRole::Townie))
-        .expect("town");
-    assert_eq!(town.iter().map(|p| p.discord_id).collect::<Vec<_>>(), [3]);
 }
 
 #[test]

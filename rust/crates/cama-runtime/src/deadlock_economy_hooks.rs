@@ -3,6 +3,7 @@ use std::path::Path;
 
 use cama_db::deadlock_betting::DeadlockBettingRepository;
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
+use cama_domain::mana::mana_day_label_at;
 
 pub type BloodPactRecovery = Vec<(String, Result<i64, String>)>;
 
@@ -19,7 +20,7 @@ pub fn recover_blood_pacts(path: &Path) -> Result<BloodPactRecovery, String> {
         .into_iter()
         .map(|job| {
             let result = (|| {
-                let mana_date = crate::match_provider::pacific_mana_day(job.occurred_at)?;
+                let mana_date = mana_day_label_at(job.occurred_at);
                 let receipt = engine
                     .settle(&DigBloodPactSettlementRequest {
                         target_id: job.discord_id,
@@ -80,7 +81,7 @@ mod tests {
                 event_key: job.event_key.clone(),
                 minigame_jc_delta_scale: 1.0,
                 occurred_at: now,
-                mana_date: crate::match_provider::pacific_mana_day(now).unwrap(),
+                mana_date: mana_day_label_at(now),
             })
             .unwrap();
         assert_eq!(first.applied_amount, 10);

@@ -181,13 +181,6 @@ pub struct DigFlavorGathered {
     pub names: BTreeMap<i64, String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DigSplashGathered {
-    pub digger_name: Option<String>,
-    pub digger_depth: i64,
-    pub names: BTreeMap<i64, String>,
-}
-
 #[derive(Clone, Debug)]
 pub struct DigFlavorRepository {
     path: PathBuf,
@@ -272,36 +265,6 @@ impl DigFlavorRepository {
             social_actions: social_rows,
             recent_actions: recent_rows,
             player_rank,
-            names,
-        })
-    }
-
-    /// Minimal splash projection: one tunnel depth query and one guild-scoped
-    /// display-name query. It deliberately does not load balances,
-    /// action history, rank, or DM context.
-    pub fn gather_splash(
-        &self,
-        digger_id: i64,
-        guild_id: i64,
-        victim_ids: &[i64],
-    ) -> Result<DigSplashGathered, DigFlavorRepositoryError> {
-        let connection = self.connection()?;
-        let depth = connection
-            .query_row(
-                "SELECT COALESCE(depth, 0) FROM tunnels
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![digger_id, guild_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let mut ids = Vec::with_capacity(victim_ids.len() + 1);
-        ids.push(digger_id);
-        ids.extend(victim_ids.iter().copied());
-        let names = load_names(&connection, guild_id, &ids)?;
-        Ok(DigSplashGathered {
-            digger_name: names.get(&digger_id).cloned(),
-            digger_depth: depth,
             names,
         })
     }

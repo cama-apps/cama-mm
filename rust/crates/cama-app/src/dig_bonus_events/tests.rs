@@ -243,14 +243,6 @@ fn test_package_deal_timeout_disables_expired_choices() {
 }
 
 #[test]
-fn test_package_deal_view_only_accepts_the_digger() {
-    let session = PackageDealSession::new(1, 99, candidates());
-    assert_eq!(session.candidates.len(), 4);
-    assert!(session.interaction_allowed(1));
-    assert!(!session.interaction_allowed(9));
-}
-
-#[test]
 fn test_dig_trivia_correct_answer_applies_dig_reward_policy_with_audit_context() {
     let economy = FakeEconomy::default();
     let mut session = trivia_session(scale_positive_dig_jc(15));

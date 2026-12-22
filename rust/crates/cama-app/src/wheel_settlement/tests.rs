@@ -263,16 +263,27 @@ fn hostile_mechanics_only_target_visible_guild_members() {
     );
 }
 
-/// Records every wheel reminder a settlement schedules.
+/// The end of the cooldown the wheel reminder reads back from the database.
+fn stored_wheel_reset(path: &Path, user_id: i64) -> i64 {
+    let last_spin = PlayerRepository::new(path)
+        .get_reminder_timestamps_bulk(&[user_id], Some(42))
+        .expect("read cooldown")
+        .get(&user_id)
+        .and_then(|anchors| anchors.last_wheel_spin)
+        .expect("recorded spin");
+    next_wheel_reset_at(last_spin)
+}
+
+/// Records every wheel reminder a settlement rebuilds.
 #[derive(Default)]
-struct RecordingReminders(Mutex<Vec<(i64, i64, i64)>>);
+struct RecordingReminders(Mutex<Vec<(i64, i64)>>);
 
 impl WheelReminderPort for RecordingReminders {
-    fn schedule_wheel(&self, user_id: i64, guild_id: i64, ready_at: i64) -> Result<(), String> {
+    fn rearm_wheel(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
         self.0
             .lock()
             .expect("reminder log")
-            .push((user_id, guild_id, ready_at));
+            .push((user_id, guild_id));
         Ok(())
     }
 }
@@ -356,8 +367,9 @@ fn direct_spin_schedules_one_wheel_reminder_at_its_cooldown_expiry() {
     };
     assert_eq!(
         reminders.0.into_inner().expect("reminder log"),
-        vec![(7, 42, next_spin_at)]
+        vec![(7, 42)]
     );
+    assert_eq!(stored_wheel_reset(database.path(), 7), next_spin_at);
 
     // A second spin inside the cooldown is refused and schedules nothing.
     let refused = RecordingReminders::default();
@@ -475,7 +487,7 @@ fn interactive_dividend_pays_from_the_visible_member_wealth() {
     assert_eq!(outcome.income.expect("dividend credit").gross, 20);
     assert_eq!(
         reminders.0.into_inner().expect("reminder log"),
-        vec![(7, 42, outcome.next_spin_at)]
+        vec![(7, 42)]
     );
 }
 

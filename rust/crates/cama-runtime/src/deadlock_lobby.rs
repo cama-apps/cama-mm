@@ -106,7 +106,7 @@ impl DeadlockHandler {
         let prepare = repo.clone();
         let mut publication = blocking(move || {
             prepare
-                .prepare_lobby_publication(guild, channel as i64, format, now())
+                .prepare_lobby_publication(guild, channel as i64, format, unix_now())
                 .map_err(|e| e.to_string())
         })
         .await?;
@@ -120,10 +120,10 @@ impl DeadlockHandler {
                 let missing = publication.clone();
                 publication = blocking(move || {
                     replace
-                        .replace_missing_lobby_message(guild, &missing, now())
+                        .replace_missing_lobby_message(guild, &missing, unix_now())
                         .map_err(|e| e.to_string())?;
                     replace
-                        .prepare_lobby_publication(guild, channel as i64, format, now())
+                        .prepare_lobby_publication(guild, channel as i64, format, unix_now())
                         .map_err(|e| e.to_string())
                 })
                 .await?;
@@ -188,7 +188,7 @@ impl DeadlockHandler {
         let saved = publication.clone();
         let message = positive_id(receipt.message_id)?;
         blocking(move || {
-            repo.save_lobby_message(guild, &saved, message, now())
+            repo.save_lobby_message(guild, &saved, message, unix_now())
                 .map_err(|e| e.to_string())
         })
         .await?;

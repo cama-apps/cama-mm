@@ -347,28 +347,6 @@ pub const CHALLENGING_GENERATORS: [Generator; 5] = [
     Generator::NightVisionCompare,
     Generator::TurnRate,
 ];
-pub const IMAGE_GENERATORS: [Generator; 20] = [
-    Generator::HeroByImage,
-    Generator::PrimaryAttribute,
-    Generator::AbilityToHero,
-    Generator::NeutralItemTier,
-    Generator::DamageType,
-    Generator::AbilityByIcon,
-    Generator::ItemByIcon,
-    Generator::InnateAbility,
-    Generator::ScepterUpgrade,
-    Generator::ShardUpgrade,
-    Generator::ItemCostExact,
-    Generator::AbilityLore,
-    Generator::ItemLore,
-    Generator::AbilityCooldown,
-    Generator::AbilityManaCost,
-    Generator::ItemActiveCooldown,
-    Generator::DagonDamageByLevel,
-    Generator::TurnRate,
-    Generator::VoicelineWithImage,
-    Generator::NightVisionCompare,
-];
 
 impl Generator {
     #[must_use]

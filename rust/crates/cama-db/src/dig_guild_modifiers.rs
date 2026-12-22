@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -68,39 +68,6 @@ impl DigGuildModifierRepository {
             })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
-
-    pub fn is_active(
-        &self,
-        guild_id: Option<i64>,
-        modifier_id: &str,
-        now: i64,
-    ) -> Result<bool, DigGuildModifierError> {
-        let connection = open_runtime_connection(&self.path)?;
-        connection
-            .query_row(
-                "SELECT 1 FROM dig_guild_modifiers
-                  WHERE guild_id=?1 AND modifier_id=?2 AND expires_at>?3
-                  LIMIT 1",
-                params![Self::normalize_guild_id(guild_id), modifier_id, now],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|row| row.is_some())
-            .map_err(Into::into)
-    }
-
-    #[cfg(test)]
-    pub fn clear_expired(&self, now: i64) -> Result<usize, DigGuildModifierError> {
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let removed = transaction.execute(
-            "DELETE FROM dig_guild_modifiers WHERE expires_at<=?1",
-            [now],
-        )?;
-        transaction.commit()?;
-        Ok(removed)
-    }
 }
 
 #[cfg(test)]
@@ -142,6 +109,18 @@ mod tests {
             .unwrap();
     }
 
+    fn is_active(
+        repository: &DigGuildModifierRepository,
+        guild_id: i64,
+        modifier_id: &str,
+    ) -> bool {
+        repository
+            .get_active(Some(guild_id), NOW)
+            .unwrap()
+            .iter()
+            .any(|row| row.modifier_id == modifier_id)
+    }
+
     #[test]
     fn test_set_then_active() {
         let (database, repository) = fixture();
@@ -152,21 +131,13 @@ mod tests {
             NOW + 600,
             r#"{"tax_per_dig":5}"#,
         );
-        assert!(
-            repository
-                .is_active(Some(GUILD), "helltide_active", NOW)
-                .unwrap()
-        );
+        assert!(is_active(&repository, GUILD, "helltide_active"));
     }
 
     #[test]
     fn test_inactive_when_unset() {
         let (_database, repository) = fixture();
-        assert!(
-            !repository
-                .is_active(Some(GUILD), "no_such_mod", NOW)
-                .unwrap()
-        );
+        assert!(!is_active(&repository, GUILD, "no_such_mod"));
     }
 
     #[test]
@@ -198,32 +169,10 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_expired_drops_rows() {
-        let (database, repository) = fixture();
-        seed(&database, GUILD, "stale", NOW + 600, "{}");
-        assert_eq!(repository.clear_expired(NOW + 600).unwrap(), 1);
-        let count = Connection::open(database.path())
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM dig_guild_modifiers", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[test]
     fn test_modifier_scoped_to_guild() {
         let (database, repository) = fixture();
         seed(&database, GUILD, "helltide_active", NOW + 600, "{}");
-        assert!(
-            repository
-                .is_active(Some(GUILD), "helltide_active", NOW)
-                .unwrap()
-        );
-        assert!(
-            !repository
-                .is_active(Some(OTHER_GUILD), "helltide_active", NOW)
-                .unwrap()
-        );
+        assert!(is_active(&repository, GUILD, "helltide_active"));
+        assert!(!is_active(&repository, OTHER_GUILD, "helltide_active"));
     }
 }

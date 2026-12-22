@@ -1,3 +1,4 @@
+use crate::registration::CommandOptionChoice;
 use std::sync::Mutex;
 
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};

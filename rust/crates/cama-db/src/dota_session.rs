@@ -7,14 +7,12 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::match_runtime::{
-    PendingMatchRecord, PendingMatchRepository, PendingMatchRepositoryError,
-};
+use crate::match_runtime::PendingMatchRepositoryError;
 use crate::open_runtime_connection;
 
 /// The durable Dota lobby lifecycle.
@@ -172,23 +170,11 @@ impl DotaSessionRepository {
         }
     }
 
-    /// Atomically reserve one pending-match identity and one dedicated host.
+    /// Claim the host account one pending match has reserved.
     ///
-    /// The `(guild, pending match)` lookup happens before the account lease
-    /// lookup so a retry receives `Existing` even when its account is already
-    /// leased by that same row.  A terminal row remains authoritative forever
-    /// and is never replaced by a retry.
-    pub fn claim_session(
-        &self,
-        guild_id: i64,
-        pending_match_id: i64,
-        account_key: &str,
-        payload: Value,
-        now: i64,
-    ) -> Result<DotaSessionClaim, DotaSessionRepositoryError> {
-        self.claim_session_inner(guild_id, pending_match_id, account_key, payload, now, false)
-    }
-
+    /// The match is looked up before the account lease, so a retry sees
+    /// `Existing` even when its own row holds the lease. Terminal rows stay
+    /// authoritative and are never replaced by a retry.
     pub fn claim_reserved_session(
         &self,
         guild_id: i64,
@@ -197,33 +183,16 @@ impl DotaSessionRepository {
         payload: Value,
         now: i64,
     ) -> Result<DotaSessionClaim, DotaSessionRepositoryError> {
-        self.claim_session_inner(guild_id, pending_match_id, account_key, payload, now, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn claim_session_inner(
-        &self,
-        guild_id: i64,
-        pending_match_id: i64,
-        account_key: &str,
-        payload: Value,
-        now: i64,
-        reserved: bool,
-    ) -> Result<DotaSessionClaim, DotaSessionRepositoryError> {
         if account_key.trim().is_empty() {
             return Err(DotaSessionRepositoryError::EmptyAccountKey);
         }
-        let encoded_payload = encode_payload(&payload)?;
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
         if let Some(existing) = query_session(&transaction, guild_id, pending_match_id)? {
-            transaction.commit()?;
             return Ok(DotaSessionClaim::Existing(existing));
         }
 
-        if reserved {
-            let eligible: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pending_matches p
+        let eligible: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM pending_matches p
                 WHERE p.guild_id=?1 AND p.pending_match_id=?2
                   AND json_extract(p.payload,'$.dota_host_account_key')=?3
                   AND NOT EXISTS(SELECT 1 FROM app_kv k WHERE k.guild_id=0 AND k.key='dota_host_withdrawn:'||p.guild_id||':'||p.pending_match_id)
@@ -234,40 +203,46 @@ impl DotaSessionRepository {
                   AND COALESCE(json_extract(p.payload,'$.shuffle_setup_complete'),1)!=0
                   AND COALESCE(json_extract(p.payload,'$.draft_setup_complete'),1)!=0
                   AND NOT EXISTS(SELECT 1 FROM matches m WHERE m.guild_id=?1 AND m.pending_match_id=?2))", params![guild_id,pending_match_id,account_key], |r|r.get(0))?;
-            if !eligible {
-                return Err(DotaSessionRepositoryError::ReservationUnavailable {
-                    guild_id,
-                    pending_match_id,
-                });
-            }
-        }
-        if let Some(busy) = query_active_account(&transaction, account_key)? {
-            transaction.commit()?;
-            return Ok(DotaSessionClaim::Busy(busy));
-        }
-
-        transaction.execute(
-            "INSERT INTO dota_sessions(
-                 guild_id, pending_match_id, account_key, phase,
-                 lobby_id, valve_match_id, payload, revision,
-                 created_at, updated_at, last_error
-             ) VALUES (?1, ?2, ?3, 'creating', NULL, NULL, ?4, 0, ?5, ?5, NULL)",
-            params![
+        if !eligible {
+            return Err(DotaSessionRepositoryError::ReservationUnavailable {
                 guild_id,
                 pending_match_id,
-                account_key,
-                encoded_payload,
-                now
-            ],
-        )?;
-        let created = query_session(&transaction, guild_id, pending_match_id)?.ok_or(
-            DotaSessionRepositoryError::SessionNotFound {
-                guild_id,
-                pending_match_id,
-            },
+            });
+        }
+        let claim = lease_account(
+            &transaction,
+            guild_id,
+            pending_match_id,
+            account_key,
+            &payload,
+            now,
         )?;
         transaction.commit()?;
-        Ok(DotaSessionClaim::Created(created))
+        Ok(claim)
+    }
+
+    /// Lease an account for a match that never reserved it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn claim_session(
+        &self,
+        guild_id: i64,
+        pending_match_id: i64,
+        account_key: &str,
+        payload: Value,
+        now: i64,
+    ) -> Result<DotaSessionClaim, DotaSessionRepositoryError> {
+        let mut connection = open_runtime_connection(&self.path)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let claim = lease_account(
+            &transaction,
+            guild_id,
+            pending_match_id,
+            account_key,
+            &payload,
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(claim)
     }
 
     /// Load one session under an explicit guild and pending-match guard.
@@ -377,25 +352,6 @@ impl DotaSessionRepository {
             .map_err(Into::into)
     }
 
-    /// Load a session by its globally unique non-null Valve match ID.
-    pub fn session_by_valve_match_id(
-        &self,
-        valve_match_id: &str,
-    ) -> Result<Option<DotaSessionRecord>, DotaSessionRepositoryError> {
-        let connection = open_runtime_connection(&self.path)?;
-        connection
-            .query_row(
-                "SELECT guild_id, pending_match_id, account_key, phase,
-                        lobby_id, valve_match_id, payload, revision,
-                        created_at, updated_at, last_error
-                   FROM dota_sessions WHERE valve_match_id=?1",
-                [valve_match_id],
-                row_to_session,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
     /// Persist all mutable lifecycle fields with an exact revision CAS.
     ///
     /// The account key and identity are immutable.  The returned record has
@@ -475,59 +431,6 @@ impl DotaSessionRepository {
             })?;
         transaction.commit()?;
         Ok(updated)
-    }
-
-    /// Change only the phase through the same optimistic update boundary.
-    pub fn transition_phase(
-        &self,
-        record: &DotaSessionRecord,
-        phase: DotaSessionPhase,
-        expected_revision: i64,
-        now: i64,
-    ) -> Result<DotaSessionRecord, DotaSessionRepositoryError> {
-        let mut next = record.clone();
-        next.phase = phase;
-        self.update(&next, expected_revision, now)
-    }
-
-    /// Attach a Dota lobby ID and increment the lifecycle revision atomically.
-    pub fn attach_lobby_id(
-        &self,
-        record: &DotaSessionRecord,
-        lobby_id: impl Into<String>,
-        expected_revision: i64,
-        now: i64,
-    ) -> Result<DotaSessionRecord, DotaSessionRepositoryError> {
-        let mut next = record.clone();
-        next.lobby_id = Some(lobby_id.into());
-        self.update(&next, expected_revision, now)
-    }
-
-    /// Attach a Valve match ID and increment the lifecycle revision
-    /// atomically.  The unique index rejects association with another row.
-    pub fn attach_valve_match_id(
-        &self,
-        record: &DotaSessionRecord,
-        valve_match_id: impl Into<String>,
-        expected_revision: i64,
-        now: i64,
-    ) -> Result<DotaSessionRecord, DotaSessionRepositoryError> {
-        let mut next = record.clone();
-        next.valve_match_id = Some(valve_match_id.into());
-        self.update(&next, expected_revision, now)
-    }
-
-    /// Mark the pending payload as having started gameplay. This wrapper
-    /// keeps lobby orchestration free to depend on its own repository
-    /// boundary.
-    pub fn close_betting_now(
-        &self,
-        guild_id: i64,
-        pending_match_id: i64,
-    ) -> Result<PendingMatchRecord, DotaSessionRepositoryError> {
-        PendingMatchRepository::new(&self.path)
-            .close_betting_now(guild_id, pending_match_id)
-            .map_err(Into::into)
     }
 
     /// Quarantine the old hosted game while recording a replacement against
@@ -815,6 +718,40 @@ fn ensure_valve_match_available(
         });
     }
     Ok(())
+}
+
+/// Start a session on an account that has no active one.
+fn lease_account(
+    transaction: &Transaction<'_>,
+    guild_id: i64,
+    pending_match_id: i64,
+    account_key: &str,
+    payload: &Value,
+    now: i64,
+) -> Result<DotaSessionClaim, DotaSessionRepositoryError> {
+    if let Some(busy) = query_active_account(transaction, account_key)? {
+        return Ok(DotaSessionClaim::Busy(busy));
+    }
+    transaction.execute(
+        "INSERT INTO dota_sessions(
+             guild_id, pending_match_id, account_key, phase,
+             lobby_id, valve_match_id, payload, revision,
+             created_at, updated_at, last_error
+         ) VALUES (?1, ?2, ?3, 'creating', NULL, NULL, ?4, 0, ?5, ?5, NULL)",
+        params![
+            guild_id,
+            pending_match_id,
+            account_key,
+            encode_payload(payload)?,
+            now
+        ],
+    )?;
+    query_session(transaction, guild_id, pending_match_id)?
+        .map(DotaSessionClaim::Created)
+        .ok_or(DotaSessionRepositoryError::SessionNotFound {
+            guild_id,
+            pending_match_id,
+        })
 }
 
 fn query_session(

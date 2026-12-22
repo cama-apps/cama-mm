@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cama_db::manashop_rework_repository::{DarkBargainSettlement, ManashopRepository};
-use chrono::Utc;
+use cama_domain::clock::{SharedClock, SystemClock};
 use tracing::info;
 
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
@@ -21,24 +21,12 @@ use crate::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 pub const MANASHOP_DEBT_WORKER_NAME: &str = "manashop_debt";
 pub const MANASHOP_DEBT_WAKE_INTERVAL: Duration = Duration::from_secs(3_600);
 
-trait UnixClock: Send + Sync {
-    fn now(&self) -> i64;
-}
-
-struct UtcClock;
-
-impl UnixClock for UtcClock {
-    fn now(&self) -> i64 {
-        Utc::now().timestamp()
-    }
-}
-
 /// Hourly production adapter around the repository's atomic, idempotent debt
 /// settlement operation.
 pub struct ManashopDebtWorker {
     repository: ManashopRepository,
     guild_source: Arc<dyn FirstGamePoolGuildSource>,
-    clock: Arc<dyn UnixClock>,
+    clock: SharedClock,
     wake_interval: Duration,
 }
 
@@ -51,7 +39,7 @@ impl ManashopDebtWorker {
         Self {
             repository: ManashopRepository::new(database_path),
             guild_source,
-            clock: Arc::new(UtcClock),
+            clock: Arc::new(SystemClock),
             wake_interval: MANASHOP_DEBT_WAKE_INTERVAL,
         }
     }
@@ -76,7 +64,7 @@ impl ManashopDebtWorker {
     fn with_clock_and_interval(
         database_path: impl AsRef<Path>,
         guild_source: Arc<dyn FirstGamePoolGuildSource>,
-        clock: Arc<dyn UnixClock>,
+        clock: SharedClock,
         wake_interval: Duration,
     ) -> Self {
         Self {

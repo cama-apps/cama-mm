@@ -209,19 +209,6 @@ impl DeadlockBettingRepository {
             .query_map(params![guild_id, discord_id, active_only], wager_row)?
             .collect::<std::result::Result<_, _>>()?)
     }
-    /// Test fixture: read the deadlock betting seed balance.
-    #[cfg(test)]
-    pub(crate) fn seed_balance(&self, guild_id: i64) -> Result<i64> {
-        Ok(self
-            .connection()?
-            .query_row(
-                "SELECT balance FROM deadlock_betting_funds WHERE guild_id=?1",
-                [guild_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
-    }
     /// Setup is one transaction: funding, participant blinds, opted-in
     /// investments, then opted-in spectator liquidity. No public bet can see
     /// or alter the market until every setup operation commits.
@@ -1531,7 +1518,16 @@ mod tests {
         record(&repo, 1);
         repo.settle_recorded(1, 1, 30).unwrap();
         repo.settle_recorded(1, 1, 31).unwrap();
-        assert_eq!(repo.seed_balance(1).unwrap(), 0);
+        let seed: i64 = repo
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(balance), 0) FROM deadlock_betting_funds WHERE guild_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seed, 0);
         let loans = crate::loan_repository::LoanRepository::new(&repo.path);
         assert_eq!(loans.get_nonprofit_fund(Some(1)).unwrap(), 25);
         assert_eq!(loans.get_nonprofit_fund(Some(2)).unwrap(), 0);

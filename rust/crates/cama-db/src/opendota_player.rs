@@ -42,8 +42,6 @@ pub struct BulkSteamIdLinkResult {
 
 #[derive(Debug, Error)]
 pub enum OpenDotaPlayerRepositoryError {
-    #[error("player {discord_id} does not exist")]
-    MissingPlayer { discord_id: i64 },
     #[error("Steam ID {steam_id} is already linked to another player ({owner_id})")]
     SteamIdAlreadyLinked { steam_id: i64, owner_id: i64 },
     #[error(
@@ -140,6 +138,7 @@ impl OpenDotaPlayerRepository {
         steam_identity::steam_ids_bulk(&connection, discord_ids, guild_id).map_err(Into::into)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Atomically update the compatibility column and global primary junction.
     ///
     /// This intentionally mirrors Python's cross-guild primary-account model:
@@ -161,7 +160,7 @@ impl OpenDotaPlayerRepository {
         )?;
         if players == 0 {
             transaction.rollback()?;
-            return Err(OpenDotaPlayerRepositoryError::MissingPlayer { discord_id });
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         transaction.execute(
             "UPDATE player_steam_ids SET is_primary=0 WHERE discord_id=?1",

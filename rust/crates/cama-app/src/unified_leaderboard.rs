@@ -20,7 +20,6 @@ use cama_domain::tip_service::{TipLeaderboardEntry, TipVolume};
 pub const SINGLE_SECTION_PAGE_SIZE: usize = 20;
 pub const MULTI_SECTION_PAGE_SIZE: usize = 8;
 pub const ALL_LEADERBOARD_ENTRIES_LIMIT: usize = i32::MAX as usize;
-pub const DEFAULT_LEADERBOARD_LIMIT: usize = 100;
 pub const TRIVIA_WINDOW_DAYS: i64 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,16 +71,6 @@ impl LeaderboardTab {
             "trivia" => Self::Trivia,
             "apm" => Self::Apm,
             _ => Self::Balance,
-        }
-    }
-
-    #[must_use]
-    pub const fn page_size(self) -> usize {
-        match self {
-            Self::Gambling | Self::Tips => MULTI_SECTION_PAGE_SIZE,
-            Self::Balance | Self::Glicko | Self::OpenSkill | Self::Trivia | Self::Apm => {
-                SINGLE_SECTION_PAGE_SIZE
-            }
         }
     }
 }
@@ -357,21 +346,6 @@ where
     R: UnifiedLeaderboardRepositoryPort,
 {
     #[must_use]
-    pub fn new(
-        repository: R,
-        guild_id: Option<i64>,
-        members: Option<GuildMemberDirectory>,
-    ) -> Self {
-        Self::with_options(
-            repository,
-            guild_id,
-            members,
-            LeaderboardTab::Balance,
-            DEFAULT_LEADERBOARD_LIMIT,
-        )
-    }
-
-    #[must_use]
     pub fn with_options(
         repository: R,
         guild_id: Option<i64>,
@@ -391,23 +365,6 @@ where
             limit,
             tab_states,
         }
-    }
-
-    #[must_use]
-    pub fn from_type_parameter(
-        repository: R,
-        guild_id: Option<i64>,
-        members: Option<GuildMemberDirectory>,
-        value: Option<&str>,
-        limit: usize,
-    ) -> Self {
-        Self::with_options(
-            repository,
-            guild_id,
-            members,
-            LeaderboardTab::from_type_parameter(value),
-            limit,
-        )
     }
 
     #[must_use]
@@ -475,20 +432,6 @@ where
         } else {
             self.limit
         }
-    }
-
-    #[must_use]
-    pub const fn repository(&self) -> &R {
-        &self.repository
-    }
-
-    pub const fn repository_mut(&mut self) -> &mut R {
-        &mut self.repository
-    }
-
-    #[must_use]
-    pub fn into_repository(self) -> R {
-        self.repository
     }
 
     /// Load one tab exactly once. A repository error leaves the tab unloaded,

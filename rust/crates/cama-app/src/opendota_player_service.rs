@@ -1,21 +1,21 @@
 //! Offline OpenDota player-profile policy and orchestration.
 //!
 //! No concrete HTTP or Discord dependency lives here. The production runtime
-//! must provide rate-limited HTTP, bundled hero metadata, player lookup, and a
-//! clock through the typed ports below. Successful profile and complete Dota
-//! tab results are cached for one hour; concurrent profile misses share one
-//! refresh keyed by `(Discord ID, Steam ID)`.
+//! must provide rate-limited HTTP, player lookup, and a clock through the typed
+//! ports below. Successful profile and complete Dota tab results are cached for
+//! one hour; concurrent profile misses share one refresh keyed by
+//! `(Discord ID, Steam ID)`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cama_db::opendota_player::{OpenDotaPlayerRepository, OpenDotaPlayerRepositoryError};
 use thiserror::Error;
 
-use crate::dedicated_lobby_channel::UserId;
 use crate::match_discovery::{SteamId, ValveMatchId};
+use cama_domain::clock::Clock;
+use cama_domain::guild::UserId;
 
 pub const CACHE_TTL_SECONDS: i64 = 3_600;
 
@@ -30,21 +30,6 @@ impl PlayerSteamIdPort for OpenDotaPlayerRepository {
 
     fn steam_id(&self, discord_id: UserId) -> Result<Option<SteamId>, Self::Error> {
         self.get_steam_id(discord_id.0).map(|id| id.map(SteamId))
-    }
-}
-
-pub trait OpenDotaPlayerClock: Send + Sync {
-    fn now_seconds(&self) -> i64;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemOpenDotaPlayerClock;
-
-impl OpenDotaPlayerClock for SystemOpenDotaPlayerClock {
-    fn now_seconds(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64)
     }
 }
 
@@ -66,7 +51,6 @@ impl OpenDotaPlayerPortError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerIdentity {
     pub persona_name: Option<String>,
-    pub avatar: Option<String>,
     pub rank_tier: Option<i64>,
     pub mmr_estimate: Option<i64>,
 }
@@ -132,98 +116,10 @@ pub trait OpenDotaPlayerApiPort: Send + Sync {
     ) -> Result<Vec<ProjectedMatch>, OpenDotaPlayerPortError>;
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum HeroAttribute {
-    Strength,
-    Agility,
-    Intelligence,
-    #[default]
-    Universal,
-}
-
-impl HeroAttribute {
-    #[must_use]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Strength => "str",
-            Self::Agility => "agi",
-            Self::Intelligence => "int",
-            Self::Universal => "all",
-        }
-    }
-
-    #[must_use]
-    pub fn from_bundled_name(value: &str) -> Self {
-        match value {
-            "strength" => Self::Strength,
-            "agility" => Self::Agility,
-            "intelligence" => Self::Intelligence,
-            _ => Self::Universal,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HeroMetadata {
     pub name: String,
-    pub attribute: HeroAttribute,
     pub role_weights: BTreeMap<String, f64>,
-}
-
-pub trait OpenDotaHeroCatalog: Send + Sync {
-    fn heroes(&self) -> Result<BTreeMap<i64, HeroMetadata>, OpenDotaPlayerPortError>;
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct RecordedHeroCatalog {
-    heroes: BTreeMap<i64, HeroMetadata>,
-}
-
-impl RecordedHeroCatalog {
-    #[must_use]
-    pub fn new(heroes: BTreeMap<i64, HeroMetadata>) -> Self {
-        Self { heroes }
-    }
-
-    #[must_use]
-    pub fn from_rows(rows: &[RecordedHeroRow<'_>]) -> Self {
-        let heroes = rows
-            .iter()
-            .map(|row| {
-                let role_weights = row
-                    .roles
-                    .split('|')
-                    .zip(row.role_levels.split('|'))
-                    .filter(|(role, _)| !role.is_empty())
-                    .map(|(role, level)| (role.to_owned(), level.parse().unwrap_or(1.0)))
-                    .collect();
-                (
-                    row.id,
-                    HeroMetadata {
-                        name: row.name.to_owned(),
-                        attribute: HeroAttribute::from_bundled_name(row.primary_attribute),
-                        role_weights,
-                    },
-                )
-            })
-            .collect();
-        Self { heroes }
-    }
-}
-
-impl OpenDotaHeroCatalog for RecordedHeroCatalog {
-    fn heroes(&self) -> Result<BTreeMap<i64, HeroMetadata>, OpenDotaPlayerPortError> {
-        Ok(self.heroes.clone())
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct RecordedHeroRow<'a> {
-    pub id: i64,
-    pub name: &'a str,
-    pub primary_attribute: &'a str,
-    pub roles: &'a str,
-    pub role_levels: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,7 +139,6 @@ pub struct RecentMatch {
 pub struct PlayerProfile {
     pub steam_id: SteamId,
     pub persona_name: String,
-    pub avatar: Option<String>,
     pub rank_tier: Option<i64>,
     pub mmr_estimate: Option<i64>,
     pub wins: i64,
@@ -252,22 +147,6 @@ pub struct PlayerProfile {
     pub averages: ProfileAverages,
     pub top_heroes: Vec<TopHero>,
     pub recent_matches: Vec<RecentMatch>,
-    pub last_match_id: Option<ValveMatchId>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProfileEmbedField {
-    pub name: String,
-    pub value: String,
-    pub inline: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProfileEmbedPlan {
-    pub title: String,
-    pub fields: Vec<ProfileEmbedField>,
-    pub footer: String,
-    pub last_match_id: Option<ValveMatchId>,
 }
 
 pub type Distribution = BTreeMap<String, f64>;
@@ -282,7 +161,6 @@ pub struct FullStats {
     pub total_losses: i64,
     pub total_win_rate: f64,
     pub averages: ProfileAverages,
-    pub attribute_distribution: Distribution,
     pub lane_distribution: Distribution,
     pub lane_parsed_count: usize,
     pub top_heroes: Vec<TopHero>,
@@ -297,26 +175,6 @@ pub struct FullStats {
 pub struct DotaTabStats {
     pub role_distribution: Option<Distribution>,
     pub full_stats: Option<FullStats>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProfileRequest {
-    pub discord_id: UserId,
-    pub force_refresh: bool,
-    pub steam_id: Option<SteamId>,
-    pub recent_matches: Option<Vec<ProjectedMatch>>,
-}
-
-impl ProfileRequest {
-    #[must_use]
-    pub const fn new(discord_id: UserId) -> Self {
-        Self {
-            discord_id,
-            force_refresh: false,
-            steam_id: None,
-            recent_matches: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -378,24 +236,23 @@ impl MatchPromise {
     }
 }
 
-pub struct OpenDotaPlayerService<P, A, C, H> {
+pub struct OpenDotaPlayerService<P, A, C> {
     player: P,
     api: A,
     clock: C,
-    heroes: H,
+    heroes: BTreeMap<i64, HeroMetadata>,
     cache: Mutex<CacheState>,
     profile_ready: Condvar,
 }
 
-impl<P, A, C, H> OpenDotaPlayerService<P, A, C, H>
+impl<P, A, C> OpenDotaPlayerService<P, A, C>
 where
     P: PlayerSteamIdPort,
     A: OpenDotaPlayerApiPort,
-    C: OpenDotaPlayerClock,
-    H: OpenDotaHeroCatalog,
+    C: Clock + Sync,
 {
     #[must_use]
-    pub const fn new(player: P, api: A, clock: C, heroes: H) -> Self {
+    pub const fn new(player: P, api: A, clock: C, heroes: BTreeMap<i64, HeroMetadata>) -> Self {
         Self {
             player,
             api,
@@ -410,30 +267,22 @@ where
         }
     }
 
-    pub fn get_player_profile(
+    /// The player's cached or freshly fetched profile. Concurrent misses share
+    /// one fetch, which waits for the caller's `matches`.
+    fn player_profile(
         &self,
-        request: ProfileRequest,
+        discord_id: UserId,
+        steam_id: SteamId,
+        matches: &MatchPromise,
     ) -> Result<Option<Arc<PlayerProfile>>, OpenDotaPlayerServiceError> {
-        self.get_player_profile_with_promise(request, None)
-    }
-
-    fn get_player_profile_with_promise(
-        &self,
-        request: ProfileRequest,
-        matches: Option<Arc<MatchPromise>>,
-    ) -> Result<Option<Arc<PlayerProfile>>, OpenDotaPlayerServiceError> {
-        let Some(steam_id) = self.resolve_steam_id(request.discord_id, request.steam_id)? else {
-            return Ok(None);
-        };
-        let key = (request.discord_id, steam_id);
-        let now = self.clock.now_seconds();
+        let key = (discord_id, steam_id);
+        let now = self.clock.now();
         let mut cache = self
             .cache
             .lock()
             .map_err(|_| OpenDotaPlayerServiceError::CachePoisoned)?;
         loop {
-            if !request.force_refresh
-                && let Some(cached) = cache.profiles.get(&request.discord_id)
+            if let Some(cached) = cache.profiles.get(&discord_id)
                 && cached.profile.steam_id == steam_id
                 && is_fresh(now, cached.cached_at)
             {
@@ -447,7 +296,7 @@ where
                 .wait(cache)
                 .map_err(|_| OpenDotaPlayerServiceError::CachePoisoned)?;
             if !cache.profile_inflight.contains(&key) {
-                return Ok(cache.profiles.get(&request.discord_id).and_then(|cached| {
+                return Ok(cache.profiles.get(&discord_id).and_then(|cached| {
                     (cached.profile.steam_id == steam_id && is_fresh(now, cached.cached_at))
                         .then(|| Arc::clone(&cached.profile))
                 }));
@@ -455,18 +304,16 @@ where
         }
         drop(cache);
 
-        let profile = self
-            .fetch_profile(steam_id, request.recent_matches, matches.as_deref())
-            .map(Arc::new);
+        let profile = self.fetch_profile(steam_id, matches).map(Arc::new);
         let mut cache = self
             .cache
             .lock()
             .map_err(|_| OpenDotaPlayerServiceError::CachePoisoned)?;
         if let Some(profile) = &profile {
             cache.profiles.insert(
-                request.discord_id,
+                discord_id,
                 TimedProfile {
-                    cached_at: self.clock.now_seconds(),
+                    cached_at: self.clock.now(),
                     profile: Arc::clone(profile),
                 },
             );
@@ -491,12 +338,7 @@ where
         )
     }
 
-    fn fetch_profile(
-        &self,
-        steam_id: SteamId,
-        supplied_matches: Option<Vec<ProjectedMatch>>,
-        matches_promise: Option<&MatchPromise>,
-    ) -> Option<PlayerProfile> {
+    fn fetch_profile(&self, steam_id: SteamId, matches: &MatchPromise) -> Option<PlayerProfile> {
         let (identity, win_loss, averages, top_heroes) = std::thread::scope(|scope| {
             let identity = scope.spawn(|| self.api.player_identity(steam_id));
             let win_loss = scope.spawn(|| self.api.win_loss(steam_id));
@@ -513,19 +355,12 @@ where
         let win_loss = win_loss.ok()?.ok()?;
         let averages = averages.ok()?.ok()?;
         let top_heroes = top_heroes.ok()?.ok()?;
-        let matches = supplied_matches.unwrap_or_else(|| {
-            matches_promise.map_or_else(
-                || self.api.projected_matches(steam_id, 5).unwrap_or_default(),
-                |promise| promise.wait().unwrap_or_default(),
-            )
-        });
-        let recent_matches = self.format_recent_matches(&matches, 5);
+        let matches = matches.wait().unwrap_or_default();
         Some(PlayerProfile {
             steam_id,
             persona_name: identity
                 .persona_name
                 .unwrap_or_else(|| "Unknown".to_owned()),
-            avatar: identity.avatar,
             rank_tier: identity.rank_tier,
             mmr_estimate: identity.mmr_estimate,
             wins: win_loss.wins,
@@ -533,118 +368,8 @@ where
             win_rate: calculate_win_rate(win_loss.wins, win_loss.losses),
             averages,
             top_heroes,
-            last_match_id: recent_matches.first().and_then(|item| item.match_id),
-            recent_matches,
+            recent_matches: self.format_recent_matches(&matches, 5),
         })
-    }
-
-    pub fn format_profile_embed(
-        &self,
-        discord_id: UserId,
-        target_name: &str,
-    ) -> Result<Option<ProfileEmbedPlan>, OpenDotaPlayerServiceError> {
-        let Some(profile) = self.get_player_profile(ProfileRequest::new(discord_id))? else {
-            return Ok(None);
-        };
-        let heroes = profile
-            .top_heroes
-            .iter()
-            .take(3)
-            .enumerate()
-            .map(|(index, hero)| {
-                format!(
-                    "{}. {} - {} games ({}%)",
-                    index + 1,
-                    hero.hero_name,
-                    hero.games,
-                    hero.win_rate
-                )
-            })
-            .collect::<Vec<_>>();
-        let recent = profile
-            .recent_matches
-            .iter()
-            .take(3)
-            .map(|item| {
-                format!(
-                    "[{}] {} ({}/{}/{})",
-                    if item.won { "W" } else { "L" },
-                    item.hero_name,
-                    item.kills,
-                    item.deaths,
-                    item.assists
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Some(ProfileEmbedPlan {
-            title: format!("Profile: {target_name}"),
-            fields: vec![
-                ProfileEmbedField {
-                    name: "Overall".to_owned(),
-                    value: format!(
-                        "{}W / {}L ({}%)",
-                        profile.wins, profile.losses, profile.win_rate
-                    ),
-                    inline: true,
-                },
-                ProfileEmbedField {
-                    name: "Avg KDA".to_owned(),
-                    value: format!(
-                        "{}/{}/{}",
-                        profile.averages.kills, profile.averages.deaths, profile.averages.assists
-                    ),
-                    inline: true,
-                },
-                ProfileEmbedField {
-                    name: "Avg GPM/XPM".to_owned(),
-                    value: format!("{} / {}", profile.averages.gpm, profile.averages.xpm),
-                    inline: true,
-                },
-                ProfileEmbedField {
-                    name: "Top Heroes".to_owned(),
-                    value: if heroes.is_empty() {
-                        "No data".to_owned()
-                    } else {
-                        heroes.join("\n")
-                    },
-                    inline: false,
-                },
-                ProfileEmbedField {
-                    name: "Recent Matches".to_owned(),
-                    value: if recent.is_empty() {
-                        "No data".to_owned()
-                    } else {
-                        recent.join("\n")
-                    },
-                    inline: false,
-                },
-            ],
-            footer: format!("Data from OpenDota | Steam ID: {}", profile.steam_id.0),
-            last_match_id: profile.last_match_id,
-        }))
-    }
-
-    pub fn get_full_stats(
-        &self,
-        discord_id: UserId,
-        match_limit: usize,
-    ) -> Result<Option<FullStats>, OpenDotaPlayerServiceError> {
-        let Some(steam_id) = self.resolve_steam_id(discord_id, None)? else {
-            return Ok(None);
-        };
-        let Some(profile) = self.get_player_profile(ProfileRequest {
-            discord_id,
-            steam_id: Some(steam_id),
-            ..ProfileRequest::new(discord_id)
-        })?
-        else {
-            return Ok(None);
-        };
-        let matches = self
-            .api
-            .projected_matches(steam_id, match_limit)
-            .unwrap_or_default();
-        Ok(Some(self.build_full_stats(steam_id, &profile, &matches)))
     }
 
     pub fn get_dota_tab_stats(
@@ -657,7 +382,7 @@ where
             return Ok(Arc::new(DotaTabStats::default()));
         };
         let key = (discord_id, steam_id, match_limit);
-        let now = self.clock.now_seconds();
+        let now = self.clock.now();
         {
             let mut cache = self
                 .cache
@@ -671,19 +396,10 @@ where
             }
         }
 
-        let matches_promise = Arc::new(MatchPromise::default());
+        let matches_promise = MatchPromise::default();
         let (profile, matches) = std::thread::scope(|scope| {
-            let profile_promise = Arc::clone(&matches_promise);
-            let profile = scope.spawn(|| {
-                self.get_player_profile_with_promise(
-                    ProfileRequest {
-                        discord_id,
-                        steam_id: Some(steam_id),
-                        ..ProfileRequest::new(discord_id)
-                    },
-                    Some(profile_promise),
-                )
-            });
+            let profile =
+                scope.spawn(|| self.player_profile(discord_id, steam_id, &matches_promise));
             let matches = self
                 .api
                 .projected_matches(steam_id, match_limit)
@@ -694,7 +410,7 @@ where
         });
         let profile = profile.map_err(|_| OpenDotaPlayerServiceError::CachePoisoned)??;
         let matches = matches?;
-        let role_distribution = self.calculate_role_distribution(&matches);
+        let role_distribution = calculate_role_distribution(&matches, &self.heroes);
         let full_stats = profile
             .as_deref()
             .map(|profile| self.build_full_stats(steam_id, profile, &matches));
@@ -710,7 +426,7 @@ where
                 .insert(
                     key,
                     TimedDotaTab {
-                        cached_at: self.clock.now_seconds(),
+                        cached_at: self.clock.now(),
                         stats: Arc::clone(&result),
                     },
                 );
@@ -737,7 +453,6 @@ where
             total_losses: profile.losses,
             total_win_rate: profile.win_rate,
             averages: profile.averages,
-            attribute_distribution: self.calculate_attribute_distribution(matches),
             lane_distribution,
             lane_parsed_count,
             top_heroes: profile.top_heroes.clone(),
@@ -750,7 +465,6 @@ where
     }
 
     fn format_recent_matches(&self, matches: &[ProjectedMatch], limit: usize) -> Vec<RecentMatch> {
-        let heroes = self.heroes.heroes().unwrap_or_default();
         matches
             .iter()
             .take(limit)
@@ -759,7 +473,7 @@ where
                 hero_id: item.hero_id,
                 hero_name: item
                     .hero_id
-                    .and_then(|id| heroes.get(&id))
+                    .and_then(|id| self.heroes.get(&id))
                     .map_or_else(|| "Unknown".to_owned(), |hero| hero.name.clone()),
                 kills: item.kills,
                 deaths: item.deaths,
@@ -769,16 +483,6 @@ where
                 start_time: item.start_time,
             })
             .collect()
-    }
-
-    pub fn calculate_attribute_distribution(&self, matches: &[ProjectedMatch]) -> Distribution {
-        let heroes = self.heroes.heroes().unwrap_or_default();
-        calculate_attribute_distribution(matches, &heroes)
-    }
-
-    pub fn calculate_role_distribution(&self, matches: &[ProjectedMatch]) -> Option<Distribution> {
-        let heroes = self.heroes.heroes().ok()?;
-        calculate_role_distribution(matches, &heroes)
     }
 }
 
@@ -829,34 +533,6 @@ pub fn calculate_lane_distribution(matches: &[ProjectedMatch]) -> (Distribution,
         })
         .collect();
     (distribution, total)
-}
-
-fn calculate_attribute_distribution(
-    matches: &[ProjectedMatch],
-    heroes: &BTreeMap<i64, HeroMetadata>,
-) -> Distribution {
-    let mut counts = ["str", "agi", "int", "all"]
-        .into_iter()
-        .map(|attribute| (attribute.to_owned(), 0_usize))
-        .collect::<BTreeMap<_, _>>();
-    let mut total = 0_usize;
-    for item in matches {
-        if let Some(hero) = item.hero_id.and_then(|id| heroes.get(&id)) {
-            *counts.entry(hero.attribute.code().to_owned()).or_default() += 1;
-            total += 1;
-        }
-    }
-    counts
-        .into_iter()
-        .map(|(attribute, count)| {
-            let percentage = if total == 0 {
-                0.0
-            } else {
-                round_tenth(count as f64 / total as f64 * 100.0)
-            };
-            (attribute, percentage)
-        })
-        .collect()
 }
 
 fn calculate_role_distribution(

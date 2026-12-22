@@ -33,8 +33,6 @@ pub const BLAME_LUKE_REASONS: [&str; 17] = [
     "Luke is still not immortal",
 ];
 
-pub const BLAME_LUKE_FRAME_COUNT: usize = BLAME_LUKE_REASONS.len() + 4;
-
 const PIXEL_COUNT: usize = BLAME_LUKE_WIDTH as usize * BLAME_LUKE_HEIGHT as usize;
 const BACKGROUND: u8 = 0;
 const PAPER: u8 = 1;
@@ -478,6 +476,9 @@ mod tests {
     use gif::{ColorOutput, DecodeOptions};
 
     use super::*;
+
+    /// One scan frame per reason, three pin frames and the final hold.
+    const BLAME_LUKE_FRAME_COUNT: usize = BLAME_LUKE_REASONS.len() + 4;
 
     #[test]
     fn production_gif_scans_all_seventeen_reasons_then_pins_and_holds() {

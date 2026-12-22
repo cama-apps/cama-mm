@@ -191,3 +191,213 @@ impl cama_app::ai_services::AiProvider for ScriptedAi {
         }
     }
 }
+
+#[cfg(any(
+    feature = "runtime-test-dig",
+    feature = "runtime-test-draft",
+    feature = "runtime-test-match"
+))]
+mod recording_discord {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::discord_transport::{
+        DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessage, DiscordMessageReceipt,
+        DiscordMessageSnapshot, DiscordPresence, DiscordTransport,
+    };
+
+    /// A Discord that records what it is sent. `cached` members render from the
+    /// gateway cache, `fetchable` ones need a member fetch.
+    #[derive(Default)]
+    pub(crate) struct RecordingDiscord {
+        pub(crate) cached: BTreeMap<u64, String>,
+        pub(crate) fetchable: BTreeMap<u64, String>,
+        pub(crate) last_seen: BTreeMap<u64, String>,
+        pub(crate) member_lookups: Mutex<Vec<u64>>,
+        /// Refuse messages that carry a file.
+        pub(crate) refuse_files: bool,
+        pub(crate) sent: Mutex<Vec<(u64, DiscordMessage)>>,
+        pub(crate) edits: Mutex<Vec<DiscordMessage>>,
+        /// The channel and message IDs of deleted messages. A sent message's ID is
+        /// its place in `sent`, counted from one.
+        pub(crate) deleted: Mutex<Vec<(u64, u64)>>,
+        pub(crate) first_edit_gate: Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
+    }
+
+    impl RecordingDiscord {
+        pub(crate) fn sent(&self) -> Vec<(u64, DiscordMessage)> {
+            self.sent.lock().unwrap().clone()
+        }
+
+        /// The first `count` messages, once that many were sent.
+        pub(crate) async fn wait_for(&self, count: usize) -> Vec<(u64, DiscordMessage)> {
+            for _ in 0..1_000 {
+                let sent = self.sent();
+                if sent.len() >= count {
+                    return sent;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("only {} of {count} messages were sent", self.sent().len());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DiscordTransport for RecordingDiscord {
+        async fn fetch_message(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+        ) -> Result<Option<DiscordMessageSnapshot>, String> {
+            Ok(None)
+        }
+
+        async fn send_message(
+            &self,
+            channel_id: u64,
+            message: DiscordMessage,
+        ) -> Result<DiscordMessageReceipt, String> {
+            if self.refuse_files && !message.response.attachments.is_empty() {
+                return Err("files refused".to_owned());
+            }
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((channel_id, message));
+            Ok(DiscordMessageReceipt {
+                channel_id,
+                message_id: sent.len() as u64,
+                jump_url: String::new(),
+            })
+        }
+
+        async fn edit_message(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            message: DiscordMessage,
+        ) -> Result<(), String> {
+            let gate = self.first_edit_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+            self.edits.lock().unwrap().push(message);
+            Ok(())
+        }
+
+        async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+            self.deleted.lock().unwrap().push((channel_id, message_id));
+            Ok(())
+        }
+
+        async fn create_public_thread(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            _name: &str,
+        ) -> Result<u64, String> {
+            Err("unused transport".to_owned())
+        }
+
+        async fn pin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn archive_thread(
+            &self,
+            _thread_id: u64,
+            _name: &str,
+            _locked: bool,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn add_reaction(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            _emoji: &DiscordEmoji,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn remove_reaction(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            _emoji: &DiscordEmoji,
+            _user_id: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn clear_reaction(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            _emoji: &DiscordEmoji,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn unpin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn send_direct_message(
+            &self,
+            _user_id: u64,
+            _message: DiscordMessage,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn guild_member(
+            &self,
+            _guild_id: u64,
+            user_id: u64,
+        ) -> Result<Option<DiscordGuildMemberSnapshot>, String> {
+            self.member_lookups.lock().unwrap().push(user_id);
+            Ok(self
+                .fetchable
+                .get(&user_id)
+                .map(|display_name| DiscordGuildMemberSnapshot {
+                    user_id,
+                    display_name: display_name.clone(),
+                    presence: DiscordPresence::Unknown,
+                    in_voice: false,
+                    deafened: false,
+                    activities: Vec::new(),
+                }))
+        }
+
+        fn cached_guild_member_render_names(
+            &self,
+            _guild_id: u64,
+            user_ids: &[u64],
+        ) -> Result<Option<BTreeMap<u64, String>>, String> {
+            Ok(Some(
+                user_ids
+                    .iter()
+                    .filter_map(|id| self.cached.get(id).map(|name| (*id, name.clone())))
+                    .collect(),
+            ))
+        }
+
+        fn last_seen_player_names(
+            &self,
+            _guild_id: u64,
+            user_ids: &[u64],
+        ) -> BTreeMap<u64, String> {
+            user_ids
+                .iter()
+                .filter_map(|id| self.last_seen.get(id).map(|name| (*id, name.clone())))
+                .collect()
+        }
+    }
+}
+#[cfg(any(
+    feature = "runtime-test-dig",
+    feature = "runtime-test-draft",
+    feature = "runtime-test-match"
+))]
+pub(crate) use recording_discord::RecordingDiscord;

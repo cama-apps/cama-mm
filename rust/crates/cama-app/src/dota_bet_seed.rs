@@ -39,13 +39,6 @@ pub struct BetTotals {
     pub dire: i64,
 }
 
-impl BetTotals {
-    #[must_use]
-    pub const fn total(self) -> i64 {
-        self.radiant.saturating_add(self.dire)
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BetsOverview {
     pub title: String,

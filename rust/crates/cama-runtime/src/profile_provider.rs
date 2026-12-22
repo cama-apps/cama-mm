@@ -6,18 +6,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::balance_history_service::BalanceHistoryService;
-use cama_app::dedicated_lobby_channel::UserId;
 use cama_app::drawing::{
     GambaInfo, GambaPoint, GambaStats, HeroPerformanceEntry, POSITION_AXES, RatingHistoryEntry,
     draw_balance_chart, draw_gamba_chart, draw_hero_performance_chart, draw_lane_distribution,
     draw_position_winrate_radar, draw_rating_history_chart, draw_role_graph,
 };
-use cama_app::embeds::LobbyKind;
 use cama_app::match_discovery::SteamId;
 use cama_app::opendota_http::{OpenDotaHttpClient, OpenDotaRuntimeServices};
-use cama_app::opendota_player_service::{
-    OpenDotaPlayerService, RecordedHeroCatalog, SystemOpenDotaPlayerClock,
-};
+use cama_app::opendota_player_service::OpenDotaPlayerService;
 use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::{MatchRepository, PlayerRepository};
 use cama_db::gambling_stats_repository::{
@@ -32,9 +28,12 @@ use cama_db::predictions_repository::{CONTRACT_VALUE, PredictionRepository};
 use cama_db::rating_history_repository::RatingHistoryRepository;
 use cama_db::tip_repository::TipRepository;
 use cama_db::wrapped_repository::WrappedRepository;
+use cama_domain::clock::SystemClock;
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::{
     JOPACOIN_EMOTE, TOMBSTONE_EMOJI, format_grouped, format_grouped_signed,
 };
+use cama_domain::guild::UserId;
 use cama_domain::rating::cap_glicko_rd;
 use cama_domain::rating_insights::rd_to_certainty;
 use cama_domain::role_performance::MIN_GAMES_FOR_WINRATE;
@@ -64,60 +63,9 @@ const PROFILE_COMMAND_WINDOW: Duration = Duration::from_secs(30);
 const PROFILE_COMMAND_LIMIT: usize = 5;
 const PROFILE_COMPONENT_PREFIX: &str = "profile:";
 
-type LiveDotaProfileService = OpenDotaPlayerService<
-    OpenDotaPlayerRepository,
-    OpenDotaHttpClient,
-    SystemOpenDotaPlayerClock,
-    RecordedHeroCatalog,
->;
+type LiveDotaProfileService =
+    OpenDotaPlayerService<OpenDotaPlayerRepository, OpenDotaHttpClient, SystemClock>;
 type ProfileChartJob<'a> = Box<dyn FnOnce() -> Vec<u8> + Send + 'a>;
-
-/// Read-only evidence returned by the profile economy adapter.
-///
-/// This deliberately contains counts and normalized source totals instead of
-/// chart bytes.  The disposable snapshot smoke uses it to prove that the
-/// production balance-history reads can consume a copied current-schema
-/// database without starting Python or depending on Discord/OpenDota.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProfileBalanceHistorySnapshot {
-    pub event_count: usize,
-    pub source_event_counts: BTreeMap<String, usize>,
-    pub source_totals: BTreeMap<String, i64>,
-}
-
-/// Read the production profile economy history from an already admitted
-/// SQLite database.
-///
-/// This is intentionally a small, transport-free entry point for cutover
-/// evidence.  It uses the same [`SqliteBalanceHistoryPort`] composed into the
-/// live `/profile` provider and performs no schema creation or migration.
-pub fn read_balance_history_snapshot(
-    database_path: impl AsRef<Path>,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<ProfileBalanceHistorySnapshot, String> {
-    let history = BalanceHistoryService::new(
-        profile_balance_history::SqliteBalanceHistoryPort::new(database_path),
-    )
-    .get_balance_event_series_concurrently(discord_id, guild_id)
-    .map_err(|error| format!("profile balance-history worker failed: {error}"))?;
-
-    let mut source_event_counts = BTreeMap::new();
-    let mut source_totals = BTreeMap::new();
-    for point in &history.series {
-        *source_event_counts
-            .entry(point.event.source.to_owned())
-            .or_insert(0) += 1;
-        *source_totals
-            .entry(point.event.source.to_owned())
-            .or_insert(0) += point.event.delta;
-    }
-    Ok(ProfileBalanceHistorySnapshot {
-        event_count: history.series.len(),
-        source_event_counts,
-        source_totals,
-    })
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum ProfileTab {
@@ -139,7 +87,7 @@ pub struct ProfileRegistrationProvider {
 
 impl ProfileRegistrationProvider {
     /// Compose the live command from the existing SQLite adapters and the
-    /// shared production OpenDota transport retained by `ServiceContainer`.
+    /// shared production OpenDota transport.
     #[must_use]
     pub fn new(database_path: impl AsRef<Path>, opendota: Arc<OpenDotaRuntimeServices>) -> Self {
         Self::with_timeout(database_path, opendota, PROFILE_VIEW_TIMEOUT)

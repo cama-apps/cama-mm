@@ -29,20 +29,18 @@ use crate::match_discovery::{
 };
 use crate::opendota_player_service::{
     HeroMetadata, OpenDotaPlayerApiPort, OpenDotaPlayerPortError, OpenDotaPlayerService,
-    PlayerIdentity, ProfileAverages, ProjectedMatch, RecordedHeroCatalog,
-    SystemOpenDotaPlayerClock, TopHero, WinLoss,
+    PlayerIdentity, ProfileAverages, ProjectedMatch, TopHero, WinLoss,
 };
 use crate::player_mmr_fallback::{
     OpenDotaMmrValue, OpenDotaPlayerData, OpenDotaRegistrationPort, get_player_mmr_from_data,
 };
+use cama_domain::clock::SystemClock;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.opendota.com/api";
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(90);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 pub const DEFAULT_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
-pub const PUBLISHED_ANONYMOUS_REQUESTS_PER_MINUTE: u32 = 60;
-pub const PUBLISHED_AUTHENTICATED_REQUESTS_PER_MINUTE: u32 = 300;
 /// Operational caps deliberately retain headroom below OpenDota's current
 /// published ceilings. Capacity-one buckets also prevent startup bursts.
 pub const ANONYMOUS_REQUESTS_PER_MINUTE: u32 = 50;
@@ -138,15 +136,6 @@ impl OpenDotaHttpConfig {
             hero_names: BTreeMap::new(),
             request_observer: None,
         }
-    }
-
-    #[must_use]
-    pub fn with_request_observer(
-        mut self,
-        observer: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Self {
-        self.request_observer = Some(Arc::new(observer));
-        self
     }
 
     #[must_use]
@@ -692,19 +681,6 @@ pub struct OpenDotaRuntimeServices {
 }
 
 impl OpenDotaRuntimeServices {
-    /// Construct the shared production transport from environment settings.
-    pub fn from_env() -> Result<Self, OpenDotaHttpBuildError> {
-        OpenDotaHttpClient::from_env().map(Self::new)
-    }
-
-    /// Construct the production transport from an injectable environment
-    /// lookup. Runtime tests use this without mutating process-global state.
-    pub fn from_lookup(
-        lookup: impl FnMut(&str) -> Option<String>,
-    ) -> Result<Self, OpenDotaHttpBuildError> {
-        OpenDotaHttpClient::from_lookup(lookup).map(Self::new)
-    }
-
     /// Construct from the runtime's single immutable configuration snapshot.
     /// Negative retry delays are rejected by the HTTP duration type and fall
     /// back to the canonical production sequence, matching `from_env`'s
@@ -748,11 +724,6 @@ impl OpenDotaRuntimeServices {
     ) -> Self {
         Arc::make_mut(&mut self.client.config).request_observer = Some(Arc::new(observer));
         self
-    }
-
-    #[must_use]
-    pub const fn shared_client(&self) -> &OpenDotaHttpClient {
-        &self.client
     }
 
     /// Return shared quota state for health and bulk-work preflights.
@@ -799,32 +770,6 @@ impl OpenDotaRuntimeServices {
         self.client.clone()
     }
 
-    #[must_use]
-    pub fn dotabuff_id_extractor(&self) -> OpenDotaHttpClient {
-        self.client.clone()
-    }
-
-    /// Compose the live profile service with the shared HTTP client and the
-    /// existing SQLite Steam-ID repository.
-    #[must_use]
-    pub fn player_service(
-        &self,
-        player_repository: cama_db::opendota_player::OpenDotaPlayerRepository,
-        heroes: RecordedHeroCatalog,
-    ) -> OpenDotaPlayerService<
-        cama_db::opendota_player::OpenDotaPlayerRepository,
-        OpenDotaHttpClient,
-        SystemOpenDotaPlayerClock,
-        RecordedHeroCatalog,
-    > {
-        OpenDotaPlayerService::new(
-            player_repository,
-            self.player_api(),
-            SystemOpenDotaPlayerClock,
-            heroes,
-        )
-    }
-
     /// Build the live profile service with the same bundled hero names used by
     /// the HTTP projections. Dotabase role/attribute weights are not present in
     /// this repository, so those optional charts remain empty while names,
@@ -836,8 +781,7 @@ impl OpenDotaRuntimeServices {
     ) -> OpenDotaPlayerService<
         cama_db::opendota_player::OpenDotaPlayerRepository,
         OpenDotaHttpClient,
-        SystemOpenDotaPlayerClock,
-        RecordedHeroCatalog,
+        SystemClock,
     > {
         let heroes = self
             .client
@@ -854,38 +798,16 @@ impl OpenDotaRuntimeServices {
                 )
             })
             .collect();
-        self.player_service(
+        OpenDotaPlayerService::new(
             cama_db::opendota_player::OpenDotaPlayerRepository::new(database_path),
-            RecordedHeroCatalog::new(heroes),
+            self.player_api(),
+            SystemClock,
+            heroes,
         )
     }
 }
 
 impl OpenDotaHttpClient {
-    /// Build a production client for the official OpenDota API.
-    pub fn new(api_key: Option<String>) -> Result<Self, OpenDotaHttpBuildError> {
-        Self::with_config(OpenDotaHttpConfig::production(api_key))
-    }
-
-    /// Build a production client from `OPENDOTA_API_KEY` and the Python-
-    /// compatible comma-separated `ENRICHMENT_RETRY_DELAYS` override.
-    pub fn from_env() -> Result<Self, OpenDotaHttpBuildError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
-    }
-
-    pub fn from_lookup(
-        mut lookup: impl FnMut(&str) -> Option<String>,
-    ) -> Result<Self, OpenDotaHttpBuildError> {
-        let api_key = lookup("OPENDOTA_API_KEY").filter(|value| !value.is_empty());
-        let mut config = OpenDotaHttpConfig::production(api_key);
-        if let Some(raw) = lookup("ENRICHMENT_RETRY_DELAYS")
-            && let Some(delays) = parse_retry_delays(&raw)
-        {
-            config.retry_delays = delays;
-        }
-        Self::with_config(config)
-    }
-
     /// Build a client for an explicit endpoint. Production composition uses
     /// the default endpoint; tests use this constructor with loopback only.
     pub fn with_config(mut config: OpenDotaHttpConfig) -> Result<Self, OpenDotaHttpBuildError> {
@@ -951,17 +873,6 @@ impl OpenDotaHttpClient {
     /// or JSON-safety failure.
     pub async fn get_player_data(&self, steam_id: i64) -> Option<Value> {
         self.get_json(&format!("/players/{steam_id}"), &[]).await
-    }
-
-    /// Fetch a bounded recent-match list. The `limit` query parameter is
-    /// always present. Discovery only needs identity and time, so project
-    /// those two fields instead of downloading full historical stat rows.
-    /// This lets production safely inspect a deeper history without adding
-    /// requests or risking oversized responses.
-    pub async fn get_player_matches(&self, steam_id: i64, limit: usize) -> Option<Vec<Value>> {
-        self.get_player_matches_diagnostic(steam_id, limit)
-            .await
-            .ok()
     }
 
     async fn get_player_matches_diagnostic(
@@ -1031,12 +942,6 @@ impl OpenDotaHttpClient {
                     format!("OpenDota player history for {steam_id} was not a JSON array")
                 })
             })
-    }
-
-    /// Fetch raw match details. Empty/error objects are treated as missing,
-    /// just as the Python integration does after JSON decoding.
-    pub async fn get_match_details(&self, match_id: i64) -> Option<Value> {
-        self.get_match_details_diagnostic(match_id).await.ok()
     }
 
     async fn get_match_details_diagnostic(&self, match_id: i64) -> Result<Value, String> {
@@ -1375,13 +1280,6 @@ fn response_header_duration(response: &Response, names: &[&str], fallback: Durat
     Duration::from_secs(value)
 }
 
-fn parse_retry_delays(raw: &str) -> Option<Vec<Duration>> {
-    raw.split(',')
-        .filter(|part| !part.trim().is_empty())
-        .map(|part| part.trim().parse::<u64>().ok().map(Duration::from_secs))
-        .collect()
-}
-
 pub(crate) fn value_i64(value: &Value) -> Option<i64> {
     value
         .as_i64()
@@ -1425,10 +1323,6 @@ fn project_player_identity(value: Value) -> Option<PlayerIdentity> {
     Some(PlayerIdentity {
         persona_name: profile
             .and_then(|profile| profile.get("personaname"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        avatar: profile
-            .and_then(|profile| profile.get("avatar"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
         rank_tier: field_i64(object, "rank_tier"),

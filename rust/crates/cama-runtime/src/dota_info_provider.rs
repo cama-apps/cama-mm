@@ -136,10 +136,6 @@ pub struct DotaInfoRegistrationProvider<S = DotabaseSqliteSource> {
 }
 
 impl DotaInfoRegistrationProvider<DotabaseSqliteSource> {
-    pub fn production() -> Result<Self, String> {
-        Self::from_path(PRODUCTION_DOTABASE_PATH)
-    }
-
     pub fn production_with_recent(
         db_path: impl AsRef<Path>,
         opendota: Arc<OpenDotaRuntimeServices>,
@@ -207,83 +203,73 @@ impl<S: DotaInfoSource> DotaInfoRegistrationProvider<S> {
 
 impl<S: DotaInfoSource> RegistrationProvider for DotaInfoRegistrationProvider<S> {
     fn register(&self, registry: &mut RegistryBuilder) -> Result<(), RegistrationError> {
-        let mut count_option = CommandOptionSpec::new(
+        let count_option = CommandOptionSpec::new(
             "count",
             format!(
                 "Number of recent matches to show (1-{MAX_RECENT_MATCH_COUNT}, default {DEFAULT_RECENT_MATCH_COUNT})"
             ),
             CommandOptionKind::Integer,
-        );
-        count_option.min_integer = Some(1);
-        count_option.max_integer = Some(MAX_RECENT_MATCH_COUNT as i64);
+        )
+.integer_range(1, MAX_RECENT_MATCH_COUNT as i64);
 
-        let mut visibility_option = CommandOptionSpec::new(
+        let visibility_option = CommandOptionSpec::new(
             "visibility",
             "Show privately (default) or publicly in this channel",
             CommandOptionKind::String,
-        );
-        visibility_option.choices = vec![
-            CommandOptionChoice::String {
-                name: "Private (only you)".to_owned(),
-                value: "private".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "Public (channel)".to_owned(),
-                value: "public".to_owned(),
-            },
-        ];
+        )
+        .string_choices([
+            ("Private (only you)", "private"),
+            ("Public (channel)", "public"),
+        ]);
 
         registry.command(CommandSpec {
             name: "dota".to_owned(),
             description: "Dota 2 hero, ability, and recent match reference".to_owned(),
             options: vec![
-                CommandOptionSpec::new(
+                CommandOptionSpec::subcommand(
                     "hero",
                     "Get information about a Dota 2 hero",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![
-                    CommandOptionSpec::new(
-                        "hero_name",
-                        "The hero name (e.g., Anti-Mage, Pudge)",
-                        CommandOptionKind::String,
-                    )
-                    .required(true)
-                    .autocomplete(),
-                ]),
-                CommandOptionSpec::new(
+                    vec![
+                        CommandOptionSpec::new(
+                            "hero_name",
+                            "The hero name (e.g., Anti-Mage, Pudge)",
+                            CommandOptionKind::String,
+                        )
+                        .required(true)
+                        .autocomplete(),
+                    ],
+                ),
+                CommandOptionSpec::subcommand(
                     "ability",
                     "Get information about a Dota 2 ability",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![
-                    CommandOptionSpec::new(
-                        "ability_name",
-                        "The ability name (e.g., Blink, Mana Break)",
-                        CommandOptionKind::String,
-                    )
-                    .required(true)
-                    .autocomplete(),
-                ]),
-                CommandOptionSpec::new(
+                    vec![
+                        CommandOptionSpec::new(
+                            "ability_name",
+                            "The ability name (e.g., Blink, Mana Break)",
+                            CommandOptionKind::String,
+                        )
+                        .required(true)
+                        .autocomplete(),
+                    ],
+                ),
+                CommandOptionSpec::subcommand(
                     "recent",
                     "Show a player's most recent Dota 2 matches with hero & item icons",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![
-                    CommandOptionSpec::new(
-                        "player",
-                        "Discord player to inspect (defaults to you)",
-                        CommandOptionKind::User,
-                    ),
-                    CommandOptionSpec::new(
-                        "steam_id",
-                        "Steam32/64 ID or Dotabuff/OpenDota/Steam profile URL",
-                        CommandOptionKind::String,
-                    ),
-                    count_option,
-                    visibility_option,
-                ]),
+                    vec![
+                        CommandOptionSpec::new(
+                            "player",
+                            "Discord player to inspect (defaults to you)",
+                            CommandOptionKind::User,
+                        ),
+                        CommandOptionSpec::new(
+                            "steam_id",
+                            "Steam32/64 ID or Dotabuff/OpenDota/Steam profile URL",
+                            CommandOptionKind::String,
+                        ),
+                        count_option,
+                        visibility_option,
+                    ],
+                ),
             ],
             handler: self.handler.clone(),
         })?;

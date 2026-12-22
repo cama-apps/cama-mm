@@ -6,7 +6,6 @@
 //! movement from its ledger/audit record.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::economy_scaling::DEFAULT_MINIGAME_JC_DELTA_SCALE;
@@ -18,40 +17,17 @@ use cama_domain::formatting::{
 };
 use cama_domain::permissions::{PermissionContext, has_admin_permission, has_tax_man_permission};
 
-pub const LEDGER_DEFAULT_LIMIT: usize = 10;
+use crate::vanity_tax_service::{VanityEligibility, VanityTaxService};
+
 pub const LEDGER_MAX_LIMIT: usize = 25;
 pub const LEDGER_MAX_PAGE: usize = 10_000;
 pub const PLAYER_LEDGER_DEFAULT_LIMIT: usize = 8;
-pub const VANITY_TAX_BASIS_POINTS: i64 = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaxEmbed {
     pub model: EmbedModel,
     pub thumbnail_url: Option<String>,
     pub color: u32,
-}
-
-impl TaxEmbed {
-    #[must_use]
-    pub fn text(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(title) = &self.model.title {
-            parts.push(title.clone());
-        }
-        if let Some(description) = &self.model.description {
-            parts.push(description.clone());
-        }
-        parts.extend(
-            self.model
-                .fields
-                .iter()
-                .map(|field| format!("{}\n{}", field.name, field.value)),
-        );
-        if let Some(footer) = &self.model.footer {
-            parts.push(footer.clone());
-        }
-        parts.join("\n")
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -70,26 +46,6 @@ pub struct EconomyEffects {
     pub wallet_burn_jc: i64,
     pub wallet_collection_jc: i64,
     pub reserve_release_jc: i64,
-}
-
-impl EconomyEffects {
-    #[must_use]
-    pub const fn neutral() -> Self {
-        Self {
-            reward_multiplier: 1.0,
-            gamba_win_multiplier: 1.0,
-            gamba_loss_multiplier: 1.0,
-            bet_payout_multiplier: 1.0,
-            prediction_payout_multiplier: 1.0,
-            prediction_depth_multiplier: 1.0,
-            prediction_spread_ticks_delta: 0,
-            reserve_voting_disabled: None,
-            reserve_burn_jc: 0,
-            wallet_burn_jc: 0,
-            wallet_collection_jc: 0,
-            reserve_release_jc: 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -749,14 +705,14 @@ pub fn build_ledger_embed(
     rows: &[LedgerRow],
     user: Option<&UserRef>,
     page: usize,
-    total_entries: Option<usize>,
+    total_entries: usize,
     limit: usize,
 ) -> TaxEmbed {
     let title = user.map_or_else(
         || "Central Economy Ledger".to_owned(),
         |user| format!("Central Economy Ledger - {}", user.display_name),
     );
-    let description = if rows.is_empty() && total_entries.is_some_and(|total| total > 0) {
+    let description = if rows.is_empty() && total_entries > 0 {
         "No ledger entries on this page.".to_owned()
     } else {
         format_ledger_rows(rows)
@@ -765,7 +721,7 @@ pub fn build_ledger_embed(
         model: EmbedModel {
             title: Some(title),
             description: Some(truncate_field(&description, DESCRIPTION_LIMIT)),
-            footer: total_entries.map(|total| ledger_footer_text(page, total, limit)),
+            footer: Some(ledger_footer_text(page, total_entries, limit)),
             ..EmbedModel::default()
         },
         thumbnail_url: None,
@@ -778,14 +734,15 @@ pub fn build_player_embed(
     user: &UserRef,
     snapshot: &PlayerSnapshot,
     ledger_page: usize,
-    total_ledger_entries: Option<usize>,
+    total_ledger_entries: usize,
     ledger_limit: usize,
 ) -> TaxEmbed {
     let mut model = EmbedModel {
         title: Some(format!("Tax Man Player Audit - {}", user.display_name)),
-        footer: Some(total_ledger_entries.map_or_else(
-            || "Tax Man audit only".to_owned(),
-            |total| player_ledger_footer_text(ledger_page, total, ledger_limit),
+        footer: Some(player_ledger_footer_text(
+            ledger_page,
+            total_ledger_entries,
+            ledger_limit,
         )),
         ..EmbedModel::default()
     };
@@ -905,7 +862,6 @@ fn grouped_usize(amount: usize) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommandResponse {
     pub ephemeral: bool,
-    pub deferred: bool,
     pub content: Option<String>,
     pub embed: Option<TaxEmbed>,
 }
@@ -914,16 +870,6 @@ impl CommandResponse {
     fn message(content: impl Into<String>, ephemeral: bool) -> Self {
         Self {
             ephemeral,
-            deferred: false,
-            content: Some(content.into()),
-            embed: None,
-        }
-    }
-
-    fn followup(content: impl Into<String>, ephemeral: bool) -> Self {
-        Self {
-            ephemeral,
-            deferred: true,
             content: Some(content.into()),
             embed: None,
         }
@@ -932,7 +878,6 @@ impl CommandResponse {
     fn embed(embed: TaxEmbed, ephemeral: bool) -> Self {
         Self {
             ephemeral,
-            deferred: true,
             content: None,
             embed: Some(embed),
         }
@@ -977,14 +922,11 @@ pub trait SpellIconPort {
 #[must_use]
 pub fn event_command<S: EconomyStatusPort, I: SpellIconPort>(
     guild_id: u64,
-    economy: Option<&S>,
+    economy: &S,
     icons: &I,
 ) -> CommandResponse {
-    let Some(economy) = economy else {
-        return CommandResponse::followup("The daily economy controller is not configured.", false);
-    };
     let Ok(status) = economy.get_policy_status(guild_id) else {
-        return CommandResponse::followup(
+        return CommandResponse::message(
             "The current economic edict is obscured. Try again shortly.",
             false,
         );
@@ -1000,18 +942,15 @@ pub fn event_command<S: EconomyStatusPort, I: SpellIconPort>(
 pub fn policy_command<S: EconomyStatusPort>(
     guild_id: u64,
     authorization: &TaxCommandAuthorization<'_>,
-    economy: Option<&S>,
+    economy: &S,
 ) -> CommandResponse {
     if let Some(response) = tax_man_denial(authorization) {
         return response;
     }
-    let Some(economy) = economy else {
-        return CommandResponse::followup("The daily economy controller is not configured.", true);
-    };
     match economy.get_policy_status(guild_id) {
         Ok(status) => CommandResponse::embed(build_policy_embed(&status), true),
         Err(_) => {
-            CommandResponse::followup("Couldn't load the monetary-policy status right now.", true)
+            CommandResponse::message("Couldn't load the monetary-policy status right now.", true)
         }
     }
 }
@@ -1032,199 +971,95 @@ pub trait LedgerReadPort {
         offset: usize,
         user_id: Option<u64>,
     ) -> Result<Vec<LedgerRow>, Self::Error>;
-}
 
-pub trait PlayerAuditReadPort: LedgerReadPort {
+    /// `None` when the player is not registered in the guild.
     fn get_player_snapshot(
         &self,
         user_id: u64,
         guild_id: u64,
         ledger_limit: usize,
         ledger_offset: usize,
-    ) -> Result<PlayerSnapshot, Self::Error>;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PaginationButtons {
-    pub previous_disabled: bool,
-    pub next_disabled: bool,
+    ) -> Result<Option<PlayerSnapshot>, Self::Error>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageInteractionResult {
-    pub deferred: bool,
-    pub edited_embed: Option<TaxEmbed>,
-    pub ephemeral_error: Option<String>,
+pub enum LedgerSubject {
+    /// The guild ledger, optionally limited to one account.
+    Ledger(Option<UserRef>),
+    /// One player's balances, obligations and recent entries.
+    PlayerAudit(UserRef),
 }
 
+/// A paged ledger opened by one Tax Man.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaxLedgerView {
+pub struct LedgerPager {
     pub guild_id: u64,
     pub requester_id: u64,
-    pub user: Option<UserRef>,
+    pub subject: LedgerSubject,
     pub limit: usize,
-    pub current_page: usize,
-    pub total_entries: usize,
+    pub page: usize,
     pub total_pages: usize,
-    pub buttons: PaginationButtons,
 }
 
-impl TaxLedgerView {
+impl LedgerPager {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         guild_id: u64,
         requester_id: u64,
-        user: Option<UserRef>,
+        subject: LedgerSubject,
         limit: usize,
-        current_page: usize,
-        total_entries: usize,
     ) -> Self {
-        let current_page = clamp_ledger_page(current_page, limit, total_entries);
-        let total_pages = ledger_total_pages(total_entries, limit);
         Self {
             guild_id,
             requester_id,
-            user,
+            subject,
             limit,
-            current_page,
-            total_entries,
-            total_pages,
-            buttons: buttons(current_page, total_pages),
+            page: 1,
+            total_pages: 1,
         }
     }
 
-    /// Acknowledgement happens conceptually before either query. State is
-    /// committed only after count and page reads both succeed.
+    /// Render `page`, clamped to the entries that exist now. The pager moves
+    /// only when every read succeeds. `None` means the audited player is not
+    /// registered.
     pub fn show_page<P: LedgerReadPort>(
         &mut self,
         port: &P,
-        requested_page: usize,
-    ) -> PageInteractionResult {
-        let user_id = self.user.as_ref().map(|user| user.id);
-        let Ok(total_entries) = port.count_ledger_entries(self.guild_id, user_id) else {
-            return page_error("Couldn't load that ledger page right now.");
+        page: usize,
+    ) -> Result<Option<TaxEmbed>, P::Error> {
+        let user = match &self.subject {
+            LedgerSubject::Ledger(user) => user.as_ref(),
+            LedgerSubject::PlayerAudit(user) => Some(user),
         };
-        let current_page = clamp_ledger_page(requested_page, self.limit, total_entries);
-        let Ok(rows) = port.get_recent_ledger(
-            self.guild_id,
-            self.limit,
-            ledger_offset(current_page, self.limit),
-            user_id,
-        ) else {
-            return page_error("Couldn't load that ledger page right now.");
+        let user_id = user.map(|user| user.id);
+        let total_entries = port.count_ledger_entries(self.guild_id, user_id)?;
+        let page = clamp_ledger_page(page, self.limit, total_entries);
+        let offset = ledger_offset(page, self.limit);
+        let embed = match &self.subject {
+            LedgerSubject::Ledger(user) => {
+                let rows = port.get_recent_ledger(self.guild_id, self.limit, offset, user_id)?;
+                build_ledger_embed(&rows, user.as_ref(), page, total_entries, self.limit)
+            }
+            LedgerSubject::PlayerAudit(user) => {
+                let Some(snapshot) =
+                    port.get_player_snapshot(user.id, self.guild_id, self.limit, offset)?
+                else {
+                    return Ok(None);
+                };
+                build_player_embed(user, &snapshot, page, total_entries, self.limit)
+            }
         };
-        let total_pages = ledger_total_pages(total_entries, self.limit);
-        let embed = build_ledger_embed(
-            &rows,
-            self.user.as_ref(),
-            current_page,
-            Some(total_entries),
-            self.limit,
-        );
-        self.total_entries = total_entries;
-        self.total_pages = total_pages;
-        self.current_page = current_page;
-        self.buttons = buttons(current_page, total_pages);
-        PageInteractionResult {
-            deferred: true,
-            edited_embed: Some(embed),
-            ephemeral_error: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaxPlayerLedgerView {
-    pub guild_id: u64,
-    pub requester_id: u64,
-    pub user: UserRef,
-    pub limit: usize,
-    pub current_page: usize,
-    pub total_entries: usize,
-    pub total_pages: usize,
-    pub buttons: PaginationButtons,
-}
-
-impl TaxPlayerLedgerView {
-    #[must_use]
-    pub fn new(
-        guild_id: u64,
-        requester_id: u64,
-        user: UserRef,
-        limit: usize,
-        current_page: usize,
-        total_entries: usize,
-    ) -> Self {
-        let current_page = clamp_ledger_page(current_page, limit, total_entries);
-        let total_pages = ledger_total_pages(total_entries, limit);
-        Self {
-            guild_id,
-            requester_id,
-            user,
-            limit,
-            current_page,
-            total_entries,
-            total_pages,
-            buttons: buttons(current_page, total_pages),
-        }
-    }
-
-    pub fn show_page<P: PlayerAuditReadPort>(
-        &mut self,
-        port: &P,
-        requested_page: usize,
-    ) -> PageInteractionResult {
-        let Ok(total_entries) = port.count_ledger_entries(self.guild_id, Some(self.user.id)) else {
-            return page_error("Couldn't load that player ledger page right now.");
-        };
-        let current_page = clamp_ledger_page(requested_page, self.limit, total_entries);
-        let Ok(snapshot) = port.get_player_snapshot(
-            self.user.id,
-            self.guild_id,
-            self.limit,
-            ledger_offset(current_page, self.limit),
-        ) else {
-            return page_error("Couldn't load that player ledger page right now.");
-        };
-        let total_pages = ledger_total_pages(total_entries, self.limit);
-        let embed = build_player_embed(
-            &self.user,
-            &snapshot,
-            current_page,
-            Some(total_entries),
-            self.limit,
-        );
-        self.total_entries = total_entries;
-        self.total_pages = total_pages;
-        self.current_page = current_page;
-        self.buttons = buttons(current_page, total_pages);
-        PageInteractionResult {
-            deferred: true,
-            edited_embed: Some(embed),
-            ephemeral_error: None,
-        }
-    }
-}
-
-fn buttons(current_page: usize, total_pages: usize) -> PaginationButtons {
-    PaginationButtons {
-        previous_disabled: current_page <= 1,
-        next_disabled: current_page >= total_pages,
-    }
-}
-
-fn page_error(message: &str) -> PageInteractionResult {
-    PageInteractionResult {
-        deferred: true,
-        edited_embed: None,
-        ephemeral_error: Some(message.to_owned()),
+        self.page = page;
+        self.total_pages = ledger_total_pages(total_entries, self.limit);
+        Ok(Some(embed))
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerCommandOutput {
     pub response: CommandResponse,
-    pub view: Option<TaxLedgerView>,
+    /// Set when the ledger has more than one page.
+    pub pager: Option<LedgerPager>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1245,52 +1080,25 @@ pub fn ledger_command<P: LedgerReadPort>(
     if let Some(response) = tax_man_denial(authorization) {
         return LedgerCommandOutput {
             response,
-            view: None,
+            pager: None,
         };
     }
-    let limit = request.limit.clamp(1, LEDGER_MAX_LIMIT);
-    let user_id = request.user.as_ref().map(|target| target.id);
-    let Ok(total_entries) = port.count_ledger_entries(request.guild_id, user_id) else {
-        return LedgerCommandOutput {
-            response: CommandResponse::followup(
-                "Couldn't load the central ledger right now.",
-                true,
-            ),
-            view: None,
-        };
-    };
-    let page = clamp_ledger_page(request.page.clamp(1, LEDGER_MAX_PAGE), limit, total_entries);
-    let Ok(rows) =
-        port.get_recent_ledger(request.guild_id, limit, ledger_offset(page, limit), user_id)
-    else {
-        return LedgerCommandOutput {
-            response: CommandResponse::followup(
-                "Couldn't load the central ledger right now.",
-                true,
-            ),
-            view: None,
-        };
-    };
-    let embed = build_ledger_embed(
-        &rows,
-        request.user.as_ref(),
-        page,
-        Some(total_entries),
-        limit,
+    let mut pager = LedgerPager::new(
+        request.guild_id,
+        request.requester_id,
+        LedgerSubject::Ledger(request.user),
+        request.limit.clamp(1, LEDGER_MAX_LIMIT),
     );
-    let view = (ledger_total_pages(total_entries, limit) > 1).then(|| {
-        TaxLedgerView::new(
-            request.guild_id,
-            request.requester_id,
-            request.user,
-            limit,
-            page,
-            total_entries,
-        )
-    });
+    let page = request.page.clamp(1, LEDGER_MAX_PAGE);
+    let Ok(Some(embed)) = pager.show_page(port, page) else {
+        return LedgerCommandOutput {
+            response: CommandResponse::message("Couldn't load the central ledger right now.", true),
+            pager: None,
+        };
+    };
     LedgerCommandOutput {
         response: CommandResponse::embed(embed, true),
-        view,
+        pager: (pager.total_pages > 1).then_some(pager),
     }
 }
 
@@ -1317,7 +1125,6 @@ pub enum FineResult {
     },
     TargetNotRegistered,
     InvalidAmount,
-    Rejected,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1331,7 +1138,6 @@ pub struct ResetFineCooldownRequest {
 pub enum ResetFineCooldownResult {
     Ok { had_cooldown: bool },
     TargetNotRegistered,
-    Rejected,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1362,8 +1168,6 @@ pub enum BankruptcyResult {
     },
     TargetNotRegistered,
     InvalidGames,
-    InvalidAction,
-    Rejected,
 }
 
 /// Transaction boundary for Tax Man mutations.
@@ -1413,8 +1217,8 @@ pub fn fine_command<P: TaxEnforcementPort>(
         reason: command.reason,
     };
     match port.levy_fine_atomic(request) {
-        Ok(result) => CommandResponse::followup(format_fine_result(&command.target, &result), true),
-        Err(_) => CommandResponse::followup("Couldn't levy that Tax Man fine right now.", true),
+        Ok(result) => CommandResponse::message(format_fine_result(&command.target, &result), true),
+        Err(_) => CommandResponse::message("Couldn't levy that Tax Man fine right now.", true),
     }
 }
 
@@ -1448,7 +1252,6 @@ pub fn format_fine_result(user: &UserRef, result: &FineResult) -> String {
         ),
         FineResult::TargetNotRegistered => "That user is not registered in this guild.".to_owned(),
         FineResult::InvalidAmount => "Fine amount must be positive.".to_owned(),
-        FineResult::Rejected => "That fine could not be levied.".to_owned(),
     }
 }
 
@@ -1474,9 +1277,9 @@ pub fn resetcooldown_command<P: TaxEnforcementPort>(
         actor_id: command.actor_id,
     };
     match port.reset_fine_cooldown_atomic(request) {
-        Ok(result) => CommandResponse::followup(format_reset_result(&command.target, result), true),
+        Ok(result) => CommandResponse::message(format_reset_result(&command.target, result), true),
         Err(_) => {
-            CommandResponse::followup("Couldn't reset that Tax Man fine cooldown right now.", true)
+            CommandResponse::message("Couldn't reset that Tax Man fine cooldown right now.", true)
         }
     }
 }
@@ -1494,9 +1297,6 @@ fn format_reset_result(user: &UserRef, result: ResetFineCooldownResult) -> Strin
         ),
         ResetFineCooldownResult::TargetNotRegistered => {
             "That user is not registered in this guild.".to_owned()
-        }
-        ResetFineCooldownResult::Rejected => {
-            "That Tax Man fine cooldown could not be reset.".to_owned()
         }
     }
 }
@@ -1528,10 +1328,10 @@ pub fn bankruptcy_command<P: TaxEnforcementPort>(
     };
     match port.change_bankruptcy_modifier_atomic(request) {
         Ok(result) => {
-            CommandResponse::followup(format_bankruptcy_result(&command.target, result), true)
+            CommandResponse::message(format_bankruptcy_result(&command.target, result), true)
         }
         Err(_) => {
-            CommandResponse::followup("Couldn't update that bankruptcy modifier right now.", true)
+            CommandResponse::message("Couldn't update that bankruptcy modifier right now.", true)
         }
     }
 }
@@ -1564,51 +1364,12 @@ fn format_bankruptcy_result(user: &UserRef, result: BankruptcyResult) -> String 
         BankruptcyResult::InvalidGames => {
             "Bankruptcy modifier games must be positive when adding.".to_owned()
         }
-        BankruptcyResult::InvalidAction => "Unknown bankruptcy modifier action.".to_owned(),
-        BankruptcyResult::Rejected => "That bankruptcy modifier could not be updated.".to_owned(),
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VanityEligibility {
-    ManualTaxation,
-    Taxable,
-    NicknameExemption,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ManualTaxationRequest {
-    pub guild_id: u64,
-    pub user_id: u64,
-    pub enforced: bool,
-    pub actor_id: u64,
-}
-
-/// The mutation must persist the override and return eligibility observed
-/// after that same write. This prevents the clear response from racing a
-/// separate cache/read operation.
-pub trait VanityTaxPort {
-    type Error;
-
-    fn tax_rate_basis_points(&self) -> i64;
-    fn tax_rate_fraction(&self) -> f64 {
-        self.tax_rate_basis_points() as f64 / 10_000.0
-    }
-    fn eligibility_status(
-        &self,
-        guild_id: u64,
-        user_id: u64,
-    ) -> Result<VanityEligibility, Self::Error>;
-    fn set_manual_taxation_atomic(
-        &self,
-        request: ManualTaxationRequest,
-    ) -> Result<VanityEligibility, Self::Error>;
 }
 
 #[must_use]
-pub fn vanity_command<P: VanityTaxPort>(
-    port: Option<&P>,
+pub fn vanity_command(
+    service: &VanityTaxService,
     permissions: &PermissionContext,
     admin_user_ids: &[u64],
     guild_id: u64,
@@ -1616,8 +1377,15 @@ pub fn vanity_command<P: VanityTaxPort>(
     target: &UserRef,
     taxable: Option<bool>,
 ) -> CommandResponse {
-    let Some(port) = port else {
-        return CommandResponse::message("Vanity tax is not active.", true);
+    let (Ok(guild_id), Ok(actor_id), Ok(target_id)) = (
+        i64::try_from(guild_id),
+        i64::try_from(actor_id),
+        i64::try_from(target.id),
+    ) else {
+        return CommandResponse::message(
+            "That vanity-tax status could not be loaded right now.",
+            true,
+        );
     };
     if let Some(enforced) = taxable {
         if !has_admin_permission(permissions, admin_user_ids) {
@@ -1626,42 +1394,30 @@ pub fn vanity_command<P: VanityTaxPort>(
                 true,
             );
         }
-        let request = ManualTaxationRequest {
-            guild_id,
-            user_id: target.id,
-            enforced,
-            actor_id,
-        };
-        return match port.set_manual_taxation_atomic(request) {
-            Ok(_) if enforced => CommandResponse::followup(
+        return match service.set_manual_taxation(guild_id, target_id, enforced, actor_id) {
+            Ok(()) if enforced => CommandResponse::message(
                 format!(
                     "**{}** is now manually subject to the vanity tax, regardless of their server nickname.",
                     target.display_name
                 ),
                 true,
             ),
-            Ok(eligibility) => CommandResponse::followup(
+            Ok(()) => CommandResponse::message(
                 format!(
                     "**{}** returned to the automatic nickname rule and is {}.",
                     target.display_name,
-                    automatic_vanity_status(eligibility)
+                    automatic_vanity_status(service.eligibility_status(guild_id, target_id))
                 ),
                 true,
             ),
             Err(_) => {
-                CommandResponse::followup("Couldn't update vanity-tax enforcement right now.", true)
+                CommandResponse::message("Couldn't update vanity-tax enforcement right now.", true)
             }
         };
     }
 
-    let Ok(eligibility) = port.eligibility_status(guild_id, target.id) else {
-        return CommandResponse::message(
-            "That vanity-tax status could not be loaded right now.",
-            true,
-        );
-    };
-    let rate_text = format_python_general(port.tax_rate_fraction() * 100.0);
-    let message = match eligibility {
+    let rate_text = format_python_general(service.rate() * 100.0);
+    let message = match service.eligibility_status(guild_id, target_id) {
         VanityEligibility::ManualTaxation => format!(
             "**{}** is subject to the {rate_text}% vanity tax by an admin override, regardless of their server nickname.",
             target.display_name
@@ -1729,130 +1485,6 @@ fn automatic_vanity_status(eligibility: VanityEligibility) -> &'static str {
         VanityEligibility::NicknameExemption => "exempt because they have a server nickname",
         VanityEligibility::ManualTaxation => "taxable by a newer admin override",
         VanityEligibility::Unknown => "not currently in the server member cache",
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct VanityMemberState {
-    nickname_known: bool,
-    has_nickname: bool,
-    manually_taxed: bool,
-}
-
-#[derive(Debug)]
-pub struct InMemoryVanityTax {
-    rate_basis_points: i64,
-    members: Mutex<BTreeMap<(u64, u64), VanityMemberState>>,
-}
-
-impl Default for InMemoryVanityTax {
-    fn default() -> Self {
-        Self::new(VANITY_TAX_BASIS_POINTS)
-    }
-}
-
-impl InMemoryVanityTax {
-    #[must_use]
-    pub fn new(rate_basis_points: i64) -> Self {
-        Self {
-            rate_basis_points: rate_basis_points.clamp(0, 10_000),
-            members: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub fn refresh_member(&self, guild_id: u64, user_id: u64, nickname: Option<&str>) {
-        let mut members = self.members.lock().expect("vanity-tax mutex poisoned");
-        let manual = members
-            .get(&(guild_id, user_id))
-            .is_some_and(|member| member.manually_taxed);
-        members.insert(
-            (guild_id, user_id),
-            VanityMemberState {
-                nickname_known: true,
-                has_nickname: nickname.is_some(),
-                manually_taxed: manual,
-            },
-        );
-    }
-
-    #[must_use]
-    pub fn is_manually_taxed(&self, guild_id: u64, user_id: u64) -> bool {
-        self.members
-            .lock()
-            .expect("vanity-tax mutex poisoned")
-            .get(&(guild_id, user_id))
-            .is_some_and(|member| member.manually_taxed)
-    }
-
-    #[must_use]
-    pub fn calculate_tax(&self, user_id: u64, guild_id: u64, profit: i64) -> i64 {
-        if profit <= 0 {
-            return 0;
-        }
-        let eligibility = self
-            .eligibility_status(guild_id, user_id)
-            .expect("in-memory vanity eligibility is infallible");
-        if matches!(
-            eligibility,
-            VanityEligibility::ManualTaxation | VanityEligibility::Taxable
-        ) {
-            profit.saturating_mul(self.rate_basis_points) / 10_000
-        } else {
-            0
-        }
-    }
-}
-
-impl VanityTaxPort for InMemoryVanityTax {
-    type Error = std::convert::Infallible;
-
-    fn tax_rate_basis_points(&self) -> i64 {
-        self.rate_basis_points
-    }
-
-    fn eligibility_status(
-        &self,
-        guild_id: u64,
-        user_id: u64,
-    ) -> Result<VanityEligibility, Self::Error> {
-        let members = self.members.lock().expect("vanity-tax mutex poisoned");
-        Ok(members
-            .get(&(guild_id, user_id))
-            .map_or(VanityEligibility::Unknown, |member| {
-                if member.manually_taxed {
-                    VanityEligibility::ManualTaxation
-                } else if !member.nickname_known {
-                    VanityEligibility::Unknown
-                } else if member.has_nickname {
-                    VanityEligibility::NicknameExemption
-                } else {
-                    VanityEligibility::Taxable
-                }
-            }))
-    }
-
-    fn set_manual_taxation_atomic(
-        &self,
-        request: ManualTaxationRequest,
-    ) -> Result<VanityEligibility, Self::Error> {
-        let mut members = self.members.lock().expect("vanity-tax mutex poisoned");
-        let member = members
-            .entry((request.guild_id, request.user_id))
-            .or_insert(VanityMemberState {
-                nickname_known: false,
-                has_nickname: false,
-                manually_taxed: false,
-            });
-        member.manually_taxed = request.enforced;
-        Ok(if member.manually_taxed {
-            VanityEligibility::ManualTaxation
-        } else if !member.nickname_known {
-            VanityEligibility::Unknown
-        } else if member.has_nickname {
-            VanityEligibility::NicknameExemption
-        } else {
-            VanityEligibility::Taxable
-        })
     }
 }
 

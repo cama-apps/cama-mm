@@ -2,10 +2,11 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::test_support::initialize_test_database as initialize_or_migrate;
-use cama_app::pet::{Clock, SeededPetRandom, SystemPetClock};
+use cama_app::pet::SeededPetRandom;
 use cama_app::pet_sqlite::SqlitePetCommandService;
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::pet_repository::PetRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::pet::{ADULT_AGE_SECONDS, EGG_HATCH_SECONDS, UNHATCHED_SPECIES};
 use tempfile::NamedTempFile;
 
@@ -14,9 +15,7 @@ use crate::discord_transport::{
     DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessage, DiscordMessageReceipt,
     DiscordMessageSnapshot, DiscordTransport,
 };
-use crate::registration::{
-    InteractionAttachmentPolicy, InteractionMessageDelivery, InteractionResponseError,
-};
+use crate::registration::{InteractionMessageDelivery, InteractionResponseError};
 use crate::reminder_provider::ReminderRegistrationProvider;
 use crate::serenity_transport::SerenityDiscordTransport;
 
@@ -287,15 +286,6 @@ impl DiscordTransport for ParentTransport {
     ) -> Result<Option<u64>, String> {
         *self.parent_lookups.lock().expect("parent lookups") += 1;
         Ok(*self.parent.lock().expect("parent"))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FixedClock(i64);
-
-impl Clock for FixedClock {
-    fn now(&self) -> i64 {
-        self.0
     }
 }
 
@@ -1031,7 +1021,7 @@ fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
         )
         .expect("fund owner");
 
-    let now = SystemPetClock.now();
+    let now = unix_now();
     let adopted_at = if adult {
         now - EGG_HATCH_SECONDS - ADULT_AGE_SECONDS - 10
     } else {
@@ -1040,18 +1030,18 @@ fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
     let mut service = SqlitePetCommandService::new(
         database.path(),
         SeededPetRandom::new(11),
-        FixedClock(adopted_at),
+        move || adopted_at,
         20,
     );
-    let adopted = match service.adopt(
-        i64::try_from(OWNER).expect("owner id"),
-        Some(i64::try_from(GUILD).expect("guild id")),
-        "Provider Test Pet",
-        "standard",
-    ) {
-        ServiceResult::Success(outcome) => outcome.pet,
-        ServiceResult::Failure { error, .. } => panic!("adopt fixture pet: {error}"),
-    };
+    let adopted = service
+        .adopt(
+            i64::try_from(OWNER).expect("owner id"),
+            Some(i64::try_from(GUILD).expect("guild id")),
+            "Provider Test Pet",
+            "standard",
+        )
+        .expect("adopt fixture pet")
+        .pet;
     drop(service);
     PetRepository::new(database.path())
         .resolve_hatch_species(
@@ -1069,7 +1059,7 @@ fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
         )
         .expect("refresh fixture hunger");
 
-    let discord = Arc::new(SerenityDiscordTransport::new());
+    let discord = Arc::new(SerenityDiscordTransport::default());
     let reminder_provider =
         ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new_without_ai(
@@ -1099,7 +1089,7 @@ fn empty_fixture() -> (NamedTempFile, PetRegistrationProvider) {
             10_000,
         )
         .expect("fund empty fixture owner");
-    let discord = Arc::new(SerenityDiscordTransport::new());
+    let discord = Arc::new(SerenityDiscordTransport::default());
     let reminder_provider =
         ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new_without_ai(
@@ -1134,7 +1124,7 @@ fn brawl_fixture() -> (NamedTempFile, PetRegistrationProvider, i64, i64) {
             )
             .expect("fund brawl player");
     }
-    let now = SystemPetClock.now();
+    let now = unix_now();
     let adopted_at = now - EGG_HATCH_SECONDS - ADULT_AGE_SECONDS - 10;
     let mut pet_ids = Vec::new();
     for (user_id, name, seed) in [
@@ -1144,18 +1134,18 @@ fn brawl_fixture() -> (NamedTempFile, PetRegistrationProvider, i64, i64) {
         let mut service = SqlitePetCommandService::new(
             database.path(),
             SeededPetRandom::new(seed),
-            FixedClock(adopted_at),
+            move || adopted_at,
             20,
         );
-        let adopted = match service.adopt(
-            i64::try_from(user_id).expect("user id"),
-            Some(i64::try_from(GUILD).expect("guild id")),
-            name,
-            "standard",
-        ) {
-            ServiceResult::Success(outcome) => outcome.pet,
-            ServiceResult::Failure { error, .. } => panic!("adopt brawl fixture pet: {error}"),
-        };
+        let adopted = service
+            .adopt(
+                i64::try_from(user_id).expect("user id"),
+                Some(i64::try_from(GUILD).expect("guild id")),
+                name,
+                "standard",
+            )
+            .expect("adopt brawl fixture pet")
+            .pet;
         drop(service);
         PetRepository::new(database.path())
             .resolve_hatch_species(
@@ -1174,7 +1164,7 @@ fn brawl_fixture() -> (NamedTempFile, PetRegistrationProvider, i64, i64) {
                 .expect("refresh brawl fixture hunger");
         pet_ids.push(adopted.pet_id);
     }
-    let discord = Arc::new(SerenityDiscordTransport::new());
+    let discord = Arc::new(SerenityDiscordTransport::default());
     let reminder_provider =
         ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new_without_ai(
@@ -1434,7 +1424,7 @@ async fn keepsake_commands_acknowledge_before_a_database_failure() {
 #[tokio::test]
 async fn keepsake_diary_pages_do_not_lose_older_memories() {
     let (database, provider, pet_id) = fixture(false);
-    let now = SystemPetClock.now();
+    let now = unix_now();
     let conn = rusqlite::Connection::open(database.path()).unwrap();
     for day in 0..20 {
         conn.execute("INSERT INTO pet_keepsakes(discord_id,guild_id,game_day,pet_id,pet_name,keepsake_id,received_at) VALUES (?1,?2,?3,?4,'Mochi','moon_button',?5)",
@@ -1494,9 +1484,8 @@ fn component_as(custom_id: String, user_id: u64) -> InteractionRequest {
 }
 
 fn assert_preserves_existing_attachments(response: &InteractionResponse) {
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Preserve,
+    assert!(
+        response.keep_attachments,
         "pet-brawl edits must omit attachments when no replacement art is supplied"
     );
     assert!(response.attachments.is_empty());
@@ -2192,7 +2181,7 @@ async fn status_buttons_reject_other_users_without_touching_the_panel() {
 #[tokio::test]
 async fn live_status_renders_evolution_pampered_trinket_brawl_projection() {
     let (database, provider, pet_id, recipient_pet_id) = brawl_fixture();
-    let now = SystemPetClock.now();
+    let now = unix_now();
     let connection = rusqlite::Connection::open(database.path()).expect("open status db");
     connection
         .execute(
@@ -2263,7 +2252,7 @@ async fn live_status_renders_evolution_pampered_trinket_brawl_projection() {
 #[tokio::test]
 async fn adoption_suspension_replies_with_case_file_and_expiry() {
     let (database, provider, pet_id) = fixture(true);
-    let now = SystemPetClock.now();
+    let now = unix_now();
     rusqlite::Connection::open(database.path())
         .unwrap()
         .execute(
@@ -2309,7 +2298,7 @@ async fn aspca_publicly_reports_hungry_pets_without_mutating_them() {
         .expect("open welfare fixture")
         .execute(
             "UPDATE pets SET hunger_at_last_fed=10, last_fed_at=?1 WHERE pet_id=?2",
-            rusqlite::params![SystemPetClock.now(), pet_id],
+            rusqlite::params![unix_now(), pet_id],
         )
         .expect("seed hungry pet");
     let repository = PetRepository::new(database.path());
@@ -2376,7 +2365,7 @@ async fn aspca_handles_empty_guild_and_defers_before_database_failure() {
 #[tokio::test]
 async fn live_graveyard_and_leaderboard_render_python_projection_fields() {
     let (database, provider, pet_id, recipient_pet_id) = brawl_fixture();
-    let now = SystemPetClock.now();
+    let now = unix_now();
     let connection = rusqlite::Connection::open(database.path()).expect("open presentation db");
     connection
         .execute(
@@ -2477,7 +2466,7 @@ async fn live_graveyard_and_leaderboard_render_python_projection_fields() {
 #[tokio::test]
 async fn status_feed_button_and_footer_reset_on_game_day_rollover() {
     let (database, provider, pet_id) = fixture(true);
-    let now = SystemPetClock.now();
+    let now = unix_now();
     let today =
         cama_domain::game_date::game_date_for_timestamp(now as f64).expect("current game date");
     let connection = rusqlite::Connection::open(database.path()).expect("open rollover db");
@@ -2723,7 +2712,7 @@ async fn a_void_tombstone_still_tells_the_clicker_why_the_brawl_died() {
         .expect("open brawl fixture")
         .execute(
             "UPDATE pets SET died_at=?1,is_active=0 WHERE pet_id=?2",
-            rusqlite::params![SystemPetClock.now(), challenger_pet],
+            rusqlite::params![unix_now(), challenger_pet],
         )
         .expect("bury the challenger's pet");
     let accept = initial.first_button_id();
@@ -2833,7 +2822,7 @@ async fn an_unhatched_species_discount_stays_hidden_in_the_shop_and_status_butto
         .execute(
             "UPDATE pets SET species='crystal_cama', hatched_at=?1, hatch_announced_at=NULL
              WHERE pet_id=?2",
-            rusqlite::params![SystemPetClock.now() + 3_600, pet_id],
+            rusqlite::params![unix_now() + 3_600, pet_id],
         )
         .expect("return the pet to its egg");
 

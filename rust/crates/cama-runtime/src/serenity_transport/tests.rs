@@ -34,7 +34,7 @@ fn matchmaking_regression_send_rejections_are_specific_to_the_destination() {
 async fn wrapped_profiles_keep_archived_names_without_gateway_access() {
     let archive = Arc::new(PlayerNameArchive::default());
     archive.record(42, [(7, "Last seen nickname".to_owned())]);
-    let transport = SerenityDiscordTransport::new().with_player_name_archive(archive);
+    let transport = SerenityDiscordTransport::default().with_player_name_archive(archive);
     let profile = transport
         .wrapped_profile(42, 7)
         .await
@@ -63,7 +63,8 @@ async fn wrapped_profile_fetches_a_cold_cache_name() {
     );
     let archive = Arc::new(PlayerNameArchive::default());
     archive.record(42, [(7, "Older nickname".to_owned())]);
-    let transport = SerenityDiscordTransport::new().with_player_name_archive(Arc::clone(&archive));
+    let transport =
+        SerenityDiscordTransport::default().with_player_name_archive(Arc::clone(&archive));
     *transport.context.write().unwrap() = Some(SerenityContext {
         http: Arc::new(
             HttpBuilder::new("test-token")
@@ -739,7 +740,7 @@ async fn scout_accepts_dota_mm_and_its_threads_but_not_other_channels_or_categor
 
 #[tokio::test]
 async fn command_channel_lookup_without_gateway_context_is_an_error() {
-    let transport = SerenityDiscordTransport::new();
+    let transport = SerenityDiscordTransport::default();
     assert!(transport.scout_channel_is_dota_mm(42, 11).await.is_err());
     assert!(transport.trivia_channel_is_gamba(42, 10).await.is_err());
 }
@@ -766,7 +767,7 @@ impl InteractionHandler for WireTestHandler {
     }
 }
 
-fn command_registry(global_sync_enabled: bool) -> Arc<Registry> {
+fn command_registry() -> Arc<Registry> {
     let mut builder = RegistryBuilder::default();
     builder
         .command(CommandSpec {
@@ -779,9 +780,6 @@ fn command_registry(global_sync_enabled: bool) -> Arc<Registry> {
             handler: Arc::new(WireTestHandler),
         })
         .expect("register wire-test command");
-    if global_sync_enabled {
-        builder.enable_global_command_sync();
-    }
     Arc::new(builder.build())
 }
 
@@ -897,7 +895,7 @@ async fn ready_sync_serializes_the_enabled_composed_registry_over_discord_wire()
         .proxy(fixture.proxy)
         .ratelimiter_disabled(true)
         .build();
-    let handler = wire_test_handler(command_registry(true));
+    let handler = wire_test_handler(command_registry());
 
     let outcome = handler.synchronize_global_commands(&http).await;
     let request = fixture
@@ -936,41 +934,29 @@ async fn ready_sync_serializes_the_enabled_composed_registry_over_discord_wire()
 }
 
 #[tokio::test]
-async fn ready_sync_disabled_preserves_discord_without_issuing_http() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind disabled command-sync proxy");
+async fn ready_sync_never_replaces_discords_commands_with_an_empty_tree() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind command-sync proxy");
     listener
         .set_nonblocking(true)
-        .expect("make disabled command-sync proxy nonblocking");
+        .expect("make command-sync proxy nonblocking");
     let proxy = format!(
         "http://{}",
-        listener
-            .local_addr()
-            .expect("disabled command-sync proxy address")
+        listener.local_addr().expect("command-sync proxy address")
     );
     let http = HttpBuilder::new("test-token")
         .application_id(ApplicationId::new(42))
         .proxy(proxy)
         .ratelimiter_disabled(true)
         .build();
-    let handler = wire_test_handler(command_registry(false));
+    let handler = wire_test_handler(Arc::new(RegistryBuilder::default().build()));
 
     let outcome = handler.synchronize_global_commands(&http).await;
 
+    assert!(outcome.error.is_some());
     assert_eq!(
-        outcome,
-        GlobalCommandSyncOutcome {
-            command_count: 1,
-            synchronized: false,
-            error: None,
-        }
-    );
-    assert_eq!(
-        handler
-            .synchronize_global_commands(&http)
-            .await
-            .lifecycle_event(0),
+        outcome.lifecycle_event(0),
         LifecycleEvent::CommandsRegistered {
-            command_count: 1,
+            command_count: 0,
             component_route_count: 0,
             synchronized: false,
         }
@@ -992,7 +978,7 @@ async fn ready_sync_rest_failure_reports_unsynchronized_lifecycle_outcome() {
         .proxy(fixture.proxy)
         .ratelimiter_disabled(true)
         .build();
-    let handler = wire_test_handler(command_registry(true));
+    let handler = wire_test_handler(command_registry());
 
     let outcome = handler.synchronize_global_commands(&http).await;
     let request = fixture
@@ -1366,10 +1352,7 @@ fn auto_component_only_channel_edit_preserves_existing_body_and_uploads() {
         InteractionResponse::message("").action_row(InteractionActionRow::buttons(vec![
             InteractionButton::new("wheel:keep", "Keep result"),
         ]));
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Auto
-    );
+    assert!(!response.keep_attachments);
     assert!(is_component_only_edit(&response));
 
     let serialized = serde_json::to_value(edit_receipt_channel_message(response))
@@ -1405,47 +1388,13 @@ fn channel_fallback_preserve_replaces_view_without_clearing_content_or_attachmen
 }
 
 #[test]
-fn component_only_explicit_clear_serializes_empty_attachments() {
-    let response = InteractionResponse::message("")
-        .action_row(InteractionActionRow::buttons(vec![InteractionButton::new(
-            "pet:brawl:7:closed",
-            "Closed",
-        )]))
-        .clear_attachments();
-
-    assert!(!is_component_only_edit(&response));
-    let update = serde_json::to_value(CreateInteractionResponse::UpdateMessage(response_message(
-        response.clone(),
-    )))
-    .expect("serialize component update clear");
-    assert_eq!(update["data"]["attachments"], serde_json::json!([]));
-    for serialized in [
-        serde_json::to_value(edit_response(response.clone()))
-            .expect("serialize original response clear"),
-        serde_json::to_value(edit_followup_message(response.clone()))
-            .expect("serialize followup response clear"),
-        serde_json::to_value(edit_receipt_channel_message(response))
-            .expect("serialize channel fallback clear"),
-    ] {
-        assert_eq!(serialized["attachments"], serde_json::json!([]));
-        assert_eq!(
-            serialized["components"][0]["components"][0]["custom_id"],
-            "pet:brawl:7:closed"
-        );
-    }
-}
-
-#[test]
 fn auto_component_only_followup_uses_attachment_omitting_raw_payload() {
     let response =
         InteractionResponse::message("").action_row(InteractionActionRow::buttons(vec![
             InteractionButton::new("wheel:keep", "Keep result"),
         ]));
 
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Auto
-    );
+    assert!(!response.keep_attachments);
     assert!(is_component_only_edit(&response));
 
     let regular_builder = serde_json::to_value(edit_followup_message(response.clone()))
@@ -1491,18 +1440,6 @@ fn normal_followup_edit_can_omit_attachments_to_preserve_existing_upload() {
     );
     assert!(serialized.get("attachments").is_none());
     assert!(serialized.get("flags").is_none());
-}
-
-#[test]
-fn normal_followup_edit_retains_explicit_clear_semantics() {
-    let serialized = serde_json::to_value(edit_followup_message(
-        InteractionResponse::message("replace body")
-            .embed(InteractionEmbed::titled("Clear media"))
-            .clear_attachments(),
-    ))
-    .expect("serialize explicit attachment clear");
-
-    assert_eq!(serialized["attachments"], serde_json::json!([]));
 }
 
 #[test]
@@ -1691,10 +1628,7 @@ async fn component_only_original_transport_preserves_existing_media() {
 #[test]
 fn auto_non_component_followup_edit_retains_historical_media_clear() {
     let response = InteractionResponse::message("timeout complete");
-    assert_eq!(
-        response.attachment_policy,
-        InteractionAttachmentPolicy::Auto
-    );
+    assert!(!response.keep_attachments);
     assert!(!is_component_only_edit(&response));
     let serialized = serde_json::to_value(edit_followup_message(response))
         .expect("serialize automatic non-component media clear");

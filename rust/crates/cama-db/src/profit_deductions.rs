@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 /// Highest vanity or low-priority share a deployment may configure.
 const MAX_TAX_RATE: f64 = 0.5;
 
+#[cfg(any(test, feature = "test-support"))]
 static EMPTY_ROSTER: BTreeSet<i64> = BTreeSet::new();
 
 /// Rates and rosters that decide what is withheld from one profit payout.
@@ -33,6 +34,7 @@ pub struct ProfitDeductionPolicy<'a> {
     pub low_priority_taxable_ids: &'a BTreeSet<i64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ProfitDeductionPolicy<'static> {
     /// A policy that withholds nothing.
     #[must_use]

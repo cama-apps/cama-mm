@@ -21,6 +21,14 @@ pub struct BankruptcyPenaltyPolicy {
     pub rate_per_game: f64,
 }
 
+impl Default for BankruptcyPenaltyPolicy {
+    fn default() -> Self {
+        Self {
+            rate_per_game: 0.05,
+        }
+    }
+}
+
 impl BankruptcyPenaltyPolicy {
     /// See [`withheld_rate`].
     #[must_use]
@@ -64,9 +72,7 @@ mod tests {
 
     #[test]
     fn policy_struct_delegates_to_the_free_function() {
-        let policy = BankruptcyPenaltyPolicy {
-            rate_per_game: 0.05,
-        };
+        let policy = BankruptcyPenaltyPolicy::default();
         assert_eq!(policy.withheld_rate(2), withheld_rate(0.05, 2));
         assert_eq!(policy.withheld_rate(0), 0.0);
     }

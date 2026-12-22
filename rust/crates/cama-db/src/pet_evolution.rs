@@ -15,8 +15,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[cfg(test)]
-use cama_domain::pet::ADULT_AGE_SECONDS;
 use cama_domain::pet_evolution::{
     ActivityRule, EvolutionDecision, InstinctScores, PetActivity, PetInstinct,
 };
@@ -28,33 +26,10 @@ use crate::open_runtime_connection;
 const DAILY_INSTINCT_CAP: i64 = 3;
 const DAY_SECONDS: i64 = 86_400;
 
-/// Evolution timestamps assigned when Python creates a new pet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EvolutionWindow {
-    pub started_at: i64,
-    pub due_at: i64,
-}
-
-#[cfg(test)]
-/// Return the exact hatch-to-adulthood score window used by pet adoption.
-pub fn adoption_evolution_window(
-    hatched_at: i64,
-) -> Result<EvolutionWindow, PetEvolutionRepositoryError> {
-    let due_at = hatched_at
-        .checked_add(ADULT_AGE_SECONDS)
-        .ok_or(PetEvolutionRepositoryError::TimestampOverflow)?;
-    Ok(EvolutionWindow {
-        started_at: hatched_at,
-        due_at,
-    })
-}
-
 #[derive(Debug, Error)]
 pub enum PetEvolutionRepositoryError {
     #[error("source_key must not be empty")]
     EmptySourceKey,
-    #[error("pet evolution timestamp exceeds SQLite's signed integer range")]
-    TimestampOverflow,
     #[error("unknown pet instinct persisted by Python: {0:?}")]
     UnknownInstinct(String),
     #[error("pet-evolution SQLite operation failed: {0}")]
@@ -518,7 +493,7 @@ mod tests {
     use rusqlite::{Connection, OptionalExtension, params};
     use tempfile::NamedTempFile;
 
-    use super::{PetEvolutionRepository, adoption_evolution_window};
+    use super::PetEvolutionRepository;
     use crate::test_support::FastTestDatabase;
 
     const T0: i64 = 1_800_000_000;
@@ -818,14 +793,10 @@ mod tests {
         #[test]
         fn test_new_adoption_scores_from_hatch_until_normal_adulthood() {
             let hatched_at = T0 + DAY;
-            let window = adoption_evolution_window(hatched_at).unwrap();
-            assert_eq!(window.started_at, hatched_at);
-            assert_eq!(window.due_at, hatched_at + ADULT_AGE_SECONDS);
-
             let fixture = Fixture::new();
             let pet_id = fixture.insert_pet(PetSeed {
-                start: window.started_at,
-                due: window.due_at,
+                start: hatched_at,
+                due: hatched_at + ADULT_AGE_SECONDS,
                 ..PetSeed::default()
             });
             let stored = fixture

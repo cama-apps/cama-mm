@@ -265,20 +265,6 @@ impl<S> TriviaDataRegistry<S> {
             facets: OnceLock::new(),
         }
     }
-
-    #[must_use]
-    pub const fn source(&self) -> &S {
-        &self.source
-    }
-
-    /// Mirrors Python's `cache_clear` hooks for tests and asset refreshes.
-    pub fn clear_caches(&mut self) {
-        self.heroes = OnceLock::new();
-        self.abilities = OnceLock::new();
-        self.items = OnceLock::new();
-        self.voicelines = OnceLock::new();
-        self.facets = OnceLock::new();
-    }
 }
 
 impl<S: TriviaDataSource> TriviaDataRegistry<S> {
@@ -359,17 +345,6 @@ fn icon_url(icon_path: Option<&str>, prefix: &str, category: &str) -> Option<Str
         slug.truncate(slug.len() - 4);
     }
     (!slug.is_empty()).then(|| format!("{STEAM_CDN}/{category}/{slug}.png"))
-}
-
-#[must_use]
-pub fn redact_hero_name(text: Option<&str>, hero_name: &str) -> String {
-    let Some(text) = text.filter(|text| !text.is_empty()) else {
-        return String::new();
-    };
-    if hero_name.is_empty() {
-        return text.to_owned();
-    }
-    crate::trivia_questions::redact_hero_name(text, hero_name)
 }
 
 fn normalize_heroes(rows: Vec<RawHero>) -> Vec<HeroData> {

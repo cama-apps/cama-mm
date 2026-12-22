@@ -14,8 +14,7 @@ use cama_app::admin_low_priority::player_visible_reason;
 use cama_app::curfew_service::{
     CurfewRemoveOutcome, CurfewService, CurfewServiceError, CurfewWindowChange,
 };
-use cama_app::moderation::ModerationService;
-use cama_app::neon_degen::{EventKey, NeonDegenService, NeonEventPort, StoreError};
+use cama_app::moderation::{ModerationService, suspension_scope_label, suspension_terms};
 use cama_app::opendota_http::OpenDotaRuntimeServices;
 use cama_app::player_mmr_fallback::{
     RegisterPlayerError, RegisterPlayerInput, RegisterPlayerResult, register_player,
@@ -27,18 +26,16 @@ use cama_app::timezone_service::{TimezoneService, TimezoneServiceError};
 use cama_db::core_repositories::{MatchRepository, PlayerRepository};
 use cama_db::curfew::CurfewRepository;
 use cama_db::low_priority_repository::{LowPriorityRepository, LowPriorityState};
-use cama_db::moderation::{
-    LobbySuspension, ModerationRepository, SuspensionCompletion, SuspensionScope,
-};
-use cama_db::neon_events::NeonEventRepository;
-use cama_db::notifications::{NotificationKind, NotificationRepository};
+use cama_db::moderation::{LobbySuspension, ModerationRepository};
+use cama_db::notifications::{NotificationRepository, ReminderKind};
 use cama_db::opendota_player::{OpenDotaPlayerRepository, OpenDotaPlayerRepositoryError};
 use cama_db::referrals::ReferralRepository;
 use cama_db::registration_repository::{
     MmrPromptState, RegistrationRepository, STEAM_ACCOUNT_ID_UPPER_BOUND, SetRolesOutcome,
 };
+use cama_domain::clock::unix_now;
 use cama_domain::curfew::CurfewMode;
-use cama_domain::dota_lobby::is_lowskill_eligible;
+use cama_domain::dota_lobby::{LobbyKind, is_lowskill_eligible};
 use cama_domain::formatting::{escape_discord_text, format_role_display};
 use cama_domain::game_date::game_date_for;
 use cama_domain::openskill::CamaOpenSkillSystem;
@@ -51,30 +48,27 @@ use crate::discord_transport::{
     DiscordTransport, cached_guild_player_names, resolve_guild_player_names,
 };
 use crate::ids::signed_id;
-use crate::lobby_provider::{lobby_choice_option, parse_lobby_kind};
-use crate::neon_llm::NeonLlm;
-use crate::option_ext::{boolean_option, integer_option, option_value, string_option, user_option};
+use crate::neon::NeonDesk;
+use crate::option_ext::{
+    boolean_option, integer_option, lobby_choice_option, selected_lobby, string_option, user_option,
+};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionButton, InteractionHandler,
     InteractionHandlerError, InteractionModal, InteractionOption, InteractionRequest,
     InteractionResponder, InteractionResponse, InteractionTextInput, InteractionValue,
     RegistrationError, RegistrationProvider, RegistryBuilder,
 };
-use crate::runtime_ports::{
-    ConfirmedLobbyJoin, DraftNeonObserver, DraftNeonResult, LobbyGambaSpectator, LobbyJoinObserver,
-};
+use crate::runtime_ports::{ConfirmedLobbyJoin, LobbyGambaSpectator, LobbyJoinObserver};
 
 const MMR_COMPONENT_PREFIX: &str = "registration:mmr:";
 const REFER_COOLDOWN: Duration = Duration::from_secs(5);
-const NEON_DELETE_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerRegistrationConfig {
     pub mmr_modal_retry_limit: i64,
     pub mmr_modal_timeout: Duration,
     pub new_player_exclusion_boost: i64,
-    pub neon_degen_enabled: bool,
     pub lobby_rally_cooldown: Duration,
     pub lobby_ready_cooldown: Duration,
     pub lobby_channel_id: Option<i64>,
@@ -96,7 +90,6 @@ impl PlayerRegistrationConfig {
                     .saturating_mul(60) as u64,
             ),
             new_player_exclusion_boost: config.values.new_player_exclusion_boost,
-            neon_degen_enabled: config.values.neon_degen_enabled,
             lobby_rally_cooldown: Duration::from_secs(
                 config.values.lobby_rally_cooldown_seconds.max(0) as u64,
             ),
@@ -131,12 +124,14 @@ impl PlayerRegistrationProvider {
         opendota: Arc<OpenDotaRuntimeServices>,
         discord: Arc<dyn DiscordTransport>,
         application_config: &ApplicationConfig,
+        neon: Arc<NeonDesk>,
     ) -> Self {
         Self::with_config(
             database_path,
             opendota,
             discord,
             PlayerRegistrationConfig::from_application_config(application_config),
+            neon,
         )
     }
 
@@ -146,18 +141,9 @@ impl PlayerRegistrationProvider {
         opendota: Arc<OpenDotaRuntimeServices>,
         discord: Arc<dyn DiscordTransport>,
         config: PlayerRegistrationConfig,
+        neon: Arc<NeonDesk>,
     ) -> Self {
         let path = database_path.as_ref();
-        let neon_port: Arc<dyn NeonEventPort> = Arc::new(SqliteNeonEventPort {
-            repository: NeonEventRepository::new(path),
-        });
-        let mut neon = NeonDegenService::with_event_port(now_nanos(), neon_port);
-        neon.set_player_names(Arc::new(crate::discord_transport::GuildCacheNeonNames(
-            Arc::new(
-                crate::discord_transport::DiscordGuildPlayerNameResolver::new(Arc::clone(&discord)),
-            ),
-        )));
-        neon.set_enabled(config.neon_degen_enabled);
         Self {
             handler: Arc::new(PlayerRegistrationHandler {
                 registration: RegistrationRepository::new(path),
@@ -173,11 +159,10 @@ impl PlayerRegistrationProvider {
                 discord,
                 config,
                 refer_cooldowns: Mutex::new(BTreeMap::new()),
-                neon: Mutex::new(neon),
+                neon,
                 rally_cooldowns: Mutex::new(BTreeMap::new()),
                 ready_cooldowns: Mutex::new(BTreeMap::new()),
                 queue_hype: OnceLock::new(),
-                neon_llm: OnceLock::new(),
             }),
         }
     }
@@ -191,31 +176,11 @@ impl PlayerRegistrationProvider {
             .map_err(|_| "registration queue hype was already attached".to_owned())
     }
 
-    /// Let a model write this provider's Neon terminal text. Without this
-    /// every message keeps its prewritten text.
-    pub fn attach_neon_llm(&self, llm: NeonLlm) -> Result<(), String> {
-        self.handler
-            .neon_llm
-            .set(llm)
-            .map_err(|_| "registration Neon model was already attached".to_owned())
-    }
-
     /// Side-effect hook that must be attached to `LobbyRegistrationProvider`
     /// before command registration is considered a complete extension.
     #[must_use]
     pub fn lobby_join_observer(&self) -> Arc<dyn LobbyJoinObserver> {
         self.handler.clone()
-    }
-
-    /// Reuse this provider's SQLite-backed Neon service for Draft's typed
-    /// event hooks. Keeping the adapter here preserves the existing Neon
-    /// event store and enablement policy instead of constructing a second
-    /// process-local Neon service during runtime composition.
-    #[must_use]
-    pub fn draft_neon_observer(&self) -> Arc<dyn DraftNeonObserver> {
-        Arc::new(RegistrationDraftNeonObserver {
-            handler: Arc::clone(&self.handler),
-        })
     }
 }
 
@@ -241,55 +206,7 @@ impl RegistrationProvider for PlayerRegistrationProvider {
 }
 
 pub(crate) fn player_command_options() -> Vec<CommandOptionSpec> {
-    let mut options = vec![
-        CommandOptionSpec::subcommand(
-            "register",
-            "Register yourself as a player",
-            vec![required_option(
-                "steam_id",
-                "Steam32 ID (found in your Dotabuff URL)",
-                CommandOptionKind::Integer,
-            )],
-        ),
-        CommandOptionSpec::subcommand(
-            "link",
-            "Link an additional Steam account",
-            vec![
-                required_option(
-                    "steam_id",
-                    "Steam32 ID (found in your Dotabuff URL)",
-                    CommandOptionKind::Integer,
-                ),
-                CommandOptionSpec::new(
-                    "set_primary",
-                    "Set as your primary Steam account (default: False)",
-                    CommandOptionKind::Boolean,
-                ),
-            ],
-        ),
-        CommandOptionSpec::subcommand(
-            "unlink",
-            "Remove a linked Steam account",
-            vec![required_option(
-                "steam_id",
-                "Steam32 ID to remove",
-                CommandOptionKind::Integer,
-            )],
-        ),
-        CommandOptionSpec::subcommand("steamids", "View your linked Steam accounts", Vec::new()),
-        CommandOptionSpec::subcommand(
-            "roles",
-            "Set your preferred roles",
-            vec![
-                required_option(
-                    "roles",
-                    "Roles (1-5, e.g., '123' or '1,2,3' for carry, mid, offlane)",
-                    CommandOptionKind::String,
-                ),
-                lobby_choice_option("Limit this change to one lobby (omit to set roles for all lobbies)"),
-            ],
-        ),
-        CommandOptionSpec::subcommand("exclusion", "Check your exclusion factor", Vec::new()),
+    vec![
         CommandOptionSpec::new(
             "lobby",
             "Lobby notification preferences",
@@ -353,11 +270,12 @@ pub(crate) fn player_command_options() -> Vec<CommandOptionSpec> {
                         "Nights it starts, e.g. 'Sa,Su' — overnight spans run into the next morning; blank = every day",
                         CommandOptionKind::String,
                     ),
-                    curfew_mode_choices(CommandOptionSpec::new(
+                    CommandOptionSpec::new(
                         "mode",
                         "default (edit any time) or strict (shrinking edits and removal wait until next morning)",
                         CommandOptionKind::String,
-                    )),
+                    )
+.string_choices([("default", "default"), ("strict", "strict")]),
                 ],
             ),
             CommandOptionSpec::subcommand(
@@ -416,20 +334,55 @@ pub(crate) fn player_command_options() -> Vec<CommandOptionSpec> {
                 Vec::new(),
             ),
         ]),
-    ];
-    // `player_lobby`, `player_curfew`, `player_timezone`, and
-    // `player_playtime` are all constructed with `parent=player` before
-    // Python's decorated leaf commands are evaluated, so Discord receives
-    // them first, in declaration order.
-    let playtime = options.pop().expect("player playtime option is present");
-    let timezone = options.pop().expect("player timezone option is present");
-    let curfew = options.pop().expect("player curfew option is present");
-    let lobby = options.pop().expect("player lobby option is present");
-    options.insert(0, lobby);
-    options.insert(1, curfew);
-    options.insert(2, timezone);
-    options.insert(3, playtime);
-    options
+        CommandOptionSpec::subcommand(
+            "register",
+            "Register yourself as a player",
+            vec![required_option(
+                "steam_id",
+                "Steam32 ID (found in your Dotabuff URL)",
+                CommandOptionKind::Integer,
+            )],
+        ),
+        CommandOptionSpec::subcommand(
+            "link",
+            "Link an additional Steam account",
+            vec![
+                required_option(
+                    "steam_id",
+                    "Steam32 ID (found in your Dotabuff URL)",
+                    CommandOptionKind::Integer,
+                ),
+                CommandOptionSpec::new(
+                    "set_primary",
+                    "Set as your primary Steam account (default: False)",
+                    CommandOptionKind::Boolean,
+                ),
+            ],
+        ),
+        CommandOptionSpec::subcommand(
+            "unlink",
+            "Remove a linked Steam account",
+            vec![required_option(
+                "steam_id",
+                "Steam32 ID to remove",
+                CommandOptionKind::Integer,
+            )],
+        ),
+        CommandOptionSpec::subcommand("steamids", "View your linked Steam accounts", Vec::new()),
+        CommandOptionSpec::subcommand(
+            "roles",
+            "Set your preferred roles",
+            vec![
+                required_option(
+                    "roles",
+                    "Roles (1-5, e.g., '123' or '1,2,3' for carry, mid, offlane)",
+                    CommandOptionKind::String,
+                ),
+                lobby_choice_option("Limit this change to one lobby (omit to set roles for all lobbies)"),
+            ],
+        ),
+        CommandOptionSpec::subcommand("exclusion", "Check your exclusion factor", Vec::new()),
+    ]
 }
 
 /// Discord timestamp markup: the client renders the instant in each
@@ -437,20 +390,6 @@ pub(crate) fn player_command_options() -> Vec<CommandOptionSpec> {
 fn discord_timestamp(at: chrono::DateTime<chrono::Utc>) -> String {
     let unix = at.timestamp();
     format!("<t:{unix}:F> (<t:{unix}:R>)")
-}
-
-fn curfew_mode_choices(mut option: CommandOptionSpec) -> CommandOptionSpec {
-    option.choices = vec![
-        CommandOptionChoice::String {
-            name: "default".to_owned(),
-            value: "default".to_owned(),
-        },
-        CommandOptionChoice::String {
-            name: "strict".to_owned(),
-            value: "strict".to_owned(),
-        },
-    ];
-    option
 }
 
 fn required_option(
@@ -475,98 +414,10 @@ struct PlayerRegistrationHandler {
     discord: Arc<dyn DiscordTransport>,
     config: PlayerRegistrationConfig,
     refer_cooldowns: Mutex<BTreeMap<u64, Instant>>,
-    neon: Mutex<NeonDegenService>,
-    rally_cooldowns: Mutex<BTreeMap<(u64, LobbyKindKey, usize, u64), Instant>>,
-    ready_cooldowns: Mutex<BTreeMap<(u64, LobbyKindKey), Instant>>,
+    neon: Arc<NeonDesk>,
+    rally_cooldowns: Mutex<BTreeMap<(u64, LobbyKind, usize, u64), Instant>>,
+    ready_cooldowns: Mutex<BTreeMap<(u64, LobbyKind), Instant>>,
     queue_hype: OnceLock<Arc<QueueHype>>,
-    neon_llm: OnceLock<NeonLlm>,
-}
-
-struct RegistrationDraftNeonObserver {
-    handler: Arc<PlayerRegistrationHandler>,
-}
-
-fn draft_neon_result(result: Option<cama_app::neon_degen::NeonResult>) -> Option<DraftNeonResult> {
-    result.map(|result| DraftNeonResult {
-        text_block: result.text_block.unwrap_or_default(),
-        attachment: result.gif_file.map(|gif| {
-            crate::registration::InteractionAttachment::bytes(
-                format!("{}.gif", gif.kind),
-                gif.bytes,
-            )
-        }),
-    })
-}
-
-fn draft_neon_id(value: i64, label: &str) -> Result<u64, String> {
-    u64::try_from(value).map_err(|_| format!("{label} ID {value} is negative"))
-}
-
-#[async_trait]
-impl DraftNeonObserver for RegistrationDraftNeonObserver {
-    async fn on_draft_coinflip(
-        &self,
-        guild_id: i64,
-        winner_id: i64,
-        loser_id: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        let guild_id = draft_neon_id(guild_id, "guild")?;
-        let winner_id = draft_neon_id(winner_id, "winner")?;
-        let loser_id = draft_neon_id(loser_id, "loser")?;
-        let result = self
-            .handler
-            .neon
-            .lock()
-            .map_err(|_| "registration Neon service lock was poisoned".to_owned())?
-            .on_draft_coinflip(Some(guild_id), winner_id, loser_id);
-        Ok(draft_neon_result(result))
-    }
-
-    async fn on_captain_symmetry(
-        &self,
-        guild_id: i64,
-        radiant_captain_id: i64,
-        dire_captain_id: i64,
-        rating_diff: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        let guild_id = draft_neon_id(guild_id, "guild")?;
-        let radiant_captain_id = draft_neon_id(radiant_captain_id, "radiant captain")?;
-        let dire_captain_id = draft_neon_id(dire_captain_id, "dire captain")?;
-        let result = self
-            .handler
-            .neon
-            .lock()
-            .map_err(|_| "registration Neon service lock was poisoned".to_owned())?
-            .on_captain_symmetry(
-                Some(guild_id),
-                radiant_captain_id,
-                dire_captain_id,
-                rating_diff,
-            );
-        Ok(draft_neon_result(result))
-    }
-
-    async fn on_bomb_pot(
-        &self,
-        guild_id: i64,
-        pool_amount: i64,
-        contributor_count: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        let guild_id = draft_neon_id(guild_id, "guild")?;
-        let result = self
-            .handler
-            .neon
-            .lock()
-            .map_err(|_| "registration Neon service lock was poisoned".to_owned())?
-            .on_bomb_pot(Some(guild_id), pool_amount, contributor_count);
-        Ok(draft_neon_result(result))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum LobbyKindKey {
-    Open,
-    LowSkill,
 }
 
 #[async_trait]
@@ -619,17 +470,15 @@ impl LobbyJoinObserver for PlayerRegistrationHandler {
     }
 
     async fn explicit_lobby_join_neon(&self, event: ConfirmedLobbyJoin) -> Result<(), String> {
-        let result = self
+        let guild_id = signed_id(event.guild_id, "guild")?;
+        let player = signed_id(event.player_id, "player")?;
+        let name = event.player_display_name;
+        let position = event.player_ids.len();
+        let Some(line) = self
             .neon
-            .lock()
-            .map_err(|_| "lobby Neon service lock was poisoned".to_owned())?
-            .on_lobby_join(
-                event.player_id,
-                Some(event.guild_id),
-                &event.player_display_name,
-                event.player_ids.len(),
-            );
-        let Some(text) = result.and_then(|result| result.text_block) else {
+            .roll(move |neon| neon.on_lobby_join(player, guild_id, &name, position))
+            .await
+        else {
             return Ok(());
         };
         let channel_id = self
@@ -641,51 +490,36 @@ impl LobbyJoinObserver for PlayerRegistrationHandler {
                 DiscordChannelName::Decorated("dota-mm"),
             )
             .await?;
-        self.deliver_neon_text(channel_id, event.guild_id, event.player_id, text, false)
-            .await
+        self.neon
+            .post_to_stay(channel_id, guild_id, Some(player), line)
+            .await;
+        Ok(())
     }
 
     async fn gamba_spectator(&self, event: LobbyGambaSpectator) -> Result<(), String> {
-        let result = self
-            .neon
-            .lock()
-            .map_err(|_| "gamba Neon service lock was poisoned".to_owned())?
-            .on_gamba_spectator(
-                event.player_id,
-                Some(event.guild_id),
-                &event.player_display_name,
-            );
-        let Some(text) = result.and_then(|result| result.text_block) else {
-            return Ok(());
-        };
-        self.deliver_neon_text(
-            event.channel_id,
-            event.guild_id,
-            event.player_id,
-            text,
-            true,
-        )
-        .await
+        let guild_id = signed_id(event.guild_id, "guild")?;
+        let player = signed_id(event.player_id, "player")?;
+        self.neon
+            .fire(
+                Some(event.channel_id),
+                guild_id,
+                Some(player),
+                move |neon| neon.on_gamba_spectator(player, guild_id, &event.player_display_name),
+            )
+            .await;
+        Ok(())
     }
 
-    async fn lobby_reset(
-        &self,
-        guild_id: u64,
-        lobby_kind: cama_app::embeds::LobbyKind,
-    ) -> Result<(), String> {
-        let kind = match lobby_kind {
-            cama_app::embeds::LobbyKind::Open => LobbyKindKey::Open,
-            cama_app::embeds::LobbyKind::LowSkill => LobbyKindKey::LowSkill,
-        };
+    async fn lobby_reset(&self, guild_id: u64, lobby_kind: LobbyKind) -> Result<(), String> {
         self.ready_cooldowns
             .lock()
             .map_err(|_| "lobby ready cooldown lock was poisoned".to_owned())?
-            .remove(&(guild_id, kind));
+            .remove(&(guild_id, lobby_kind));
         self.rally_cooldowns
             .lock()
             .map_err(|_| "lobby rally cooldown lock was poisoned".to_owned())?
             .retain(|(candidate_guild, candidate_kind, _, _), _| {
-                *candidate_guild != guild_id || *candidate_kind != kind
+                *candidate_guild != guild_id || *candidate_kind != lobby_kind
             });
         Ok(())
     }
@@ -703,11 +537,7 @@ impl PlayerRegistrationHandler {
     }
 
     async fn deliver_lobby_ready(&self, event: &ConfirmedLobbyJoin) -> Result<(), String> {
-        let kind = match event.lobby_kind {
-            cama_app::embeds::LobbyKind::Open => LobbyKindKey::Open,
-            cama_app::embeds::LobbyKind::LowSkill => LobbyKindKey::LowSkill,
-        };
-        let key = (event.guild_id, kind);
+        let key = (event.guild_id, event.lobby_kind);
         {
             let now = Instant::now();
             let mut cooldowns = self
@@ -820,13 +650,9 @@ impl PlayerRegistrationHandler {
         if !(1..=2).contains(&needed) {
             return Ok(());
         }
-        let kind = match event.lobby_kind {
-            cama_app::embeds::LobbyKind::Open => LobbyKindKey::Open,
-            cama_app::embeds::LobbyKind::LowSkill => LobbyKindKey::LowSkill,
-        };
         let key = (
             event.guild_id,
-            kind,
+            event.lobby_kind,
             needed,
             event.lobby_message_id.unwrap_or_default(),
         );
@@ -884,12 +710,12 @@ impl PlayerRegistrationHandler {
         let notifications = self.notifications.clone();
         let guild_id = signed_id(event.guild_id, "guild")?;
         let mut persistent = tokio::task::spawn_blocking(move || {
-            notifications.enabled_users(Some(guild_id), NotificationKind::Lobby)
+            notifications.enabled_users(Some(guild_id), ReminderKind::Lobby)
         })
         .await
         .map_err(|error| format!("persistent lobby subscriber task failed: {error}"))?
         .map_err(|error| error.to_string())?;
-        if event.lobby_kind == cama_app::embeds::LobbyKind::LowSkill && !persistent.is_empty() {
+        if event.lobby_kind == LobbyKind::LowSkill && !persistent.is_empty() {
             let players = self.players.clone();
             persistent = tokio::task::spawn_blocking(move || {
                 let players = players.get_by_ids(&persistent, Some(guild_id))?;
@@ -1005,33 +831,6 @@ impl PlayerRegistrationHandler {
         }
         Ok(())
     }
-}
-
-/// Send one Neon terminal block, deleting it after the usual delay when asked.
-async fn send_neon_text(
-    discord: Arc<dyn DiscordTransport>,
-    channel_id: u64,
-    text: String,
-    delete: bool,
-) -> Result<(), String> {
-    let receipt = discord
-        .send_message(
-            channel_id,
-            DiscordMessage::silent(InteractionResponse::message(text).without_mentions()),
-        )
-        .await?;
-    if delete {
-        tokio::spawn(async move {
-            tokio::time::sleep(NEON_DELETE_DELAY).await;
-            if let Err(error) = discord
-                .delete_message(receipt.channel_id, receipt.message_id)
-                .await
-            {
-                debug!(%error, "failed to delete Neon message");
-            }
-        });
-    }
-    Ok(())
 }
 
 /// Whether a lobby joined at `joined_at_ns` would be the game day's first
@@ -1358,7 +1157,7 @@ impl PlayerRegistrationHandler {
                     guild_id: signed_id(guild_id, "guild")?,
                     steam_id,
                     attempts: 0,
-                    expires_at: now_seconds().saturating_add(
+                    expires_at: unix_now().saturating_add(
                         i64::try_from(self.config.mmr_modal_timeout.as_secs()).unwrap_or(i64::MAX),
                     ),
                     completed: false,
@@ -1426,7 +1225,7 @@ impl PlayerRegistrationHandler {
             steam_id,
             mmr_override,
             exclusion_count: self.config.new_player_exclusion_boost,
-            added_at: now_seconds(),
+            added_at: unix_now(),
         };
         let rating_system = self.config.rating_system;
         let openskill = self.config.openskill.clone();
@@ -1447,6 +1246,7 @@ impl PlayerRegistrationHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let user_id = signed_id(context.user_id, "registered user")?;
+        let signed_guild = signed_id(guild_id, "guild")?;
         let name = resolve_guild_player_names(self.discord.as_ref(), Some(guild_id), &[user_id])
             .await
             .resolve(user_id);
@@ -1462,56 +1262,14 @@ impl PlayerRegistrationHandler {
             )
             .await
             .map_err(|error| error.to_string())?;
-        self.best_effort_neon(context, guild_id).await;
-        Ok(())
-    }
-
-    async fn best_effort_neon(&self, context: &CommandContext, guild_id: u64) {
-        let rendered_name = self.render_player_name(guild_id, context.user_id);
-        let result = match self.neon.lock() {
-            Ok(mut neon) => neon.on_registration(context.user_id, Some(guild_id), &rendered_name),
-            Err(_) => {
-                warn!("registration Neon service lock was poisoned");
-                None
-            }
-        };
-        let (Some(channel_id), Some(text)) = (
-            context.channel_id,
-            result.and_then(|result| result.text_block),
-        ) else {
-            return;
-        };
-        if let Err(error) = self
-            .deliver_neon_text(channel_id, guild_id, context.user_id, text, true)
-            .await
-        {
-            debug!(%error, "failed to send registration Neon message");
-        }
-    }
-
-    /// Send a Neon terminal block about `subject`. With a model attached the
-    /// text is rewritten and sent off the caller's path, so no interaction or
-    /// gateway event waits on the model.
-    async fn deliver_neon_text(
-        &self,
-        channel_id: u64,
-        guild_id: u64,
-        subject: u64,
-        text: String,
-        delete: bool,
-    ) -> Result<(), String> {
-        let discord = Arc::clone(&self.discord);
-        let Some(llm) = self.neon_llm.get().cloned() else {
-            return send_neon_text(discord, channel_id, text, delete).await;
-        };
-        tokio::spawn(async move {
-            let text = llm
-                .text(guild_id as i64, i64::try_from(subject).ok(), text)
-                .await;
-            if let Err(error) = send_neon_text(discord, channel_id, text, delete).await {
-                debug!(%error, "failed to send Neon message");
-            }
-        });
+        self.neon
+            .fire(
+                context.channel_id,
+                signed_guild,
+                Some(user_id),
+                move |neon| neon.on_registration(user_id, signed_guild, &name),
+            )
+            .await;
         Ok(())
     }
 
@@ -1714,7 +1472,7 @@ impl PlayerRegistrationHandler {
         let is_primary = set_primary || ids.is_empty();
         let steam = self.steam.clone();
         let added = tokio::task::spawn_blocking(move || {
-            steam.add_steam_id(user_id, steam_id, is_primary, now_seconds())
+            steam.add_steam_id(user_id, steam_id, is_primary, unix_now())
         })
         .await
         .map_err(|error| format!("Steam account link task failed: {error}"))?;
@@ -1913,19 +1671,7 @@ impl PlayerRegistrationHandler {
                     .await;
             }
         };
-        let lobby = match option_value(options, "lobby") {
-            None => None,
-            Some(value) => {
-                let kind = match value {
-                    InteractionValue::String(value) => parse_lobby_kind(value),
-                    _ => None,
-                };
-                let Some(kind) = kind else {
-                    return followup_ephemeral(&responder, "❌ Choose a valid lobby.").await;
-                };
-                Some(kind)
-            }
-        };
+        let lobby = selected_lobby(options)?;
         let repository = self.registration.clone();
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
@@ -2450,9 +2196,9 @@ impl PlayerRegistrationHandler {
                 notifications.set_preference(
                     subscriber_id,
                     Some(guild),
-                    NotificationKind::Lobby,
+                    ReminderKind::Lobby,
                     enabled,
-                    now_seconds(),
+                    unix_now(),
                 )
             })
             .await
@@ -2587,7 +2333,7 @@ impl PlayerRegistrationHandler {
         let low_priority = self.low_priority.clone();
         let user = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
-        let now = now_seconds();
+        let now = unix_now();
         // Both lookups are for the caller's own row in their own guild, so the
         // command can never surface another player's restrictions.
         let (suspension, low_priority) = tokio::task::spawn_blocking(move || {
@@ -2726,7 +2472,7 @@ fn parse_mmr_custom_id(custom_id: &str) -> Result<(&str, u64, u64), String> {
 fn prompt_is_usable(state: &MmrPromptState, user_id: u64, retry_limit: i64) -> bool {
     !state.completed
         && state.discord_id == i64::try_from(user_id).unwrap_or(-1)
-        && state.expires_at >= now_seconds()
+        && state.expires_at >= unix_now()
         && state.attempts < retry_limit
 }
 
@@ -2745,14 +2491,6 @@ fn valid_steam_id(steam_id: i64) -> bool {
     steam_id > 0 && steam_id < STEAM_ACCOUNT_ID_UPPER_BOUND
 }
 
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-}
-
 fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2766,31 +2504,10 @@ fn now_nanos_i64() -> i64 {
 }
 
 fn format_suspension(state: &LobbySuspension) -> String {
-    let scope = match state.scope {
-        SuspensionScope::All => "all matchmaking lobbies",
-        SuspensionScope::Open => "🍽️ All You Can Feed",
-        SuspensionScope::Lowskill => "🧀 Whine & Cheese",
-    };
-    let mut terms = Vec::new();
-    if let Some(expires_at) = state.expires_at {
-        terms.push(format!("until <t:{expires_at}:F> (<t:{expires_at}:R>)"));
-    }
-    if let Some(matches) = state.matches_remaining {
-        let noun = if matches == 1 { "match" } else { "matches" };
-        terms.push(format!("{matches} completed {noun} remaining"));
-    }
-    let joiner = if state.completion == SuspensionCompletion::Either {
-        " or "
-    } else {
-        " and "
-    };
-    let terms = if terms.is_empty() {
-        "no remaining term".to_owned()
-    } else {
-        terms.join(joiner)
-    };
     format!(
-        "**Lobby suspension** — {scope}\nTerm: {terms}\nReason: {}",
+        "**Lobby suspension** — {}\nTerm: {}\nReason: {}",
+        suspension_scope_label(state.scope),
+        suspension_terms(state),
         state.reason
     )
 }
@@ -2827,56 +2544,6 @@ fn format_low_priority(state: &LowPriorityState) -> String {
         rendered.push_str(&format!("\nPlaced for: {reason}"));
     }
     rendered
-}
-
-struct SqliteNeonEventPort {
-    repository: NeonEventRepository,
-}
-
-impl NeonEventPort for SqliteNeonEventPort {
-    fn load_one_time_events(&self) -> Result<Vec<EventKey>, StoreError> {
-        self.repository
-            .load_one_time_events()
-            .map(|events| {
-                events
-                    .into_iter()
-                    .filter_map(|event| {
-                        Some(EventKey::new(
-                            u64::try_from(event.discord_id).ok()?,
-                            u64::try_from(event.guild_id).ok(),
-                            event.event_type,
-                        ))
-                    })
-                    .collect()
-            })
-            .map_err(|error| StoreError(error.to_string()))
-    }
-
-    fn check_one_time_event(&self, key: &EventKey) -> Result<bool, StoreError> {
-        let discord_id = i64::try_from(key.discord_id)
-            .map_err(|_| StoreError("Discord ID exceeds SQLite range".to_owned()))?;
-        let guild_id = i64::try_from(key.guild_id)
-            .map_err(|_| StoreError("guild ID exceeds SQLite range".to_owned()))?;
-        self.repository
-            .check_one_time_event(discord_id, guild_id, &key.event_type)
-            .map_err(|error| StoreError(error.to_string()))
-    }
-
-    fn persist_one_time_event(&self, key: EventKey, layer: u8) -> Result<(), StoreError> {
-        let discord_id = i64::try_from(key.discord_id)
-            .map_err(|_| StoreError("Discord ID exceeds SQLite range".to_owned()))?;
-        let guild_id = i64::try_from(key.guild_id)
-            .map_err(|_| StoreError("guild ID exceeds SQLite range".to_owned()))?;
-        self.repository
-            .persist_one_time_event(
-                discord_id,
-                guild_id,
-                &key.event_type,
-                i64::from(layer),
-                now_seconds(),
-            )
-            .map_err(|error| StoreError(error.to_string()))
-    }
 }
 
 #[cfg(all(test, feature = "runtime-test-draft"))]

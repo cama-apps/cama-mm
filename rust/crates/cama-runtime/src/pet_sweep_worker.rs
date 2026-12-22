@@ -11,18 +11,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
-use cama_app::pet::{SeededPetRandom, SweepOutcome, SystemPetClock};
+use cama_app::pet::{SeededPetRandom, SweepOutcome};
 use cama_app::pet_assets::{
     FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetRenderRequest,
 };
 use cama_app::pet_commands::{
-    Embed, EmbedColor, PetCommandService, build_death_embed, build_eating_outcome_embed,
-    build_evolution_embed, build_hatch_embed, build_refund_embed,
+    Embed, EmbedColor, build_death_embed, build_eating_outcome_embed, build_evolution_embed,
+    build_hatch_embed, build_refund_embed,
 };
 use cama_app::pet_flavor::{PetFlavorEvent, PetFlavorService, fallbacks};
 use cama_app::pet_sqlite::SqlitePetCommandService;
+use cama_app::reminders::ReminderKind;
 use cama_db::pet_brawl_repository::PetBrawlRepository;
 use cama_db::pet_repository::PetRepository;
+use cama_domain::clock::SystemClock;
 use cama_domain::discord_content::UNKNOWN_PLAYER;
 use cama_domain::formatting::escape_discord_text;
 use cama_domain::pet::{
@@ -37,7 +39,6 @@ use crate::application_config::ApplicationConfig;
 use crate::discord_transport::DiscordMessage;
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::pet_death_delivery::is_active as direct_death_delivery_active;
-pub use crate::pet_flavor_runtime::read_production_pet_flavor_context;
 use crate::pet_flavor_runtime::{evolution_visual, production_pet_flavor_service};
 use crate::registration::{InteractionAttachment, InteractionEmbed, InteractionResponse};
 use crate::reminder_provider::ReminderHooks;
@@ -46,7 +47,7 @@ use crate::worker::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 pub const PET_SWEEP_WORKER_NAME: &str = "pet_sweep";
 pub const PET_SWEEP_WAKE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
-type ProductionPetService = SqlitePetCommandService<SeededPetRandom, SystemPetClock>;
+type ProductionPetService = SqlitePetCommandService<SeededPetRandom, SystemClock>;
 type ProductionPetAssets = PetAssetLoader<FilesystemPetAssets, HybridPetRenderer>;
 
 #[async_trait]
@@ -120,7 +121,6 @@ pub trait PetSweepDiscordPort: FirstGamePoolGuildSource + Send + Sync {
 trait PetSweepReminderPort: Send + Sync {
     async fn pet_enabled(&self, user_id: i64, guild_id: i64) -> Result<bool, String>;
     async fn rearm_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String>;
-    async fn cancel_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String>;
 }
 
 #[async_trait]
@@ -130,11 +130,7 @@ impl PetSweepReminderPort for ReminderHooks {
     }
 
     async fn rearm_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        ReminderHooks::rearm_pet(self, user_id, guild_id).await
-    }
-
-    async fn cancel_pet(&self, user_id: i64, guild_id: i64) -> Result<(), String> {
-        self.cancel_pet_async(user_id, guild_id).await
+        self.rearm(user_id, guild_id, ReminderKind::Pet).await
     }
 }
 
@@ -177,27 +173,8 @@ pub struct PetSweepWorker {
 
 impl PetSweepWorker {
     #[must_use]
-    pub fn new(
-        database_path: impl AsRef<Path>,
-        configured_channel_id: i64,
-        decay_per_day: i64,
-        discord: Arc<SerenityDiscordTransport>,
-        reminders: ReminderHooks,
-    ) -> Self {
-        Self::new_with_ai(
-            database_path,
-            configured_channel_id,
-            decay_per_day,
-            discord,
-            reminders,
-            None,
-            false,
-        )
-    }
-
-    #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_ai(
+    pub fn new(
         database_path: impl AsRef<Path>,
         configured_channel_id: i64,
         decay_per_day: i64,
@@ -296,7 +273,7 @@ impl PetSweepWorker {
     }
 
     async fn sweep_pets(&self) -> Result<SweepOutcome, String> {
-        self.run_service(PetCommandService::sweep).await
+        self.run_service(ProductionPetService::sweep).await
     }
 
     async fn run_service<T, F>(&self, operation: F) -> Result<T, String>
@@ -311,7 +288,7 @@ impl PetSweepWorker {
             let mut service = SqlitePetCommandService::new(
                 database_path,
                 SeededPetRandom::new(seed),
-                SystemPetClock,
+                SystemClock,
                 decay_per_day,
             );
             operation(&mut service)
@@ -538,15 +515,11 @@ impl PetSweepWorker {
         // The public death message has already been delivered, so a reminder
         // failure must not fail the notice: the sweep would re-announce the
         // same death on every pass because the pet is never marked announced.
-        if let Err(error) = self
-            .reminders
-            .cancel_pet(pet.discord_id, pet.guild_id)
-            .await
-        {
+        if let Err(error) = self.reminders.rearm_pet(pet.discord_id, pet.guild_id).await {
             warn!(
                 pet_id = pet.pet_id,
                 ?error,
-                "pet death reminder cancellation failed"
+                "pet death reminder rearm failed"
             );
         }
         if dm_enabled {
@@ -695,21 +668,10 @@ impl BackgroundWorker for PetSweepWorker {
     }
 }
 
-/// Build the feature-gated worker consumed by production composition.
-#[must_use]
-pub fn pet_sweep_worker_spec(
-    database_path: impl AsRef<Path>,
-    config: &ApplicationConfig,
-    discord: Arc<SerenityDiscordTransport>,
-    reminders: ReminderHooks,
-) -> Option<BackgroundWorkerSpec> {
-    pet_sweep_worker_spec_with_ai(database_path, config, discord, reminders, None)
-}
-
 /// AI-aware production composition. The existing spec remains source
 /// compatible and selects the exact static fallback path.
 #[must_use]
-pub fn pet_sweep_worker_spec_with_ai(
+pub fn pet_sweep_worker_spec(
     database_path: impl AsRef<Path>,
     config: &ApplicationConfig,
     discord: Arc<SerenityDiscordTransport>,
@@ -719,7 +681,7 @@ pub fn pet_sweep_worker_spec_with_ai(
     let channel_id = config.channels.pet?;
     Some(BackgroundWorkerSpec::new(
         PET_SWEEP_WORKER_NAME,
-        Arc::new(PetSweepWorker::new_with_ai(
+        Arc::new(PetSweepWorker::new(
             database_path,
             channel_id,
             config.values.pet_hunger_decay_per_day,

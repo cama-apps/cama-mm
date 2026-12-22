@@ -26,9 +26,8 @@ fn seed_fixture(path: &std::path::Path, balance: i64, depth: i64, prestige: i64)
     connection
         .execute(
             "INSERT INTO tunnels
-             (discord_id,guild_id,depth,max_depth,pickaxe_tier,prestige_level,
-              relic_trim_notice)
-             VALUES (?1,?2,?3,?3,1,?4,1)",
+             (discord_id,guild_id,depth,max_depth,pickaxe_tier,prestige_level)
+             VALUES (?1,?2,?3,?3,1,?4)",
             params![USER, GUILD, depth, prestige],
         )
         .expect("tunnel");
@@ -69,7 +68,7 @@ fn durable_fixture(balance: i64, depth: i64, prestige: i64) -> NamedTempFile {
 }
 
 #[test]
-fn panel_projects_every_owned_piece_relic_cap_and_trim_notice() {
+fn panel_projects_every_owned_piece_and_relic_cap() {
     let database = fixture(500, 100, 1);
     let panel = DigGearRuntimeService::sqlite(database.path())
         .panel(USER, GUILD)
@@ -79,7 +78,6 @@ fn panel_projects_every_owned_piece_relic_cap_and_trim_notice() {
     assert_eq!(panel.relics.len(), 2);
     assert_eq!(panel.relic_cap, 2);
     assert_eq!(panel.balance, 500);
-    assert!(panel.trim_notice);
     assert!(
         panel
             .pieces
@@ -416,29 +414,6 @@ fn relic_cap_duplicate_and_non_relic_rules_are_domain_authoritative() {
             .error
             .as_deref()
             .is_some_and(|error| error.contains("isn't a relic"))
-    );
-}
-
-#[test]
-fn trim_notice_is_one_shot_and_audited_once() {
-    let database = fixture(500, 100, 1);
-    let service = DigGearRuntimeService::sqlite(database.path());
-    let first = service
-        .execute(USER, GUILD, DigGearRuntimeAction::PopTrimNotice, 211)
-        .expect("first");
-    assert!(first.success);
-    assert!(!first.panel.expect("panel").trim_notice);
-    let retry = service
-        .execute(USER, GUILD, DigGearRuntimeAction::PopTrimNotice, 212)
-        .expect("retry");
-    assert!(!retry.success);
-    assert_eq!(
-        Connection::open(database.path())
-            .expect("audit DB")
-            .query_row("SELECT COUNT(*) FROM dig_actions", [], |row| row
-                .get::<_, i64>(0))
-            .expect("count"),
-        1
     );
 }
 

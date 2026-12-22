@@ -1,8 +1,7 @@
-//! Cached Dota hero names and read-only Dotabase metadata.
+//! Dota hero names and picture links.
 //!
-//! Names come from the bundled catalog in [`cama_domain::hero_catalog`]. Rich
-//! metadata is loaded once from the immutable Dotabase SQLite
-//! artifact and detached before the connection closes.
+//! Names come from the bundled catalog in [`cama_domain::hero_catalog`]. The
+//! slugs in Steam's picture links are read once from the Dotabase catalog.
 
 use std::{
     collections::BTreeMap,
@@ -11,7 +10,6 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags};
-use thiserror::Error;
 
 use crate::dotabase_sqlite::PRODUCTION_DOTABASE_PATH;
 
@@ -28,24 +26,10 @@ pub fn hero_render_url(slug: &str) -> String {
     format!("{STEAM_RENDER_BASE}/{slug}.png")
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HeroMetadata {
-    pub slug: String,
-    pub color: Option<u32>,
-    pub localized_name: String,
-    pub roles: Vec<String>,
-}
-
-#[derive(Debug, Error)]
-pub enum HeroLookupError {
-    #[error("Dotabase hero metadata query failed: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-}
-
 #[derive(Debug)]
 pub struct HeroLookup {
     dotabase_path: PathBuf,
-    metadata: OnceLock<Result<BTreeMap<i64, HeroMetadata>, String>>,
+    slugs: OnceLock<BTreeMap<i64, String>>,
 }
 
 impl HeroLookup {
@@ -53,7 +37,7 @@ impl HeroLookup {
     pub fn new(dotabase_path: impl AsRef<Path>) -> Self {
         Self {
             dotabase_path: dotabase_path.as_ref().to_path_buf(),
-            metadata: OnceLock::new(),
+            slugs: OnceLock::new(),
         }
     }
 
@@ -62,49 +46,18 @@ impl HeroLookup {
         Self::new(PRODUCTION_DOTABASE_PATH)
     }
 
-    fn metadata(&self) -> Result<&BTreeMap<i64, HeroMetadata>, HeroLookupError> {
-        self.metadata
-            .get_or_init(|| {
-                load_dotabase_metadata(&self.dotabase_path).map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| {
-                HeroLookupError::Sqlite(rusqlite::Error::InvalidParameterName(error.clone()))
-            })
-    }
-
+    /// The hero's picture on Steam, or `None` for an unknown hero or a missing
+    /// catalog.
     pub fn image_url(&self, hero_id: i64, size: HeroImageSize) -> Option<String> {
-        let slug = self.metadata().ok()?.get(&hero_id)?.slug.trim();
-        if slug.is_empty() {
-            return None;
-        }
+        let slug = self
+            .slugs
+            .get_or_init(|| load_hero_slugs(&self.dotabase_path).unwrap_or_default())
+            .get(&hero_id)?;
         Some(match size {
             HeroImageSize::Full => format!("{STEAM_CDN_BASE}/{slug}.png"),
             HeroImageSize::Icon => format!("{STEAM_CDN_BASE}/icons/{slug}.png"),
             HeroImageSize::Render => hero_render_url(slug),
         })
-    }
-
-    pub fn color(&self, hero_id: i64) -> Option<u32> {
-        self.metadata().ok()?.get(&hero_id)?.color
-    }
-
-    #[must_use]
-    pub fn roles(&self, hero_id: i64) -> Vec<String> {
-        self.metadata()
-            .ok()
-            .and_then(|metadata| metadata.get(&hero_id))
-            .map(|hero| hero.roles.clone())
-            .unwrap_or_default()
-    }
-
-    #[must_use]
-    pub fn classify_role(&self, hero_id: i64) -> HeroRoleClass {
-        if self.roles(hero_id).iter().any(|role| role == "Support") {
-            HeroRoleClass::Support
-        } else {
-            HeroRoleClass::Core
-        }
     }
 }
 
@@ -116,22 +69,6 @@ pub enum HeroImageSize {
     Render,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HeroRoleClass {
-    Core,
-    Support,
-}
-
-impl HeroRoleClass {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Core => "Core",
-            Self::Support => "Support",
-        }
-    }
-}
-
 #[must_use]
 pub fn hero_short_name(hero_id: i64) -> String {
     if let Some(abbreviation) = hero_abbreviation(hero_id) {
@@ -139,14 +76,6 @@ pub fn hero_short_name(hero_id: i64) -> String {
     }
     let name = hero_name(hero_id);
     name.split_whitespace().next().unwrap_or(&name).to_owned()
-}
-
-#[must_use]
-pub fn all_heroes() -> BTreeMap<String, String> {
-    cama_domain::hero_catalog::hero_names()
-        .iter()
-        .map(|(hero_id, name)| (hero_id.to_string(), name.clone()))
-        .collect()
 }
 
 const fn hero_abbreviation(hero_id: i64) -> Option<&'static str> {
@@ -206,48 +135,20 @@ const fn hero_abbreviation(hero_id: i64) -> Option<&'static str> {
     }
 }
 
-fn load_dotabase_metadata(path: &Path) -> Result<BTreeMap<i64, HeroMetadata>, HeroLookupError> {
+fn load_hero_slugs(path: &Path) -> rusqlite::Result<BTreeMap<i64, String>> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    connection.pragma_update(None, "query_only", true)?;
-    let mut statement = connection.prepare(
-        "SELECT id,COALESCE(name,''),COALESCE(color,''),
-                COALESCE(localized_name,''),COALESCE(roles,'')
-         FROM heroes ORDER BY id",
-    )?;
-    let rows = statement.query_map([], |row| {
-        let slug = row.get::<_, String>(1)?;
-        let slug = slug
-            .strip_prefix("npc_dota_hero_")
-            .unwrap_or(&slug)
-            .to_owned();
-        let color = parse_color(&row.get::<_, String>(2)?);
-        let roles = row
-            .get::<_, String>(4)?
-            .split('|')
-            .filter(|role| !role.is_empty())
-            .map(str::to_owned)
-            .collect();
-        Ok((
-            row.get(0)?,
-            HeroMetadata {
-                slug,
-                color,
-                localized_name: row.get(3)?,
-                roles,
-            },
-        ))
+    let mut statement = connection.prepare("SELECT id, COALESCE(name, '') FROM heroes")?;
+    let heroes = statement.query_map([], |row| {
+        let name = row.get::<_, String>(1)?;
+        let slug = name.strip_prefix("npc_dota_hero_").unwrap_or(&name).trim();
+        Ok((row.get(0)?, slug.to_owned()))
     })?;
-    rows.collect::<Result<_, _>>().map_err(Into::into)
-}
-
-fn parse_color(value: &str) -> Option<u32> {
-    let value = value.strip_prefix('#').unwrap_or(value);
-    (!value.is_empty())
-        .then(|| u32::from_str_radix(value, 16).ok())
-        .flatten()
+    heroes
+        .filter(|hero| !matches!(hero, Ok((_, slug)) if slug.is_empty()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -262,13 +163,8 @@ mod tests {
         let connection = Connection::open(file.path()).expect("open hero fixture");
         connection
             .execute_batch(
-                "CREATE TABLE heroes (
-                    id INTEGER PRIMARY KEY,name TEXT,color TEXT,localized_name TEXT,roles TEXT
-                 );
-                 INSERT INTO heroes VALUES
-                    (1,'npc_dota_hero_antimage','#784094','Anti-Mage','Carry|Escape|Nuker'),
-                    (5,'npc_dota_hero_crystal_maiden','#52ecff','Crystal Maiden',
-                     'Support|Disabler|Nuker');",
+                "CREATE TABLE heroes (id INTEGER PRIMARY KEY, name TEXT);
+                 INSERT INTO heroes VALUES (1, 'npc_dota_hero_antimage'), (2, NULL);",
             )
             .expect("populate hero fixture");
         file
@@ -302,40 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_all_heroes() {
-        let heroes = all_heroes();
-        assert!(heroes.len() > 100);
-        assert_eq!(heroes.get("1").map(String::as_str), Some("Anti-Mage"));
-    }
-
-    #[test]
-    fn test_hero_lookup_is_cached() {
-        let first = cama_domain::hero_catalog::hero_names() as *const _;
-        assert_eq!(hero_name(1), "Anti-Mage");
-        let second = cama_domain::hero_catalog::hero_names() as *const _;
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn test_all_hero_ids_are_strings() {
-        assert!(all_heroes().keys().all(|key| key.parse::<i64>().is_ok()));
-    }
-
-    #[test]
-    fn test_common_heroes_exist() {
-        let heroes = all_heroes();
-        for (id, name) in [
-            ("1", "Anti-Mage"),
-            ("14", "Pudge"),
-            ("74", "Invoker"),
-            ("129", "Mars"),
-        ] {
-            assert_eq!(heroes.get(id).map(String::as_str), Some(name));
-        }
-    }
-
-    #[test]
-    fn test_image_and_color_come_from_bundled_hero_data() {
+    fn picture_links_use_the_catalog_slug() {
         let file = fixture();
         let lookup = HeroLookup::new(file.path());
         assert_eq!(
@@ -352,7 +215,8 @@ mod tests {
                  dota_react/heroes/icons/antimage.png"
             )
         );
-        assert_eq!(lookup.color(1), Some(0x78_40_94));
+        assert_eq!(lookup.image_url(2, HeroImageSize::Full), None);
+        assert_eq!(lookup.image_url(3, HeroImageSize::Full), None);
     }
 
     #[test]
@@ -368,25 +232,15 @@ mod tests {
     }
 
     #[test]
-    fn test_roles_come_from_bundled_hero_data() {
+    fn reading_the_slugs_releases_the_catalog() {
         let file = fixture();
         let lookup = HeroLookup::new(file.path());
-        assert_eq!(lookup.roles(1), ["Carry", "Escape", "Nuker"]);
-        assert_eq!(lookup.classify_role(1).as_str(), "Core");
-        assert_eq!(lookup.roles(5), ["Support", "Disabler", "Nuker"]);
-        assert_eq!(lookup.classify_role(5).as_str(), "Support");
-    }
-
-    #[test]
-    fn test_metadata_loaders_release_database_connections() {
-        let file = fixture();
-        let lookup = HeroLookup::new(file.path());
-        assert_eq!(lookup.roles(1), ["Carry", "Escape", "Nuker"]);
+        assert!(lookup.image_url(1, HeroImageSize::Full).is_some());
 
         let mut connection = Connection::open(file.path()).expect("reopen detached fixture");
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
-            .expect("metadata reader released its connection");
+            .expect("the slug reader released its connection");
         transaction
             .rollback()
             .expect("release exclusive fixture lock");

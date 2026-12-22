@@ -12,8 +12,6 @@ pub mod dig_gear_runtime;
 pub mod dig_inventory;
 #[path = "../../cama-app/src/dig_loot.rs"]
 pub mod dig_loot;
-#[path = "../../cama-app/src/dig_new_events.rs"]
-pub mod dig_new_events;
 #[path = "../../cama-app/src/dig_quest_policy.rs"]
 pub mod dig_quest_policy;
 #[path = "../../cama-app/src/dig_relic_rework.rs"]
@@ -22,8 +20,6 @@ pub mod dig_relic_rework;
 pub mod dig_routes;
 #[path = "../../cama-app/src/dig_service.rs"]
 pub mod dig_service;
-#[path = "../../cama-app/src/dig_sweep_fixes.rs"]
-pub mod dig_sweep_fixes;
 #[path = "../../cama-app/src/dig_tunnel_naming.rs"]
 pub mod dig_tunnel_naming;
 #[path = "../../cama-app/src/dig_tunnels.rs"]

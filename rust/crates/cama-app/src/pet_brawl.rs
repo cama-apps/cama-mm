@@ -6,31 +6,28 @@
 
 use std::collections::BTreeMap;
 
-use cama_db::pet_brawl_repository::{
-    BrawlSettlement, BrawlSettlementResult, DrawSettlementResult, SweepResult,
-};
+use cama_db::pet_brawl_repository::{BrawlSettlement, BrawlSettlementResult, DrawSettlementResult};
 use cama_db::profit_deductions::ProfitDeductions;
+use cama_domain::clock::Clock;
 use cama_domain::pet::{
     BRAWL_INSURANCE_REDUCTION, BRAWL_LOSS_FLOOR, BRAWL_LOSS_HUNGER, BRAWL_LOSS_XP,
     BRAWL_TRAINING_LEVEL_CAP, BRAWL_TRAINING_STAT_CAP, BRAWL_TRAINING_XP_CAP, BRAWL_WIN_HUNGER,
-    BRAWL_WIN_HUNGER_DAILY_CAP, BRAWL_WIN_XP, BRAWL_XP_PER_LEVEL, PET_BRAWL_ACCEPT_SECONDS,
-    PET_BRAWL_ACTIVE_TTL_SECONDS, Pet, PetMood, SOLO_TRAINING_XP_PER_SESSION, get_species,
+    BRAWL_WIN_HUNGER_DAILY_CAP, BRAWL_WIN_XP, BRAWL_XP_PER_LEVEL, PET_BRAWL_ACCEPT_SECONDS, Pet,
+    PetMood, SOLO_TRAINING_XP_PER_SESSION, get_species,
 };
 use cama_domain::pet_brawl::{
     BrawlWinner, Duelist, DuelistSnapshot, PetBrawl, PetBrawlState, brawl_traits, build_duelist,
     initial_state,
 };
 use cama_domain::pet_evolution::PetActivity;
-use cama_domain::service_result::ServiceResult;
+
+use crate::pet::{
+    BRAWL_BUSY, INSUFFICIENT_FUNDS, NO_PET, PET_DEAD, PET_EGG, PetRefusal, PetResult,
+    VALIDATION_ERROR,
+};
 
 pub const NOT_FOUND: &str = "not_found";
-pub const VALIDATION_ERROR: &str = "validation_error";
-pub const INSUFFICIENT_FUNDS: &str = "insufficient_funds";
 pub const COOLDOWN_ACTIVE: &str = "cooldown_active";
-pub const NO_PET: &str = "no_pet";
-pub const PET_DEAD: &str = "pet_dead";
-pub const PET_EGG: &str = "pet_egg";
-pub const BRAWL_BUSY: &str = "brawl_busy";
 
 const BUILD_TITLES: [(&str, &str); 3] = [
     ("str", "Bruiser"),
@@ -58,28 +55,11 @@ impl PortError {
 
 pub type PortResult<T> = Result<T, PortError>;
 
-pub trait Clock {
-    fn now(&self) -> i64;
-}
-
 /// Entropy operations consumed by application policy.
 pub trait ServiceRng {
     fn next_u64(&mut self) -> u64;
     fn choose_index(&mut self, len: usize) -> usize;
     fn random_unit(&mut self) -> f64;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum WagerInput {
-    Integer(i64),
-    Float(f64),
-    Boolean(bool),
-}
-
-impl From<i64> for WagerInput {
-    fn from(value: i64) -> Self {
-        Self::Integer(value)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -163,7 +143,6 @@ pub trait PetBrawlPort {
         pet_ids: &[i64],
         guild_id: Option<i64>,
     ) -> PortResult<BTreeMap<i64, (i64, i64)>>;
-    fn sweep_stale(&mut self, now: i64, active_ttl_seconds: i64) -> PortResult<SweepResult>;
 }
 
 pub trait PetEvolutionPort {
@@ -291,26 +270,11 @@ where
         }
     }
 
-    #[must_use]
-    pub const fn pet_port(&self) -> &P {
-        &self.pet_port
-    }
-
-    #[must_use]
-    pub const fn brawl_port(&self) -> &B {
-        &self.brawl_port
-    }
-
-    #[must_use]
-    pub const fn evolution_port(&self) -> Option<&E> {
-        self.evolution_port.as_ref()
-    }
-
     pub fn train_solo(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<SoloTrainingOutcome> {
+    ) -> PetResult<SoloTrainingOutcome> {
         let now = self.clock.now();
         let Some(pet) = self.pet_port.living_pet(discord_id, guild_id, now) else {
             return failure("You have no living pet to train.", NO_PET);
@@ -322,24 +286,15 @@ where
         let award =
             (available * SOLO_TRAINING_XP_PER_SESSION).min(BRAWL_TRAINING_XP_CAP - pet.training_xp);
         let proposed_stat = self.choose_stat_gain(&pet, award);
-        let outcome = match self.pet_port.train_solo_atomic(
-            pet.pet_id,
-            guild_id,
-            now,
-            proposed_stat.as_deref(),
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => return map_port_error(error),
-        };
+        let outcome =
+            self.pet_port
+                .train_solo_atomic(pet.pet_id, guild_id, now, proposed_stat.as_deref())?;
         let Some(updated) = self.pet_port.get_pet_by_id(pet.pet_id, guild_id) else {
             return failure("Something went wrong with that brawl.", VALIDATION_ERROR);
         };
-        let (wins, losses) = match self.brawl_port.get_pet_record(pet.pet_id, guild_id) {
-            Ok(record) => record,
-            Err(error) => return map_port_error(error),
-        };
+        let (wins, losses) = self.brawl_port.get_pet_record(pet.pet_id, guild_id)?;
         let flavor_template = SOLO_TRAINING_COPY[self.rng.choose_index(SOLO_TRAINING_COPY.len())];
-        ServiceResult::ok(SoloTrainingOutcome {
+        Ok(SoloTrainingOutcome {
             sessions_used: outcome.sessions_used,
             sessions_available: outcome.sessions_available,
             xp_delta: outcome.xp_delta,
@@ -356,41 +311,28 @@ where
         recipient_id: i64,
         guild_id: Option<i64>,
         channel_id: i64,
-        wager: WagerInput,
-    ) -> ServiceResult<ChallengeOutcome> {
-        let wager = match wager {
-            WagerInput::Integer(wager) if (0..=100).contains(&wager) => wager,
-            WagerInput::Integer(_) | WagerInput::Float(_) | WagerInput::Boolean(_) => {
-                return failure(
-                    "Pet-brawl wagers must be whole numbers from 0 to 100 JC.",
-                    VALIDATION_ERROR,
-                );
-            }
-        };
+        wager: i64,
+    ) -> PetResult<ChallengeOutcome> {
+        if !(0..=100).contains(&wager) {
+            return failure(
+                "Pet-brawl wagers must be whole numbers from 0 to 100 JC.",
+                VALIDATION_ERROR,
+            );
+        }
         if challenger_id == recipient_id {
             return failure("Your cama refuses to fight itself.", VALIDATION_ERROR);
         }
         let now = self.clock.now();
         let challenger_pet =
-            match self.battle_ready_pet(challenger_id, guild_id, now, PetOwner::Challenger) {
-                ServiceResult::Success(pet) => pet,
-                ServiceResult::Failure { error, error_code } => {
-                    return ServiceResult::Failure { error, error_code };
-                }
-            };
+            self.battle_ready_pet(challenger_id, guild_id, now, PetOwner::Challenger)?;
         let recipient_pet =
-            match self.battle_ready_pet(recipient_id, guild_id, now, PetOwner::Recipient) {
-                ServiceResult::Success(pet) => pet,
-                ServiceResult::Failure { error, error_code } => {
-                    return ServiceResult::Failure { error, error_code };
-                }
-            };
+            self.battle_ready_pet(recipient_id, guild_id, now, PetOwner::Recipient)?;
         let fee = if wager == 0 {
             0
         } else {
             ((wager as f64 * self.tip_fee_rate).ceil() as i64).max(1)
         };
-        match self.brawl_port.create_brawl_atomic(
+        let brawl = self.brawl_port.create_brawl_atomic(
             guild_id,
             channel_id,
             challenger_id,
@@ -400,14 +342,12 @@ where
             now + PET_BRAWL_ACCEPT_SECONDS,
             wager,
             fee,
-        ) {
-            Ok(brawl) => ServiceResult::ok(ChallengeOutcome {
-                brawl,
-                challenger_pet,
-                recipient_pet,
-            }),
-            Err(error) => map_port_error(error),
-        }
+        )?;
+        Ok(ChallengeOutcome {
+            brawl,
+            challenger_pet,
+            recipient_pet,
+        })
     }
 
     pub fn accept(
@@ -415,12 +355,12 @@ where
         brawl_id: i64,
         guild_id: Option<i64>,
         recipient_id: i64,
-    ) -> ServiceResult<AcceptOutcome> {
+    ) -> PetResult<AcceptOutcome> {
         let now = self.clock.now();
         let brawl = match self.brawl_port.get_brawl(brawl_id, guild_id) {
             Ok(Some(brawl)) => brawl,
             Ok(None) => return failure("That brawl no longer exists.", NOT_FOUND),
-            Err(error) => return map_port_error(error),
+            Err(error) => return Err(error.into()),
         };
         if self
             .pet_port
@@ -434,22 +374,14 @@ where
             );
         }
         let recipient_pet =
-            match self.battle_ready_pet(recipient_id, guild_id, now, PetOwner::Challenger) {
-                ServiceResult::Success(pet) => pet,
-                ServiceResult::Failure { error, error_code } => {
-                    return ServiceResult::Failure { error, error_code };
-                }
-            };
-        let brawl = match self.brawl_port.accept_atomic(
+            self.battle_ready_pet(recipient_id, guild_id, now, PetOwner::Challenger)?;
+        let brawl = self.brawl_port.accept_atomic(
             brawl_id,
             guild_id,
             recipient_id,
             recipient_pet.pet_id,
             now,
-        ) {
-            Ok(brawl) => brawl,
-            Err(error) => return map_port_error(error),
-        };
+        )?;
         let challenger_pet = self
             .pet_port
             .living_pet_by_id(brawl.challenger_pet_id, guild_id, now);
@@ -467,7 +399,7 @@ where
             self.to_duelist(&challenger_pet, now),
             self.to_duelist(&recipient_pet, now),
         );
-        ServiceResult::ok(AcceptOutcome {
+        Ok(AcceptOutcome {
             brawl,
             state,
             combat_seed: self.rng.next_u64(),
@@ -479,15 +411,11 @@ where
         brawl_id: i64,
         guild_id: Option<i64>,
         recipient_id: i64,
-    ) -> ServiceResult<()> {
+    ) -> PetResult<()> {
         let now = self.clock.now();
-        match self
+        Ok(self
             .brawl_port
-            .decline_atomic(brawl_id, guild_id, recipient_id, now)
-        {
-            Ok(()) => ServiceResult::ok(()),
-            Err(error) => map_port_error(error),
-        }
+            .decline_atomic(brawl_id, guild_id, recipient_id, now)?)
     }
 
     pub fn withdraw(
@@ -495,23 +423,16 @@ where
         brawl_id: i64,
         guild_id: Option<i64>,
         challenger_id: i64,
-    ) -> ServiceResult<()> {
+    ) -> PetResult<()> {
         let now = self.clock.now();
-        match self
+        Ok(self
             .brawl_port
-            .withdraw_atomic(brawl_id, guild_id, challenger_id, now)
-        {
-            Ok(()) => ServiceResult::ok(()),
-            Err(error) => map_port_error(error),
-        }
+            .withdraw_atomic(brawl_id, guild_id, challenger_id, now)?)
     }
 
-    pub fn void(&mut self, brawl_id: i64, guild_id: Option<i64>) -> ServiceResult<()> {
+    pub fn void(&mut self, brawl_id: i64, guild_id: Option<i64>) -> PetResult<()> {
         let now = self.clock.now();
-        match self.brawl_port.void_atomic(brawl_id, guild_id, now) {
-            Ok(()) => ServiceResult::ok(()),
-            Err(error) => map_port_error(error),
-        }
+        Ok(self.brawl_port.void_atomic(brawl_id, guild_id, now)?)
     }
 
     pub fn settle(
@@ -520,30 +441,23 @@ where
         guild_id: Option<i64>,
         final_state: &PetBrawlState,
         rounds: i64,
-    ) -> ServiceResult<SettleOutcome> {
+    ) -> PetResult<SettleOutcome> {
         let Some(winner_marker) = final_state.winner else {
             return failure("That brawl has no winner yet.", VALIDATION_ERROR);
         };
         if winner_marker == BrawlWinner::Draw {
             let now = self.clock.now();
-            let settlement = match self.brawl_port.settle_draw_atomic(
+            let settlement = self.brawl_port.settle_draw_atomic(
                 brawl_id,
                 guild_id,
                 (final_state.a.pet_id, final_state.b.pet_id),
                 rounds,
                 now,
-            ) {
-                Ok(settlement) => settlement,
-                Err(error) => return map_port_error(error),
-            };
-            let records = match self
+            )?;
+            let records = self
                 .brawl_port
-                .get_records_for(&[final_state.a.pet_id, final_state.b.pet_id], guild_id)
-            {
-                Ok(records) => records,
-                Err(error) => return map_port_error(error),
-            };
-            return ServiceResult::ok(SettleOutcome::Draw(DrawOutcome {
+                .get_records_for(&[final_state.a.pet_id, final_state.b.pet_id], guild_id)?;
+            return Ok(SettleOutcome::Draw(DrawOutcome {
                 duelists: (final_state.a.clone(), final_state.b.clone()),
                 records,
                 wager: settlement.wager,
@@ -561,13 +475,9 @@ where
         let Some(loser_pet) = self.pet_port.get_pet_by_id(loser.pet_id, guild_id) else {
             return failure("One of those pets no longer exists.", NOT_FOUND);
         };
-        let before_records = match self
+        let before_records = self
             .brawl_port
-            .get_records_for(&[winner.pet_id, loser.pet_id], guild_id)
-        {
-            Ok(records) => records,
-            Err(error) => return map_port_error(error),
-        };
+            .get_records_for(&[winner.pet_id, loser.pet_id], guild_id)?;
         let winner_stat_gain = self.choose_stat_gain(&winner_pet, BRAWL_WIN_XP);
         let loser_stat_gain = self.choose_stat_gain(&loser_pet, BRAWL_LOSS_XP);
         let milestone = Self::record_milestone(
@@ -589,7 +499,7 @@ where
                 0
             };
         let now = self.clock.now();
-        let settlement = match self.brawl_port.settle_brawl_atomic(
+        let settlement = self.brawl_port.settle_brawl_atomic(
             brawl_id,
             guild_id,
             BrawlSettlement {
@@ -607,10 +517,7 @@ where
                 loser_stat_gain: loser_stat_gain.as_deref(),
                 personality_event_key: event_key.as_deref(),
             },
-        ) {
-            Ok(settlement) => settlement,
-            Err(error) => return map_port_error(error),
-        };
+        )?;
         if let Some(evolution_port) = self.evolution_port.as_mut() {
             let source_key = format!("pet-brawl:{brawl_id}");
             for duelist in [winner, loser] {
@@ -623,13 +530,9 @@ where
                 );
             }
         }
-        let records = match self
+        let records = self
             .brawl_port
-            .get_records_for(&[winner.pet_id, loser.pet_id], guild_id)
-        {
-            Ok(records) => records,
-            Err(error) => return map_port_error(error),
-        };
+            .get_records_for(&[winner.pet_id, loser.pet_id], guild_id)?;
         let Some(updated_winner) = self.pet_port.get_pet_by_id(winner.pet_id, guild_id) else {
             return failure("One of those pets no longer exists.", NOT_FOUND);
         };
@@ -648,7 +551,7 @@ where
             Self::career_summary(&updated_loser, loser_record.0, loser_record.1),
         );
         let personality_event_key = settlement.personality_event_key;
-        ServiceResult::ok(SettleOutcome::Decisive(DecisiveOutcome {
+        Ok(SettleOutcome::Decisive(DecisiveOutcome {
             winner: winner.clone(),
             loser: loser.clone(),
             winner_delta: settlement.winner_delta,
@@ -670,15 +573,6 @@ where
             ),
             personality_event_key,
         }))
-    }
-
-    pub fn sweep_stale(&mut self) -> PortResult<SweepResult> {
-        self.brawl_port
-            .sweep_stale(self.clock.now(), PET_BRAWL_ACTIVE_TTL_SECONDS)
-    }
-
-    pub fn record(&mut self, pet_id: i64, guild_id: Option<i64>) -> PortResult<(i64, i64)> {
-        self.brawl_port.get_pet_record(pet_id, guild_id)
     }
 
     pub fn records_for(
@@ -770,7 +664,7 @@ where
         guild_id: Option<i64>,
         now: i64,
         owner: PetOwner,
-    ) -> ServiceResult<Pet> {
+    ) -> PetResult<Pet> {
         let Some(pet) = self.pet_port.living_pet(discord_id, guild_id, now) else {
             return match owner {
                 PetOwner::Challenger => failure(
@@ -788,7 +682,7 @@ where
                 PET_EGG,
             );
         }
-        ServiceResult::ok(pet)
+        Ok(pet)
     }
 
     fn to_duelist(&self, pet: &Pet, now: i64) -> Duelist {
@@ -884,58 +778,60 @@ enum PetOwner {
     Recipient,
 }
 
-fn failure<T>(message: impl Into<String>, code: &str) -> ServiceResult<T> {
-    ServiceResult::fail_with_code(message, code)
+fn failure<T>(message: impl Into<String>, code: &'static str) -> PetResult<T> {
+    Err(PetRefusal::new(message, code))
 }
 
-fn map_port_error<T>(error: PortError) -> ServiceResult<T> {
-    let (message, code) = match error.code.as_str() {
-        "brawl_busy" => (
-            "One of you is already in a pet brawl. Finish that first.",
-            BRAWL_BUSY,
-        ),
-        "no_brawl" => ("That brawl no longer exists.", NOT_FOUND),
-        "not_recipient" => ("This challenge isn't yours to answer.", VALIDATION_ERROR),
-        "not_challenger" => ("Only the challenger can withdraw.", VALIDATION_ERROR),
-        "expired" => ("That challenge has expired.", NOT_FOUND),
-        "not_pending" => (
-            "That challenge has already been answered.",
-            VALIDATION_ERROR,
-        ),
-        "not_open" => ("That brawl is already over.", VALIDATION_ERROR),
-        "not_active" => ("That brawl isn't underway.", VALIDATION_ERROR),
-        "already_done" => ("That brawl was already settled.", VALIDATION_ERROR),
-        "challenger_funds" => ("You cannot cover that wager and fee.", INSUFFICIENT_FUNDS),
-        "recipient_funds" => ("Your opponent cannot cover that wager.", INSUFFICIENT_FUNDS),
-        "invalid_wager" => (
-            "Pet-brawl wagers must be whole numbers from 0 to 100 JC.",
-            VALIDATION_ERROR,
-        ),
-        "invalid_fee" => ("That pet-brawl fee is invalid.", VALIDATION_ERROR),
-        "participant_mismatch" => (
-            "Those pets do not match the accepted brawl.",
-            VALIDATION_ERROR,
-        ),
-        "challenger_pet_unavailable" => ("Your cama is no longer ready to brawl.", PET_DEAD),
-        "recipient_pet_unavailable" => (
-            "Your opponent's cama is no longer ready to brawl.",
-            PET_DEAD,
-        ),
-        "no_pet" => ("You have no living pet to train.", NO_PET),
-        "pet_dead" => ("Your pet has passed away.", PET_DEAD),
-        "pet_egg" => ("Eggs need to hatch before they can train.", PET_EGG),
-        "in_brawl" => ("Your cama has an open brawl—settle that first.", BRAWL_BUSY),
-        "no_training_sessions" => (
-            "No solo sessions are ready yet. Another arrives next game day.",
-            COOLDOWN_ACTIVE,
-        ),
-        "training_complete" => (
-            "Your cama has completed its permanent training.",
-            VALIDATION_ERROR,
-        ),
-        _ => ("Something went wrong with that brawl.", VALIDATION_ERROR),
-    };
-    failure(message, code)
+impl From<PortError> for PetRefusal {
+    fn from(error: PortError) -> Self {
+        let (message, code) = match error.code.as_str() {
+            "brawl_busy" => (
+                "One of you is already in a pet brawl. Finish that first.",
+                BRAWL_BUSY,
+            ),
+            "no_brawl" => ("That brawl no longer exists.", NOT_FOUND),
+            "not_recipient" => ("This challenge isn't yours to answer.", VALIDATION_ERROR),
+            "not_challenger" => ("Only the challenger can withdraw.", VALIDATION_ERROR),
+            "expired" => ("That challenge has expired.", NOT_FOUND),
+            "not_pending" => (
+                "That challenge has already been answered.",
+                VALIDATION_ERROR,
+            ),
+            "not_open" => ("That brawl is already over.", VALIDATION_ERROR),
+            "not_active" => ("That brawl isn't underway.", VALIDATION_ERROR),
+            "already_done" => ("That brawl was already settled.", VALIDATION_ERROR),
+            "challenger_funds" => ("You cannot cover that wager and fee.", INSUFFICIENT_FUNDS),
+            "recipient_funds" => ("Your opponent cannot cover that wager.", INSUFFICIENT_FUNDS),
+            "invalid_wager" => (
+                "Pet-brawl wagers must be whole numbers from 0 to 100 JC.",
+                VALIDATION_ERROR,
+            ),
+            "invalid_fee" => ("That pet-brawl fee is invalid.", VALIDATION_ERROR),
+            "participant_mismatch" => (
+                "Those pets do not match the accepted brawl.",
+                VALIDATION_ERROR,
+            ),
+            "challenger_pet_unavailable" => ("Your cama is no longer ready to brawl.", PET_DEAD),
+            "recipient_pet_unavailable" => (
+                "Your opponent's cama is no longer ready to brawl.",
+                PET_DEAD,
+            ),
+            "no_pet" => ("You have no living pet to train.", NO_PET),
+            "pet_dead" => ("Your pet has passed away.", PET_DEAD),
+            "pet_egg" => ("Eggs need to hatch before they can train.", PET_EGG),
+            "in_brawl" => ("Your cama has an open brawl—settle that first.", BRAWL_BUSY),
+            "no_training_sessions" => (
+                "No solo sessions are ready yet. Another arrives next game day.",
+                COOLDOWN_ACTIVE,
+            ),
+            "training_complete" => (
+                "Your cama has completed its permanent training.",
+                VALIDATION_ERROR,
+            ),
+            _ => ("Something went wrong with that brawl.", VALIDATION_ERROR),
+        };
+        Self::new(message, code)
+    }
 }
 
 #[cfg(test)]
@@ -1568,25 +1464,6 @@ mod tests {
                 })
                 .collect())
         }
-
-        fn sweep_stale(&mut self, now: i64, active_ttl_seconds: i64) -> PortResult<SweepResult> {
-            let mut result = SweepResult {
-                expired: 0,
-                voided: 0,
-            };
-            for brawl in self.world.borrow_mut().brawls.values_mut() {
-                if brawl.status == "pending" && brawl.expires_at <= now {
-                    brawl.status = "expired".to_owned();
-                    brawl.resolved_at = Some(now);
-                    result.expired += 1;
-                } else if brawl.status == "active" && brawl.created_at + active_ttl_seconds <= now {
-                    brawl.status = "void".to_owned();
-                    brawl.resolved_at = Some(now);
-                    result.voided += 1;
-                }
-            }
-            Ok(result)
-        }
     }
 
     fn apply_winner_hunger(
@@ -1847,13 +1724,7 @@ mod tests {
     fn challenge(fixture: &mut Fixture) -> ChallengeOutcome {
         fixture
             .service
-            .challenge(
-                CHALLENGER,
-                RECIPIENT,
-                Some(GUILD),
-                555,
-                WagerInput::Integer(0),
-            )
+            .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, 0)
             .unwrap()
     }
 
@@ -1883,7 +1754,7 @@ mod tests {
 
         let result = fixture.service.train_solo(CHALLENGER, Some(GUILD));
 
-        assert!(result.success(), "{:?}", result.error());
+        assert!(result.is_ok(), "{result:?}");
         let value = result.unwrap();
         assert_eq!(value.sessions_used, 3);
         assert_eq!(value.xp_delta, 3);
@@ -1893,7 +1764,10 @@ mod tests {
         assert_eq!(pet.training_xp, 3);
         assert_eq!(pet.solo_training_sessions, 0);
         assert_eq!(pet.solo_training_recharged_at, Some(T0));
-        assert_eq!(fixture.service.record(pet_id, Some(GUILD)), Ok((0, 0)));
+        assert_eq!(
+            fixture.service.records_for(&[pet_id], Some(GUILD)),
+            Ok(BTreeMap::from([(pet_id, (0, 0))]))
+        );
     }
 
     #[test]
@@ -1979,7 +1853,7 @@ mod tests {
 
         let result = fixture.service.train_solo(CHALLENGER, Some(GUILD));
 
-        assert_eq!(result.error_code(), Some(COOLDOWN_ACTIVE));
+        assert_eq!(result.unwrap_err().code, COOLDOWN_ACTIVE);
     }
 
     #[test]
@@ -1997,7 +1871,7 @@ mod tests {
 
         let result = fixture.service.train_solo(CHALLENGER, Some(GUILD));
 
-        assert_eq!(result.error_code(), Some(PET_EGG));
+        assert_eq!(result.unwrap_err().code, PET_EGG);
     }
 
     #[test]
@@ -2007,7 +1881,7 @@ mod tests {
 
         let result = fixture.service.train_solo(CHALLENGER, Some(GUILD));
 
-        assert_eq!(result.error_code(), Some(BRAWL_BUSY));
+        assert_eq!(result.unwrap_err().code, BRAWL_BUSY);
     }
 
     #[test]
@@ -2026,47 +1900,32 @@ mod tests {
     #[test]
     fn test_rejects_self() {
         let mut fixture = Fixture::new();
-        let result = fixture.service.challenge(
-            CHALLENGER,
-            CHALLENGER,
-            Some(GUILD),
-            555,
-            WagerInput::Integer(0),
-        );
-        assert_eq!(result.error_code(), Some(VALIDATION_ERROR));
+        let result = fixture
+            .service
+            .challenge(CHALLENGER, CHALLENGER, Some(GUILD), 555, 0);
+        assert_eq!(result.unwrap_err().code, VALIDATION_ERROR);
     }
 
     #[test]
     fn test_rejects_petless_challenger() {
         let mut fixture = Fixture::new();
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
-        let result = fixture.service.challenge(
-            CHALLENGER,
-            RECIPIENT,
-            Some(GUILD),
-            555,
-            WagerInput::Integer(0),
-        );
-        assert_eq!(result.error_code(), Some(NO_PET));
+        let result = fixture
+            .service
+            .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, 0);
+        assert_eq!(result.unwrap_err().code, NO_PET);
     }
 
     #[test]
     fn test_rejects_petless_recipient() {
         let mut fixture = Fixture::new();
         insert_pet(&fixture, CHALLENGER, PetSpec::default());
-        let result = fixture.service.challenge(
-            CHALLENGER,
-            RECIPIENT,
-            Some(GUILD),
-            555,
-            WagerInput::Integer(0),
-        );
-        assert_eq!(result.error_code(), Some(NO_PET));
-        assert!(
-            result
-                .error()
-                .is_some_and(|error| error.contains("opponent"))
-        );
+        let result = fixture
+            .service
+            .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, 0);
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code, NO_PET);
+        assert!(refusal.message.contains("opponent"));
     }
 
     #[test]
@@ -2082,14 +1941,10 @@ mod tests {
             },
         );
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
-        let result = fixture.service.challenge(
-            CHALLENGER,
-            RECIPIENT,
-            Some(GUILD),
-            555,
-            WagerInput::Integer(0),
-        );
-        assert_eq!(result.error_code(), Some(PET_EGG));
+        let result = fixture
+            .service
+            .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, 0);
+        assert_eq!(result.unwrap_err().code, PET_EGG);
     }
 
     #[test]
@@ -2099,11 +1954,10 @@ mod tests {
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
         insert_pet(&fixture, 300, PetSpec::default());
         assert!(challenge(&mut fixture).brawl.status == "pending");
-        let result =
-            fixture
-                .service
-                .challenge(300, CHALLENGER, Some(GUILD), 555, WagerInput::Integer(0));
-        assert_eq!(result.error_code(), Some(BRAWL_BUSY));
+        let result = fixture
+            .service
+            .challenge(300, CHALLENGER, Some(GUILD), 555, 0);
+        assert_eq!(result.unwrap_err().code, BRAWL_BUSY);
     }
 
     #[test]
@@ -2119,14 +1973,10 @@ mod tests {
             },
         );
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
-        let result = fixture.service.challenge(
-            CHALLENGER,
-            RECIPIENT,
-            Some(GUILD),
-            555,
-            WagerInput::Integer(0),
-        );
-        assert_eq!(result.error_code(), Some(NO_PET));
+        let result = fixture
+            .service
+            .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, 0);
+        assert_eq!(result.unwrap_err().code, NO_PET);
     }
 
     #[test]
@@ -2139,13 +1989,7 @@ mod tests {
 
         let value = fixture
             .service
-            .challenge(
-                CHALLENGER,
-                RECIPIENT,
-                Some(GUILD),
-                555,
-                WagerInput::Integer(20),
-            )
+            .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, 20)
             .unwrap();
 
         assert_eq!((value.brawl.wager, value.brawl.fee), (20, 1));
@@ -2154,30 +1998,20 @@ mod tests {
 
     #[test]
     fn test_invalid_wager_is_rejected_negative_1() {
-        assert_invalid_wager(WagerInput::Integer(-1));
+        assert_invalid_wager(-1);
     }
 
     #[test]
     fn test_invalid_wager_is_rejected_101() {
-        assert_invalid_wager(WagerInput::Integer(101));
+        assert_invalid_wager(101);
     }
 
-    #[test]
-    fn test_invalid_wager_is_rejected_1_5() {
-        assert_invalid_wager(WagerInput::Float(1.5));
-    }
-
-    #[test]
-    fn test_invalid_wager_is_rejected_true() {
-        assert_invalid_wager(WagerInput::Boolean(true));
-    }
-
-    fn assert_invalid_wager(wager: WagerInput) {
+    fn assert_invalid_wager(wager: i64) {
         let mut fixture = Fixture::new();
         let result = fixture
             .service
             .challenge(CHALLENGER, RECIPIENT, Some(GUILD), 555, wager);
-        assert_eq!(result.error_code(), Some(VALIDATION_ERROR));
+        assert_eq!(result.unwrap_err().code, VALIDATION_ERROR);
     }
 
     #[test]
@@ -2277,7 +2111,7 @@ mod tests {
 
         let result = fixture.service.accept(brawl_id, Some(GUILD), RECIPIENT);
 
-        assert_eq!(result.error_code(), Some(PET_DEAD));
+        assert_eq!(result.unwrap_err().code, PET_DEAD);
         assert_eq!(fixture.brawl(brawl_id).status, "void");
     }
 
@@ -2288,10 +2122,10 @@ mod tests {
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
         let brawl_id = challenge(&mut fixture).brawl.brawl_id;
         let petless = fixture.service.accept(brawl_id, Some(GUILD), 999);
-        assert_eq!(petless.error_code(), Some(NO_PET));
+        assert_eq!(petless.unwrap_err().code, NO_PET);
         insert_pet(&fixture, 999, PetSpec::default());
         let wrong = fixture.service.accept(brawl_id, Some(GUILD), 999);
-        assert_eq!(wrong.error_code(), Some(VALIDATION_ERROR));
+        assert_eq!(wrong.unwrap_err().code, VALIDATION_ERROR);
     }
 
     #[test]
@@ -2304,7 +2138,7 @@ mod tests {
             fixture
                 .service
                 .decline(brawl_id, Some(GUILD), RECIPIENT)
-                .success()
+                .is_ok()
         );
         assert_eq!(fixture.brawl(brawl_id).status, "declined");
     }
@@ -2316,16 +2150,16 @@ mod tests {
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
         let brawl_id = challenge(&mut fixture).brawl.brawl_id;
         assert!(
-            !fixture
+            fixture
                 .service
                 .withdraw(brawl_id, Some(GUILD), RECIPIENT)
-                .success()
+                .is_err()
         );
         assert!(
             fixture
                 .service
                 .withdraw(brawl_id, Some(GUILD), CHALLENGER)
-                .success()
+                .is_ok()
         );
         assert_eq!(fixture.brawl(brawl_id).status, "void");
     }
@@ -2340,12 +2174,12 @@ mod tests {
             fixture
                 .service
                 .accept(brawl_id, Some(GUILD), RECIPIENT)
-                .success()
+                .is_ok()
         );
 
         let stale_withdraw = fixture.service.withdraw(brawl_id, Some(GUILD), CHALLENGER);
 
-        assert!(!stale_withdraw.success());
+        assert!(stale_withdraw.is_err());
         assert_eq!(fixture.brawl(brawl_id).status, "active");
     }
 
@@ -2434,7 +2268,7 @@ mod tests {
         let result = fixture
             .service
             .settle(battle.brawl.brawl_id, Some(GUILD), &battle.state, 0);
-        assert_eq!(result.error_code(), Some(VALIDATION_ERROR));
+        assert_eq!(result.unwrap_err().code, VALIDATION_ERROR);
     }
 
     #[test]
@@ -2600,25 +2434,5 @@ mod tests {
                 build: Some("Bruiser".to_owned()),
             }
         );
-    }
-
-    #[test]
-    fn test_sweep_stale_expires_and_voids() {
-        let mut fixture = Fixture::new();
-        insert_pet(&fixture, CHALLENGER, PetSpec::default());
-        insert_pet(&fixture, RECIPIENT, PetSpec::default());
-        let brawl_id = challenge(&mut fixture).brawl.brawl_id;
-        fixture.now.set(T0 + 4 * DAY);
-
-        let result = fixture.service.sweep_stale().expect("sweep succeeds");
-
-        assert_eq!(
-            result,
-            SweepResult {
-                expired: 1,
-                voided: 0
-            }
-        );
-        assert_eq!(fixture.brawl(brawl_id).status, "expired");
     }
 }

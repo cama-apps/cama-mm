@@ -353,20 +353,14 @@ async fn test_teammates_only_renders_correct_winrate() {
         .expect("production foreign-key mode");
     register(&connection, 1, "Alice");
     register(&connection, 2, "Bob");
-    PairingsRepository::new(database.path())
-        .update_pairings_for_match(1, Some(GUILD), &[1, 2], &[3, 4], 1)
-        .expect("first pairing");
-    for match_id in 2..=4 {
-        PairingsRepository::new(database.path())
-            .update_pairings_for_match(
-                match_id,
-                Some(GUILD),
-                &[1, 2],
-                &[3, 4],
-                if match_id < 4 { 1 } else { 2 },
-            )
-            .expect("pairing update");
-    }
+    connection
+        .execute(
+            "INSERT INTO player_pairings
+                 (guild_id, player1_id, player2_id, games_together, wins_together)
+             VALUES (?1, 1, 2, 4, 3)",
+            [GUILD],
+        )
+        .expect("seed teammate record");
     let responder = Arc::new(Responder::default());
     registry(&AdvancedStatsRegistrationProvider::new(database.path()))
         .command_handler("matchup")
@@ -439,30 +433,4 @@ fn test_returns_none_when_no_history() {
             .expect("head-to-head query"),
         None
     );
-}
-
-#[test]
-fn test_records_teammate_and_opponent_counts() {
-    let database = database();
-    let repository = PairingsRepository::new(database.path());
-    repository
-        .update_pairings_for_match(1, Some(GUILD), &[1, 2], &[3], 1)
-        .expect("teammate match one");
-    repository
-        .update_pairings_for_match(2, Some(GUILD), &[1, 2], &[3], 1)
-        .expect("teammate match two");
-    for (match_id, winner) in [(3, 1), (4, 2), (5, 2)] {
-        repository
-            .update_pairings_for_match(match_id, Some(GUILD), &[1], &[2, 3], winner)
-            .expect("opponent match");
-    }
-    let pairing = repository
-        .get_head_to_head(1, 2, Some(GUILD))
-        .expect("head-to-head query")
-        .expect("pairing");
-    assert_eq!(pairing.games_together, 2);
-    assert_eq!(pairing.wins_together, 2);
-    assert_eq!(pairing.games_against, 3);
-    assert_eq!(pairing.player1_id, 1);
-    assert_eq!(pairing.player1_wins_against, 1);
 }

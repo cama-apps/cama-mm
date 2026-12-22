@@ -2,8 +2,7 @@
 //!
 //! The module keeps weighted land selection, batch loading, Guardian
 //! reconciliation, and presentation model independent from Discord. The
-//! four-AM mana day lives in `cama_domain::mana`. SQLite integration delegates
-//! to `cama-db`, which only opens the existing Python-managed schema.
+//! four-AM mana day lives in `cama_domain::mana`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -12,93 +11,11 @@ use cama_db::mana_service_repository::{
     GuildManaRow as DbGuildManaRow, ManaClaim as DbManaClaim,
     ManaRepository as SqliteManaRepository, ManaRow as DbManaRow,
 };
+use cama_domain::mana::Land;
 use thiserror::Error;
 
 pub type DiscordId = i64;
 pub type GuildId = i64;
-
-pub const PLAINS_GUARDIAN_CAPACITY: i64 = 25;
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum Land {
-    Island,
-    Mountain,
-    Forest,
-    Plains,
-    Swamp,
-}
-
-impl Land {
-    pub const ORDERED: [Self; 5] = [
-        Self::Island,
-        Self::Mountain,
-        Self::Forest,
-        Self::Plains,
-        Self::Swamp,
-    ];
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Island => "Island",
-            Self::Mountain => "Mountain",
-            Self::Forest => "Forest",
-            Self::Plains => "Plains",
-            Self::Swamp => "Swamp",
-        }
-    }
-
-    #[must_use]
-    pub const fn color(self) -> &'static str {
-        match self {
-            Self::Island => "Blue",
-            Self::Mountain => "Red",
-            Self::Forest => "Green",
-            Self::Plains => "White",
-            Self::Swamp => "Black",
-        }
-    }
-
-    #[must_use]
-    pub const fn emoji(self) -> &'static str {
-        match self {
-            Self::Island => "🏝️",
-            Self::Mountain => "⛰️",
-            Self::Forest => "🌲",
-            Self::Plains => "🌾",
-            Self::Swamp => "🌿",
-        }
-    }
-
-    #[must_use]
-    pub const fn embed_color(self) -> u32 {
-        match self {
-            Self::Island => 0x34_98_DB,
-            Self::Mountain => 0xE7_4C_3C,
-            Self::Forest => 0x27_AE_60,
-            Self::Plains => 0xF5_F5_DC,
-            Self::Swamp => 0x2C_3E_50,
-        }
-    }
-
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "Island" => Some(Self::Island),
-            "Mountain" => Some(Self::Mountain),
-            "Forest" => Some(Self::Forest),
-            "Plains" => Some(Self::Plains),
-            "Swamp" => Some(Self::Swamp),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for Land {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.name())
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredMana {
@@ -169,13 +86,6 @@ pub struct AssignmentBoard {
     pub board: Vec<BoardRow>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EmbedField {
-    pub name: String,
-    pub value: String,
-    pub inline: bool,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerProfile {
     pub discord_id: Option<DiscordId>,
@@ -206,12 +116,6 @@ pub struct BankruptcyState {
 pub struct TipStats {
     pub total_sent: i64,
     pub tips_sent_count: i64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BetOutcome {
-    Won,
-    Lost,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -250,11 +154,6 @@ impl LandWeights {
     #[must_use]
     pub fn get(&self, land: Land) -> f64 {
         self.values.get(&land).copied().unwrap_or_default()
-    }
-
-    #[must_use]
-    pub fn max(&self) -> f64 {
-        self.values.values().copied().fold(0.0, f64::max)
     }
 
     fn total(&self) -> f64 {
@@ -388,24 +287,6 @@ pub fn calculate_land_weights(inputs: &WeightInputs) -> LandWeights {
     weights
 }
 
-#[must_use]
-pub fn current_streak(history: &[BetOutcome]) -> i64 {
-    let Some(last) = history.last() else {
-        return 0;
-    };
-    let streak_won = *last == BetOutcome::Won;
-    let count = history
-        .iter()
-        .rev()
-        .take_while(|outcome| (**outcome == BetOutcome::Won) == streak_won)
-        .count();
-    if streak_won {
-        count as i64
-    } else {
-        -(count as i64)
-    }
-}
-
 pub trait LandEntropy {
     fn choose(&mut self, weights: &LandWeights) -> Land;
 }
@@ -455,8 +336,6 @@ impl LandEntropy for XorShift64Entropy {
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum ManaServiceError {
-    #[error("Already assigned today")]
-    AlreadyAssigned,
     #[error("unknown mana land: {0}")]
     UnknownLand(String),
     #[error("mana repository failed: {0}")]
@@ -473,14 +352,6 @@ pub trait ManaAssignmentStore {
     ) -> Result<Option<StoredMana>, ManaServiceError>;
 
     fn get_all_mana(&mut self, guild_id: GuildId) -> Result<Vec<GuildMana>, ManaServiceError>;
-
-    fn claim_mana_atomic(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        land: Land,
-        assigned_date: &str,
-    ) -> Result<bool, ManaServiceError>;
 
     /// Claim a batch and pay the Plains White stipend (when `white_stipend`
     /// is positive) in the same storage transaction, so a claim and its
@@ -512,23 +383,6 @@ impl ManaAssignmentStore for SqliteManaRepository {
             .into_iter()
             .map(guild_from_db)
             .collect()
-    }
-
-    fn claim_mana_atomic(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        land: Land,
-        assigned_date: &str,
-    ) -> Result<bool, ManaServiceError> {
-        SqliteManaRepository::claim_mana_atomic(
-            self,
-            discord_id,
-            Some(guild_id),
-            land.name(),
-            assigned_date,
-        )
-        .map_err(repository_error)
     }
 
     fn claim_mana_batch_atomic(
@@ -593,44 +447,7 @@ fn claimed_from_db(row: DbManaClaim) -> Result<ClaimedMana, ManaServiceError> {
 }
 
 pub trait ManaDataSource {
-    fn player(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<Option<PlayerProfile>, ManaServiceError>;
-
     fn players(&mut self, guild_id: GuildId) -> Result<Vec<PlayerProfile>, ManaServiceError>;
-
-    fn lowest_balance(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<Option<i64>, ManaServiceError>;
-
-    fn bet_history(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<Vec<BetOutcome>, ManaServiceError>;
-
-    fn degen_score(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        history: &[BetOutcome],
-    ) -> Result<DegenScore, ManaServiceError>;
-
-    fn bankruptcy_state(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<BankruptcyState, ManaServiceError>;
-
-    fn tip_stats(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<TipStats, ManaServiceError>;
 
     fn lowest_balances_bulk(
         &mut self,
@@ -664,13 +481,6 @@ pub trait ManaDataSource {
 }
 
 pub trait GuardianProtection {
-    fn reconcile_guardian(
-        &mut self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-        since: i64,
-    ) -> Result<i64, ManaServiceError>;
-
     fn reconcile_guardians(
         &mut self,
         discord_ids: &[DiscordId],
@@ -695,26 +505,6 @@ impl<R, D, E, P> ManaService<R, D, E, P> {
             entropy,
             protection,
         }
-    }
-
-    #[must_use]
-    pub fn repository(&self) -> &R {
-        &self.repository
-    }
-
-    #[must_use]
-    pub fn data(&self) -> &D {
-        &self.data
-    }
-
-    #[must_use]
-    pub fn protection(&self) -> &P {
-        &self.protection
-    }
-
-    #[must_use]
-    pub fn into_parts(self) -> (R, D, E, P) {
-        (self.repository, self.data, self.entropy, self.protection)
     }
 }
 

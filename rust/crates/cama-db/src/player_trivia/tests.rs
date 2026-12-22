@@ -49,21 +49,21 @@ impl Fixture {
     }
 }
 
-fn questions() -> Vec<PlayerTriviaQuestionRecord> {
+fn questions() -> Vec<PlayerTriviaQuestion> {
     vec![
-        PlayerTriviaQuestionRecord {
-            question_key: "economy:balance:alpha".to_owned(),
+        PlayerTriviaQuestion {
+            key: "economy:balance:alpha".to_owned(),
             category: "economy".to_owned(),
-            question_text: "Who has the largest balance?".to_owned(),
+            text: "Who has the largest balance?".to_owned(),
             options: ["Alpha", "Bravo", "Charlie", "Delta"].map(str::to_owned),
             correct_index: 1,
             explanation: "Bravo has the largest stored balance.".to_owned(),
             spicy: false,
         },
-        PlayerTriviaQuestionRecord {
-            question_key: "matches:hero:alpha".to_owned(),
+        PlayerTriviaQuestion {
+            key: "matches:hero:alpha".to_owned(),
             category: "heroes".to_owned(),
-            question_text: "Which hero did Alpha play most recently?".to_owned(),
+            text: "Which hero did Alpha play most recently?".to_owned(),
             options: ["Axe", "Bane", "Chen", "Doom"].map(str::to_owned),
             correct_index: 2,
             explanation: "Chen was Alpha's most recent hero.".to_owned(),
@@ -677,44 +677,6 @@ fn schema_contains_player_trivia_and_history_extensions() {
     }
 }
 
-fn invalid_options(options: Vec<&str>) -> PlayerTriviaQuestionRecord {
-    let mut question = questions().remove(0);
-    question.options = options
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>()
-        .try_into()
-        .unwrap_or_else(|_| ["invalid", "invalid", "invalid", "invalid"].map(str::to_owned));
-    question
-}
-
-#[test]
-fn start_rejects_three_options() {
-    let fixture = Fixture::migrated();
-    let question = invalid_options(vec!["A", "B", "C"]);
-    assert!(matches!(
-        fixture
-            .repository
-            .try_start_session(USER, GUILD, &[question], 1, 0, false),
-        Err(PlayerTriviaRepositoryError::InvalidOptions)
-    ));
-}
-
-#[test]
-fn start_rejects_five_options() {
-    // The DB-local DTO makes a five-option shape unrepresentable. This test
-    // proves that conversion to its exact four-option boundary fails.
-    assert!(
-        Vec::from(["A", "B", "C", "D", "E"])
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-            .try_into()
-            .map(|_: [String; 4]| ())
-            .is_err()
-    );
-}
-
 #[test]
 fn start_rejects_case_insensitive_duplicate_options() {
     let fixture = Fixture::migrated();
@@ -964,7 +926,8 @@ fn load_snapshot_is_complete_deterministic_private_and_guild_scoped() {
             .all(|row| row.discord_id != other_first)
     );
     assert_eq!(snapshot.participants[0].match_id, match_id);
-    assert_eq!(snapshot.ratings[0].match_id, match_id);
+    assert_eq!(snapshot.ratings[0].discord_id, first);
+    assert_eq!(snapshot.ratings[0].rating, Some(1_510.0));
     assert_eq!(snapshot.pairings.len(), 1);
     assert_eq!(
         snapshot

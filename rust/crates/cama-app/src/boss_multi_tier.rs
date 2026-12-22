@@ -5,13 +5,14 @@
 //! economy-event, bankruptcy, gear/repair, and outcome-sink ports. The
 //! in-memory adapters are test doubles.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use cama_domain::dig_economy::{
     WagerMultiplier, WinChance, effective_wager_multiplier, scale_positive_dig_jc,
     settled_wager_multiplier,
 };
+use cama_domain::dig_stats::wager_skin_bonus;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -25,9 +26,8 @@ pub use crate::dig_bosses::{
     BOSS_BOUNDARIES, BossDefinition, BossProgress, BossProgressEntry, BossProgressValue, BossStatus,
 };
 use crate::dig_bosses::{
-    CombatStats, DuelOddsInput, PINNACLE_DEPTH, boss_by_id, boss_pool_for_tier,
-    calibrate_player_hit_for_survival, duel_win_probability_with_damage_bonus, regular_phase,
-    scale_boss_stats,
+    CombatStats, DuelOddsInput, boss_by_id, boss_pool_for_tier, calibrate_player_hit_for_survival,
+    duel_win_probability_with_damage_bonus, regular_phase, scale_boss_stats,
 };
 use crate::dig_relic_rework::{
     RelicEntropy, RelicSet, SHIFTING_IDOL_PLAYER_HIT_CEILING, ShiftingIdolBonus, ShiftingIdolStats,
@@ -570,22 +570,6 @@ impl From<&MechanicDefinition> for PendingPrompt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum GearSlot {
-    Weapon,
-    Armor,
-    Boots,
-    Amulet,
-    Ring,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GearRecord {
-    pub id: i64,
-    pub slot: GearSlot,
-    pub durability: i32,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GearSnapshot {
     pub gear_ids: Vec<i64>,
@@ -651,11 +635,7 @@ impl BossCombatPreparation {
 pub struct BossCombatPreparationRequest<'a> {
     pub key: PlayerKey,
     pub tunnel: &'a TunnelState,
-    pub boss: &'a BossDefinition,
     pub boundary: i32,
-    pub risk_tier: RiskTier,
-    pub wager: i64,
-    pub echo_applied: bool,
     pub now: i64,
 }
 
@@ -704,114 +684,6 @@ impl BossCombatPreparationPort for NeutralBossCombatPreparation {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InMemoryGearRepair {
-    pieces: BTreeMap<(PlayerKey, i64), GearRecord>,
-    equipped: BTreeMap<(PlayerKey, GearSlot), i64>,
-    next_id: i64,
-    repair_bill: i64,
-}
-
-impl Default for InMemoryGearRepair {
-    fn default() -> Self {
-        Self {
-            pieces: BTreeMap::new(),
-            equipped: BTreeMap::new(),
-            next_id: 0,
-            repair_bill: 8,
-        }
-    }
-}
-
-impl InMemoryGearRepair {
-    #[cfg(test)]
-    pub fn add_piece(&mut self, key: PlayerKey, slot: GearSlot, durability: i32) -> i64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.pieces.insert(
-            (key, id),
-            GearRecord {
-                id,
-                slot,
-                durability,
-            },
-        );
-        id
-    }
-
-    pub fn equip(&mut self, key: PlayerKey, gear_id: i64) -> Result<(), GearPortError> {
-        let piece = self
-            .pieces
-            .get(&(key, gear_id))
-            .ok_or(GearPortError::MissingPiece(gear_id))?;
-        self.equipped.insert((key, piece.slot), gear_id);
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn piece(&self, key: PlayerKey, gear_id: i64) -> Option<&GearRecord> {
-        self.pieces.get(&(key, gear_id))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
-pub enum GearPortError {
-    #[error("gear piece {0} does not exist")]
-    MissingPiece(i64),
-}
-
-impl GearRepairPort for InMemoryGearRepair {
-    fn snapshot(&self, key: PlayerKey) -> GearSnapshot {
-        let mut pairs: Vec<(GearSlot, i64)> = self
-            .equipped
-            .iter()
-            .filter_map(|((candidate, slot), gear_id)| {
-                (*candidate == key).then_some((*slot, *gear_id))
-            })
-            .collect();
-        pairs.sort_by_key(|(slot, _)| *slot);
-        GearSnapshot {
-            gear_ids: pairs.iter().map(|(_, gear_id)| *gear_id).collect(),
-            armor_id: pairs
-                .iter()
-                .find_map(|(slot, gear_id)| (*slot == GearSlot::Armor).then_some(*gear_id)),
-        }
-    }
-
-    fn repair_bill(&self) -> i64 {
-        self.repair_bill
-    }
-
-    fn tick_resolved_fight(
-        &mut self,
-        key: PlayerKey,
-        snapshot: &GearSnapshot,
-        won: bool,
-    ) -> GearWearResult {
-        let mut broken_ids = Vec::new();
-        for gear_id in &snapshot.gear_ids {
-            if let Some(piece) = self.pieces.get_mut(&(key, *gear_id)) {
-                let was_usable = piece.durability > 0;
-                piece.durability = (piece.durability - 1).max(0);
-                if was_usable && piece.durability == 0 {
-                    broken_ids.push(*gear_id);
-                }
-            }
-        }
-        if !won
-            && let Some(armor_id) = snapshot.armor_id
-            && let Some(piece) = self.pieces.get_mut(&(key, armor_id))
-        {
-            let was_usable = piece.durability > 0;
-            piece.durability = (piece.durability - 1).max(0);
-            if was_usable && piece.durability == 0 && !broken_ids.contains(&armor_id) {
-                broken_ids.push(armor_id);
-            }
-        }
-        GearWearResult { broken_ids }
-    }
-}
-
 pub trait EntropyPort {
     fn next_unit(&mut self) -> f64;
     fn choose_index(&mut self, upper_bound: usize) -> usize;
@@ -853,93 +725,8 @@ pub(crate) fn apply_shifting_idol_attempt_stats(
     )
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct SequenceEntropy {
-    units: VecDeque<f64>,
-    choices: VecDeque<usize>,
-    integers: VecDeque<i32>,
-    fallback_unit: f64,
-}
-
-impl SequenceEntropy {
-    #[must_use]
-    pub fn new(units: Vec<f64>, choices: Vec<usize>, integers: Vec<i32>) -> Self {
-        Self {
-            units: units.into(),
-            choices: choices.into(),
-            integers: integers.into(),
-            fallback_unit: 0.99,
-        }
-    }
-
-    #[must_use]
-    pub fn constant(unit: f64) -> Self {
-        Self {
-            fallback_unit: unit,
-            ..Self::default()
-        }
-    }
-}
-
-impl EntropyPort for SequenceEntropy {
-    fn next_unit(&mut self) -> f64 {
-        self.units.pop_front().unwrap_or(self.fallback_unit)
-    }
-
-    fn choose_index(&mut self, upper_bound: usize) -> usize {
-        if upper_bound == 0 {
-            return 0;
-        }
-        self.choices.pop_front().unwrap_or(0) % upper_bound
-    }
-
-    fn inclusive_i32(&mut self, minimum: i32, maximum: i32) -> i32 {
-        self.integers
-            .pop_front()
-            .unwrap_or(minimum)
-            .clamp(minimum, maximum)
-    }
-}
-
-pub trait ClockPort {
-    fn now(&self) -> i64;
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FixedClock {
-    pub unix_seconds: i64,
-}
-
-impl ClockPort for FixedClock {
-    fn now(&self) -> i64 {
-        self.unix_seconds
-    }
-}
-
 pub trait EconomyEventPort {
     fn adjust_reward(&mut self, guild_id: GuildId, amount: i64) -> i64;
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NoEconomyEvent;
-
-impl EconomyEventPort for NoEconomyEvent {
-    fn adjust_reward(&mut self, _guild_id: GuildId, amount: i64) -> i64 {
-        amount
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MultiplyingEconomyEvent {
-    pub multiplier: i64,
-    pub calls: Vec<(GuildId, i64)>,
-}
-
-impl EconomyEventPort for MultiplyingEconomyEvent {
-    fn adjust_reward(&mut self, guild_id: GuildId, amount: i64) -> i64 {
-        self.calls.push((guild_id, amount));
-        amount.saturating_mul(self.multiplier)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -955,38 +742,6 @@ pub struct BankruptcyAdjustment {
 
 pub trait BankruptcyPort {
     fn apply_penalty(&mut self, key: PlayerKey, positive_winnings: i64) -> BankruptcyAdjustment;
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NoBankruptcy;
-
-impl BankruptcyPort for NoBankruptcy {
-    fn apply_penalty(&mut self, _key: PlayerKey, positive_winnings: i64) -> BankruptcyAdjustment {
-        BankruptcyAdjustment {
-            penalized: positive_winnings,
-            penalty_applied: 0,
-            vanity_tax: 0,
-            low_priority_tax: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct HalvingBankruptcy {
-    pub calls: Vec<(PlayerKey, i64)>,
-}
-
-impl BankruptcyPort for HalvingBankruptcy {
-    fn apply_penalty(&mut self, key: PlayerKey, positive_winnings: i64) -> BankruptcyAdjustment {
-        self.calls.push((key, positive_winnings));
-        let penalized = positive_winnings / 2;
-        BankruptcyAdjustment {
-            penalized,
-            penalty_applied: positive_winnings - penalized,
-            vanity_tax: 0,
-            low_priority_tax: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1006,17 +761,6 @@ pub enum BossNotice {
 
 pub trait BossOutcomeSinkPort {
     fn emit(&mut self, notice: BossNotice);
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct InMemoryBossOutcomeSink {
-    pub notices: Vec<BossNotice>,
-}
-
-impl BossOutcomeSinkPort for InMemoryBossOutcomeSink {
-    fn emit(&mut self, notice: BossNotice) {
-        self.notices.push(notice);
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1298,8 +1042,8 @@ pub enum RepositoryError {
     MissingTunnel,
     #[error("the tunnel changed before the guarded commit")]
     Conflict,
-    #[error("an injected repository failure occurred")]
-    InjectedFailure,
+    #[error("the boss fight could not be saved")]
+    Storage,
     #[error("a paused boss duel is already active")]
     DuelAlreadyActive,
 }
@@ -1324,101 +1068,7 @@ pub trait BossRepositoryPort {
         key: PlayerKey,
         duel: PausedBossDuel,
     ) -> Result<(), RepositoryError>;
-    fn active_duel(&self, key: PlayerKey) -> Option<PausedBossDuel>;
     fn active_echo(&self, guild_id: GuildId, boss_id: &str, now: i64) -> Option<EchoRecord>;
-    fn audits(&self) -> &[BossAuditRecord];
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct InMemoryBossRepository {
-    tunnels: BTreeMap<PlayerKey, TunnelState>,
-    active_duels: BTreeMap<PlayerKey, PausedBossDuel>,
-    echoes: BTreeMap<(GuildId, String), EchoRecord>,
-    audit_log: Vec<BossAuditRecord>,
-    fail_next_commit: bool,
-}
-
-impl InMemoryBossRepository {
-    pub fn insert_tunnel(&mut self, key: PlayerKey, tunnel: TunnelState) {
-        self.tunnels.insert(key, tunnel);
-    }
-
-    #[cfg(test)]
-    pub fn inject_commit_failure(&mut self) {
-        self.fail_next_commit = true;
-    }
-}
-
-impl BossRepositoryPort for InMemoryBossRepository {
-    fn load_tunnel(&self, key: PlayerKey) -> Option<TunnelState> {
-        self.tunnels.get(&key).cloned()
-    }
-
-    fn commit(
-        &mut self,
-        key: PlayerKey,
-        expected_revision: u64,
-        mut commit: RepositoryCommit,
-    ) -> Result<(), RepositoryError> {
-        if self.fail_next_commit {
-            self.fail_next_commit = false;
-            return Err(RepositoryError::InjectedFailure);
-        }
-        let current = self
-            .tunnels
-            .get(&key)
-            .ok_or(RepositoryError::MissingTunnel)?;
-        if current.revision != expected_revision {
-            return Err(RepositoryError::Conflict);
-        }
-        if commit.paused_duel.is_some() && self.active_duels.contains_key(&key) {
-            return Err(RepositoryError::DuelAlreadyActive);
-        }
-        commit.next_tunnel.revision = expected_revision.saturating_add(1);
-        self.tunnels.insert(key, commit.next_tunnel);
-        if let Some(audit) = commit.audit {
-            self.audit_log.push(audit);
-        }
-        if let Some(echo) = commit.echo {
-            self.echoes
-                .insert((key.guild_id, echo.boss_id.clone()), echo);
-        }
-        if let Some(duel) = commit.paused_duel {
-            self.active_duels.insert(key, duel);
-        }
-        Ok(())
-    }
-
-    fn claim_active_duel(
-        &mut self,
-        key: PlayerKey,
-    ) -> Result<Option<PausedBossDuel>, RepositoryError> {
-        Ok(self.active_duels.remove(&key))
-    }
-
-    fn restore_claimed_duel(
-        &mut self,
-        key: PlayerKey,
-        duel: PausedBossDuel,
-    ) -> Result<(), RepositoryError> {
-        self.active_duels.entry(key).or_insert(duel);
-        Ok(())
-    }
-
-    fn active_duel(&self, key: PlayerKey) -> Option<PausedBossDuel> {
-        self.active_duels.get(&key).cloned()
-    }
-
-    fn active_echo(&self, guild_id: GuildId, boss_id: &str, now: i64) -> Option<EchoRecord> {
-        self.echoes
-            .get(&(guild_id, boss_id.to_owned()))
-            .filter(|echo| echo.weakened_until > now)
-            .cloned()
-    }
-
-    fn audits(&self) -> &[BossAuditRecord] {
-        &self.audit_log
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1675,29 +1325,6 @@ pub fn progress_statuses(progress: &BossProgress) -> BTreeMap<i32, BossStatus> {
         }
     }
     normalized
-}
-
-#[must_use]
-pub fn next_boss_boundary(progress: &BossProgress) -> Option<i32> {
-    let statuses = progress_statuses(progress);
-    for boundary in BOSS_BOUNDARIES {
-        if statuses
-            .get(&boundary)
-            .copied()
-            .unwrap_or(BossStatus::Active)
-            .unfinished()
-        {
-            return Some(boundary);
-        }
-    }
-    let pinnacle_status = progress
-        .get(&PINNACLE_DEPTH.to_string())
-        .map(BossProgressValue::status);
-    let all_regular_defeated = BOSS_BOUNDARIES
-        .iter()
-        .all(|boundary| statuses.get(boundary).copied() == Some(BossStatus::Defeated));
-    (all_regular_defeated && pinnacle_status.is_none_or(BossStatus::unfinished))
-        .then_some(PINNACLE_DEPTH)
 }
 
 #[must_use]
@@ -2233,10 +1860,10 @@ fn displayed_wager_multiplier(
     }
 }
 
-pub struct BossMultiTierService<R, E, C, V, B, G, S> {
+pub struct BossMultiTierService<R, E, V, B, G, S> {
     pub repository: R,
     pub entropy: E,
-    pub clock: C,
+    pub now: i64,
     pub economy_event: V,
     pub bankruptcy: B,
     pub gear_repair: G,
@@ -2245,11 +1872,10 @@ pub struct BossMultiTierService<R, E, C, V, B, G, S> {
     preparation_activation: Box<dyn BossPreparationActivationPort>,
 }
 
-impl<R, E, C, V, B, G, S> BossMultiTierService<R, E, C, V, B, G, S>
+impl<R, E, V, B, G, S> BossMultiTierService<R, E, V, B, G, S>
 where
     R: BossRepositoryPort,
     E: EntropyPort,
-    C: ClockPort,
     V: EconomyEventPort,
     B: BankruptcyPort,
     G: GearRepairPort,
@@ -2259,7 +1885,7 @@ where
     pub fn new(
         repository: R,
         entropy: E,
-        clock: C,
+        now: i64,
         economy_event: V,
         bankruptcy: B,
         gear_repair: G,
@@ -2268,7 +1894,7 @@ where
         Self {
             repository,
             entropy,
-            clock,
+            now,
             economy_event,
             bankruptcy,
             gear_repair,
@@ -2391,12 +2017,8 @@ where
             BossCombatPreparationRequest {
                 key,
                 tunnel,
-                boss,
                 boundary,
-                risk_tier: risk,
-                wager,
-                echo_applied,
-                now: self.clock.now(),
+                now: self.now,
             },
             base_combat(risk),
         );
@@ -2442,13 +2064,9 @@ where
             .as_ref()
             .and_then(|entry| entry.pending_phase_event_id.as_deref())
             .and_then(transition_event);
-        let wager_skin_bonus = if wager <= 0 {
-            0.0
-        } else {
-            (wager as f64 / 500.0).min(1.0) * 0.03
-        };
         let raw_player_hit =
-            base.player_hit + preparation.player_hit_offset + wager_skin_bonus - phase_hit_penalty;
+            base.player_hit + preparation.player_hit_offset + wager_skin_bonus(wager)
+                - phase_hit_penalty;
         let raw_survival_player_hit = raw_player_hit + preparation.survival_hit_bonus;
         let mut player_hit = effective_player_hit(
             raw_player_hit,
@@ -2487,12 +2105,8 @@ where
             .saturating_add(phase_event.map_or(0, |event| event.boss_hp_delta))
             .max(1);
         fresh_boss_hp = ((f64::from(fresh_boss_hp) * preparation.boss_hp_multiplier) as i32).max(1);
-        let (boss_hp, boss_hp_max) = resolve_persisted_hp(
-            &tunnel.boss_progress,
-            boundary,
-            fresh_boss_hp,
-            self.clock.now(),
-        );
+        let (boss_hp, boss_hp_max) =
+            resolve_persisted_hp(&tunnel.boss_progress, boundary, fresh_boss_hp, self.now);
         let luminosity_damage = if preparation.boss_no_crit_against {
             0
         } else {
@@ -2690,7 +2304,7 @@ where
             .boss_progress
             .get(&input.boundary.to_string())
             .map_or(BossStatus::Active, BossProgressValue::status);
-        let now = self.clock.now();
+        let now = self.now;
 
         if input.won {
             if let Some(next_phase) = phase_after_win(status, input.boundary, tunnel.prestige_level)
@@ -3013,7 +2627,7 @@ where
             .ok_or_else(|| BossServiceError::UnknownMechanic(mechanic_id.to_owned()))?;
         let active_echo = self
             .repository
-            .active_echo(key.guild_id, boss.boss_id, self.clock.now());
+            .active_echo(key.guild_id, boss.boss_id, self.now);
         let echo_applied = active_echo
             .as_ref()
             .is_some_and(|echo| echo.killer_id != key.player_id);
@@ -3294,7 +2908,7 @@ where
                 .ok_or(BossServiceError::MissingTunnel)?;
             let echo = self
                 .repository
-                .active_echo(key.guild_id, boss.boss_id, self.clock.now());
+                .active_echo(key.guild_id, boss.boss_id, self.now);
             let echo_applied = echo
                 .as_ref()
                 .is_some_and(|record| record.killer_id != key.player_id);
@@ -3412,38 +3026,6 @@ where
             }
         }
     }
-
-    pub fn retreat_boss(&mut self, key: PlayerKey) -> Result<i32, BossServiceError> {
-        let tunnel = self
-            .repository
-            .load_tunnel(key)
-            .ok_or(BossServiceError::MissingTunnel)?;
-        let boundary = at_boss_boundary(tunnel.depth, &tunnel.boss_progress)
-            .ok_or(BossServiceError::NotAtBossBoundary)?;
-        let loss = self.entropy.inclusive_i32(2, 3);
-        let mut next = tunnel.clone();
-        next.depth = (next.depth - loss).max(0);
-        let entry = progress_entry_mut(&mut next.boss_progress, boundary);
-        entry.last_outcome = Some("retreat".to_owned());
-        entry.first_meet_seen = true;
-        entry.rest_pending = true;
-        self.repository.commit(
-            key,
-            tunnel.revision,
-            RepositoryCommit {
-                next_tunnel: next,
-                audit: None,
-                echo: None,
-                bankruptcy_penalty: 0,
-                vanity_tax: 0,
-                low_priority_tax: 0,
-                preparation_mutation: BossPreparationMutation::Preserve,
-                paused_duel: None,
-                trophy_relic: None,
-            },
-        )?;
-        Ok(loss)
-    }
 }
 
 struct BuildCombatRequest<'a> {
@@ -3496,4 +3078,4 @@ struct ResolveFightInput {
 
 #[cfg(test)]
 #[path = "boss_multi_tier/tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -5,6 +5,7 @@
 //! transaction consumes these exact intents; it never re-ranks players or
 //! re-sizes a wager from mutable configuration.
 
+use cama_domain::dota_lobby::LobbyKind;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,18 +97,6 @@ pub enum DraftFinancialEffectKind {
     Blind,
     Investment,
     Spectator,
-}
-
-impl DraftFinancialEffectKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Seed => "seed",
-            Self::Blind => "blind",
-            Self::Investment => "investment",
-            Self::Spectator => "spectator",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -448,7 +437,7 @@ struct Planner<'transaction, 'connection> {
     pending_match_id: i64,
     shuffle_timestamp: i64,
     is_bomb_pot: bool,
-    lobby_kind: String,
+    lobby_kind: LobbyKind,
     policy: DraftFinancialSetupPolicy,
     radiant: Vec<i64>,
     dire: Vec<i64>,
@@ -503,13 +492,12 @@ pub(crate) fn freeze_financial_setup_plan(
     let lobby_kind = pending
         .get("lobby_kind")
         .and_then(Value::as_str)
-        .unwrap_or("open")
-        .to_owned();
-    if !matches!(lobby_kind.as_str(), "open" | "lowskill") {
-        return Err(DraftFinancialSetupError::InvalidPending(
-            "lobby_kind must be open or lowskill".to_owned(),
-        ));
-    }
+        .map_or(Some(LobbyKind::Open), LobbyKind::parse)
+        .ok_or_else(|| {
+            DraftFinancialSetupError::InvalidPending(
+                "lobby_kind must be open or lowskill".to_owned(),
+            )
+        })?;
 
     let participant_ids = radiant
         .iter()
@@ -646,7 +634,11 @@ impl Planner<'_, '_> {
                 .query_row(
                     "SELECT 1 FROM first_game_pool_claims
                      WHERE guild_id=?1 AND lobby_kind=?2 AND game_date=?3",
-                    params![self.guild_id, self.lobby_kind, self.policy.game_date],
+                    params![
+                        self.guild_id,
+                        self.lobby_kind.as_str(),
+                        self.policy.game_date
+                    ],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -658,10 +650,9 @@ impl Planner<'_, '_> {
             && self.policy.first_game_daily_amount > 0
             && !date_claimed
         {
-            match self.lobby_kind.as_str() {
-                "open" => funding.after.open,
-                "lowskill" => funding.after.low_skill,
-                _ => 0,
+            match self.lobby_kind {
+                LobbyKind::Open => funding.after.open,
+                LobbyKind::LowSkill => funding.after.low_skill,
             }
             .max(0)
         } else {
@@ -674,7 +665,11 @@ impl Planner<'_, '_> {
                 .query_row(
                     "SELECT 1 FROM wednesday_pool_claims
                      WHERE guild_id=?1 AND lobby_kind=?2 AND game_date=?3",
-                    params![self.guild_id, self.lobby_kind, self.policy.game_date],
+                    params![
+                        self.guild_id,
+                        self.lobby_kind.as_str(),
+                        self.policy.game_date
+                    ],
                     |_| Ok(()),
                 )
                 .optional()?

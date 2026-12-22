@@ -1,7 +1,7 @@
 //! Pure domain policies shared by the Rust implementation.
 
 pub mod bankruptcy;
-pub mod catalogs;
+pub mod clock;
 pub mod curfew;
 pub mod dig_cave_in;
 pub mod dig_economy;
@@ -36,7 +36,6 @@ pub mod rating_insights;
 pub mod rating_match;
 pub mod role_derivation;
 pub mod role_performance;
-pub mod service_result;
 pub mod shuffler;
 pub mod streaming;
 pub mod team;

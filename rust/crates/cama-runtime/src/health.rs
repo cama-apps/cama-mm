@@ -388,11 +388,6 @@ impl HealthReporter {
         Ok(reporter)
     }
 
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// The last heartbeat the previous process wrote for this database, if
     /// its marker was readable. `None` on a first start or after the marker
     /// was removed.
@@ -1042,7 +1037,7 @@ mod tests {
             })
             .expect("ready event");
         synchronize_commands(&mut snapshot);
-        persist_snapshot(reporter.path(), &snapshot).expect("persist ready state");
+        persist_snapshot(&reporter.path, &snapshot).expect("persist ready state");
 
         let report = check_health(&database, Duration::from_secs(1)).expect("healthy runtime");
         assert!(report.snapshot.is_healthy());
@@ -1116,7 +1111,7 @@ mod tests {
             })
             .expect("ready event");
         synchronize_commands(&mut snapshot);
-        persist_snapshot(reporter.path(), &snapshot).expect("persist ready state");
+        persist_snapshot(&reporter.path, &snapshot).expect("persist ready state");
 
         assert!(matches!(
             check_health_for_deployment(
@@ -1163,7 +1158,7 @@ mod tests {
             .expect("ready event");
         synchronize_commands(&mut snapshot);
         snapshot.updated_at_unix_ms = snapshot.updated_at_unix_ms.saturating_sub(5_000);
-        persist_snapshot(reporter.path(), &snapshot).expect("persist stale state");
+        persist_snapshot(&reporter.path, &snapshot).expect("persist stale state");
         assert!(matches!(
             check_health(&database, Duration::from_secs(1)),
             Err(HealthError::StaleHeartbeat { .. })
@@ -1172,7 +1167,7 @@ mod tests {
         snapshot
             .apply(LifecycleEvent::Stopped)
             .expect("stopped event");
-        persist_snapshot(reporter.path(), &snapshot).expect("persist stopped state");
+        persist_snapshot(&reporter.path, &snapshot).expect("persist stopped state");
         assert!(matches!(
             check_health(&database, Duration::from_secs(10)),
             Err(HealthError::Unhealthy {
@@ -1210,7 +1205,7 @@ mod tests {
         served.status = HealthStatus::Ready;
         served.updated_at_unix_ms += 1_000;
         let served_heartbeat = served.updated_at_unix_ms;
-        persist_snapshot(second.path(), &served).expect("persist serving state");
+        persist_snapshot(&second.path, &served).expect("persist serving state");
 
         let third = HealthReporter::initialize(&database_path).expect("restart after serving");
         assert_eq!(third.previous_heartbeat_unix_ms(), Some(served_heartbeat));

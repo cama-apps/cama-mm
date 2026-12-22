@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{
@@ -18,6 +17,7 @@ use rusqlite::{
 use thiserror::Error;
 
 use crate::open_runtime_connection;
+use cama_domain::clock::unix_now;
 
 /// One persisted Python `tip_transactions` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,8 +112,6 @@ pub enum TipRepositoryError {
     SenderDebitFailed,
     #[error("Recipient credit failed after player validation.")]
     RecipientCreditFailed,
-    #[error("system clock is before the Unix epoch")]
-    ClockBeforeUnixEpoch,
     #[error("tip SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -154,7 +152,7 @@ impl TipRepository {
         fee: i64,
         guild_id: Option<i64>,
     ) -> Result<i64, TipRepositoryError> {
-        let timestamp = unix_timestamp()?;
+        let timestamp = unix_now();
         let connection = self.connection()?;
         connection.execute(
             "INSERT INTO tip_transactions (
@@ -620,14 +618,6 @@ where
     let clear_result = transaction.execute("DELETE FROM economy_ledger_context", []);
     clear_result?;
     operation_result
-}
-
-fn unix_timestamp() -> Result<i64, TipRepositoryError> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| TipRepositoryError::ClockBeforeUnixEpoch)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| TipRepositoryError::AmountOverflow)
 }
 
 #[cfg(test)]

@@ -637,7 +637,7 @@ fn test_shard_descriptions_redacted() {
 }
 
 #[test]
-fn test_image_generators_set_accurate() {
+fn test_image_generators_carry_image_metadata() {
     let all = EASY_GENERATORS
         .into_iter()
         .chain(MEDIUM_GENERATORS)
@@ -645,10 +645,6 @@ fn test_image_generators_set_accurate() {
         .chain(CHALLENGING_GENERATORS);
     for generator in all {
         let question = generated(generator);
-        assert_eq!(
-            generator.produces_image(),
-            IMAGE_GENERATORS.contains(&generator)
-        );
         if generator.produces_image() {
             assert!(
                 question.image_url.is_some(),
@@ -709,4 +705,24 @@ fn test_all_generators_registered() {
             .len(),
         31
     );
+}
+
+#[test]
+fn test_redacts_full_name() {
+    let result = redact_hero_name("Anti-Mage is a powerful hero", "Anti-Mage");
+    assert!(!result.contains("Anti-Mage"));
+    assert!(result.contains("???"));
+}
+
+#[test]
+fn test_redacts_name_parts() {
+    let result = redact_hero_name("The Phantom Assassin strikes", "Phantom Assassin");
+    assert!(!result.contains("Phantom"));
+    assert!(!result.contains("Assassin"));
+}
+
+#[test]
+fn test_does_not_redact_short_words() {
+    let result = redact_hero_name("The io of the game", "Io");
+    assert!(result.contains("game"));
 }

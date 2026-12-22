@@ -8,6 +8,7 @@ use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 
 use super::*;
 use crate::test_support::initialize_test_database as initialize_or_migrate;
+use cama_db::match_recording_repository::{IncomeAwardRequest, MatchRecordingRepository};
 use cama_domain::rating::CamaRatingSystem;
 
 const GUILD: i64 = 42_424;
@@ -15,8 +16,34 @@ const ADMIN: i64 = 7_777;
 const WIN_REWARD: i64 = 15;
 const MATCH_AT: i64 = 1_786_051_200;
 
+const fn side_name(side: MatchSide) -> &'static str {
+    match side {
+        MatchSide::Radiant => "radiant",
+        MatchSide::Dire => "dire",
+    }
+}
+
+/// A win bonus credited as is, once per match and player.
+fn win_bonus(request: &CorrectionWinRewardRequest, amount: i64) -> IncomeAwardRequest<'_> {
+    IncomeAwardRequest {
+        discord_id: request.discord_id,
+        gross: amount,
+        garnishment_rate: 0.0,
+        apply_bankruptcy_penalty: false,
+        bankruptcy_penalty_rate_per_game: 0.0,
+        vanity_tax_rate: 0.0,
+        low_priority_tax_rate: 0.0,
+        decrement_bankruptcy_penalty: false,
+        source: "match_win_bonus",
+        related_type: Some("match_win_bonus"),
+        related_id: Some(request.match_id),
+        reason: "match win bonus",
+        exact_once: true,
+    }
+}
+
 struct RepositoryReward {
-    repository: MatchCorrectionRepository,
+    repository: MatchRecordingRepository,
     calls: AtomicUsize,
 }
 
@@ -27,11 +54,9 @@ impl CorrectionWinRewardControl for RepositoryReward {
     ) -> Result<CorrectionWinRewardResult, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.repository
-            .credit_resolved_win_bonus(
-                request.match_id,
+            .credit_income_awards_atomic(
                 Some(request.guild_id),
-                request.discord_id,
-                request.gross_reward,
+                &[win_bonus(&request, request.gross_reward)],
             )
             .map_err(|error| error.to_string())?;
         Ok(CorrectionWinRewardResult {
@@ -41,7 +66,7 @@ impl CorrectionWinRewardControl for RepositoryReward {
 }
 
 struct CompositeRepositoryReward {
-    repository: MatchCorrectionRepository,
+    repository: MatchRecordingRepository,
     composite_player: i64,
     composite_delta: i64,
     calls: AtomicUsize,
@@ -59,24 +84,11 @@ impl CorrectionWinRewardControl for CompositeRepositoryReward {
             request.gross_reward
         };
         self.repository
-            .credit_resolved_win_bonus(
-                request.match_id,
-                Some(request.guild_id),
-                request.discord_id,
-                delta,
-            )
+            .credit_income_awards_atomic(Some(request.guild_id), &[win_bonus(&request, delta)])
             .map_err(|error| error.to_string())?;
         Ok(CorrectionWinRewardResult {
             snapshot_balance_delta: delta,
         })
-    }
-}
-
-struct NoVanityTax;
-
-impl CorrectionVanityTaxSource for NoVanityTax {
-    fn taxable_ids(&self, _guild_id: i64) -> BTreeSet<i64> {
-        BTreeSet::new()
     }
 }
 
@@ -173,7 +185,7 @@ impl Fixture {
                             discord_id,
                             team.number(),
                             won,
-                            team.label(),
+                            side_name(team),
                             GUILD,
                             won.then_some(WIN_REWARD)
                         ],
@@ -263,7 +275,7 @@ impl Fixture {
                     GUILD,
                     self.match_id,
                     discord_id,
-                    team.label(),
+                    side_name(team),
                     amount,
                     MATCH_AT,
                     payout
@@ -307,7 +319,7 @@ async fn test_correction_replay_failure_has_idempotent_recovery() {
     let fixture = Fixture::new();
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let rewards = Arc::new(RepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         calls: AtomicUsize::new(0),
     });
     let control = ProductionAdminMatchCorrectionControl {
@@ -321,7 +333,7 @@ async fn test_correction_replay_failure_has_idempotent_recovery() {
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards: rewards.clone(),
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(FailFirstReplay(AtomicBool::new(true))),
     };
     let request = AdminCorrectMatchRequest {
@@ -412,7 +424,7 @@ async fn pending_correction_recovers_total_reward_snapshot_after_adapter_only_cr
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let composite_player = fixture.dire[0];
     let rewards = Arc::new(CompositeRepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         composite_player,
         // Models a 100 gross reward after bankruptcy/vanity, Communion, and
         // a protection-aware Blood Pact produced an 86-JC balance delta.
@@ -429,7 +441,7 @@ async fn pending_correction_recovers_total_reward_snapshot_after_adapter_only_cr
             Some(GUILD),
             MatchSide::Dire,
             "dead-before-participant-snapshot",
-            unix_seconds(),
+            unix_now(),
             CLAIM_STALE_AFTER_SECONDS,
         )
         .expect("seed pending correction claim");
@@ -466,7 +478,7 @@ async fn pending_correction_recovers_total_reward_snapshot_after_adapter_only_cr
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards: rewards.clone(),
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(AllowReplay),
     });
     let observer = AdminMatchCorrectionRecoveryObserver {
@@ -514,7 +526,7 @@ async fn ready_observer_recovers_a_persisted_core_applied_correction() {
     let fixture = Fixture::new();
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let rewards = Arc::new(RepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         calls: AtomicUsize::new(0),
     });
     let control = Arc::new(ProductionAdminMatchCorrectionControl {
@@ -528,7 +540,7 @@ async fn ready_observer_recovers_a_persisted_core_applied_correction() {
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards: rewards.clone(),
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(FailFirstReplay(AtomicBool::new(true))),
     });
     let request = AdminCorrectMatchRequest {
@@ -552,7 +564,7 @@ async fn ready_observer_recovers_a_persisted_core_applied_correction() {
             "UPDATE match_correction_claims
              SET owner_token='dead-process-owner',claimed_at=?1
              WHERE match_id=?2",
-            params![unix_seconds(), fixture.match_id],
+            params![unix_now(), fixture.match_id],
         )
         .expect("seed fresh dead-process lease");
 
@@ -585,7 +597,7 @@ async fn ready_observer_cleans_claim_when_replay_committed_before_process_exit()
     let fixture = Fixture::new();
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let rewards = Arc::new(RepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         calls: AtomicUsize::new(0),
     });
     let control = Arc::new(ProductionAdminMatchCorrectionControl {
@@ -599,7 +611,7 @@ async fn ready_observer_cleans_claim_when_replay_committed_before_process_exit()
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards: rewards.clone(),
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(FailFirstReplay(AtomicBool::new(true))),
     });
     let request = AdminCorrectMatchRequest {
@@ -626,7 +638,7 @@ async fn ready_observer_cleans_claim_when_replay_committed_before_process_exit()
             "UPDATE match_correction_claims
              SET owner_token='dead-after-replay',claimed_at=?1
              WHERE match_id=?2",
-            params![unix_seconds(), fixture.match_id],
+            params![unix_now(), fixture.match_id],
         )
         .expect("seed fresh post-replay dead-process lease");
 
@@ -659,7 +671,7 @@ async fn reconnect_ready_never_releases_a_live_correction_lease() {
     let fixture = Fixture::new();
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let rewards = Arc::new(RepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         calls: AtomicUsize::new(0),
     });
     let control = Arc::new(ProductionAdminMatchCorrectionControl {
@@ -673,7 +685,7 @@ async fn reconnect_ready_never_releases_a_live_correction_lease() {
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards,
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(AllowReplay),
     });
     let observer = AdminMatchCorrectionRecoveryObserver {
@@ -690,7 +702,7 @@ async fn reconnect_ready_never_releases_a_live_correction_lease() {
             Some(GUILD),
             MatchSide::Dire,
             "live-command-owner",
-            unix_seconds(),
+            unix_now(),
             CLAIM_STALE_AFTER_SECONDS,
         )
         .expect("seed live command lease after initial READY");
@@ -725,10 +737,10 @@ async fn ready_recovery_waits_for_sqlite_without_blocking_the_async_worker() {
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards: Arc::new(RepositoryReward {
-            repository,
+            repository: MatchRecordingRepository::new(fixture.database.path()),
             calls: AtomicUsize::new(0),
         }),
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(AllowReplay),
     });
     let observer = Arc::new(AdminMatchCorrectionRecoveryObserver {
@@ -769,7 +781,7 @@ async fn ready_observer_leaves_foreign_guild_correction_and_lease_untouched() {
     let fixture = Fixture::new();
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let rewards = Arc::new(RepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         calls: AtomicUsize::new(0),
     });
     let control = Arc::new(ProductionAdminMatchCorrectionControl {
@@ -783,7 +795,7 @@ async fn ready_observer_leaves_foreign_guild_correction_and_lease_untouched() {
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards: rewards.clone(),
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(FailFirstReplay(AtomicBool::new(true))),
     });
     control
@@ -801,7 +813,7 @@ async fn ready_observer_leaves_foreign_guild_correction_and_lease_untouched() {
             "UPDATE match_correction_claims
              SET owner_token='foreign-dead-owner',claimed_at=?1
              WHERE match_id=?2",
-            params![unix_seconds(), fixture.match_id],
+            params![unix_now(), fixture.match_id],
         )
         .expect("seed foreign dead-process lease");
     let calls_before_ready = rewards.calls.load(Ordering::SeqCst);
@@ -843,7 +855,7 @@ async fn test_correction_taxes_low_priority_bet_profit_separately() {
     let fixture = Fixture::new();
     let repository = MatchCorrectionRepository::new(fixture.database.path());
     let rewards = Arc::new(RepositoryReward {
-        repository: repository.clone(),
+        repository: MatchRecordingRepository::new(fixture.database.path()),
         calls: AtomicUsize::new(0),
     });
     let radiant_bettor = 90_001;
@@ -864,7 +876,7 @@ async fn test_correction_taxes_low_priority_bet_profit_separately() {
         vanity_tax_rate: 0.1,
         low_priority_tax_rate: 0.1,
         rewards,
-        vanity_tax: Arc::new(NoVanityTax),
+        vanity_tax: Arc::new(VanityTaxService::new(fixture.database.path(), 0.1)),
         replay_gate: Arc::new(AllowReplay),
     };
 

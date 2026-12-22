@@ -6,9 +6,65 @@ use tempfile::NamedTempFile;
 
 use super::{
     AutoBuyRequest, AutoBuySelection, AutoBuyStatus, BuyInsuranceOutcome, BuyItemOutcome,
-    BuyItemRequest, DigInventoryRepository, QueueItemOutcome, SetTrapOutcome,
+    BuyItemRequest, DigInventoryRepository, DigInventoryRepositoryError, InventoryItemRecord,
+    QueueItemOutcome, SetTrapOutcome, TunnelDefenseRecord, query_balance, query_inventory,
+    query_tunnel,
 };
 use crate::test_support::FastTestDatabase;
+
+impl DigInventoryRepository {
+    fn add_item(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        item_type: &str,
+        created_at: i64,
+    ) -> Result<i64, DigInventoryRepositoryError> {
+        let connection = self.connection()?;
+        connection.execute(
+            "INSERT INTO dig_inventory
+                 (discord_id, guild_id, item_type, queued, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            params![
+                discord_id,
+                Self::normalize_guild_id(guild_id),
+                item_type,
+                created_at
+            ],
+        )?;
+        Ok(connection.last_insert_rowid())
+    }
+
+    fn balance(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<i64, DigInventoryRepositoryError> {
+        let connection = self.connection()?;
+        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
+            .map_err(Into::into)
+    }
+
+    fn tunnel(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<Option<TunnelDefenseRecord>, DigInventoryRepositoryError> {
+        let connection = self.connection()?;
+        query_tunnel(&connection, discord_id, Self::normalize_guild_id(guild_id))
+            .map_err(Into::into)
+    }
+
+    fn inventory(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<Vec<InventoryItemRecord>, DigInventoryRepositoryError> {
+        let connection = self.connection()?;
+        query_inventory(&connection, discord_id, Self::normalize_guild_id(guild_id))
+            .map_err(Into::into)
+    }
+}
 
 const USER: i64 = 10_001;
 const GUILD: i64 = 12_345;
@@ -860,28 +916,6 @@ fn test_only_one_boss_preparation_item_can_be_queued() {
 }
 
 #[test]
-fn test_queue_item_by_id_sets_flag() {
-    let fixture = Fixture::new();
-    fixture.register(3);
-    fixture.create_tunnel(0);
-    let item_id = add_item(&fixture, "torch");
-    assert!(matches!(
-        fixture
-            .repository
-            .queue_item_id_atomic(USER, Some(GUILD), item_id)
-            .unwrap(),
-        QueueItemOutcome::Queued {
-            item_id: queued_id,
-            ..
-        } if queued_id == item_id
-    ));
-    assert_eq!(
-        fixture.repository.queued_items(USER, Some(GUILD)).unwrap()[0].id,
-        item_id
-    );
-}
-
-#[test]
 fn test_get_inventory_empty_with_tunnel_no_items() {
     let fixture = Fixture::new();
     fixture.register(3);
@@ -1141,19 +1175,20 @@ fn test_buy_insurance_insufficient_balance_rejected() {
 fn test_queue_item_rejects_duplicate_type() {
     let fixture = Fixture::new();
     fixture.register(3);
-    let first_id = add_item(&fixture, "torch");
-    let second_id = add_item(&fixture, "torch");
+    fixture.create_tunnel(0);
+    add_item(&fixture, "torch");
+    add_item(&fixture, "torch");
     assert!(matches!(
         fixture
             .repository
-            .queue_item_id_atomic(USER, Some(GUILD), first_id)
+            .queue_item_type_atomic(USER, Some(GUILD), "torch")
             .unwrap(),
         QueueItemOutcome::Queued { .. }
     ));
     assert_eq!(
         fixture
             .repository
-            .queue_item_id_atomic(USER, Some(GUILD), second_id)
+            .queue_item_type_atomic(USER, Some(GUILD), "torch")
             .unwrap(),
         QueueItemOutcome::AlreadyQueued {
             item_type: "torch".to_owned(),

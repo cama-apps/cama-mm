@@ -390,11 +390,6 @@ impl DigMinerRuntimeService {
             status => Err(unexpected_status("profile creation", status)),
         }
     }
-
-    #[must_use]
-    pub fn database_path(&self) -> &Path {
-        &self.path
-    }
 }
 
 fn profile_from_snapshot(

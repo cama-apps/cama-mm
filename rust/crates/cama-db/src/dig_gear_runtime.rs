@@ -80,8 +80,6 @@ pub enum DigGearRuntimeCommitOutcome {
 pub enum DigGearRuntimeRepositoryError {
     #[error("Dig gear SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("Dig gear row has invalid slot `{0}`")]
-    InvalidSlot(String),
     #[error("Dig gear proposed state is invalid: {0}")]
     InvalidState(&'static str),
 }
@@ -187,8 +185,7 @@ fn query_shop_snapshot(
     };
     let tunnel = connection
         .query_row(
-            "SELECT depth,max_depth,prestige_level,pickaxe_tier,
-                    COALESCE(relic_trim_notice,0),COALESCE(cavein_free_streak,0)
+            "SELECT depth,max_depth,prestige_level,pickaxe_tier
                FROM tunnels WHERE discord_id=?1 AND guild_id=?2",
             params![discord_id, guild_id],
             |row| {
@@ -197,8 +194,6 @@ fn query_shop_snapshot(
                     max_depth: row.get(1)?,
                     prestige_level: row.get(2)?,
                     pickaxe_tier: row.get(3)?,
-                    relic_trim_notice: row.get::<_, i64>(4)? != 0,
-                    cavein_free_streak: row.get(5)?,
                 })
             },
         )
@@ -250,8 +245,7 @@ fn query_snapshot(
     };
     let tunnel = connection
         .query_row(
-            "SELECT depth,max_depth,prestige_level,pickaxe_tier,
-                    COALESCE(relic_trim_notice,0),COALESCE(cavein_free_streak,0)
+            "SELECT depth,max_depth,prestige_level,pickaxe_tier
                FROM tunnels WHERE discord_id=?1 AND guild_id=?2",
             params![discord_id, guild_id],
             |row| {
@@ -260,8 +254,6 @@ fn query_snapshot(
                     max_depth: row.get(1)?,
                     prestige_level: row.get(2)?,
                     pickaxe_tier: row.get(3)?,
-                    relic_trim_notice: row.get::<_, i64>(4)? != 0,
-                    cavein_free_streak: row.get(5)?,
                 })
             },
         )
@@ -462,7 +454,6 @@ fn validate_proposed(
     if proposed.tunnel.depth != expected.tunnel.depth
         || proposed.tunnel.max_depth != expected.tunnel.max_depth
         || proposed.tunnel.prestige_level != expected.tunnel.prestige_level
-        || proposed.tunnel.cavein_free_streak != expected.tunnel.cavein_free_streak
     {
         return Err(DigGearRuntimeRepositoryError::InvalidState(
             "gear management cannot mutate progression",
@@ -477,16 +468,13 @@ fn apply_tunnel(
     proposed: &DigGearRuntimeState,
 ) -> Result<(), DigGearRuntimeRepositoryError> {
     let changed = transaction.execute(
-        "UPDATE tunnels SET pickaxe_tier=?1,relic_trim_notice=?2
-          WHERE discord_id=?3 AND guild_id=?4 AND pickaxe_tier=?5
-            AND COALESCE(relic_trim_notice,0)=?6",
+        "UPDATE tunnels SET pickaxe_tier=?1
+          WHERE discord_id=?2 AND guild_id=?3 AND pickaxe_tier=?4",
         params![
             i64::from(proposed.tunnel.pickaxe_tier),
-            i64::from(proposed.tunnel.relic_trim_notice),
             expected.discord_id,
             expected.guild_id,
             i64::from(expected.tunnel.pickaxe_tier),
-            i64::from(expected.tunnel.relic_trim_notice),
         ],
     )?;
     if changed != 1 {

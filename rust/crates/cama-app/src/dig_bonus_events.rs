@@ -260,11 +260,6 @@ impl PackageDealSession {
         }
     }
 
-    #[must_use]
-    pub const fn interaction_allowed(&self, user_id: i64) -> bool {
-        user_id == self.buyer_id
-    }
-
     pub fn select_partner(
         &mut self,
         partner_id: i64,
@@ -346,11 +341,6 @@ impl DigTriviaSession {
             correct_jc: correct_jc.max(0),
             resolved: false,
         }
-    }
-
-    #[must_use]
-    pub const fn interaction_allowed(&self, user_id: i64) -> bool {
-        user_id == self.user_id
     }
 
     pub fn answer(

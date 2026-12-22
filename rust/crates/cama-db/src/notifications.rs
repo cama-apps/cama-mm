@@ -3,7 +3,7 @@
 //! Repository construction never creates or migrates schema. The runtime's
 //! database initialization owns migration before this adapter is published.
 
-use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -11,8 +11,9 @@ use thiserror::Error;
 
 use crate::open_runtime_connection;
 
+/// A reminder DM a player can opt into.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum NotificationKind {
+pub enum ReminderKind {
     Wheel,
     Trivia,
     Betting,
@@ -21,18 +22,20 @@ pub enum NotificationKind {
     Pet,
 }
 
-impl NotificationKind {
-    pub const ALL: [Self; 6] = [
-        Self::Wheel,
-        Self::Trivia,
-        Self::Betting,
-        Self::Dig,
-        Self::Lobby,
-        Self::Pet,
-    ];
-
+impl ReminderKind {
     #[must_use]
-    pub const fn column(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wheel => "wheel",
+            Self::Trivia => "trivia",
+            Self::Betting => "betting",
+            Self::Dig => "dig",
+            Self::Lobby => "lobby",
+            Self::Pet => "pet",
+        }
+    }
+
+    const fn column(self) -> &'static str {
         match self {
             Self::Wheel => "wheel_enabled",
             Self::Trivia => "trivia_enabled",
@@ -44,8 +47,14 @@ impl NotificationKind {
     }
 }
 
+impl fmt::Display for ReminderKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NotificationPreferences {
+pub struct ReminderPreferences {
     pub wheel_enabled: bool,
     pub trivia_enabled: bool,
     pub betting_enabled: bool,
@@ -54,16 +63,16 @@ pub struct NotificationPreferences {
     pub pet_enabled: bool,
 }
 
-impl NotificationPreferences {
+impl ReminderPreferences {
     #[must_use]
-    pub const fn enabled(self, kind: NotificationKind) -> bool {
+    pub const fn enabled(self, kind: ReminderKind) -> bool {
         match kind {
-            NotificationKind::Wheel => self.wheel_enabled,
-            NotificationKind::Trivia => self.trivia_enabled,
-            NotificationKind::Betting => self.betting_enabled,
-            NotificationKind::Dig => self.dig_enabled,
-            NotificationKind::Lobby => self.lobby_enabled,
-            NotificationKind::Pet => self.pet_enabled,
+            ReminderKind::Wheel => self.wheel_enabled,
+            ReminderKind::Trivia => self.trivia_enabled,
+            ReminderKind::Betting => self.betting_enabled,
+            ReminderKind::Dig => self.dig_enabled,
+            ReminderKind::Lobby => self.lobby_enabled,
+            ReminderKind::Pet => self.pet_enabled,
         }
     }
 }
@@ -103,7 +112,7 @@ impl NotificationRepository {
         &self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> Result<NotificationPreferences, NotificationRepositoryError> {
+    ) -> Result<ReminderPreferences, NotificationRepositoryError> {
         Ok(self
             .connection()?
             .query_row(
@@ -113,7 +122,7 @@ impl NotificationRepository {
                   WHERE discord_id=?1 AND guild_id=?2",
                 params![discord_id, Self::normalize_guild_id(guild_id)],
                 |row| {
-                    Ok(NotificationPreferences {
+                    Ok(ReminderPreferences {
                         wheel_enabled: row.get(0)?,
                         trivia_enabled: row.get(1)?,
                         betting_enabled: row.get(2)?,
@@ -127,12 +136,11 @@ impl NotificationRepository {
             .unwrap_or_default())
     }
 
-    /// Persist one preference with Python's guild-scoped upsert semantics.
     pub fn set_preference(
         &self,
         discord_id: i64,
         guild_id: Option<i64>,
-        kind: NotificationKind,
+        kind: ReminderKind,
         enabled: bool,
         updated_at: i64,
     ) -> Result<(), NotificationRepositoryError> {
@@ -159,7 +167,7 @@ impl NotificationRepository {
     pub fn enabled_users(
         &self,
         guild_id: Option<i64>,
-        kind: NotificationKind,
+        kind: ReminderKind,
     ) -> Result<Vec<i64>, NotificationRepositoryError> {
         let column = kind.column();
         let sql = format!(
@@ -170,55 +178,6 @@ impl NotificationRepository {
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map([Self::normalize_guild_id(guild_id)], |row| row.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// Resolve several subscriber lists from one guild-scoped preference
-    /// snapshot. Unknown kinds cannot enter this API because `NotificationKind`
-    /// is closed, and duplicate kinds are collapsed by the map.
-    pub fn enabled_users_bulk(
-        &self,
-        guild_id: Option<i64>,
-        kinds: &[NotificationKind],
-    ) -> Result<BTreeMap<NotificationKind, Vec<i64>>, NotificationRepositoryError> {
-        let mut subscribers: BTreeMap<_, Vec<_>> = kinds
-            .iter()
-            .copied()
-            .map(|kind| (kind, Vec::new()))
-            .collect();
-        if subscribers.is_empty() {
-            return Ok(subscribers);
-        }
-
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT discord_id,wheel_enabled,trivia_enabled,betting_enabled,
-                    dig_enabled,lobby_enabled,pet_enabled
-               FROM reminder_preferences
-              WHERE guild_id=?1
-              ORDER BY discord_id",
-        )?;
-        let rows = statement.query_map([Self::normalize_guild_id(guild_id)], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                NotificationPreferences {
-                    wheel_enabled: row.get(1)?,
-                    trivia_enabled: row.get(2)?,
-                    betting_enabled: row.get(3)?,
-                    dig_enabled: row.get(4)?,
-                    lobby_enabled: row.get(5)?,
-                    pet_enabled: row.get(6)?,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (discord_id, preferences) = row?;
-            for (kind, user_ids) in &mut subscribers {
-                if preferences.enabled(*kind) {
-                    user_ids.push(discord_id);
-                }
-            }
-        }
-        Ok(subscribers)
     }
 
     /// Insert a one-shot watch after the caller has proved DM deliverability.
@@ -297,3 +256,7 @@ impl NotificationRepository {
         Ok(subscribers)
     }
 }
+
+#[cfg(test)]
+#[path = "notifications/tests.rs"]
+mod tests;

@@ -110,20 +110,6 @@ fn bought(count: i64, wins: Option<usize>) -> String {
     )
 }
 
-/// Every line an item can carry, each at its widest: a four-digit pile,
-/// three-digit game counts and a 100% rate. Each opens with the figure its
-/// card sets large. For fit checks.
-#[must_use]
-pub fn widest_lines() -> Vec<String> {
-    vec![
-        of_games(888, 888),
-        of_games(0, 888),
-        won_in(100, 888),
-        bought(1_204, None),
-        bought(1_204, Some(888)),
-    ]
-}
-
 struct Log<'a> {
     game: &'a DistinctMatch,
     counts: BTreeMap<&'a str, i64>,
@@ -327,6 +313,21 @@ pub fn item_updates(
         });
     }
     updates
+}
+
+/// Every line an item can carry, each at its widest: a four-digit pile,
+/// three-digit game counts and a 100% rate. Each opens with the figure its
+/// card sets large. For fit checks.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn widest_lines() -> Vec<String> {
+    vec![
+        of_games(888, 888),
+        of_games(0, 888),
+        won_in(100, 888),
+        bought(1_204, None),
+        bought(1_204, Some(888)),
+    ]
 }
 
 #[cfg(test)]

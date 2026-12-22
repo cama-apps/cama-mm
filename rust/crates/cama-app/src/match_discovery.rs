@@ -21,12 +21,13 @@ use cama_db::match_recording_repository::{
     WrappedEnrichmentFactUpdate as DbWrappedEnrichmentFactUpdate,
 };
 use cama_db::opendota_player::OpenDotaPlayerRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::wrapped_distinct::purchase_counts;
 use chrono::{DateTime, NaiveDateTime};
 use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 
-use crate::dedicated_lobby_channel::{GuildId, UserId};
+use cama_domain::guild::{GuildId, UserId};
 
 mod statistics;
 pub use statistics::{project_match_details, statistics_need_api};
@@ -175,38 +176,6 @@ pub struct OpenDotaMatchDetails {
     /// Canonical JSON, when supplied by the transport, for compatible storage.
     pub raw_payload: Option<String>,
     pub players: Vec<OpenDotaPlayer>,
-}
-
-impl OpenDotaMatchDetails {
-    #[must_use]
-    pub fn roster(match_id: ValveMatchId, account_ids: impl IntoIterator<Item = SteamId>) -> Self {
-        Self {
-            match_id,
-            duration_seconds: 0,
-            radiant_win: true,
-            radiant_score: 0,
-            dire_score: 0,
-            game_mode: 0,
-            radiant_captain: None,
-            dire_captain: None,
-            comeback: None,
-            throw_amount: None,
-            raw_payload: None,
-            players: account_ids
-                .into_iter()
-                .enumerate()
-                .map(|(index, account_id)| OpenDotaPlayer {
-                    account_id: Some(account_id),
-                    player_slot: Some(if index < 5 {
-                        index as u16
-                    } else {
-                        128 + (index - 5) as u16
-                    }),
-                    ..OpenDotaPlayer::default()
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -569,7 +538,7 @@ pub struct SystemDiscoveryClock;
 
 impl DiscoveryClock for SystemDiscoveryClock {
     fn now_epoch_seconds(&self) -> i64 {
-        chrono::Utc::now().timestamp()
+        unix_now()
     }
 
     fn sleep(&self, duration: Duration) {
@@ -687,10 +656,7 @@ struct DiscoveryKey {
 #[derive(Clone, Debug)]
 enum RunState {
     Running,
-    Completed {
-        result: DiscoveryResult,
-        completed_at: i64,
-    },
+    Completed(DiscoveryResult),
 }
 
 #[derive(Default)]
@@ -859,7 +825,7 @@ where
                 Some(RunState::Running) => {
                     return DiscoveryResult::status(match_id, DiscoveryStatus::InProgress);
                 }
-                Some(RunState::Completed { result, .. }) => return result.clone(),
+                Some(RunState::Completed(result)) => return result.clone(),
                 None => {
                     runs.insert(key, RunState::Running);
                 }
@@ -870,13 +836,7 @@ where
         if !dry_run {
             let mut runs = self.lock_runs();
             if result.status == DiscoveryStatus::Discovered {
-                runs.insert(
-                    key,
-                    RunState::Completed {
-                        result: result.clone(),
-                        completed_at: self.clock.now_epoch_seconds(),
-                    },
-                );
+                runs.insert(key, RunState::Completed(result.clone()));
             } else {
                 runs.remove(&key);
             }
@@ -1486,15 +1446,6 @@ where
         }
         result
     }
-
-    #[must_use]
-    pub fn completed_at(&self, match_id: InternalMatchId, guild_id: GuildId) -> Option<i64> {
-        let runs = self.lock_runs();
-        match runs.get(&DiscoveryKey { guild_id, match_id }) {
-            Some(RunState::Completed { completed_at, .. }) => Some(*completed_at),
-            Some(RunState::Running) | None => None,
-        }
-    }
 }
 
 fn stable_discord_ids(participants: &[InternalParticipant]) -> Vec<UserId> {
@@ -2081,25 +2032,6 @@ pub struct EnrichMatchRequest {
     pub opendota_match_data: Option<OpenDotaMatchDetails>,
 }
 
-impl EnrichMatchRequest {
-    #[must_use]
-    pub const fn manual(
-        internal_match_id: InternalMatchId,
-        valve_match_id: ValveMatchId,
-        guild_id: Option<GuildId>,
-    ) -> Self {
-        Self {
-            internal_match_id,
-            valve_match_id,
-            guild_id,
-            source: EnrichmentSource::Manual,
-            confidence: None,
-            skip_validation: false,
-            opendota_match_data: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenSkillEnrichmentResult {
     pub success: bool,
@@ -2594,4 +2526,4 @@ fn round_two(value: f64) -> f64 {
 
 #[cfg(test)]
 #[path = "match_discovery/tests.rs"]
-mod tests;
+pub(crate) mod tests;

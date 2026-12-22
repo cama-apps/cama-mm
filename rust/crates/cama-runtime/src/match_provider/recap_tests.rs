@@ -20,7 +20,7 @@ impl Drop for RecapFlow {
 impl RecapFlow {
     async fn new(lose_reply: bool) -> Self {
         let fixture = MatchRuntimeFixture::new_durable();
-        let now = unix_seconds();
+        let now = unix_now();
         let pending = fixture.pending(now - 1);
         let recorded = fixture
             .provider
@@ -89,7 +89,7 @@ impl RecapFlow {
             pending_id: pending.pending_match_id,
             archive_root,
             manifest,
-            now: unix_seconds() + 1,
+            now: unix_now() + 1,
         }
     }
 

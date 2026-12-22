@@ -89,16 +89,6 @@ impl BankruptcyRepository {
         open_runtime_connection(&self.path)
     }
 
-    pub fn balance(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<i64>, BankruptcyRepositoryError> {
-        let connection = self.connection()?;
-        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
-    }
-
     pub fn get_state(
         &self,
         discord_id: i64,
@@ -246,42 +236,6 @@ impl BankruptcyRepository {
         })
     }
 
-    /// Repository-compatible state upsert that increments filing count.
-    pub fn upsert_state(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        last_bankruptcy_at: i64,
-        penalty_games_remaining: i64,
-    ) -> Result<(), BankruptcyRepositoryError> {
-        if penalty_games_remaining < 0 {
-            return Err(BankruptcyRepositoryError::InvalidPenaltyGames(
-                penalty_games_remaining,
-            ));
-        }
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO bankruptcy_state (
-                 discord_id, guild_id, last_bankruptcy_at,
-                 penalty_games_remaining, bankruptcy_count, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 1, CURRENT_TIMESTAMP)
-             ON CONFLICT(discord_id, guild_id) DO UPDATE SET
-                 last_bankruptcy_at = excluded.last_bankruptcy_at,
-                 penalty_games_remaining = excluded.penalty_games_remaining,
-                 bankruptcy_count = COALESCE(bankruptcy_state.bankruptcy_count, 0) + 1,
-                 updated_at = CURRENT_TIMESTAMP",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                last_bankruptcy_at,
-                penalty_games_remaining
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     pub fn reset_cooldown_only(
         &self,
         discord_id: i64,
@@ -312,18 +266,6 @@ impl BankruptcyRepository {
         Ok(changed)
     }
 
-    pub fn decrement_penalty_games(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<i64, BankruptcyRepositoryError> {
-        Ok(self
-            .decrement_penalty_games_bulk(&[discord_id], guild_id)?
-            .get(&discord_id)
-            .copied()
-            .unwrap_or(0))
-    }
-
     /// Adjust a persisted bankruptcy-game counter without changing the filing
     /// timestamp.  Wheel `JAILBREAK` and `EXTEND_*` outcomes use this narrow
     /// mutation; unlike `upsert_state`, it does not increment bankruptcy_count
@@ -350,44 +292,6 @@ impl BankruptcyRepository {
             params![discord_id, guild_id, delta],
         )?;
         let remaining = penalty_games_remaining(&transaction, guild_id, discord_id)?;
-        transaction.commit()?;
-        Ok(remaining)
-    }
-
-    /// Decrement once per input occurrence in one guild-scoped transaction.
-    pub fn decrement_penalty_games_bulk(
-        &self,
-        discord_ids: &[i64],
-        guild_id: Option<i64>,
-    ) -> Result<BTreeMap<i64, i64>, BankruptcyRepositoryError> {
-        if discord_ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let unique_ids = discord_ids.iter().copied().collect::<BTreeSet<_>>();
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for discord_id in discord_ids {
-            transaction.execute(
-                "UPDATE bankruptcy_state
-                    SET penalty_games_remaining = MAX(
-                            0, COALESCE(penalty_games_remaining, 0) - 1
-                        ),
-                        updated_at = CURRENT_TIMESTAMP
-                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-            )?;
-        }
-        let mut remaining = unique_ids
-            .iter()
-            .copied()
-            .map(|discord_id| (discord_id, 0))
-            .collect::<BTreeMap<_, _>>();
-        for discord_id in unique_ids {
-            if let Some(state) = query_state(&transaction, discord_id, guild_id)? {
-                remaining.insert(discord_id, state.penalty_games_remaining);
-            }
-        }
         transaction.commit()?;
         Ok(remaining)
     }

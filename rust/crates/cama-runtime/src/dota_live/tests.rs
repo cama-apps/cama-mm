@@ -3,6 +3,9 @@ use std::path::PathBuf;
 
 use axum::http::HeaderValue;
 use cama_domain::dota_lobby::STEAM_INDIVIDUAL_BASE;
+use cama_domain::live_announcements::{
+    AnnouncementMemory, LiveAnnouncementFrame, announcement_message_with_memory,
+};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -122,7 +125,7 @@ async fn upstream_cooldown_covers_fallbacks_and_feed_clones_then_resumes() {
             }
         });
         feed.poll_once().await;
-        assert!(feed.upstream_retry_at.load(Ordering::Relaxed) > now_unix());
+        assert!(feed.upstream_retry_at.load(Ordering::Relaxed) > unix_now());
         let clone = feed.as_ref().clone();
         assert_eq!(
             clone.fetch_json("league-fallback", &[]).await,
@@ -181,7 +184,7 @@ async fn network_failure_keeps_the_old_retry_spacing_instead_of_five_second_retr
             // Both realtime and league connections fail without a response.
         }
     });
-    let before = now_unix();
+    let before = unix_now();
     feed.poll_once().await;
     server.await.unwrap();
     assert!(feed.upstream_retry_at.load(Ordering::Relaxed) >= before + 15);
@@ -368,7 +371,6 @@ async fn private_publish_can_observe_start_before_close_and_repeated_publish_pre
 
     feed.finish_match(7, 8).await;
     assert!(feed.snapshot(7, 8).expect("retained sample").stale);
-    assert!(feed.summary(7, 8).await.expect("summary").contains("stale"));
 }
 
 #[tokio::test]
@@ -1137,27 +1139,35 @@ fn captured_league_tower_flags_produce_losses_without_invented_locations() {
             .unwrap()
             .announcement_frame
             .unwrap();
-    let lines = cama_domain::live_announcements::announcements(Some(&before), &after);
-    assert_eq!(lines, ["Dire's top tier 2 tower goes down."]);
+    let announced = |after: &LiveAnnouncementFrame| {
+        announcement_message_with_memory(
+            Some(&before),
+            after,
+            None,
+            &mut AnnouncementMemory::default(),
+        )
+    };
+    assert!(
+        announced(&after)
+            .expect("the tower fell")
+            .contains("Dire's top tier 2 tower goes down.")
+    );
     for invalid in [json!(null), json!(-1), json!(2048), json!(1.5)] {
         let absent =
             normalize_live_league_games(&payload(1578.5, invalid, json!(63)), 7, 8, 123, 515)
                 .unwrap()
                 .announcement_frame
                 .unwrap();
-        assert!(cama_domain::live_announcements::announcements(Some(&before), &absent).is_empty());
+        assert_eq!(announced(&absent), None);
     }
     let multiple =
         normalize_live_league_games(&payload(1578.5, json!(1956), json!(62)), 7, 8, 123, 515)
             .unwrap()
             .announcement_frame
             .unwrap();
-    assert_eq!(
-        cama_domain::live_announcements::announcements(Some(&before), &multiple),
-        [
-            "Dire's top tier 2 tower, mid tier 2 tower and top melee barracks go down. High ground is taking a beating."
-        ]
-    );
+    assert!(announced(&multiple).expect("three buildings fell").contains(
+        "Dire's top tier 2 tower, mid tier 2 tower and top melee barracks go down. High ground is taking a beating."
+    ));
 }
 
 fn positioned_roster_payload() -> Value {
@@ -1546,12 +1556,12 @@ async fn valve_start_validates_roster_and_stays_private_and_monotonic() {
         json!([{"account_id":1},{"account_id":1}]),
     ] {
         let game = json!({"match_id":123,"game_time":90,"players":players});
-        let snapshot = normalize_realtime_stats(&game, 7, 8, 123, now_unix()).unwrap();
+        let snapshot = normalize_realtime_stats(&game, 7, 8, 123, unix_now()).unwrap();
         feed.observe_valve_start(&target, &game, &snapshot);
         assert!(!feed.gameplay_started(7, 8, 123));
     }
     let game = json!({"match_id":123,"game_time":90,"players":[{"account_id":1}]});
-    let snapshot = normalize_realtime_stats(&game, 7, 8, 123, now_unix()).unwrap();
+    let snapshot = normalize_realtime_stats(&game, 7, 8, 123, unix_now()).unwrap();
     feed.observe_valve_start(&target, &game, &snapshot);
     feed.store_snapshot(target.key(), snapshot.clone());
     assert!(feed.gameplay_started(7, 8, 123));

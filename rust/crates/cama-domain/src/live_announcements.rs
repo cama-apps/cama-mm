@@ -678,15 +678,6 @@ fn lines_with_memory(
     lines
 }
 
-/// Stateless compatibility helper; long-running delivery uses persisted memory.
-#[must_use]
-pub fn announcements(
-    previous: Option<&LiveAnnouncementFrame>,
-    current: &LiveAnnouncementFrame,
-) -> Vec<String> {
-    lines_with_memory(previous, current, &mut AnnouncementMemory::default())
-}
-
 /// Casual, deterministic commentary from measured changes. No LLM, invented
 /// fight grouping or guessed net worth. The caller persists memory with outbox.
 #[must_use]
@@ -736,6 +727,14 @@ pub fn announcement_message_with_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One frame transition with no remembered announcements.
+    fn announcements(
+        previous: Option<&LiveAnnouncementFrame>,
+        current: &LiveAnnouncementFrame,
+    ) -> Vec<String> {
+        lines_with_memory(previous, current, &mut AnnouncementMemory::default())
+    }
 
     fn frame(time: i64) -> LiveAnnouncementFrame {
         LiveAnnouncementFrame {

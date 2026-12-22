@@ -35,7 +35,7 @@ use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use crate::admin_provider::{AdminCommandSyncResult, AdminDiscordControl, AdminDiscordHealth};
-use crate::dig_bonus_runtime::{DigBonusDiscordPort, DigBonusSendFailure};
+use crate::dig_bonus_runtime::DigBonusDiscordPort;
 use crate::dig_provider::{
     DigChannelSnapshot, DigDiscordPort, DigPublicHistory, DigPublicHistoryMessage,
     DigPublicSendFailure, DigPublicSendFailureKind,
@@ -70,11 +70,11 @@ use crate::raw_reactions::{
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionAllowedMentions,
-    InteractionAttachment, InteractionAttachmentPolicy, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionInitialResponseState,
-    InteractionMessageDelivery, InteractionMessageReceipt, InteractionModal, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionResponseError,
-    InteractionTextInputStyle, InteractionValue, Registry,
+    InteractionAttachment, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionInitialResponseState, InteractionMessageDelivery,
+    InteractionMessageReceipt, InteractionModal, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, InteractionResponseError, InteractionTextInputStyle,
+    InteractionValue, Registry,
 };
 use crate::shop_provider::ShopDiscordPort;
 use crate::survey_provider::{
@@ -186,11 +186,6 @@ struct SerenityContext {
 }
 
 impl SerenityDiscordTransport {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[must_use]
     pub fn with_gamba_channel_id(gamba_channel_id: Option<i64>) -> Self {
         Self {
@@ -313,12 +308,6 @@ impl AdminDiscordControl for SerenityDiscordTransport {
     async fn sync_commands(&self) -> Result<AdminCommandSyncResult, String> {
         let context = self.context()?;
         let registry = self.admin_registry()?;
-        if !registry.global_command_sync_enabled() {
-            return Err(
-                "global command synchronization is disabled until the complete Rust tree is wired"
-                    .to_owned(),
-            );
-        }
         if registry.commands().len() == 0 {
             return Err("refusing to replace Discord commands with an empty tree".to_owned());
         }
@@ -400,30 +389,6 @@ impl ShopDiscordPort for SerenityDiscordTransport {
             }
             Err(error) => Err(error.to_string()),
         }
-    }
-
-    async fn shop_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String> {
-        let context = self.context()?;
-        let channel_id = u64::try_from(channel_id)
-            .map(ChannelId::new)
-            .map_err(|_| "shop channel id is negative".to_owned())?;
-        let message = channel_id
-            .send_message(&context.http, channel_response(response))
-            .await
-            .map_err(|error| error.to_string())?;
-        let http = Arc::clone(&context.http);
-        tokio::spawn(async move {
-            tokio::time::sleep(delete_after).await;
-            if let Err(error) = channel_id.delete_message(&http, message.id).await {
-                warn!(%error, "failed to delete temporary shop message");
-            }
-        });
-        Ok(())
     }
 }
 
@@ -634,15 +599,6 @@ impl DigDiscordPort for SerenityDiscordTransport {
             messages,
         })
     }
-
-    async fn dig_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        delete_after: Duration,
-    ) -> Result<(), String> {
-        ShopDiscordPort::shop_send_temporary(self, channel_id, response, delete_after).await
-    }
 }
 
 #[async_trait]
@@ -673,16 +629,12 @@ impl DigBonusDiscordPort for SerenityDiscordTransport {
         &self,
         responder: Arc<dyn InteractionResponder>,
         response: InteractionResponse,
-    ) -> Result<InteractionMessageReceipt, DigBonusSendFailure> {
+    ) -> Result<InteractionMessageReceipt, String> {
         responder
             .followup_with_receipt(response)
             .await
-            .map_err(|error| DigBonusSendFailure::Ambiguous(error.to_string()))?
-            .ok_or_else(|| {
-                DigBonusSendFailure::Ambiguous(
-                    "Dig bonus follow-up did not return a message receipt".to_owned(),
-                )
-            })
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Dig bonus follow-up did not return a message receipt".to_owned())
     }
 
     async fn edit_bonus_message(
@@ -1156,10 +1108,9 @@ impl GlobalCommandSyncOutcome {
 }
 
 impl SerenityHandler {
-    /// Apply the complete composed command tree only after the cutover gate
-    /// has been enabled.  Keeping the HTTP operation and its lifecycle result
-    /// together prevents a failed Discord REST request from being reported as
-    /// a synchronized command tree.
+    /// Replace Discord's global commands with the registered ones. Keeping the
+    /// request and its lifecycle result together prevents a failed one from
+    /// being reported as a synchronized command tree.
     async fn synchronize_global_commands(&self, http: &Http) -> GlobalCommandSyncOutcome {
         let commands = self
             .registry
@@ -1167,13 +1118,7 @@ impl SerenityHandler {
             .map(create_command)
             .collect::<Vec<_>>();
         let command_count = commands.len();
-        let (synchronized, error) = if !self.registry.global_command_sync_enabled() {
-            info!(
-                command_count,
-                "global command synchronization disabled until the complete command tree is wired"
-            );
-            (false, None)
-        } else if commands.is_empty() {
+        let (synchronized, error) = if commands.is_empty() {
             error!(
                 "no Rust command providers registered; preserving Discord's existing global command tree"
             );
@@ -1933,7 +1878,6 @@ fn create_option(spec: &CommandOptionSpec) -> CreateCommandOption {
             CommandOptionChoice::Integer { name, value } => {
                 option.add_int_choice(name, i32::try_from(*value).unwrap_or_default())
             }
-            CommandOptionChoice::Number { name, value } => option.add_number_choice(name, *value),
         };
     }
     if let Some(value) = spec.min_integer.and_then(|value| u64::try_from(value).ok()) {
@@ -1966,11 +1910,8 @@ const fn option_kind(kind: CommandOptionKind) -> CommandOptionType {
         CommandOptionKind::Integer => CommandOptionType::Integer,
         CommandOptionKind::Boolean => CommandOptionType::Boolean,
         CommandOptionKind::User => CommandOptionType::User,
-        CommandOptionKind::Channel => CommandOptionType::Channel,
         CommandOptionKind::Role => CommandOptionType::Role,
-        CommandOptionKind::Mentionable => CommandOptionType::Mentionable,
         CommandOptionKind::Number => CommandOptionType::Number,
-        CommandOptionKind::Attachment => CommandOptionType::Attachment,
     }
 }
 
@@ -2205,9 +2146,6 @@ impl InteractionResponder for CommandResponder {
                 }
                 CommandOptionChoice::Integer { name, value } => {
                     response.add_int_choice(name, value)
-                }
-                CommandOptionChoice::Number { name, value } => {
-                    response.add_number_choice(name, value)
                 }
             },
         );
@@ -3029,8 +2967,7 @@ fn edit_receipt_channel_message(response: InteractionResponse) -> EditMessage {
 }
 
 fn is_component_only_edit(response: &InteractionResponse) -> bool {
-    response.attachment_policy != InteractionAttachmentPolicy::Clear
-        && response.content.is_empty()
+    response.content.is_empty()
         && response.embeds.is_empty()
         && response.attachments.is_empty()
         && !response.components.is_empty()
@@ -3147,13 +3084,11 @@ fn serenity_allowed_mentions(policy: &InteractionAllowedMentions) -> Option<Crea
 }
 
 fn include_response_attachments(response: &InteractionResponse) -> bool {
-    !response.attachments.is_empty()
-        || response.attachment_policy != InteractionAttachmentPolicy::Preserve
+    !response.attachments.is_empty() || !response.keep_attachments
 }
 
 fn preserve_empty_attachments(response: &InteractionResponse) -> bool {
-    response.attachments.is_empty()
-        && response.attachment_policy == InteractionAttachmentPolicy::Preserve
+    response.attachments.is_empty() && response.keep_attachments
 }
 
 fn serenity_embed(embed: &InteractionEmbed) -> CreateEmbed {
@@ -4799,14 +4734,6 @@ impl DiscordTransport for SerenityDiscordTransport {
         Ok(())
     }
 
-    async fn add_thread_member(&self, thread_id: u64, member_id: u64) -> Result<(), String> {
-        let context = self.context()?;
-        ChannelId::new(thread_id)
-            .add_thread_member(context.http.as_ref(), UserId::new(member_id))
-            .await
-            .map_err(|error| error.to_string())
-    }
-
     async fn mafia_channel_available(
         &self,
         guild_id: u64,
@@ -5002,26 +4929,6 @@ impl DiscordTransport for SerenityDiscordTransport {
         ChannelId::new(channel_id)
             .unpin(&context.http, MessageId::new(message_id))
             .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn pinned_messages(
-        &self,
-        channel_id: u64,
-    ) -> Result<Vec<crate::discord_transport::DiscordPinnedMessage>, String> {
-        let context = self.context()?;
-        ChannelId::new(channel_id)
-            .pins(&context.http)
-            .await
-            .map(|messages| {
-                messages
-                    .into_iter()
-                    .map(|message| crate::discord_transport::DiscordPinnedMessage {
-                        message_id: message.id.get(),
-                        author_id: message.author.id.get(),
-                    })
-                    .collect()
-            })
             .map_err(|error| error.to_string())
     }
 

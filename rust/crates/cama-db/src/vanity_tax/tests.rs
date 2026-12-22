@@ -26,13 +26,13 @@ fn repository() -> (NamedTempFile, VanityTaxRepository) {
 fn fixture_get_is_guild_scoped_and_ordered() {
     let (_database, repository) = repository();
     repository
-        .set_vanity_tax_enforcement_at(Some(7), 20, true, 1, 100)
+        .set_vanity_tax_enforcement(Some(7), 20, true, 1, 100)
         .expect("set first enforcement");
     repository
-        .set_vanity_tax_enforcement_at(Some(7), -5, true, 1, 101)
+        .set_vanity_tax_enforcement(Some(7), -5, true, 1, 101)
         .expect("set signed enforcement");
     repository
-        .set_vanity_tax_enforcement_at(Some(8), 99, true, 1, 102)
+        .set_vanity_tax_enforcement(Some(8), 99, true, 1, 102)
         .expect("set other-guild enforcement");
 
     assert_eq!(
@@ -47,10 +47,10 @@ fn fixture_get_is_guild_scoped_and_ordered() {
 fn fixture_upsert_updates_actor_and_timestamp() {
     let (database, repository) = repository();
     repository
-        .set_vanity_tax_enforcement_at(Some(7), 20, true, 1, 100)
+        .set_vanity_tax_enforcement(Some(7), 20, true, 1, 100)
         .expect("insert enforcement");
     repository
-        .set_vanity_tax_enforcement_at(Some(7), 20, true, 2, 200)
+        .set_vanity_tax_enforcement(Some(7), 20, true, 2, 200)
         .expect("update enforcement");
 
     let connection = Connection::open(database.path()).expect("inspect fixture");
@@ -69,14 +69,14 @@ fn fixture_upsert_updates_actor_and_timestamp() {
 fn fixture_clear_returns_authoritative_set() {
     let (_database, repository) = repository();
     repository
-        .set_vanity_tax_enforcement_at(None, 20, true, 1, 100)
+        .set_vanity_tax_enforcement(None, 20, true, 1, 100)
         .expect("insert first enforcement");
     repository
-        .set_vanity_tax_enforcement_at(None, 30, true, 1, 100)
+        .set_vanity_tax_enforcement(None, 30, true, 1, 100)
         .expect("insert second enforcement");
 
     let current = repository
-        .set_vanity_tax_enforcement_at(None, 20, false, 2, 200)
+        .set_vanity_tax_enforcement(None, 20, false, 2, 200)
         .expect("clear enforcement");
     assert_eq!(current, BTreeSet::from([30]));
 }

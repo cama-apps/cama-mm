@@ -79,18 +79,6 @@ const UNRESOLVED_FALLBACKS: [&str; 2] = [
     "🗡️ The rolls show an unfinished trial; even the wards have expired waiting.",
 ];
 
-pub const ALL_FLAVOR_EVENTS: [FlavorEvent; 9] = [
-    FlavorEvent::Issued,
-    FlavorEvent::Reminder,
-    FlavorEvent::AcceptedCombat,
-    FlavorEvent::AcceptedFive,
-    FlavorEvent::Declined,
-    FlavorEvent::Expired,
-    FlavorEvent::Resolved,
-    FlavorEvent::Voided,
-    FlavorEvent::Unresolved,
-];
-
 pub fn fallbacks(event: FlavorEvent) -> &'static [&'static str; 2] {
     match event {
         FlavorEvent::Issued => &ISSUED_FALLBACKS,
@@ -173,15 +161,6 @@ pub trait DuelFlavorChoicePort {
     fn choose_index(&mut self, option_count: usize) -> usize;
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FirstDuelFlavorChoice;
-
-impl DuelFlavorChoicePort for FirstDuelFlavorChoice {
-    fn choose_index(&mut self, _option_count: usize) -> usize {
-        0
-    }
-}
-
 pub struct DuelFlavorService<L, C, S> {
     llm: Option<L>,
     config: Option<C>,
@@ -200,14 +179,6 @@ where
             config,
             selector,
         }
-    }
-
-    pub fn llm(&self) -> Option<&L> {
-        self.llm.as_ref()
-    }
-
-    pub fn config(&self) -> Option<&C> {
-        self.config.as_ref()
     }
 
     pub fn generate(
@@ -467,6 +438,26 @@ fn token_contains_network_address(token: &str) -> bool {
 mod tests {
     use super::*;
 
+    const ALL_FLAVOR_EVENTS: [FlavorEvent; 9] = [
+        FlavorEvent::Issued,
+        FlavorEvent::Reminder,
+        FlavorEvent::AcceptedCombat,
+        FlavorEvent::AcceptedFive,
+        FlavorEvent::Declined,
+        FlavorEvent::Expired,
+        FlavorEvent::Resolved,
+        FlavorEvent::Voided,
+        FlavorEvent::Unresolved,
+    ];
+
+    struct FirstDuelFlavorChoice;
+
+    impl DuelFlavorChoicePort for FirstDuelFlavorChoice {
+        fn choose_index(&mut self, _option_count: usize) -> usize {
+            0
+        }
+    }
+
     #[derive(Clone, Debug)]
     struct RecordingLlm {
         result: Result<Option<String>, DuelFlavorPortError>,
@@ -562,7 +553,7 @@ mod tests {
         assert!(!result.contains('\n'));
         assert!(result.chars().count() <= 300);
 
-        let requests = &service.llm().expect("LLM configured").requests;
+        let requests = &service.llm.as_ref().expect("LLM configured").requests;
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert!(!request.system_prompt.contains("Game of Thrones"));
@@ -577,7 +568,10 @@ mod tests {
         );
         assert!(request.system_prompt.ends_with(PROMPT_CONSTRAINTS));
         assert_eq!(request.feature, "duel.issued");
-        assert_eq!(service.config().expect("config present").guild_ids, [42]);
+        assert_eq!(
+            service.config.as_ref().expect("config present").guild_ids,
+            [42]
+        );
     }
 
     #[test]
@@ -637,8 +631,18 @@ mod tests {
         let result = service.generate(FlavorEvent::Declined, 42, &[]);
 
         assert_eq!(result, fallbacks(FlavorEvent::Declined)[0]);
-        assert!(service.llm().expect("LLM configured").requests.is_empty());
-        assert_eq!(service.config().expect("config present").guild_ids, [42]);
+        assert!(
+            service
+                .llm
+                .as_ref()
+                .expect("LLM configured")
+                .requests
+                .is_empty()
+        );
+        assert_eq!(
+            service.config.as_ref().expect("config present").guild_ids,
+            [42]
+        );
     }
 
     #[test]
@@ -670,7 +674,10 @@ mod tests {
         let result = service.generate(FlavorEvent::Resolved, 42, &[]);
 
         assert_eq!(result, fallbacks(FlavorEvent::Resolved)[0]);
-        assert_eq!(service.llm().expect("LLM configured").requests.len(), 1);
+        assert_eq!(
+            service.llm.as_ref().expect("LLM configured").requests.len(),
+            1
+        );
     }
 
     #[test]
@@ -685,7 +692,7 @@ mod tests {
         );
 
         assert_eq!(result, "The lists are opened.");
-        let prompt = &service.llm().expect("LLM configured").requests[0].prompt;
+        let prompt = &service.llm.as_ref().expect("LLM configured").requests[0].prompt;
         assert!(
             !prompt.chars().any(|character| {
                 matches!(character, '<' | '>' | '@' | '`' | '\n' | '\r' | '\t')

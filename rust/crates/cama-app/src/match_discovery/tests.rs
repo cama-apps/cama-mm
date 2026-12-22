@@ -329,7 +329,7 @@ impl OpenDotaDiscoveryPort for FakeOpenDota {
             .get_mut(&match_id)
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| {
-                Ok(Some(OpenDotaMatchDetails::roster(
+                Ok(Some(roster(
                     match_id,
                     (1..=10).map(|id| SteamId(id + 1_000)),
                 )))
@@ -483,6 +483,35 @@ fn shared_batch() -> (
     (service, matches, players, api, enrichment, clock)
 }
 
+/// A Radiant win with these accounts in slot order.
+pub(crate) fn roster(
+    match_id: ValveMatchId,
+    account_ids: impl IntoIterator<Item = SteamId>,
+) -> OpenDotaMatchDetails {
+    OpenDotaMatchDetails {
+        match_id,
+        duration_seconds: 0,
+        radiant_win: true,
+        radiant_score: 0,
+        dire_score: 0,
+        game_mode: 0,
+        radiant_captain: None,
+        dire_captain: None,
+        comeback: None,
+        throw_amount: None,
+        raw_payload: None,
+        players: (0_u16..5)
+            .chain(128..133)
+            .zip(account_ids)
+            .map(|(player_slot, account_id)| OpenDotaPlayer {
+                account_id: Some(account_id),
+                player_slot: Some(player_slot),
+                ..OpenDotaPlayer::default()
+            })
+            .collect(),
+    }
+}
+
 #[test]
 fn test_discover_match_high_confidence() {
     let (service, _, _, api, _, _) = setup_single();
@@ -502,7 +531,7 @@ fn test_discovery_stops_after_anchor_when_details_validate_roster() {
     api.set_default_history(Ok(Some(history(99_999, MATCH_TIME))));
     api.set_details(
         ValveMatchId(99_999),
-        vec![Ok(Some(OpenDotaMatchDetails::roster(
+        vec![Ok(Some(roster(
             ValveMatchId(99_999),
             (1..=10).map(|id| SteamId(id + 1_000)),
         )))],
@@ -520,8 +549,7 @@ fn test_discovery_stops_after_anchor_when_details_validate_roster() {
 fn test_discovery_reuses_validated_details_during_enrichment() {
     let (service, _, _, api, enrichment, _) = setup_single();
     api.set_default_history(Ok(Some(history(99_999, MATCH_TIME))));
-    let details =
-        OpenDotaMatchDetails::roster(ValveMatchId(99_999), (1..=10).map(|id| SteamId(id + 1_000)));
+    let details = roster(ValveMatchId(99_999), (1..=10).map(|id| SteamId(id + 1_000)));
     api.set_details(ValveMatchId(99_999), vec![Ok(Some(details.clone()))]);
 
     let result = service.discover_match(InternalMatchId(1), Some(GUILD), false);
@@ -548,12 +576,10 @@ fn test_validated_candidate_not_replaced_by_unvalidated_naive_count() {
             start_time: MATCH_TIME - 1_800,
         },
     ])));
-    let mut wrong_winner =
-        OpenDotaMatchDetails::roster(ValveMatchId(99_999), (1..=10).map(|id| SteamId(id + 1_000)));
+    let mut wrong_winner = roster(ValveMatchId(99_999), (1..=10).map(|id| SteamId(id + 1_000)));
     wrong_winner.radiant_win = false;
     api.set_details(ValveMatchId(99_999), vec![Ok(Some(wrong_winner))]);
-    let mut correct =
-        OpenDotaMatchDetails::roster(ValveMatchId(88_888), (1..=10).map(|id| SteamId(id + 1_000)));
+    let mut correct = roster(ValveMatchId(88_888), (1..=10).map(|id| SteamId(id + 1_000)));
     correct.duration_seconds = 1_800;
     api.set_details(ValveMatchId(88_888), vec![Ok(Some(correct))]);
 
@@ -575,7 +601,7 @@ fn test_discover_match_low_confidence_skipped() {
     }
     api.set_details(
         ValveMatchId(99_999),
-        vec![Ok(Some(OpenDotaMatchDetails::roster(
+        vec![Ok(Some(roster(
             ValveMatchId(99_999),
             (1..=5).map(|id| SteamId(id + 1_000)),
         )))],
@@ -602,7 +628,7 @@ fn discovery_rejects_nine_of_ten_players() {
     api.set_default_history(Ok(Some(history(99_999, MATCH_TIME))));
     api.set_details(
         ValveMatchId(99_999),
-        vec![Ok(Some(OpenDotaMatchDetails::roster(
+        vec![Ok(Some(roster(
             ValveMatchId(99_999),
             (1..=9).map(|id| SteamId(id + 1_000)),
         )))],
@@ -1024,10 +1050,15 @@ fn enrichment_details(players: Vec<OpenDotaPlayer>) -> OpenDotaMatchDetails {
 }
 
 fn service_request() -> EnrichMatchRequest {
-    let mut request =
-        EnrichMatchRequest::manual(InternalMatchId(1), ValveMatchId(8_181_518_332), Some(GUILD));
-    request.skip_validation = true;
-    request
+    EnrichMatchRequest {
+        internal_match_id: InternalMatchId(1),
+        valve_match_id: ValveMatchId(8_181_518_332),
+        guild_id: Some(GUILD),
+        source: EnrichmentSource::Manual,
+        confidence: None,
+        skip_validation: true,
+        opendota_match_data: None,
+    }
 }
 
 fn one_player_enrichment_fixture() -> (
@@ -1982,11 +2013,11 @@ fn stronger_completed_runs_are_isolated_by_signed_guild() {
     api.set_details(
         ValveMatchId(-99_999),
         vec![
-            Ok(Some(OpenDotaMatchDetails::roster(
+            Ok(Some(roster(
                 ValveMatchId(-99_999),
                 (1..=10).map(|id| SteamId(id + 1_000)),
             ))),
-            Ok(Some(OpenDotaMatchDetails::roster(
+            Ok(Some(roster(
                 ValveMatchId(-99_999),
                 (1..=10).map(|id| SteamId(id + 2_000)),
             ))),
@@ -2031,8 +2062,7 @@ fn stronger_parse_time_rejects_non_finite_unix_values() {
 
 #[test]
 fn stronger_roster_count_deduplicates_multiple_accounts_per_player() {
-    let details =
-        OpenDotaMatchDetails::roster(ValveMatchId(1), [SteamId(10), SteamId(11), SteamId(20)]);
+    let details = roster(ValveMatchId(1), [SteamId(10), SteamId(11), SteamId(20)]);
     let participants = vec![
         InternalParticipant {
             discord_id: UserId(1),

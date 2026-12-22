@@ -46,16 +46,6 @@ impl BetSide {
         }
     }
 
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Radiant => "radiant",
-            Self::Dire => "dire",
-            Self::TeamOne => "team one",
-            Self::TeamTwo => "team two",
-        }
-    }
-
     const fn won(self, winning_team: i64) -> bool {
         matches!(
             (self, winning_team),
@@ -138,17 +128,6 @@ pub struct DoubleOrNothingSpin {
     pub spin_time: i64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DoubleOrNothingWrite {
-    pub discord_id: i64,
-    pub guild_id: Option<i64>,
-    pub cost: i64,
-    pub balance_before: i64,
-    pub balance_after: i64,
-    pub won: bool,
-    pub spin_time: i64,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PnlEvent {
     pub amount: i64,
@@ -196,13 +175,6 @@ pub struct DegenScoreBreakdown {
     pub loss_chase_score: i64,
     pub negative_loan_bonus: i64,
     pub flavor_texts: Vec<String>,
-}
-
-impl DegenScoreBreakdown {
-    #[must_use]
-    pub fn zero() -> Self {
-        compute_degen_score(&DegenScoreInputs::default())
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -502,40 +474,6 @@ impl GamblingStatsRepository {
                 Some((discord_id, if first { count } else { -count }))
             })
             .collect())
-    }
-
-    /// Test fixture: record one Double or Nothing spin.
-    #[cfg(test)]
-    pub(crate) fn log_double_or_nothing_atomic(
-        &self,
-        write: DoubleOrNothingWrite,
-    ) -> Result<i64, GamblingStatsError> {
-        let guild_id = Self::normalize_guild_id(write.guild_id);
-        let mut connection = self.connection()?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO double_or_nothing_spins
-                 (guild_id, discord_id, cost, balance_before, balance_after, won, spin_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                guild_id,
-                write.discord_id,
-                write.cost,
-                write.balance_before,
-                write.balance_after,
-                i64::from(write.won),
-                write.spin_time,
-            ],
-        )?;
-        let spin_id = transaction.last_insert_rowid();
-        transaction.execute(
-            "UPDATE players SET last_double_or_nothing = ?1
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![write.spin_time, write.discord_id, guild_id],
-        )?;
-        transaction.commit()?;
-        Ok(spin_id)
     }
 }
 

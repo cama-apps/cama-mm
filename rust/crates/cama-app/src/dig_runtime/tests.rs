@@ -2,9 +2,6 @@ use crate::test_support::{FastTestDatabase, fast_migrated_database};
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
 use cama_db::dig_carry_wager::CARRY_BOUNDARIES;
-use cama_db::dig_event_runtime::{
-    DigEventActorKey, DigEventQuestMutation, DigEventRuntimeRepository,
-};
 use cama_db::economy_event_repository::{
     EconomyEventRepository, EventDirection, EventDraft, EventEffects,
 };
@@ -23,18 +20,34 @@ use crate::economy_event_service::EconomyEventConfig;
 use super::{
     DigAdminMutationOutcome, DigRuntimeBloodPactSnapshot, DigRuntimeCommit, DigRuntimeConfig,
     DigRuntimeDeliveryContext, DigRuntimeDeliveryDraft, DigRuntimeDeliveryPart,
-    DigRuntimeLowPriorityTaxPort, DigRuntimeMarkDelivered, DigRuntimePendingDeliveryQuery,
-    DigRuntimeRebindDeliveryChannel, DigRuntimeRequest, DigRuntimeRetireDelivery,
-    DigRuntimeService, DigRuntimeSettleBloodPact, DigRuntimeSnapshot, DigRuntimeStore,
-    DigRuntimeStoreError, DigRuntimeVersion, InMemoryDigRuntimeStore, SqliteDigRuntimeStore,
-    proportional_mana_yield_tax, scale_dig_minigame_jc,
+    DigRuntimeMarkDelivered, DigRuntimePendingDeliveryQuery, DigRuntimeRebindDeliveryChannel,
+    DigRuntimeRequest, DigRuntimeRetireDelivery, DigRuntimeService, DigRuntimeSettleBloodPact,
+    DigRuntimeStoreError, DigRuntimeVersion, SqliteDigRuntimeStore, proportional_mana_yield_tax,
+    scale_dig_minigame_jc,
 };
-use crate::vanity_tax_service::{VanityMember, VanityTaxService};
+use crate::profit_tax::ProfitTax;
+use crate::vanity_tax_service::VanityTaxService;
 use cama_domain::game_date::game_date_for_timestamp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 const PET_DAY: i64 = DIG_WORK_UNITS_PER_BLOCK;
+
+impl DigRuntimeService {
+    /// Dig as a button press would, and return only the outcome.
+    pub(crate) fn dig_outcome(
+        &self,
+        request: DigRuntimeRequest,
+    ) -> Result<super::DigRuntimeOutcome, DigRuntimeStoreError> {
+        // Every dig is its own interaction.
+        let interaction_id = u64::try_from(request.now).unwrap_or_default();
+        self.dig_with_delivery(
+            request,
+            DigRuntimeDeliveryContext::new(interaction_id, 11, "Test Miner", None),
+        )
+        .map(|execution| execution.outcome)
+    }
+}
 
 fn seed_runtime_pet(connection: &Connection, now: i64, work_units: i64) -> i64 {
     connection
@@ -50,229 +63,19 @@ fn seed_runtime_pet(connection: &Connection, now: i64, work_units: i64) -> i64 {
     connection.last_insert_rowid()
 }
 
-fn live_event_fixture() -> (FastTestDatabase, SqliteDigRuntimeStore, DigRuntimeSnapshot) {
-    let database = fast_migrated_database();
-    PlayerRepository::new(database.path())
-        .add(&NewPlayer::new(8_701, "live-event-picker", Some(8_702)))
-        .expect("seed event picker player");
-    let connection = Connection::open(database.path()).expect("open event picker database");
-    connection
-        .execute(
-            "INSERT INTO tunnels (
-                     discord_id, guild_id, depth, max_depth, luminosity,
-                     total_digs, last_dig_at, prestige_level,
-                     prestige_perks, boss_progress, streak_days
-                 ) VALUES (?1, ?2, 25, 25, 100, 1, ?3, 0, '[]', '{}', 4)",
-            params![8_701_i64, 8_702_i64, 1_699_996_400_i64],
-        )
-        .expect("seed event picker tunnel");
-    drop(connection);
-    let store = SqliteDigRuntimeStore::new(database.path());
-    let snapshot = store.snapshot(8_701, 8_702).expect("event picker snapshot");
-    (database, store, snapshot)
-}
-
-fn set_live_picker_quest(database: &FastTestDatabase, step: i64) {
-    DigEventRuntimeRepository::new(database.path())
-        .apply_quest_mutation(
-            DigEventActorKey {
-                discord_id: 8_701,
-                guild_id: Some(8_702),
-            },
-            DigEventQuestMutation::SetActive {
-                quest_id: "agh_lost_trial",
-                next_step: step,
-            },
-            1_700_000_000,
-        )
-        .expect("set live picker quest");
-}
-
-fn canonical_seed_for(
-    snapshot: &DigRuntimeSnapshot,
-    quest: &cama_db::dig_event_runtime::DigEventQuestSnapshot,
-    in_boss: bool,
-    target: &str,
-) -> u64 {
-    let service = crate::dig_event_runtime::DigEventRuntimeService::sqlite("");
-    let tunnel = snapshot.tunnel.as_ref().expect("live tunnel");
-    let actor = cama_db::dig_event_runtime::DigEventActorSnapshot {
-        key: DigEventActorKey {
-            discord_id: tunnel.discord_id,
-            guild_id: Some(tunnel.guild_id),
-        },
-        depth: tunnel.depth,
-        luminosity: tunnel.luminosity,
-        stat_survival: tunnel.stat_survival,
-        prestige_level: tunnel.prestige_level,
-        prestige_perks_json: tunnel.prestige_perks.clone(),
-        boss_progress_json: tunnel.boss_progress.clone(),
-        streak_days: tunnel.streak_days,
-        temp_buff_json: tunnel.temp_buffs.clone(),
-        temp_curse_json: tunnel.temp_curses.clone(),
-        balance: snapshot.balance,
-        inventory_count: snapshot.inventory.len(),
-        owned_gear: snapshot
-            .gear
-            .iter()
-            .filter_map(|piece| piece.item_id.clone())
-            .collect(),
-        equipped_gear: snapshot
-            .gear
-            .iter()
-            .filter(|piece| piece.equipped && piece.durability > 0)
-            .filter_map(|piece| piece.item_id.clone())
-            .collect(),
-        owned_artifacts: snapshot
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.artifact_id.clone())
-            .collect(),
-        equipped_relics: snapshot
-            .artifacts
-            .iter()
-            .filter(|artifact| artifact.is_relic && artifact.equipped)
-            .map(|artifact| artifact.artifact_id.clone())
-            .collect(),
-    };
-    for seed in 0..10_000_u64 {
-        let mut entropy = SeededLootEntropy::new(seed);
-        if service
-            .roll_event_for_snapshot(&actor, quest, true, in_boss, &mut entropy)
-            .is_some_and(|event| event.event_id == target)
-        {
-            return seed;
-        }
-    }
-    panic!("no deterministic seed for canonical event {target}");
-}
-
-#[test]
-fn test_live_dig_roll_event_excludes_quest_events_without_player_context() {
-    let (_database, store, mut snapshot) = live_event_fixture();
-    snapshot.tunnel = None;
-    assert_eq!(
-        store
-            .canonical_event_id(&snapshot, 1_700_000_000, false, 0)
-            .expect("missing actor remains fail-soft"),
-        None
-    );
-}
-
-#[test]
-fn test_live_dig_roll_event_includes_quest_starter_when_eligible() {
-    let (database, store, snapshot) = live_event_fixture();
-    let quest = DigEventRuntimeRepository::new(database.path())
-        .quest_snapshot(
-            DigEventActorKey {
-                discord_id: 8_701,
-                guild_id: Some(8_702),
-            },
-            1_700_000_000,
-        )
-        .expect("default quest snapshot");
-    let seed = canonical_seed_for(&snapshot, &quest, false, "agh_s1");
-    assert_eq!(
-        store
-            .canonical_event_id(&snapshot, 1_700_000_000, false, seed)
-            .expect("live canonical picker"),
-        Some("agh_s1".to_owned())
-    );
-}
-
-#[test]
-fn test_live_dig_roll_event_excludes_quest_event_when_player_on_different_step() {
-    let (database, store, snapshot) = live_event_fixture();
-    set_live_picker_quest(&database, 3);
-    let quest = DigEventRuntimeRepository::new(database.path())
-        .quest_snapshot(
-            DigEventActorKey {
-                discord_id: 8_701,
-                guild_id: Some(8_702),
-            },
-            1_700_000_000,
-        )
-        .expect("active quest snapshot");
-    let seed = canonical_seed_for(&snapshot, &quest, false, "agh_s3");
-    assert_eq!(
-        store
-            .canonical_event_id(&snapshot, 1_700_000_000, false, seed)
-            .expect("live canonical picker"),
-        Some("agh_s3".to_owned())
-    );
-    for seed in 0..128_u64 {
-        assert_ne!(
-            store
-                .canonical_event_id(&snapshot, 1_700_000_000, false, seed)
-                .expect("live canonical picker"),
-            Some("agh_s1".to_owned())
-        );
-    }
-}
-
-#[test]
-fn test_live_dig_roll_event_excludes_quest_event_during_boss_combat() {
-    let (database, store, snapshot) = live_event_fixture();
-    let quest = DigEventRuntimeRepository::new(database.path())
-        .quest_snapshot(
-            DigEventActorKey {
-                discord_id: 8_701,
-                guild_id: Some(8_702),
-            },
-            1_700_000_000,
-        )
-        .expect("default quest snapshot");
-    let _ = quest;
-    for seed in 0..128_u64 {
-        let event_id = store
-            .canonical_event_id(&snapshot, 1_700_000_000, true, seed)
-            .expect("live canonical picker");
-        if let Some(event_id) = event_id {
-            assert!(!event_id.starts_with("agh_s"));
-        }
-    }
-}
-
-#[test]
-fn test_live_dig_roll_event_passes_tunnel_through_to_quest_filter() {
-    let (database, store, mut snapshot) = live_event_fixture();
-    let quest = DigEventRuntimeRepository::new(database.path())
-        .quest_snapshot(
-            DigEventActorKey {
-                discord_id: 8_701,
-                guild_id: Some(8_702),
-            },
-            1_700_000_000,
-        )
-        .expect("default quest snapshot");
-    let at_gate_seed = canonical_seed_for(&snapshot, &quest, false, "agh_s1");
-    snapshot.tunnel.as_mut().expect("live tunnel").depth = 24;
-    assert_ne!(
-        store
-            .canonical_event_id(&snapshot, 1_700_000_000, false, at_gate_seed)
-            .expect("live canonical picker"),
-        Some("agh_s1".to_owned())
-    );
-    snapshot.tunnel.as_mut().expect("live tunnel").depth = 25;
-    assert_eq!(
-        store
-            .canonical_event_id(&snapshot, 1_700_000_000, false, at_gate_seed)
-            .expect("live canonical picker"),
-        Some("agh_s1".to_owned())
-    );
-}
-
 #[test]
 fn first_dig_is_atomic_and_deterministic() {
     assert_eq!(
         super::DigRuntimeConfig::default().asset_root,
         std::path::PathBuf::from(super::DEFAULT_DIG_ASSET_ROOT)
     );
-    let snapshot = DigRuntimeSnapshot::fresh(7, 9, 100, 1_700_000_000);
-    let store = InMemoryDigRuntimeStore::new(snapshot);
-    let service = DigRuntimeService::new(store.clone());
+    let database = fast_migrated_database();
+    PlayerRepository::new(database.path())
+        .add(&NewPlayer::new(7, "first-dig", Some(9)))
+        .expect("seed player");
+    let service = DigRuntimeService::sqlite(database.path());
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 7,
             guild_id: 9,
             now: 1_700_000_000,
@@ -283,7 +86,7 @@ fn first_dig_is_atomic_and_deterministic() {
     assert!(outcome.success);
     assert!(outcome.first_dig);
     assert!((3..=7).contains(&outcome.advance));
-    let current = store.current().expect("snapshot remains available");
+    let current = service.snapshot(7, 9).expect("snapshot after the dig");
     assert_eq!(
         current.tunnel.as_ref().map(|tunnel| tunnel.total_digs),
         Some(1)
@@ -867,9 +670,9 @@ fn sqlite_delivery_outbox_invalid_detail_rolls_back_actor_and_action() {
         .add(&NewPlayer::new(7, "delivery-rollback", Some(9)))
         .expect("seed player");
     let store = SqliteDigRuntimeStore::new(database.path());
-    let service = DigRuntimeService::new(store.clone());
+    let service = DigRuntimeService::sqlite(database.path());
     let first = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 7,
             guild_id: 9,
             now: 1_700_000_000,
@@ -886,7 +689,10 @@ fn sqlite_delivery_outbox_invalid_detail_rolls_back_actor_and_action() {
     let request = DigRuntimeCommit {
         expected: DigRuntimeVersion::from(&before),
         next,
-        delivery_draft: None,
+        delivery: Some(DigRuntimeDeliveryDraft {
+            outcome: first,
+            context: DigRuntimeDeliveryContext::new(99, 11, "Delivery Rollback", None),
+        }),
         consumed_item_ids: Vec::new(),
         pet_work_claim: None,
         consume_overgrowth: false,
@@ -904,16 +710,7 @@ fn sqlite_delivery_outbox_invalid_detail_rolls_back_actor_and_action() {
         now: 1_700_000_001,
     };
     let error = store
-        .commit_with_delivery(
-            request,
-            DigRuntimeDeliveryDraft {
-                discord_id: 7,
-                guild_id: 9,
-                outcome: first,
-                context: DigRuntimeDeliveryContext::new(99, 11, "Delivery Rollback", None),
-                committed_at: 1_700_000_001,
-            },
-        )
+        .commit(request)
         .expect_err("invalid detail must abort the transaction");
     assert!(matches!(error, DigRuntimeStoreError::InvalidJson(_)));
     assert_eq!(
@@ -933,22 +730,28 @@ fn sqlite_delivery_outbox_invalid_detail_rolls_back_actor_and_action() {
 
 #[test]
 fn stale_snapshot_is_rejected_by_cas() {
-    let snapshot = DigRuntimeSnapshot::fresh(7, 9, 100, 1_700_000_000);
-    let store = InMemoryDigRuntimeStore::new(snapshot.clone());
-    let service = DigRuntimeService::new(store.clone());
-    service
-        .dig(DigRuntimeRequest {
+    let database = fast_migrated_database();
+    PlayerRepository::new(database.path())
+        .add(&NewPlayer::new(7, "stale-snapshot", Some(9)))
+        .expect("seed player");
+    let store = SqliteDigRuntimeStore::new(database.path());
+    let service = DigRuntimeService::sqlite(database.path());
+    let dig_at = |now| {
+        service.dig_outcome(DigRuntimeRequest {
             discord_id: 7,
             guild_id: 9,
-            now: 1_700_000_000,
+            now,
             paid: false,
             forced_event: false,
         })
-        .expect("first commit");
+    };
+    dig_at(1_700_000_000).expect("first commit");
+    let snapshot = store.snapshot(7, 9).expect("snapshot about to go stale");
+    dig_at(1_700_086_400).expect("second commit");
     let stale = super::DigRuntimeCommit {
         expected: super::DigRuntimeVersion::from(&snapshot),
         next: snapshot,
-        delivery_draft: None,
+        delivery: None,
         consumed_item_ids: Vec::new(),
         pet_work_claim: None,
         consume_overgrowth: false,
@@ -986,9 +789,9 @@ fn migrated_sqlite_store_commits_and_reloads_the_full_stage() {
     drop(connection);
 
     let store = SqliteDigRuntimeStore::new(database.path());
-    let service = DigRuntimeService::new(store.clone());
+    let service = DigRuntimeService::sqlite(database.path());
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: -9001,
             guild_id: 42,
             now: 1_700_000_000,
@@ -1049,7 +852,7 @@ fn paid_dig_debits_exactly_once_and_records_a_distinct_cost_ledger_entry() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: -9_006,
             guild_id: 42,
             now: 1_700_000_001,
@@ -1143,7 +946,7 @@ fn first_paid_dig_of_new_day_resets_stale_counter_before_incrementing() {
 
     let service = DigRuntimeService::sqlite(database.path());
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: -9_007,
             guild_id: 42,
             now: 1_700_000_001,
@@ -1170,7 +973,7 @@ fn first_paid_dig_of_new_day_resets_stale_counter_before_incrementing() {
     drop(connection);
 
     let next = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: -9_007,
             guild_id: 42,
             now: 1_700_000_002,
@@ -1212,7 +1015,7 @@ fn free_dig_commits_for_a_player_with_negative_balance() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: -9_007,
             guild_id: 42,
             now: 1_700_007_200,
@@ -1271,11 +1074,10 @@ fn sqlite_commit_preserves_distinct_trailing_tunnel_columns() {
             "INSERT INTO tunnels
                  (discord_id,guild_id,depth,max_depth,total_digs,last_dig_at,
                   pinnacle_last_engaged_at,retreat_cooldown_until,last_cheer_at,
-                  cavein_free_streak,relic_trim_notice)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                  cavein_free_streak)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 -9002_i64, 42_i64, 10_i64, 20_i64, 30_i64, 40_i64, 51_i64, 62_i64, 73_i64, 84_i64,
-                1_i64,
             ],
         )
         .expect("insert tunnel sentinels");
@@ -1291,7 +1093,7 @@ fn sqlite_commit_preserves_distinct_trailing_tunnel_columns() {
         .commit(super::DigRuntimeCommit {
             expected: super::DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: None,
             consume_overgrowth: false,
@@ -1313,7 +1115,6 @@ fn sqlite_commit_preserves_distinct_trailing_tunnel_columns() {
     assert_eq!(tunnel.retreat_cooldown_until, Some(62));
     assert_eq!(tunnel.last_cheer_at, Some(73));
     assert_eq!(tunnel.cavein_free_streak, 84);
-    assert!(tunnel.relic_trim_notice);
 }
 
 #[test]
@@ -1448,7 +1249,7 @@ fn migrated_sqlite_weather_action_uses_app_boundary() {
         .expect("insert player");
     let service = DigRuntimeService::sqlite(database.path());
     service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 9_001,
             guild_id: 42,
             now: 1_700_000_000,
@@ -1472,7 +1273,7 @@ fn first_dig_defers_weather_and_second_dig_returns_stable_typed_effects() {
         .expect("insert player");
     let service = DigRuntimeService::sqlite(database.path());
     service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 9_005,
             guild_id: 42,
             now: 1_700_000_000,
@@ -1497,7 +1298,7 @@ fn first_dig_defers_weather_and_second_dig_returns_stable_typed_effects() {
     drop(connection);
 
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 9_005,
             guild_id: 42,
             now: 1_700_003_601,
@@ -1530,7 +1331,7 @@ fn test_weather_effects_in_dig_result_live_sqlite_second_dig() {
         .expect("insert weather result player");
     let service = DigRuntimeService::sqlite(database.path());
     let first = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 9_006,
             guild_id: 42,
             now: 1_700_000_000,
@@ -1575,15 +1376,14 @@ fn test_weather_effects_in_dig_result_live_sqlite_second_dig() {
         "Worms churn the soil. Digging is easy, but they ate all the coins."
     );
     let delivery = execution.delivery.expect("durable render snapshot");
-    assert_eq!(delivery.render.weather.as_ref(), Some(weather));
     let mut legacy = serde_json::to_value(&delivery).expect("serialize delivery snapshot");
-    legacy["render"]
+    legacy["outcome"]
         .as_object_mut()
-        .expect("render object")
+        .expect("outcome object")
         .remove("weather");
     let restored = serde_json::from_value::<super::DigRuntimeDeliverySnapshot>(legacy)
         .expect("legacy delivery snapshot remains readable");
-    assert!(restored.render.weather.is_none());
+    assert!(restored.outcome.weather.is_none());
 }
 
 #[test]
@@ -1596,12 +1396,12 @@ fn sqlite_pet_work_first_dig_is_settled_and_claimed_atomically() {
     let pet_id = seed_runtime_pet(&connection, 1_800_000_000, 0);
     drop(connection);
 
-    let service = DigRuntimeService::with_config(
-        SqliteDigRuntimeStore::new(database.path()),
+    let service = DigRuntimeService::sqlite_with_config(
+        database.path(),
         super::DigRuntimeConfig::default().with_pet_decay_per_day(20),
     );
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 7,
             guild_id: 9,
             now: 1_800_000_000,
@@ -1670,12 +1470,12 @@ fn sqlite_pet_work_cave_in_does_not_consume_the_offer() {
                 < 0.05
         })
         .expect("deterministic cave-in seed");
-    let service = DigRuntimeService::with_config(
-        SqliteDigRuntimeStore::new(database.path()),
+    let service = DigRuntimeService::sqlite_with_config(
+        database.path(),
         super::DigRuntimeConfig::default().with_pet_decay_per_day(20),
     );
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 7,
             guild_id: 9,
             now,
@@ -1732,7 +1532,7 @@ fn sqlite_pet_work_conflict_rolls_back_the_whole_commit() {
         .commit(super::DigRuntimeCommit {
             expected: super::DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: Some(cama_domain::pet::PetDigWorkClaim {
                 pet_id,
@@ -1891,7 +1691,7 @@ fn live_prestige_luminosity_drain(
         .expect("prestige drain tunnel")
         .luminosity;
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now,
@@ -1982,7 +1782,7 @@ fn seed_cap_tunnel(database: &FastTestDatabase, depth: i64, luminosity: i64) {
 
 fn live_blood_pact_delivery_fixture() -> (
     FastTestDatabase,
-    DigRuntimeService<SqliteDigRuntimeStore>,
+    DigRuntimeService,
     super::DigRuntimeExecution,
     i64,
 ) {
@@ -2070,7 +1870,7 @@ fn test_dig_at_cap_is_rejected_before_any_parked_boss_reopens() {
         .expect("strip boss progress");
 
     let result = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 50_001,
             guild_id: 50_002,
             now: 1_900_000_000,
@@ -2108,7 +1908,7 @@ fn test_dig_at_cap_is_rejected() {
     drop(before);
 
     let result = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 50_001,
             guild_id: 50_002,
             now: 1_900_000_000,
@@ -2179,7 +1979,7 @@ fn test_dig_one_below_cap_allowed() {
     seed_cap_tunnel(&database, super::PRESTIGE_HARD_CAP - 1, 100);
     let service = DigRuntimeService::sqlite(database.path());
     let result = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 50_001,
             guild_id: 50_002,
             now: 1_900_000_000,
@@ -2232,7 +2032,7 @@ fn test_helltide_modifier_taxes_dig_yield() {
     let baseline_db = fast_migrated_database();
     seed(&baseline_db);
     let baseline = DigRuntimeService::sqlite(baseline_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 51_001,
             guild_id: 51_002,
             now: 1_910_000_000,
@@ -2253,7 +2053,7 @@ fn test_helltide_modifier_taxes_dig_yield() {
         )
         .expect("activate helltide");
     let taxed = DigRuntimeService::sqlite(helltide_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 51_001,
             guild_id: 51_002,
             now: 1_910_000_000,
@@ -2372,7 +2172,7 @@ fn test_slow_drip_tracks_gross_cap_but_credits_scaled_reward() {
     config.economy_event.enabled = true;
     let service = DigRuntimeService::sqlite_with_config(database.path(), config);
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: ACTOR,
             guild_id: GUILD,
             now: NOW,
@@ -2440,7 +2240,7 @@ fn test_slow_drip_tracks_gross_cap_but_credits_scaled_reward() {
         .expect("ledger count before retry");
     drop(connection);
     let retry = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: ACTOR,
             guild_id: GUILD,
             now: NOW,
@@ -2511,8 +2311,6 @@ fn test_wrong_channel_penalty_is_ledgered_as_a_dig_debit() {
 /// idle interval: the claim and the credit commit together or not at all.
 #[test]
 fn test_slow_drip_credit_failure_rolls_back_the_cap_claim() {
-    use super::DigRuntimeStore;
-
     const ACTOR: i64 = 52_011;
     const GUILD: i64 = 52_012;
     const NOW: i64 = 1_700_000_000;
@@ -2626,7 +2424,7 @@ fn test_parked_boss_reopens_after_slow_drip_before_cooldown() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: ACTOR,
             guild_id: GUILD,
             now: NOW,
@@ -2678,7 +2476,7 @@ fn test_broken_gear_is_not_an_applicable_gear_nick_target() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -2738,7 +2536,7 @@ fn test_gear_nick_reports_newly_broken_piece() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -2812,7 +2610,7 @@ fn test_catastrophic_cave_in_reports_newly_broken_piece() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -2911,7 +2709,7 @@ fn test_force_cave_in_at_deep() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -2964,7 +2762,7 @@ fn test_catastrophic_overrides_to_milestone() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -3075,7 +2873,7 @@ fn test_insurance_protects_catastrophic_depth() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -3353,7 +3151,7 @@ fn run_prestige_perk_dig(depth: i64, perks: &[&str]) -> super::DigRuntimeOutcome
         "earthworm_migration",
     );
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -3616,7 +3414,7 @@ fn latest_dig_detail(database: &FastTestDatabase, actor: i64, guild: i64) -> Val
 
 #[test]
 fn mana_base_yield_variance_and_steady_bonus_share_live_entropy() {
-    let red = cama_domain::mana::ManaEffects::for_color(Some("Red"), Some("Mountain"));
+    let red = cama_domain::mana::ManaEffects::for_land(cama_domain::mana::Land::Mountain);
     let mut double = crate::dig_loot::ScriptedLootEntropy::new([0.149_999], []);
     let mut zero = crate::dig_loot::ScriptedLootEntropy::new([0.15], []);
     let mut ordinary = crate::dig_loot::ScriptedLootEntropy::new([0.30], []);
@@ -3624,7 +3422,7 @@ fn mana_base_yield_variance_and_steady_bonus_share_live_entropy() {
     assert_eq!(super::apply_mana_base_yield(5, &red, &mut zero), 0);
     assert_eq!(super::apply_mana_base_yield(5, &red, &mut ordinary), 5);
 
-    let green = cama_domain::mana::ManaEffects::for_color(Some("Green"), Some("Forest"));
+    let green = cama_domain::mana::ManaEffects::for_land(cama_domain::mana::Land::Forest);
     let mut no_roll = crate::dig_loot::ScriptedLootEntropy::default();
     assert_eq!(super::apply_mana_base_yield(5, &green, &mut no_roll), 6);
     assert_eq!(super::apply_mana_base_yield(0, &green, &mut no_roll), 0);
@@ -3660,12 +3458,12 @@ fn sqlite_forest_mana_makes_free_dig_ready_at_exact_3570_seconds() {
         forced_event: false,
     };
     let blocked = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control cooldown response");
     assert!(!blocked.success);
     assert_eq!(blocked.cooldown_remaining, 30);
     let admitted = DigRuntimeService::sqlite(forest.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("Forest cooldown Dig");
     assert!(admitted.success);
     assert_eq!(admitted.cooldown_remaining, 0);
@@ -3702,12 +3500,12 @@ fn assert_stamina_cooldown_boundary(mutations: &str, expected_seconds: i64) {
         forced_event: false,
     };
     let blocked = service
-        .dig(request_at(last_dig_at + expected_seconds - 1))
+        .dig_outcome(request_at(last_dig_at + expected_seconds - 1))
         .expect("stamina cooldown rejection");
     assert!(!blocked.success);
     assert_eq!(blocked.cooldown_remaining, 1);
     let admitted = service
-        .dig(request_at(last_dig_at + expected_seconds))
+        .dig_outcome(request_at(last_dig_at + expected_seconds))
         .expect("stamina cooldown boundary Dig");
     assert!(admitted.success);
     assert_eq!(admitted.cooldown_remaining, 0);
@@ -3717,7 +3515,7 @@ fn assert_stamina_cooldown_boundary(mutations: &str, expected_seconds: i64) {
 /// a Restless miner carrying a curse persisted under the legacy `effects` key.
 #[test]
 fn dig_reminder_ready_time_matches_the_live_cooldown_gate() {
-    use crate::reminders::{GuildId, ReminderStore, UserId};
+    use cama_domain::guild::{GuildId, UserId};
 
     let database = fast_migrated_database();
     let actor = 60_091;
@@ -3746,9 +3544,8 @@ fn dig_reminder_ready_time_matches_the_live_cooldown_gate() {
         )
         .expect("seed cooldown inputs");
     let ready_at = crate::reminder_sqlite::SqliteReminderStore::new(database.path(), 20)
-        .get_free_dig_ready_at(UserId::new(actor), GuildId::new(guild), last_dig_at)
-        .expect("reminder ready time")
-        .expect("dig is on cooldown");
+        .dig_ready_times(&[UserId(actor)], GuildId(guild), last_dig_at)
+        .expect("reminder ready time")[&UserId(actor)];
     let service = DigRuntimeService::sqlite(database.path());
     let request_at = |now| DigRuntimeRequest {
         discord_id: actor,
@@ -3758,19 +3555,19 @@ fn dig_reminder_ready_time_matches_the_live_cooldown_gate() {
         forced_event: false,
     };
     let blocked = service
-        .dig(request_at(ready_at - 1))
+        .dig_outcome(request_at(ready_at - 1))
         .expect("pre-reminder Dig");
     assert!(!blocked.success);
     assert_eq!(blocked.cooldown_remaining, 1);
     let admitted = service
-        .dig(request_at(ready_at))
+        .dig_outcome(request_at(ready_at))
         .expect("reminder-time Dig");
     assert!(admitted.success);
 }
 
 #[test]
 fn authored_storm_ids_do_not_activate_generic_storm_combo_or_stormcaller() {
-    let blue = cama_domain::mana::ManaEffects::for_color(Some("Blue"), Some("Island"));
+    let blue = cama_domain::mana::ManaEffects::for_land(cama_domain::mana::Land::Island);
     let relics = crate::dig_relic_rework::RelicSet::new(["stormcaller"]);
     for authored in ["temporal_storm", "whisper_storm"] {
         let code = super::weather_code(Some(authored));
@@ -3823,7 +3620,7 @@ fn sqlite_live_event_gate_multiplies_ascension_weather_and_route_factors() {
     seed_two_weather_rows(&database, guild, &today, "Frozen Core", "temporal_storm");
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -3925,7 +3722,7 @@ fn sqlite_pending_route_choice_blocks_paid_dig_before_cost_or_consumables() {
     );
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -3993,7 +3790,7 @@ fn live_route_cave_loss(
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -4151,7 +3948,7 @@ fn reinforcement_bounds_a_live_catastrophic_rollback() {
         .expect("seed reinforcement");
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: roll.now,
@@ -4197,7 +3994,7 @@ fn live_route_plain_dig(route_id: Option<&str>, now: i64) -> super::DigRuntimeOu
         )
         .expect("seed neutral route weather");
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -4309,7 +4106,7 @@ fn live_pathfinder_advance(depth: i64, equipped: bool, now: i64) -> i64 {
         .expect("seed neutral pathfinder weather");
     drop(connection);
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -4413,13 +4210,13 @@ fn sqlite_configured_minigame_scale_applies_to_first_and_normal_dig() {
         forced_event: false,
     };
     let first_control_outcome = DigRuntimeService::sqlite(first_control.path())
-        .dig(first_request)
+        .dig_outcome(first_request)
         .expect("default-scale first Dig");
     let half_scale =
         DigRuntimeConfig::default().with_runtime_policy(0.5, EconomyEventConfig::default());
     let first_scaled_outcome =
         DigRuntimeService::sqlite_with_config(first_scaled.path(), half_scale.clone())
-            .dig(first_request)
+            .dig_outcome(first_request)
             .expect("half-scale first Dig");
     let first_control_detail = latest_dig_detail(&first_control, first_actor, first_guild);
     let first_scaled_detail = latest_dig_detail(&first_scaled, first_actor, first_guild);
@@ -4494,11 +4291,11 @@ fn sqlite_configured_minigame_scale_applies_to_first_and_normal_dig() {
         forced_event: false,
     };
     let normal_control_outcome = DigRuntimeService::sqlite(normal_control.path())
-        .dig(normal_request)
+        .dig_outcome(normal_request)
         .expect("default-scale normal Dig");
     let normal_scaled_outcome =
         DigRuntimeService::sqlite_with_config(normal_scaled.path(), half_scale)
-            .dig(normal_request)
+            .dig_outcome(normal_request)
             .expect("half-scale normal Dig");
     let normal_control_detail = latest_dig_detail(&normal_control, normal_actor, normal_guild);
     let normal_scaled_detail = latest_dig_detail(&normal_scaled, normal_actor, normal_guild);
@@ -4559,10 +4356,10 @@ fn sqlite_blue_mana_tax_is_one_net_reward_sink_without_a_second_ledger() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control Blue-tax Dig");
     let blue_outcome = DigRuntimeService::sqlite(blue.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("Blue-tax Dig");
     let expected_tax = proportional_mana_yield_tax(control_outcome.jc_earned, 0.055);
     assert!(control_outcome.jc_earned > 0);
@@ -4624,27 +4421,18 @@ fn sqlite_normal_dig_applies_vanity_tax_to_gross_and_audits_net() {
         seed_two_weather_rows(database, guild, &today, "Magma", "fossil_rush");
     }
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control normal Dig");
     assert!(control_outcome.success);
     assert!(!control_outcome.cave_in);
     assert!(control_outcome.jc_earned > 0);
 
-    let vanity = Arc::new(VanityTaxService::with_rate_fraction(None, 0.5));
-    vanity
-        .refresh_guild(
-            guild,
-            &[VanityMember {
-                discord_id: actor,
-                nickname: None,
-            }],
-            None,
-        )
-        .expect("refresh taxable member");
-    assert_eq!(vanity.calculate_tax(actor, Some(guild), 6), 3);
+    let vanity = Arc::new(VanityTaxService::new(taxable.path(), 0.5));
+    vanity.update_member(guild, actor, None);
+    assert_eq!(vanity.calculate_tax(actor, guild, 6), 3);
     let taxable_outcome = DigRuntimeService::sqlite(taxable.path())
         .with_vanity_tax(vanity)
-        .dig(request)
+        .dig_outcome(request)
         .expect("taxable normal Dig");
     let expected_tax = control_outcome.jc_earned / 2;
     assert!(expected_tax > 0);
@@ -4709,7 +4497,7 @@ impl FixedLowPriorityTax {
     }
 }
 
-impl DigRuntimeLowPriorityTaxPort for FixedLowPriorityTax {
+impl ProfitTax for FixedLowPriorityTax {
     fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
         if discord_id != self.discord_id || guild_id != self.guild_id || gross_profit <= 0 {
             return 0;
@@ -4746,29 +4534,20 @@ fn sqlite_normal_dig_stacks_low_priority_tax_beside_vanity_on_the_same_basis() {
         seed_two_weather_rows(database, guild, &today, "Magma", "fossil_rush");
     }
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control normal Dig");
     assert!(control_outcome.success);
     assert!(!control_outcome.cave_in);
     let basis = control_outcome.jc_earned;
     assert!(basis > 0);
 
-    let vanity = Arc::new(VanityTaxService::with_rate_fraction(None, 0.5));
-    vanity
-        .refresh_guild(
-            guild,
-            &[VanityMember {
-                discord_id: actor,
-                nickname: None,
-            }],
-            None,
-        )
-        .expect("refresh taxable member");
+    let vanity = Arc::new(VanityTaxService::new(taxable.path(), 0.5));
+    vanity.update_member(guild, actor, None);
     let low_priority = Arc::new(FixedLowPriorityTax::new(actor, guild, 50));
     let taxable_outcome = DigRuntimeService::sqlite(taxable.path())
         .with_vanity_tax(vanity)
-        .with_low_priority_tax(Arc::clone(&low_priority) as Arc<dyn DigRuntimeLowPriorityTaxPort>)
-        .dig(request)
+        .with_low_priority_tax(Arc::clone(&low_priority) as Arc<dyn ProfitTax>)
+        .dig_outcome(request)
         .expect("taxable normal Dig");
     let expected_vanity = basis / 2;
     let expected_low_priority = basis * 50 / 100;
@@ -4836,7 +4615,7 @@ fn sqlite_cave_in_dig_is_exempt_from_low_priority_tax() {
     let dig_now = find_cave_dig_time(actor, guild, now);
     let outcome = DigRuntimeService::sqlite(database.path())
         .with_low_priority_tax(Arc::new(FixedLowPriorityTax::new(actor, guild, 25)))
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -4873,20 +4652,11 @@ fn sqlite_first_dig_is_exempt_from_vanity_tax() {
         .expect("first-Dig connection")
         .execute("DELETE FROM economy_ledger_entries", [])
         .expect("clear first-Dig setup ledger");
-    let vanity = Arc::new(VanityTaxService::with_rate_fraction(None, 0.5));
-    vanity
-        .refresh_guild(
-            guild,
-            &[VanityMember {
-                discord_id: actor,
-                nickname: None,
-            }],
-            None,
-        )
-        .expect("refresh first-Dig member");
+    let vanity = Arc::new(VanityTaxService::new(database.path(), 0.5));
+    vanity.update_member(guild, actor, None);
     let outcome = DigRuntimeService::sqlite(database.path())
         .with_vanity_tax(vanity)
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -4909,26 +4679,6 @@ fn sqlite_first_dig_is_exempt_from_vanity_tax() {
             .expect("first-Dig vanity ledger count"),
         0
     );
-}
-
-#[test]
-fn vanity_tax_manual_override_taxability_is_deterministic() {
-    let vanity = VanityTaxService::with_rate_fraction(None, 0.1);
-    vanity
-        .refresh_guild(
-            60_116,
-            &[VanityMember {
-                discord_id: 60_115,
-                nickname: Some("decorated".to_owned()),
-            }],
-            None,
-        )
-        .expect("refresh manually exempt member");
-    assert_eq!(vanity.calculate_tax(60_115, Some(60_116), 250), 0);
-    vanity
-        .set_manual_taxation(60_116, 60_115, true, 60_117)
-        .expect("manual taxation");
-    assert_eq!(vanity.calculate_tax(60_115, Some(60_116), 250), 25);
 }
 
 #[test]
@@ -4958,7 +4708,7 @@ fn sqlite_vanity_tax_rolls_back_on_audit_failure_without_duplicate_ledger() {
         .commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&before),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: None,
             consume_overgrowth: false,
@@ -5042,7 +4792,7 @@ fn sqlite_low_priority_tax_never_withholds_more_than_the_reward_in_hand() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control Dig");
     let basis = control_outcome.jc_earned;
     assert!(basis > 0, "fixture must earn something to tax");
@@ -5054,7 +4804,7 @@ fn sqlite_low_priority_tax_never_withholds_more_than_the_reward_in_hand() {
         DigRuntimeConfig::default().with_bankruptcy_penalty_rate_per_game(0.125),
     )
     .with_low_priority_tax(Arc::new(FixedLowPriorityTax::new(actor, guild, 100)))
-    .dig(request)
+    .dig_outcome(request)
     .expect("penalized low-priority Dig");
 
     assert!(
@@ -5118,13 +4868,13 @@ fn sqlite_bankruptcy_penalty_applies_to_normal_dig_without_consuming_games() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control bankruptcy Dig");
     // Two games left at 12.5% per game withhold a quarter of the reward.
     let penalized_config = DigRuntimeConfig::default().with_bankruptcy_penalty_rate_per_game(0.125);
     let penalized_outcome =
         DigRuntimeService::sqlite_with_config(penalized.path(), penalized_config)
-            .dig(request)
+            .dig_outcome(request)
             .expect("penalized bankruptcy Dig");
     let expected_penalty = control_outcome.jc_earned / 4;
     assert!(expected_penalty > 0);
@@ -5196,12 +4946,12 @@ fn sqlite_bankruptcy_penalty_scales_with_games_remaining() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control bankruptcy Dig");
     let penalized_config = DigRuntimeConfig::default().with_bankruptcy_penalty_rate_per_game(0.05);
     let penalized_outcome =
         DigRuntimeService::sqlite_with_config(penalized.path(), penalized_config)
-            .dig(request)
+            .dig_outcome(request)
             .expect("penalized bankruptcy Dig");
     // Six games left at 5% per game withhold 30% of the reward.
     let expected_penalty = control_outcome.jc_earned * 3 / 10;
@@ -5275,10 +5025,10 @@ fn sqlite_blue_paid_cave_refund_is_atomic_and_not_counted_as_dig_income() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control paid cave");
     let blue_outcome = DigRuntimeService::sqlite(blue.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("Blue paid cave");
     assert!(control_outcome.cave_in);
     assert!(blue_outcome.cave_in);
@@ -5357,13 +5107,13 @@ fn sqlite_plains_tithe_deducts_only_after_fail_soft_reserve_credit() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control Plains Dig");
     let plains_outcome = DigRuntimeService::sqlite(plains.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("Plains tithe Dig");
     let failing_outcome = DigRuntimeService::sqlite(failing.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("fail-soft Plains Dig");
     let tithe = proportional_mana_yield_tax(control_outcome.jc_earned, 0.05);
     assert_eq!(plains_outcome.jc_earned, control_outcome.jc_earned - tithe);
@@ -5431,10 +5181,10 @@ fn sqlite_temp_yield_buff_composes_once_and_expires() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control yield Dig");
     let boosted_outcome = DigRuntimeService::sqlite(boosted.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("boosted yield Dig");
     assert!(!control_outcome.cave_in && !boosted_outcome.cave_in);
     assert_eq!(boosted_outcome.advance, control_outcome.advance + 2);
@@ -5495,10 +5245,10 @@ fn sqlite_relic_yield_uses_post_drain_luminosity() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control luminosity-yield Dig");
     let coal_outcome = DigRuntimeService::sqlite(coal.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("Coal luminosity-yield Dig");
     assert_eq!(
         SqliteDigRuntimeStore::new(coal.path())
@@ -5541,10 +5291,10 @@ fn sqlite_overgrowth_adds_ten_and_consumes_one_charge_exactly_once() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control Dig");
     let service = DigRuntimeService::sqlite(boosted.path());
-    let boosted_outcome = service.dig(request).expect("Overgrowth Dig");
+    let boosted_outcome = service.dig_outcome(request).expect("Overgrowth Dig");
     assert!(!control_outcome.cave_in && !boosted_outcome.cave_in);
     assert_eq!(boosted_outcome.jc_earned, control_outcome.jc_earned + 10);
     let active = ManashopRepository::new(boosted.path())
@@ -5560,7 +5310,9 @@ fn sqlite_overgrowth_adds_ten_and_consumes_one_charge_exactly_once() {
     assert_eq!(tunnel.cavein_free_streak, 10);
     assert_eq!(tunnel.current_run_jc, 17 + boosted_outcome.jc_earned);
 
-    let retry = service.dig(request).expect("duplicate request response");
+    let retry = service
+        .dig_outcome(request)
+        .expect("duplicate request response");
     assert!(!retry.success, "cooldown must reject duplicate Dig");
     let active = ManashopRepository::new(boosted.path())
         .active_for(actor, Some(guild), "overgrowth", dig_now)
@@ -5596,10 +5348,10 @@ fn sqlite_cave_in_consumes_overgrowth_without_adding_ten() {
         forced_event: false,
     };
     let control_outcome = DigRuntimeService::sqlite(control.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("control cave Dig");
     let boosted_outcome = DigRuntimeService::sqlite(boosted.path())
-        .dig(request)
+        .dig_outcome(request)
         .expect("Overgrowth cave Dig");
     assert!(control_outcome.cave_in && boosted_outcome.cave_in);
     assert_eq!(boosted_outcome.jc_earned, control_outcome.jc_earned);
@@ -5648,7 +5400,7 @@ fn sqlite_overgrowth_spend_rolls_back_when_later_commit_leg_fails() {
         store.commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: Some(cama_domain::pet::PetDigWorkClaim {
                 pet_id: i64::MAX,
@@ -5690,11 +5442,18 @@ fn sqlite_vanished_overgrowth_charge_rejects_whole_dig_stage() {
     grant_overgrowth(&database, actor, guild, now, 1);
     let store = SqliteDigRuntimeStore::new(database.path());
     let snapshot = store.snapshot(actor, guild).expect("Overgrowth snapshot");
+    let mut connection = Connection::open(database.path()).expect("open Overgrowth fixture");
+    let transaction = connection.transaction().expect("begin a competing spend");
     assert!(
-        ManashopRepository::new(database.path())
-            .consume_data_charge_atomic(actor, Some(guild), "overgrowth", now)
-            .expect("consume charge before commit")
+        ManashopRepository::consume_overgrowth_charge_in_transaction(
+            &transaction,
+            actor,
+            Some(guild),
+            now
+        )
+        .expect("consume charge before commit")
     );
+    transaction.commit().expect("commit the competing spend");
     let mut next = snapshot.clone();
     let tunnel = next.tunnel.as_mut().expect("Overgrowth tunnel");
     tunnel.depth = 11;
@@ -5704,7 +5463,7 @@ fn sqlite_vanished_overgrowth_charge_rejects_whole_dig_stage() {
         store.commit(DigRuntimeCommit {
             expected: DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: None,
             consume_overgrowth: true,
@@ -5744,7 +5503,7 @@ fn sqlite_cave_in_does_not_persist_an_artifact() {
     let dig_now = find_cave_dig_time(actor, guild, now);
     let service = DigRuntimeService::sqlite(database.path());
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -5817,7 +5576,7 @@ fn sqlite_successful_artifact_persists_and_increments_current_run_artifacts_once
     let dig_now = seed_now + 312;
     let service = DigRuntimeService::sqlite(database.path());
     let outcome = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -5827,7 +5586,7 @@ fn sqlite_successful_artifact_persists_and_increments_current_run_artifacts_once
         .expect("successful artifact Dig");
     let artifact_id = outcome.artifact_id.expect("artifact drop");
     let retry = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -5893,7 +5652,7 @@ fn sqlite_artifact_commit_conflict_persists_neither_artifact_nor_counter() {
         store.commit(super::DigRuntimeCommit {
             expected: super::DigRuntimeVersion::from(&snapshot),
             next,
-            delivery_draft: None,
+            delivery: None,
             consumed_item_ids: Vec::new(),
             pet_work_claim: None,
             consume_overgrowth: false,
@@ -5962,7 +5721,7 @@ fn sqlite_luminosity_refill_updates_timestamp_and_applies_torch_after_drain() {
 
     let dig_now = find_non_cave_dig_time(discord_id, guild_id, now);
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: dig_now,
@@ -6041,7 +5800,7 @@ fn sqlite_queued_charges_stack_and_boss_prep_items_are_not_consumed() {
 
     let dig_now = find_non_cave_dig_time(discord_id, guild_id, now);
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: dig_now,
@@ -6156,7 +5915,7 @@ fn sqlite_cave_probability_uses_luminosity_perk_buff_stats_and_mana_modifiers() 
     // (~4.5%) but inside the dark, buff/stat/mana-adjusted chance.
     let dig_now = find_dig_time_with_unit_between(actor, guild, now, 0.10, 0.18);
     let control = DigRuntimeService::sqlite(control_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -6165,7 +5924,7 @@ fn sqlite_cave_probability_uses_luminosity_perk_buff_stats_and_mana_modifiers() 
         })
         .expect("control cave probability dig");
     let modified = DigRuntimeService::sqlite(modified_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -6235,7 +5994,7 @@ fn sqlite_catastrophic_cave_in_does_not_resurrect_cleared_multidig_buff() {
         .expect("seed multi-Dig buff");
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -6326,7 +6085,7 @@ fn sqlite_queued_grapple_and_hard_hat_are_visible_to_cave_consequences() {
 
     let hard_hat_now = find_non_cave_dig_time(hard_hat_actor, guild, now);
     let hard_hat = DigRuntimeService::sqlite(hard_hat_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: hard_hat_actor,
             guild_id: guild,
             now: hard_hat_now,
@@ -6347,7 +6106,7 @@ fn sqlite_queued_grapple_and_hard_hat_are_visible_to_cave_consequences() {
 
     let grapple_now = find_cave_dig_time(grapple_actor, guild, now);
     let grapple = DigRuntimeService::sqlite(grapple_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: grapple_actor,
             guild_id: guild,
             now: grapple_now,
@@ -6416,7 +6175,7 @@ fn sqlite_auto_buy_hard_hat_charges_the_shop_catalog_price() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: find_non_cave_dig_time(discord_id, guild_id, now),
@@ -6483,7 +6242,7 @@ fn sqlite_auto_buy_grappling_hook_purchases_and_applies_one_per_dig() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: find_non_cave_dig_time(discord_id, guild_id, now),
@@ -6512,7 +6271,7 @@ fn sqlite_auto_buy_grappling_hook_purchases_and_applies_one_per_dig() {
 
     // A second dig with unspent charges must not buy another 10 JC hook.
     let repeat = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: find_non_cave_dig_time(discord_id, guild_id, now + 30_000),
@@ -6569,7 +6328,7 @@ fn sqlite_auto_buy_grappling_hook_skips_while_charges_remain() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: find_non_cave_dig_time(discord_id, guild_id, now),
@@ -6620,7 +6379,7 @@ fn sqlite_auto_buy_grappling_hook_disabled_buys_nothing() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: find_non_cave_dig_time(discord_id, guild_id, now),
@@ -6686,7 +6445,7 @@ fn sqlite_auto_buy_grappling_hook_queues_owned_reserve_without_charge() {
     drop(connection);
 
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now: find_non_cave_dig_time(discord_id, guild_id, now),
@@ -6733,7 +6492,7 @@ fn sqlite_blocked_cooldown_does_not_initialize_weather() {
     let now = 1_900_020_000;
     seed_live_runtime_tunnel(&database, discord_id, guild_id, now, 10, 1, Some(now - 1));
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now,
@@ -6771,7 +6530,7 @@ fn sqlite_first_dig_requires_unstarted_tunnel_and_persists_streak() {
     seed_live_runtime_tunnel(&database, discord_id, guild_id, now, 0, 0, Some(now - 1));
     let service = DigRuntimeService::sqlite(database.path());
     let partial = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now,
@@ -6791,7 +6550,7 @@ fn sqlite_first_dig_requires_unstarted_tunnel_and_persists_streak() {
     drop(connection);
 
     let first = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now,
@@ -6843,7 +6602,7 @@ fn sqlite_reduced_injury_ticks_and_slower_cooldown_does_not_halve_advance() {
     drop(reduced_connection);
     let dig_now = find_non_cave_dig_time(actor, guild, now);
     let reduced = DigRuntimeService::sqlite(reduced_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -6852,7 +6611,7 @@ fn sqlite_reduced_injury_ticks_and_slower_cooldown_does_not_halve_advance() {
         })
         .expect("reduced injury Dig");
     let normal = DigRuntimeService::sqlite(normal_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -6913,7 +6672,7 @@ fn sqlite_reduced_injury_ticks_and_slower_cooldown_does_not_halve_advance() {
         .expect("seed slower injury");
     drop(slower_connection);
     let blocked = DigRuntimeService::sqlite(slower_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -6932,7 +6691,7 @@ fn sqlite_reduced_injury_ticks_and_slower_cooldown_does_not_halve_advance() {
         .expect("clear slower cooldown");
     drop(slower_connection);
     let admitted = DigRuntimeService::sqlite(slower_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -6941,7 +6700,7 @@ fn sqlite_reduced_injury_ticks_and_slower_cooldown_does_not_halve_advance() {
         })
         .expect("admit slower injury");
     let control = DigRuntimeService::sqlite(slower_control_db.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,
@@ -6979,7 +6738,7 @@ fn sqlite_active_curse_drains_the_dig_and_expires_after_its_digs() {
     };
     let dig = |database: &FastTestDatabase, at: i64| {
         DigRuntimeService::sqlite(database.path())
-            .dig(DigRuntimeRequest {
+            .dig_outcome(DigRuntimeRequest {
                 discord_id: actor,
                 guild_id: guild,
                 now: at,
@@ -7036,7 +6795,7 @@ fn sqlite_active_curse_drains_the_dig_and_expires_after_its_digs() {
 fn sqlite_unregistered_dig_is_blocked_with_a_register_prompt() {
     let database = fast_migrated_database();
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: 60_501,
             guild_id: 60_502,
             now: 1_900_060_000,
@@ -7068,11 +6827,11 @@ fn sqlite_first_dig_pet_work_respects_live_boss_boundary_cap() {
         .expect("seed first boss boundary");
     seed_runtime_pet(&connection, now, 36 * DIG_WORK_UNITS_PER_BLOCK);
     drop(connection);
-    let outcome = DigRuntimeService::with_config(
-        SqliteDigRuntimeStore::new(database.path()),
+    let outcome = DigRuntimeService::sqlite_with_config(
+        database.path(),
         super::DigRuntimeConfig::default().with_pet_decay_per_day(20),
     )
-    .dig(DigRuntimeRequest {
+    .dig_outcome(DigRuntimeRequest {
         discord_id: actor,
         guild_id: guild,
         now,
@@ -7103,7 +6862,7 @@ fn sqlite_queued_reinforcement_does_not_cap_current_cave_loss() {
     drop(connection);
     let dig_now = find_cave_dig_time(actor, guild, now);
     let outcome = DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now: dig_now,
@@ -7162,7 +6921,7 @@ fn sqlite_broken_equipped_pickaxe_does_not_reduce_luminosity_drain() {
     let dig_now = find_non_cave_dig_time(actor, guild, now);
     for database in [&active_db, &broken_db] {
         DigRuntimeService::sqlite(database.path())
-            .dig(DigRuntimeRequest {
+            .dig_outcome(DigRuntimeRequest {
                 discord_id: actor,
                 guild_id: guild,
                 now: dig_now,
@@ -7416,7 +7175,7 @@ fn test_boss_is_never_reopened_on_the_dig_right_after_a_fight() {
 
     let service = DigRuntimeService::sqlite(database.path());
     let breather = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: ACTOR,
             guild_id: GUILD,
             now: NOW,
@@ -7442,7 +7201,7 @@ fn test_boss_is_never_reopened_on_the_dig_right_after_a_fight() {
 
     // The breather consumed the mark, so a parked tunnel meets the boss again.
     let reopened = service
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: ACTOR,
             guild_id: GUILD,
             now: NOW + 2 * 86_400,
@@ -7530,7 +7289,7 @@ fn streak_charm_dig(
     now: i64,
 ) -> super::DigRuntimeOutcome {
     DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id,
             guild_id,
             now,
@@ -7647,7 +7406,7 @@ fn streak_charm_rolls_back_with_a_failed_dig_commit() {
         .expect("install failing audit trigger");
 
     DigRuntimeService::sqlite(database.path())
-        .dig(DigRuntimeRequest {
+        .dig_outcome(DigRuntimeRequest {
             discord_id: actor,
             guild_id: guild,
             now,

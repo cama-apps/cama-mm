@@ -39,15 +39,6 @@ pub struct DraftStateRecord {
     pub envelope_json: String,
 }
 
-impl DraftStateRecord {
-    /// Return the persisted raw envelope without parsing its application
-    /// payload.
-    #[must_use]
-    pub fn raw_json(&self) -> &str {
-        &self.envelope_json
-    }
-}
-
 /// Errors returned by the draft state repository.
 #[derive(Debug, Error)]
 pub enum DraftStateRepositoryError {
@@ -136,46 +127,9 @@ impl DraftStateRepository {
         .collect()
     }
 
-    /// Load one guild's active draft, if present.
-    pub fn load(
-        &self,
-        guild_id: i64,
-    ) -> Result<Option<DraftStateRecord>, DraftStateRepositoryError> {
-        let connection = self.connection()?;
-        let raw = connection
-            .query_row(
-                "SELECT value FROM app_kv WHERE guild_id = ?1 AND key = ?2",
-                params![guild_id, DRAFT_STATE_KEY],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        raw.map(|envelope_json| record_from_envelope(guild_id, envelope_json))
-            .transpose()
-    }
-
-    /// Atomically allocate a never-before-used session id and create a guild
-    /// envelope at revision one.
-    ///
-    /// `state_json` is the application-owned payload, not the outer durable
-    /// envelope.  It is retained as JSON under the envelope's `state` field.
-    /// If the payload is an object with a `session_id` field, that field is
-    /// set to the newly allocated identity as part of the same transaction.
-    pub fn create(
-        &self,
-        guild_id: i64,
-        state_json: &str,
-    ) -> Result<DraftStateRecord, DraftStateRepositoryError> {
-        let state = parse_payload(state_json)?;
-        let input = serde_json::to_string(&json!({ "state": state }))
-            .map_err(|error| DraftStateRepositoryError::InvalidPayload(error.to_string()))?;
-        self.create_envelope(guild_id, &input)
-    }
-
     /// Atomically allocate a session id and create a raw JSON envelope.
     ///
-    /// The input may be a complete envelope (in which case all unknown
-    /// application metadata is preserved) or a bare state payload (the
-    /// compatibility form accepted by [`Self::create`]).  Database-owned
+    /// Unknown application metadata is preserved. Database-owned
     /// guild/session/revision fields are overwritten inside the transaction.
     pub fn create_envelope(
         &self,
@@ -211,21 +165,6 @@ impl DraftStateRepository {
             revision: 1,
             envelope_json,
         })
-    }
-
-    /// Replace a guild's payload only when `expected_revision` is current.
-    /// The session identity is preserved and the revision advances by one.
-    pub fn replace_if_revision(
-        &self,
-        guild_id: i64,
-        expected_session_id: u64,
-        expected_revision: u64,
-        state_json: &str,
-    ) -> Result<DraftStateRecord, DraftStateRepositoryError> {
-        let state = parse_payload(state_json)?;
-        let input = serde_json::to_string(&json!({ "state": state }))
-            .map_err(|error| DraftStateRepositoryError::InvalidPayload(error.to_string()))?;
-        self.replace_envelope_if_revision(guild_id, expected_session_id, expected_revision, &input)
     }
 
     /// Replace a raw JSON envelope only when both session identity and
@@ -370,15 +309,14 @@ fn encode_envelope(
     input: Value,
     previous: Option<&Value>,
 ) -> Result<String, DraftStateRepositoryError> {
-    let (mut object, mut state) = match input {
-        Value::Object(mut object) if object.contains_key("state") => {
-            let state = object.remove("state").ok_or_else(|| {
-                DraftStateRepositoryError::InvalidEnvelope("missing state".to_owned())
-            })?;
-            (object, state)
-        }
-        state => (serde_json::Map::new(), state),
+    let Value::Object(mut object) = input else {
+        return Err(DraftStateRepositoryError::InvalidEnvelope(
+            "expected an object".to_owned(),
+        ));
     };
+    let mut state = object
+        .remove("state")
+        .ok_or_else(|| DraftStateRepositoryError::InvalidEnvelope("missing state".to_owned()))?;
     if let Some(previous) = previous.and_then(Value::as_object) {
         for (key, value) in previous {
             if !matches!(
@@ -514,8 +452,20 @@ mod tests {
         file
     }
 
-    fn payload(label: &str) -> String {
-        json!({"label": label, "phase": "coinflip"}).to_string()
+    impl DraftStateRepository {
+        pub(crate) fn load(
+            &self,
+            guild_id: i64,
+        ) -> Result<Option<DraftStateRecord>, DraftStateRepositoryError> {
+            Ok(self
+                .load_all()?
+                .into_iter()
+                .find(|record| record.guild_id == guild_id))
+        }
+    }
+
+    fn envelope(label: &str) -> String {
+        json!({"state": {"label": label, "phase": "coinflip"}}).to_string()
     }
 
     #[test]
@@ -523,15 +473,15 @@ mod tests {
         let fixture = migrated_fixture();
         let repository = DraftStateRepository::new(fixture.path());
         let created = repository
-            .create(42, &payload("first"))
+            .create_envelope(42, &envelope("first"))
             .expect("create draft");
         assert_eq!(created.guild_id, 42);
         assert_eq!(created.session_id, 1);
         assert_eq!(created.revision, 1);
-        let envelope: Value = serde_json::from_str(created.raw_json()).expect("decode envelope");
-        assert_eq!(envelope["schema_version"], json!(1));
-        assert_eq!(envelope["state"]["label"], json!("first"));
-        assert_eq!(envelope["state"]["session_id"], json!(1));
+        let stored: Value = serde_json::from_str(&created.envelope_json).expect("decode envelope");
+        assert_eq!(stored["schema_version"], json!(1));
+        assert_eq!(stored["state"]["label"], json!("first"));
+        assert_eq!(stored["state"]["session_id"], json!(1));
         assert_eq!(
             repository.load(42).expect("load draft"),
             Some(created.clone())
@@ -561,7 +511,7 @@ mod tests {
             .create_envelope(42, &requested)
             .expect("create metadata envelope");
         let created_value: Value =
-            serde_json::from_str(created.raw_json()).expect("decode metadata envelope");
+            serde_json::from_str(&created.envelope_json).expect("decode metadata envelope");
         assert_eq!(created_value["deadline_at"], json!(1700000000));
         assert_eq!(created_value["active"], json!(true));
         assert_eq!(created_value["finalizing"], json!(true));
@@ -589,7 +539,7 @@ mod tests {
             .replace_envelope_if_revision(42, created.session_id, 1, &replacement)
             .expect("replace metadata envelope");
         let replaced_value: Value =
-            serde_json::from_str(replaced.raw_json()).expect("decode replaced envelope");
+            serde_json::from_str(&replaced.envelope_json).expect("decode replaced envelope");
         assert_eq!(replaced_value["deadline_at"], json!(1700000100));
         assert_eq!(replaced_value["finalizing"], json!(false));
         assert_eq!(replaced_value["pending_match_id"], json!(88));
@@ -604,10 +554,10 @@ mod tests {
         );
 
         let preserved = repository
-            .replace_if_revision(42, created.session_id, 2, &payload("third"))
+            .replace_envelope_if_revision(42, created.session_id, 2, &envelope("third"))
             .expect("replace bare state while preserving metadata");
         let preserved_value: Value =
-            serde_json::from_str(preserved.raw_json()).expect("decode preserved envelope");
+            serde_json::from_str(&preserved.envelope_json).expect("decode preserved envelope");
         assert_eq!(preserved_value["deadline_at"], json!(1700000100));
         assert_eq!(preserved_value["finalizing"], json!(false));
         assert_eq!(preserved_value["pending_match_id"], json!(88));
@@ -624,15 +574,15 @@ mod tests {
         let fixture = migrated_fixture();
         let repository = DraftStateRepository::new(fixture.path());
         let first = repository
-            .create(42, &payload("first"))
+            .create_envelope(42, &envelope("first"))
             .expect("first create");
         let second = repository
-            .create(43, &payload("second"))
+            .create_envelope(43, &envelope("second"))
             .expect("second create");
         assert_eq!(first.session_id, 1);
         assert_eq!(second.session_id, 2);
         assert!(matches!(
-            repository.create(42, &payload("duplicate")),
+            repository.create_envelope(42, &envelope("duplicate")),
             Err(DraftStateRepositoryError::Duplicate { guild_id: 42 })
         ));
         assert_eq!(repository.load(43).expect("load second"), Some(second));
@@ -644,10 +594,10 @@ mod tests {
         let fixture = migrated_fixture();
         let repository = DraftStateRepository::new(fixture.path());
         let first = repository
-            .create(42, &payload("first"))
+            .create_envelope(42, &envelope("first"))
             .expect("first create");
         let other = repository
-            .create(43, &payload("other"))
+            .create_envelope(43, &envelope("other"))
             .expect("other create");
         assert!(
             repository
@@ -655,15 +605,15 @@ mod tests {
                 .expect("delete first")
         );
         let replacement = repository
-            .create(42, &payload("replacement"))
+            .create_envelope(42, &envelope("replacement"))
             .expect("replacement");
         assert_eq!(replacement.session_id, other.session_id + 1);
         assert!(matches!(
-            repository.replace_if_revision(
+            repository.replace_envelope_if_revision(
                 42,
                 first.session_id,
                 first.revision,
-                &payload("stale session")
+                &envelope("stale session")
             ),
             Err(DraftStateRepositoryError::StaleSession {
                 guild_id: 42,
@@ -694,14 +644,20 @@ mod tests {
     fn stale_cas_is_rejected_without_mutating_state() {
         let fixture = migrated_fixture();
         let repository = DraftStateRepository::new(fixture.path());
-        let first = repository.create(42, &payload("first")).expect("create");
+        let first = repository
+            .create_envelope(42, &envelope("first"))
+            .expect("create");
         let second = repository
-            .replace_if_revision(42, first.session_id, first.revision, &payload("second"))
+            .replace_envelope_if_revision(42, first.session_id, first.revision, &envelope("second"))
             .expect("replace");
         assert_eq!(second.revision, 2);
         assert!(matches!(
-            repository
-                .replace_if_revision(42, first.session_id, first.revision, &payload("stale"),),
+            repository.replace_envelope_if_revision(
+                42,
+                first.session_id,
+                first.revision,
+                &envelope("stale"),
+            ),
             Err(DraftStateRepositoryError::StaleRevision {
                 guild_id: 42,
                 expected: 1,
@@ -720,8 +676,8 @@ mod tests {
             .load(42)
             .expect("load current")
             .expect("current row");
-        let envelope: Value = serde_json::from_str(loaded.raw_json()).expect("decode current");
-        assert_eq!(envelope["state"]["label"], json!("second"));
+        let stored: Value = serde_json::from_str(&loaded.envelope_json).expect("decode current");
+        assert_eq!(stored["state"]["label"], json!("second"));
     }
 
     #[test]
@@ -738,7 +694,7 @@ mod tests {
             .expect("install rejection trigger");
         let repository = DraftStateRepository::new(fixture.path());
         assert!(matches!(
-            repository.create(42, &payload("rejected")),
+            repository.create_envelope(42, &envelope("rejected")),
             Err(DraftStateRepositoryError::Sqlite(_))
         ));
         Connection::open(fixture.path())
@@ -746,7 +702,7 @@ mod tests {
             .execute("DROP TRIGGER reject_draft_state_insert", [])
             .expect("remove rejection trigger");
         let created = repository
-            .create(42, &payload("accepted"))
+            .create_envelope(42, &envelope("accepted"))
             .expect("retry create");
         assert_eq!(created.session_id, 1);
     }
@@ -763,7 +719,7 @@ mod tests {
                 thread::spawn(move || {
                     let repository = DraftStateRepository::new(path.as_ref());
                     barrier.wait();
-                    repository.create(100 + offset, &payload("concurrent"))
+                    repository.create_envelope(100 + offset, &envelope("concurrent"))
                 })
             })
             .collect::<Vec<_>>();
@@ -805,7 +761,7 @@ mod tests {
             .expect("insert malformed sequence");
         let repository = DraftStateRepository::new(fixture.path());
         assert!(matches!(
-            repository.create(42, &payload("bad sequence")),
+            repository.create_envelope(42, &envelope("bad sequence")),
             Err(DraftStateRepositoryError::InvalidSessionSequence(_))
         ));
         assert!(repository.load_all().expect("no state row").is_empty());
@@ -823,7 +779,7 @@ mod tests {
             .expect("insert unrelated key");
         let repository = DraftStateRepository::new(fixture.path());
         let state = repository
-            .create(42, &payload("state"))
+            .create_envelope(42, &envelope("state"))
             .expect("create state");
         repository
             .delete_if_revision(42, state.session_id, state.revision)

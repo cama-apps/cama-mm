@@ -6,17 +6,15 @@ use std::collections::BTreeMap;
 
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
 use cama_domain::pet::{
-    DIG_WORK_CAP_BLOCKS, DIG_WORK_UNITS_PER_BLOCK, FEED_CAP_PER_DAY, FOOD_ITEMS, FeedOutcome,
-    GILDED_EGG_PREMIUM, Pet, PetMood, PetStage, PetStatus, RefundNotice, SALT_LICK,
-    SOLO_TRAINING_SESSION_CAP, SPECIES, SpeciesTier, TrinketOutcome, UNHATCHED_SPECIES,
-    WARNING_HUNGER, food_cost, get_accessory, get_species,
+    DIG_WORK_CAP_BLOCKS, DIG_WORK_UNITS_PER_BLOCK, FEED_CAP_PER_DAY, FOOD_ITEMS, Pet, PetMood,
+    PetStage, PetStatus, RefundNotice, SALT_LICK, SOLO_TRAINING_SESSION_CAP, SPECIES, SpeciesTier,
+    UNHATCHED_SPECIES, WARNING_HUNGER, food_cost, get_accessory, get_species,
 };
 use cama_domain::pet_evolution::{
     PetCalling, PetInstinct, calling_profile, hint_text, instinct_label,
 };
-use cama_domain::service_result::ServiceResult;
 
-use crate::pet::{AdoptOutcome, BuyOutcome, SacrificeOutcome, SacrificePreview, SweepOutcome};
+use crate::pet::{AdoptOutcome, SacrificeOutcome, SacrificePreview};
 
 const DAY_SECONDS: i64 = 86_400;
 const STATUS_VIEW_TIMEOUT_SECONDS: u64 = 180;
@@ -72,14 +70,6 @@ impl Embed {
             value: value.into(),
             inline,
         });
-    }
-
-    #[must_use]
-    pub fn field_value(&self, name: &str) -> Option<&str> {
-        self.fields
-            .iter()
-            .find(|field| field.name == name)
-            .map(|field| field.value.as_str())
     }
 }
 
@@ -153,80 +143,6 @@ impl StatusView {
     }
 }
 
-/// Command-facing contract.  Return values are shared with the already ported
-/// pet application service, while command-only reads/writes remain explicit so
-/// a live adapter cannot silently invent behavior.
-pub trait PetCommandService {
-    fn decay_per_day(&self) -> i64;
-    fn sweep(&mut self) -> Result<SweepOutcome, String>;
-    fn mark_hatch_announced(&mut self, pet: &Pet) -> Result<(), String>;
-    fn mark_evolution_announced(&mut self, pet: &Pet) -> Result<(), String>;
-    fn mark_death_announced(&mut self, pet: &Pet) -> Result<(), String>;
-    fn mark_refund_announced(&mut self, notice: &RefundNotice) -> Result<(), String>;
-    fn adopt(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        name: &str,
-        egg_tier: &str,
-    ) -> ServiceResult<AdoptOutcome>;
-    fn stable(&mut self, discord_id: i64, guild_id: Option<i64>) -> ServiceResult<Vec<Pet>>;
-    fn activate(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        pet_id: i64,
-    ) -> ServiceResult<cama_db::pet_repository::ActivatePetOutcome>;
-    fn upgrade(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        pet_id: i64,
-    ) -> ServiceResult<Pet>;
-    fn sacrifice_preview(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> ServiceResult<SacrificePreview>;
-    fn sacrifice(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        name: &str,
-    ) -> ServiceResult<SacrificeOutcome>;
-    fn status(&mut self, discord_id: i64, guild_id: Option<i64>) -> ServiceResult<PetStatus>;
-    fn next_adoption_fee(&mut self, discord_id: i64, guild_id: Option<i64>) -> i64;
-    fn balance(&mut self, discord_id: i64, guild_id: Option<i64>) -> Option<i64>;
-    fn buy(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: &str,
-        quantity: i64,
-    ) -> ServiceResult<BuyOutcome>;
-    fn feed(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: &str,
-    ) -> ServiceResult<FeedOutcome>;
-    fn roll_trinket(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> ServiceResult<TrinketOutcome>;
-    fn wear_trinket(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        accessory_id: &str,
-    ) -> ServiceResult<String>;
-    fn owned_trinkets(&mut self, discord_id: i64, guild_id: Option<i64>) -> Vec<String>;
-    fn rename(&mut self, discord_id: i64, guild_id: Option<i64>, name: &str) -> ServiceResult<Pet>;
-    fn graveyard(&mut self, discord_id: i64, guild_id: Option<i64>) -> Vec<Pet>;
-    fn leaderboard(&mut self, guild_id: Option<i64>) -> Vec<Pet>;
-}
-
 #[must_use]
 pub fn build_adoption_embed(outcome: &AdoptOutcome, owner_name: &str) -> Embed {
     let gilded = outcome.egg_tier == "gilded";
@@ -235,28 +151,21 @@ pub fn build_adoption_embed(outcome: &AdoptOutcome, owner_name: &str) -> Embed {
     } else {
         "🥚 A mysterious egg!"
     };
-    let description = if outcome.upgraded {
-        format!(
-            "**{owner_name}** upgraded their egg to a **gilded egg** and named it **{}** for {GILDED_EGG_PREMIUM} {JOPACOIN_EMOTE}.\nIt still hatches <t:{}:R>. What's inside? Nobody knows. Not even the egg.",
-            outcome.pet.name, outcome.pet.hatched_at
-        )
+    let flair = if gilded { "a **gilded egg**" } else { "an egg" };
+    let pity = if outcome.pity_active {
+        "\n✨ The nonprofit took pity: this egg can't be Common."
     } else {
-        let flair = if gilded { "a **gilded egg**" } else { "an egg" };
-        let pity = if outcome.pity_active {
-            "\n✨ The nonprofit took pity: this egg can't be Common."
-        } else {
-            ""
-        };
-        let hatch = if outcome.pet.is_active {
-            format!("It hatches <t:{}:R>.", outcome.pet.hatched_at)
-        } else {
-            "It is waiting safely in the stable; its hatch clock resumes when activated.".to_owned()
-        };
-        format!(
-            "**{owner_name}** adopted {flair} and named it **{}** for {} {JOPACOIN_EMOTE}.\n{hatch} What's inside? Nobody knows. Not even the egg.{pity}",
-            outcome.pet.name, outcome.pet.adopt_fee
-        )
+        ""
     };
+    let hatch = if outcome.pet.is_active {
+        format!("It hatches <t:{}:R>.", outcome.pet.hatched_at)
+    } else {
+        "It is waiting safely in the stable; its hatch clock resumes when activated.".to_owned()
+    };
+    let description = format!(
+        "**{owner_name}** adopted {flair} and named it **{}** for {} {JOPACOIN_EMOTE}.\n{hatch} What's inside? Nobody knows. Not even the egg.{pity}",
+        outcome.pet.name, outcome.pet.adopt_fee
+    );
     let mut embed = Embed::new(title, description, EmbedColor::Gold);
     embed.image = Some(format!("attachment://pet-egg-{}.png", outcome.pet.pet_id));
     embed
@@ -314,26 +223,6 @@ pub fn build_altar_success_embed(outcome: &SacrificeOutcome) -> Embed {
         outcome.dead_pet.pet_id
     ));
     embed
-}
-
-#[must_use]
-pub fn build_status_embed(
-    status: &PetStatus,
-    decay_per_day: i64,
-    now: i64,
-    owner_name: &str,
-    next_fee: i64,
-) -> Embed {
-    build_status_embed_with_details(StatusEmbedRequest {
-        status,
-        decay_per_day,
-        now,
-        owner_name,
-        next_fee,
-        brawl_record: None,
-        career: None,
-        solo_training_sessions: None,
-    })
 }
 
 /// All facts needed to render the enriched live status panel.  Keeping the
@@ -1162,6 +1051,32 @@ mod tests {
     const GUILD: i64 = 999;
     const OWNER: i64 = 100;
 
+    fn build_status_embed(
+        status: &PetStatus,
+        decay_per_day: i64,
+        now: i64,
+        owner_name: &str,
+        next_fee: i64,
+    ) -> Embed {
+        build_status_embed_with_details(StatusEmbedRequest {
+            status,
+            decay_per_day,
+            now,
+            owner_name,
+            next_fee,
+            brawl_record: None,
+            career: None,
+            solo_training_sessions: None,
+        })
+    }
+
+    fn eaten_pet() -> Pet {
+        let mut pet = owner_pet();
+        pet.died_at = Some(pet.hatched_at + 30 * DAY);
+        pet.death_cause = Some("eaten".to_owned());
+        pet
+    }
+
     fn make_pet() -> Pet {
         Pet::new(PetBase {
             pet_id: 1,
@@ -1430,11 +1345,19 @@ mod tests {
         });
 
         assert_eq!(
-            embed.field_value("🏋️ Training"),
+            field_value(&embed, "🏋️ Training"),
             Some(
                 "Level 4/4 · 20/20 XP\nSTR 2 · INT 1 · DEX 1\nSolo: 3/3 banked · `/pet train`\nChampion · Bruiser"
             )
         );
+    }
+
+    fn field_value<'a>(embed: &'a Embed, name: &str) -> Option<&'a str> {
+        embed
+            .fields
+            .iter()
+            .find(|field| field.name == name)
+            .map(|field| field.value.as_str())
     }
 
     #[test]
@@ -1456,7 +1379,7 @@ mod tests {
         let embed = build_status_embed(&status, 20, pet.hatched_at + DAY, "Owner", 20);
 
         assert_eq!(
-            embed.field_value("Upbringing"),
+            field_value(&embed, "Upbringing"),
             hint_text(Some("delving_strong"))
         );
     }
@@ -1479,9 +1402,9 @@ mod tests {
 
         let embed = build_status_embed(&status, 20, pet.hatched_at + DAY, "Owner", 20);
 
-        assert_eq!(embed.field_value("Fullness"), Some("`██████░░░░` 55/100"));
+        assert_eq!(field_value(&embed, "Fullness"), Some("`██████░░░░` 55/100"));
         assert_eq!(
-            embed.field_value("Mining"),
+            field_value(&embed, "Mining"),
             Some("12.5/36 blocks banked · +8/day")
         );
     }
@@ -1588,5 +1511,35 @@ mod tests {
             success.image.as_deref(),
             Some("attachment://pet-altar-1.png")
         );
+    }
+
+    #[test]
+    fn test_eaten_death_copy_is_not_a_starvation_message() {
+        let copy = build_death_embed(&eaten_pet(), "Owner").description;
+
+        assert!(copy.contains("was eaten"));
+        assert!(!copy.contains("starved"));
+    }
+
+    #[test]
+    fn test_petless_memorial_uses_eaten_copy() {
+        let status = PetStatus {
+            pet: None,
+            hunger: 0,
+            stage: None,
+            mood: None,
+            age_seconds: 0,
+            supplies: None,
+            last_dead: Some(eaten_pet()),
+            dig_work_units: 0,
+            dig_work_rate: 0,
+            evolution_hint: None,
+        };
+
+        let died_at = eaten_pet().died_at.expect("eaten pet died");
+        let copy = build_status_embed(&status, 20, died_at, "Owner", 50).description;
+
+        assert!(copy.contains("was eaten"));
+        assert!(!copy.contains("died of eaten"));
     }
 }

@@ -119,11 +119,6 @@ impl TriviaImageCache {
     }
 
     #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[must_use]
     pub fn path_for_url(&self, url: &str) -> PathBuf {
         let path = url
             .split_once("://")

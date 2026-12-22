@@ -264,7 +264,7 @@ impl MatchHandler {
             is_bomb_pot: request.is_bomb_pot,
             is_openskill_shuffle: use_openskill,
             balancing_rating_system: rating_system,
-            lobby_kind: Some(lobby_kind_value(request.lobby_kind).to_owned()),
+            lobby_kind: Some(request.lobby_kind.as_str().to_owned()),
             effective_avoid_ids,
             effective_deal_ids,
             exclusion_updates_deferred: true,
@@ -302,7 +302,7 @@ impl MatchHandler {
             state.extra.insert(
                 "_cama_shuffle_setup".into(),
                 json!({
-                    "phase":"preparing", "lease_until":unix_seconds().saturating_add(300),
+                    "phase":"preparing", "lease_until":unix_now().saturating_add(300),
                     "source_channel":source.as_ref().and_then(|s|s.lobby_channel_id),
                     "source_message":request.source_lobby_message_id,
                     "source_thread":source.as_ref().and_then(|s|s.thread_id),
@@ -318,10 +318,6 @@ impl MatchHandler {
         let pending_id = pending.pending_match_id;
         let setup_result = (|| -> Result<PreparedShuffle, String> {
             let game_date = cama_domain::game_date::get_game_date();
-            let lobby = match request.lobby_kind {
-                LobbyKind::Open => FirstGameLobby::Open,
-                LobbyKind::LowSkill => FirstGameLobby::LowSkill,
-            };
             let mut first_game_reserved = 0;
             if self.config.first_game_pool_daily_amount > 0 {
                 self.seeds
@@ -335,7 +331,7 @@ impl MatchHandler {
                     .seeds
                     .claim_first_game_pool(
                         Some(request.guild_id),
-                        lobby,
+                        request.lobby_kind,
                         &game_date,
                         pending.pending_match_id,
                     )
@@ -345,7 +341,7 @@ impl MatchHandler {
                 .seeds
                 .claim_wednesday_pool(
                     Some(request.guild_id),
-                    lobby,
+                    request.lobby_kind,
                     &game_date,
                     pending.pending_match_id,
                 )
@@ -653,7 +649,7 @@ impl MatchHandler {
             .extra
             .contains_key("_cama_shuffle_setup")
         {
-            let journal = json!({"phase":"prepared", "lease_until":unix_seconds().saturating_add(300),
+            let journal = json!({"phase":"prepared", "lease_until":unix_now().saturating_add(300),
                 "source_channel":snapshot.lobby_channel_id,"source_message":snapshot.lobby_message_id,
                 "source_thread":snapshot.thread_id,"origin_channel":snapshot.origin_channel_id,
                 "command_channel":context.channel_id});
@@ -1056,7 +1052,7 @@ impl MatchHandler {
         if pending.state.extra.get("shuffle_setup_complete") != Some(&json!(false)) {
             return Ok(false);
         }
-        let kind = parse_persisted_lobby_kind(pending.state.lobby_kind.as_deref());
+        let kind = pending.state.lobby();
         let operation = self.lobbies.operation_lock(pending.guild_id, kind);
         let Ok(_operation) = operation.try_lock() else {
             return Ok(true);
@@ -1071,7 +1067,7 @@ impl MatchHandler {
                 if journal
                     .get("lease_until")
                     .and_then(serde_json::Value::as_i64)
-                    .is_some_and(|until| unix_seconds() < until)
+                    .is_some_and(|until| unix_now() < until)
                 {
                     return Ok(true);
                 }
@@ -1079,7 +1075,7 @@ impl MatchHandler {
                 let guild = pending.guild_id;
                 let id = pending.pending_match_id;
                 tokio::task::spawn_blocking(move || {
-                    bets.abort_expired_shuffle_setup_atomic(Some(guild), id, unix_seconds())
+                    bets.abort_expired_shuffle_setup_atomic(Some(guild), id, unix_now())
                 })
                 .await
                 .map_err(|e| e.to_string())?

@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::*;
-use crate::boss_multi_tier::stinger_by_id;
-use crate::dig_bosses::{boss_by_id, boss_pool_for_tier, mechanic, regular_phase};
+use crate::boss_multi_tier::{mechanic_by_id, stinger_by_id};
+use crate::dig_bosses::{boss_by_id, boss_pool_for_tier, regular_phase};
 use crate::dig_loot::{
     CanonicalEventPolicy, CanonicalEventRolls, canonical_event, resolve_canonical_event_with_policy,
 };
@@ -144,7 +144,7 @@ fn test_bespoke_phase_overrides_present() {
 #[test]
 fn test_new_mechanics_well_formed() {
     for mechanic_id in PRESTIGE_FOUR_MECHANIC_IDS {
-        let definition = mechanic(mechanic_id).expect("mechanic");
+        let definition = mechanic_by_id(mechanic_id).expect("mechanic");
         assert_eq!(definition.options.len(), 3);
         assert!(definition.safe_option_index < 3);
         for option in definition.options {

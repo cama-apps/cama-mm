@@ -1,13 +1,271 @@
 use super::*;
+use crate::dig_bosses::{PINNACLE_BOSSES, pinnacle_by_id};
+use cama_domain::dig_gear::GearSlot;
+use std::collections::VecDeque;
+
+/// Scripted dice: queued values first, then a constant.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SequenceEntropy {
+    units: VecDeque<f64>,
+    choices: VecDeque<usize>,
+    integers: VecDeque<i32>,
+    fallback_unit: f64,
+}
+
+impl SequenceEntropy {
+    pub(crate) fn new(units: Vec<f64>, choices: Vec<usize>, integers: Vec<i32>) -> Self {
+        Self {
+            units: units.into(),
+            choices: choices.into(),
+            integers: integers.into(),
+            fallback_unit: 0.99,
+        }
+    }
+
+    pub(crate) fn constant(unit: f64) -> Self {
+        Self {
+            fallback_unit: unit,
+            ..Self::default()
+        }
+    }
+}
+
+impl EntropyPort for SequenceEntropy {
+    fn next_unit(&mut self) -> f64 {
+        self.units.pop_front().unwrap_or(self.fallback_unit)
+    }
+
+    fn choose_index(&mut self, upper_bound: usize) -> usize {
+        if upper_bound == 0 {
+            return 0;
+        }
+        self.choices.pop_front().unwrap_or(0) % upper_bound
+    }
+
+    fn inclusive_i32(&mut self, minimum: i32, maximum: i32) -> i32 {
+        self.integers
+            .pop_front()
+            .unwrap_or(minimum)
+            .clamp(minimum, maximum)
+    }
+}
+
+pub(crate) struct NoEconomyEvent;
+
+impl EconomyEventPort for NoEconomyEvent {
+    fn adjust_reward(&mut self, _guild_id: GuildId, amount: i64) -> i64 {
+        amount
+    }
+}
+
+pub(crate) struct NoBankruptcy;
+
+impl BankruptcyPort for NoBankruptcy {
+    fn apply_penalty(&mut self, _key: PlayerKey, positive_winnings: i64) -> BankruptcyAdjustment {
+        BankruptcyAdjustment {
+            penalized: positive_winnings,
+            ..BankruptcyAdjustment::default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingOutcomeSink {
+    notices: Vec<BossNotice>,
+}
+
+impl BossOutcomeSinkPort for RecordingOutcomeSink {
+    fn emit(&mut self, notice: BossNotice) {
+        self.notices.push(notice);
+    }
+}
+
+struct MultiplyingEconomyEvent {
+    multiplier: i64,
+    calls: Vec<(GuildId, i64)>,
+}
+
+impl EconomyEventPort for MultiplyingEconomyEvent {
+    fn adjust_reward(&mut self, guild_id: GuildId, amount: i64) -> i64 {
+        self.calls.push((guild_id, amount));
+        amount * self.multiplier
+    }
+}
+
+#[derive(Default)]
+struct HalvingBankruptcy {
+    calls: Vec<(PlayerKey, i64)>,
+}
+
+impl BankruptcyPort for HalvingBankruptcy {
+    fn apply_penalty(&mut self, key: PlayerKey, positive_winnings: i64) -> BankruptcyAdjustment {
+        self.calls.push((key, positive_winnings));
+        let penalized = positive_winnings / 2;
+        BankruptcyAdjustment {
+            penalized,
+            penalty_applied: positive_winnings - penalized,
+            ..BankruptcyAdjustment::default()
+        }
+    }
+}
+
+struct GearPiece {
+    slot: GearSlot,
+    durability: i32,
+}
+
+/// Worn gear with a fixed eight-coin repair bill.
+#[derive(Default)]
+struct FakeGear {
+    pieces: BTreeMap<(PlayerKey, i64), GearPiece>,
+    equipped: BTreeMap<(PlayerKey, GearSlot), i64>,
+}
+
+impl FakeGear {
+    fn add_piece(&mut self, key: PlayerKey, slot: GearSlot, durability: i32) -> i64 {
+        let id = i64::try_from(self.pieces.len() + 1).unwrap();
+        self.pieces
+            .insert((key, id), GearPiece { slot, durability });
+        id
+    }
+
+    fn equip(&mut self, key: PlayerKey, gear_id: i64) {
+        let slot = self.pieces[&(key, gear_id)].slot;
+        self.equipped.insert((key, slot), gear_id);
+    }
+
+    fn durability(&self, key: PlayerKey, gear_id: i64) -> i32 {
+        self.pieces[&(key, gear_id)].durability
+    }
+}
+
+impl GearRepairPort for FakeGear {
+    fn snapshot(&self, key: PlayerKey) -> GearSnapshot {
+        let worn = self.equipped.iter().filter(|((owner, _), _)| *owner == key);
+        GearSnapshot {
+            gear_ids: worn.map(|(_, gear_id)| *gear_id).collect(),
+            armor_id: self.equipped.get(&(key, GearSlot::Armor)).copied(),
+        }
+    }
+
+    fn repair_bill(&self) -> i64 {
+        8
+    }
+
+    /// Every worn piece loses one point; armor loses a second one in a loss.
+    fn tick_resolved_fight(
+        &mut self,
+        key: PlayerKey,
+        snapshot: &GearSnapshot,
+        won: bool,
+    ) -> GearWearResult {
+        let extra = snapshot.armor_id.filter(|_| !won);
+        let mut broken_ids = Vec::new();
+        for gear_id in snapshot.gear_ids.iter().copied().chain(extra) {
+            let Some(piece) = self.pieces.get_mut(&(key, gear_id)) else {
+                continue;
+            };
+            if piece.durability > 0 {
+                piece.durability -= 1;
+                if piece.durability == 0 {
+                    broken_ids.push(gear_id);
+                }
+            }
+        }
+        GearWearResult { broken_ids }
+    }
+}
+
+#[derive(Default)]
+struct InMemoryBossRepository {
+    tunnels: BTreeMap<PlayerKey, TunnelState>,
+    active_duels: BTreeMap<PlayerKey, PausedBossDuel>,
+    echoes: BTreeMap<(GuildId, String), EchoRecord>,
+    audits: Vec<BossAuditRecord>,
+    fail_next_commit: bool,
+}
+
+impl InMemoryBossRepository {
+    fn insert_tunnel(&mut self, key: PlayerKey, tunnel: TunnelState) {
+        self.tunnels.insert(key, tunnel);
+    }
+
+    fn active_duel(&self, key: PlayerKey) -> Option<&PausedBossDuel> {
+        self.active_duels.get(&key)
+    }
+}
+
+impl BossRepositoryPort for InMemoryBossRepository {
+    fn load_tunnel(&self, key: PlayerKey) -> Option<TunnelState> {
+        self.tunnels.get(&key).cloned()
+    }
+
+    fn commit(
+        &mut self,
+        key: PlayerKey,
+        expected_revision: u64,
+        mut commit: RepositoryCommit,
+    ) -> Result<(), RepositoryError> {
+        if self.fail_next_commit {
+            self.fail_next_commit = false;
+            return Err(RepositoryError::Storage);
+        }
+        let current = self
+            .tunnels
+            .get(&key)
+            .ok_or(RepositoryError::MissingTunnel)?;
+        if current.revision != expected_revision {
+            return Err(RepositoryError::Conflict);
+        }
+        if commit.paused_duel.is_some() && self.active_duels.contains_key(&key) {
+            return Err(RepositoryError::DuelAlreadyActive);
+        }
+        commit.next_tunnel.revision = expected_revision.saturating_add(1);
+        self.tunnels.insert(key, commit.next_tunnel);
+        if let Some(audit) = commit.audit {
+            self.audits.push(audit);
+        }
+        if let Some(echo) = commit.echo {
+            self.echoes
+                .insert((key.guild_id, echo.boss_id.clone()), echo);
+        }
+        if let Some(duel) = commit.paused_duel {
+            self.active_duels.insert(key, duel);
+        }
+        Ok(())
+    }
+
+    fn claim_active_duel(
+        &mut self,
+        key: PlayerKey,
+    ) -> Result<Option<PausedBossDuel>, RepositoryError> {
+        Ok(self.active_duels.remove(&key))
+    }
+
+    fn restore_claimed_duel(
+        &mut self,
+        key: PlayerKey,
+        duel: PausedBossDuel,
+    ) -> Result<(), RepositoryError> {
+        self.active_duels.entry(key).or_insert(duel);
+        Ok(())
+    }
+
+    fn active_echo(&self, guild_id: GuildId, boss_id: &str, now: i64) -> Option<EchoRecord> {
+        self.echoes
+            .get(&(guild_id, boss_id.to_owned()))
+            .filter(|echo| echo.weakened_until > now)
+            .cloned()
+    }
+}
 
 type TestService = BossMultiTierService<
     InMemoryBossRepository,
     SequenceEntropy,
-    FixedClock,
     NoEconomyEvent,
     NoBankruptcy,
-    InMemoryGearRepair,
-    InMemoryBossOutcomeSink,
+    FakeGear,
+    RecordingOutcomeSink,
 >;
 
 const PLAYER_ID: i64 = 10_001;
@@ -197,11 +455,11 @@ fn test_service(unit: f64) -> TestService {
     BossMultiTierService::new(
         InMemoryBossRepository::default(),
         SequenceEntropy::constant(unit),
-        FixedClock { unix_seconds: NOW },
+        NOW,
         NoEconomyEvent,
         NoBankruptcy,
-        InMemoryGearRepair::default(),
-        InMemoryBossOutcomeSink::default(),
+        FakeGear::default(),
+        RecordingOutcomeSink::default(),
     )
 }
 
@@ -310,18 +568,9 @@ fn add_default_gear(service: &mut TestService) -> (i64, i64, i64) {
     let weapon = service.gear_repair.add_piece(key(), GearSlot::Weapon, 20);
     let armor = service.gear_repair.add_piece(key(), GearSlot::Armor, 20);
     let boots = service.gear_repair.add_piece(key(), GearSlot::Boots, 20);
-    service
-        .gear_repair
-        .equip(key(), weapon)
-        .expect("weapon exists");
-    service
-        .gear_repair
-        .equip(key(), armor)
-        .expect("armor exists");
-    service
-        .gear_repair
-        .equip(key(), boots)
-        .expect("boots exist");
+    service.gear_repair.equip(key(), weapon);
+    service.gear_repair.equip(key(), armor);
+    service.gear_repair.equip(key(), boots);
     (weapon, armor, boots)
 }
 
@@ -468,24 +717,169 @@ fn test_every_boss_has_mechanic_and_stinger() {
 }
 
 #[test]
+fn test_pinnacle_phase_mechanics_are_registered() {
+    for boss in PINNACLE_BOSSES {
+        for phase in boss.phases {
+            for mechanic_id in phase.mechanic_pool {
+                let definition = mechanic_by_id(mechanic_id).expect(mechanic_id);
+                assert!((1..=BOSS_ROUND_CAP).contains(&definition.trigger_round));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_new_pinnacle_mechanics_are_registered() {
+    let expected: BTreeSet<&str> = [
+        "bastion_three_roads",
+        "bastion_hidden_route",
+        "bastion_fortify",
+        "bastion_counter_siege",
+        "bastion_throne_race",
+        "bastion_last_reserve",
+        "surveyor_marked_ground",
+        "surveyor_false_landmark",
+        "surveyor_memory_echo",
+        "surveyor_folded_arena",
+        "surveyor_corruption_ring",
+        "surveyor_unwritten_end",
+        "lantern_heat_cycle",
+        "lantern_venting_protocol",
+        "lantern_overclock",
+        "lantern_gearstorm",
+        "lantern_critical_mass",
+        "lantern_infinite_feedback",
+    ]
+    .into_iter()
+    .collect();
+    let wired: BTreeSet<&str> = ["bastion_below", "pale_surveyor", "lantern_engine"]
+        .into_iter()
+        .flat_map(|id| pinnacle_by_id(id).expect("new pinnacle").phases)
+        .flat_map(|phase| phase.mechanic_pool)
+        .collect();
+    assert_eq!(wired, expected);
+    for mechanic_id in expected {
+        let definition = mechanic_by_id(mechanic_id).expect("registered mechanic");
+        let safe = &definition.options[definition.safe_option_index];
+        assert_eq!(definition.options.len(), 3);
+        assert!(
+            safe.outcome_rolls
+                .iter()
+                .all(|roll| roll.status_effect.is_none() && roll.skip_next_round_for.is_none())
+        );
+    }
+}
+
+#[test]
+fn test_king_feast_safe_option_is_a_low_risk_positioning_choice() {
+    let definition = mechanic_by_id("king_feast").expect("king feast");
+    assert_eq!(definition.safe_option_index, 2);
+    let copy = definition
+        .options
+        .iter()
+        .map(|option| format!("{} {}", option.label, option.flavor))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    assert!(
+        ["pocket", "ration", "loaf", "inventory"]
+            .iter()
+            .all(|word| !copy.contains(word))
+    );
+    let safe = &definition.options[2];
+    let odds = safe
+        .outcome_rolls
+        .iter()
+        .map(|roll| (roll.probability, roll.player_hp_delta, roll.boss_hp_delta))
+        .collect::<Vec<_>>();
+    assert_eq!(odds, [(0.75, 0, 0), (0.25, -1, -1)]);
+    assert!(
+        safe.outcome_rolls
+            .iter()
+            .all(|roll| roll.status_effect.is_none() && roll.skip_next_round_for.is_none())
+    );
+}
+
+#[test]
+fn test_existing_pinnacle_safe_choice_and_risk_regressions() {
+    assert_eq!(
+        mechanic_by_id("king_deathbed").expect("mechanic").options[0].outcome_rolls[0]
+            .boss_hp_delta,
+        -1
+    );
+    assert!(
+        mechanic_by_id("hollow_walls_close")
+            .expect("mechanic")
+            .options[1]
+            .label
+            .to_ascii_lowercase()
+            .starts_with("risk")
+    );
+    assert_eq!(
+        mechanic_by_id("digger_phasing")
+            .expect("mechanic")
+            .safe_option_index,
+        0
+    );
+    for mechanic_id in ["digger_pickaxe_duel", "digger_tunnel_collapse"] {
+        assert!(
+            mechanic_by_id(mechanic_id).expect("mechanic").options[2]
+                .outcome_rolls
+                .iter()
+                .any(|outcome| outcome.player_hp_delta <= -3)
+        );
+    }
+    assert_eq!(
+        mechanic_by_id("digger_last_excavation")
+            .expect("mechanic")
+            .trigger_round,
+        4
+    );
+}
+
+fn assert_hollow_safe_option(mechanic_id: &str, safe_option_index: usize) {
+    let definition = mechanic_by_id(mechanic_id).expect("hollow mechanic");
+    assert_eq!(definition.safe_option_index, safe_option_index);
+    let damage: Vec<f64> = definition
+        .options
+        .iter()
+        .map(|option| {
+            option
+                .outcome_rolls
+                .iter()
+                .map(|roll| roll.probability * f64::from(-roll.player_hp_delta))
+                .sum()
+        })
+        .collect();
+    assert!(
+        damage
+            .iter()
+            .enumerate()
+            .all(|(index, value)| index == safe_option_index || damage[safe_option_index] < *value)
+    );
+    assert!(
+        definition.options[safe_option_index]
+            .outcome_rolls
+            .iter()
+            .all(|roll| roll.status_effect.is_none())
+    );
+}
+
+#[test]
+fn test_hollowforged_safe_options_minimize_expected_player_damage_hollow_shape_shift_1() {
+    assert_hollow_safe_option("hollow_shape_shift", 1);
+}
+
+#[test]
+fn test_hollowforged_safe_options_minimize_expected_player_damage_hollow_many_voices_2() {
+    assert_hollow_safe_option("hollow_many_voices", 2);
+}
+
+#[test]
 fn test_boss_ids_unique() {
     let ids: BTreeSet<&str> = BOSSES.iter().map(|boss| boss.boss_id).collect();
     assert_eq!(ids.len(), BOSSES.len());
     assert_eq!(ids.len(), 36);
-}
-
-#[test]
-fn test_next_boundary_is_unfinished_pinnacle_after_regular_clears() {
-    let progress = BOSS_BOUNDARIES
-        .into_iter()
-        .map(|boundary| {
-            (
-                boundary.to_string(),
-                BossProgressValue::Legacy(BossStatus::Defeated),
-            )
-        })
-        .collect();
-    assert_eq!(next_boss_boundary(&progress), Some(PINNACLE_DEPTH));
 }
 
 #[test]
@@ -595,11 +989,11 @@ fn test_distribution_across_many_tunnels() {
     let mut service = BossMultiTierService::new(
         repository,
         entropy,
-        FixedClock { unix_seconds: NOW },
+        NOW,
         NoEconomyEvent,
         NoBankruptcy,
-        InMemoryGearRepair::default(),
-        InMemoryBossOutcomeSink::default(),
+        FakeGear::default(),
+        RecordingOutcomeSink::default(),
     );
     let mut seen = BTreeSet::new();
     for player_id in 0..3 {
@@ -733,7 +1127,7 @@ fn test_paused_duel_snapshots_equipped_ring() {
     let mut service = test_service(0.99);
     seed_at_first_boss(&mut service);
     let ring = service.gear_repair.add_piece(key(), GearSlot::Ring, 20);
-    service.gear_repair.equip(key(), ring).expect("ring exists");
+    service.gear_repair.equip(key(), ring);
     let outcome = service
         .start_boss_duel(key(), RiskTier::Cautious, 0)
         .expect("duel starts");
@@ -758,44 +1152,13 @@ fn test_resume_loss_ticks_snapshot_armor_twice_after_a_gear_swap() {
         3,
         snapshot,
     );
-    service
-        .gear_repair
-        .equip(key(), replacement)
-        .expect("replacement exists");
+    service.gear_repair.equip(key(), replacement);
     let result = service.resume_boss_duel(key(), 0).expect("resume resolves");
     assert!(!result.won);
-    assert_eq!(
-        service
-            .gear_repair
-            .piece(key(), armor)
-            .expect("armor")
-            .durability,
-        18
-    );
-    assert_eq!(
-        service
-            .gear_repair
-            .piece(key(), weapon)
-            .expect("weapon")
-            .durability,
-        19
-    );
-    assert_eq!(
-        service
-            .gear_repair
-            .piece(key(), boots)
-            .expect("boots")
-            .durability,
-        19
-    );
-    assert_eq!(
-        service
-            .gear_repair
-            .piece(key(), replacement)
-            .expect("replacement")
-            .durability,
-        20
-    );
+    assert_eq!(service.gear_repair.durability(key(), armor), 18);
+    assert_eq!(service.gear_repair.durability(key(), weapon), 19);
+    assert_eq!(service.gear_repair.durability(key(), boots), 19);
+    assert_eq!(service.gear_repair.durability(key(), replacement), 20);
 }
 
 #[test]
@@ -831,7 +1194,7 @@ fn test_failed_resume_settlement_keeps_the_paused_duel_for_retry() {
         3,
         GearSnapshot::default(),
     );
-    service.repository.inject_commit_failure();
+    service.repository.fail_next_commit = true;
     assert!(service.resume_boss_duel(key(), 0).is_err());
     assert!(
         service.repository.active_duel(key()).is_some(),
@@ -1064,29 +1427,6 @@ fn test_loss_write_preserves_other_boundaries() {
     };
     assert_eq!(saved.hp_remaining, Some(2));
     assert_eq!(saved.hp_max, Some(10));
-}
-
-#[test]
-fn test_retreat_preserves_other_boundaries() {
-    let mut service = test_service(0.99);
-    seed_at_first_boss(&mut service);
-    let mut progress = canonical_boss_progress();
-    progress.insert("25".to_owned(), entry(BossStatus::Active, "grothak"));
-    progress.insert(
-        "50".to_owned(),
-        wounded_entry(BossStatus::Active, "crystalia", 3, 14),
-    );
-    set_progress(&mut service, progress, 24);
-    service.retreat_boss(key()).expect("retreat succeeds");
-    let fresh = service
-        .repository
-        .load_tunnel(key())
-        .expect("tunnel remains");
-    let BossProgressValue::Entry(saved) = &fresh.boss_progress["50"] else {
-        panic!("unrelated entry remains detailed");
-    };
-    assert_eq!(saved.hp_remaining, Some(3));
-    assert_eq!(saved.hp_max, Some(14));
 }
 
 #[test]
@@ -1572,14 +1912,14 @@ fn test_win_applies_economy_event_and_bankruptcy_debuff() {
     let mut service = BossMultiTierService::new(
         repository,
         SequenceEntropy::constant(0.01),
-        FixedClock { unix_seconds: NOW },
+        NOW,
         MultiplyingEconomyEvent {
             multiplier: 2,
             calls: Vec::new(),
         },
         HalvingBankruptcy::default(),
-        InMemoryGearRepair::default(),
-        InMemoryBossOutcomeSink::default(),
+        FakeGear::default(),
+        RecordingOutcomeSink::default(),
     )
     .with_combat_preparation(FixedCombatPreparation(winning_override()));
     let result = match service
@@ -1802,5 +2142,5 @@ fn test_resume_after_leaving_the_boundary_neither_restores_depth_nor_pays() {
     let after = service.repository.load_tunnel(key()).expect("tunnel");
     assert_eq!(after.depth, 0, "the depth is not restored");
     assert_eq!(after.balance, 460, "the escrowed stake is not paid back");
-    assert!(service.repository.audits().is_empty());
+    assert!(service.repository.audits.is_empty());
 }

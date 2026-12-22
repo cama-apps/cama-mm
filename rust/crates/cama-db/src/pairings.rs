@@ -125,29 +125,6 @@ impl PairingsRepository {
         self.connection_count.load(AtomicOrdering::Relaxed)
     }
 
-    /// Aggregate all teammate and opponent relationships from one match.
-    pub fn update_pairings_for_match(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        team1_ids: &[i64],
-        team2_ids: &[i64],
-        winning_team: i64,
-    ) -> Result<(), rusqlite::Error> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        update_match_pairings(
-            &transaction,
-            match_id,
-            guild_id,
-            team1_ids,
-            team2_ids,
-            winning_team,
-        )?;
-        transaction.commit()
-    }
-
     /// Return all rows involving one player in the requested guild.
     pub fn get_pairings_for_player(
         &self,
@@ -417,13 +394,6 @@ pub trait PairingsStore {
         guild_id: Option<i64>,
     ) -> Result<Vec<Pairing>, rusqlite::Error>;
 
-    fn get_head_to_head(
-        &self,
-        player1_id: i64,
-        player2_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Pairing>, rusqlite::Error>;
-
     fn rebuild_all_pairings(&self, guild_id: Option<i64>) -> Result<usize, rusqlite::Error>;
 }
 
@@ -434,15 +404,6 @@ impl PairingsStore for PairingsRepository {
         guild_id: Option<i64>,
     ) -> Result<Vec<Pairing>, rusqlite::Error> {
         PairingsRepository::get_pairings_for_player(self, discord_id, guild_id)
-    }
-
-    fn get_head_to_head(
-        &self,
-        player1_id: i64,
-        player2_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Pairing>, rusqlite::Error> {
-        PairingsRepository::get_head_to_head(self, player1_id, player2_id, guild_id)
     }
 
     fn rebuild_all_pairings(&self, guild_id: Option<i64>) -> Result<usize, rusqlite::Error> {
@@ -460,19 +421,6 @@ impl<S: PairingsStore> PairingsService<S> {
     #[must_use]
     pub const fn new(store: S) -> Self {
         Self { store }
-    }
-
-    pub fn get_head_to_head(
-        &self,
-        player1_id: i64,
-        player2_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Pairing>, rusqlite::Error> {
-        self.store.get_head_to_head(
-            player1_id,
-            player2_id,
-            Some(PairingsRepository::normalize_guild_id(guild_id)),
-        )
     }
 
     pub fn rebuild_all_pairings(&self, guild_id: Option<i64>) -> Result<usize, rusqlite::Error> {
@@ -706,9 +654,18 @@ mod tests {
         team2: &[i64],
         winning_team: i64,
     ) {
-        repository
-            .update_pairings_for_match(match_id, guild_id, team1, team2, winning_team)
-            .expect("update pairings for match");
+        let mut connection = repository.connection().expect("open pairings database");
+        let transaction = connection.transaction().expect("begin pairings update");
+        update_match_pairings(
+            &transaction,
+            match_id,
+            PairingsRepository::normalize_guild_id(guild_id),
+            team1,
+            team2,
+            winning_team,
+        )
+        .expect("update pairings for match");
+        transaction.commit().expect("commit pairings update");
     }
 
     fn summary(repository: &PairingsRepository, min_games: i64) -> PlayerPairingSummary {

@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Timelike, Utc};
@@ -56,41 +57,6 @@ pub fn purchase_counts<'a>(keys: impl IntoIterator<Item = &'a str>) -> BTreeMap<
     }
     counts
 }
-
-/// Every metric key a story can carry. Item stories share the key `"item"`
-/// and name the item in `DistinctStory::item`.
-pub const METRIC_KEYS: &[&str] = &[
-    "win_rate",
-    "deaths_per_game",
-    "kills_per_game",
-    "best_game",
-    "kill_loss",
-    "gpm",
-    "last_hits",
-    "hero_damage",
-    "healing",
-    "stuns",
-    "wards",
-    "stacks",
-    "runes",
-    "couriers",
-    "pings",
-    "apm",
-    "throw",
-    "comeback",
-    "rapiers",
-    "upset_win",
-    "upset_loss",
-    "win_streak",
-    "loss_streak",
-    "rating_swing",
-    "night_owl",
-    "marathon_day",
-    "hero_loyal",
-    "hero_pool",
-    "buybacks",
-    "item",
-];
 
 const MIN_PAIR_GAMES: i64 = 5;
 const MIN_PER_DIRECTION: usize = 2;
@@ -230,25 +196,6 @@ pub struct PairStory {
     pub discord_id: i64,
     pub games: i64,
     pub wins: i64,
-}
-
-/// The directions stories under `key` can take, read off the catalog; empty
-/// for an unknown key.
-#[must_use]
-pub fn metric_directions(key: &str) -> &'static [Direction] {
-    static DIRECTIONS: LazyLock<BTreeMap<&'static str, Vec<Direction>>> = LazyLock::new(|| {
-        let mut directions: BTreeMap<&'static str, Vec<Direction>> = BTreeMap::new();
-        for row in CATALOG.iter().copied().chain([item_row("")]) {
-            let known = directions.entry(row.key).or_default();
-            for direction in [Some(row.high), row.low, row.turns].into_iter().flatten() {
-                if !known.contains(&direction) {
-                    known.push(direction);
-                }
-            }
-        }
-        directions
-    });
-    DIRECTIONS.get(key).map_or(&[], Vec::as_slice)
 }
 
 struct Measure {
@@ -1060,6 +1007,62 @@ pub fn people_year(rows: &[DistinctMatch], target: i64) -> PeopleYear {
         }),
         punching_bag: best_pair(&against, winning, |a, b| a.wins.cmp(&b.wins)),
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Every metric key a story can carry. Item stories share the key `"item"`
+/// and name the item in `DistinctStory::item`.
+pub const METRIC_KEYS: &[&str] = &[
+    "win_rate",
+    "deaths_per_game",
+    "kills_per_game",
+    "best_game",
+    "kill_loss",
+    "gpm",
+    "last_hits",
+    "hero_damage",
+    "healing",
+    "stuns",
+    "wards",
+    "stacks",
+    "runes",
+    "couriers",
+    "pings",
+    "apm",
+    "throw",
+    "comeback",
+    "rapiers",
+    "upset_win",
+    "upset_loss",
+    "win_streak",
+    "loss_streak",
+    "rating_swing",
+    "night_owl",
+    "marathon_day",
+    "hero_loyal",
+    "hero_pool",
+    "buybacks",
+    "item",
+];
+
+#[cfg(any(test, feature = "test-support"))]
+/// The directions stories under `key` can take, read off the catalog; empty
+/// for an unknown key.
+#[must_use]
+pub fn metric_directions(key: &str) -> &'static [Direction] {
+    static DIRECTIONS: LazyLock<BTreeMap<&'static str, Vec<Direction>>> = LazyLock::new(|| {
+        let mut directions: BTreeMap<&'static str, Vec<Direction>> = BTreeMap::new();
+        for row in CATALOG.iter().copied().chain([item_row("")]) {
+            let known = directions.entry(row.key).or_default();
+            for direction in [Some(row.high), row.low, row.turns].into_iter().flatten() {
+                if !known.contains(&direction) {
+                    known.push(direction);
+                }
+            }
+        }
+        directions
+    });
+    DIRECTIONS.get(key).map_or(&[], Vec::as_slice)
 }
 
 #[cfg(test)]

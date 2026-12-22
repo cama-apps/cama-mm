@@ -6,6 +6,7 @@
 //! one `BEGIN IMMEDIATE`, so `linked` can never describe a partially applied
 //! setup produced by this executor.
 
+use cama_domain::dota_lobby::LobbyKind;
 use std::path::Path;
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -15,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::dota_bet_seed_repository::first_game_pool_column;
 use crate::draft_finalization::{
     DRAFT_FINALIZATION_INITIAL_STAGE, DRAFT_FINALIZATION_PLAN_VERSION,
 };
@@ -727,11 +729,9 @@ fn apply_seed(
     let first_game_reserved = integer(&intended, "first_game_reserved")?;
     let mut claim_created = false;
     if pool_mode && daily_amount > 0 && !expected_date_claimed {
-        let pool_column = match lobby_kind {
-            "open" => "first_game_open_pool",
-            "lowskill" => "first_game_lowskill_pool",
-            _ => return Err(invalid("seed lobby_kind is invalid")),
-        };
+        let lobby =
+            LobbyKind::parse(lobby_kind).ok_or_else(|| invalid("seed lobby_kind is invalid"))?;
+        let pool_column = first_game_pool_column(lobby);
         let select =
             format!("SELECT COALESCE({pool_column},0) FROM nonprofit_fund WHERE guild_id=?1");
         let pool =
@@ -1967,12 +1967,15 @@ mod tests {
             )
             .expect("link frozen financial execution plan");
         let claimed = repository
-            .claim_job_lease(
+            .claim_job_lease_for_identity(
                 &linked.completion_key,
                 linked.job.revision,
                 "worker-a",
                 LEASE_NOW,
                 LEASE_UNTIL,
+                GUILD_ID,
+                draft.session_id,
+                linked.pending_match_id,
             )
             .expect("claim financial execution job");
         LinkedFixture {

@@ -63,14 +63,17 @@ impl RatingComparisonMatchPort for FakeMatches {
 type Service = RatingComparisonService<FakeMatches>;
 
 fn service(matches: Vec<HistoricalRatingMatch>) -> Service {
-    Service::new(FakeMatches::new(matches))
+    Service::new(FakeMatches::new(matches), CamaOpenSkillSystem::default())
 }
 
 fn service_with_ratings(
     matches: Vec<HistoricalRatingMatch>,
     ratings_by_match: HashMap<MatchId, HistoricalOpenSkillRatings>,
 ) -> Service {
-    Service::new(FakeMatches::with_ratings(matches, ratings_by_match))
+    Service::new(
+        FakeMatches::with_ratings(matches, ratings_by_match),
+        CamaOpenSkillSystem::default(),
+    )
 }
 
 fn default_ratings() -> HistoricalOpenSkillRatings {
@@ -246,14 +249,14 @@ fn stored_predictions_skip_snapshot_loading_except_for_incomplete_pairs() {
     let mut complete = service(matches.clone());
     let report = complete.analyze_rating_systems(Some(1)).unwrap().unwrap();
     assert_eq!(report.match_data[0].openskill_radiant_prob, 0.7);
-    assert!(complete.match_port().os_calls.is_empty());
+    assert!(complete.matches.os_calls.is_empty());
 
     matches[2].openskill_raw_radiant_win_prob = None;
     matches[5].openskill_radiant_win_prob = None;
     let mut mixed = service(matches);
     let report = mixed.analyze_rating_systems(Some(1)).unwrap().unwrap();
     assert_eq!(report.matches_analyzed, 10);
-    assert_eq!(mixed.match_port().os_calls, [(vec![2, 5], Some(1))]);
+    assert_eq!(mixed.matches.os_calls, [(vec![2, 5], Some(1))]);
 }
 
 #[test]
@@ -266,8 +269,8 @@ fn test_analyze_returns_none_when_no_matches() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(comparison.match_port().all_calls, [Some(1)]);
-    assert!(comparison.match_port().os_calls.is_empty());
+    assert_eq!(comparison.matches.all_calls, [Some(1)]);
+    assert!(comparison.matches.os_calls.is_empty());
 }
 
 #[test]
@@ -281,7 +284,7 @@ fn test_analyze_returns_none_below_ten_complete_matches() {
             .unwrap()
             .is_none()
     );
-    assert!(comparison.match_port().os_calls.is_empty());
+    assert!(comparison.matches.os_calls.is_empty());
 }
 
 #[test]
@@ -304,7 +307,7 @@ fn test_analyze_skips_matches_missing_prob_or_rosters_then_guards() {
             .unwrap()
             .is_none()
     );
-    assert!(comparison.match_port().os_calls.is_empty());
+    assert!(comparison.matches.os_calls.is_empty());
 }
 
 #[test]
@@ -332,7 +335,7 @@ fn test_analyze_passes_guild_id_to_historical_openskill_snapshots() {
 
     assert!(result.is_some());
     assert_eq!(
-        comparison.match_port().os_calls,
+        comparison.matches.os_calls,
         [(Vec::from_iter(0..10), Some(guild_id))]
     );
 }

@@ -59,8 +59,9 @@ fn migrated_schema_metadata_and_parameterized_read_match_python_contract() {
     );
 
     let rows = repository
-        .execute_readonly(
+        .execute_readonly_guild_scoped(
             "SELECT discord_username FROM players WHERE discord_id = ?",
+            Some(11),
             &[Value::Integer(101)],
             25,
         )
@@ -208,13 +209,13 @@ fn missing_database_and_write_sql_fail_without_creating_or_mutating() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let missing = directory.path().join("missing.db");
     let missing_repository = SqliteAIQueryRepository::new(&missing);
-    assert!(missing_repository.get_all_tables().is_err());
+    assert!(missing_repository.get_schema_metadata().is_err());
     assert!(!missing.exists());
 
     let (_fixture_directory, path) = fixture();
     let repository = SqliteAIQueryRepository::new(&path);
     assert_eq!(
-        repository.execute_readonly("UPDATE players SET wins = 0", &[], 25),
+        repository.execute_readonly_guild_scoped("UPDATE players SET wins = 0", Some(11), &[], 25),
         Err(QueryRepositoryError::ReadOnlyViolation)
     );
     let wins: i64 = Connection::open(path)
@@ -237,20 +238,21 @@ fn a_runaway_generated_query_is_aborted_instead_of_pinning_the_thread() {
     let connection = Connection::open(&path).expect("seed rows");
     connection
         .execute_batch(
-            "CREATE TABLE IF NOT EXISTS runaway_probe (value INTEGER);
+            "CREATE TABLE runaway_probe (guild_id INTEGER, value INTEGER);
              WITH RECURSIVE counter(value) AS (
                  SELECT 1 UNION ALL SELECT value + 1 FROM counter WHERE value < 2000
              )
-             INSERT INTO runaway_probe(value) SELECT value FROM counter;",
+             INSERT INTO runaway_probe(guild_id, value) SELECT 11, value FROM counter;",
         )
         .expect("seed probe rows");
     drop(connection);
 
     let repository = SqliteAIQueryRepository::new(&path);
     let error = repository
-        .execute_readonly(
+        .execute_readonly_guild_scoped(
             "SELECT a.value FROM runaway_probe a, runaway_probe b, runaway_probe c
              ORDER BY a.value * b.value * c.value",
+            Some(11),
             &[],
             5,
         )

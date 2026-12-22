@@ -1,5 +1,20 @@
 use super::*;
 
+impl LaneStats {
+    const fn new(lane_role: i64, last_hits_at_10: i64) -> Self {
+        Self {
+            lane_role: Some(lane_role),
+            last_hits_at_10: Some(last_hits_at_10),
+            wards: None,
+        }
+    }
+
+    const fn with_wards(mut self, wards: i64) -> Self {
+        self.wards = Some(wards);
+        self
+    }
+}
+
 /// A standard modern lineup: 2 safe, 1 mid, 2 off, in team order
 /// carry / mid / offlaner / soft support / hard support.
 fn standard_team() -> [LaneStats; 5] {

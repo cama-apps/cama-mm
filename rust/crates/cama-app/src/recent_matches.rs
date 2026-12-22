@@ -417,25 +417,11 @@ pub fn embed_color_for_summary(summary: &RecentMatchesSummary) -> u32 {
 /// Pre-decoded hero portraits and item icons for a page of matches.
 #[derive(Clone, Debug, Default)]
 pub struct RecentMatchAssets {
-    pub(crate) heroes: BTreeMap<i64, DecodedPng>,
-    pub(crate) items: BTreeMap<i64, DecodedPng>,
+    heroes: BTreeMap<i64, DecodedPng>,
+    items: BTreeMap<i64, DecodedPng>,
 }
 
 impl RecentMatchAssets {
-    /// Insert raw PNG bytes for a hero portrait (useful in tests and custom loaders).
-    pub fn insert_hero_png(&mut self, hero_id: i64, bytes: &[u8]) {
-        if let Some(decoded) = decode_png(bytes) {
-            self.heroes.insert(hero_id, decoded);
-        }
-    }
-
-    /// Insert raw PNG bytes for an item icon (useful in tests and custom loaders).
-    pub fn insert_item_png(&mut self, item_id: i64, bytes: &[u8]) {
-        if let Some(decoded) = decode_png(bytes) {
-            self.items.insert(item_id, decoded);
-        }
-    }
-
     /// Fetch and decode hero portraits and item icons for `page_matches` using
     /// `HeroLookup`, `DotaIconLookup`, and the disk-backed `TriviaImageCache`.
     /// Missing or unreachable icons fall back cleanly without failing the render.
@@ -1314,11 +1300,12 @@ mod tests {
     fn renders_valid_png_card_with_hero_and_item_icons() {
         let matches = vec![sample_match(101, 101, true), sample_match(102, 45, false)];
         let summary = RecentMatchesSummary::from_matches(&matches);
-        let tiny = Canvas::new(4, 4, GREEN_ACCENT).encode_png();
-        let mut assets = RecentMatchAssets::default();
-        assets.insert_hero_png(101, &tiny);
-        assets.insert_item_png(96, &tiny);
-        assets.insert_item_png(1873, &tiny);
+        let icon =
+            || decode_png(&Canvas::new(4, 4, GREEN_ACCENT).encode_png()).expect("a small icon");
+        let assets = RecentMatchAssets {
+            heroes: BTreeMap::from([(101, icon())]),
+            items: BTreeMap::from([(96, icon()), (1873, icon())]),
+        };
 
         let png = render_recent_matches_card(
             "#1 stunna",

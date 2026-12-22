@@ -7,6 +7,7 @@ use cama_db::economy_event_repository::{
 use cama_db::predictions_repository::{BookSide, NewLevel, PredictionRepository};
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::game_date::game_date_for_timestamp;
+use cama_domain::mana::Land;
 use rusqlite::{Connection, params};
 
 use super::*;
@@ -1082,7 +1083,7 @@ fn dig_reads_mana_on_the_same_day_the_mana_service_assigned_it() {
         let now = chrono::DateTime::parse_from_rfc3339(instant)
             .expect("valid instant")
             .timestamp();
-        let assigned = mana_day_label_at(now).expect("mana day");
+        let assigned = cama_domain::mana::mana_day_label_at(now);
         Connection::open(database.path())
             .unwrap()
             .execute(
@@ -1094,8 +1095,9 @@ fn dig_reads_mana_on_the_same_day_the_mana_service_assigned_it() {
                 params![HELPER, GUILD, assigned],
             )
             .unwrap();
-        let effects = active_mana_effects(database.path(), HELPER, GUILD, now);
-        assert_eq!(effects.color.as_deref(), Some("Green"), "{instant}");
-        assert_eq!(effects.land.as_deref(), Some("Forest"), "{instant}");
+        let effects = ManaRepository::new(database.path())
+            .active_effects(HELPER, Some(GUILD), now)
+            .expect("active mana");
+        assert_eq!(effects.land, Some(Land::Forest), "{instant}");
     }
 }

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Normalize a missing guild identifier to the sentinel used by the Python DB contract.
+/// The stored guild ID: `0` stands for direct messages.
 #[must_use]
 pub const fn normalize_guild_id(guild_id: Option<i64>) -> i64 {
     match guild_id {
@@ -48,21 +48,24 @@ impl GuildId {
         self.0
     }
 
-    /// Normalize an optional guild to the direct-message scope.
-    #[must_use]
-    pub const fn normalize(value: Option<Self>) -> Self {
-        match value {
-            Some(guild_id) => guild_id,
-            None => Self::DIRECT_MESSAGE,
-        }
-    }
-
     /// Normalize an optional raw guild ID to the direct-message scope.
     #[must_use]
     pub const fn from_optional(value: Option<i64>) -> Self {
         Self(normalize_guild_id(value))
     }
 }
+
+/// A Discord user stored as SQLite's signed `INTEGER`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct UserId(pub i64);
+
+/// A Discord channel or thread.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ChannelId(pub i64);
+
+/// A Discord message.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct MessageId(pub i64);
 
 impl TryFrom<u64> for GuildId {
     type Error = DiscordIdOutOfRange;
@@ -90,8 +93,6 @@ mod tests {
 
     #[test]
     fn test_guild_id_normalizes_missing_guilds_to_direct_message_scope() {
-        assert_eq!(GuildId::normalize(None), GuildId::DIRECT_MESSAGE);
-        assert_eq!(GuildId::normalize(Some(GuildId(7))), GuildId(7));
         assert_eq!(GuildId::from_optional(None), GuildId(0));
         assert_eq!(GuildId::from_optional(Some(9)).value(), 9);
         assert_eq!(GuildId::default(), GuildId::DIRECT_MESSAGE);

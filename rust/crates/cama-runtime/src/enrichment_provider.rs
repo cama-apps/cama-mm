@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
@@ -44,6 +44,7 @@ use cama_db::match_draft::{MatchDraftAnalysis, MatchDraftRepository};
 use cama_db::match_recording_repository::MatchRecordingRepository;
 use cama_db::opendota_player::OpenDotaPlayerRepository;
 use cama_db::pairings_repository::{PairingsRepository, PairingsService};
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::guild_config::GuildConfigStore;
@@ -60,11 +61,11 @@ use crate::embed_colors::{DISCORD_BLUE, DISCORD_GREEN, DISCORD_GREYPLE, DISCORD_
 use crate::ids::signed_id;
 use crate::option_ext::{boolean_option, integer_option, user_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionAttachment, InteractionButton, InteractionButtonStyle,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionValue,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionAttachment, InteractionButton, InteractionButtonStyle, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 use cama_domain::formatting::escape_discord_text;
 
@@ -428,34 +429,22 @@ fn enrich_subcommands() -> Vec<CommandOptionSpec> {
 }
 
 fn matches_subcommands() -> Vec<CommandOptionSpec> {
-    let mut draft_view = CommandOptionSpec::new(
+    let draft_view = CommandOptionSpec::new(
         "view",
         "Browse matches or rank drafters",
         CommandOptionKind::String,
-    );
-    draft_view.choices = [
+    )
+    .string_choices([
         ("Matches", "matches"),
         ("Most successful drafters", "best_drafters"),
         ("Least successful drafters", "worst_drafters"),
-    ]
-    .into_iter()
-    .map(|(name, value)| CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
-    .collect();
-    let mut draft_sort =
-        CommandOptionSpec::new("sort", "Order the draft history", CommandOptionKind::String);
-    draft_sort.choices = [
-        ("All matches — newest first", "recent"),
-        ("Most imbalanced drafts", "imbalance"),
-    ]
-    .into_iter()
-    .map(|(name, value)| CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
-    .collect();
+    ]);
+    let draft_sort =
+        CommandOptionSpec::new("sort", "Order the draft history", CommandOptionKind::String)
+            .string_choices([
+                ("All matches — newest first", "recent"),
+                ("Most imbalanced drafts", "imbalance"),
+            ]);
     let mut draft_page = CommandOptionSpec::new(
         "page",
         "Page to show (default 1)",
@@ -550,7 +539,7 @@ impl OpenSkillEnrichmentPort for ConfiguredOpenSkillReplay {
     fn update_openskill_ratings_for_match(
         &self,
         match_id: cama_app::match_discovery::InternalMatchId,
-        guild_id: Option<cama_app::dedicated_lobby_channel::GuildId>,
+        guild_id: Option<cama_domain::guild::GuildId>,
     ) -> Result<OpenSkillEnrichmentResult, cama_app::match_discovery::DiscoveryPortError> {
         let guild_id = guild_id.map(|guild_id| guild_id.0);
         let (participants, with_fantasy) = self
@@ -659,7 +648,7 @@ impl DraftEnrichmentPort for RuntimeDraftAnalysis {
         match_id: i64,
         guild_id: i64,
         details: &OpenDotaMatchDetails,
-        links: &BTreeMap<cama_app::dedicated_lobby_channel::UserId, Vec<SteamId>>,
+        links: &BTreeMap<cama_domain::guild::UserId, Vec<SteamId>>,
     ) -> Result<(), String> {
         let result = self.0.enrich(match_id, guild_id, details, links);
         if let Err(error) = &result {
@@ -706,7 +695,7 @@ fn refresh_linked_match(
     enrichment.enrich_match(EnrichMatchRequest {
         internal_match_id: cama_app::match_discovery::InternalMatchId(match_id),
         valve_match_id: cama_app::match_discovery::ValveMatchId(valve_match_id),
-        guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+        guild_id: Some(cama_domain::guild::GuildId(guild_id)),
         source: existing_source
             .as_deref()
             .and_then(EnrichmentSource::from_stored)
@@ -779,7 +768,7 @@ impl RecordedMatchDiscovery for EnrichmentHandler {
             let result = run_blocking(move || {
                 Ok::<_, String>(discovery.discover_match(
                     InternalMatchId(match_id),
-                    Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+                    Some(cama_domain::guild::GuildId(guild_id)),
                     false,
                 ))
             })
@@ -1318,7 +1307,7 @@ impl EnrichmentHandler {
             let result = enrichment.enrich_match(EnrichMatchRequest {
                 internal_match_id: cama_app::match_discovery::InternalMatchId(internal_match_id),
                 valve_match_id: cama_app::match_discovery::ValveMatchId(valve_match_id),
-                guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+                guild_id: Some(cama_domain::guild::GuildId(guild_id)),
                 source: EnrichmentSource::Manual,
                 confidence: None,
                 skip_validation: force,
@@ -1442,10 +1431,10 @@ impl EnrichmentHandler {
             .map_err(response_error)?;
         let discovery = Arc::clone(&self.discovery);
         let result = run_blocking(move || {
-            Ok::<_, String>(discovery.discover_all_matches(
-                Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
-                dry_run,
-            ))
+            Ok::<_, String>(
+                discovery
+                    .discover_all_matches(Some(cama_domain::guild::GuildId(guild_id)), dry_run),
+            )
         })
         .await
         .map_err(InteractionHandlerError::from)?;
@@ -1809,7 +1798,7 @@ impl EnrichmentHandler {
                     valve_match_id: cama_app::match_discovery::ValveMatchId(
                         candidate.valve_match_id,
                     ),
-                    guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+                    guild_id: Some(cama_domain::guild::GuildId(guild_id)),
                     source: EnrichmentSource::Manual,
                     confidence: None,
                     skip_validation: true,
@@ -2993,12 +2982,6 @@ fn json_number_array(value: Option<&EnrichmentJsonValue>) -> Vec<f64> {
             _ => None,
         })
         .collect()
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

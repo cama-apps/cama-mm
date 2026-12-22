@@ -26,8 +26,8 @@ use cama_db::duel_repository::{
     DuelChallenge, DuelChallengeRepository, DuelDueKind, DuelDueResult, DuelStatus, DuelTrial,
 };
 use cama_db::guild_config_repository::GuildConfigRepository;
+use cama_domain::clock::{SharedClock, SystemClock};
 use cama_domain::guild_config::GuildConfigStore;
-use chrono::Utc;
 use tracing::{debug, error, warn};
 
 use crate::discord_transport::{DiscordAllowedMentions, DiscordMessage, GuildPlayerNameDirectory};
@@ -166,18 +166,6 @@ impl DuelFlavorRuntimePort for ProductionDuelFlavorRuntime {
     }
 }
 
-trait UnixClock: Send + Sync {
-    fn now(&self) -> i64;
-}
-
-struct UtcClock;
-
-impl UnixClock for UtcClock {
-    fn now(&self) -> i64 {
-        Utc::now().timestamp()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DuelChannelKind {
     Text,
@@ -232,7 +220,7 @@ pub struct DuelChallengesWorker {
     configured_channel_id: Option<i64>,
     discord: Arc<dyn DuelDiscordPort>,
     flavor: Arc<dyn DuelFlavorRuntimePort>,
-    clock: Arc<dyn UnixClock>,
+    clock: SharedClock,
     wake_interval: Duration,
 }
 
@@ -255,7 +243,7 @@ impl DuelChallengesWorker {
                 ai_service,
                 ai_features_default,
             )),
-            clock: Arc::new(UtcClock),
+            clock: Arc::new(SystemClock),
             wake_interval: DUEL_CHALLENGES_WAKE_INTERVAL,
         }
     }
@@ -266,7 +254,7 @@ impl DuelChallengesWorker {
         configured_channel_id: Option<i64>,
         discord: Arc<dyn DuelDiscordPort>,
         flavor: Arc<dyn DuelFlavorRuntimePort>,
-        clock: Arc<dyn UnixClock>,
+        clock: SharedClock,
         wake_interval: Duration,
     ) -> Self {
         Self {
@@ -282,8 +270,8 @@ impl DuelChallengesWorker {
     async fn due_challenge_ids(&self, now: i64) -> Result<Vec<(i64, i64)>, String> {
         let repository = self.repository.clone();
         tokio::task::spawn_blocking(move || {
-            let mut service = DuelApplicationService::new(repository, move || now as f64);
-            service.get_due_challenge_ids(now)
+            let mut service = DuelApplicationService::new(repository, now);
+            service.get_due_challenge_ids()
         })
         .await
         .map_err(|error| format!("duel due-list blocking task failed: {error}"))?
@@ -298,7 +286,7 @@ impl DuelChallengesWorker {
     ) -> Result<Option<DuelChallenge>, String> {
         let repository = self.repository.clone();
         tokio::task::spawn_blocking(move || {
-            let mut service = DuelApplicationService::new(repository, move || now as f64);
+            let mut service = DuelApplicationService::new(repository, now);
             service.get_challenge(challenge_id, guild_id)
         })
         .await
@@ -315,8 +303,8 @@ impl DuelChallengesWorker {
     ) -> Result<Option<DuelDueResult>, String> {
         let repository = self.repository.clone();
         tokio::task::spawn_blocking(move || {
-            let mut service = DuelApplicationService::new(repository, move || now as f64);
-            service.process_due(challenge_id, guild_id, now, claim_reminders)
+            let mut service = DuelApplicationService::new(repository, now);
+            service.process_due(challenge_id, guild_id, claim_reminders)
         })
         .await
         .map_err(|error| format!("duel claim blocking task failed: {error}"))?
@@ -327,7 +315,7 @@ impl DuelChallengesWorker {
         let repository = self.repository.clone();
         let now = self.clock.now();
         tokio::task::spawn_blocking(move || {
-            let mut service = DuelApplicationService::new(repository, move || now as f64);
+            let mut service = DuelApplicationService::new(repository, now);
             service.rearm_reminder(&result)
         })
         .await
@@ -339,7 +327,7 @@ impl DuelChallengesWorker {
         let repository = self.repository.clone();
         let now = self.clock.now();
         tokio::task::spawn_blocking(move || {
-            let mut service = DuelApplicationService::new(repository, move || now as f64);
+            let mut service = DuelApplicationService::new(repository, now);
             service.confirm_expiry_announced(&result)
         })
         .await

@@ -8,32 +8,10 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
-use rusqlite::{OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{TransactionBehavior, params, params_from_iter};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MatchEnrichmentMetadata {
-    pub match_id: i64,
-    pub guild_id: i64,
-    pub valve_match_id: Option<i64>,
-    pub enrichment_source: Option<String>,
-    pub enrichment_confidence: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MatchEnrichmentUpdate {
-    pub match_id: i64,
-    pub guild_id: Option<i64>,
-    pub valve_match_id: i64,
-    pub duration_seconds: i64,
-    pub radiant_score: i64,
-    pub dire_score: i64,
-    pub game_mode: i64,
-    pub enrichment_source: String,
-    pub enrichment_confidence: Option<f64>,
-}
 
 #[derive(Debug, Error)]
 pub enum MatchDiscoveryRepositoryError {
@@ -79,92 +57,6 @@ impl MatchDiscoveryRepository {
             Some(guild_id) => guild_id,
             None => 0,
         }
-    }
-
-    pub fn update_match_enrichment(
-        &self,
-        update: &MatchEnrichmentUpdate,
-    ) -> Result<bool, MatchDiscoveryRepositoryError> {
-        let connection = self.connection()?;
-        let changed = if let Some(guild_id) = update.guild_id {
-            connection.execute(
-                "UPDATE matches
-                    SET valve_match_id = ?1,
-                        duration_seconds = ?2,
-                        radiant_score = ?3,
-                        dire_score = ?4,
-                        game_mode = ?5,
-                        enrichment_source = ?6,
-                        enrichment_confidence = ?7
-                  WHERE match_id = ?8 AND guild_id = ?9",
-                params![
-                    update.valve_match_id,
-                    update.duration_seconds,
-                    update.radiant_score,
-                    update.dire_score,
-                    update.game_mode,
-                    update.enrichment_source,
-                    update.enrichment_confidence,
-                    update.match_id,
-                    Self::normalize_guild_id(Some(guild_id)),
-                ],
-            )?
-        } else {
-            connection.execute(
-                "UPDATE matches
-                    SET valve_match_id = ?1,
-                        duration_seconds = ?2,
-                        radiant_score = ?3,
-                        dire_score = ?4,
-                        game_mode = ?5,
-                        enrichment_source = ?6,
-                        enrichment_confidence = ?7
-                  WHERE match_id = ?8",
-                params![
-                    update.valve_match_id,
-                    update.duration_seconds,
-                    update.radiant_score,
-                    update.dire_score,
-                    update.game_mode,
-                    update.enrichment_source,
-                    update.enrichment_confidence,
-                    update.match_id,
-                ],
-            )?
-        };
-        Ok(changed != 0)
-    }
-
-    pub fn enrichment_metadata(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<MatchEnrichmentMetadata>, MatchDiscoveryRepositoryError> {
-        let connection = self.connection()?;
-        let row = if let Some(guild_id) = guild_id {
-            connection
-                .query_row(
-                    "SELECT match_id, guild_id, valve_match_id,
-                            enrichment_source, enrichment_confidence
-                       FROM matches
-                      WHERE match_id = ?1 AND guild_id = ?2",
-                    params![match_id, Self::normalize_guild_id(Some(guild_id))],
-                    metadata_from_row,
-                )
-                .optional()?
-        } else {
-            connection
-                .query_row(
-                    "SELECT match_id, guild_id, valve_match_id,
-                            enrichment_source, enrichment_confidence
-                       FROM matches
-                      WHERE match_id = ?1",
-                    [match_id],
-                    metadata_from_row,
-                )
-                .optional()?
-        };
-        Ok(row)
     }
 
     /// Clear match-level and dependent enrichment in one transaction.
@@ -307,16 +199,6 @@ impl MatchDiscoveryRepository {
             usize::try_from(complete).unwrap_or_default(),
         ))
     }
-}
-
-fn metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MatchEnrichmentMetadata> {
-    Ok(MatchEnrichmentMetadata {
-        match_id: row.get(0)?,
-        guild_id: row.get(1)?,
-        valve_match_id: row.get(2)?,
-        enrichment_source: row.get(3)?,
-        enrichment_confidence: row.get(4)?,
-    })
 }
 
 fn clear_match_enrichment_sql() -> &'static str {
@@ -574,47 +456,41 @@ mod tests {
             .expect("insert enriched participant");
     }
 
-    fn enrich(
-        repository: &MatchDiscoveryRepository,
-        match_id: i64,
-        guild_id: i64,
-        source: &str,
-        confidence: Option<f64>,
-    ) {
-        assert!(
-            repository
-                .update_match_enrichment(&MatchEnrichmentUpdate {
-                    match_id,
-                    guild_id: Some(guild_id),
-                    valve_match_id: match_id * 100,
-                    duration_seconds: 2_400,
-                    radiant_score: 35,
-                    dire_score: 22,
-                    game_mode: 2,
-                    enrichment_source: source.to_owned(),
-                    enrichment_confidence: confidence,
-                })
-                .expect("enrich fixture match")
-        );
+    fn enrich(file: &NamedTempFile, match_id: i64) {
+        Connection::open(file.path())
+            .expect("open fixture")
+            .execute(
+                "UPDATE matches SET valve_match_id = match_id * 100, duration_seconds = 2400,
+                        radiant_score = 35, dire_score = 22, game_mode = 2,
+                        enrichment_source = 'manual', enrichment_confidence = NULL
+                 WHERE match_id = ?1",
+                [match_id],
+            )
+            .expect("enrich fixture match");
+    }
+
+    /// The stored Valve match ID and enrichment source.
+    fn enrichment(file: &NamedTempFile, match_id: i64) -> (Option<i64>, Option<String>) {
+        Connection::open(file.path())
+            .expect("open fixture")
+            .query_row(
+                "SELECT valve_match_id, enrichment_source FROM matches WHERE match_id = ?1",
+                [match_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("load fixture match")
     }
 
     #[test]
     fn test_wipe_match_enrichment() {
         let (file, repository) = repository();
         insert_match(&file, 1, GUILD);
-        enrich(&repository, 1, GUILD, "manual", None);
+        enrich(&file, 1);
         let connection = Connection::open(file.path()).expect("fixture connection");
         connection
             .execute("INSERT INTO match_draft_analysis(match_id) VALUES (1)", [])
             .unwrap();
-        assert_eq!(
-            repository
-                .enrichment_metadata(1, Some(GUILD))
-                .expect("load metadata")
-                .expect("match")
-                .valve_match_id,
-            Some(100)
-        );
+        assert_eq!(enrichment(&file, 1).0, Some(100));
 
         assert!(
             repository
@@ -631,14 +507,7 @@ mod tests {
             0
         );
 
-        assert_eq!(
-            repository
-                .enrichment_metadata(1, Some(GUILD))
-                .expect("load wiped metadata")
-                .expect("match")
-                .valve_match_id,
-            None
-        );
+        assert_eq!(enrichment(&file, 1).0, None);
     }
 
     #[test]
@@ -646,34 +515,22 @@ mod tests {
         let (file, repository) = repository();
         insert_match(&file, 501, 100);
         insert_match(&file, 502, 200);
-        enrich(&repository, 501, 100, "auto", None);
-        enrich(&repository, 502, 200, "auto", None);
+        enrich(&file, 501);
+        enrich(&file, 502);
 
         assert!(
             !repository
                 .wipe_match_enrichment(502, Some(100))
                 .expect("wrong guild is a no-op")
         );
-        assert_eq!(
-            repository
-                .enrichment_metadata(502, Some(200))
-                .expect("load other guild")
-                .expect("other match")
-                .valve_match_id,
-            Some(50_200)
-        );
+        assert_eq!(enrichment(&file, 502).0, Some(50_200));
 
         assert!(
             repository
                 .wipe_match_enrichment(502, Some(200))
                 .expect("owning guild wipes")
         );
-        let metadata = repository
-            .enrichment_metadata(502, Some(200))
-            .expect("load wiped match")
-            .expect("match remains");
-        assert_eq!(metadata.valve_match_id, None);
-        assert_eq!(metadata.enrichment_source, None);
+        assert_eq!(enrichment(&file, 502), (None, None));
     }
 
     #[test]
@@ -693,21 +550,14 @@ mod tests {
         for match_id in 1..=3 {
             insert_match(&file, match_id, GUILD);
         }
-        enrich(&repository, 1, GUILD, "manual", None);
-        enrich(&repository, 2, GUILD, "auto", Some(0.9));
+        enrich(&file, 1);
+        enrich(&file, 2);
 
         assert_eq!(repository.get_enriched_count(Some(GUILD)).unwrap(), 2);
         assert_eq!(repository.wipe_all_enrichments(Some(GUILD)).unwrap(), 2);
         assert_eq!(repository.get_enriched_count(Some(GUILD)).unwrap(), 0);
         for match_id in [1, 2] {
-            assert_eq!(
-                repository
-                    .enrichment_metadata(match_id, Some(GUILD))
-                    .unwrap()
-                    .unwrap()
-                    .valve_match_id,
-                None
-            );
+            assert_eq!(enrichment(&file, match_id).0, None);
         }
     }
 
@@ -741,27 +591,12 @@ mod tests {
     }
 
     #[test]
-    fn test_enrichment_source_and_confidence_stored() {
-        let (file, repository) = repository();
-        insert_match(&file, 1, GUILD);
-
-        enrich(&repository, 1, GUILD, "auto", Some(0.85));
-
-        let metadata = repository
-            .enrichment_metadata(1, Some(GUILD))
-            .expect("load metadata")
-            .expect("match");
-        assert_eq!(metadata.enrichment_source.as_deref(), Some("auto"));
-        assert_eq!(metadata.enrichment_confidence, Some(0.85));
-    }
-
-    #[test]
     fn test_enrichment_wipes_delete_normalized_bans() {
         let (file, repository) = repository();
         insert_match(&file, 11, GUILD);
         insert_match(&file, 12, GUILD);
-        enrich(&repository, 11, GUILD, "auto", Some(1.0));
-        enrich(&repository, 12, GUILD, "manual", None);
+        enrich(&file, 11);
+        enrich(&file, 12);
         let connection = Connection::open(file.path()).expect("open fixture");
         for (match_id, discord_id) in [(11, 101), (12, 202)] {
             connection
@@ -790,7 +625,7 @@ mod tests {
     fn test_single_enrichment_wipe_deletes_normalized_bans() {
         let (file, repository) = repository();
         insert_match(&file, 21, GUILD);
-        enrich(&repository, 21, GUILD, "manual", None);
+        enrich(&file, 21);
         Connection::open(file.path())
             .expect("open fixture")
             .execute(
@@ -816,8 +651,8 @@ mod tests {
         let (file, repository) = repository();
         insert_match(&file, 31, GUILD);
         insert_match(&file, 32, GUILD);
-        enrich(&repository, 31, GUILD, "auto", Some(1.0));
-        enrich(&repository, 32, GUILD, "manual", None);
+        enrich(&file, 31);
+        enrich(&file, 32);
         let connection = Connection::open(file.path()).expect("open fixture");
         for (match_id, discord_id) in [(31, 101), (32, 202)] {
             connection
@@ -852,7 +687,7 @@ mod tests {
         let (file, _) = repository();
         let repository = MatchDiscoveryRepository::with_trace(file.path(), capture_trace);
         insert_match(&file, 42, GUILD);
-        enrich(&repository, 42, GUILD, "manual", None);
+        enrich(&file, 42);
         TRACE_STATEMENTS
             .lock()
             .expect("trace statements lock")
@@ -873,7 +708,7 @@ mod tests {
     fn stronger_wipe_clears_participants_bans_and_wrapped_facts() {
         let (file, repository) = repository();
         insert_match(&file, 1, GUILD);
-        enrich(&repository, 1, GUILD, "auto", Some(1.0));
+        enrich(&file, 1);
         let connection = Connection::open(file.path()).expect("open fixture");
         connection
             .execute(

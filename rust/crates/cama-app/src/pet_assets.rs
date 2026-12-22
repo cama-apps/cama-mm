@@ -924,34 +924,6 @@ const fn instinct_color(instinct: PetInstinct) -> Rgba {
 }
 
 #[must_use]
-pub fn render_pet_card(request: &PetRenderRequest<'_>) -> RasterImage {
-    let mut card = RasterImage::solid_card(Rgba(28, 24, 39, 255));
-    for slot in LayerSlot::ORDER {
-        let layer = render_layer(
-            slot,
-            request.species_id,
-            request.stage,
-            request.mood,
-            request.seed,
-        );
-        if slot == LayerSlot::Front {
-            if let Some(accessory) = request.accessory {
-                let mut accessory_layer = RasterImage::transparent_card();
-                draw_accessory(&mut accessory_layer, accessory, request.stage);
-                card.overlay(&accessory_layer, 0, 0, false);
-            }
-            if let Some(evolution) = request.evolution {
-                let mut evolution_layer = RasterImage::transparent_card();
-                draw_evolution(&mut evolution_layer, evolution, request.stage, request.seed);
-                card.overlay(&evolution_layer, 0, 0, false);
-            }
-        }
-        card.overlay(&layer, 0, 0, false);
-    }
-    card
-}
-
-#[must_use]
 pub fn render_egg_card(seed: i64) -> RasterImage {
     let mut random = DeterministicRandom::new(seed as u64);
     let mut image = RasterImage::solid_card(Rgba(39, 31, 52, 255));
@@ -1048,17 +1020,6 @@ pub struct AuthoredAsset {
     pub extension: String,
 }
 
-impl AuthoredAsset {
-    #[must_use]
-    pub fn png(image: RasterImage) -> Self {
-        Self {
-            bytes: image.encode_png(),
-            decoded: Some(image),
-            extension: "png".to_owned(),
-        }
-    }
-}
-
 pub trait AuthoredPetAssets {
     fn load(&self, base_name: &str) -> Option<AuthoredAsset>;
 }
@@ -1123,26 +1084,8 @@ impl AuthoredPetAssets for FilesystemPetAssets {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoAuthoredPetAssets;
-
-impl AuthoredPetAssets for NoAuthoredPetAssets {
-    fn load(&self, _base_name: &str) -> Option<AuthoredAsset> {
-        None
-    }
-}
-
 pub trait PetCardRenderer {
     fn render(&mut self, request: &PetRenderRequest<'_>) -> RasterImage;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProceduralPetRenderer;
-
-impl PetCardRenderer for ProceduralPetRenderer {
-    fn render(&mut self, request: &PetRenderRequest<'_>) -> RasterImage {
-        render_pet_card(request)
-    }
 }
 
 /// Production renderer matching Python's hybrid component-pack fallback:
@@ -1171,12 +1114,6 @@ impl HybridPetRenderer {
     #[must_use]
     pub fn production() -> Self {
         Self::new("/app/assets/pets/components")
-    }
-
-    pub fn clear_caches(&mut self) {
-        self.pools.clear();
-        self.images.clear();
-        self.anchors.clear();
     }
 
     fn stage_key(stage: PetStage) -> &'static str {
@@ -1365,28 +1302,6 @@ impl HybridPetRenderer {
             }
         }
         layer
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn manifest_token(&mut self) -> u64 {
-        let mut paths = Vec::new();
-        for stage in ["baby", "adult"] {
-            for slot in LayerSlot::ORDER {
-                paths.extend(self.pool(stage, slot));
-            }
-        }
-        paths.sort();
-        paths.dedup();
-        paths.iter().fold(0xcbf2_9ce4_8422_2325, |hash, path| {
-            path.file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .unwrap_or_default()
-                .bytes()
-                .fold(hash, |hash, byte| {
-                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-                })
-        })
     }
 }
 

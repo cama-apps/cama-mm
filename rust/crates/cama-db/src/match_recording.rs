@@ -26,14 +26,6 @@ pub enum TeamSide {
 
 impl TeamSide {
     #[must_use]
-    pub const fn number(self) -> i64 {
-        match self {
-            Self::Radiant => 1,
-            Self::Dire => 2,
-        }
-    }
-
-    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Radiant => "radiant",
@@ -86,27 +78,6 @@ pub struct IncomeAwardRequest<'a> {
     /// Treat `(player, source, related_type, related_id)` as the durable
     /// marker for an already-applied credit.
     pub exact_once: bool,
-}
-
-impl<'a> IncomeAwardRequest<'a> {
-    #[must_use]
-    pub const fn ordinary(discord_id: i64, gross: i64, source: &'a str) -> Self {
-        Self {
-            discord_id,
-            gross,
-            garnishment_rate: 0.0,
-            apply_bankruptcy_penalty: false,
-            bankruptcy_penalty_rate_per_game: 0.0,
-            vanity_tax_rate: 0.0,
-            low_priority_tax_rate: 0.0,
-            decrement_bankruptcy_penalty: false,
-            source,
-            related_type: None,
-            related_id: None,
-            reason: source,
-            exact_once: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -299,20 +270,6 @@ impl MatchRecordingRepository {
         )?;
         transaction.commit()?;
         Ok(())
-    }
-
-    pub fn gc_statistics(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<String>, MatchRecordingRepositoryError> {
-        self.connection()?.query_row(
-            "SELECT statistics.payload_json FROM match_gc_statistics AS statistics
-             JOIN matches ON matches.match_id=statistics.match_id AND matches.guild_id=statistics.guild_id
-              AND matches.valve_match_id=statistics.valve_match_id
-             WHERE statistics.match_id=?1 AND statistics.guild_id=?2",
-            params![match_id, Self::normalize_guild_id(guild_id)], |row| row.get(0),
-        ).optional().map_err(Into::into)
     }
 
     /// Credit generated income with Python's exact ordering in one

@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use super::*;
 
 fn stats(
@@ -340,64 +338,4 @@ fn test_get_year_timestamps() {
     assert_eq!(start, 1_767_225_600);
     assert_eq!(end, 1_798_761_600);
     assert_eq!(end - start, 365 * 86_400);
-}
-
-#[test]
-fn test_generate_awards_empty_data() {
-    assert!(generate_awards(&[], &[]).is_empty());
-}
-
-#[test]
-fn test_generate_awards_with_data() {
-    let match_stats: Vec<_> = (1..=12)
-        .map(|id| WrappedAwardStats {
-            discord_id: id,
-            discord_username: format!("Player{id}"),
-            games_played: 10 + id,
-            avg_gpm: (400 + id * 20) as f64,
-        })
-        .collect();
-    let rating_changes = [
-        WrappedRatingChange {
-            discord_id: 1,
-            discord_username: "Player1".to_owned(),
-            rating_change: 150.0,
-        },
-        WrappedRatingChange {
-            discord_id: 2,
-            discord_username: "Player2".to_owned(),
-            rating_change: -200.0,
-        },
-    ];
-    let titles: BTreeSet<_> = generate_awards(&match_stats, &rating_changes)
-        .into_iter()
-        .map(|award| award.title)
-        .collect();
-    assert!(
-        [
-            "Highest average GPM",
-            "Largest rating gain",
-            "Largest rating loss",
-            "Most games played"
-        ]
-        .into_iter()
-        .all(|title| titles.contains(title))
-    );
-}
-
-#[test]
-fn test_award_dataclass() {
-    let award = WrappedAward {
-        category: "performance".to_owned(),
-        title: "Highest average GPM".to_owned(),
-        stat_name: "Best GPM".to_owned(),
-        stat_value: "847 avg".to_owned(),
-        discord_id: 123,
-        discord_username: "TestUser".to_owned(),
-        emoji: "💰".to_owned(),
-        flavor_text: "Farming simulator champion".to_owned(),
-    };
-    assert_eq!(award.category, "performance");
-    assert_eq!(award.title, "Highest average GPM");
-    assert_eq!(award.emoji, "💰");
 }

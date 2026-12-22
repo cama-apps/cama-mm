@@ -110,17 +110,6 @@ pub struct AutomaticBasisPointBetRequest {
     pub basis_points: i64,
 }
 
-/// Exact automatic wager amount.  This is the persistence counterpart for
-/// callers that have already applied their own policy rounding.  Each
-/// request is idempotent for one pending match and un-attributed automatic
-/// wager, so a retry cannot debit or insert a second row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AutomaticAmountBetRequest {
-    pub discord_id: i64,
-    pub team: BettingTeam,
-    pub amount: i64,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlindBetCandidate {
     pub discord_id: i64,
@@ -227,16 +216,6 @@ pub struct ConfiguredInvestmentRequest {
     /// An empty map retains the standalone repository method's historical
     /// behavior and uses the locked balance snapshot instead.
     pub starting_balances: BTreeMap<i64, i64>,
-}
-
-struct ConfiguredInvestmentBatch<'a> {
-    guild_id: Option<i64>,
-    pending_match_id: Option<i64>,
-    bet_time: i64,
-    radiant_ids: &'a [i64],
-    dire_ids: &'a [i64],
-    max_debt: i64,
-    starting_balances: Option<&'a BTreeMap<i64, i64>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -480,35 +459,6 @@ impl BettingServiceRepository {
         Ok(changed > 0)
     }
 
-    /// Test fixture: place exact automatic wagers through the same locked
-    /// snapshot path as the production basis-point seam.
-    #[cfg(test)]
-    pub(crate) fn place_automatic_amount_bets_atomic(
-        &self,
-        guild_id: Option<i64>,
-        pending_match_id: Option<i64>,
-        bet_time: i64,
-        requests: &[AutomaticAmountBetRequest],
-        max_debt: i64,
-    ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
-        let candidates = requests
-            .iter()
-            .map(|request| ExactAutomaticCandidate {
-                discord_id: request.discord_id,
-                team: request.team,
-                amount: Some(request.amount),
-                basis_points: None,
-            })
-            .collect::<Vec<_>>();
-        self.place_exact_automatic_bets_atomic(
-            guild_id,
-            pending_match_id,
-            bet_time,
-            &candidates,
-            max_debt,
-        )
-    }
-
     /// Place automatic wagers sized from exact basis points of the balance
     /// snapshot taken by the same SQLite transaction.  Basis-point rounding
     /// matches Python's `round(balance * fraction)` ties-to-even behavior.
@@ -518,32 +468,6 @@ impl BettingServiceRepository {
         pending_match_id: Option<i64>,
         bet_time: i64,
         requests: &[AutomaticBasisPointBetRequest],
-        max_debt: i64,
-    ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
-        let candidates = requests
-            .iter()
-            .map(|request| ExactAutomaticCandidate {
-                discord_id: request.discord_id,
-                team: request.team,
-                amount: None,
-                basis_points: Some(request.basis_points),
-            })
-            .collect::<Vec<_>>();
-        self.place_exact_automatic_bets_atomic(
-            guild_id,
-            pending_match_id,
-            bet_time,
-            &candidates,
-            max_debt,
-        )
-    }
-
-    fn place_exact_automatic_bets_atomic(
-        &self,
-        guild_id: Option<i64>,
-        pending_match_id: Option<i64>,
-        bet_time: i64,
-        candidates: &[ExactAutomaticCandidate],
         max_debt: i64,
     ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
         let guild_id = Self::normalize_guild_id(guild_id);
@@ -568,9 +492,9 @@ impl BettingServiceRepository {
         let balance_snapshot = balance_snapshot(
             &transaction,
             guild_id,
-            &candidates
+            &requests
                 .iter()
-                .map(|candidate| candidate.discord_id)
+                .map(|request| request.discord_id)
                 .collect::<Vec<_>>(),
         )?;
         let mut outcome = AutomaticBetOutcome {
@@ -579,29 +503,29 @@ impl BettingServiceRepository {
             balance_snapshot,
         };
 
-        for candidate in candidates {
-            transaction.execute_batch("SAVEPOINT exact_automatic_bet_candidate")?;
-            let result = exact_automatic_candidate(ExactAutomaticContext {
+        for request in requests {
+            transaction.execute_batch("SAVEPOINT automatic_bet")?;
+            let result = place_automatic_bet(AutomaticBetContext {
                 transaction: &transaction,
                 guild_id,
                 pending_match_id,
                 payload: payload.as_deref(),
                 bet_time,
-                candidate: *candidate,
+                request: *request,
                 max_debt,
                 balances: &outcome.balance_snapshot,
             });
             match result {
                 Ok(record) => {
-                    transaction.execute_batch("RELEASE SAVEPOINT exact_automatic_bet_candidate")?;
+                    transaction.execute_batch("RELEASE SAVEPOINT automatic_bet")?;
                     outcome.created.push(record);
                 }
                 Err(error) if is_candidate_skip(&error) => {
                     transaction.execute_batch(
-                        "ROLLBACK TO SAVEPOINT exact_automatic_bet_candidate;
-                         RELEASE SAVEPOINT exact_automatic_bet_candidate",
+                        "ROLLBACK TO SAVEPOINT automatic_bet;
+                         RELEASE SAVEPOINT automatic_bet",
                     )?;
-                    outcome.skipped.push(candidate.discord_id);
+                    outcome.skipped.push(request.discord_id);
                 }
                 Err(error) => return Err(error),
             }
@@ -619,48 +543,7 @@ impl BettingServiceRepository {
         &self,
         request: ConfiguredInvestmentRequest,
     ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
-        self.create_configured_investment_bets_atomic_with_starting_balances(
-            ConfiguredInvestmentBatch {
-                guild_id: request.guild_id,
-                pending_match_id: request.pending_match_id,
-                bet_time: request.bet_time,
-                radiant_ids: &request.radiant_ids,
-                dire_ids: &request.dire_ids,
-                max_debt: request.max_debt,
-                starting_balances: Some(&request.starting_balances),
-            },
-        )
-    }
-
-    /// Test fixture: configured investments without shuffle-start balances.
-    #[cfg(test)]
-    pub(crate) fn create_configured_investment_bets_atomic(
-        &self,
-        guild_id: Option<i64>,
-        pending_match_id: Option<i64>,
-        bet_time: i64,
-        radiant_ids: &[i64],
-        dire_ids: &[i64],
-        max_debt: i64,
-    ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
-        self.create_configured_investment_bets_atomic_with_starting_balances(
-            ConfiguredInvestmentBatch {
-                guild_id,
-                pending_match_id,
-                bet_time,
-                radiant_ids,
-                dire_ids,
-                max_debt,
-                starting_balances: None,
-            },
-        )
-    }
-
-    fn create_configured_investment_bets_atomic_with_starting_balances(
-        &self,
-        batch: ConfiguredInvestmentBatch<'_>,
-    ) -> Result<AutomaticBetOutcome, BettingServiceRepositoryError> {
-        let ConfiguredInvestmentBatch {
+        let ConfiguredInvestmentRequest {
             guild_id: requested_guild_id,
             pending_match_id,
             bet_time,
@@ -668,7 +551,7 @@ impl BettingServiceRepository {
             dire_ids,
             max_debt,
             starting_balances,
-        } = batch;
+        } = request;
         let guild_id = Self::normalize_guild_id(requested_guild_id);
         let target_ids = radiant_ids
             .iter()
@@ -684,11 +567,11 @@ impl BettingServiceRepository {
         }
         let mut team_by_player = BTreeMap::new();
         for discord_id in radiant_ids {
-            team_by_player.insert(*discord_id, BettingTeam::Radiant);
+            team_by_player.insert(discord_id, BettingTeam::Radiant);
         }
         for discord_id in dire_ids {
             team_by_player
-                .entry(*discord_id)
+                .entry(discord_id)
                 .or_insert(BettingTeam::Dire);
         }
 
@@ -728,8 +611,9 @@ impl BettingServiceRepository {
         };
         for position in positions {
             let Some(starting_balance) = starting_balances
-                .and_then(|balances| balances.get(&position.investor_id).copied())
-                .or_else(|| outcome.balance_snapshot.get(&position.investor_id).copied())
+                .get(&position.investor_id)
+                .or_else(|| outcome.balance_snapshot.get(&position.investor_id))
+                .copied()
             else {
                 outcome.skipped.push(position.investor_id);
                 continue;
@@ -1273,29 +1157,6 @@ impl BettingServiceRepository {
         )?;
         transaction.commit()?;
         Ok(true)
-    }
-
-    /// Settle untagged rows exactly once. Seed reservation/return is owned by
-    /// `dota_bet_seed_repository`; the optional seed split is intentionally
-    /// absent here so monetary stock cannot be consumed twice.
-    pub fn settle_pending_bets_atomic(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        since_ts: i64,
-        pending_match_id: Option<i64>,
-        winning_team: BettingTeam,
-        mode: BettingMode,
-    ) -> Result<SettlementResult, BettingServiceRepositoryError> {
-        self.settle_pending_bets_with_adjustments_atomic(
-            match_id,
-            guild_id,
-            since_ts,
-            pending_match_id,
-            winning_team,
-            mode,
-            &BetSettlementAdjustments::default(),
-        )
     }
 
     /// Settle gross payouts while netting bankruptcy from positive aggregate
@@ -2007,35 +1868,27 @@ fn rounded_basis_points(
         .ok_or(BettingServiceRepositoryError::WagerOverflow)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ExactAutomaticCandidate {
-    discord_id: i64,
-    team: BettingTeam,
-    amount: Option<i64>,
-    basis_points: Option<i64>,
-}
-
-struct ExactAutomaticContext<'transaction, 'connection, 'payload, 'balance> {
+struct AutomaticBetContext<'transaction, 'connection, 'payload, 'balance> {
     transaction: &'transaction Transaction<'connection>,
     guild_id: i64,
     pending_match_id: Option<i64>,
     payload: Option<&'payload str>,
     bet_time: i64,
-    candidate: ExactAutomaticCandidate,
+    request: AutomaticBasisPointBetRequest,
     max_debt: i64,
     balances: &'balance BTreeMap<i64, i64>,
 }
 
-fn exact_automatic_candidate(
-    context: ExactAutomaticContext<'_, '_, '_, '_>,
+fn place_automatic_bet(
+    context: AutomaticBetContext<'_, '_, '_, '_>,
 ) -> Result<PendingBetRecord, BettingServiceRepositoryError> {
-    let ExactAutomaticContext {
+    let AutomaticBetContext {
         transaction,
         guild_id,
         pending_match_id,
         payload,
         bet_time,
-        candidate,
+        request: automatic,
         max_debt,
         balances,
     } = context;
@@ -2044,29 +1897,24 @@ fn exact_automatic_candidate(
         guild_id,
         pending_match_id,
         bet_time,
-        candidate.discord_id,
+        automatic.discord_id,
     )? {
         return Err(BettingServiceRepositoryError::AutomaticBetAlreadyExists(
-            candidate.discord_id,
+            automatic.discord_id,
         ));
     }
-    let balance = balances.get(&candidate.discord_id).copied().ok_or(
+    let balance = balances.get(&automatic.discord_id).copied().ok_or(
         BettingServiceRepositoryError::MissingPlayer {
-            discord_id: candidate.discord_id,
+            discord_id: automatic.discord_id,
             guild_id,
         },
     )?;
-    let amount = match (candidate.amount, candidate.basis_points) {
-        (Some(amount), None) => amount,
-        (None, Some(basis_points)) => rounded_basis_points(balance, basis_points)?,
-        _ => return Err(BettingServiceRepositoryError::InvalidWager),
-    };
     let request = PlaceBetRequest {
         guild_id: Some(guild_id),
         pending_match_id: pending_match_id.unwrap_or_default(),
-        discord_id: candidate.discord_id,
-        team: candidate.team,
-        amount,
+        discord_id: automatic.discord_id,
+        team: automatic.team,
+        amount: rounded_basis_points(balance, automatic.basis_points)?,
         bet_time,
         leverage: 1,
         max_debt,
@@ -2075,7 +1923,7 @@ fn exact_automatic_candidate(
             transaction,
             guild_id,
             pending_match_id,
-            candidate.team,
+            automatic.team,
         )?,
     };
     if let Some(payload) = payload {

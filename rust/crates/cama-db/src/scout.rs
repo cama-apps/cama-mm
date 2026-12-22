@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::params_from_iter;
 use thiserror::Error;
 
-use crate::{open_runtime_connection, steam_identity};
+use crate::open_runtime_connection;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeroStat {
@@ -44,16 +44,6 @@ pub trait ScoutDataPort {
     ) -> Result<BTreeMap<i64, i64>, Self::Error>;
 
     fn match_count(&self, discord_ids: &[i64], guild_id: Option<i64>) -> Result<i64, Self::Error>;
-}
-
-pub trait SteamIdsPort {
-    type Error;
-
-    fn steam_ids_bulk(
-        &self,
-        discord_ids: &[i64],
-        guild_id: Option<i64>,
-    ) -> Result<BTreeMap<i64, Vec<i64>>, Self::Error>;
 }
 
 #[derive(Clone, Debug)]
@@ -209,22 +199,6 @@ impl ScoutRepository {
             .query_row(&sql, params_from_iter(parameters), |row| row.get(0))
             .map_err(Into::into)
     }
-
-    pub fn get_steam_ids_bulk(
-        &self,
-        discord_ids: &[i64],
-        guild_id: Option<i64>,
-    ) -> Result<BTreeMap<i64, Vec<i64>>, ScoutRepositoryError> {
-        if discord_ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let connection = open_runtime_connection(&self.path)?;
-        Ok(
-            steam_identity::steam_ids_bulk(&connection, discord_ids, guild_id)?
-                .into_iter()
-                .collect(),
-        )
-    }
 }
 
 impl ScoutDataPort for ScoutRepository {
@@ -248,38 +222,6 @@ impl ScoutDataPort for ScoutRepository {
 
     fn match_count(&self, discord_ids: &[i64], guild_id: Option<i64>) -> Result<i64, Self::Error> {
         self.get_match_count_for_players(discord_ids, guild_id)
-    }
-}
-
-impl SteamIdsPort for ScoutRepository {
-    type Error = ScoutRepositoryError;
-
-    fn steam_ids_bulk(
-        &self,
-        discord_ids: &[i64],
-        guild_id: Option<i64>,
-    ) -> Result<BTreeMap<i64, Vec<i64>>, Self::Error> {
-        self.get_steam_ids_bulk(discord_ids, guild_id)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct PlayerSteamService<P> {
-    port: P,
-}
-
-impl<P> PlayerSteamService<P> {
-    pub const fn new(port: P) -> Self {
-        Self { port }
-    }
-}
-
-impl<P: SteamIdsPort> PlayerSteamService<P> {
-    pub fn get_steam_ids_bulk(
-        &self,
-        discord_ids: &[i64],
-    ) -> Result<BTreeMap<i64, Vec<i64>>, P::Error> {
-        self.port.steam_ids_bulk(discord_ids, None)
     }
 }
 
@@ -598,56 +540,6 @@ mod tests {
                 .get_bans_for_players(&[100], Some(GUILD))
                 .expect("normalized Scout ban read"),
             BTreeMap::from([(10, 1)])
-        );
-    }
-
-    #[test]
-    fn test_empty_list_returns_empty_dict() {
-        let fixture = Fixture::new();
-        let service = PlayerSteamService::new(fixture.repository());
-        assert_eq!(
-            service.get_steam_ids_bulk(&[]).expect("empty bulk read"),
-            BTreeMap::new()
-        );
-    }
-
-    #[test]
-    fn test_returns_all_linked_accounts() {
-        let fixture = Fixture::new();
-        fixture.player(100, "Solo");
-        fixture.player(200, "Smurf");
-        for (discord_id, steam_id, primary, added_at) in [
-            (100, 111_111, 1, 10),
-            (200, 333_333, 0, 10),
-            (200, 222_222, 1, 20),
-        ] {
-            fixture
-                .connection
-                .execute(
-                    "INSERT INTO player_steam_ids
-                         (discord_id, steam_id, is_primary, added_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![discord_id, steam_id, primary, added_at],
-                )
-                .expect("insert Steam account");
-        }
-
-        let result = PlayerSteamService::new(fixture.repository())
-            .get_steam_ids_bulk(&[100, 200])
-            .expect("bulk Steam read");
-        assert_eq!(result[&100], [111_111]);
-        assert_eq!(result[&200], [222_222, 333_333]);
-    }
-
-    #[test]
-    fn test_player_without_steam_id_has_empty_list() {
-        let fixture = Fixture::new();
-        fixture.player(100, "NoSteam");
-        assert_eq!(
-            PlayerSteamService::new(fixture.repository())
-                .get_steam_ids_bulk(&[100])
-                .expect("bulk Steam read"),
-            BTreeMap::from([(100, Vec::new())])
         );
     }
 }

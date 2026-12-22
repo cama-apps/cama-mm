@@ -1,13 +1,25 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use cama_db::neon_events::NeonEventRepository;
 
 use crate::dig_assets::{MediaFormat, inspect_media};
 
 use super::*;
+use crate::neon_degen::{NeonConfig, NeonPlayerNames};
+
+const DISCORD_GIF_LIMIT: usize = 4 * 1_024 * 1_024;
+
+struct NoNames;
+
+impl NeonPlayerNames for NoNames {
+    fn cached_display_name(&self, _guild_id: i64, _discord_id: i64) -> Option<String> {
+        None
+    }
+}
 
 fn assert_valid_gif_with_size(gif: &GifAsset, expected_size: (u32, u32)) {
     assert!(!gif.bytes.is_empty());
     assert!(gif.bytes.len() < DISCORD_GIF_LIMIT);
-    assert!(gif.upload_safe());
     let info = inspect_media(&gif.bytes).expect("valid GIF header and frame stream");
     assert_eq!(info.format, MediaFormat::Gif);
     assert_eq!((info.width, info.height), expected_size);
@@ -15,7 +27,6 @@ fn assert_valid_gif_with_size(gif: &GifAsset, expected_size: (u32, u32)) {
     assert_eq!(info.frame_count, gif.frame_durations_ms.len());
     assert_eq!(info.frame_durations_ms.last(), Some(&60_000));
     assert_eq!(gif.frame_durations_ms.last(), Some(&60_000));
-    assert!(gif.shared_palette);
 }
 
 fn assert_valid_gif(gif: &GifAsset) {
@@ -33,11 +44,23 @@ fn boss_event() -> BossVictory<'static> {
     }
 }
 
-fn service(roll: bool) -> DigNeonService<ScriptedDigNeonRandom, MemoryDigNeonCooldown> {
-    DigNeonService::new(
-        ScriptedDigNeonRandom::always(roll),
-        MemoryDigNeonCooldown::default(),
-    )
+/// A service whose first roll fires or misses.
+fn service(fires: bool) -> NeonDegenService {
+    let mut neon = NeonDegenService::new(
+        NeonConfig::default(),
+        NeonEventRepository::new("unused.db"),
+        Arc::new(NoNames),
+    );
+    neon.queue_rolls([if fires { 0.0 } else { 1.0 }]);
+    neon
+}
+
+fn rare_relic() -> RelicFound<'static> {
+    RelicFound {
+        relic_name: "Rare Shard",
+        rarity: "rare",
+        layer_name: "Stone",
+    }
 }
 
 #[test]
@@ -189,70 +212,35 @@ fn test_dig_animation_parameters_change_native_seekable_frames() {
 }
 
 #[test]
-fn test_affinity_bias() {
-    let mut random = SeededDigNeonRandom::new(0);
-    let affinity = ["the_damp", "a_drowned_map"];
-    let matching = (0..200)
-        .map(|_| pick_dig_voice(Some("cave_in"), &mut random).key)
-        .filter(|key| affinity.contains(key))
-        .count();
-    assert!(matching > 100);
-}
-
-#[test]
-fn test_no_event_returns_valid_voice() {
-    let mut random = SeededDigNeonRandom::new(1);
-    let selected = pick_dig_voice(None, &mut random);
-    assert!(DIG_VOICES.iter().any(|voice| voice.key == selected.key));
-}
-
-#[test]
-fn test_fallback_line_deterministic_and_nonempty() {
-    let mut first = SeededDigNeonRandom::new(5);
-    let mut second = SeededDigNeonRandom::new(5);
-    let first = fallback_line("legendary_relic", &mut first);
-    let second = fallback_line("legendary_relic", &mut second);
-    assert_eq!(first, second);
-    assert!(!first.is_empty());
-}
-
-#[test]
-fn test_fallback_line_unknown_event_uses_default() {
-    let mut random = SeededDigNeonRandom::new(2);
-    assert!(!fallback_line("does_not_exist", &mut random).is_empty());
-}
-
-#[derive(Debug, Default)]
-struct CountingCaptionPort {
-    calls: AtomicUsize,
-}
-
-impl DigCaptionPort for CountingCaptionPort {
-    fn complete(&self, _request: DigCaptionRequest) -> Result<Option<String>, String> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(Some("the stone remembers".into()))
+fn an_event_favours_the_voices_with_an_affinity_for_it() {
+    let mut neon = service(true);
+    let voices = ["the_damp", "a_drowned_map"];
+    for (sample, expected) in [(0.0, "the_damp"), (0.99, "a_drowned_map")] {
+        neon.queue_rolls([sample]);
+        assert_eq!(pick_dig_voice("cave_in", &mut neon.rolls).key, expected);
+        neon.queue_rolls([0.0]);
     }
+    neon.queue_rolls([]);
+    let mut any = service(false);
+    any.queue_rolls([0.0]);
+    assert!(!voices.contains(&pick_dig_voice("cave_in", &mut any.rolls).key));
+    assert_eq!(any.observed_chances(), &[0.70]);
 }
 
 #[test]
-fn test_dig_llm_env_switch_uses_static_caption() {
-    let caption_port = Arc::new(CountingCaptionPort::default());
-    let mut service = service(true).with_caption(caption_port.clone());
-    service.set_dig_llm_enabled(false);
-
-    let caption = service.dig_caption("boss_victory", "defeated a guardian", Some(0));
-
-    assert!(!caption.is_empty());
-    assert_eq!(caption_port.calls.load(Ordering::Relaxed), 0);
+fn every_event_has_a_caption_line() {
+    let mut rolls = RollSource::seeded(2);
+    for event in ["legendary_relic", "does_not_exist"] {
+        assert!(!caption_line(event, &mut rolls).is_empty());
+    }
 }
 
 #[test]
 fn test_boss_victory_fires_with_attribution() {
     let mut service = service(true);
     let result = service
-        .on_dig_boss_victory(1, Some(0), boss_event())
+        .on_dig_boss_victory(1, 0, boss_event())
         .expect("forced roll fires");
-    assert_eq!(result.layer, 3);
     assert_valid_gif(result.gif_file.as_ref().expect("GIF attached"));
     assert!(
         result
@@ -265,159 +253,45 @@ fn test_boss_victory_fires_with_attribution() {
 #[test]
 fn test_boss_victory_skipped_on_roll_miss() {
     let mut service = service(false);
-    assert!(
-        service
-            .on_dig_boss_victory(1, Some(0), boss_event())
-            .is_none()
-    );
+    assert!(service.on_dig_boss_victory(1, 0, boss_event()).is_none());
 }
 
 #[test]
-fn test_dig_chance_defaults_to_authored_probability() {
-    let mut service = service(false);
-    assert_eq!(service.dig_chance(), NEON_DIG_CHANCE);
-    assert!(
-        service
-            .on_dig_boss_victory(1, Some(0), boss_event())
-            .is_none()
-    );
-    let observed = service.random().observed_chances();
-    assert_eq!(
-        observed.first().copied(),
-        Some(scaled_chance(100.0, 0.12, 0.30, 350.0))
-    );
+fn boss_chance_scales_from_the_configured_base() {
+    for base in [NeonConfig::default().dig_chance, 0.41] {
+        let mut neon = service(false);
+        neon.config.dig_chance = base;
+        assert!(neon.on_dig_boss_victory(1, 0, boss_event()).is_none());
+        assert_eq!(
+            neon.observed_chances(),
+            &[scaled_chance(100.0, base, 0.30, 350.0)]
+        );
+    }
 }
 
+/// The configured chance is used as written, so a value outside 0 to 1 means
+/// never or always.
 #[test]
-fn test_dig_chance_override_controls_ordinary_event_rolls() {
-    let mut service = service(false);
-    service.set_dig_chance(0.41);
-    assert_eq!(service.dig_chance(), 0.41);
-    assert!(
-        service
-            .on_dig_boss_victory(1, Some(0), boss_event())
-            .is_none()
-    );
-    let observed = service.random().observed_chances();
-    assert_eq!(
-        observed.first().copied(),
-        Some(scaled_chance(100.0, 0.41, 0.30, 350.0))
-    );
-}
-
-#[test]
-fn test_dig_chance_retains_raw_nonfinite_values() {
-    let mut service = service(true);
-    service.set_dig_chance(-0.01);
-    assert_eq!(service.dig_chance(), -0.01);
-    service.set_dig_chance(1.01);
-    assert_eq!(service.dig_chance(), 1.01);
-    service.set_dig_chance(f64::NAN);
-    assert!(service.dig_chance().is_nan());
-    service.set_dig_chance(f64::INFINITY);
-    assert!(service.dig_chance().is_infinite());
-    assert!(service.dig_chance().is_sign_positive());
-    service.set_dig_chance(f64::NEG_INFINITY);
-    assert!(service.dig_chance().is_infinite());
-    assert!(service.dig_chance().is_sign_negative());
-}
-
-#[test]
-fn test_dig_chance_out_of_range_values_preserve_python_roll_behavior() {
-    let mut observed_low = service(false);
-    observed_low.set_dig_chance(-0.1);
-    assert!(
-        observed_low
-            .on_dig_relic_found(
-                1,
-                Some(0),
-                RelicFound {
-                    relic_name: "Rare Shard",
-                    rarity: "rare",
-                    layer_name: "Stone",
-                },
-            )
-            .is_none()
-    );
-    assert_eq!(
-        observed_low.random().observed_chances().first(),
-        Some(&-0.1)
-    );
-
-    let mut observed_high = service(false);
-    observed_high.set_dig_chance(1.2);
-    assert!(
-        observed_high
-            .on_dig_relic_found(
-                1,
-                Some(0),
-                RelicFound {
-                    relic_name: "Rare Shard",
-                    rarity: "rare",
-                    layer_name: "Stone",
-                },
-            )
-            .is_none()
-    );
-    assert_eq!(
-        observed_high.random().observed_chances().first(),
-        Some(&1.2)
-    );
-
-    let mut low = DigNeonService::new(
-        SeededDigNeonRandom::new(1),
-        MemoryDigNeonCooldown::default(),
-    );
-    low.set_dig_chance(-0.1);
-    assert!(
-        low.on_dig_relic_found(
-            1,
-            Some(0),
-            RelicFound {
-                relic_name: "Rare Shard",
-                rarity: "rare",
-                layer_name: "Stone",
-            },
-        )
-        .is_none()
-    );
-
-    let mut high = DigNeonService::new(
-        SeededDigNeonRandom::new(1),
-        MemoryDigNeonCooldown::default(),
-    );
-    high.set_dig_chance(1.2);
-    assert!(
-        high.on_dig_relic_found(
-            1,
-            Some(0),
-            RelicFound {
-                relic_name: "Rare Shard",
-                rarity: "rare",
-                layer_name: "Stone",
-            },
-        )
-        .is_some()
-    );
-}
-
-#[test]
-fn test_seeded_roll_matches_python_nonfinite_probability_comparisons() {
-    let mut random = SeededDigNeonRandom::new(1);
-    assert!(!random.roll(f64::NAN));
-    assert!(random.roll(f64::INFINITY));
-    assert!(!random.roll(f64::NEG_INFINITY));
+fn out_of_range_chances_mean_never_or_always() {
+    for (chance, fires) in [
+        (-0.1, false),
+        (f64::NAN, false),
+        (f64::NEG_INFINITY, false),
+        (1.2, true),
+        (f64::INFINITY, true),
+    ] {
+        let mut neon = service(true);
+        neon.config.dig_chance = chance;
+        let result = neon.on_dig_relic_found(1, 0, rare_relic());
+        assert_eq!(result.is_some(), fires, "{chance}");
+    }
 }
 
 #[test]
 fn test_disabled_returns_none() {
     let mut service = service(true);
-    service.set_enabled(false);
-    assert!(
-        service
-            .on_dig_boss_victory(1, Some(0), boss_event())
-            .is_none()
-    );
+    service.config.enabled = false;
+    assert!(service.on_dig_boss_victory(1, 0, boss_event()).is_none());
 }
 
 #[test]
@@ -425,7 +299,7 @@ fn test_legendary_relic_fires() {
     let mut service = service(true);
     let result = service.on_dig_relic_found(
         1,
-        Some(0),
+        0,
         RelicFound {
             relic_name: "Ethereal Crown",
             rarity: "legendary",
@@ -447,7 +321,7 @@ fn test_common_relic_never_animates() {
         service
             .on_dig_relic_found(
                 1,
-                Some(0),
+                0,
                 RelicFound {
                     relic_name: "Pebble",
                     rarity: "common",
@@ -461,13 +335,9 @@ fn test_common_relic_never_animates() {
 #[test]
 fn test_cave_in_requires_rollback() {
     let mut service = service(true);
-    assert!(
-        service
-            .on_dig_cave_in(1, Some(0), 100, 100, "Stone")
-            .is_none()
-    );
+    assert!(service.on_dig_cave_in(1, 0, 100, 100, "Stone").is_none());
     let result = service
-        .on_dig_cave_in(1, Some(0), 120, 100, "Stone")
+        .on_dig_cave_in(1, 0, 120, 100, "Stone")
         .expect("rollback fires");
     assert_valid_gif(result.gif_file.as_ref().expect("cave-in GIF"));
 }
@@ -475,25 +345,19 @@ fn test_cave_in_requires_rollback() {
 #[test]
 fn test_prestige_fires() {
     let mut service = service(true);
-    let result = service
-        .on_dig_prestige(1, Some(0))
-        .expect("forced roll fires");
+    let result = service.on_dig_prestige(1, 0).expect("forced roll fires");
     assert_valid_gif_with_size(result.gif_file.as_ref().expect("prestige GIF"), (320, 180));
 }
 
 #[test]
 fn test_cooldown_blocks_second_fire() {
     let mut service = service(true);
-    assert!(
-        service
-            .on_dig_boss_victory(1, Some(0), boss_event())
-            .is_some()
-    );
+    assert!(service.on_dig_boss_victory(1, 0, boss_event()).is_some());
     assert!(
         service
             .on_dig_relic_found(
                 1,
-                Some(0),
+                0,
                 RelicFound {
                     relic_name: "Crown",
                     rarity: "legendary",

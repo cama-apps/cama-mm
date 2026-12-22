@@ -15,15 +15,6 @@ fn sqlite_repositories_satisfy_the_complete_pet_application_ports() {
     assert_production_ports::<PetRepository, SqlitePetPlayerPort>();
 }
 
-#[derive(Clone, Copy)]
-struct FixedClock(i64);
-
-impl Clock for FixedClock {
-    fn now(&self) -> i64 {
-        self.0
-    }
-}
-
 #[test]
 fn production_service_admits_migrated_sqlite_and_recovers_pet_after_restart() {
     const NOW: i64 = 1_800_000_000;
@@ -41,7 +32,7 @@ fn production_service_admits_migrated_sqlite_and_recovers_pet_after_restart() {
         .expect("fund pet owner");
 
     let mut first =
-        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), FixedClock(NOW), 20);
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), move || NOW, 20);
     let adopted = first.adopt(OWNER, Some(GUILD), "Blep", "standard").unwrap();
     assert_eq!(adopted.pet.name, "Blep");
     assert_eq!(
@@ -53,7 +44,7 @@ fn production_service_admits_migrated_sqlite_and_recovers_pet_after_restart() {
     let mut restarted = SqlitePetCommandService::new(
         file.path(),
         SeededPetRandom::new(11),
-        FixedClock(NOW + EGG_HATCH_SECONDS),
+        move || NOW + EGG_HATCH_SECONDS,
         20,
     );
     let status = restarted.status(OWNER, Some(GUILD)).unwrap();
@@ -78,7 +69,7 @@ fn production_status_surfaces_the_upbringing_hint_from_recorded_activity() {
         .update_balance(OWNER, Some(GUILD), 1_000)
         .expect("fund pet owner");
     let mut service =
-        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), FixedClock(NOW), 20);
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), move || NOW, 20);
     service
         .adopt(OWNER, Some(GUILD), "Blep", "standard")
         .unwrap();
@@ -87,7 +78,7 @@ fn production_status_surfaces_the_upbringing_hint_from_recorded_activity() {
     let mut service = SqlitePetCommandService::new(
         file.path(),
         SeededPetRandom::new(11),
-        FixedClock(hatched + 100),
+        move || hatched + 100,
         20,
     );
     assert_eq!(
@@ -129,7 +120,7 @@ fn production_altar_is_atomic_and_recovers_the_rebirth_after_restart() {
         .expect("fund pet owner");
 
     let mut service =
-        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(17), FixedClock(NOW), 20);
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(17), move || NOW, 20);
     let adopted = service
         .adopt(OWNER, Some(GUILD), "Offering", "standard")
         .unwrap();
@@ -144,12 +135,8 @@ fn production_altar_is_atomic_and_recovers_the_rebirth_after_restart() {
         )
         .expect("resolve offered pet species");
 
-    let mut service = SqlitePetCommandService::new(
-        file.path(),
-        SeededPetRandom::new(17),
-        FixedClock(ritual_at),
-        20,
-    );
+    let mut service =
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(17), move || ritual_at, 20);
     let preview = service.sacrifice_preview(OWNER, Some(GUILD)).unwrap();
     assert_eq!(preview.fee, 50);
     let outcome = service.sacrifice(OWNER, Some(GUILD), "Rebirth").unwrap();
@@ -161,7 +148,7 @@ fn production_altar_is_atomic_and_recovers_the_rebirth_after_restart() {
     let mut restarted = SqlitePetCommandService::new(
         file.path(),
         SeededPetRandom::new(99),
-        FixedClock(ritual_at + 1),
+        move || ritual_at + 1,
         20,
     );
     let status = restarted.status(OWNER, Some(GUILD)).unwrap();
@@ -198,7 +185,7 @@ fn production_sweep_rehydrates_durable_eating_outcome_after_restart() {
 
     let adult_at = NOW + EGG_HATCH_SECONDS + ADULT_AGE_SECONDS;
     let mut service =
-        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(13), FixedClock(NOW), 20);
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(13), move || NOW, 20);
     let adopted = service
         .adopt(OWNER, Some(GUILD), "Dinner", "standard")
         .unwrap();
@@ -219,12 +206,8 @@ fn production_sweep_rehydrates_durable_eating_outcome_after_restart() {
             params![adult_at, adopted.pet.pet_id],
         )
         .expect("refresh adult hunger anchor");
-    let mut service = SqlitePetCommandService::new(
-        file.path(),
-        SeededPetRandom::new(13),
-        FixedClock(adult_at),
-        20,
-    );
+    let mut service =
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(13), move || adult_at, 20);
     let pet = service
         .status(OWNER, Some(GUILD))
         .unwrap()
@@ -251,7 +234,7 @@ fn production_sweep_rehydrates_durable_eating_outcome_after_restart() {
     let mut restarted = SqlitePetCommandService::new(
         file.path(),
         SeededPetRandom::new(99),
-        FixedClock(adult_at + 1),
+        move || adult_at + 1,
         20,
     );
     let outcome = restarted.sweep().expect("restart sweep succeeds");
@@ -284,7 +267,7 @@ fn production_sweep_names_the_claim_activated_pet_across_instances() {
         .expect("fund pet owner");
 
     let mut service =
-        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), FixedClock(NOW), 20);
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), move || NOW, 20);
     let first = service
         .adopt(OWNER, Some(GUILD), "Blep", "standard")
         .unwrap()
@@ -307,12 +290,8 @@ fn production_sweep_names_the_claim_activated_pet_across_instances() {
     // Instance 1 (a command path) lazily claims the starvation death, which
     // auto-activates the oldest stabled pet, "Second".
     let claim_at = first.hatched_at + 6 * DAY;
-    let mut claimer = SqlitePetCommandService::new(
-        file.path(),
-        SeededPetRandom::new(11),
-        FixedClock(claim_at),
-        20,
-    );
+    let mut claimer =
+        SqlitePetCommandService::new(file.path(), SeededPetRandom::new(11), move || claim_at, 20);
     let _ = claimer.status(OWNER, Some(GUILD));
     drop(claimer);
     assert!(
@@ -342,7 +321,7 @@ fn production_sweep_names_the_claim_activated_pet_across_instances() {
     let mut sweeper = SqlitePetCommandService::new(
         file.path(),
         SeededPetRandom::new(99),
-        FixedClock(claim_at + 200),
+        move || claim_at + 200,
         20,
     );
     let outcome = sweeper.sweep().expect("announcing sweep succeeds");

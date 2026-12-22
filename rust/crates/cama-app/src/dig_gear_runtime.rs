@@ -71,7 +71,6 @@ pub struct DigGearRuntimePanel {
     pub relics: Vec<DigGearRuntimeRelic>,
     pub relic_cap: i32,
     pub balance: i64,
-    pub trim_notice: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,7 +121,6 @@ pub enum DigGearRuntimeAction {
     BuyGear { slot: String, tier: i32 },
     EquipRelic { artifact_row_id: i64 },
     UnequipRelic { artifact_row_id: i64 },
-    PopTrimNotice,
 }
 
 impl DigGearRuntimeAction {
@@ -137,7 +135,6 @@ impl DigGearRuntimeAction {
             Self::BuyGear { .. } => "gear_buy",
             Self::EquipRelic { .. } => "relic_equip",
             Self::UnequipRelic { .. } => "relic_unequip",
-            Self::PopTrimNotice => "relic_trim_notice",
         }
     }
 }
@@ -327,7 +324,6 @@ fn service_from_snapshot(snapshot: &DigGearRuntimeSnapshot) -> GearService {
             snapshot.gear.clone(),
             snapshot.artifacts.clone(),
             snapshot.next_gear_id,
-            snapshot.next_artifact_id,
             snapshot.clock,
         ),
     }
@@ -356,22 +352,14 @@ fn apply_action(
         DigGearRuntimeAction::BuyGear { slot, tier } if slot == "weapon" => {
             buy_pickaxe(service, discord_id, guild_id, *tier)?
         }
-        DigGearRuntimeAction::BuyGear { slot, tier } => service
-            .buy_gear(discord_id, guild_id, slot, *tier)
-            .map_err(|_| DigGearRuntimeError::AggregatePersistence)?,
+        DigGearRuntimeAction::BuyGear { slot, tier } => {
+            service.buy_gear(discord_id, guild_id, slot, *tier)
+        }
         DigGearRuntimeAction::EquipRelic { artifact_row_id } => {
             service.equip_relic(discord_id, guild_id, *artifact_row_id)
         }
         DigGearRuntimeAction::UnequipRelic { artifact_row_id } => {
             service.unequip_relic(discord_id, guild_id, *artifact_row_id)
-        }
-        DigGearRuntimeAction::PopTrimNotice => {
-            let popped = service.pop_relic_trim_notice(discord_id, guild_id);
-            ActionResult {
-                success: popped,
-                error: (!popped).then(|| "There is no relic trim notice.".to_owned()),
-                ..ActionResult::default()
-            }
         }
     })
 }
@@ -383,10 +371,7 @@ fn buy_pickaxe(
     target_tier: i32,
 ) -> Result<ActionResult, DigGearRuntimeError> {
     let Some(tunnel) = service.store.tunnel(discord_id, guild_id).cloned() else {
-        return Ok(ActionResult {
-            error: Some("You don't have a tunnel.".to_owned()),
-            ..ActionResult::default()
-        });
+        return Ok(ActionResult::error("You don't have a tunnel."));
     };
     let owned_tier = service
         .store
@@ -396,76 +381,47 @@ fn buy_pickaxe(
     let target = u8::try_from(target_tier).ok();
     if target != owned_tier.checked_add(1) {
         if target.is_some_and(|tier| tier <= owned_tier) {
-            return Ok(ActionResult {
-                error: Some("You already have that pickaxe tier or higher.".to_owned()),
-                ..ActionResult::default()
-            });
+            return Ok(ActionResult::error(
+                "You already have that pickaxe tier or higher.",
+            ));
         }
         let next_name = owned_tier
             .checked_add(1)
             .and_then(|tier| WEAPON_TIERS.get(usize::from(tier)))
             .map_or("next tier", pickaxe_display_name);
-        return Ok(ActionResult {
-            error: Some(format!(
-                "Buy {next_name} first — pickaxes upgrade one tier at a time."
-            )),
-            ..ActionResult::default()
-        });
+        return Ok(ActionResult::error(format!(
+            "Buy {next_name} first — pickaxes upgrade one tier at a time."
+        )));
     }
     if usize::from(owned_tier) >= WEAPON_TIERS.len().saturating_sub(1) {
-        return Ok(ActionResult {
-            error: Some("Already at max pickaxe tier.".to_owned()),
-            ..ActionResult::default()
-        });
+        return Ok(ActionResult::error("Already at max pickaxe tier."));
     }
     let definition = &WEAPON_TIERS[usize::from(target.expect("checked target tier"))];
     let reached_depth = tunnel.depth.max(tunnel.max_depth);
     if reached_depth < definition.depth_required {
-        return Ok(ActionResult {
-            error: Some(format!(
-                "Need depth {} (you have {reached_depth}).",
-                definition.depth_required
-            )),
-            ..ActionResult::default()
-        });
+        return Ok(ActionResult::error(format!(
+            "Need depth {} (you have {reached_depth}).",
+            definition.depth_required
+        )));
     }
     if tunnel.prestige_level < definition.prestige_required {
-        return Ok(ActionResult {
-            error: Some(format!(
-                "Need prestige level {}.",
-                definition.prestige_required
-            )),
-            ..ActionResult::default()
-        });
+        return Ok(ActionResult::error(format!(
+            "Need prestige level {}.",
+            definition.prestige_required
+        )));
     }
-    let balance = service.store.balance(discord_id, guild_id);
-    if balance < definition.shop_price {
-        return Ok(ActionResult {
-            error: Some(format!(
-                "Costs {} JC but you only have {balance} JC.",
-                definition.shop_price
-            )),
-            ..ActionResult::default()
-        });
-    }
-    let Some(gear_id) = service
-        .store
-        .atomic_purchase_gear(
-            discord_id,
-            guild_id,
+    let Some(gear_id) = service.store.purchase_gear(
+        discord_id,
+        guild_id,
+        definition.shop_price,
+        GearSlot::Weapon,
+        definition.tier,
+    ) else {
+        return Ok(ActionResult::error(format!(
+            "Costs {} JC but you only have {} JC.",
             definition.shop_price,
-            GearSlot::Weapon,
-            definition.tier,
-        )
-        .map_err(|_| DigGearRuntimeError::AggregatePersistence)?
-    else {
-        return Ok(ActionResult {
-            error: Some(format!(
-                "Costs {} JC but you no longer have it.",
-                definition.shop_price
-            )),
-            ..ActionResult::default()
-        });
+            service.store.balance(discord_id, guild_id)
+        )));
     };
     service
         .store
@@ -516,7 +472,6 @@ fn panel_from_snapshot(snapshot: &DigGearRuntimeSnapshot) -> DigGearRuntimePanel
         &snapshot.artifacts,
         snapshot.tunnel.prestige_level,
         snapshot.balance,
-        snapshot.tunnel.relic_trim_notice,
     )
 }
 
@@ -526,7 +481,6 @@ fn panel_from_state(state: &DigGearRuntimeState) -> DigGearRuntimePanel {
         &state.artifacts,
         state.tunnel.prestige_level,
         state.balance,
-        state.tunnel.relic_trim_notice,
     )
 }
 
@@ -535,7 +489,6 @@ fn panel(
     artifacts: &[Artifact],
     prestige: i32,
     balance: i64,
-    trim_notice: bool,
 ) -> DigGearRuntimePanel {
     let mut pieces = gear
         .iter()
@@ -559,7 +512,6 @@ fn panel(
         relics,
         relic_cap: GearService::relic_slot_cap(prestige),
         balance,
-        trim_notice,
     }
 }
 

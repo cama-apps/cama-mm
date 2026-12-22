@@ -29,9 +29,15 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+cama-db = { path = "../cama-db", features = ["test-support"] }
 cama-db-core = { path = "../cama-db-core" }
 cama-app-dig = { path = "../cama-app-dig", features = ["test-support"] }
+cama-app-platform = { path = "../cama-app-platform", features = ["test-support"] }
 tempfile.workspace = true
+
+[features]
+# Exposes scripted dice to other crates' tests.
+test-support = []
 
 [lints]
 workspace = true

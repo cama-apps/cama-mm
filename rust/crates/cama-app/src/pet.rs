@@ -14,6 +14,7 @@ use cama_db::pet_repository::{
     SacrificePetRequest, SaltLickRequest, TrinketPurchaseOutcome, TrinketPurchaseRequest,
     UpgradeEggRequest,
 };
+use cama_domain::clock::Clock;
 use cama_domain::game_date::{GameDateError, game_date_for_timestamp};
 use cama_domain::pet::{
     ACCESSORIES, AEGIS_REVIVE_HUNGER, DIG_WORK_CAP_BLOCKS, DIG_WORK_RATE_CONTENT,
@@ -28,7 +29,6 @@ use cama_domain::pet::{
     get_species, sacrifice_tier_weights, species_ids_by_tier,
 };
 use cama_domain::pet_evolution::PetActivity;
-use cama_domain::service_result::ServiceResult;
 use chrono::{Datelike, NaiveDate};
 use thiserror::Error;
 
@@ -62,27 +62,50 @@ pub enum PetApplicationError {
     Domain(#[from] PetError),
     #[error(transparent)]
     GameDate(#[from] GameDateError),
-    #[error("pet is still an egg")]
-    PetEgg,
     #[error("timestamp is outside chrono's supported date range")]
     TimestampOutOfRange,
 }
 
-pub trait Clock {
-    fn now(&self) -> i64;
+/// Why a pet request was refused: text for the player and a stable code.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[error("{message}")]
+pub struct PetRefusal {
+    pub message: String,
+    pub code: &'static str,
 }
 
-/// Production wall clock for the live pet command and sweep adapters.
-///
-/// Keeping this implementation in the application crate lets the runtime
-/// compose the same [`PetService`] used by deterministic tests without
-/// duplicating time policy in the Discord layer.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemPetClock;
+pub type PetResult<T> = Result<T, PetRefusal>;
 
-impl Clock for SystemPetClock {
-    fn now(&self) -> i64 {
-        chrono::Utc::now().timestamp()
+impl From<PetRefusal> for String {
+    fn from(refusal: PetRefusal) -> Self {
+        refusal.message
+    }
+}
+
+impl From<PetRepositoryError> for PetRefusal {
+    fn from(error: PetRepositoryError) -> Self {
+        Self::from_repository(&error, None)
+    }
+}
+
+impl From<PetApplicationError> for PetRefusal {
+    fn from(error: PetApplicationError) -> Self {
+        match error {
+            PetApplicationError::Repository(error) => error.into(),
+            error => Self::new(format!("Pet error: {error}"), VALIDATION_ERROR),
+        }
+    }
+}
+
+impl From<PetError> for PetRefusal {
+    fn from(error: PetError) -> Self {
+        PetApplicationError::from(error).into()
+    }
+}
+
+impl From<GameDateError> for PetRefusal {
+    fn from(error: GameDateError) -> Self {
+        PetApplicationError::from(error).into()
     }
 }
 
@@ -231,13 +254,6 @@ pub trait PetStore {
         guild_id: Option<i64>,
     ) -> Result<Vec<String>, PetRepositoryError>;
 
-    fn species_raised(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        now: i64,
-    ) -> Result<Vec<String>, PetRepositoryError>;
-
     fn get_active_pets_for(
         &mut self,
         discord_ids: &[i64],
@@ -340,7 +356,6 @@ pub struct AdoptOutcome {
     pub pet: Pet,
     pub egg_tier: String,
     pub pity_active: bool,
-    pub upgraded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,27 +430,12 @@ where
         }
     }
 
-    #[must_use]
-    pub const fn store(&self) -> &S {
-        &self.store
-    }
-
     pub const fn store_mut(&mut self) -> &mut S {
         &mut self.store
     }
 
-    #[must_use]
-    pub const fn random(&self) -> &R {
-        &self.random
-    }
-
     pub const fn random_mut(&mut self) -> &mut R {
         &mut self.random
-    }
-
-    #[must_use]
-    pub const fn evolution(&self) -> &E {
-        &self.evolution
     }
 
     #[must_use]
@@ -600,22 +600,7 @@ where
         }))
     }
 
-    pub fn get_status(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> ServiceResult<PetStatus> {
-        match self.get_status_inner(discord_id, guild_id) {
-            Ok(status) => ServiceResult::ok(status),
-            Err(error) => internal_failure(error),
-        }
-    }
-
-    fn get_status_inner(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<PetStatus, PetApplicationError> {
+    pub fn get_status(&mut self, discord_id: i64, guild_id: Option<i64>) -> PetResult<PetStatus> {
         let now = self.clock.now();
         let pet = self.living_pet(discord_id, guild_id, now)?;
         let supplies = self.store.get_supplies(discord_id, guild_id)?;
@@ -654,34 +639,17 @@ where
         guild_id: Option<i64>,
         name: &str,
         egg_tier: &str,
-    ) -> ServiceResult<AdoptOutcome> {
-        if let Some(error) = validate_name(name) {
-            return error;
-        }
+    ) -> PetResult<AdoptOutcome> {
+        let name = valid_name(name)?;
         if !matches!(egg_tier, "standard" | "gilded") {
-            return ServiceResult::fail_with_code("Unknown egg tier.", VALIDATION_ERROR);
+            return Err(PetRefusal::new("Unknown egg tier.", VALIDATION_ERROR));
         }
-        let normalized_guild = guild_id.unwrap_or(0);
-        if !self.players.exists(discord_id, normalized_guild) {
-            return ServiceResult::fail_with_code(
+        if !self.players.exists(discord_id, guild_id.unwrap_or(0)) {
+            return Err(PetRefusal::new(
                 "Register with the league before adopting a pet.",
                 PLAYER_NOT_FOUND,
-            );
+            ));
         }
-        match self.adopt_inner(discord_id, guild_id, name.trim(), egg_tier) {
-            Ok(outcome) => ServiceResult::ok(outcome),
-            Err(PetApplicationError::Repository(error)) => map_repo_error(error, None),
-            Err(error) => internal_failure(error),
-        }
-    }
-
-    fn adopt_inner(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        name: &str,
-        egg_tier: &str,
-    ) -> Result<AdoptOutcome, PetApplicationError> {
         let now = self.clock.now();
         let _active = self.living_pet(discord_id, guild_id, now)?;
         let prior_deaths = self.store.count_dead_pets(discord_id, guild_id)?;
@@ -703,15 +671,11 @@ where
             pet,
             egg_tier: egg_tier.to_owned(),
             pity_active,
-            upgraded: false,
         })
     }
 
-    pub fn stable(&mut self, discord_id: i64, guild_id: Option<i64>) -> ServiceResult<Vec<Pet>> {
-        match self.store.list_living_pets(discord_id, guild_id) {
-            Ok(pets) => ServiceResult::ok(pets),
-            Err(error) => map_repo_error(error, None),
-        }
+    pub fn stable(&mut self, discord_id: i64, guild_id: Option<i64>) -> PetResult<Vec<Pet>> {
+        Ok(self.store.list_living_pets(discord_id, guild_id)?)
     }
 
     pub fn activate(
@@ -719,22 +683,19 @@ where
         discord_id: i64,
         guild_id: Option<i64>,
         pet_id: i64,
-    ) -> ServiceResult<ActivatePetOutcome> {
+    ) -> PetResult<ActivatePetOutcome> {
         let now = self.clock.now();
-        if let Err(error) = self.living_pet(discord_id, guild_id, now) {
-            return internal_failure(error);
-        }
-        match self.store.activate_pet_atomic(ActivatePetRequest {
-            discord_id,
-            guild_id,
-            pet_id,
-            cost: PET_SWITCH_COST,
-            cooldown_seconds: PET_SWITCH_COOLDOWN_SECONDS,
-            now,
-        }) {
-            Ok(outcome) => ServiceResult::ok(outcome),
-            Err(error) => map_repo_error(error, Some(PET_SWITCH_COST)),
-        }
+        self.living_pet(discord_id, guild_id, now)?;
+        self.store
+            .activate_pet_atomic(ActivatePetRequest {
+                discord_id,
+                guild_id,
+                pet_id,
+                cost: PET_SWITCH_COST,
+                cooldown_seconds: PET_SWITCH_COOLDOWN_SECONDS,
+                now,
+            })
+            .map_err(|error| PetRefusal::from_repository(&error, Some(PET_SWITCH_COST)))
     }
 
     pub fn upgrade(
@@ -742,32 +703,26 @@ where
         discord_id: i64,
         guild_id: Option<i64>,
         pet_id: i64,
-    ) -> ServiceResult<Pet> {
+    ) -> PetResult<Pet> {
         let now = self.clock.now();
-        if let Err(error) = self.living_pet(discord_id, guild_id, now) {
-            return internal_failure(error);
-        }
-        let name = match self.store.list_living_pets(discord_id, guild_id) {
-            Ok(pets) => pets
-                .into_iter()
-                .find(|pet| pet.pet_id == pet_id)
-                .map(|pet| pet.name),
-            Err(error) => return map_repo_error(error, None),
-        };
-        let Some(name) = name else {
-            return map_repo_error(PetRepositoryFailure::NotOwned.into(), None);
-        };
-        match self.store.upgrade_egg(&UpgradeEggRequest {
-            discord_id,
-            guild_id,
-            pet_id,
-            name: &name,
-            premium: GILDED_EGG_PREMIUM,
-            now,
-        }) {
-            Ok(pet) => ServiceResult::ok(pet),
-            Err(error) => map_repo_error(error, Some(GILDED_EGG_PREMIUM)),
-        }
+        self.living_pet(discord_id, guild_id, now)?;
+        let name = self
+            .store
+            .list_living_pets(discord_id, guild_id)?
+            .into_iter()
+            .find(|pet| pet.pet_id == pet_id)
+            .map(|pet| pet.name)
+            .ok_or(PetRepositoryError::Rejected(PetRepositoryFailure::NotOwned))?;
+        self.store
+            .upgrade_egg(&UpgradeEggRequest {
+                discord_id,
+                guild_id,
+                pet_id,
+                name: &name,
+                premium: GILDED_EGG_PREMIUM,
+                now,
+            })
+            .map_err(|error| PetRefusal::from_repository(&error, Some(GILDED_EGG_PREMIUM)))
     }
 
     pub fn pity_active(
@@ -791,34 +746,18 @@ where
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<SacrificePreview> {
-        match self.sacrifice_preview_inner(discord_id, guild_id) {
-            Ok(preview) => ServiceResult::ok(preview),
-            Err(PetApplicationError::Repository(PetRepositoryError::Rejected(
-                PetRepositoryFailure::NoPet,
-            ))) => ServiceResult::fail_with_code("You have no living pet to sacrifice.", NO_PET),
-            Err(PetApplicationError::Repository(PetRepositoryError::Rejected(
-                PetRepositoryFailure::EggNotReady,
-            ))) => ServiceResult::fail_with_code(
-                "You can't sacrifice a mystery. Let it hatch first.",
-                PET_EGG,
-            ),
-            Err(error) => internal_failure(error),
-        }
-    }
-
-    fn sacrifice_preview_inner(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<SacrificePreview, PetApplicationError> {
+    ) -> PetResult<SacrificePreview> {
         let now = self.clock.now();
         let Some(pet) = self.living_pet(discord_id, guild_id, now)? else {
-            return Err(PetRepositoryError::Rejected(PetRepositoryFailure::NoPet).into());
+            return Err(PetRefusal::new(
+                "You have no living pet to sacrifice.",
+                NO_PET,
+            ));
         };
         if now < pet.hatched_at {
-            return Err(PetApplicationError::Repository(
-                PetRepositoryError::Rejected(PetRepositoryFailure::EggNotReady),
+            return Err(PetRefusal::new(
+                "You can't sacrifice a mystery. Let it hatch first.",
+                PET_EGG,
             ));
         }
         let tier = get_species(&pet.species).tier;
@@ -844,32 +783,10 @@ where
         discord_id: i64,
         guild_id: Option<i64>,
         name: &str,
-    ) -> ServiceResult<SacrificeOutcome> {
-        if let Some(error) = validate_name(name) {
-            return error;
-        }
-        let name = name.trim();
+    ) -> PetResult<SacrificeOutcome> {
+        let name = valid_name(name)?;
         for _ in 0..2 {
-            let preview = match self.sacrifice_preview_inner(discord_id, guild_id) {
-                Ok(preview) => preview,
-                Err(PetApplicationError::Repository(PetRepositoryError::Rejected(
-                    PetRepositoryFailure::NoPet,
-                ))) => {
-                    return ServiceResult::fail_with_code(
-                        "You have no living pet to sacrifice.",
-                        NO_PET,
-                    );
-                }
-                Err(PetApplicationError::Repository(PetRepositoryError::Rejected(
-                    PetRepositoryFailure::EggNotReady,
-                ))) => {
-                    return ServiceResult::fail_with_code(
-                        "You can't sacrifice a mystery. Let it hatch first.",
-                        PET_EGG,
-                    );
-                }
-                Err(error) => return internal_failure(error),
-            };
+            let preview = self.sacrifice_preview(discord_id, guild_id)?;
             let now = self.clock.now();
             let species = self.random.tiered_species(preview.weights);
             match self.store.sacrifice_and_adopt_atomic(&SacrificePetRequest {
@@ -885,7 +802,7 @@ where
                 hatch_seconds: EGG_HATCH_SECONDS,
             }) {
                 Ok(outcome) => {
-                    return ServiceResult::ok(SacrificeOutcome {
+                    return Ok(SacrificeOutcome {
                         dead_pet: outcome.dead_pet,
                         new_pet: outcome.new_pet,
                         fee: preview.fee,
@@ -894,13 +811,15 @@ where
                     });
                 }
                 Err(error) if error.failure() == Some(PetRepositoryFailure::StalePet) => {}
-                Err(error) => return map_repo_error(error, Some(preview.fee)),
+                Err(error) => {
+                    return Err(PetRefusal::from_repository(&error, Some(preview.fee)));
+                }
             }
         }
-        ServiceResult::fail_with_code(
+        Err(PetRefusal::new(
             "Your pet's state changed mid-ritual — try again.",
             VALIDATION_ERROR,
-        )
+        ))
     }
 
     pub fn buy(
@@ -909,54 +828,48 @@ where
         guild_id: Option<i64>,
         item_id: &str,
         quantity: i64,
-    ) -> ServiceResult<BuyOutcome> {
+    ) -> PetResult<BuyOutcome> {
         if item_id == SALT_LICK.item_id {
             return self.buy_salt_lick(discord_id, guild_id, quantity);
         }
         let Some(item) = FOOD_ITEMS.iter().find(|item| item.item_id == item_id) else {
-            return ServiceResult::fail_with_code("Unknown item.", VALIDATION_ERROR);
+            return Err(PetRefusal::new("Unknown item.", VALIDATION_ERROR));
         };
         if !(1..=MAX_BUY_QTY).contains(&quantity) {
-            return ServiceResult::fail_with_code(
+            return Err(PetRefusal::new(
                 format!("Quantity must be between 1 and {MAX_BUY_QTY}."),
                 VALIDATION_ERROR,
-            );
+            ));
         }
         let now = self.clock.now();
-        let pet = match self.living_pet(discord_id, guild_id, now) {
-            Ok(pet) => pet,
-            Err(error) => return internal_failure(error),
-        };
+        let pet = self.living_pet(discord_id, guild_id, now)?;
         let species_id = pet
             .as_ref()
             .filter(|pet| now >= pet.hatched_at)
             .map_or("", |pet| pet.species.as_str());
-        let unit_cost = match food_cost(species_id, item.item_id) {
-            Ok(cost) => cost,
-            Err(error) => return internal_failure(error.into()),
-        };
-        let Some(total_cost) = unit_cost.checked_mul(quantity) else {
-            return ServiceResult::fail_with_code("Pet shop total is too large.", VALIDATION_ERROR);
-        };
-        match self.store.buy_supplies(&BuySuppliesRequest {
-            discord_id,
-            guild_id,
-            item_id,
-            qty: quantity,
-            total_cost,
-            now,
-            stack_cap: SUPPLY_STACK_CAP,
-        }) {
-            Ok(new_quantity) => ServiceResult::ok(BuyOutcome {
-                item_id: item_id.to_owned(),
+        let total_cost = food_cost(species_id, item.item_id)?
+            .checked_mul(quantity)
+            .ok_or_else(|| PetRefusal::new("Pet shop total is too large.", VALIDATION_ERROR))?;
+        let new_quantity = self
+            .store
+            .buy_supplies(&BuySuppliesRequest {
+                discord_id,
+                guild_id,
+                item_id,
                 qty: quantity,
                 total_cost,
-                new_qty: Some(new_quantity),
-                pampered_until: None,
-                pet: None,
-            }),
-            Err(error) => map_repo_error(error, Some(total_cost)),
-        }
+                now,
+                stack_cap: SUPPLY_STACK_CAP,
+            })
+            .map_err(|error| PetRefusal::from_repository(&error, Some(total_cost)))?;
+        Ok(BuyOutcome {
+            item_id: item_id.to_owned(),
+            qty: quantity,
+            total_cost,
+            new_qty: Some(new_quantity),
+            pampered_until: None,
+            pet: None,
+        })
     }
 
     fn buy_salt_lick(
@@ -964,37 +877,22 @@ where
         discord_id: i64,
         guild_id: Option<i64>,
         quantity: i64,
-    ) -> ServiceResult<BuyOutcome> {
+    ) -> PetResult<BuyOutcome> {
         if quantity != 1 {
-            return ServiceResult::fail_with_code(
+            return Err(PetRefusal::new(
                 "Salt licks are applied immediately — buy one at a time.",
                 VALIDATION_ERROR,
-            );
+            ));
         }
-        match self.buy_salt_lick_inner(discord_id, guild_id) {
-            Ok(outcome) => ServiceResult::ok(outcome),
-            Err(PetApplicationError::PetEgg) => ServiceResult::fail_with_code(
-                "It's still an egg. Eggs are beyond flattery.",
-                PET_EGG,
-            ),
-            Err(PetApplicationError::Repository(error)) => map_repo_error(error, None),
-            Err(error) => internal_failure(error),
-        }
-    }
-
-    fn buy_salt_lick_inner(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<BuyOutcome, PetApplicationError> {
         let now = self.clock.now();
         let Some(pet) = self.living_pet(discord_id, guild_id, now)? else {
-            return Err(PetApplicationError::Repository(
-                PetRepositoryError::Rejected(PetRepositoryFailure::NoPet),
-            ));
+            return Err(PetRefusal::no_living_pet());
         };
         if now < pet.hatched_at {
-            return Err(PetApplicationError::PetEgg);
+            return Err(PetRefusal::new(
+                "It's still an egg. Eggs are beyond flattery.",
+                PET_EGG,
+            ));
         }
         let species = get_species(&pet.species);
         let duration = SALT_LICK_DURATION_SECONDS * species.salt_lick_pct / 100;
@@ -1039,32 +937,28 @@ where
         discord_id: i64,
         guild_id: Option<i64>,
         item_id: &str,
-    ) -> ServiceResult<FeedOutcome> {
+    ) -> PetResult<FeedOutcome> {
         let Some(item) = FOOD_ITEMS.iter().find(|item| item.item_id == item_id) else {
-            return ServiceResult::fail_with_code("Unknown food.", VALIDATION_ERROR);
+            return Err(PetRefusal::new("Unknown food.", VALIDATION_ERROR));
         };
-        let mut stale = false;
+        // A second attempt covers a concurrent change to the pet.
         for _ in 0..2 {
             let now = self.clock.now();
-            let pet = match self.living_pet(discord_id, guild_id, now) {
-                Ok(Some(pet)) => pet,
-                Ok(None) => {
-                    return ServiceResult::fail_with_code("You have no living pet.", NO_PET);
-                }
-                Err(error) => return internal_failure(error),
+            let Some(pet) = self.living_pet(discord_id, guild_id, now)? else {
+                return Err(PetRefusal::no_living_pet());
             };
             if now < pet.hatched_at {
-                return ServiceResult::fail_with_code(
+                return Err(PetRefusal::new(
                     "It's still an egg. It absorbs patience, not tangos.",
                     PET_EGG,
-                );
+                ));
             }
             let current_hunger = pet.current_hunger(now, self.decay_per_day);
             if current_hunger >= MAX_HUNGER {
-                return ServiceResult::fail_with_code(
+                return Err(PetRefusal::new(
                     format!("{} is completely full.", pet.name),
                     PET_FULL,
-                );
+                ));
             }
             let species = get_species(&pet.species);
             let spat = species.spit_one_in > 0 && self.random.integer(1, species.spit_one_in) == 1;
@@ -1073,22 +967,10 @@ where
             } else {
                 pet.restored_hunger(now, self.decay_per_day, item.restore)
             };
-            let (work_units, work_at) = match self.dig_work_settlement(&pet, now) {
-                Ok(settlement) => settlement,
-                Err(error) => return internal_failure(error.into()),
-            };
-            let feed_date = match game_date_for_timestamp(now as f64) {
-                Ok(date) => date,
-                Err(error) => return internal_failure(error.into()),
-            };
-            let week_key = match week_key_for_timestamp(now) {
-                Ok(key) => key,
-                Err(error) => return internal_failure(error),
-            };
-            let consumed_jc = match food_cost(&pet.species, item_id) {
-                Ok(cost) => cost,
-                Err(error) => return internal_failure(error.into()),
-            };
+            let (work_units, work_at) = self.dig_work_settlement(&pet, now)?;
+            let feed_date = game_date_for_timestamp(now as f64)?;
+            let week_key = week_key_for_timestamp(now)?;
+            let consumed_jc = food_cost(&pet.species, item_id)?;
             let request = FeedPetRequest {
                 pet_id: pet.pet_id,
                 discord_id,
@@ -1112,16 +994,10 @@ where
             };
             let fresh = match self.store.feed_pet(&request) {
                 Ok(pet) => pet,
-                Err(error) if error.failure() == Some(PetRepositoryFailure::StalePet) => {
-                    stale = true;
-                    continue;
-                }
-                Err(error) => return map_repo_error(error, None),
+                Err(error) if error.failure() == Some(PetRepositoryFailure::StalePet) => continue,
+                Err(error) => return Err(error.into()),
             };
-            let supplies = match self.store.get_supplies(discord_id, guild_id) {
-                Ok(supplies) => supplies,
-                Err(error) => return map_repo_error(error, None),
-            };
+            let supplies = self.store.get_supplies(discord_id, guild_id)?;
             self.evolution.record_activity(PetCareEvent {
                 discord_id,
                 guild_id,
@@ -1132,7 +1008,7 @@ where
                 ),
                 occurred_at: now,
             });
-            return ServiceResult::ok(FeedOutcome {
+            return Ok(FeedOutcome {
                 new_hunger: fresh.current_hunger(now, self.decay_per_day),
                 remaining_qty: supplies.get(item_id).copied().unwrap_or(0),
                 feeds_left_today: (FEED_CAP_PER_DAY - fresh.feeds_today).max(0),
@@ -1142,57 +1018,53 @@ where
                 spat,
             });
         }
-        if stale {
-            ServiceResult::fail_with_code("Your pet was busy — try again.", VALIDATION_ERROR)
-        } else {
-            ServiceResult::fail_with_code("Unable to feed pet.", VALIDATION_ERROR)
-        }
+        Err(PetRefusal::new(
+            "Your pet was busy — try again.",
+            VALIDATION_ERROR,
+        ))
     }
 
     pub fn roll_trinket(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<TrinketOutcome> {
+    ) -> PetResult<TrinketOutcome> {
         let now = self.clock.now();
-        let pet = match self.living_pet(discord_id, guild_id, now) {
-            Ok(Some(pet)) => pet,
-            Ok(None) => {
-                return ServiceResult::fail_with_code(
-                    "Trinkets are gifts — you need a living pet first.",
-                    NO_PET,
-                );
-            }
-            Err(error) => return internal_failure(error),
+        let Some(pet) = self.living_pet(discord_id, guild_id, now)? else {
+            return Err(PetRefusal::new(
+                "Trinkets are gifts — you need a living pet first.",
+                NO_PET,
+            ));
         };
         if now < pet.hatched_at {
-            return ServiceResult::fail_with_code(
+            return Err(PetRefusal::new(
                 "It's still an egg. Eggs have no fashion sense.",
                 PET_EGG,
-            );
+            ));
         }
         let candidates = ACCESSORIES
             .iter()
             .map(|accessory| (accessory.accessory_id, accessory.weight))
             .collect::<Vec<_>>();
         let accessory_id = self.random.weighted_id(&candidates);
-        match self.store.buy_trinket_atomic(&TrinketPurchaseRequest {
-            pet_id: pet.pet_id,
-            discord_id,
-            guild_id,
-            accessory_id: &accessory_id,
-            cost: TRINKET_COST,
-            refund: TRINKET_DUPE_REFUND,
-            now,
-        }) {
-            Ok(outcome) => ServiceResult::ok(TrinketOutcome {
-                accessory_id,
-                duplicate: outcome.duplicate,
-                net_cost: outcome.net_cost,
-                owned_count: outcome.owned_count,
-            }),
-            Err(error) => map_repo_error(error, Some(TRINKET_COST)),
-        }
+        let outcome = self
+            .store
+            .buy_trinket_atomic(&TrinketPurchaseRequest {
+                pet_id: pet.pet_id,
+                discord_id,
+                guild_id,
+                accessory_id: &accessory_id,
+                cost: TRINKET_COST,
+                refund: TRINKET_DUPE_REFUND,
+                now,
+            })
+            .map_err(|error| PetRefusal::from_repository(&error, Some(TRINKET_COST)))?;
+        Ok(TrinketOutcome {
+            accessory_id,
+            duplicate: outcome.duplicate,
+            net_cost: outcome.net_cost,
+            owned_count: outcome.owned_count,
+        })
     }
 
     pub fn wear_trinket(
@@ -1200,41 +1072,20 @@ where
         discord_id: i64,
         guild_id: Option<i64>,
         accessory_id: &str,
-    ) -> ServiceResult<String> {
+    ) -> PetResult<String> {
         if !ACCESSORIES
             .iter()
             .any(|accessory| accessory.accessory_id == accessory_id)
         {
-            return ServiceResult::fail_with_code("Unknown trinket.", VALIDATION_ERROR);
+            return Err(PetRefusal::new("Unknown trinket.", VALIDATION_ERROR));
         }
         let now = self.clock.now();
-        let pet = match self.living_pet(discord_id, guild_id, now) {
-            Ok(Some(pet)) => pet,
-            Ok(None) => {
-                return ServiceResult::fail_with_code("You have no living pet.", NO_PET);
-            }
-            Err(error) => return internal_failure(error),
+        let Some(pet) = self.living_pet(discord_id, guild_id, now)? else {
+            return Err(PetRefusal::no_living_pet());
         };
-        match self
-            .store
-            .equip_accessory(pet.pet_id, discord_id, guild_id, Some(accessory_id))
-        {
-            Ok(()) => ServiceResult::ok(accessory_id.to_owned()),
-            Err(error) => map_repo_error(error, None),
-        }
-    }
-
-    pub fn camadex(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<(Vec<String>, usize), PetApplicationError> {
-        let now = self.clock.now();
-        let _living = self.living_pet(discord_id, guild_id, now)?;
-        Ok((
-            self.store.species_raised(discord_id, guild_id, now)?,
-            SPECIES.len(),
-        ))
+        self.store
+            .equip_accessory(pet.pet_id, discord_id, guild_id, Some(accessory_id))?;
+        Ok(accessory_id.to_owned())
     }
 
     pub fn on_match_win(&mut self, winner_ids: &[i64], guild_id: Option<i64>) -> Vec<(Pet, i64)> {
@@ -1448,114 +1299,116 @@ pub fn week_key_for_timestamp(timestamp: i64) -> Result<String, PetApplicationEr
     Ok(format!("{}-W{:02}", week.year(), week.week()))
 }
 
-pub(crate) fn validate_name<T>(name: &str) -> Option<ServiceResult<T>> {
+/// The trimmed name, when it is fit to show in Discord.
+pub(crate) fn valid_name(name: &str) -> PetResult<&str> {
     let name = name.trim();
     let length = name.chars().count();
-    if !(1..=usize::try_from(PET_NAME_MAX_LEN).unwrap_or(32)).contains(&length) {
-        return Some(ServiceResult::fail_with_code(
-            format!("Name must be 1-{PET_NAME_MAX_LEN} characters."),
-            VALIDATION_ERROR,
-        ));
-    }
-    if name.chars().any(char::is_control) {
-        return Some(ServiceResult::fail_with_code(
-            "Name contains unprintable characters.",
-            VALIDATION_ERROR,
-        ));
-    }
     let lowered = name.to_lowercase();
-    if FORBIDDEN_NAME_FRAGMENTS
+    let problem = if !(1..=usize::try_from(PET_NAME_MAX_LEN).unwrap_or(32)).contains(&length) {
+        format!("Name must be 1-{PET_NAME_MAX_LEN} characters.")
+    } else if name.chars().any(char::is_control) {
+        "Name contains unprintable characters.".to_owned()
+    } else if FORBIDDEN_NAME_FRAGMENTS
         .iter()
         .any(|fragment| lowered.contains(fragment))
     {
-        return Some(ServiceResult::fail_with_code(
-            "No mentions or links in pet names.",
-            VALIDATION_ERROR,
-        ));
+        "No mentions or links in pet names.".to_owned()
+    } else {
+        return Ok(name);
+    };
+    Err(PetRefusal::new(problem, VALIDATION_ERROR))
+}
+
+impl PetRefusal {
+    #[must_use]
+    pub fn new(message: impl Into<String>, code: &'static str) -> Self {
+        Self {
+            message: message.into(),
+            code,
+        }
     }
-    None
-}
 
-pub(crate) fn map_repo_error<T>(error: PetRepositoryError, fee: Option<i64>) -> ServiceResult<T> {
-    let Some(failure) = error.failure() else {
-        return ServiceResult::fail_with_code(format!("Pet error: {error}"), VALIDATION_ERROR);
-    };
-    let (message, code) = match failure {
-        PetRepositoryFailure::InsufficientFunds => (
-            fee.map_or_else(
-                || "Not enough jopacoin.".to_owned(),
-                |fee| format!("Not enough jopacoin (need {fee})."),
-            ),
-            INSUFFICIENT_FUNDS,
-        ),
-        PetRepositoryFailure::AlreadyHasPet => (
-            "You already have a pet. One cama per household.".to_owned(),
-            ALREADY_HAS_PET,
-        ),
-        PetRepositoryFailure::NoPet => ("You have no living pet.".to_owned(), NO_PET),
-        PetRepositoryFailure::PetDead => ("Your pet has passed away.".to_owned(), PET_DEAD),
-        PetRepositoryFailure::PetHatched => (
-            "Only an unhatched egg can be upgraded.".to_owned(),
-            PET_HATCHED,
-        ),
-        PetRepositoryFailure::AlreadyGilded => {
-            ("Your egg is already gilded.".to_owned(), ALREADY_GILDED)
-        }
-        PetRepositoryFailure::NoSupplies => (
-            "You're out of that food. Visit /pet shop.".to_owned(),
-            NO_SUPPLIES,
-        ),
-        PetRepositoryFailure::FeedCap => (
-            "Your pet has eaten enough today (4 feeds per day).".to_owned(),
-            FEED_CAP,
-        ),
-        PetRepositoryFailure::AlreadyPampered => (
-            "Your pet is already thoroughly pampered.".to_owned(),
-            ALREADY_PAMPERED,
-        ),
-        PetRepositoryFailure::StackCap => {
-            ("You can't hoard more of that item.".to_owned(), STACK_CAP)
-        }
-        PetRepositoryFailure::NotOwned => (
-            "You don't own that trinket (roll one with `/pet trinket`).".to_owned(),
-            VALIDATION_ERROR,
-        ),
-        PetRepositoryFailure::InBrawl => (
-            "Your cama has an open brawl—settle that first.".to_owned(),
-            BRAWL_BUSY,
-        ),
-        PetRepositoryFailure::StableFull => (
-            format!("Your stable is full ({MAX_LIVING_PETS} living pets)."),
-            STABLE_FULL,
-        ),
-        PetRepositoryFailure::AdoptionSuspended { until } => (
-            format!(
-                "🚨 ASPCA adoption privileges suspended. The adoption desk has your photo under ‘DO NOT HAND THIS PERSON A CAMA’. You may apply again <t:{until}:R> (<t:{until}:f>). Review your case file with `/pet aspca`."
-            ),
-            ADOPTION_SUSPENDED,
-        ),
-        PetRepositoryFailure::SwitchCooldown => (
-            "You can only activate a different pet once every 24 hours.".to_owned(),
-            SWITCH_COOLDOWN,
-        ),
-        PetRepositoryFailure::AlreadyActive => {
-            ("That pet is already active.".to_owned(), VALIDATION_ERROR)
-        }
-        PetRepositoryFailure::SwitchRequiresMultiplePets => (
-            "You need another living pet before you can switch.".to_owned(),
-            VALIDATION_ERROR,
-        ),
-        PetRepositoryFailure::StalePet
-        | PetRepositoryFailure::EggNotReady
-        | PetRepositoryFailure::FundShort => (format!("Pet error: {failure}"), VALIDATION_ERROR),
-    };
-    ServiceResult::fail_with_code(message, code)
-}
+    pub(crate) fn no_living_pet() -> Self {
+        Self::new("You have no living pet.", NO_PET)
+    }
 
-fn internal_failure<T>(error: PetApplicationError) -> ServiceResult<T> {
-    match error {
-        PetApplicationError::Repository(error) => map_repo_error(error, None),
-        error => ServiceResult::fail_with_code(format!("Pet error: {error}"), VALIDATION_ERROR),
+    /// `price` is the cost to name when the player can't afford the request.
+    pub(crate) fn from_repository(error: &PetRepositoryError, price: Option<i64>) -> Self {
+        let Some(failure) = error.failure() else {
+            return Self::new(format!("Pet error: {error}"), VALIDATION_ERROR);
+        };
+        let (message, code) = match failure {
+            PetRepositoryFailure::InsufficientFunds => (
+                price.map_or_else(
+                    || "Not enough jopacoin.".to_owned(),
+                    |price| format!("Not enough jopacoin (need {price})."),
+                ),
+                INSUFFICIENT_FUNDS,
+            ),
+            PetRepositoryFailure::AlreadyHasPet => (
+                "You already have a pet. One cama per household.".to_owned(),
+                ALREADY_HAS_PET,
+            ),
+            PetRepositoryFailure::NoPet => return Self::no_living_pet(),
+            PetRepositoryFailure::PetDead => ("Your pet has passed away.".to_owned(), PET_DEAD),
+            PetRepositoryFailure::PetHatched => (
+                "Only an unhatched egg can be upgraded.".to_owned(),
+                PET_HATCHED,
+            ),
+            PetRepositoryFailure::AlreadyGilded => {
+                ("Your egg is already gilded.".to_owned(), ALREADY_GILDED)
+            }
+            PetRepositoryFailure::NoSupplies => (
+                "You're out of that food. Visit /pet shop.".to_owned(),
+                NO_SUPPLIES,
+            ),
+            PetRepositoryFailure::FeedCap => (
+                "Your pet has eaten enough today (4 feeds per day).".to_owned(),
+                FEED_CAP,
+            ),
+            PetRepositoryFailure::AlreadyPampered => (
+                "Your pet is already thoroughly pampered.".to_owned(),
+                ALREADY_PAMPERED,
+            ),
+            PetRepositoryFailure::StackCap => {
+                ("You can't hoard more of that item.".to_owned(), STACK_CAP)
+            }
+            PetRepositoryFailure::NotOwned => (
+                "You don't own that trinket (roll one with `/pet trinket`).".to_owned(),
+                VALIDATION_ERROR,
+            ),
+            PetRepositoryFailure::InBrawl => (
+                "Your cama has an open brawl—settle that first.".to_owned(),
+                BRAWL_BUSY,
+            ),
+            PetRepositoryFailure::StableFull => (
+                format!("Your stable is full ({MAX_LIVING_PETS} living pets)."),
+                STABLE_FULL,
+            ),
+            PetRepositoryFailure::AdoptionSuspended { until } => (
+                format!(
+                    "🚨 ASPCA adoption privileges suspended. The adoption desk has your photo under ‘DO NOT HAND THIS PERSON A CAMA’. You may apply again <t:{until}:R> (<t:{until}:f>). Review your case file with `/pet aspca`."
+                ),
+                ADOPTION_SUSPENDED,
+            ),
+            PetRepositoryFailure::SwitchCooldown => (
+                "You can only activate a different pet once every 24 hours.".to_owned(),
+                SWITCH_COOLDOWN,
+            ),
+            PetRepositoryFailure::AlreadyActive => {
+                ("That pet is already active.".to_owned(), VALIDATION_ERROR)
+            }
+            PetRepositoryFailure::SwitchRequiresMultiplePets => (
+                "You need another living pet before you can switch.".to_owned(),
+                VALIDATION_ERROR,
+            ),
+            PetRepositoryFailure::StalePet
+            | PetRepositoryFailure::EggNotReady
+            | PetRepositoryFailure::FundShort => {
+                (format!("Pet error: {failure}"), VALIDATION_ERROR)
+            }
+        };
+        Self::new(message, code)
     }
 }
 
@@ -2428,35 +2281,6 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        fn species_raised(
-            &mut self,
-            discord_id: i64,
-            guild_id: Option<i64>,
-            now: i64,
-        ) -> Result<Vec<String>, PetRepositoryError> {
-            let guild_id = normalized_guild(guild_id);
-            let mut species = self
-                .pets
-                .iter()
-                .filter(|pet| {
-                    pet.discord_id == discord_id
-                        && pet.guild_id == guild_id
-                        && pet.hatched_at <= now
-                        && pet.species != UNHATCHED_SPECIES
-                })
-                .map(|pet| pet.species.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            species.sort_by_key(|id| {
-                SPECIES
-                    .iter()
-                    .position(|species| species.species_id == id)
-                    .unwrap_or(usize::MAX)
-            });
-            Ok(species)
-        }
-
         fn get_active_pets_for(
             &mut self,
             discord_ids: &[i64],
@@ -2813,7 +2637,7 @@ mod tests {
             .unwrap()
             .pet;
         service
-            .store_mut()
+            .store
             .resolve_hatch_species(egg.pet_id, Some(GUILD), species, egg.hatched_at)
             .unwrap()
     }
@@ -2824,14 +2648,14 @@ mod tests {
 
     fn stored(service: &mut TestService, pet_id: i64) -> Pet {
         service
-            .store_mut()
+            .store
             .get_pet_by_id(pet_id, Some(GUILD))
             .unwrap()
             .unwrap()
     }
 
-    fn error_code<T>(result: &ServiceResult<T>) -> Option<&str> {
-        result.error_code()
+    fn error_code<T>(result: &PetResult<T>) -> Option<&'static str> {
+        result.as_ref().err().map(|refusal| refusal.code)
     }
 
     fn previous_week_key(now: i64) -> String {
@@ -2849,7 +2673,7 @@ mod tests {
                 return;
             }
             clock.set(clock.now() + DAY);
-            assert!(service.feed(OWNER, Some(GUILD), item_id).success());
+            assert!(service.feed(OWNER, Some(GUILD), item_id).is_ok());
         }
         panic!("target care week did not become the previous game week");
     }
@@ -2862,28 +2686,29 @@ mod tests {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Snack");
             let index = service
-                .store()
+                .store
                 .pets
                 .iter()
                 .position(|p| p.pet_id == pet.pet_id)
                 .unwrap();
-            service.store_mut().pets[index].died_at = Some(T0);
-            service.store_mut().pets[index].death_cause = Some("eaten".to_owned());
-            service.store_mut().pets[index].is_active = false;
-            let balance = service.store().balance(OWNER, GUILD);
+            service.store.pets[index].died_at = Some(T0);
+            service.store.pets[index].death_cause = Some("eaten".to_owned());
+            service.store.pets[index].is_active = false;
+            let balance = service.store.balance(OWNER, GUILD);
             let result = service.adopt(OWNER, Some(GUILD), "Replacement", "gilded");
             assert_eq!(error_code(&result), Some(ADOPTION_SUSPENDED));
-            let ServiceResult::Failure { error, .. } = result else {
+            let Err(PetRefusal { message: error, .. }) = result else {
                 panic!("expected suspension")
             };
             assert!(error.contains(&format!("<t:{}:R>", T0 + DAY)));
-            assert_eq!(service.store().balance(OWNER, GUILD), balance);
-            assert_eq!(service.store().pets.len(), 1);
+            assert_eq!(service.store.balance(OWNER, GUILD), balance);
+            assert_eq!(service.store.pets.len(), 1);
             clock.set(T0 + DAY);
-            assert!(matches!(
-                service.adopt(OWNER, Some(GUILD), "Reformed", "standard"),
-                ServiceResult::Success(_)
-            ));
+            assert!(
+                service
+                    .adopt(OWNER, Some(GUILD), "Reformed", "standard")
+                    .is_ok()
+            );
         }
 
         #[test]
@@ -2905,13 +2730,13 @@ mod tests {
             );
             let none = service.get_status(OWNER, Some(GUILD)).unwrap();
             assert_eq!(none.evolution_hint, None);
-            assert!(service.evolution().hint_requests.is_empty());
+            assert!(service.evolution.hint_requests.is_empty());
 
             let pet = adopt_common(&mut service, "Blep");
             let status = service.get_status(OWNER, Some(GUILD)).unwrap();
 
             assert_eq!(status.evolution_hint.as_deref(), Some("delving"));
-            assert_eq!(service.evolution().hint_requests, vec![pet.pet_id]);
+            assert_eq!(service.evolution.hint_requests, vec![pet.pet_id]);
         }
 
         #[test]
@@ -2924,7 +2749,7 @@ mod tests {
             let status = service.get_status(OWNER, Some(GUILD)).unwrap();
             assert_eq!(status.stage, Some(PetStage::Egg));
             assert_eq!(status.hunger, 100);
-            assert_eq!(service.store().balance(OWNER, GUILD), 980);
+            assert_eq!(service.store.balance(OWNER, GUILD), 980);
         }
 
         #[test]
@@ -2956,7 +2781,7 @@ mod tests {
             let status = service.get_status(OWNER, Some(GUILD)).unwrap();
 
             assert_eq!(status.pet.unwrap().species, "rama");
-            let weights = &service.random().last_weighted;
+            let weights = &service.random.last_weighted;
             let by_id = weights.iter().cloned().collect::<BTreeMap<_, _>>();
             assert_eq!(by_id["common_cama"], 1_550);
             assert_eq!(by_id["embergear_cama"], 1_500);
@@ -2976,7 +2801,7 @@ mod tests {
             let (mut service, _clock) = fixture();
             let result = service.adopt(999, Some(GUILD), "Ghost", "standard");
             assert_eq!(error_code(&result), Some(PLAYER_NOT_FOUND));
-            assert!(service.store().pets.is_empty());
+            assert!(service.store.pets.is_empty());
         }
 
         #[test]
@@ -2993,8 +2818,8 @@ mod tests {
                     Some(VALIDATION_ERROR)
                 );
             }
-            assert!(service.store().pets.is_empty());
-            assert_eq!(service.store().balance(OWNER, GUILD), 1_000);
+            assert!(service.store.pets.is_empty());
+            assert_eq!(service.store.balance(OWNER, GUILD), 1_000);
         }
     }
 
@@ -3008,8 +2833,8 @@ mod tests {
             let petless = service.sacrifice(OWNER, Some(GUILD), "Rebirth");
             assert_eq!(error_code(&petless), Some(NO_PET));
             assert_eq!(
-                petless.error(),
-                Some("You have no living pet to sacrifice.")
+                petless.unwrap_err().message,
+                "You have no living pet to sacrifice."
             );
 
             let egg = service
@@ -3020,8 +2845,8 @@ mod tests {
 
             assert_eq!(error_code(&result), Some(PET_EGG));
             assert_eq!(
-                result.error(),
-                Some("You can't sacrifice a mystery. Let it hatch first.")
+                result.unwrap_err().message,
+                "You can't sacrifice a mystery. Let it hatch first."
             );
             assert_eq!(stored(&mut service, egg.pet_id).died_at, None);
         }
@@ -3053,7 +2878,7 @@ mod tests {
             assert_eq!(outcome.dead_pet.death_cause.as_deref(), Some("sacrifice"));
             assert_eq!(outcome.new_pet.species, "rama");
             assert_eq!(outcome.new_pet.egg_tier, "standard");
-            assert_eq!(service.store().balance(OWNER, GUILD), 930);
+            assert_eq!(service.store.balance(OWNER, GUILD), 930);
         }
 
         #[test]
@@ -3062,7 +2887,7 @@ mod tests {
             let pet = adopt_common(&mut service, "Blep");
             let due_at = pet.hatched_at + cama_domain::pet::ADULT_AGE_SECONDS;
             let stored = service
-                .store_mut()
+                .store
                 .pets
                 .iter_mut()
                 .find(|candidate| candidate.pet_id == pet.pet_id)
@@ -3084,7 +2909,7 @@ mod tests {
             assert_eq!(outcome.dead_pet.died_at, Some(due_at));
             assert_eq!(outcome.dead_pet.evolved_at, None);
             assert_eq!(outcome.dead_pet.evolution_calling, None);
-            assert!(service.evolution().unannounced.is_empty());
+            assert!(service.evolution.unannounced.is_empty());
         }
 
         #[test]
@@ -3103,7 +2928,7 @@ mod tests {
 
             let adult_at = pet.hatched_at + cama_domain::pet::ADULT_AGE_SECONDS;
             let stored = service
-                .store_mut()
+                .store
                 .pets
                 .iter_mut()
                 .find(|candidate| candidate.pet_id == pet.pet_id)
@@ -3120,7 +2945,7 @@ mod tests {
 
             let outcome = service.sacrifice(OWNER, Some(GUILD), "Rebirth").unwrap();
             assert_eq!(outcome.new_pet.species, "rama");
-            assert_eq!(service.random().tier_weights.last(), Some(&expected));
+            assert_eq!(service.random.tier_weights.last(), Some(&expected));
         }
 
         #[test]
@@ -3151,7 +2976,7 @@ mod tests {
             assert_eq!(outcome.new_pet.species, "banana_ears");
             assert_eq!(
                 service
-                    .store_mut()
+                    .store
                     .recent_dead_species(OWNER, Some(GUILD), 10)
                     .unwrap()
                     .len(),
@@ -3159,10 +2984,7 @@ mod tests {
             );
             assert!(service.pity_active(OWNER, Some(GUILD)).unwrap());
             assert_eq!(
-                service
-                    .store_mut()
-                    .count_dead_pets(OWNER, Some(GUILD))
-                    .unwrap(),
+                service.store.count_dead_pets(OWNER, Some(GUILD)).unwrap(),
                 4
             );
         }
@@ -3172,14 +2994,14 @@ mod tests {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
             clock.set(pet.hatched_at + 1);
-            service.store_mut().in_brawl = true;
+            service.store.in_brawl = true;
             service.random_mut().push_tiered("rama");
 
             let result = service.sacrifice(OWNER, Some(GUILD), "Rebirth");
 
             assert_eq!(error_code(&result), Some(BRAWL_BUSY));
             assert_eq!(stored(&mut service, pet.pet_id).died_at, None);
-            assert_eq!(service.store().balance(OWNER, GUILD), 980);
+            assert_eq!(service.store.balance(OWNER, GUILD), 980);
         }
     }
 
@@ -3198,15 +3020,14 @@ mod tests {
                 .adopt(OWNER, Some(GUILD), "Goldie", "gilded")
                 .unwrap();
 
-            assert!(!result.upgraded);
             let second = result.pet;
             assert_ne!(second.pet_id, egg.pet_id);
             assert_eq!(second.name, "Goldie");
             assert!(!second.is_active);
             assert_eq!(second.stabled_at, Some(egg.adopted_at));
             assert_eq!(second.egg_tier, "gilded");
-            assert_eq!(service.store().balance(OWNER, GUILD), 730);
-            assert_eq!(service.store().pets.len(), 2);
+            assert_eq!(service.store.balance(OWNER, GUILD), 730);
+            assert_eq!(service.store.pets.len(), 2);
         }
 
         #[test]
@@ -3220,7 +3041,7 @@ mod tests {
             assert_eq!(upgraded.pet_id, egg.pet_id);
             assert_eq!(upgraded.name, "Blep");
             assert_eq!(upgraded.egg_tier, "gilded");
-            assert_eq!(service.store().balance(OWNER, GUILD), 750);
+            assert_eq!(service.store.balance(OWNER, GUILD), 750);
         }
 
         #[test]
@@ -3230,13 +3051,13 @@ mod tests {
                 assert!(
                     service
                         .adopt(OWNER, Some(GUILD), &format!("Pet {index}"), "standard")
-                        .success()
+                        .is_ok()
                 );
             }
             let result = service.adopt(OWNER, Some(GUILD), "Too Many", "standard");
             assert_eq!(error_code(&result), Some(STABLE_FULL));
-            assert_eq!(service.store().pets.len(), 5);
-            assert_eq!(service.store().balance(OWNER, GUILD), 900);
+            assert_eq!(service.store.pets.len(), 5);
+            assert_eq!(service.store.balance(OWNER, GUILD), 900);
         }
 
         #[test]
@@ -3255,7 +3076,7 @@ mod tests {
 
             assert_eq!(first.species, "rama");
             assert_eq!(retried.species, "rama");
-            assert_eq!(service.random().weighted.len(), 1);
+            assert_eq!(service.random.weighted.len(), 1);
         }
     }
 
@@ -3266,13 +3087,13 @@ mod tests {
         fn successful_feed_records_one_care_activity() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "tango", 1).success());
+            assert!(service.buy(OWNER, Some(GUILD), "tango", 1).is_ok());
             clock.set(pet.hatched_at + DAY);
 
-            assert!(service.feed(OWNER, Some(GUILD), "tango").success());
+            assert!(service.feed(OWNER, Some(GUILD), "tango").is_ok());
 
             assert_eq!(
-                service.evolution().events,
+                service.evolution.events,
                 vec![PetCareEvent {
                     discord_id: OWNER,
                     guild_id: Some(GUILD),
@@ -3287,7 +3108,7 @@ mod tests {
         fn feed_flow() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "tango", 5).success());
+            assert!(service.buy(OWNER, Some(GUILD), "tango", 5).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
 
             let outcome = service.feed(OWNER, Some(GUILD), "tango").unwrap();
@@ -3303,25 +3124,25 @@ mod tests {
         fn feed_egg_rejected() {
             let (mut service, _clock) = fixture();
             let _pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "tango", 1).success());
+            assert!(service.buy(OWNER, Some(GUILD), "tango", 1).is_ok());
 
             let result = service.feed(OWNER, Some(GUILD), "tango");
 
             assert_eq!(error_code(&result), Some(PET_EGG));
-            assert_eq!(service.store().supplies.values().sum::<i64>(), 1);
+            assert_eq!(service.store.supplies.values().sum::<i64>(), 1);
         }
 
         #[test]
         fn feed_full_pet_rejected() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "tango", 1).success());
+            assert!(service.buy(OWNER, Some(GUILD), "tango", 1).is_ok());
             clock.set(pet.hatched_at);
 
             let result = service.feed(OWNER, Some(GUILD), "tango");
 
             assert_eq!(error_code(&result), Some(PET_FULL));
-            assert_eq!(service.store().supplies.values().sum::<i64>(), 1);
+            assert_eq!(service.store.supplies.values().sum::<i64>(), 1);
         }
 
         #[test]
@@ -3340,7 +3161,7 @@ mod tests {
         fn starved_pet_feeds_as_dead() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 2).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 2).is_ok());
             clock.set(pet.hatched_at + 6 * DAY);
 
             let result = service.feed(OWNER, Some(GUILD), "cheese");
@@ -3348,14 +3169,14 @@ mod tests {
             assert_eq!(error_code(&result), Some(NO_PET));
             let dead = stored(&mut service, pet.pet_id);
             assert_eq!(dead.died_at, Some(pet.hatched_at + 5 * DAY));
-            assert_eq!(service.store().supplies.values().sum::<i64>(), 2);
+            assert_eq!(service.store.supplies.values().sum::<i64>(), 2);
         }
 
         #[test]
         fn rama_spits_at_seeded_roll() {
             let (mut service, clock) = fixture();
             let pet = adopt_species(&mut service, "Rama", "rama", "standard");
-            assert!(service.buy(OWNER, Some(GUILD), "tango", 2).success());
+            assert!(service.buy(OWNER, Some(GUILD), "tango", 2).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
             service.random_mut().push_integer(1);
 
@@ -3395,10 +3216,10 @@ mod tests {
         fn feed_settles_old_moods_before_moving_the_hunger_anchor() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 1).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 1).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
 
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
 
             let settled = stored(&mut service, pet.pet_id);
             assert_eq!(settled.dig_work_units, 22 * DAY + DAY / 5);
@@ -3414,7 +3235,7 @@ mod tests {
             let pet = adopt_common(&mut service, "Blep");
             clock.set(pet.hatched_at + 2 * DAY);
 
-            assert!(service.buy(OWNER, Some(GUILD), "salt_lick", 1).success());
+            assert!(service.buy(OWNER, Some(GUILD), "salt_lick", 1).is_ok());
 
             clock.set(clock.now() + DAY / 2);
             let status = service.get_status(OWNER, Some(GUILD)).unwrap();
@@ -3640,17 +3461,17 @@ mod tests {
             let result = service.buy(OWNER, Some(GUILD), "salt_lick", 1).unwrap();
 
             assert_eq!(result.pampered_until, Some(clock.now() + 18 * 3_600));
-            assert_eq!(service.evolution().events.len(), 1);
+            assert_eq!(service.evolution.events.len(), 1);
         }
 
         #[test]
         fn gilded_refund_bonus() {
             let (mut service, clock) = fixture();
             let pet = adopt_species(&mut service, "Goldie", "jopacama", "standard");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 20).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 20).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
-            service.store_mut().nonprofit_fund.insert(GUILD, 500);
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
+            service.store.nonprofit_fund.insert(GUILD, 500);
             let care_week = week_key_for_timestamp(clock.now()).unwrap();
             keep_alive_until_previous_week(&mut service, &clock, &care_week, "cheese");
             service.random_mut().push_integer(100);
@@ -3686,7 +3507,7 @@ mod tests {
             let hatched = service.get_status(OWNER, Some(GUILD)).unwrap().pet.unwrap();
 
             assert_ne!(get_species(&hatched.species).tier, SpeciesTier::Common);
-            assert_eq!(service.store().balance(OWNER, GUILD), 750);
+            assert_eq!(service.store.balance(OWNER, GUILD), 750);
         }
 
         #[test]
@@ -3703,7 +3524,7 @@ mod tests {
             assert!(tiers.contains(&SpeciesTier::Uncommon));
             assert!(
                 service
-                    .random()
+                    .random
                     .tier_weights
                     .iter()
                     .all(|weights| weights.common == 0)
@@ -3713,7 +3534,7 @@ mod tests {
         #[test]
         fn pity_activates_after_three_common_deaths() {
             let (mut service, clock) = fixture();
-            service.store_mut().set_balance(OWNER, GUILD, 5_000);
+            service.store.set_balance(OWNER, GUILD, 5_000);
             for index in 0..3 {
                 let pet = adopt_common(&mut service, &format!("Common {index}"));
                 clock.set(pet.hatched_at + 9 * DAY);
@@ -3735,16 +3556,13 @@ mod tests {
             service.random_mut().push_tiered("jopacama");
             let pet = service.get_status(OWNER, Some(GUILD)).unwrap().pet.unwrap();
             assert_ne!(get_species(&pet.species).tier, SpeciesTier::Common);
-            assert_eq!(
-                service.random().tier_weights.last(),
-                Some(&PITY_TIER_WEIGHTS)
-            );
+            assert_eq!(service.random.tier_weights.last(), Some(&PITY_TIER_WEIGHTS));
         }
 
         #[test]
         fn pity_broken_by_a_non_common() {
             let (mut service, clock) = fixture();
-            service.store_mut().set_balance(OWNER, GUILD, 5_000);
+            service.store.set_balance(OWNER, GUILD, 5_000);
             for (name, species) in [
                 ("C1", "common_cama"),
                 ("Fancy", "jopacama"),
@@ -3778,13 +3596,13 @@ mod tests {
                 stored(&mut service, pet.pet_id).accessory.as_deref(),
                 Some("top_hat")
             );
-            let after_first = service.store().balance(OWNER, GUILD);
+            let after_first = service.store.balance(OWNER, GUILD);
             service.random_mut().push_weighted("top_hat");
             let duplicate = service.roll_trinket(OWNER, Some(GUILD)).unwrap();
             assert!(duplicate.duplicate);
             assert_eq!(duplicate.net_cost, 15);
             assert_eq!(duplicate.owned_count, 1);
-            assert_eq!(service.store().balance(OWNER, GUILD), after_first - 15);
+            assert_eq!(service.store.balance(OWNER, GUILD), after_first - 15);
         }
 
         #[test]
@@ -3811,34 +3629,17 @@ mod tests {
                 Some(VALIDATION_ERROR)
             );
             service.random_mut().push_weighted("red_bow");
-            assert!(service.roll_trinket(OWNER, Some(GUILD)).success());
+            assert!(service.roll_trinket(OWNER, Some(GUILD)).is_ok());
             service.random_mut().push_weighted("top_hat");
-            assert!(service.roll_trinket(OWNER, Some(GUILD)).success());
+            assert!(service.roll_trinket(OWNER, Some(GUILD)).is_ok());
 
             let result = service.wear_trinket(OWNER, Some(GUILD), "red_bow");
 
-            assert!(result.success());
+            assert!(result.is_ok());
             assert_eq!(
                 stored(&mut service, pet.pet_id).accessory.as_deref(),
                 Some("red_bow")
             );
-        }
-
-        #[test]
-        fn camadex_counts_hatched_species_only() {
-            let (mut service, clock) = fixture();
-            assert_eq!(service.camadex(OWNER, Some(GUILD)).unwrap(), (vec![], 15));
-            let pet = adopt_common(&mut service, "Blep");
-            assert_eq!(
-                service.camadex(OWNER, Some(GUILD)).unwrap().0,
-                Vec::<String>::new()
-            );
-            clock.set(pet.hatched_at + DAY);
-
-            let (raised, total) = service.camadex(OWNER, Some(GUILD)).unwrap();
-
-            assert_eq!(raised, vec!["common_cama"]);
-            assert_eq!(total, 15);
         }
     }
 
@@ -3888,7 +3689,7 @@ mod tests {
         #[test]
         fn hook_never_raises() {
             let (mut service, _clock) = fixture();
-            service.store_mut().fail_active_lookup = true;
+            service.store.fail_active_lookup = true;
             assert!(service.on_match_win(&[OWNER], Some(GUILD)).is_empty());
         }
     }
@@ -3948,8 +3749,8 @@ mod tests {
             let mut third = second.clone();
             third.pet_id = pet.pet_id + 2;
             third.name = "Third".to_owned();
-            service.store_mut().pets.push(second);
-            service.store_mut().pets.push(third);
+            service.store.pets.push(second);
+            service.store.pets.push(third);
             clock.set(pet.hatched_at + 9 * DAY);
 
             // The claim (as on any command path) auto-activates "Second".
@@ -3962,7 +3763,7 @@ mod tests {
             );
             // Before the sweep announces, the owner switches to "Third".
             let now = clock.now();
-            for stored_pet in &mut service.store_mut().pets {
+            for stored_pet in &mut service.store.pets {
                 if stored_pet.name == "Second" {
                     stored_pet.is_active = false;
                     stored_pet.stabled_at = Some(now);
@@ -3984,7 +3785,7 @@ mod tests {
                 Some("Second")
             );
             let active = service
-                .store_mut()
+                .store
                 .get_active_pet(OWNER, Some(GUILD))
                 .unwrap()
                 .unwrap();
@@ -3995,17 +3796,17 @@ mod tests {
         fn refund_requires_alive_at_payout() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "tango", 4).success());
+            assert!(service.buy(OWNER, Some(GUILD), "tango", 4).is_ok());
             clock.set(pet.hatched_at + DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "tango").success());
-            service.store_mut().nonprofit_fund.insert(GUILD, 500);
-            let balance_before = service.store().balance(OWNER, GUILD);
+            assert!(service.feed(OWNER, Some(GUILD), "tango").is_ok());
+            service.store.nonprofit_fund.insert(GUILD, 500);
+            let balance_before = service.store.balance(OWNER, GUILD);
             clock.set(pet.hatched_at + 12 * DAY);
 
             let result = service.sweep(100).unwrap();
 
             assert!(result.refunds.is_empty());
-            assert_eq!(service.store().balance(OWNER, GUILD), balance_before);
+            assert_eq!(service.store.balance(OWNER, GUILD), balance_before);
             assert!(stored(&mut service, pet.pet_id).died_at.is_some());
         }
 
@@ -4013,13 +3814,13 @@ mod tests {
         fn refund_pays_and_claims_window_once() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
-            service.store_mut().nonprofit_fund.insert(GUILD, 500);
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
+            service.store.nonprofit_fund.insert(GUILD, 500);
             let care_week = week_key_for_timestamp(clock.now()).unwrap();
             keep_alive_until_previous_week(&mut service, &clock, &care_week, "cheese");
-            let balance_before = service.store().balance(OWNER, GUILD);
+            let balance_before = service.store.balance(OWNER, GUILD);
             service.random_mut().push_integer(200);
 
             let result = service.sweep(100).unwrap();
@@ -4029,10 +3830,10 @@ mod tests {
             assert_eq!(notice.week_key, care_week);
             assert_eq!(notice.total_paid, 60);
             assert!(!notice.scaled_down);
-            assert_eq!(service.store().balance(OWNER, GUILD), balance_before + 60);
+            assert_eq!(service.store.balance(OWNER, GUILD), balance_before + 60);
             service.random_mut().push_integer(200);
             assert_eq!(service.sweep(100).unwrap().refunds, vec![notice.clone()]);
-            assert_eq!(service.store().balance(OWNER, GUILD), balance_before + 60);
+            assert_eq!(service.store.balance(OWNER, GUILD), balance_before + 60);
             service.mark_refund_announced(&notice).unwrap();
             assert!(service.sweep(100).unwrap().refunds.is_empty());
         }
@@ -4041,9 +3842,9 @@ mod tests {
         fn stale_snapshot_never_kills_a_fed_pet() {
             let (mut service, clock) = fixture();
             let stale = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 2).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 2).is_ok());
             clock.set(stale.hatched_at + 4 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
             clock.set(stale.hatched_at + 6 * DAY);
 
             let resolved = service
@@ -4058,22 +3859,22 @@ mod tests {
         fn empty_fund_leaves_week_unclaimed_until_topped_up() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 20).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 20).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
             let care_week = week_key_for_timestamp(clock.now()).unwrap();
             keep_alive_until_previous_week(&mut service, &clock, &care_week, "cheese");
-            service.store_mut().nonprofit_fund.insert(GUILD, 0);
+            service.store.nonprofit_fund.insert(GUILD, 0);
             service.random_mut().push_integer(200);
 
             assert!(service.sweep(100).unwrap().refunds.is_empty());
             assert!(
                 !service
-                    .store_mut()
+                    .store
                     .is_refund_window_paid(Some(GUILD), &care_week)
                     .unwrap()
             );
-            service.store_mut().nonprofit_fund.insert(GUILD, 500);
+            service.store.nonprofit_fund.insert(GUILD, 500);
             let _keep_alive_attempt = service.feed(OWNER, Some(GUILD), "cheese");
             service.random_mut().push_integer(200);
             let notices = service.sweep(100).unwrap().refunds;
@@ -4085,19 +3886,19 @@ mod tests {
         fn outage_spanning_week_still_pays_both_weeks_via_lookback() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 25).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 25).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
             let week_w = week_key_for_timestamp(clock.now()).unwrap();
-            service.store_mut().nonprofit_fund.insert(GUILD, 500);
+            service.store.nonprofit_fund.insert(GUILD, 500);
             while week_key_for_timestamp(clock.now()).unwrap() == week_w {
                 clock.set(clock.now() + DAY);
-                assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+                assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
             }
             let week_w1 = week_key_for_timestamp(clock.now()).unwrap();
             while week_key_for_timestamp(clock.now() + DAY).unwrap() == week_w1 {
                 clock.set(clock.now() + DAY);
-                assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+                assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
             }
             clock.set(clock.now() + DAY);
             service.random_mut().push_integer(100);
@@ -4118,10 +3919,10 @@ mod tests {
         fn refund_scales_down_to_fund() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
-            service.store_mut().nonprofit_fund.insert(GUILD, 5);
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
+            service.store.nonprofit_fund.insert(GUILD, 5);
             let care_week = week_key_for_timestamp(clock.now()).unwrap();
             keep_alive_until_previous_week(&mut service, &clock, &care_week, "cheese");
             service.random_mut().push_integer(200);
@@ -4136,10 +3937,7 @@ mod tests {
             assert!(notice.scaled_down);
             assert_eq!(notice.total_paid, 5);
             assert_eq!(
-                service
-                    .store_mut()
-                    .get_refund_pool_balance(Some(GUILD))
-                    .unwrap(),
+                service.store.get_refund_pool_balance(Some(GUILD)).unwrap(),
                 0
             );
         }
@@ -4148,12 +3946,12 @@ mod tests {
         fn refund_is_not_starved_by_an_active_disburse_vote() {
             let (mut service, clock) = fixture();
             let pet = adopt_common(&mut service, "Blep");
-            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).success());
+            assert!(service.buy(OWNER, Some(GUILD), "cheese", 3).is_ok());
             clock.set(pet.hatched_at + 2 * DAY);
-            assert!(service.feed(OWNER, Some(GUILD), "cheese").success());
+            assert!(service.feed(OWNER, Some(GUILD), "cheese").is_ok());
             // An open vote has locked the reserve, leaving a tiny budget.
-            service.store_mut().nonprofit_fund.insert(GUILD, 1);
-            service.store_mut().disburse_vote_fund.insert(GUILD, 500);
+            service.store.nonprofit_fund.insert(GUILD, 1);
+            service.store.disburse_vote_fund.insert(GUILD, 500);
             let care_week = week_key_for_timestamp(clock.now()).unwrap();
             keep_alive_until_previous_week(&mut service, &clock, &care_week, "cheese");
             service.random_mut().push_integer(200);
@@ -4168,10 +3966,10 @@ mod tests {
             assert!(!notice.scaled_down);
             assert!(notice.total_paid > 1);
             assert_eq!(
-                service.store_mut().disburse_vote_fund[&GUILD],
+                service.store.disburse_vote_fund[&GUILD],
                 500 - notice.total_paid
             );
-            assert_eq!(service.store_mut().nonprofit_fund[&GUILD], 1);
+            assert_eq!(service.store.nonprofit_fund[&GUILD], 1);
         }
     }
 }

@@ -111,7 +111,6 @@ fn player_balance_helpers_apply_the_exact_cas_semantics() {
         player_balance(&connection, USER, GUILD).expect("balance"),
         Some(100)
     );
-    assert!(player_exists(&connection, USER, GUILD).expect("exists"));
     assert_eq!(
         update_player_balance_coalesce_cas(&connection, 90, USER, GUILD, 99).expect("stale cas"),
         0

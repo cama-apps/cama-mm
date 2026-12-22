@@ -1,3 +1,4 @@
+use super::beats::{copy_fits, facts_fit};
 use super::*;
 
 fn gamba_slide() -> WrappedSlideData {
@@ -775,23 +776,23 @@ fn every_punchline_keeps_its_text_readable() {
 }
 
 #[test]
-fn two_beat_copy_fits_rejects_overlong_lines() {
-    assert!(two_beat_copy_fits("You were up", "this is fine."));
-    assert!(two_beat_copy_fits("", "Absolute cinema."));
-    assert!(two_beat_copy_fits(
+fn copy_fits_rejects_overlong_lines() {
+    assert!(copy_fits("You were up", "this is fine."));
+    assert!(copy_fits("", "Absolute cinema."));
+    assert!(copy_fits(
         "Keeper of the Light, again.",
         "Black King Bar didn't save you"
     ));
-    assert!(!two_beat_copy_fits(
+    assert!(!copy_fits(
         "You were up a frankly unreasonable amount of gold that game",
         "this is fine."
     ));
-    assert!(!two_beat_copy_fits(
+    assert!(!copy_fits(
         "You were up",
         "this is fine, absolutely fine, totally and completely fine."
     ));
     assert!(
-        !two_beat_copy_fits("You were up", "Supercalifragilisticexpialidoc"),
+        !copy_fits("You were up", "Supercalifragilisticexpialidoc"),
         "a word too wide for the line would break mid-word"
     );
 }
@@ -801,7 +802,7 @@ fn long_words_shrink_instead_of_breaking() {
     // Each is one word wider than the column at some treatment's design
     // size, yet fits whole above that treatment's minimum.
     for punch in ["Calculated.", "Calculated. Obviously.", "Respectfully."] {
-        assert!(two_beat_copy_fits("You won at", punch), "{punch}");
+        assert!(copy_fits("You won at", punch), "{punch}");
     }
 }
 
@@ -830,7 +831,7 @@ fn every_pool_line_fits_its_beat() {
                     })
             };
             let (setup, punch) = (fill(beat.setup), fill(beat.punch));
-            if !two_beat_copy_fits(&setup, &punch) {
+            if !copy_fits(&setup, &punch) {
                 misfits.push(format!("{setup} / {punch}"));
             }
         }
@@ -846,8 +847,8 @@ fn every_pool_line_fits_its_beat() {
 #[test]
 fn every_label_and_credit_fits_its_beat() {
     use crate::wrapped_story::roast_pools::{
-        CopyVars, HERO_STORY_KINDS, PEOPLE_KINDS, hero_copy, people_copy, record_copy,
-        side_split_copy, story_copy,
+        CopyVars, HERO_STORY_KINDS, hero_copy, people_copy, record_copy, side_split_copy,
+        story_copy,
     };
     use cama_domain::wrapped_activity::ServerRank;
     use cama_domain::wrapped_distinct::{
@@ -904,7 +905,7 @@ fn every_label_and_credit_fits_its_beat() {
         games: 187,
         wins: 99,
     };
-    for kind in PEOPLE_KINDS {
+    for kind in ["duo", "cursed_duo", "nemesis", "punching_bag"] {
         for name in NAMES {
             copies.push(people_copy(kind, &pair, Some(name), 7));
         }
@@ -949,17 +950,9 @@ fn every_label_and_credit_fits_its_beat() {
     };
     copies.extend(side_split_copy(&split, 7));
     assert!(copies.len() > 100, "{} copies", copies.len());
-    // `Punch` mirrors `WrappedPunch` variant for variant.
-    let media = |copy: &crate::wrapped_story::roast_pools::StoryCopy| {
-        let name = format!("{:?}", copy.treatment);
-        WrappedPunch::ALL
-            .into_iter()
-            .find(|punch| format!("{punch:?}") == name)
-            .expect("a media twin")
-    };
     let misfits = copies
         .iter()
-        .filter(|copy| !two_beat_facts_fit(&copy.label, &copy.credit, media(copy)))
+        .filter(|copy| !facts_fit(&copy.label, &copy.credit, copy.treatment))
         .map(|copy| format!("{:?} | {} | {}", copy.treatment, copy.label, copy.credit))
         .collect::<std::collections::BTreeSet<_>>();
     assert!(misfits.is_empty(), "{misfits:#?}");
@@ -1303,7 +1296,10 @@ fn story_cards_have_one_heading_without_losing_their_data() {
         let mut slide = busy("custom");
         slide.layout = layout;
         slide.title = "Your heroes".into();
-        slide.rows = vec![WrappedRow::bar("Axe", 7.0)];
+        slide.rows = vec![WrappedRow {
+            value: 7.0,
+            ..WrappedRow::new("Axe", "")
+        }];
         let first = stage::render_still(&slide);
         slide.headline = "A redundant subtitle about your heroes".into();
         assert_eq!(
@@ -1905,8 +1901,6 @@ fn a_seed_moves_the_background_shapes_and_never_the_type() {
         (BigNumber, WrappedTheme::QueueAlt),
         (TopList, WrappedTheme::Heroes),
         (Bars, WrappedTheme::Months),
-        (BigNumber, WrappedTheme::Squad),
-        (BigNumber, WrappedTheme::Rivals),
         (Curve, WrappedTheme::Rating),
         (Curve, WrappedTheme::GambaUp),
         (BigNumber, WrappedTheme::Dig),

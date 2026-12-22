@@ -225,7 +225,7 @@ impl Fixture {
             .expect("seed pet");
         let pet_id = connection.last_insert_rowid();
         drop(connection);
-        self.repository
+        PetRepository::new(self.file.path())
             .get_pet_by_id(pet_id, Some(GUILD_ID))
             .expect("load seeded pet")
             .expect("seeded pet exists")
@@ -257,7 +257,7 @@ impl Fixture {
             .expect("seed stabled pet");
         let pet_id = connection.last_insert_rowid();
         drop(connection);
-        self.repository
+        PetRepository::new(self.file.path())
             .get_pet_by_id(pet_id, Some(GUILD_ID))
             .expect("load stabled pet")
             .expect("stabled pet exists")
@@ -725,8 +725,7 @@ fn test_eaten_pet_does_not_advance_bad_luck_pity() {
         .expect("eat adult pet");
 
     assert!(
-        fixture
-            .repository
+        PetRepository::new(fixture.file.path())
             .recent_dead_species(100, Some(GUILD_ID), 10)
             .expect("pity history")
             .is_empty()
@@ -754,13 +753,6 @@ fn test_eating_suppresses_a_queued_evolution_announcement() {
         .expect("eat evolved pet");
 
     assert_eq!(outcome.pet.evolution_announced_at, Some(T0));
-    assert!(
-        fixture
-            .repository
-            .find_unannounced_evolution_refs(100)
-            .expect("unannounced evolution refs")
-            .is_empty()
-    );
 }
 
 #[test]
@@ -787,13 +779,6 @@ fn test_eating_at_evolution_due_does_not_create_a_posthumous_calling() {
     assert_eq!(outcome.pet.evolution_calling, None);
     assert_eq!(outcome.pet.evolution_primary, None);
     assert_eq!(outcome.pet.evolution_secondary, None);
-    assert!(
-        fixture
-            .repository
-            .find_unannounced_evolution_refs(100)
-            .expect("no posthumous evolution")
-            .is_empty()
-    );
 }
 
 #[test]

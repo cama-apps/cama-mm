@@ -188,36 +188,6 @@ impl DigInventoryRepository {
         open_runtime_connection(&self.path)
     }
 
-    pub fn balance(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<i64, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        query_balance(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
-    }
-
-    pub fn tunnel(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<TunnelDefenseRecord>, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        query_tunnel(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
-    }
-
-    pub fn inventory(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Vec<InventoryItemRecord>, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        query_inventory(&connection, discord_id, Self::normalize_guild_id(guild_id))
-            .map_err(Into::into)
-    }
-
     pub fn queued_items(
         &self,
         discord_id: i64,
@@ -241,31 +211,6 @@ impl DigInventoryRepository {
             return Ok(None);
         }
         Ok(Some(query_inventory(&connection, discord_id, guild_id)?))
-    }
-
-    #[cfg(test)]
-    /// Insert an existing-schema inventory row. This is also used by reward
-    /// settlement adapters; it is not schema initialization.
-    pub fn add_item(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_type: &str,
-        created_at: i64,
-    ) -> Result<i64, DigInventoryRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute(
-            "INSERT INTO dig_inventory
-                 (discord_id, guild_id, item_type, queued, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4)",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                item_type,
-                created_at
-            ],
-        )?;
-        Ok(connection.last_insert_rowid())
     }
 
     pub fn buy_item_atomic(
@@ -557,58 +502,6 @@ impl DigInventoryRepository {
         Ok(QueueItemOutcome::Queued {
             item_id,
             item_type: item_type.to_owned(),
-        })
-    }
-
-    pub fn queue_item_id_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: i64,
-    ) -> Result<QueueItemOutcome, DigInventoryRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let target = transaction
-            .query_row(
-                "SELECT id, discord_id, guild_id, item_type, queued, created_at
-                 FROM dig_inventory
-                 WHERE id = ?1 AND discord_id = ?2 AND guild_id = ?3",
-                params![item_id, discord_id, guild_id],
-                inventory_item_from_row,
-            )
-            .optional()?;
-        let Some(target) = target else {
-            transaction.commit()?;
-            return Ok(QueueItemOutcome::NotOwned);
-        };
-        let queued_types = query_queued_items(&transaction, discord_id, guild_id)?
-            .into_iter()
-            .map(|item| item.item_type)
-            .collect::<HashSet<_>>();
-        if is_boss_preparation(&target.item_type)
-            && queued_types
-                .iter()
-                .any(|queued| is_boss_preparation(queued))
-        {
-            transaction.commit()?;
-            return Ok(QueueItemOutcome::BossPreparationAlreadyQueued);
-        }
-        if queued_types.contains(&target.item_type) {
-            transaction.commit()?;
-            return Ok(QueueItemOutcome::AlreadyQueued {
-                item_type: target.item_type,
-            });
-        }
-        transaction.execute(
-            "UPDATE dig_inventory SET queued = 1
-             WHERE id = ?1 AND discord_id = ?2 AND guild_id = ?3 AND queued = 0",
-            params![item_id, discord_id, guild_id],
-        )?;
-        transaction.commit()?;
-        Ok(QueueItemOutcome::Queued {
-            item_id,
-            item_type: target.item_type,
         })
     }
 

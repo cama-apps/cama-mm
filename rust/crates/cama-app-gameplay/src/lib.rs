@@ -4,8 +4,6 @@
 pub mod duel;
 #[path = "../../cama-app/src/mafia_service.rs"]
 pub mod mafia_service;
-#[path = "../../cama-app/src/mana_effects_service.rs"]
-pub mod mana_effects_service;
 #[path = "../../cama-app/src/mana_service.rs"]
 pub mod mana_service;
 #[path = "../../cama-app/src/manashop_rework.rs"]

@@ -53,9 +53,6 @@ pub struct DeadlockRating {
     pub games: i64,
     pub revision: i64,
     pub seed_source: String,
-    pub seed_value: Option<f64>,
-    pub seed_provenance: Option<String>,
-    pub seed_source_at: Option<i64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadlockEnrollment {
@@ -65,7 +62,6 @@ pub struct DeadlockEnrollment {
 #[derive(Clone, Debug)]
 pub struct DeadlockQueuePlayer {
     pub player: DeadlockPlayer,
-    pub joined_at: i64,
     pub ready_until: Option<i64>,
     pub ready_format: Option<DeadlockFormat>,
 }
@@ -358,16 +354,6 @@ impl DeadlockRepository {
     ) -> Result<Vec<DeadlockQueuePlayer>, DeadlockError> {
         queue_on(&*open_runtime_connection(&self.path)?, guild, format)
     }
-    /// Ready checks are format-specific and expire; no partial rosters or automatic mode changes.
-    pub fn shuffle(
-        &self,
-        guild: i64,
-        format: DeadlockFormat,
-        actor: i64,
-        now: i64,
-    ) -> Result<DeadlockMatch, DeadlockError> {
-        self.shuffle_inner(guild, format, actor, now, None, "{}", None)
-    }
     #[allow(clippy::too_many_arguments)]
     pub fn shuffle_with_request(
         &self,
@@ -382,54 +368,31 @@ impl DeadlockRepository {
         if request_key.trim().is_empty() {
             return Err(invalid("shuffle request key is required"));
         }
-        self.shuffle_inner(
-            guild,
-            format,
-            actor,
-            now,
-            Some(request_key),
-            economy_terms_json,
-            host_account,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn shuffle_inner(
-        &self,
-        guild: i64,
-        format: DeadlockFormat,
-        actor: i64,
-        now: i64,
-        request_key: Option<&str>,
-        economy_terms_json: &str,
-        host_account: Option<u32>,
-    ) -> Result<DeadlockMatch, DeadlockError> {
         identity(guild, actor)?;
         let _: serde_json::Value = serde_json::from_str(economy_terms_json)?;
         let mut conn = open_runtime_connection(&self.path)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(key) = request_key {
-            let previous: Option<i64> = transaction
-                .query_row(
-                    "SELECT match_id FROM deadlock_matches WHERE guild_id=?1 AND request_key=?2",
-                    params![guild, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = previous {
-                let existing = read_match(&transaction, guild, id)?
-                    .ok_or_else(|| invalid("match disappeared"))?;
-                let creator: i64 = transaction.query_row(
-                    "SELECT created_by FROM deadlock_matches WHERE guild_id=?1 AND match_id=?2",
-                    params![guild, id],
-                    |row| row.get(0),
-                )?;
-                if existing.format != format || creator != actor {
-                    return Err(invalid(
-                        "shuffle request already used by another organizer or format",
-                    ));
-                }
-                return Ok(existing);
+        let previous: Option<i64> = transaction
+            .query_row(
+                "SELECT match_id FROM deadlock_matches WHERE guild_id=?1 AND request_key=?2",
+                params![guild, request_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = previous {
+            let existing =
+                read_match(&transaction, guild, id)?.ok_or_else(|| invalid("match disappeared"))?;
+            let creator: i64 = transaction.query_row(
+                "SELECT created_by FROM deadlock_matches WHERE guild_id=?1 AND match_id=?2",
+                params![guild, id],
+                |row| row.get(0),
+            )?;
+            if existing.format != format || creator != actor {
+                return Err(invalid(
+                    "shuffle request already used by another organizer or format",
+                ));
             }
+            return Ok(existing);
         }
         let selected: Vec<_> = queue_on(&transaction, guild, format)?
             .into_iter()
@@ -447,11 +410,11 @@ impl DeadlockRepository {
             ensure_available(&transaction, guild, entry.player.discord_id, now)?;
         }
         let players: Vec<_> = selected.into_iter().map(|p| p.player).collect();
-        let seed = request_key.map_or(now as u64, |key| {
-            key.bytes().fold(14695981039346656037_u64, |hash, byte| {
+        let seed = request_key
+            .bytes()
+            .fold(14695981039346656037_u64, |hash, byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
-            })
-        });
+            });
         let teams = balance_with_seed(format, &players, seed).map_err(invalid)?;
         transaction.execute("INSERT INTO deadlock_matches(guild_id,format,status,roster_json,created_by,created_at,updated_at,request_key,economy_terms_json) VALUES(?1,?2,'economic_setup',?3,?4,?5,?5,?6,?7)",params![guild,format.as_str(),serde_json::to_string(&teams)?,actor,now,request_key,economy_terms_json])?;
         let id = transaction.last_insert_rowid();
@@ -558,7 +521,7 @@ impl DeadlockRepository {
     pub fn ratings(&self, guild: i64, user: i64) -> Result<Vec<DeadlockRating>, DeadlockError> {
         identity(guild, user)?;
         let conn = open_runtime_connection(&self.path)?;
-        let mut statement=conn.prepare("SELECT format,mu,sigma,games,revision,seed_source,seed_value,seed_provenance,seed_source_at FROM deadlock_ratings WHERE guild_id=?1 AND discord_id=?2 ORDER BY format")?;
+        let mut statement=conn.prepare("SELECT format,mu,sigma,games,revision,seed_source FROM deadlock_ratings WHERE guild_id=?1 AND discord_id=?2 ORDER BY format")?;
         statement
             .query_map(params![guild, user], |r| {
                 Ok((
@@ -568,23 +531,10 @@ impl DeadlockRepository {
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, Option<f64>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
                 ))
             })?
             .map(|r| {
-                let (
-                    format,
-                    mu,
-                    sigma,
-                    games,
-                    revision,
-                    seed_source,
-                    seed_value,
-                    seed_provenance,
-                    seed_source_at,
-                ) = r?;
+                let (format, mu, sigma, games, revision, seed_source) = r?;
                 Ok(DeadlockRating {
                     format: parse_format(&format)?,
                     mu,
@@ -592,9 +542,6 @@ impl DeadlockRepository {
                     games,
                     revision,
                     seed_source,
-                    seed_value,
-                    seed_provenance,
-                    seed_source_at,
                 })
             })
             .collect()
@@ -813,7 +760,7 @@ fn queue_on(
     guild: i64,
     format: DeadlockFormat,
 ) -> Result<Vec<DeadlockQueuePlayer>, DeadlockError> {
-    let mut stmt=conn.prepare("SELECT q.discord_id,p.steam_id,r.mu,r.sigma,q.joined_at,q.ready_format,q.ready_until FROM deadlock_queue q JOIN deadlock_players p USING(guild_id,discord_id) JOIN deadlock_ratings r USING(guild_id,discord_id) WHERE q.guild_id=?1 AND r.format=?2 ORDER BY q.joined_at,q.discord_id")?;
+    let mut stmt=conn.prepare("SELECT q.discord_id,p.steam_id,r.mu,r.sigma,q.ready_format,q.ready_until FROM deadlock_queue q JOIN deadlock_players p USING(guild_id,discord_id) JOIN deadlock_ratings r USING(guild_id,discord_id) WHERE q.guild_id=?1 AND r.format=?2 ORDER BY q.joined_at,q.discord_id")?;
     let rows = stmt.query_map(params![guild, format.as_str()], |r| {
         Ok((
             DeadlockPlayer {
@@ -822,16 +769,14 @@ fn queue_on(
                 mu: r.get(2)?,
                 sigma: r.get(3)?,
             },
-            r.get::<_, i64>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<i64>>(5)?,
         ))
     })?;
     rows.map(|row| {
-        let (player, joined_at, ready_format, ready_until) = row?;
+        let (player, ready_format, ready_until) = row?;
         Ok(DeadlockQueuePlayer {
             player,
-            joined_at,
             ready_until,
             ready_format: ready_format.as_deref().map(parse_format).transpose()?,
         })
@@ -900,8 +845,24 @@ fn ensure_available(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use tempfile::NamedTempFile;
+    impl DeadlockRepository {
+        fn shuffle(
+            &self,
+            guild: i64,
+            format: DeadlockFormat,
+            actor: i64,
+            now: i64,
+        ) -> Result<DeadlockMatch, DeadlockError> {
+            static REQUESTS: AtomicU64 = AtomicU64::new(0);
+            let request = format!("request-{}", REQUESTS.fetch_add(1, Ordering::Relaxed));
+            self.shuffle_with_request(guild, format, actor, now, &request, "{}", None)
+        }
+    }
+
     fn fixture() -> (NamedTempFile, DeadlockRepository) {
         let file = NamedTempFile::new().unwrap();
         crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
@@ -983,9 +944,11 @@ mod tests {
             0
         );
         let ratings = repo.ratings(10, 1).unwrap();
-        assert!(ratings.iter().all(|rating| rating.seed_value == Some(84.0)
-            && rating.games == 0
-            && rating.revision == 0));
+        assert!(
+            ratings
+                .iter()
+                .all(|rating| rating.games == 0 && rating.revision == 0)
+        );
         assert!(
             repo.queue(10, DeadlockFormat::StreetBrawl).unwrap()[0]
                 .player
@@ -993,6 +956,16 @@ mod tests {
                 > 25.0
         );
         let connection = open_runtime_connection(file.path()).unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM deadlock_ratings WHERE guild_id=10 AND discord_id=1 AND seed_value=84.0",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            2
+        );
         assert_eq!(
             connection
                 .query_row(

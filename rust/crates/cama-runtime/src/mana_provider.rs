@@ -10,25 +10,25 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::mana_service::{
-    BankruptcyState, BetOutcome, BoardRow, DegenScore, GuardianProtection, Land, ManaDataSource,
-    ManaDetails, ManaService, ManaServiceError, PlayerProfile, TipStats, XorShift64Entropy,
+    BankruptcyState, BoardRow, DegenScore, GuardianProtection, ManaDataSource, ManaDetails,
+    ManaService, ManaServiceError, PlayerProfile, TipStats, XorShift64Entropy,
 };
 use cama_app::wheel::{next_wheel_reset_at, wheel_spin_is_available};
 use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::gambling_stats_repository::{
-    BetHistoryEntry, GamblingOutcome, GamblingStatsPort, GamblingStatsRepository,
-    GamblingStatsService,
+    GamblingStatsPort, GamblingStatsRepository, GamblingStatsService,
 };
 use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_protection::ManaProtectionRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::tip_repository::TipRepository;
-use cama_domain::mana::{mana_day_label_at, mana_day_start_at};
+use cama_domain::clock::{SharedClock, SystemClock};
+use cama_domain::mana::{Land, mana_day_label_at};
 
 use crate::ApplicationConfig;
 use crate::discord_transport::{
@@ -110,7 +110,7 @@ impl ManaRegistrationProvider {
             database_path.as_ref().to_path_buf(),
             config.values.white_bankrupt_stipend,
             discord,
-            Arc::new(SystemManaClock),
+            Arc::new(SystemClock),
         )
     }
 
@@ -118,7 +118,7 @@ impl ManaRegistrationProvider {
         database_path: PathBuf,
         _white_stipend: i64,
         discord: Arc<dyn ManaDiscordPort>,
-        clock: Arc<dyn ManaClock>,
+        clock: SharedClock,
     ) -> Self {
         Self {
             handler: Arc::new(ManaInteractionHandler {
@@ -167,43 +167,11 @@ impl RegistrationProvider for ManaRegistrationProvider {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ManaMoment {
-    pub now: i64,
-}
-
-pub(crate) trait ManaClock: Send + Sync {
-    fn moment(&self) -> Result<ManaMoment, String>;
-}
-
-#[derive(Debug)]
-pub(crate) struct SystemManaClock;
-
-impl ManaClock for SystemManaClock {
-    fn moment(&self) -> Result<ManaMoment, String> {
-        Ok(ManaMoment {
-            now: unix_timestamp()?,
-        })
-    }
-}
-
-impl ManaMoment {
-    pub(crate) fn today(self) -> Result<String, String> {
-        mana_day_label_at(self.now)
-            .ok_or_else(|| "system timestamp is outside chrono's range".to_owned())
-    }
-
-    pub(crate) fn day_start(self) -> Result<i64, String> {
-        mana_day_start_at(self.now)
-            .ok_or_else(|| "system timestamp is outside chrono's range".to_owned())
-    }
-}
-
 struct ManaInteractionHandler {
     database_path: PathBuf,
     discord: Arc<dyn ManaDiscordPort>,
     player_names: Arc<dyn GuildPlayerNameResolver>,
-    clock: Arc<dyn ManaClock>,
+    clock: SharedClock,
     command_cooldowns: Mutex<BTreeMap<i64, Vec<Instant>>>,
     board_expirations: Mutex<BTreeMap<(i64, i64), Instant>>,
 }
@@ -344,15 +312,15 @@ impl ManaInteractionHandler {
         member: ManaGuildMember,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        let moment = self.clock.moment()?;
-        let today = moment.today()?;
+        let now = self.clock.now();
+        let today = mana_day_label_at(now);
         let target_id = member.user_id;
         let path = self.database_path.clone();
         let data_path = path.clone();
         let today_for_read = today.clone();
         let details = spawn_sqlite("mana current read", move || {
             let repository = ManaRepository::new(path);
-            let mut service = live_service(repository, &data_path, moment);
+            let mut service = live_service(repository, &data_path, now);
             service.get_current_mana(target_id, guild_id, &today_for_read)
         })
         .await?;
@@ -383,11 +351,7 @@ impl ManaInteractionHandler {
         followup(&responder, response).await
     }
 
-    async fn read_board_rows(
-        &self,
-        guild_id: i64,
-        _moment: ManaMoment,
-    ) -> Result<Vec<BoardRow>, String> {
+    async fn read_board_rows(&self, guild_id: i64) -> Result<Vec<BoardRow>, String> {
         let path = self.database_path.clone();
         let rows = spawn_sqlite("mana board read", move || {
             ManaRepository::new(path)
@@ -426,11 +390,10 @@ impl ManaInteractionHandler {
         guild_id: i64,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        let moment = self.clock.moment()?;
-        let today = moment.today()?;
+        let today = mana_day_label_at(self.clock.now());
         let mut members = self.discord.mana_guild_members(guild_id)?;
         self.render_member_names(guild_id, &mut members).await?;
-        let rows = self.read_board_rows(guild_id, moment).await?;
+        let rows = self.read_board_rows(guild_id).await?;
         let departed_names = self.departed_board_names(guild_id, &rows, &members);
         let pages = board_pages(&rows, &members, &departed_names, &today);
         let mut response = InteractionResponse::message("").embed(pages[0].clone());
@@ -487,11 +450,10 @@ impl ManaInteractionHandler {
             return Ok(());
         }
 
-        let moment = self.clock.moment()?;
-        let today = moment.today()?;
+        let today = mana_day_label_at(self.clock.now());
         let mut members = self.discord.mana_guild_members(guild_id)?;
         self.render_member_names(guild_id, &mut members).await?;
-        let rows = self.read_board_rows(guild_id, moment).await?;
+        let rows = self.read_board_rows(guild_id).await?;
         let departed_names = self.departed_board_names(guild_id, &rows, &members);
         let pages = board_pages(&rows, &members, &departed_names, &today);
         let page = requested_page.min(pages.len().saturating_sub(1));
@@ -555,7 +517,7 @@ impl ManaInteractionHandler {
     }
 
     async fn next_wheel_spin_at(&self, user_id: i64, guild_id: i64) -> Result<i64, String> {
-        let now = self.clock.moment()?.now;
+        let now = self.clock.now();
         let path = self.database_path.clone();
         let last = spawn_sqlite("mana wheel cooldown read", move || {
             PlayerRepository::new(path)
@@ -576,7 +538,6 @@ pub(crate) struct SqliteManaData {
     gambling: GamblingStatsRepository,
     bankruptcy: BankruptcyRepository,
     tips: TipRepository,
-    loaded_histories: BTreeMap<(i64, i64), Vec<BetHistoryEntry>>,
 }
 
 impl SqliteManaData {
@@ -586,98 +547,15 @@ impl SqliteManaData {
             gambling: GamblingStatsRepository::new(&path),
             bankruptcy: BankruptcyRepository::new(&path),
             tips: TipRepository::new(path),
-            loaded_histories: BTreeMap::new(),
         }
     }
 }
 
 impl ManaDataSource for SqliteManaData {
-    fn player(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<PlayerProfile>, ManaServiceError> {
-        self.players
-            .get_by_id(discord_id, Some(guild_id))
-            .map(|player| player.map(player_profile))
-            .map_err(data_error)
-    }
-
     fn players(&mut self, guild_id: i64) -> Result<Vec<PlayerProfile>, ManaServiceError> {
         self.players
             .get_all(Some(guild_id))
             .map(|players| players.into_iter().map(player_profile).collect())
-            .map_err(data_error)
-    }
-
-    fn lowest_balance(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<i64>, ManaServiceError> {
-        self.players
-            .get_lowest_balance(discord_id, Some(guild_id))
-            .map_err(data_error)
-    }
-
-    fn bet_history(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Vec<BetOutcome>, ManaServiceError> {
-        let history = self
-            .gambling
-            .player_bet_history(discord_id, Some(guild_id))
-            .map_err(data_error)?;
-        let outcomes = history
-            .iter()
-            .map(|bet| match bet.outcome {
-                GamblingOutcome::Won => BetOutcome::Won,
-                GamblingOutcome::Lost | GamblingOutcome::Neutral => BetOutcome::Lost,
-            })
-            .collect();
-        self.loaded_histories
-            .insert((discord_id, guild_id), history);
-        Ok(outcomes)
-    }
-
-    fn degen_score(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-        history: &[BetOutcome],
-    ) -> Result<DegenScore, ManaServiceError> {
-        let _ = history;
-        let loaded = self.loaded_histories.remove(&(discord_id, guild_id));
-        GamblingStatsService::new(self.gambling.clone())
-            .calculate_degen_score_with_data(discord_id, Some(guild_id), loaded, None)
-            .map(degen_score)
-            .map_err(data_error)
-    }
-
-    fn bankruptcy_state(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<BankruptcyState, ManaServiceError> {
-        self.bankruptcy
-            .get_state(discord_id, Some(guild_id))
-            .map(|state| {
-                state.map_or_else(BankruptcyState::default, |state| BankruptcyState {
-                    penalty_games_remaining: state.penalty_games_remaining,
-                    last_bankruptcy_at: state.last_bankruptcy_at,
-                })
-            })
-            .map_err(data_error)
-    }
-
-    fn tip_stats(&mut self, discord_id: i64, guild_id: i64) -> Result<TipStats, ManaServiceError> {
-        self.tips
-            .get_user_tip_stats(discord_id, Some(guild_id))
-            .map(|stats| TipStats {
-                total_sent: stats.total_sent,
-                tips_sent_count: stats.tips_sent_count,
-            })
             .map_err(data_error)
     }
 
@@ -769,31 +647,19 @@ impl ManaDataSource for SqliteManaData {
 #[derive(Clone)]
 pub(crate) struct SqliteGuardianProtection {
     repository: ManaProtectionRepository,
-    moment: ManaMoment,
+    now: i64,
 }
 
 impl GuardianProtection for SqliteGuardianProtection {
-    fn reconcile_guardian(
-        &mut self,
-        discord_id: i64,
-        guild_id: i64,
-        since: i64,
-    ) -> Result<i64, ManaServiceError> {
-        let today = self.moment.today().map_err(ManaServiceError::Data)?;
-        self.repository
-            .reconcile_guardian(discord_id, Some(guild_id), since, &today, self.moment.now)
-            .map_err(data_error)
-    }
-
     fn reconcile_guardians(
         &mut self,
         discord_ids: &[i64],
         guild_id: i64,
         since: i64,
     ) -> Result<BTreeMap<i64, i64>, ManaServiceError> {
-        let today = self.moment.today().map_err(ManaServiceError::Data)?;
+        let today = mana_day_label_at(self.now);
         self.repository
-            .reconcile_guardians(discord_ids, Some(guild_id), since, &today, self.moment.now)
+            .reconcile_guardians(discord_ids, Some(guild_id), since, &today, self.now)
             .map_err(data_error)
     }
 }
@@ -801,19 +667,15 @@ impl GuardianProtection for SqliteGuardianProtection {
 pub(crate) type LiveManaService =
     ManaService<ManaRepository, SqliteManaData, XorShift64Entropy, SqliteGuardianProtection>;
 
-pub(crate) fn live_service(
-    repository: ManaRepository,
-    path: &Path,
-    moment: ManaMoment,
-) -> LiveManaService {
-    let seed = u64::from_ne_bytes(moment.now.to_ne_bytes()) ^ fastrand::u64(..);
+pub(crate) fn live_service(repository: ManaRepository, path: &Path, now: i64) -> LiveManaService {
+    let seed = u64::from_ne_bytes(now.to_ne_bytes()) ^ fastrand::u64(..);
     ManaService::new(
         repository,
         SqliteManaData::new(path),
         XorShift64Entropy::new(seed),
         SqliteGuardianProtection {
             repository: ManaProtectionRepository::new(path),
-            moment,
+            now,
         },
     )
 }
@@ -994,14 +856,6 @@ fn parse_board_component(custom_id: &str) -> Result<(i64, usize), String> {
 
 fn data_error(error: impl std::fmt::Display) -> ManaServiceError {
     ManaServiceError::Data(error.to_string())
-}
-
-fn unix_timestamp() -> Result<i64, String> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is before the Unix epoch".to_owned())?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| "system clock exceeds SQLite range".to_owned())
 }
 
 async fn respond_ephemeral(

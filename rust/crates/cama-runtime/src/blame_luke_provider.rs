@@ -213,7 +213,7 @@ impl BlameLukeWalletPort for BlameLukeRepository {
         &self,
         guild_ids: &BTreeSet<i64>,
     ) -> Result<BlameLukeRecoverySummary, String> {
-        BlameLukeRepository::recover_pending_interactions_for_guilds(self, guild_ids)
+        BlameLukeRepository::recover_pending_interactions(self, guild_ids)
             .map_err(|error| error.to_string())
     }
 }

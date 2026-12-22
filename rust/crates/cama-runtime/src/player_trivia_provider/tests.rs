@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cama_app::service_container::{ServiceContainer, ServiceContainerOptions};
+use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use chrono::{Days, Utc};
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
@@ -56,20 +56,15 @@ impl Fixture {
         connection
     }
 
-    fn repository(&self) -> db::PlayerTriviaRepository {
-        db::PlayerTriviaRepository::new(self.database.path())
+    fn repository(&self) -> PlayerTriviaRepository {
+        PlayerTriviaRepository::new(self.database.path())
     }
 
-    fn vanity_tax(&self) -> Arc<PersistentVanityTaxService> {
-        let mut container =
-            ServiceContainer::new(self.database.path(), ServiceContainerOptions::default());
-        container.initialize();
-        Arc::clone(
-            &container
-                .components()
-                .expect("resolve service container")
-                .vanity_tax_service,
-        )
+    fn vanity_tax(&self) -> Arc<VanityTaxService> {
+        Arc::new(VanityTaxService::new(
+            self.database.path(),
+            DEFAULT_VANITY_TAX_RATE,
+        ))
     }
 
     fn balance(&self, user_id: i64) -> i64 {
@@ -88,7 +83,7 @@ impl Fixture {
             today,
             today.checked_sub_days(Days::new(1)).expect("yesterday"),
         ];
-        let now = unix_timestamp().expect("timestamp");
+        let now = unix_now();
         for date in dates {
             self.connection()
                 .execute(
@@ -538,12 +533,12 @@ fn component(custom_id: String, user_id: i64) -> InteractionRequest {
     }
 }
 
-fn questions(count: usize) -> Vec<db::PlayerTriviaQuestionRecord> {
+fn questions(count: usize) -> Vec<PlayerTriviaQuestion> {
     (0..count)
-        .map(|index| db::PlayerTriviaQuestionRecord {
-            question_key: format!("matches:wins:{index}"),
+        .map(|index| PlayerTriviaQuestion {
+            key: format!("matches:wins:{index}"),
             category: "matches".to_owned(),
-            question_text: format!("Who won match question {}?", index + 1),
+            text: format!("Who won match question {}?", index + 1),
             options: ["Alpha", "Bravo", "Charlie", "Delta"].map(str::to_owned),
             correct_index: 1,
             explanation: "Computed from recorded inhouse matches.".to_owned(),
@@ -555,19 +550,12 @@ fn questions(count: usize) -> Vec<db::PlayerTriviaQuestionRecord> {
 fn start_manual(fixture: &Fixture, count: usize) -> i64 {
     fixture
         .repository()
-        .try_start_session(
-            USER,
-            GUILD,
-            &questions(count),
-            unix_timestamp().expect("now"),
-            0,
-            true,
-        )
+        .try_start_session(USER, GUILD, &questions(count), unix_now(), 0, true)
         .expect("start manual session")
         .expect("claimed")
 }
 
-fn latest_session(fixture: &Fixture, user_id: i64) -> db::StoredPlayerTriviaSession {
+fn latest_session(fixture: &Fixture, user_id: i64) -> StoredPlayerTriviaSession {
     fixture
         .repository()
         .active_session_for_player(user_id, GUILD)
@@ -575,17 +563,16 @@ fn latest_session(fixture: &Fixture, user_id: i64) -> db::StoredPlayerTriviaSess
         .expect("active session")
 }
 
-fn question() -> app::PlayerTriviaQuestion {
-    app::PlayerTriviaQuestion::new(
-        "matches:wins:1",
-        "matches",
-        "Who won the most?",
-        ["Alpha", "Bravo", "Charlie", "Delta"].map(str::to_owned),
-        1,
-        "Computed from recorded inhouse matches.",
-        false,
-    )
-    .expect("valid question")
+fn question() -> PlayerTriviaQuestion {
+    PlayerTriviaQuestion {
+        key: "matches:wins:1".to_owned(),
+        category: "matches".to_owned(),
+        text: "Who won the most?".to_owned(),
+        options: ["Alpha", "Bravo", "Charlie", "Delta"].map(str::to_owned),
+        correct_index: 1,
+        explanation: "Computed from recorded inhouse matches.".to_owned(),
+        spicy: false,
+    }
 }
 
 #[test]
@@ -717,22 +704,21 @@ async fn wrong_channel_charges_one_jc_and_returns_exact_gamba_copy() {
 
 #[test]
 fn test_long_options_remain_in_embed_not_button_labels() {
-    let question = app::PlayerTriviaQuestion::new(
-        "predictions:profit:101",
-        "predictions",
-        "Which resolved market did Trivia Player finish with a profit on?",
-        [
+    let question = PlayerTriviaQuestion {
+        key: "predictions:profit:101".to_owned(),
+        category: "predictions".to_owned(),
+        text: "Which resolved market did Trivia Player finish with a profit on?".to_owned(),
+        options: [
             "Market #8 — Will Team Radiant win the next inhouse match?",
             "Market #14 — Will the game last longer than 45 minutes?",
             "Market #21 — Trivia Player's server profile",
             "Market #34 — Another Player's server profile",
         ]
         .map(str::to_owned),
-        0,
-        "Computed from resolved prediction markets.",
-        false,
-    )
-    .expect("valid question");
+        correct_index: 0,
+        explanation: "Computed from resolved prediction markets.".to_owned(),
+        spicy: false,
+    };
     let response = question_response(
         42,
         &question,
@@ -817,7 +803,7 @@ async fn test_admin_bypasses_player_trivia_cooldown() {
     let prior = start_manual(&fixture, 1);
     fixture
         .repository()
-        .finish_session(prior, "completed", unix_timestamp().unwrap())
+        .finish_session(prior, "completed", unix_now())
         .expect("finish prior");
     let config = config(fixture.database.path(), &[("ADMIN_USER_IDS", "101")]);
     let provider = provider(&fixture, &config, discord());
@@ -848,7 +834,7 @@ async fn manage_guild_permission_bypasses_player_trivia_cooldown() {
     let prior = start_manual(&fixture, 1);
     fixture
         .repository()
-        .finish_session(prior, "completed", unix_timestamp().unwrap())
+        .finish_session(prior, "completed", unix_now())
         .expect("finish prior");
     let config = config(fixture.database.path(), &[]);
     let provider = provider(&fixture, &config, discord());
@@ -882,7 +868,7 @@ async fn test_non_admin_remains_subject_to_player_trivia_cooldown() {
     let prior = start_manual(&fixture, 1);
     fixture
         .repository()
-        .finish_session(prior, "completed", unix_timestamp().unwrap())
+        .finish_session(prior, "completed", unix_now())
         .unwrap();
     let config = config(fixture.database.path(), &[]);
     let provider = provider(&fixture, &config, discord());
@@ -1049,7 +1035,7 @@ async fn component_after_provider_restart_resumes_frozen_sqlite_session() {
 #[tokio::test]
 async fn stale_component_after_restart_times_out_without_reward() {
     let fixture = Fixture::migrated();
-    let now = unix_timestamp().expect("now");
+    let now = unix_now();
     let session_id = fixture
         .repository()
         .try_start_session(USER, GUILD, &questions(1), now - 100, 0, true)

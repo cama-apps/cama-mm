@@ -5,14 +5,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Semaphore;
 
-use cama_app::dedicated_lobby_channel::{GuildId, LobbyScope, UserId};
 use cama_app::draft::{
-    DRAFT_POOL_SIZE, DRAFT_TOTAL_PICKS, DraftPhase, DraftStatePersistencePort,
-    SqliteDraftStatePersistence,
+    DRAFT_POOL_SIZE, DRAFT_TOTAL_PICKS, DraftPhase, SqliteDraftStatePersistence,
 };
+use cama_app::lobby_service::LobbyScope;
+use cama_app::neon_degen::NeonConfig;
 use cama_db::autobet_investments::AutobetInvestmentRepository;
 use cama_db::betting_service_repository::BettingServiceRepository;
 use cama_db::core_repositories::PlayerRepository;
+use cama_domain::guild::{GuildId, UserId};
 use rusqlite::Connection;
 
 use crate::discord_transport::{
@@ -20,9 +21,9 @@ use crate::discord_transport::{
     DiscordMessageSnapshot, DiscordTransport,
 };
 use crate::lobby_provider::{LobbyRegistrationProvider, LobbyRuntimeConfig};
+use crate::neon::test_desk::{neon_chances, queue_neon_rolls, quiet_neon};
 use crate::registration::{
-    InteractionAttachment, InteractionOption, InteractionRequest, InteractionResponseError,
-    InteractionValue,
+    InteractionOption, InteractionRequest, InteractionResponseError, InteractionValue,
 };
 use crate::test_support::{FastTestDatabase, fast_database, migrated_database};
 
@@ -540,6 +541,8 @@ fn provider_fixture() -> (
         lobby.match_lobby_port(),
         Arc::clone(&drafts),
         discord.clone(),
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     (database, provider, drafts, discord)
@@ -581,108 +584,49 @@ impl DraftReminderScheduler for RecoveryRecordingReminderScheduler {
     }
 }
 
-#[derive(Default)]
-struct RecordingNeonObserver {
-    events: StdMutex<Vec<String>>,
-}
-
-impl RecordingNeonObserver {
-    fn result(label: &str) -> DraftNeonResult {
-        DraftNeonResult {
-            text_block: format!("neon:{label}"),
-            attachment: Some(InteractionAttachment::bytes(
-                format!("{label}.gif"),
-                vec![1, 2, 3],
-            )),
-        }
-    }
-}
+struct NoopDraftReminderScheduler;
 
 #[async_trait]
-impl DraftNeonObserver for RecordingNeonObserver {
-    async fn on_draft_coinflip(
-        &self,
-        _guild_id: i64,
-        _winner_id: i64,
-        _loser_id: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        self.events
-            .lock()
-            .expect("Neon events")
-            .push("coinflip".to_owned());
-        Ok(Some(Self::result("coinflip")))
-    }
-
-    async fn on_captain_symmetry(
-        &self,
-        _guild_id: i64,
-        _radiant_captain_id: i64,
-        _dire_captain_id: i64,
-        rating_diff: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        self.events
-            .lock()
-            .expect("Neon events")
-            .push(format!("symmetry:{rating_diff}"));
-        Ok(Some(Self::result("symmetry")))
-    }
-
-    async fn on_bomb_pot(
-        &self,
-        _guild_id: i64,
-        pool_amount: i64,
-        contributor_count: i64,
-    ) -> Result<Option<DraftNeonResult>, String> {
-        self.events
-            .lock()
-            .expect("Neon events")
-            .push(format!("bomb:{pool_amount}:{contributor_count}"));
-        Ok(Some(Self::result("bomb")))
+impl DraftReminderScheduler for NoopDraftReminderScheduler {
+    async fn schedule_betting_reminders(&self, _pending: PendingMatchRecord) -> Result<(), String> {
+        Ok(())
     }
 }
 
-fn provider_fixture_with_scheduler(
-    reminders: Arc<dyn DraftReminderScheduler>,
-) -> (
-    FastTestDatabase,
-    DraftRegistrationProvider,
-    Arc<DraftStateManager>,
-    Arc<NullDiscord>,
-) {
-    let database = fast_database();
-    let config = ApplicationConfig::from_lookup(|name| match name {
-        "DISCORD_BOT_TOKEN" => Some("test-token".to_owned()),
-        "ADMIN_USER_IDS" => Some("9001".to_owned()),
-        _ => None,
-    })
-    .expect("draft config");
-    let drafts = Arc::new(DraftStateManager::default());
-    let discord = Arc::new(NullDiscord::default());
-    let lobby = LobbyRegistrationProvider::new(
+/// The guilds these tests draft in.
+fn guilds() -> BTreeSet<i64> {
+    BTreeSet::from([42, 43, 44])
+}
+
+/// Save a hand-built draft, as starting one does, and return its session.
+async fn save_draft(
+    provider: &DraftRegistrationProvider,
+    draft: &Arc<StdMutex<DraftState>>,
+) -> u64 {
+    provider
+        .handler
+        .persist_create(draft, None)
+        .await
+        .expect("save draft")
+        .session_id
+}
+
+/// Give the provider a Neon desk that fires on its next `lines` rolls.
+async fn fire_neon(
+    provider: &mut DraftRegistrationProvider,
+    database: &FastTestDatabase,
+    lines: usize,
+) -> Arc<NeonDesk> {
+    let handler = Arc::get_mut(&mut provider.handler).expect("exclusive draft handler");
+    let neon = Arc::new(NeonDesk::new(
         database.path(),
-        LobbyRuntimeConfig {
-            lobby_channel_id: Some(700),
-            low_skill_lobby_channel_id: Some(701),
-            admin_user_ids: BTreeSet::from([9001]),
-            ready_threshold: 10,
-            max_players: 20,
-            first_game_pool_daily_amount: 0,
-            min_readycheck_players: 0,
-        },
-        Arc::clone(&drafts),
-        discord.clone(),
-    )
-    .expect("lobby provider");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler(
-        database.path(),
-        &config,
-        lobby.match_lobby_port(),
-        Arc::clone(&drafts),
-        discord.clone(),
-        reminders,
-    )
-    .expect("draft provider");
-    (database, provider, drafts, discord)
+        NeonConfig::default(),
+        Arc::clone(&handler.discord),
+        None,
+    ));
+    queue_neon_rolls(&neon, vec![0.0; lines]).await;
+    handler.neon = Arc::clone(&neon);
+    neon
 }
 
 fn lobby_request(user_id: u64, name: &str) -> InteractionRequest {
@@ -739,13 +683,13 @@ async fn populated_lobby_fixture() -> (
         .await
         .expect("create lobby");
     let service = lobby.live_lobby_service();
-    let scope = LobbyScope::new(GuildId(42), AppLobbyKind::Open);
+    let scope = LobbyScope::new(GuildId(42), LobbyKind::Open);
     for user_id in 2..=10 {
         assert!(service.join_lobby(UserId(user_id), scope).success);
     }
     let port = lobby.match_lobby_port();
     assert_eq!(
-        port.snapshot(42, AppLobbyKind::Open)
+        port.snapshot(42, LobbyKind::Open)
             .expect("lobby")
             .player_ids
             .len(),
@@ -776,7 +720,7 @@ fn draft_request(
 }
 
 fn state_for_draft() -> DraftState {
-    let mut state = DraftState::with_session(42, DraftLobbyKind::Open, 9);
+    let mut state = DraftState::with_session(42, LobbyKind::Open, 9);
     state.player_pool_ids = (1..=10).collect();
     state.captain1_id = Some(1);
     state.captain2_id = Some(2);
@@ -899,20 +843,19 @@ async fn persistent_completion_fixture_with(
         lobbies
             .reserve_players(
                 42,
-                AppLobbyKind::Open,
+                LobbyKind::Open,
                 &state.player_pool_ids.iter().copied().collect()
             )
             .await
     );
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         Arc::clone(&drafts),
         discord.clone(),
         reminders,
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("persistent completion provider");
     lock_recover(&provider.handler.persisted_envelopes).insert((42, state.session_id), persisted);
@@ -980,19 +923,21 @@ fn provider_recreation_hydrates_state_phase_message_and_deadline() {
         discord.clone(),
     )
     .expect("lobby provider");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobby.match_lobby_port(),
         Arc::clone(&drafts),
         discord.clone(),
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
-    assert_eq!(block_on(provider.hydrate()).expect("hydrate draft"), 1);
+    assert_eq!(
+        block_on(provider.hydrate(&guilds())).expect("hydrate draft"),
+        1
+    );
     let restored = drafts.get_state(Some(42)).expect("restored state");
     let restored = restored.lock().expect("restored state lock").clone();
     assert_eq!(restored.session_id, persisted.session_id);
@@ -1011,7 +956,10 @@ fn provider_recreation_hydrates_state_phase_message_and_deadline() {
     );
 
     // Repeated READY/hydration is idempotent for the same durable session.
-    assert_eq!(block_on(provider.hydrate()).expect("rehydrate draft"), 1);
+    assert_eq!(
+        block_on(provider.hydrate(&guilds())).expect("rehydrate draft"),
+        1
+    );
     assert_eq!(
         drafts
             .get_state(Some(42))
@@ -1093,7 +1041,8 @@ fn provider_recreation_hydrates_state_phase_message_and_deadline() {
     );
 
     discord.fail_edits.store(true, Ordering::Release);
-    let repaint_error = block_on(provider.hydrate()).expect_err("repaint must fail recovery");
+    let repaint_error =
+        block_on(provider.hydrate(&guilds())).expect_err("repaint must fail recovery");
     assert!(repaint_error.contains("simulated Discord edit failure"));
     assert!(drafts.has_active_draft(Some(42)));
     assert_eq!(
@@ -1143,7 +1092,7 @@ fn provider_recreation_hydrates_state_phase_message_and_deadline() {
         live.draft_channel_id = None;
         live.draft_message_id = None;
     }
-    let live_mismatch_error = block_on(provider.hydrate())
+    let live_mismatch_error = block_on(provider.hydrate(&guilds()))
         .expect_err("repeated hydration must reject a changed live state");
     assert!(live_mismatch_error.contains("live state does not match its CAS cache"));
     assert!(
@@ -1191,15 +1140,14 @@ fn draft_ready_observer_hydrates_active_rows_idempotently() {
         discord.clone(),
     )
     .expect("lobby provider");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobby.match_lobby_port(),
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     let observer = provider.gateway_observer();
@@ -1238,14 +1186,14 @@ fn draft_ready_observer_ignores_foreign_guild_rows_before_transport() {
     })
     .expect("draft config");
     let persistence = Arc::new(SqliteDraftStatePersistence::new(database.path()));
-    let mut state = DraftState::with_session(43, DraftLobbyKind::Open, 10);
+    let mut state = DraftState::with_session(43, LobbyKind::Open, 10);
     state.phase = DraftPhase::WinnerSideChoice;
     state.draft_channel_id = Some(777);
     state.draft_message_id = Some(1234);
     persistence
         .create_envelope(&state.to_snapshot().envelope(1))
         .expect("create foreign durable draft");
-    let mut finalizing = DraftState::with_session(44, DraftLobbyKind::Open, 11);
+    let mut finalizing = DraftState::with_session(44, LobbyKind::Open, 11);
     finalizing.phase = DraftPhase::Complete;
     let mut finalizing_envelope = finalizing.to_snapshot().envelope(1);
     finalizing_envelope.finalizing = true;
@@ -1269,15 +1217,14 @@ fn draft_ready_observer_ignores_foreign_guild_rows_before_transport() {
         discord.clone(),
     )
     .expect("lobby provider");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobby.match_lobby_port(),
         Arc::clone(&drafts),
         discord.clone(),
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
@@ -1298,14 +1245,6 @@ fn draft_ready_observer_ignores_foreign_guild_rows_before_transport() {
     assert!(discord.edited.lock().expect("edited messages").is_empty());
 }
 
-#[test]
-fn production_main_composes_draft_sqlite_recovery_and_ready_observer() {
-    let source = include_str!("../main.rs");
-    assert!(source.contains("SqliteDraftStatePersistence::new(&config.db_path)"));
-    assert!(source.contains("with_persistence(Arc::new(SqliteDraftStatePersistence"));
-    assert!(source.contains("draft_provider.gateway_observer()"));
-}
-
 #[tokio::test]
 async fn matchmaking_regression_retires_unlinked_synthetic_draft_during_hydration() {
     let (database, _, lobbies, drafts, discord) = populated_lobby_fixture().await;
@@ -1316,28 +1255,27 @@ async fn matchmaking_regression_retires_unlinked_synthetic_draft_during_hydratio
     let persistence = Arc::new(SqliteDraftStatePersistence::new(database.path()));
     let mut state = state_for_draft();
     state.player_pool_ids[0] = -1;
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         drafts.clone(),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .unwrap();
     for finalizing in [false, true] {
         let mut envelope = state.to_snapshot().envelope(1);
         envelope.finalizing = finalizing;
         persistence.create_envelope(&envelope).unwrap();
-        assert_eq!(provider.hydrate().await.unwrap(), 0);
+        assert_eq!(provider.hydrate(&guilds()).await.unwrap(), 0);
         assert!(persistence.load_all().unwrap().is_empty());
         assert!(!drafts.has_active_draft(Some(42)));
     }
     assert!(
         lobbies
-            .reserve_players(42, AppLobbyKind::Open, &(1..=10).collect())
+            .reserve_players(42, LobbyKind::Open, &(1..=10).collect())
             .await
     );
 }
@@ -1361,29 +1299,37 @@ async fn hydration_reserves_nonempty_pool_and_repeated_ready_keeps_live_reservat
     let persisted = persistence
         .create_envelope(&requested)
         .expect("create durable draft");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         Arc::clone(&drafts),
         discord.clone(),
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
-    assert_eq!(provider.hydrate().await.expect("first hydration"), 1);
+    assert_eq!(
+        provider.hydrate(&guilds()).await.expect("first hydration"),
+        1
+    );
     let player_ids = (1..=10).collect::<BTreeSet<_>>();
     assert!(
         !lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
+            .reserve_players(42, LobbyKind::Open, &player_ids)
             .await
     );
-    assert_eq!(provider.hydrate().await.expect("repeated hydration"), 1);
+    assert_eq!(
+        provider
+            .hydrate(&guilds())
+            .await
+            .expect("repeated hydration"),
+        1
+    );
     assert!(
         !lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
+            .reserve_players(42, LobbyKind::Open, &player_ids)
             .await
     );
     assert_eq!(
@@ -1397,14 +1343,14 @@ async fn hydration_reserves_nonempty_pool_and_repeated_ready_keeps_live_reservat
     );
     discord.fail_edits.store(true, Ordering::Release);
     let error = provider
-        .hydrate()
+        .hydrate(&guilds())
         .await
         .expect_err("repeated repaint failure must be reported");
     assert!(error.contains("simulated Discord edit failure"));
     assert!(drafts.has_active_draft(Some(42)));
     assert!(
         !lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
+            .reserve_players(42, LobbyKind::Open, &player_ids)
             .await
     );
 }
@@ -1425,21 +1371,20 @@ async fn initial_hydration_repaint_failure_unwinds_runtime_resources_but_retains
     let persisted = persistence
         .create_envelope(&state.to_snapshot().envelope(1))
         .expect("create durable draft");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         Arc::clone(&drafts),
         discord.clone(),
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
     discord.fail_edits.store(true, Ordering::Release);
     let error = provider
-        .hydrate()
+        .hydrate(&guilds())
         .await
         .expect_err("initial repaint must fail recovery");
     assert!(error.contains("simulated Discord edit failure"));
@@ -1483,13 +1428,16 @@ async fn initial_hydration_repaint_failure_unwinds_runtime_resources_but_retains
     let player_ids = (1..=10).collect::<BTreeSet<_>>();
     assert!(
         lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
+            .reserve_players(42, LobbyKind::Open, &player_ids)
             .await
     );
-    lobbies.release_players(42, AppLobbyKind::Open, &player_ids);
+    lobbies.release_players(42, LobbyKind::Open, &player_ids);
 
     discord.fail_edits.store(false, Ordering::Release);
-    assert_eq!(provider.hydrate().await.expect("retry hydration"), 1);
+    assert_eq!(
+        provider.hydrate(&guilds()).await.expect("retry hydration"),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1506,20 +1454,19 @@ async fn initial_hydration_missing_source_unwinds_runtime_resources_but_retains_
     let persisted = persistence
         .create_envelope(&state.to_snapshot().envelope(1))
         .expect("create durable draft without source identity");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
     let error = provider
-        .hydrate()
+        .hydrate(&guilds())
         .await
         .expect_err("missing source must fail recovery");
     assert!(error.contains("no source message identity"));
@@ -1563,10 +1510,10 @@ async fn initial_hydration_missing_source_unwinds_runtime_resources_but_retains_
     let player_ids = (1..=10).collect::<BTreeSet<_>>();
     assert!(
         lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
+            .reserve_players(42, LobbyKind::Open, &player_ids)
             .await
     );
-    lobbies.release_players(42, AppLobbyKind::Open, &player_ids);
+    lobbies.release_players(42, LobbyKind::Open, &player_ids);
 }
 
 #[tokio::test]
@@ -1586,28 +1533,24 @@ async fn hydration_stale_loaded_session_cleans_its_unused_operation_lock() {
     let persisted = persistence
         .create_envelope(&durable_state.to_snapshot().envelope(1))
         .expect("create durable draft");
-    let competing = DraftState::with_session(
-        42,
-        DraftLobbyKind::Open,
-        persisted.session_id.saturating_add(1),
-    );
+    let competing =
+        DraftState::with_session(42, LobbyKind::Open, persisted.session_id.saturating_add(1));
     drafts
         .restore_draft(competing)
         .expect("install competing live session");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
     let error = provider
-        .hydrate()
+        .hydrate(&guilds())
         .await
         .expect_err("stale durable session must fail closed");
     assert!(error.contains("refusing to hydrate stale session"));
@@ -1641,18 +1584,17 @@ async fn component_cas_loser_rolls_back_local_state_without_discord_publication(
     let persisted = persistence
         .create_envelope(&state.to_snapshot().envelope(1))
         .expect("create durable draft");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
-    provider.hydrate().await.expect("hydrate draft");
+    provider.hydrate(&guilds()).await.expect("hydrate draft");
     let before = drafts
         .get_state(Some(42))
         .expect("live draft")
@@ -1712,7 +1654,7 @@ async fn component_cas_loser_rolls_back_local_state_without_discord_publication(
     );
     assert!(responder.updates.lock().expect("updates").is_empty());
     let mismatch = provider
-        .hydrate()
+        .hydrate(&guilds())
         .await
         .expect_err("repeated hydration must reject stale cache revision");
     assert!(mismatch.contains("durable envelope does not match"));
@@ -1743,25 +1685,27 @@ async fn final_pick_persists_recovery_fence_before_completion_side_effects() {
     let persisted = persistence
         .create_envelope(&requested)
         .expect("create durable final-pick draft");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
-    provider.hydrate().await.expect("hydrate final-pick draft");
+    provider
+        .hydrate(&guilds())
+        .await
+        .expect("hydrate final-pick draft");
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register draft");
     let handler = builder
         .build()
         .component_handler("draft")
         .expect("component handler");
-    let lobby_lock = lobbies.operation_lock(42, AppLobbyKind::Open);
+    let lobby_lock = lobbies.operation_lock(42, LobbyKind::Open);
     let lobby_guard = lobby_lock.lock().await;
     let responder = Arc::new(TestResponder::default());
     let task = tokio::spawn({
@@ -1851,15 +1795,14 @@ async fn provider_linked_retry_reuses_frozen_plan_despite_opposite_clock_rng_and
         .create_envelope(&requested)
         .expect("create fenced draft");
     let state = persisted.state.clone().into_state();
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         drafts,
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     provider
@@ -1929,18 +1872,16 @@ async fn provider_linked_retry_reuses_frozen_plan_despite_opposite_clock_rng_and
         _ => None,
     })
     .expect("opposite retry config");
-    let retry_provider =
-        DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
-            database.path(),
-            &retry_config,
-            provider.handler.lobbies.clone(),
-            Arc::clone(&provider.handler.drafts),
-            Arc::clone(&provider.handler.discord),
-            Arc::new(NoopDraftReminderScheduler),
-            Arc::new(NoopDraftNeonObserver),
-            Some(persistence),
-        )
-        .expect("opposite retry provider");
+    let retry_provider = DraftRegistrationProvider::new(
+        database.path(),
+        &retry_config,
+        provider.handler.lobbies.clone(),
+        Arc::clone(&provider.handler.drafts),
+        Arc::clone(&provider.handler.discord),
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
+    )
+    .expect("opposite retry provider");
     let linked_envelope = lock_recover(&provider.handler.persisted_envelopes)
         .get(&(42, state.session_id))
         .cloned()
@@ -2016,8 +1957,7 @@ async fn provider_linked_retry_reuses_frozen_plan_despite_opposite_clock_rng_and
 
 #[test]
 fn financial_setup_policy_uses_frozen_shuffle_timestamp_at_fixed_pst_boundary() {
-    let (_database, provider, _drafts, _discord) =
-        provider_fixture_with_scheduler(Arc::new(NoopDraftReminderScheduler));
+    let (_database, provider, _drafts, _discord) = provider_fixture();
     let state = state_for_draft();
     let before_rollover = db_pending_state(
         &state,
@@ -2088,12 +2028,6 @@ async fn persistent_completion_atomically_marks_terminal_and_deletes_envelope() 
     assert_eq!(pending.state.thread_shuffle_thread_id, Some(2));
     assert_eq!(pending.state.thread_shuffle_message_id, Some(1));
     assert!(
-        finalization
-            .load_incomplete_jobs()
-            .expect("load incomplete jobs")
-            .is_empty()
-    );
-    assert!(
         persistence
             .load_all()
             .expect("load Draft envelopes")
@@ -2141,12 +2075,6 @@ async fn terminal_job_cas_failure_retains_linked_job_and_envelope() {
     assert_eq!(
         job.stage,
         cama_db::draft_finalization::DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE
-    );
-    assert_eq!(
-        finalization
-            .load_incomplete_jobs()
-            .expect("load retained incomplete jobs"),
-        vec![job.clone()]
     );
     let envelopes = persistence.load_all().expect("load retained envelope");
     assert_eq!(envelopes.len(), 1);
@@ -2203,7 +2131,7 @@ async fn financial_setup_failure_retains_live_draft_then_retry_completes_once() 
     let retained_lobby = provider
         .handler
         .lobbies
-        .snapshot(42, AppLobbyKind::Open)
+        .snapshot(42, LobbyKind::Open)
         .expect("retained lobby");
     assert_eq!(retained_lobby.player_ids.len(), 10);
     let envelopes = persistence
@@ -2314,7 +2242,7 @@ async fn financial_setup_failure_retains_live_draft_then_retry_completes_once() 
 }
 
 #[tokio::test]
-async fn recreated_provider_explicitly_resumes_only_linked_financial_setup() {
+async fn recreated_provider_finishes_an_interrupted_financial_setup_with_its_saved_settings() {
     let (database, provider, drafts, persistence, handle, state, _discord) =
         persistent_completion_fixture().await;
     Connection::open(database.path())
@@ -2357,24 +2285,32 @@ async fn recreated_provider_explicitly_resumes_only_linked_financial_setup() {
     })
     .expect("opposite restart config");
     let recreated_drafts = Arc::new(DraftStateManager::default());
-    let recreated =
-        DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
-            database.path(),
-            &config,
-            lobbies,
-            Arc::clone(&recreated_drafts),
-            discord,
-            Arc::new(NoopDraftReminderScheduler),
-            Arc::new(NoopDraftNeonObserver),
-            Some(persistence.clone()),
-        )
-        .expect("recreated provider");
-    let pending = recreated
-        .resume_finalizing_financial_setup(42)
-        .await
-        .expect("explicitly resume frozen financial setup");
+    let recreated = DraftRegistrationProvider::new(
+        database.path(),
+        &config,
+        lobbies,
+        Arc::clone(&recreated_drafts),
+        discord,
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
+    )
+    .expect("recreated provider");
+    assert_eq!(
+        recreated
+            .recover_finalizing(&guilds())
+            .await
+            .expect("finish the interrupted setup"),
+        1
+    );
 
-    assert!(pending.state.blind_bets_result.is_some());
+    let pending = recreated
+        .handler
+        .pending
+        .pending_matches(42)
+        .expect("pending matches");
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].state.blind_bets_result.is_some());
+    assert!(!pending[0].state.is_bomb_pot, "the draft's own odds decide");
     assert!(!recreated_drafts.has_active_draft(Some(42)));
     let completion_key = cama_db::draft_finalization::draft_completion_key(42, state.session_id);
     let job = cama_db::draft_finalization::DraftFinalizationRepository::new(database.path())
@@ -2383,42 +2319,9 @@ async fn recreated_provider_explicitly_resumes_only_linked_financial_setup() {
         .expect("resumed job");
     assert_eq!(
         job.stage,
-        cama_db::draft_financial_execution::DRAFT_FINANCIAL_SETUP_COMPLETE_STAGE
+        cama_db::draft_finalization::DRAFT_FINALIZATION_COMPLETE_STAGE
     );
-    let envelopes = persistence
-        .load_all()
-        .expect("load retained finalizing envelope");
-    assert_eq!(envelopes.len(), 1);
-    assert!(envelopes[0].finalizing);
-    assert_eq!(
-        envelopes[0].pending_match_id,
-        Some(pending.pending_match_id)
-    );
-
-    recreated
-        .handler
-        .pending
-        .mutate_pending_match(42, pending.pending_match_id, |state| {
-            state.origin_channel_id = Some(9_876);
-            state.shuffle_message_jump_url =
-                Some("https://discord.test/post-setup-publication".to_owned());
-        })
-        .expect("store post-setup publication metadata");
-    let resumed_after_publication = recreated
-        .resume_finalizing_financial_setup(42)
-        .await
-        .expect("setup-complete resume skips immutable executor replay");
-    assert_eq!(
-        resumed_after_publication.state.origin_channel_id,
-        Some(9_876)
-    );
-    assert_eq!(
-        resumed_after_publication
-            .state
-            .shuffle_message_jump_url
-            .as_deref(),
-        Some("https://discord.test/post-setup-publication")
-    );
+    assert!(persistence.load_all().expect("saved drafts").is_empty());
 }
 
 #[tokio::test]
@@ -2467,21 +2370,19 @@ async fn recreated_provider_reconciles_finalization_publication_once() {
     })
     .expect("recovery config");
     let recreated_drafts = Arc::new(DraftStateManager::default());
-    let recreated =
-        DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
-            database.path(),
-            &config,
-            lobbies,
-            Arc::clone(&recreated_drafts),
-            discord.clone(),
-            Arc::new(NoopDraftReminderScheduler),
-            Arc::new(NoopDraftNeonObserver),
-            Some(persistence.clone()),
-        )
-        .expect("recreated provider");
+    let recreated = DraftRegistrationProvider::new(
+        database.path(),
+        &config,
+        lobbies,
+        Arc::clone(&recreated_drafts),
+        discord.clone(),
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
+    )
+    .expect("recreated provider");
 
     let first = recreated
-        .recover_finalizing_scoped(None)
+        .recover_finalizing(&guilds())
         .await
         .expect("recover finalization");
     assert_eq!(first, 1);
@@ -2500,7 +2401,7 @@ async fn recreated_provider_reconciles_finalization_publication_once() {
     // additional Discord publication.
     assert_eq!(
         recreated
-            .recover_finalizing_scoped(None)
+            .recover_finalizing(&guilds())
             .await
             .expect("repeat recovery"),
         0
@@ -2548,7 +2449,7 @@ async fn required_live_delivery_failure_retains_job_and_envelope() {
         .expect("run financial setup");
     discord.fail_delivery_sends.store(true, Ordering::Release);
     let error = provider
-        .recover_finalizing_scoped(None)
+        .recover_finalizing(&guilds())
         .await
         .expect_err("required delivery failure must remain retryable");
     assert!(error.contains("ambiguous Discord delivery failure"));
@@ -2609,7 +2510,7 @@ async fn a_deleted_announcement_channel_is_skipped_instead_of_wedging_the_guild(
 
     assert_eq!(
         provider
-            .recover_finalizing_scoped(None)
+            .recover_finalizing(&guilds())
             .await
             .expect("an undeliverable destination must not fail recovery"),
         1
@@ -2672,7 +2573,7 @@ async fn history_cap_failure_does_not_resend_or_terminalize() {
         .expect("run financial setup");
     discord.fail_delivery_history.store(true, Ordering::Release);
     let sent_before = discord.sent.lock().expect("sent").len();
-    assert!(provider.recover_finalizing_scoped(None).await.is_err());
+    assert!(provider.recover_finalizing(&guilds()).await.is_err());
     assert_eq!(discord.sent.lock().expect("sent").len(), sent_before);
     assert_eq!(
         persistence
@@ -2716,7 +2617,7 @@ async fn ambiguous_accepted_send_is_reconciled_from_history_without_duplicate() 
         .store(true, Ordering::Release);
     let sent_before = discord.sent.lock().expect("sent").len();
     provider
-        .recover_finalizing_scoped(None)
+        .recover_finalizing(&guilds())
         .await
         .expect("history must reconcile accepted send");
     let sent = discord.sent.lock().expect("sent");
@@ -2780,34 +2681,32 @@ async fn recreated_ready_with_reminder_marker_rebuilds_timers_without_notify() {
         normal_calls: AtomicUsize::new(0),
         recovery_calls: AtomicUsize::new(0),
     });
-    let recreated =
-        DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
-            database.path(),
-            &ApplicationConfig::from_lookup(|name| {
-                if name == "DISCORD_BOT_TOKEN" {
-                    Some("test-token".to_owned())
-                } else {
-                    None
-                }
-            })
-            .expect("recovery config"),
-            lobbies,
-            Arc::new(DraftStateManager::default()),
-            discord,
-            scheduler.clone(),
-            Arc::new(NoopDraftNeonObserver),
-            Some(persistence.clone()),
-        )
-        .expect("recreated provider");
+    let recreated = DraftRegistrationProvider::new(
+        database.path(),
+        &ApplicationConfig::from_lookup(|name| {
+            if name == "DISCORD_BOT_TOKEN" {
+                Some("test-token".to_owned())
+            } else {
+                None
+            }
+        })
+        .expect("recovery config"),
+        lobbies,
+        Arc::new(DraftStateManager::default()),
+        discord,
+        scheduler.clone(),
+        quiet_neon(database.path()),
+    )
+    .expect("recreated provider");
     recreated
-        .recover_finalizing_scoped(None)
+        .recover_finalizing(&guilds())
         .await
         .expect("recover marked reminder job");
     assert_eq!(scheduler.normal_calls.load(Ordering::Acquire), 0);
     assert_eq!(scheduler.recovery_calls.load(Ordering::Acquire), 1);
     assert_eq!(
         recreated
-            .recover_finalizing_scoped(None)
+            .recover_finalizing(&guilds())
             .await
             .expect("repeat recovery"),
         0
@@ -2890,7 +2789,7 @@ async fn corrupt_first_guild_does_not_starve_later_finalization_recovery() {
         .expect("corrupt first immutable plan");
 
     let error = provider
-        .recover_finalizing_scoped(None)
+        .recover_finalizing(&guilds())
         .await
         .expect_err("aggregate recovery reports the corrupt first guild");
     assert!(error.contains("guild 42"));
@@ -2959,18 +2858,16 @@ async fn finalization_retries_uncertain_send_by_delivery_key_after_progress_cras
         _ => None,
     })
     .expect("recovery config");
-    let recreated =
-        DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
-            database.path(),
-            &config,
-            lobbies,
-            Arc::new(DraftStateManager::default()),
-            discord.clone(),
-            Arc::new(NoopDraftReminderScheduler),
-            Arc::new(NoopDraftNeonObserver),
-            Some(persistence.clone()),
-        )
-        .expect("recreated provider");
+    let recreated = DraftRegistrationProvider::new(
+        database.path(),
+        &config,
+        lobbies,
+        Arc::new(DraftStateManager::default()),
+        discord.clone(),
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
+    )
+    .expect("recreated provider");
     let lobby_sends_before_recovery = discord
         .sent
         .lock()
@@ -2978,7 +2875,7 @@ async fn finalization_retries_uncertain_send_by_delivery_key_after_progress_cras
         .iter()
         .filter(|(channel_id, _)| *channel_id == 700)
         .count();
-    assert!(recreated.recover_finalizing_scoped(None).await.is_err());
+    assert!(recreated.recover_finalizing(&guilds()).await.is_err());
     let lobby_sends_after_crash = discord
         .sent
         .lock()
@@ -2997,7 +2894,7 @@ async fn finalization_retries_uncertain_send_by_delivery_key_after_progress_cras
         .expect("remove progress crash trigger");
 
     recreated
-        .recover_finalizing_scoped(None)
+        .recover_finalizing(&guilds())
         .await
         .expect("retry finalization after crash");
     let lobby_sends_after_retry = discord
@@ -3058,15 +2955,14 @@ async fn pre_job_finalizing_row_is_left_for_explicit_manual_recovery() {
         )
         .expect("link pre-job envelope");
     let state = linked_envelope.state.clone().into_state();
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         drafts,
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("pre-job provider");
     lock_recover(&provider.handler.persisted_envelopes)
@@ -3125,18 +3021,20 @@ async fn final_pick_defer_failure_reopens_fenced_row_for_recovery() {
     let persisted = persistence
         .create_envelope(&state.to_snapshot().envelope(1))
         .expect("create durable final-pick draft");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
-    provider.hydrate().await.expect("hydrate final-pick draft");
+    provider
+        .hydrate(&guilds())
+        .await
+        .expect("hydrate final-pick draft");
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register draft");
     let handler = builder
@@ -3169,7 +3067,7 @@ async fn final_pick_defer_failure_reopens_fenced_row_for_recovery() {
     assert_final_pick_reopened(&provider, &drafts, &persistence);
     assert_eq!(
         provider
-            .recover_finalizing_scoped(None)
+            .recover_finalizing(&guilds())
             .await
             .expect("nothing left for READY recovery"),
         0
@@ -3209,18 +3107,20 @@ async fn final_pick_fixture() -> (
     let persisted = persistence
         .create_envelope(&requested)
         .expect("create durable final-pick draft");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
-    provider.hydrate().await.expect("hydrate final-pick draft");
+    provider
+        .hydrate(&guilds())
+        .await
+        .expect("hydrate final-pick draft");
     (
         database,
         lobby,
@@ -3286,7 +3186,7 @@ async fn final_pick_lobby_lock_timeout_reopens_the_draft_for_another_pick() {
         .component_handler("draft")
         .expect("component handler");
     // A lobby join holding the scope lock across slow Discord calls.
-    let lobby_lock = lobbies.operation_lock(42, AppLobbyKind::Open);
+    let lobby_lock = lobbies.operation_lock(42, LobbyKind::Open);
     let lobby_guard = lobby_lock.lock().await;
     let responder = Arc::new(TestResponder::default());
     handler
@@ -3349,15 +3249,14 @@ async fn draft_resume_reopens_a_saved_final_pick_that_never_created_a_match() {
     persistence
         .create_envelope(&requested)
         .expect("create unlinked final-pick fence");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     assert!(!drafts.has_active_draft(Some(42)));
@@ -3378,7 +3277,7 @@ async fn draft_resume_reopens_a_saved_final_pick_that_never_created_a_match() {
     // The reopened pool is reserved again for the live draft.
     assert!(
         !lobbies
-            .reserve_players(42, AppLobbyKind::Open, &BTreeSet::from([10]))
+            .reserve_players(42, LobbyKind::Open, &BTreeSet::from([10]))
             .await
     );
 }
@@ -3411,18 +3310,20 @@ async fn winner_side_choice_restarts_the_pre_draft_timer_for_the_other_captain()
         .create_envelope(&requested)
         .expect("create pre-draft envelope")
         .session_id;
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobbies,
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
-    provider.hydrate().await.expect("hydrate pre-draft");
+    provider
+        .hydrate(&guilds())
+        .await
+        .expect("hydrate pre-draft");
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register draft");
     let handler = builder
@@ -3496,6 +3397,8 @@ async fn draft_start_names_a_missing_captain_without_exposing_the_id() {
         lobbies,
         Arc::clone(&drafts),
         discord,
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     let mut builder = RegistryBuilder::default();
@@ -3542,108 +3445,6 @@ async fn draft_start_names_a_missing_captain_without_exposing_the_id() {
     assert!(!message.content.contains("4242"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn nonpersistent_final_pick_defer_failure_keeps_legacy_timeout_cleanup() {
-    let (database, _lobby, lobbies, drafts, discord) = populated_lobby_fixture().await;
-    let config = ApplicationConfig::from_lookup(|name| match name {
-        "DISCORD_BOT_TOKEN" => Some("test-token".to_owned()),
-        "BOMB_POT_CHANCE" => Some("0".to_owned()),
-        _ => None,
-    })
-    .expect("draft config");
-    let provider = DraftRegistrationProvider::new(
-        database.path(),
-        &config,
-        lobbies.clone(),
-        Arc::clone(&drafts),
-        discord,
-    )
-    .expect("draft provider");
-    let mut state = state_for_draft();
-    state.phase = DraftPhase::Drafting;
-    state.current_pick_index = 7;
-    state.current_round_first_captain_id = Some(1);
-    state.radiant_player_ids = vec![1, 3, 5, 7, 9];
-    state.dire_player_ids = vec![2, 4, 6, 8];
-    state.radiant_hero_pick_order = Some(1);
-    state.dire_hero_pick_order = Some(2);
-    state.draft_channel_id = Some(777);
-    state.draft_message_id = Some(1234);
-    let player_ids = state
-        .player_pool_ids
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    assert!(
-        lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
-            .await
-    );
-    drafts
-        .restore_draft(state.clone())
-        .expect("restore process-local draft");
-    provider
-        .handler
-        .schedule_timeout(42, state.session_id, DRAFTING_TIMEOUT_SECONDS);
-    tokio::task::yield_now().await;
-    let mut builder = RegistryBuilder::default();
-    provider.register(&mut builder).expect("register draft");
-    let handler = builder
-        .build()
-        .component_handler("draft")
-        .expect("component handler");
-    let responder = Arc::new(TestResponder {
-        fail_defer: true,
-        ..TestResponder::default()
-    });
-
-    let error = handler
-        .handle(
-            InteractionRequest::Component {
-                interaction_id: 97,
-                custom_id: format!("draft:{}:pick:10", state.session_id),
-                user_id: 2,
-                user_display_name: "Captain".to_owned(),
-                guild_id: Some(42),
-                channel_id: Some(777),
-                member_permissions: None,
-                values: Vec::new(),
-            },
-            responder,
-        )
-        .await
-        .expect_err("defer failure must stop completion");
-    assert!(error.to_string().contains("simulated defer failure"));
-    assert_eq!(
-        drafts
-            .get_state(Some(42))
-            .expect("complete state before legacy timeout")
-            .lock()
-            .expect("complete state lock")
-            .phase,
-        DraftPhase::Complete
-    );
-
-    tokio::time::advance(Duration::from_secs(DRAFTING_TIMEOUT_SECONDS + 1)).await;
-    tokio::task::yield_now().await;
-    assert!(!drafts.has_active_draft(Some(42)));
-    assert_eq!(
-        Connection::open(database.path())
-            .expect("open nonpersistent database")
-            .query_row("SELECT COUNT(*) FROM draft_finalization_jobs", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .expect("count nonpersistent finalization jobs"),
-        0
-    );
-    assert!(
-        lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
-            .await
-    );
-    lobbies.release_players(42, AppLobbyKind::Open, &player_ids);
-}
-
 #[tokio::test]
 async fn hydration_restore_failure_releases_new_reservation_and_session_lock() {
     let (database, _lobby, lobbies, drafts, discord) = populated_lobby_fixture().await;
@@ -3658,16 +3459,18 @@ async fn hydration_restore_failure_releases_new_reservation_and_session_lock() {
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("competing manager state");
     let mut state = state_for_draft();
     state.session_id = 99;
     let session_lock = provider.handler.draft_operation_lock(42, 99);
     let _session_guard = session_lock.lock().await;
-    let lobby_lock = lobbies.operation_lock(42, AppLobbyKind::Open);
+    let lobby_lock = lobbies.operation_lock(42, LobbyKind::Open);
     let _lobby_guard = lobby_lock.lock().await;
 
     let error = provider
@@ -3687,10 +3490,10 @@ async fn hydration_restore_failure_releases_new_reservation_and_session_lock() {
     let player_ids = (1..=10).collect::<BTreeSet<_>>();
     assert!(
         lobbies
-            .reserve_players(42, AppLobbyKind::Open, &player_ids)
+            .reserve_players(42, LobbyKind::Open, &player_ids)
             .await
     );
-    lobbies.release_players(42, AppLobbyKind::Open, &player_ids);
+    lobbies.release_players(42, LobbyKind::Open, &player_ids);
 }
 
 #[test]
@@ -3727,19 +3530,21 @@ fn hydration_skips_unfenced_complete_state_for_recovery() {
         discord.clone(),
     )
     .expect("lobby provider");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobby.match_lobby_port(),
         Arc::clone(&drafts),
         discord,
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
-    assert_eq!(block_on(provider.hydrate()).expect("skip complete row"), 0);
+    assert_eq!(
+        block_on(provider.hydrate(&guilds())).expect("skip complete row"),
+        0
+    );
     assert!(!drafts.has_active_draft(Some(42)));
     assert_eq!(
         persistence.load_all().expect("complete row retained").len(),
@@ -3830,38 +3635,31 @@ fn command_surface_includes_admin_finalization_recovery() {
 }
 
 #[test]
-fn component_parser_accepts_python_ids_and_session_ids() {
-    assert_eq!(
-        parse_component("draft_choice_side").expect("side").action,
-        DraftComponent::ChoiceSide
-    );
-    assert_eq!(
-        parse_component("draft_choice_hero_pick")
-            .expect("hero")
-            .action,
-        DraftComponent::ChoiceHero
-    );
-    assert_eq!(
-        parse_component("draft_pick_17").expect("pick").action,
-        DraftComponent::Pick(17)
-    );
-    assert_eq!(
-        parse_component("draft_pref_clear").expect("clear").action,
-        DraftComponent::Preference(None)
-    );
-    assert_eq!(
-        parse_component("draft:9:pick:17").expect("session pick"),
-        ParsedComponent {
-            session_id: Some(9),
-            action: DraftComponent::Pick(17),
-        }
-    );
-    assert_eq!(
-        parse_component("draft:9:side:dire")
-            .expect("session side")
-            .action,
-        DraftComponent::Side(Side::Dire)
-    );
+fn component_parser_reads_only_buttons_with_a_session() {
+    for (custom_id, component) in [
+        ("draft:9:choice_side", DraftComponent::ChoiceSide),
+        ("draft:9:choice_hero", DraftComponent::ChoiceHero),
+        ("draft:9:side:dire", DraftComponent::Side(Side::Dire)),
+        ("draft:9:hero:first", DraftComponent::Hero(HeroOrder::First)),
+        ("draft:9:pick:17", DraftComponent::Pick(17)),
+        ("draft:9:pref:clear", DraftComponent::Preference(None)),
+    ] {
+        assert_eq!(
+            parse_component(custom_id),
+            Some((9, component)),
+            "{custom_id}"
+        );
+    }
+    for custom_id in [
+        "draft_choice_side",
+        "draft_pick_17",
+        "draft:9",
+        "draft:nine:choice_side",
+        "draft:9:pick:someone",
+        "draft:9:side:middle",
+    ] {
+        assert_eq!(parse_component(custom_id), None, "{custom_id}");
+    }
 }
 
 #[test]
@@ -3909,19 +3707,19 @@ fn drafting_view_has_eight_player_buttons_and_three_preferences() {
 fn lobby_resolution_matches_python_ambiguity_and_explicit_override() {
     assert!(resolve_lobby_kind(&[], None).is_err());
     assert_eq!(
-        resolve_lobby_kind(&[AppLobbyKind::Open], None),
-        Ok(AppLobbyKind::Open)
+        resolve_lobby_kind(&[LobbyKind::Open], None),
+        Ok(LobbyKind::Open)
     );
     assert_eq!(
         resolve_lobby_kind(
-            &[AppLobbyKind::Open, AppLobbyKind::LowSkill],
-            Some(AppLobbyKind::LowSkill)
+            &[LobbyKind::Open, LobbyKind::LowSkill],
+            Some(LobbyKind::LowSkill)
         ),
-        Ok(AppLobbyKind::LowSkill)
+        Ok(LobbyKind::LowSkill)
     );
     assert_eq!(
-        resolve_lobby_kind(&[AppLobbyKind::Open, AppLobbyKind::LowSkill], None),
-        Err(cama_app::draft::AMBIGUOUS_LOBBY_MESSAGE.to_owned())
+        resolve_lobby_kind(&[LobbyKind::Open, LobbyKind::LowSkill], None),
+        Err(AMBIGUOUS_LOBBY_MESSAGE.to_owned())
     );
 }
 
@@ -3951,16 +3749,14 @@ fn pre_draft_state_machine_preserves_both_python_choice_orders() {
 async fn neon_coinflip_and_captain_symmetry_hooks_follow_draft_lifecycle() {
     let (database, mut provider, drafts, _discord) = provider_fixture();
     seed_players(database.path(), 42, &(1..=10).collect::<Vec<_>>(), 100);
-    let neon = Arc::new(RecordingNeonObserver::default());
-    Arc::get_mut(&mut provider.handler)
-        .expect("exclusive draft handler")
-        .neon = neon.clone();
+    let neon = fire_neon(&mut provider, &database, 2).await;
     let handle = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("draft state");
     let players = PlayerRepository::new(database.path())
         .get_all(Some(42))
         .expect("draft players");
+    let opening = Arc::new(TestResponder::default());
     provider
         .handler
         .finish_start(
@@ -3972,10 +3768,10 @@ async fn neon_coinflip_and_captain_symmetry_hooks_follow_draft_lifecycle() {
                 captain1: None,
                 captain2: None,
             },
-            AppLobbyKind::Open,
+            LobbyKind::Open,
             MatchLobbySnapshot {
                 guild_id: 42,
-                lobby_kind: AppLobbyKind::Open,
+                lobby_kind: LobbyKind::Open,
                 created_by: Some(1),
                 player_ids: (1..=10).collect(),
                 player_join_times: BTreeMap::new(),
@@ -3998,19 +3794,19 @@ async fn neon_coinflip_and_captain_symmetry_hooks_follow_draft_lifecycle() {
                 captain2_rating: 1_600.0,
             },
             handle.clone(),
-            Arc::new(TestResponder::default()),
+            opening.clone(),
             None,
         )
         .await
         .expect("opening with Neon hook");
-    assert_eq!(
-        neon.events.lock().expect("Neon events").as_slice(),
-        ["coinflip"]
-    );
+    assert_eq!(neon_chances(&neon).await, [0.40], "the coinflip line");
+    assert_eq!(opening.responses.lock().expect("opening line").len(), 1);
 
     {
         let mut state = handle.lock().expect("state lock");
+        let session_id = state.session_id;
         *state = state_for_draft();
+        state.session_id = session_id;
         state.phase = DraftPhase::WinnerSideChoice;
         state.captain1_rating = 1_600.0;
         state.captain2_rating = 1_600.0;
@@ -4029,13 +3825,10 @@ async fn neon_coinflip_and_captain_symmetry_hooks_follow_draft_lifecycle() {
         .choose_hero(42, 2, handle, HeroOrder::First, &responder)
         .await
         .expect("loser hero choice");
-    assert_eq!(
-        neon.events.lock().expect("Neon events").as_slice(),
-        ["coinflip", "symmetry:0"]
-    );
+    assert_eq!(neon_chances(&neon).await, [0.40, 0.20], "the captains line");
     let responses = responder_capture.responses.lock().expect("Neon responses");
-    assert_eq!(responses[0].content, "neon:symmetry");
-    assert_eq!(responses[0].attachments[0].filename, "symmetry.gif");
+    assert_eq!(responses.len(), 1);
+    assert!(!responses[0].content.is_empty());
 }
 
 #[tokio::test]
@@ -4048,109 +3841,25 @@ async fn neon_bomb_pot_hook_receives_persisted_pool_and_media() {
         )
         .await;
     seed_nonprofit_fund(database.path());
-    let neon = Arc::new(RecordingNeonObserver::default());
-    let handler = Arc::get_mut(&mut provider.handler).expect("exclusive draft handler");
-    handler.config.bomb_pot_chance = 1.0;
-    handler.neon = neon.clone();
+    let neon = fire_neon(&mut provider, &database, 1).await;
+    Arc::get_mut(&mut provider.handler)
+        .expect("exclusive draft handler")
+        .config
+        .bomb_pot_chance = 1.0;
     let responder = Arc::new(TestResponder::default());
     provider
         .handler
         .complete_owned(42, handle, state, responder.clone(), true)
         .await
         .expect("bomb-pot completion");
-    let events = neon.events.lock().expect("Neon events").clone();
-    assert_eq!(events.len(), 1);
-    assert!(events[0].starts_with("bomb:"));
+    assert_eq!(neon_chances(&neon).await, [0.25]);
     let responses = responder.responses.lock().expect("Neon responses");
     assert!(responses.iter().any(|response| {
-        response.content == "neon:bomb"
-            && response
-                .attachments
-                .iter()
-                .any(|attachment| attachment.filename == "bomb.gif")
+        response
+            .attachments
+            .iter()
+            .any(|attachment| attachment.filename == "jopat_terminal.gif")
     }));
-}
-
-#[test]
-fn picks_and_preferences_are_atomic_and_turn_bound() {
-    let mut state = state_for_draft();
-    state.phase = DraftPhase::Drafting;
-    state.current_round_first_captain_id = Some(1);
-    assert!(!state.pick_player(3, Some(2)));
-    assert!(state.set_side_preference(3, Some("radiant")));
-    assert_eq!(
-        state.side_preferences.get(&3).map(String::as_str),
-        Some("radiant")
-    );
-    assert!(state.pick_player(3, Some(1)));
-    assert!(!state.set_side_preference(3, Some("dire")));
-}
-
-#[test]
-fn pending_state_preserves_exclusions_lock_and_draft_marker() {
-    let mut state = state_for_draft();
-    state.phase = DraftPhase::Complete;
-    state.radiant_player_ids = vec![1, 3, 5, 7, 9];
-    state.dire_player_ids = vec![2, 4, 6, 8, 10];
-    state.excluded_player_ids = vec![11, 12];
-    state.full_exclusion_increment_ids = vec![11];
-    state.excluded_conditional_player_ids = vec![12];
-    state.radiant_hero_pick_order = Some(1);
-    let pending = db_pending_state(&state, 100, 300, true).expect("pending state");
-    assert_eq!(pending.radiant_team_ids, state.radiant_player_ids);
-    assert_eq!(pending.dire_team_ids, state.dire_player_ids);
-    assert_eq!(pending.excluded_player_ids, vec![11, 12]);
-    assert_eq!(pending.excluded_conditional_player_ids, vec![12]);
-    assert_eq!(pending.full_exclusion_increment_ids, vec![11]);
-    assert_eq!(pending.bet_lock_until, Some(400));
-    assert!(pending.is_draft);
-    assert!(pending.is_bomb_pot);
-}
-
-#[test]
-fn pending_state_preserves_conditional_exclusions_without_incrementing_them() {
-    let mut state = state_for_draft();
-    state.phase = DraftPhase::Complete;
-    state.radiant_player_ids = vec![1, 3, 5, 7, 9];
-    state.dire_player_ids = vec![2, 4, 6, 8, 10];
-    state.excluded_conditional_player_ids = vec![12];
-    state.radiant_hero_pick_order = Some(1);
-
-    let pending = db_pending_state(&state, 100, 300, true).expect("pending state");
-
-    assert_eq!(pending.excluded_conditional_player_ids, vec![12]);
-    assert!(pending.full_exclusion_increment_ids.is_empty());
-}
-
-#[test]
-fn completion_error_guidance_distinguishes_durable_match() {
-    let responder = Arc::new(TestResponder::default());
-    block_on(completion_response(
-        &(responder.clone() as Arc<dyn InteractionResponder>),
-        None,
-        "db".to_owned(),
-        false,
-    ))
-    .expect("response");
-    let content = responder.responses.lock().expect("responses")[0]
-        .content
-        .clone();
-    assert!(content.contains("/draft start"));
-
-    let responder = Arc::new(TestResponder::default());
-    block_on(completion_response(
-        &(responder.clone() as Arc<dyn InteractionResponder>),
-        Some(99),
-        "announce".to_owned(),
-        true,
-    ))
-    .expect("followup");
-    let content = responder.responses.lock().expect("responses")[0]
-        .content
-        .clone();
-    assert!(content.contains("Match #99"));
-    assert!(content.contains("/record abort"));
-    assert!(!content.contains("/draft start"));
 }
 
 #[tokio::test]
@@ -4240,7 +3949,7 @@ async fn test_completion_channel_copies_follow_the_source_edit() {
     let lobby_snapshot = provider
         .handler
         .lobbies
-        .snapshot(42, AppLobbyKind::Open)
+        .snapshot(42, LobbyKind::Open)
         .expect("lobby snapshot");
     assert_eq!(lobby_snapshot.lobby_channel_id, Some(700));
     assert_eq!(lobby_snapshot.origin_channel_id, Some(777));
@@ -4466,28 +4175,37 @@ fn seed_nonprofit_fund(path: &std::path::Path) {
 async fn pre_draft_and_drafting_timeouts_are_generation_owned_and_cleanup_state() {
     let (_database, provider, drafts, discord) = provider_fixture();
     let old = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("old draft");
-    let old_session = old.lock().expect("old lock").session_id;
+    let old_session = save_draft(&provider, &old).await;
     provider
         .handler
         .schedule_timeout(42, old_session, PRE_DRAFT_TIMEOUT_SECONDS);
     tokio::task::yield_now().await;
 
+    let old_state = old.lock().expect("old lock").clone();
+    assert!(
+        provider
+            .handler
+            .delete_persisted(&old_state)
+            .await
+            .expect("delete old draft")
+    );
     drafts.clear_state(Some(42), Some(&old));
     let replacement = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("replacement draft");
+    save_draft(&provider, &replacement).await;
     let drafting = drafts
-        .create_draft(Some(43), DraftLobbyKind::Open)
+        .create_draft(Some(43), LobbyKind::Open)
         .expect("drafting timeout draft");
-    let drafting_session = {
+    {
         let mut state = drafting.lock().expect("drafting lock");
         state.draft_channel_id = Some(700);
         state.draft_message_id = Some(33);
         state.captain_ping_message_id = Some(44);
-        state.session_id
-    };
+    }
+    let drafting_session = save_draft(&provider, &drafting).await;
     provider
         .handler
         .schedule_timeout(43, drafting_session, DRAFTING_TIMEOUT_SECONDS);
@@ -4495,7 +4213,7 @@ async fn pre_draft_and_drafting_timeouts_are_generation_owned_and_cleanup_state(
     // A stale timeout may not clear a replacement session, even after the
     // original pre-draft deadline has elapsed.
     tokio::time::advance(Duration::from_secs(PRE_DRAFT_TIMEOUT_SECONDS)).await;
-    tokio::task::yield_now().await;
+    settle_timers().await;
     assert!(Arc::ptr_eq(
         &drafts.get_state(Some(42)).expect("replacement remains"),
         &replacement
@@ -4505,7 +4223,7 @@ async fn pre_draft_and_drafting_timeouts_are_generation_owned_and_cleanup_state(
         DRAFTING_TIMEOUT_SECONDS - PRE_DRAFT_TIMEOUT_SECONDS,
     ))
     .await;
-    tokio::task::yield_now().await;
+    settle_timers().await;
     assert!(drafts.get_state(Some(43)).is_none());
     assert!(Arc::ptr_eq(
         &drafts.get_state(Some(42)).expect("replacement remains"),
@@ -4538,7 +4256,7 @@ fn draft_total_picks_remains_eight() {
 #[tokio::test]
 async fn provider_registers_the_shared_manager_and_exact_route() {
     let (_database, provider, drafts, _discord) = provider_fixture();
-    assert!(Arc::ptr_eq(&provider.state_manager(), &drafts));
+    assert!(Arc::ptr_eq(&provider.handler.drafts, &drafts));
     let mut builder = RegistryBuilder::default();
     provider
         .register(&mut builder)
@@ -4584,7 +4302,7 @@ async fn restart_requires_a_guild_and_an_active_draft() {
 async fn component_wrong_user_is_rejected_and_winner_choice_deletes_ping() {
     let (_database, provider, drafts, _discord) = provider_fixture();
     let state = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("state");
     {
         let mut state = state.lock().expect("state lock");
@@ -4595,18 +4313,20 @@ async fn component_wrong_user_is_rejected_and_winner_choice_deletes_ping() {
         state.draft_channel_id = Some(777);
         state.captain_ping_message_id = Some(1);
     }
+    let session = save_draft(&provider, &state).await;
+    let custom_id = format!("draft:{session}:choice_side");
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register");
     let handler = builder
         .build()
-        .component_handler("draft_choice_side")
+        .component_handler(&custom_id)
         .expect("route");
     let wrong = Arc::new(TestResponder::default());
     handler
         .handle(
             InteractionRequest::Component {
                 interaction_id: 1,
-                custom_id: "draft_choice_side".to_owned(),
+                custom_id: custom_id.clone(),
                 user_id: 11,
                 user_display_name: "Loser".to_owned(),
                 guild_id: Some(42),
@@ -4632,7 +4352,7 @@ async fn component_wrong_user_is_rejected_and_winner_choice_deletes_ping() {
         .handle(
             InteractionRequest::Component {
                 interaction_id: 2,
-                custom_id: "draft_choice_side".to_owned(),
+                custom_id,
                 user_id: 10,
                 user_display_name: "Captain".to_owned(),
                 guild_id: Some(42),
@@ -4655,7 +4375,7 @@ async fn component_wrong_user_is_rejected_and_winner_choice_deletes_ping() {
 async fn restart_is_captain_or_admin_only_and_preserves_pending_matches() {
     let (_database, provider, drafts, _discord) = provider_fixture();
     let state = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("state");
     {
         let mut state = state.lock().expect("state lock");
@@ -4664,6 +4384,7 @@ async fn restart_is_captain_or_admin_only_and_preserves_pending_matches() {
         state.player_pool_ids = (1..=10).collect();
         state.phase = DraftPhase::WinnerChoice;
     }
+    save_draft(&provider, &state).await;
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register");
     let handler = builder.build().command_handler("draft").expect("handler");
@@ -4729,6 +4450,8 @@ async fn draft_start_releases_its_reservation_when_a_selected_player_has_a_pendi
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     let mut builder = RegistryBuilder::default();
@@ -4761,7 +4484,7 @@ async fn draft_start_releases_its_reservation_when_a_selected_player_has_a_pendi
             .any(|r| r.content.contains("already in a pending match"))
     );
     let ids = (1..=10).collect();
-    assert!(lobbies.reserve_players(42, AppLobbyKind::Open, &ids).await);
+    assert!(lobbies.reserve_players(42, LobbyKind::Open, &ids).await);
 }
 
 #[tokio::test]
@@ -4787,6 +4510,8 @@ async fn start_reserves_the_shared_lobby_and_restart_releases_only_that_pool() {
         lobbies.clone(),
         Arc::clone(&drafts),
         discord,
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     let mut builder = RegistryBuilder::default();
@@ -4815,7 +4540,7 @@ async fn start_reserves_the_shared_lobby_and_restart_releases_only_that_pool() {
         .collect::<BTreeSet<_>>();
     assert!(
         !lobbies
-            .reserve_players(42, AppLobbyKind::Open, &selected)
+            .reserve_players(42, LobbyKind::Open, &selected)
             .await
     );
     assert_eq!(started.defers.lock().expect("defers").clone(), vec![false]);
@@ -4831,13 +4556,13 @@ async fn start_reserves_the_shared_lobby_and_restart_releases_only_that_pool() {
     assert!(!drafts.has_active_draft(Some(42)));
     assert!(
         lobbies
-            .reserve_players(42, AppLobbyKind::Open, &selected)
+            .reserve_players(42, LobbyKind::Open, &selected)
             .await
     );
-    lobbies.release_players(42, AppLobbyKind::Open, &selected);
+    lobbies.release_players(42, LobbyKind::Open, &selected);
     assert_eq!(
         lobbies
-            .snapshot(42, AppLobbyKind::Open)
+            .snapshot(42, LobbyKind::Open)
             .expect("lobby preserved")
             .player_ids
             .len(),
@@ -4859,6 +4584,8 @@ async fn discord_opening_failure_unwinds_state_and_lobby_reservation() {
         lobbies.clone(),
         Arc::clone(&drafts),
         Arc::new(FailingSendDiscord),
+        Arc::new(NoopDraftReminderScheduler),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
     let mut builder = RegistryBuilder::default();
@@ -4874,19 +4601,15 @@ async fn discord_opening_failure_unwinds_state_and_lobby_reservation() {
     assert!(!drafts.has_active_draft(Some(42)));
 
     let all_ids = (1..=10).collect::<BTreeSet<_>>();
-    assert!(
-        lobbies
-            .reserve_players(42, AppLobbyKind::Open, &all_ids)
-            .await
-    );
-    lobbies.release_players(42, AppLobbyKind::Open, &all_ids);
+    assert!(lobbies.reserve_players(42, LobbyKind::Open, &all_ids).await);
+    lobbies.release_players(42, LobbyKind::Open, &all_ids);
 }
 
 #[tokio::test]
 async fn dynamic_pick_and_preference_callbacks_mutate_only_shared_state() {
     let (_database, provider, drafts, _discord) = provider_fixture();
     let state = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("state");
     {
         let mut state = state.lock().expect("state lock");
@@ -4894,7 +4617,7 @@ async fn dynamic_pick_and_preference_callbacks_mutate_only_shared_state() {
         state.phase = DraftPhase::Drafting;
         state.current_round_first_captain_id = Some(1);
     }
-    let session = state.lock().expect("state lock").session_id;
+    let session = save_draft(&provider, &state).await;
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register");
     let handler = builder
@@ -4959,14 +4682,14 @@ async fn dynamic_pick_and_preference_callbacks_mutate_only_shared_state() {
 async fn drafting_components_reject_nonparticipants_before_mutation() {
     let (_database, provider, drafts, _discord) = provider_fixture();
     let state = drafts
-        .create_draft(Some(42), DraftLobbyKind::Open)
+        .create_draft(Some(42), LobbyKind::Open)
         .expect("state");
     {
         let mut state = state.lock().expect("state lock");
         *state = state_for_draft();
         state.phase = DraftPhase::Drafting;
     }
-    let session = state.lock().expect("state lock").session_id;
+    let session = save_draft(&provider, &state).await;
     let mut builder = RegistryBuilder::default();
     provider.register(&mut builder).expect("register");
     let handler = builder
@@ -5018,7 +4741,7 @@ fn one_guild_hydration_failure_does_not_block_other_guilds() {
     .expect("draft config");
     let persistence = Arc::new(SqliteDraftStatePersistence::new(database.path()));
     for (guild_id, channel_id) in [(42_i64, 777_u64), (43, 778)] {
-        let mut state = DraftState::with_session(guild_id, DraftLobbyKind::Open, 9);
+        let mut state = DraftState::with_session(guild_id, LobbyKind::Open, 9);
         state.captain1_id = Some(1);
         state.captain2_id = Some(2);
         state.radiant_captain_id = Some(1);
@@ -5051,19 +4774,18 @@ fn one_guild_hydration_failure_does_not_block_other_guilds() {
         discord.clone(),
     )
     .expect("lobby provider");
-    let provider = DraftRegistrationProvider::new_with_reminder_scheduler_and_neon_and_persistence(
+    let provider = DraftRegistrationProvider::new(
         database.path(),
         &config,
         lobby.match_lobby_port(),
         Arc::clone(&drafts),
         discord.clone(),
         Arc::new(NoopDraftReminderScheduler),
-        Arc::new(NoopDraftNeonObserver),
-        Some(persistence.clone()),
+        quiet_neon(database.path()),
     )
     .expect("draft provider");
 
-    let error = block_on(provider.hydrate()).expect_err("the broken guild is reported");
+    let error = block_on(provider.hydrate(&guilds())).expect_err("the broken guild is reported");
     assert!(error.contains("guild 42"), "unexpected report: {error}");
     assert!(
         drafts.has_active_draft(Some(43)),

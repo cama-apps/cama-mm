@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cama_app::drawing::draw_rating_distribution_with_median;
-use cama_app::embeds::LobbyKind;
 use cama_db::core_repositories::{LobbyTypeStats, MatchRepository, PlayerRepository};
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::openskill::CamaOpenSkillSystem;
 use cama_domain::player::Player;
 use cama_domain::rating::{CamaRatingSystem, MAX_GLICKO_RD, RatingConfig, cap_glicko_rd};

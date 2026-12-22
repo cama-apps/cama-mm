@@ -95,6 +95,20 @@ impl Fixture {
     }
 }
 
+impl ManaProtectionRepository {
+    fn reconcile_guardian(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        since_timestamp: i64,
+        mana_date: &str,
+        now: i64,
+    ) -> Result<i64, ManaProtectionRepositoryError> {
+        self.reconcile_guardians(&[discord_id], guild_id, since_timestamp, mana_date, now)
+            .map(|refunds| refunds[&discord_id])
+    }
+}
+
 #[test]
 fn fresh_plains_claim_reconciles_prior_losses_once_and_uses_python_rounding() {
     let fixture = Fixture::new();

@@ -64,20 +64,6 @@ fn banned_line(count: usize) -> String {
     format!("Banned against you {count} times")
 }
 
-/// Every line a hero can carry, each at its widest: three-digit game counts,
-/// two-digit averages and a 100% rate. For fit checks.
-#[must_use]
-pub fn widest_lines() -> Vec<String> {
-    vec![
-        win_rate_line(100, 100),
-        kda_line(10.5, 26.0),
-        deaths_line(12.5, 10.5),
-        record(888, Some(100)),
-        removed_line(888, Some(100)),
-        banned_line(888),
-    ]
-}
-
 /// Up to three hero updates for `player_id`: different tags first, the most
 /// striking first, and never the same hero twice. `bans` lists, per hero, how
 /// many of the player's games the opposing team banned it in.
@@ -286,6 +272,21 @@ fn shifts(early: &[&DistinctMatch], late: &[&DistinctMatch]) -> Vec<(f64, bool, 
 
     shifts.sort_by(|a, b| b.0.total_cmp(&a.0));
     shifts
+}
+
+/// Every line a hero can carry, each at its widest: three-digit game counts,
+/// two-digit averages and a 100% rate. For fit checks.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn widest_lines() -> Vec<String> {
+    vec![
+        win_rate_line(100, 100),
+        kda_line(10.5, 26.0),
+        deaths_line(12.5, 10.5),
+        record(888, Some(100)),
+        removed_line(888, Some(100)),
+        banned_line(888),
+    ]
 }
 
 #[cfg(test)]

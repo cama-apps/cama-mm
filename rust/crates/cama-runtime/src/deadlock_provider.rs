@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::deadlock::{DeadlockRepository, DeadlockSeed};
 use cama_db::deadlock_betting::{
     DeadlockBetRequest, DeadlockBettingRepository, DeadlockMarket, DeadlockMarketTerms,
 };
 use cama_db::deadlock_host::DeadlockHostRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
+use cama_db::mana_service_repository::ManaRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::deadlock::DeadlockFormat;
 use cama_domain::economy_scaling::rate_percentage_points;
 use cama_domain::rate_limiter::RateLimiter;
@@ -78,50 +80,27 @@ impl InteractionHandler for DeadlockCommandRouter {
 }
 
 pub fn format_option() -> CommandOptionSpec {
-    choices(
+    CommandOptionSpec::new(
         "format",
         "Deadlock format (default Street Brawl 4v4)",
-        false,
-        &[
-            ("Street Brawl 4v4", "street_brawl"),
-            ("Standard 6v6", "standard"),
-        ],
+        CommandOptionKind::String,
     )
-}
-fn choices(
-    name: &str,
-    description: &str,
-    required: bool,
-    values: &[(&str, &str)],
-) -> CommandOptionSpec {
-    let mut option =
-        CommandOptionSpec::new(name, description, CommandOptionKind::String).required(required);
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: (*name).into(),
-            value: (*value).into(),
-        })
-        .collect();
-    option
+    .string_choices([
+        ("Street Brawl 4v4", "street_brawl"),
+        ("Standard 6v6", "standard"),
+    ])
 }
 fn number(name: &str, description: &str, required: bool, min: i64, max: i64) -> CommandOptionSpec {
-    let mut option =
-        CommandOptionSpec::new(name, description, CommandOptionKind::Integer).required(required);
-    option.min_integer = Some(min);
-    // Discord integer options are limited to JavaScript's exactly representable range.
-    option.max_integer = Some(max.min(9_007_199_254_740_991));
-    option
+    CommandOptionSpec::new(name, description, CommandOptionKind::Integer)
+        .required(required)
+        .integer_range(min, max.min(MAX_INTEGER_OPTION))
 }
 fn match_option(required: bool) -> CommandOptionSpec {
     number("match", "Deadlock match number", required, 1, i64::MAX)
 }
-fn sub(name: &str, description: &str, options: Vec<CommandOptionSpec>) -> CommandOptionSpec {
-    CommandOptionSpec::new(name, description, CommandOptionKind::Subcommand).options(options)
-}
 fn commands() -> Vec<CommandOptionSpec> {
     vec![
-        sub(
+        CommandOptionSpec::subcommand(
             "register",
             "Link a Steam account and import initial Deadlock ratings",
             vec![
@@ -133,59 +112,61 @@ fn commands() -> Vec<CommandOptionSpec> {
                 .required(true),
             ],
         ),
-        sub("join", "Join the Deadlock queue", vec![]),
-        sub("leave", "Leave the gathering queue", vec![]),
-        sub(
+        CommandOptionSpec::subcommand("join", "Join the Deadlock queue", vec![]),
+        CommandOptionSpec::subcommand("leave", "Leave the gathering queue", vec![]),
+        CommandOptionSpec::subcommand(
             "ready",
             "Confirm availability for the next ten minutes",
             vec![format_option()],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "lobby",
             "Show the queue and joining controls",
             vec![format_option()],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "shuffle",
             "Balance ready players; defaults to Street Brawl",
             vec![format_option()],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "match",
             "Show a Deadlock match, market and host status",
             vec![match_option(false)],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "bet",
             "Bet JC on a Deadlock match",
             vec![
                 match_option(true),
-                choices(
+                CommandOptionSpec::new(
                     "team",
                     "Team shown on the match",
-                    true,
-                    &[("Team 1", "team1"), ("Team 2", "team2")],
-                ),
+                    CommandOptionKind::String,
+                )
+                .required(true)
+                .string_choices([("Team 1", "team1"), ("Team 2", "team2")]),
                 number("amount", "JC stake before leverage", true, 1, i64::MAX),
                 number("leverage", "1, 2, 3, 5, or mana-gated 10", false, 1, 10),
             ],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "close",
             "Close betting before starting a manually hosted game",
             vec![match_option(true)],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "record",
             "Record the whole-match winner and settle bets (organizer/admin)",
             vec![
                 match_option(true),
-                choices(
+                CommandOptionSpec::new(
                     "winner",
                     "Whole-match winner, not a Brawl round",
-                    true,
-                    &[("Team 1", "team1"), ("Team 2", "team2")],
-                ),
+                    CommandOptionKind::String,
+                )
+                .required(true)
+                .string_choices([("Team 1", "team1"), ("Team 2", "team2")]),
                 number(
                     "external_match",
                     "Optional verified in-game match ID",
@@ -195,7 +176,7 @@ fn commands() -> Vec<CommandOptionSpec> {
                 ),
             ],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "abort",
             "Cancel an unresolved match and refund its wagers (organizer/admin)",
             vec![
@@ -208,7 +189,7 @@ fn commands() -> Vec<CommandOptionSpec> {
                 .required(true),
             ],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "invest",
             "Opt into Deadlock automatic bets on a player",
             vec![
@@ -221,15 +202,15 @@ fn commands() -> Vec<CommandOptionSpec> {
                     0,
                     10,
                 ),
-                choices(
+                CommandOptionSpec::new(
                     "direction",
                     "Long bets with them; short against them",
-                    false,
-                    &[("Long", "long"), ("Short", "short")],
-                ),
+                    CommandOptionKind::String,
+                )
+                .string_choices([("Long", "long"), ("Short", "short")]),
             ],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "liquidity",
             "Opt into Deadlock spectator liquidity",
             vec![number(
@@ -240,13 +221,13 @@ fn commands() -> Vec<CommandOptionSpec> {
                 10,
             )],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "rating",
             "Show your independent Deadlock mode ratings",
             vec![],
         ),
-        sub("history", "Show recent Deadlock matches", vec![]),
-        sub(
+        CommandOptionSpec::subcommand("history", "Show recent Deadlock matches", vec![]),
+        CommandOptionSpec::subcommand(
             "fund",
             "Contribute your JC to future Deadlock betting seeds",
             vec![number(
@@ -257,12 +238,12 @@ fn commands() -> Vec<CommandOptionSpec> {
                 i64::MAX,
             )],
         ),
-        sub(
+        CommandOptionSpec::subcommand(
             "bets",
             "Show wagers on a Deadlock match",
             vec![match_option(false)],
         ),
-        sub("mybets", "Show your active Deadlock wagers", vec![]),
+        CommandOptionSpec::subcommand("mybets", "Show your active Deadlock wagers", vec![]),
     ]
 }
 
@@ -276,7 +257,7 @@ impl DeadlockRegistrationProvider {
         config: DeadlockConfig,
         application: &ApplicationConfig,
         discord: Arc<dyn DiscordTransport>,
-        vanity: Arc<PersistentVanityTaxService>,
+        vanity: Arc<VanityTaxService>,
         host_account: Option<u32>,
     ) -> Result<Self, String> {
         let ratings = DeadlockRatingClient::new(config.api_key.clone())?;
@@ -313,7 +294,7 @@ impl DeadlockRegistrationProvider {
                 admin_ids: application.identities.admin_user_ids.clone(),
                 economy: Arc::new(SqliteEconomyEventService::new(
                     path.as_ref(),
-                    crate::match_provider::match_economy_config(application),
+                    application.economy_events(),
                 )),
             }),
         })
@@ -357,7 +338,7 @@ struct DeadlockHandler {
     discord: Arc<dyn DiscordTransport>,
     admin_ids: Vec<i64>,
     terms: DeadlockMarketTerms,
-    vanity: Arc<PersistentVanityTaxService>,
+    vanity: Arc<VanityTaxService>,
     economy: Arc<SqliteEconomyEventService>,
     host_account: Option<u32>,
     rate_limiter: Mutex<RateLimiter>,
@@ -395,9 +376,6 @@ fn positive_id(value: u64) -> Result<i64, String> {
         .ok()
         .filter(|v| *v > 0)
         .ok_or_else(|| "Invalid Discord ID".to_owned())
-}
-fn now() -> i64 {
-    chrono::Utc::now().timestamp()
 }
 async fn blocking<T: Send + 'static>(
     action: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -797,7 +775,7 @@ impl DeadlockHandler {
         let bets = DeadlockBettingRepository::new(&self.path);
         let guild = c.guild;
         let user = c.user;
-        let at = now();
+        let at = unix_now();
         let format = parse_format(&c.options)?;
         let message = match c.action.as_str() {
             "register" => {
@@ -1015,8 +993,9 @@ impl DeadlockHandler {
                 let economy = self.economy.clone();
                 let scale = self.terms.minigame_jc_delta_scale;
                 let (allow_10x, green_mana_bonus) = blocking(move || {
-                    let effects =
-                        crate::betting_provider::active_mana_effects(&path, user, Some(guild), at)?;
+                    let effects = ManaRepository::new(&path)
+                        .active_effects(user, Some(guild), at)
+                        .map_err(|e| e.to_string())?;
                     let base = cama_domain::economy_scaling::scale_minigame_jc_delta(
                         effects.match_bet_steady_bonus as f64,
                         scale,
@@ -1289,7 +1268,7 @@ impl DeadlockHandler {
         let names =
             resolve_guild_player_names(self.discord.as_ref(), u64::try_from(guild).ok(), &ids)
                 .await;
-        let at = now();
+        let at = unix_now();
         let ready = queue
             .iter()
             .filter(|p| p.ready_format == Some(format) && p.ready_until.is_some_and(|t| t > at))
@@ -1423,7 +1402,7 @@ impl DeadlockHandler {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mut response=InteractionResponse::message(format!("**Deadlock #{id} · {} · {}**\n**Team 1:** {}\n**Team 2:** {}\n{}\n{}",game.format.label(),game.status,render(&game.team1),render(&game.team2),market_summary(market.as_ref(),now()),game.winner.map_or_else(||format!("Organizer: close betting with `/deadlock close match:{id}` before manual launch. Record the whole-match winner with `/deadlock record`."),|winner|format!("Whole-match winner: Team {winner}."))));
+        let mut response=InteractionResponse::message(format!("**Deadlock #{id} · {} · {}**\n**Team 1:** {}\n**Team 2:** {}\n{}\n{}",game.format.label(),game.status,render(&game.team1),render(&game.team2),market_summary(market.as_ref(),unix_now()),game.winner.map_or_else(||format!("Organizer: close betting with `/deadlock close match:{id}` before manual launch. Record the whole-match winner with `/deadlock record`."),|winner|format!("Whole-match winner: Team {winner}."))));
         if let Some(host) = host {
             response.content.push_str(&format!(
                 "\nHost: {}{}{}",
@@ -1439,7 +1418,7 @@ impl DeadlockHandler {
         }
         let open = market
             .as_ref()
-            .is_some_and(|m| m.status == "open" && m.deadline > now());
+            .is_some_and(|m| m.status == "open" && m.deadline > unix_now());
         response.components.push(InteractionActionRow::buttons(vec![
             InteractionButton::new(format!("deadlock:bet:{id}:1"), "Bet Team 1").disabled(!open),
             InteractionButton::new(format!("deadlock:bet:{id}:2"), "Bet Team 2").disabled(!open),
@@ -1726,7 +1705,8 @@ impl BackgroundWorker for DeadlockRecovery {
         while !context.shutdown_requested() {
             let mut retained = BTreeSet::new();
             let bets = DeadlockBettingRepository::new(&self.handler.path);
-            let results = blocking(move || bets.recover(now()).map_err(|e| e.to_string())).await?;
+            let results =
+                blocking(move || bets.recover(unix_now()).map_err(|e| e.to_string())).await?;
             for (guild, game, result) in results {
                 if let Err(error) = result {
                     tracing::warn!(guild,game,%error,"Deadlock settlement recovery pending");

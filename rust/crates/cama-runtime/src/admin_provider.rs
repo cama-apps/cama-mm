@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::admin_low_priority::{REASON_DISPLAY_LIMIT, assignment_direct_message};
 use cama_app::moderation::{
     CreateSuspension, ModerationService, ModerationServiceError, parse_expiry,
-    validate_low_priority_event,
+    suspension_scope_label, suspension_terms, validate_low_priority_event,
 };
 use cama_app::opendota_http::{OpenDotaQuotaSnapshot, OpenDotaRuntimeServices};
 use cama_app::player_mmr_fallback::{RegisterPlayerError, RegisterPlayerInput, register_player};
@@ -35,8 +35,10 @@ use cama_db::moderation::{
     SuspensionCompletion, SuspensionScope,
 };
 use cama_db::opendota_player::OpenDotaPlayerRepository;
-use cama_db::rating_history_repository::{RatingHistoryRepository, RecalibrationRequest};
+use cama_db::rating_history_repository::{RecalibrationRejection, RecalibrationRepository};
 use cama_db::registration_repository::RegistrationRepository;
+use cama_domain::clock::unix_now;
+use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::openskill::CamaOpenSkillSystem;
 use cama_domain::permissions::{DiscordPermissions, PermissionContext, has_admin_permission};
 use cama_domain::rating::{CamaRatingSystem, MAX_GLICKO_RD, cap_glicko_rd};
@@ -51,23 +53,21 @@ use crate::discord_transport::{
 use crate::global_hooks::{UsageMonitor, UsageSnapshot};
 use crate::ids::signed_id;
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionHandler,
-    InteractionHandlerError, InteractionOption, InteractionRequest, InteractionResponder,
-    InteractionResponse, InteractionValue, RegistrationError, RegistrationProvider,
-    RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionHandler, InteractionHandlerError,
+    InteractionOption, InteractionRequest, InteractionResponder, InteractionResponse,
+    InteractionValue, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 
 const ADMIN_DENIED: &str = "❌ Admin only! You need Administrator or Manage Server permissions.";
 const GUILD_ONLY: &str = "This command can only be used in a server.";
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
 const MANAGE_GUILD_PERMISSION: u64 = 1 << 5;
-const RECALIBRATION_MIN_GAMES: i64 = 5;
 
 mod dota;
 
 pub use crate::runtime_ports::{
     AdminExtendBettingRequest, AdminExtendBettingResult, AdminLobbyControl,
-    AdminLobbyEjectionRequest, AdminLobbyEjectionResult, AdminLobbyScope, AdminMatchControl,
+    AdminLobbyEjectionRequest, AdminLobbyEjectionResult, AdminMatchControl,
     AdminRoleBackfillResult, CorrectionWinRewardControl, CorrectionWinRewardRequest,
     CorrectionWinRewardResult,
 };
@@ -176,9 +176,6 @@ struct AdminCommandConfig {
     admin_rating_adjustment_max_games: i64,
     admin_rating_max: f64,
     initial_glicko_rd: f64,
-    recalibration_cooldown_seconds: i64,
-    recalibration_initial_rd: f64,
-    recalibration_initial_volatility: f64,
     new_player_exclusion_boost: i64,
     registration_rating: CamaRatingSystem,
     registration_openskill: CamaOpenSkillSystem,
@@ -315,9 +312,6 @@ impl AdminCommandConfig {
             admin_rating_adjustment_max_games: config.values.admin_rating_adjustment_max_games,
             admin_rating_max: config.values.admin_rating_max,
             initial_glicko_rd: config.values.initial_glicko_rd,
-            recalibration_cooldown_seconds: config.values.recalibration_cooldown_seconds,
-            recalibration_initial_rd: config.values.recalibration_initial_rd,
-            recalibration_initial_volatility: config.values.recalibration_initial_volatility,
             new_player_exclusion_boost: config.values.new_player_exclusion_boost,
             // Fail-soft like the rest of the admin config values.
             registration_rating: config
@@ -361,7 +355,7 @@ impl AdminRegistrationProvider {
                 moderation: ModerationService::new(ModerationRepository::new(path)),
                 loans: LoanRepository::new(path),
                 bankruptcy: BankruptcyRepository::new(path),
-                recalibration: RatingHistoryRepository::new(path),
+                recalibration: RecalibrationRepository::new(path, config.recalibration()),
                 steam: OpenDotaPlayerRepository::new(path),
                 registration: RegistrationRepository::new(path),
                 player_names,
@@ -388,7 +382,7 @@ struct AdminHandler {
     moderation: ModerationService<ModerationRepository>,
     loans: LoanRepository,
     bankruptcy: BankruptcyRepository,
-    recalibration: RatingHistoryRepository,
+    recalibration: RecalibrationRepository,
     steam: OpenDotaPlayerRepository,
     registration: RegistrationRepository,
     player_names: Arc<dyn GuildPlayerNameResolver>,
@@ -533,7 +527,7 @@ impl AdminHandler {
         }
         let low_priority = self.low_priority.clone();
         let actor_id = signed_id(context.actor_id, "actor")?;
-        let now = now_seconds();
+        let now = unix_now();
         let state = tokio::task::spawn_blocking(move || {
             let mut input = SetLowPriorityInput::new(target_id, Some(guild_id), actor_id, reason);
             input.wins_required = PythonIntegerInput::Integer(wins);
@@ -558,7 +552,7 @@ impl AdminHandler {
                 guild_id,
                 player_id: target_id,
                 announcement_name: None,
-                scope: AdminLobbyScope::All,
+                scope: SuspensionScope::All,
             })
             .await
         {
@@ -613,7 +607,7 @@ impl AdminHandler {
         let guild_id = context.guild_id;
         let actor_id = signed_id(context.actor_id, "actor")?;
         let low_priority = self.low_priority.clone();
-        let now = now_seconds();
+        let now = unix_now();
         let removed = tokio::task::spawn_blocking(move || {
             // The clear audits the row's own win requirement, so policy runs
             // against that row before the transaction opens; the table's CHECK
@@ -941,7 +935,7 @@ impl AdminHandler {
             steam_id,
             mmr_override: mmr,
             exclusion_count: self.config.new_player_exclusion_boost,
-            added_at: now_seconds(),
+            added_at: unix_now(),
         };
         let rating_system = self.config.registration_rating;
         let openskill = self.config.registration_openskill.clone();
@@ -1595,7 +1589,7 @@ impl AdminHandler {
         let result = tokio::task::spawn_blocking(move || {
             let current = steam.get_steam_ids(target_id)?;
             let primary = set_primary || current.is_empty();
-            steam.add_steam_id(target_id, steam_id, primary, now_seconds())?;
+            steam.add_steam_id(target_id, steam_id, primary, unix_now())?;
             Ok::<_, cama_db::opendota_player::OpenDotaPlayerRepositoryError>(primary)
         })
         .await
@@ -1990,92 +1984,48 @@ impl AdminHandler {
         let name = self.render_user_option(&user, context.guild_id).await;
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
-        let admin = self.admin.clone();
-        let snapshot = tokio::task::spawn_blocking(move || admin.player(target_id, guild_id))
-            .await
-            .map_err(|error| format!("recalibration player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
-        let Some(snapshot) = snapshot else {
-            return respond_ephemeral(&responder, format!("❌ **{}** is not registered.", name))
-                .await;
-        };
-        let Some(rating) = snapshot.glicko_rating else {
-            return respond_ephemeral(&responder, format!("❌ **{}** has no Glicko rating.", name))
-                .await;
-        };
-        if snapshot.games_played() < RECALIBRATION_MIN_GAMES {
-            return respond_ephemeral(
-                &responder,
-                format!(
-                    "❌ **{}** must play at least {RECALIBRATION_MIN_GAMES} games before recalibrating. Current: {} games.",
-                    name,
-                    snapshot.games_played()
-                ),
-            )
-            .await;
-        }
-        let old_rd = snapshot.glicko_rd.ok_or("rated player has no Glicko RD")?;
-        let new_rd = self
-            .config
-            .recalibration_initial_rd
-            .max(old_rd)
-            .min(MAX_GLICKO_RD);
-        let old_os_sigma = snapshot.os_sigma;
-        let new_os_sigma = old_os_sigma.map(|_| CamaOpenSkillSystem::DEFAULT_SIGMA);
-        let now = now_seconds();
-        let cooldown = self.config.recalibration_cooldown_seconds;
-        let repository = self.recalibration.clone();
-        let request = RecalibrationRequest {
-            discord_id: target_id,
-            guild_id: Some(guild_id),
-            now,
-            cooldown_seconds: cooldown,
-            new_rd,
-            new_volatility: self.config.recalibration_initial_volatility,
-            new_os_sigma,
-            openskill_algorithm_fingerprint: self
-                .config
-                .registration_openskill
-                .algorithm_fingerprint(),
-        };
-        let (total, settled_rating) = match tokio::task::spawn_blocking(move || {
-            repository.execute_recalibration_atomic(request)
+        let recalibration = self.recalibration.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            recalibration.recalibrate(target_id, guild_id, unix_now())
         })
         .await
         .map_err(|error| format!("recalibration task failed: {error}"))?
-        {
-            Ok(settled) => settled,
-            Err(cama_db::rating_history_repository::RecalibrationRepositoryError::OnCooldown {
-                remaining_seconds,
-            }) => {
-                return respond_ephemeral(
-                    &responder,
-                    format!(
-                        "❌ **{}** is on recalibration cooldown. Can recalibrate again <t:{}:R>.",
-                        name,
-                        now.saturating_add(remaining_seconds)
-                    ),
+        .map_err(|error| error.to_string())?;
+        let message = match outcome {
+            Ok(success) => {
+                let mut os_line = String::new();
+                if let (Some(old), Some(new)) = (success.old_os_sigma, success.new_os_sigma) {
+                    os_line = format!("• OpenSkill σ: {old:.2} → **{new:.2}**\n");
+                }
+                format!(
+                    "✅ Recalibrated **{name}**!\n• Rating: **{:.0}** (unchanged)\n• RD: {:.1} → **{:.0}** (high uncertainty)\n{os_line}• Total recalibrations: {}\n• Next recalibration available: <t:{}:R>",
+                    success.rating,
+                    success.old_rd,
+                    success.new_rd,
+                    success.total_recalibrations,
+                    success.cooldown_ends_at
                 )
-                .await;
             }
-            Err(error) => return Err(error.to_string().into()),
-        };
-        // Report the rating the transaction preserved: the snapshot read
-        // before it may predate a match settlement that has since committed.
-        let rating = settled_rating.unwrap_or(rating);
-        let mut os_line = String::new();
-        if let (Some(old), Some(new)) = (old_os_sigma, new_os_sigma) {
-            os_line = format!("• OpenSkill σ: {old:.2} → **{new:.2}**\n");
-        }
-        respond_ephemeral(
-            &responder,
-            format!(
-                "✅ Recalibrated **{}**!\n• Rating: **{rating:.0}** (unchanged)\n• RD: {old_rd:.1} → **{new_rd:.0}** (high uncertainty)\n{os_line}• Total recalibrations: {total}\n• Next recalibration available: <t:{}:R>",
-                name,
-                now.saturating_add(cooldown)
+            Err(RecalibrationRejection::NotRegistered) => {
+                format!("❌ **{name}** is not registered.")
+            }
+            Err(RecalibrationRejection::NoRating) => {
+                format!("❌ **{name}** has no Glicko rating.")
+            }
+            Err(RecalibrationRejection::InsufficientGames {
+                games_played,
+                min_games,
+            }) => format!(
+                "❌ **{name}** must play at least {min_games} games before recalibrating. Current: {games_played} games."
             ),
-        )
-        .await
+            Err(RecalibrationRejection::OnCooldown { cooldown_ends_at }) => format!(
+                "❌ **{name}** is on recalibration cooldown. Can recalibrate again <t:{cooldown_ends_at}:R>."
+            ),
+            Err(RecalibrationRejection::InsufficientBalance { .. }) => {
+                unreachable!("admin recalibration is free")
+            }
+        };
+        respond_ephemeral(&responder, message).await
     }
 
     async fn reset_recalibration_cooldown(
@@ -2166,7 +2116,7 @@ impl AdminHandler {
             )
             .await;
         }
-        let now = now_seconds();
+        let now = unix_now();
         let expires_at = match duration.as_deref() {
             Some(duration) => match parse_expiry(duration, now) {
                 Ok(expires_at) => Some(expires_at),
@@ -2187,11 +2137,10 @@ impl AdminHandler {
             None => SuspensionCompletion::Matches,
             Some(value) => return Err(format!("invalid suspension completion {value:?}").into()),
         };
-        let scope = match string(&context.options, "lobby").as_deref() {
-            None | Some("all") => SuspensionScope::All,
-            Some("open") => SuspensionScope::Open,
-            Some("lowskill") => SuspensionScope::Lowskill,
-            Some(value) => return Err(format!("invalid suspension lobby {value:?}").into()),
+        let scope = match string(&context.options, "lobby") {
+            None => SuspensionScope::All,
+            Some(value) => SuspensionScope::parse(&value)
+                .ok_or_else(|| format!("invalid suspension lobby {value:?}"))?,
         };
         let replace = boolean(&context.options, "replace").unwrap_or(false);
         let target_id = signed_id(player.id, "player")?;
@@ -2249,7 +2198,7 @@ impl AdminHandler {
                     format!(
                         "❌ **{}** already has an active suspension from **{}**: {} (reason: {}). Re-run with `replace: True` to overwrite it.",
                         name,
-                        suspension_scope(&state),
+                        suspension_scope_label(state.scope),
                         suspension_terms(&state),
                         state.reason
                     ),
@@ -2261,17 +2210,12 @@ impl AdminHandler {
             player.id,
             format!(
                 "You have been temporarily suspended from {}.\nTerm: {}\nReason: {}\nUse `/player lobby status` in the server for your current status.",
-                suspension_scope(&state),
+                suspension_scope_label(state.scope),
                 suspension_terms(&state),
                 reason
             ),
         )
         .await;
-        let lobby_scope = match scope {
-            SuspensionScope::All => AdminLobbyScope::All,
-            SuspensionScope::Open => AdminLobbyScope::Open,
-            SuspensionScope::Lowskill => AdminLobbyScope::Lowskill,
-        };
         let player_display_name = self.render_player_name(target_id, guild_id).await;
         let ejection = self
             .ports
@@ -2280,7 +2224,7 @@ impl AdminHandler {
                 guild_id,
                 player_id: target_id,
                 announcement_name: Some(player_display_name),
-                scope: lobby_scope,
+                scope,
             })
             .await
             .unwrap_or_else(|error| {
@@ -2314,7 +2258,7 @@ impl AdminHandler {
             format!(
                 "✅ {action} **{}** from **{}**: {}.{outcome}\nReason: {reason}",
                 name,
-                suspension_scope(&state),
+                suspension_scope_label(state.scope),
                 suspension_terms(&state)
             ),
         )
@@ -2344,7 +2288,7 @@ impl AdminHandler {
                     Some(guild_id),
                     actor_id,
                     &reason_for_write,
-                    now_seconds(),
+                    unix_now(),
                 )
                 .map_err(moderation_error)
         })
@@ -2387,7 +2331,7 @@ impl AdminHandler {
         let moderation = self.moderation.clone();
         let state = tokio::task::spawn_blocking(move || {
             moderation
-                .get_active_suspension(target_id, Some(guild_id), None, now_seconds())
+                .get_active_suspension(target_id, Some(guild_id), None, unix_now())
                 .map_err(moderation_error)
         })
         .await
@@ -2400,7 +2344,7 @@ impl AdminHandler {
                 format!(
                     "**{}** — {}\nTerm: {}\nReason: {}\nIssued by: **{}**\nApplied: <t:{}:F>",
                     name,
-                    suspension_scope(&state),
+                    suspension_scope_label(state.scope),
                     suspension_terms(&state),
                     state.reason,
                     names.resolve(state.actor_id),
@@ -2423,7 +2367,7 @@ impl AdminHandler {
         let moderation = self.moderation.clone();
         let states = tokio::task::spawn_blocking(move || {
             moderation
-                .list_active_suspensions(Some(guild_id), None, now_seconds())
+                .list_active_suspensions(Some(guild_id), unix_now())
                 .map_err(moderation_error)
         })
         .await
@@ -2444,7 +2388,7 @@ impl AdminHandler {
                     format!(
                         "**{}** — {}; {}; reason: {}; by **{}** at <t:{}:f>",
                         names.resolve(state.discord_id),
-                        suspension_scope(state),
+                        suspension_scope_label(state.scope),
                         suspension_terms(state),
                         state.reason,
                         names.resolve(state.actor_id),
@@ -2845,34 +2789,6 @@ fn moderation_error(
     }
 }
 
-fn suspension_scope(state: &LobbySuspension) -> &'static str {
-    match state.scope {
-        SuspensionScope::All => "all matchmaking lobbies",
-        SuspensionScope::Open => "🍽️ All You Can Feed",
-        SuspensionScope::Lowskill => "🧀 Whine & Cheese",
-    }
-}
-
-fn suspension_terms(state: &LobbySuspension) -> String {
-    let mut parts = Vec::new();
-    if let Some(expires_at) = state.expires_at {
-        parts.push(format!("until <t:{expires_at}:F> (<t:{expires_at}:R>)"));
-    }
-    if let Some(remaining) = state.matches_remaining {
-        let noun = if remaining == 1 { "match" } else { "matches" };
-        parts.push(format!("{remaining} completed {noun} remaining"));
-    }
-    match parts.as_slice() {
-        [] => "no remaining term".to_owned(),
-        [only] => only.clone(),
-        _ => parts.join(if state.completion == SuspensionCompletion::Either {
-            " or "
-        } else {
-            " and "
-        }),
-    }
-}
-
 fn format_lobby_labels(labels: &[String]) -> String {
     match labels {
         [] => String::new(),
@@ -3143,13 +3059,6 @@ fn process_resources() -> ProcessResources {
     }
 }
 
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
-}
-
 impl RegistrationProvider for AdminRegistrationProvider {
     fn register(&self, registry: &mut RegistryBuilder) -> Result<(), RegistrationError> {
         registry.command(CommandSpec {
@@ -3336,30 +3245,24 @@ fn admin_options(admin_rating_max: f64) -> Vec<CommandOptionSpec> {
                     "The match ID to correct",
                     CommandOptionKind::Integer,
                 ),
-                choices(
-                    required(
+                required(
                         "correct_result",
                         "The correct winning team",
                         CommandOptionKind::String,
-                    ),
-                    &[("Radiant", "radiant"), ("Dire", "dire")],
-                ),
+                    )
+.string_choices([("Radiant", "radiant"), ("Dire", "dire")]),
             ],
         ),
         CommandOptionSpec::subcommand(
             "transferaccount",
             "Move a player's bot profile across all servers to a replacement Discord account (bot admin only)",
             vec![
-                {
-                    let mut lookup = option(
-                        "lookup",
-                        "Search only by name, Discord ID, or Steam32/Steam64 ID, even when new_account is selected",
-                        CommandOptionKind::String,
-                    );
-                    lookup.min_length = Some(1);
-                    lookup.max_length = Some(100);
-                    lookup
-                },
+                option(
+                    "lookup",
+                    "Search only by name, Discord ID, or Steam32/Steam64 ID, even when new_account is selected",
+                    CommandOptionKind::String,
+                )
+                .length(1, 100),
                 option(
                     "old_discord_id",
                     "Old Discord ID or user mention to transfer, or old name to search",
@@ -3425,13 +3328,12 @@ fn admin_options(admin_rating_max: f64) -> Vec<CommandOptionSpec> {
 }
 
 fn low_priority_options() -> Vec<CommandOptionSpec> {
-    let mut wins = option(
+    let wins = option(
         "wins",
         "Required wins to clear low priority (1-20)",
         CommandOptionKind::Integer,
-    );
-    wins.min_integer = Some(1);
-    wins.max_integer = Some(20);
+    )
+    .integer_range(1, 20);
     // The assignment reason reaches the placed player, so it carries the same
     // bounds as the other player-facing moderation reason.
     let mut assignment_reason = option(
@@ -3478,20 +3380,18 @@ fn low_priority_options() -> Vec<CommandOptionSpec> {
 }
 
 fn moderation_options() -> Vec<CommandOptionSpec> {
-    let mut reason = required(
+    let reason = required(
         "reason",
         "Reason shown privately to the player and admins",
         CommandOptionKind::String,
-    );
-    reason.min_length = Some(3);
-    reason.max_length = Some(300);
-    let mut matches = option(
+    )
+    .length(3, 300);
+    let matches = option(
         "matches",
         "Optional number of future completed matches (1-20)",
         CommandOptionKind::Integer,
-    );
-    matches.min_integer = Some(1);
-    matches.max_integer = Some(20);
+    )
+    .integer_range(1, 20);
     vec![
         CommandOptionSpec::subcommand(
             "suspend",
@@ -3505,28 +3405,23 @@ fn moderation_options() -> Vec<CommandOptionSpec> {
                     CommandOptionKind::String,
                 ),
                 matches,
-                choices(
-                    option(
-                        "completion",
-                        "When both terms are set, release on either term or only after both",
-                        CommandOptionKind::String,
-                    ),
-                    &[
-                        ("Either term (first one releases)", "either"),
-                        ("Both terms must be served", "both"),
-                    ],
-                ),
-                choices(
-                    option(
-                        "lobby",
-                        "Lobby scope; defaults to all lobbies",
-                        CommandOptionKind::String,
-                    ),
-                    &[
-                        ("All lobbies", "all"),
-                        ("All You Can Feed", "open"),
-                        ("Whine & Cheese", "lowskill"),
-                    ],
+                option(
+                    "completion",
+                    "When both terms are set, release on either term or only after both",
+                    CommandOptionKind::String,
+                )
+                .string_choices([
+                    ("Either term (first one releases)", "either"),
+                    ("Both terms must be served", "both"),
+                ]),
+                option(
+                    "lobby",
+                    "Lobby scope; defaults to all lobbies",
+                    CommandOptionKind::String,
+                )
+                .string_choices(
+                    std::iter::once(("All lobbies", "all"))
+                        .chain(LobbyKind::ALL.map(|kind| (kind.display_name(), kind.as_str()))),
                 ),
                 option(
                     "replace",
@@ -3583,17 +3478,6 @@ fn user_subcommand(name: &str, description: &str, user_description: &str) -> Com
         description,
         vec![required("user", user_description, CommandOptionKind::User)],
     )
-}
-
-fn choices(mut option: CommandOptionSpec, values: &[(&str, &str)]) -> CommandOptionSpec {
-    option.choices = values
-        .iter()
-        .map(|(name, value)| CommandOptionChoice::String {
-            name: (*name).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
 }
 
 #[cfg(all(test, feature = "runtime-test-dig"))]

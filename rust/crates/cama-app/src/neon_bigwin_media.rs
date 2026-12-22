@@ -11,7 +11,6 @@ use cama_domain::formatting::format_grouped;
 use gif::{Encoder, Frame, Repeat};
 use thiserror::Error;
 
-use crate::dig_neon::{BigWinFlavor, BigWinSource};
 use crate::neon_degen::GifAsset;
 
 pub const BIG_WIN_WIDTH: u16 = 400;
@@ -55,6 +54,20 @@ const PALETTE: &[u8] = &[
     0, 90, 22, // scanline dim green
     0, 75, 75, // scanline dim cyan
 ];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BigWinSource {
+    Match,
+    Prediction,
+    Gamba,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BigWinFlavor {
+    BigWin,
+    TopDog,
+    Underdog,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BigWinScene {
@@ -144,7 +157,6 @@ pub fn render_big_win(
         kind: scene.kind,
         bytes,
         frame_durations_ms: durations,
-        shared_palette: true,
     })
 }
 

@@ -18,7 +18,7 @@ use cama_db::profit_deductions::{
 };
 use cama_db::shop_runtime::ShopRuntimeRepository;
 use cama_domain::dig_economy::{DIG_POSITIVE_JC_MULTIPLIER, scale_positive_dig_jc};
-use cama_domain::mana::{ManaEffects, apply_sabotage_modifiers, mana_day_label_at};
+use cama_domain::mana::{ManaEffects, apply_sabotage_modifiers};
 use thiserror::Error;
 
 use crate::dig_loot::artifact_catalog;
@@ -27,10 +27,8 @@ use crate::dig_service::{
     PICKAXE_TIERS, SABOTAGE_COOLDOWN_SECONDS, defeated_boundaries_from_json, next_undefeated_boss,
 };
 use crate::dig_service::{cooldown_remaining, effective_dig_cooldown, layer_at};
-use crate::dig_sweep_fixes::{ProtectionSource, funded_protection};
 use crate::dig_tunnel_naming::{DigTunnelNamingService, TunnelNameEntropy};
 use crate::economy_event_sqlite::{SqliteEconomyEventError, SqliteEconomyEventService};
-use crate::mana_effects_service::color_for_land;
 
 pub trait DigSocialEntropy: TunnelNameEntropy {
     fn inclusive_i64(&mut self, low: i64, high: i64) -> i64;
@@ -45,15 +43,6 @@ impl Default for FastrandDigSocialEntropy {
     fn default() -> Self {
         Self {
             rng: fastrand::Rng::new(),
-        }
-    }
-}
-
-impl FastrandDigSocialEntropy {
-    #[must_use]
-    pub fn seeded(seed: u64) -> Self {
-        Self {
-            rng: fastrand::Rng::with_seed(seed),
         }
     }
 }
@@ -177,8 +166,6 @@ pub enum DigSocialRuntimeError {
     HelpCooldown(i64),
     #[error("You must be registered first. Use `/player register`.")]
     MissingHelperPlayer,
-    #[error("That player isn't registered.")]
-    MissingTargetPlayer,
     #[error("That player doesn't have a tunnel.")]
     MissingTargetTunnel,
     #[error("You don't have that artifact.")]
@@ -268,7 +255,9 @@ impl DigSocialRuntimeService {
             .target_tunnel
             .as_ref()
             .ok_or(DigSocialRuntimeError::MissingTargetTunnel)?;
-        let mana = active_mana_effects(&self.path, helper_id, guild_id, now);
+        let mana = ManaRepository::new(&self.path)
+            .active_effects(helper_id, Some(guild_id), now)
+            .unwrap_or_default();
         if let Some(helper) = snapshot.helper_tunnel.as_ref() {
             let cooldown = effective_help_cooldown(helper, &mana);
             let remaining = cooldown_remaining(helper.last_dig_at, now, cooldown);
@@ -439,7 +428,9 @@ impl DigSocialRuntimeService {
             .target_tunnel
             .as_ref()
             .ok_or(DigSocialRuntimeError::MissingTargetTunnel)?;
-        let mana = active_mana_effects(&self.path, actor_id, guild_id, now);
+        let mana = ManaRepository::new(&self.path)
+            .active_effects(actor_id, Some(guild_id), now)
+            .unwrap_or_default();
         let sabotage_modifiers = apply_sabotage_modifiers(&mana, sabotage_base_cost(target.depth));
         let cost = sabotage_modifiers.cost;
         let balance = snapshot.actor_balance.unwrap_or(0);
@@ -464,18 +455,13 @@ impl DigSocialRuntimeService {
         ) && protection.blocked
         {
             let source = protection.source.unwrap_or_else(|| "shield".to_owned());
-            let funded = funded_protection(
-                if protection.duplicate {
-                    ProtectionSource::DuplicateShield
-                } else if matches!(source.as_str(), "aegis" | "first_aegis_today") {
-                    ProtectionSource::AegisCharge
-                } else {
-                    ProtectionSource::Shield
-                },
-                cost,
-                victim_tip,
-            );
-            let awarded_tip = funded.target_delta;
+            // The tip comes out of the saboteur's cost, so protection never
+            // mints currency; a replayed block tips nothing.
+            let awarded_tip = if protection.duplicate {
+                0
+            } else {
+                victim_tip.clamp(0, cost)
+            };
             let detail = serde_json::json!({
                 "target_id": target_id,
                 "absorbed": true,
@@ -994,26 +980,6 @@ fn active_pickaxe_tier(tunnel: &DigSabotageTunnelSnapshot) -> i64 {
         (Some(tier), _) => tier,
         _ => tunnel.pickaxe_tier,
     }
-}
-
-fn active_mana_effects(path: &Path, discord_id: i64, guild_id: i64, now: i64) -> ManaEffects {
-    let Some(today) = mana_day_label_at(now) else {
-        return ManaEffects::default();
-    };
-    let Ok(row) = ManaRepository::new(path).get_mana(discord_id, Some(guild_id)) else {
-        return ManaEffects::default();
-    };
-    match row {
-        Some(row) if row.assigned_date == today && !row.consumed_today => {
-            mana_effects_for_land(&row.current_land)
-        }
-        _ => ManaEffects::default(),
-    }
-}
-
-fn mana_effects_for_land(land: &str) -> ManaEffects {
-    let color = color_for_land(land);
-    ManaEffects::for_color(color, color.map(|_| land))
 }
 
 fn effective_new_helper_cooldown(

@@ -8,10 +8,10 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
-use std::sync::Arc;
 
+use cama_app::economy_event_service::EconomyEventConfig;
+use cama_app::neon_degen::NeonConfig;
 use cama_app::opendota_http::{OpenDotaHttpBuildError, OpenDotaRuntimeServices};
-use cama_app::service_container::ServiceContainerOptions;
 use cama_app::shop_commands::SHOP_SOFT_AVOID_COST;
 use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use cama_db::schema_manager::MigrationSettings;
@@ -319,6 +319,47 @@ impl ApplicationConfig {
         self.deadlock_settings.get(name).cloned()
     }
 
+    /// Settings of the Neon lines.
+    #[must_use]
+    pub const fn neon(&self) -> NeonConfig {
+        let values = &self.values;
+        NeonConfig {
+            enabled: values.neon_degen_enabled,
+            cooldown_seconds: values.neon_cooldown_seconds,
+            max_debt: values.max_debt,
+            bigwin_floor: values.neon_bigwin_floor,
+            bigwin_full_payout: values.neon_bigwin_full_payout,
+            bigwin_min_payout: values.neon_bigwin_min_payout,
+            dig_chance: values.neon_dig_chance,
+        }
+    }
+
+    /// Settings of the daily economy events.
+    #[must_use]
+    pub fn economy_events(&self) -> EconomyEventConfig {
+        let values = &self.values;
+        EconomyEventConfig {
+            enabled: values.economy_events_enabled,
+            normal_annual_rate: values.economy_normal_annual_rate,
+            lookback_days: values.economy_event_lookback_days,
+            max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
+            trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
+                .unwrap_or(10),
+        }
+        .normalized()
+    }
+
+    /// Recalibration settings shared by the shop item and the admin command.
+    #[must_use]
+    pub fn recalibration(&self) -> cama_db::rating_history_repository::RecalibrationConfig {
+        cama_db::rating_history_repository::RecalibrationConfig {
+            cooldown_seconds: self.values.recalibration_cooldown_seconds,
+            initial_rd: self.values.recalibration_initial_rd,
+            initial_volatility: self.values.recalibration_initial_volatility,
+            openskill_algorithm_fingerprint: self.migration.openskill.algorithm_fingerprint(),
+        }
+    }
+
     /// The env-configured Glicko system shared by every rating-mutating path.
     ///
     /// Python's module-level constants make its default-constructed
@@ -616,39 +657,6 @@ impl ApplicationConfig {
             Some(daily_quota_state_path.into()),
         )
     }
-
-    /// Map the Python composition-root inputs into Rust's concrete service
-    /// graph without raw string retention or any additional environment read.
-    #[must_use]
-    pub fn service_container_options(
-        &self,
-        opendota: Option<Arc<OpenDotaRuntimeServices>>,
-    ) -> ServiceContainerOptions {
-        ServiceContainerOptions {
-            admin_user_ids: self.identities.admin_user_ids.clone(),
-            lobby_ready_threshold: self.values.lobby_ready_threshold,
-            lobby_max_players: self.values.lobby_max_players,
-            use_glicko: self.values.use_glicko,
-            max_debt: self.values.max_debt,
-            leverage_tiers: self.values.leverage_tiers.clone(),
-            garnishment_percentage: self.values.garnishment_percentage,
-            economy_events_enabled: self.values.economy_events_enabled,
-            llm_api_key: self
-                .llm
-                .selected_api_key
-                .as_ref()
-                .filter(|secret| !secret.expose().is_empty())
-                .map(|secret| secret.expose().to_owned()),
-            ai_model: self.llm.model.clone(),
-            ai_timeout_seconds: self.values.ai_timeout_seconds,
-            ai_max_tokens: self.values.ai_max_tokens,
-            production_ai_service: None,
-            dig_llm_enabled: self.values.dig_llm_enabled,
-            pet_enabled: self.channels.pet.is_some(),
-            vanity_tax_rate: self.values.vanity_tax_rate,
-            opendota,
-        }
-    }
 }
 
 struct Parser<'values>(&'values BTreeMap<&'static str, String>);
@@ -777,6 +785,10 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+
+    fn selected_llm_key(config: &ApplicationConfig) -> Option<&str> {
+        config.llm.selected_api_key.as_ref().map(|key| key.expose())
+    }
 
     fn parse(values: &[(&str, &str)]) -> ApplicationConfig {
         let values = values
@@ -1002,35 +1014,28 @@ mod tests {
             ("PET_CHANNEL_ID", "42"),
             ("VANITY_TAX_RATE", "0.123456"),
         ]);
-        let options = config.service_container_options(None);
-        assert_eq!(options.admin_user_ids, [10, 20]);
-        assert_eq!(options.lobby_ready_threshold, 8);
-        assert_eq!(options.lobby_max_players, 18);
-        assert!(!options.use_glicko);
-        assert_eq!(options.max_debt, 700);
-        assert_eq!(options.leverage_tiers, [3, 4]);
-        assert_eq!(options.garnishment_percentage, 0.75);
-        assert!(!options.economy_events_enabled);
-        assert_eq!(options.llm_api_key.as_deref(), Some("provider-secret"));
-        assert_eq!(options.ai_model, DEFAULT_GROQ_MODEL);
-        assert_eq!(options.ai_timeout_seconds, 19.5);
-        assert_eq!(options.ai_max_tokens, 777);
-        assert!(!options.dig_llm_enabled);
-        assert!(options.pet_enabled);
-        assert_eq!(options.vanity_tax_rate, 0.123456);
-        assert!(!format!("{options:?}").contains("provider-secret"));
+        assert_eq!(config.identities.admin_user_ids, [10, 20]);
+        assert_eq!(config.values.lobby_ready_threshold, 8);
+        assert_eq!(config.values.lobby_max_players, 18);
+        assert!(!config.values.use_glicko);
+        assert_eq!(config.values.max_debt, 700);
+        assert_eq!(config.values.leverage_tiers, [3, 4]);
+        assert_eq!(config.values.garnishment_percentage, 0.75);
+        assert!(!config.values.economy_events_enabled);
+        assert_eq!(selected_llm_key(&config), Some("provider-secret"));
+        assert_eq!(config.llm.model, DEFAULT_GROQ_MODEL);
+        assert_eq!(config.values.ai_timeout_seconds, 19.5);
+        assert_eq!(config.values.ai_max_tokens, 777);
+        assert!(!config.values.dig_llm_enabled);
+        assert!(config.channels.pet.is_some());
+        assert_eq!(config.values.vanity_tax_rate, 0.123456);
+        assert!(!format!("{config:?}").contains("provider-secret"));
     }
 
     #[test]
     fn test_default_garnishment_rate_uses_config() {
         let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
         assert_eq!(config.values.garnishment_percentage, 1.0);
-        assert_eq!(
-            config
-                .service_container_options(None)
-                .garnishment_percentage,
-            1.0
-        );
     }
 
     #[test]
@@ -1066,10 +1071,9 @@ mod tests {
             ("CEREBRAS_API_KEY", "cerebras-secret"),
             ("AI_MODEL", "groq/qwen/qwen3.6-27b"),
         ]);
-        let options = config.service_container_options(None);
-        assert_eq!(options.llm_api_key.as_deref(), Some("groq-secret"));
-        assert!(!format!("{options:?}").contains("groq-secret"));
-        assert!(!format!("{options:?}").contains("cerebras-secret"));
+        assert_eq!(selected_llm_key(&config), Some("groq-secret"));
+        assert!(!format!("{config:?}").contains("groq-secret"));
+        assert!(!format!("{config:?}").contains("cerebras-secret"));
     }
 
     #[test]

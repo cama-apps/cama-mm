@@ -118,8 +118,6 @@ pub enum ClearCarryOutcome {
 pub enum DigCarryWagerRepositoryError {
     #[error("unknown Dig carry boundary: {0}")]
     UnknownBoundary(i64),
-    #[error("Dig carry arithmetic exceeded SQLite's signed 64-bit range")]
-    AmountOverflow,
     #[error("Dig carry SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }

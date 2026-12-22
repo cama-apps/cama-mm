@@ -20,8 +20,6 @@ pub mod playtime_service;
 pub mod python_random;
 #[path = "../../cama-app/src/registration.rs"]
 pub mod registration;
-#[path = "../../cama-app/src/reminders.rs"]
-pub mod reminders;
 #[path = "../../cama-app/src/survey_commands.rs"]
 pub mod survey_commands;
 #[path = "../../cama-app/src/timezone_service.rs"]

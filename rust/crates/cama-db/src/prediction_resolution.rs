@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
@@ -17,6 +16,7 @@ use crate::open_runtime_connection;
 use crate::predictions_repository::{CONTRACT_VALUE, ContractSide, NewLevel};
 use cama_db_core::profit_deductions::{ProfitDeductionPolicy, compute_profit_deductions};
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 
 pub const BASIS_POINTS: i64 = 10_000;
 
@@ -108,21 +108,6 @@ pub struct RollbackResult {
     pub current_price: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct UserOrderbookStats {
-    pub realized_pnl: i64,
-    pub wins: i64,
-    pub losses: i64,
-    pub resolved_markets: i64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PnlHistoryPoint {
-    pub prediction_id: i64,
-    pub settle_time: i64,
-    pub delta: i64,
-}
-
 #[derive(Debug, Error)]
 pub enum PredictionResolutionError {
     #[error("Prediction not found.")]
@@ -151,8 +136,6 @@ pub enum PredictionResolutionError {
     InvalidLevel,
     #[error("prediction resolution arithmetic overflowed")]
     ArithmeticOverflow,
-    #[error("system clock is before the Unix epoch")]
-    ClockBeforeUnixEpoch,
     #[error("prediction resolution SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -170,35 +153,6 @@ impl PredictionResolutionRepository {
         }
     }
 
-    /// Atomically lock expired open markets for one guild, newest first.
-    pub fn lock_expired_predictions(
-        &self,
-        guild_id: i64,
-        now: i64,
-    ) -> Result<Vec<i64>, PredictionResolutionError> {
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prediction_ids = {
-            let mut statement = transaction.prepare(
-                "SELECT prediction_id FROM predictions
-                 WHERE guild_id=?1 AND status='open' AND closes_at<=?2
-                 ORDER BY created_at DESC",
-            )?;
-            statement
-                .query_map(params![guild_id, now], |row| row.get(0))?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        if !prediction_ids.is_empty() {
-            transaction.execute(
-                "UPDATE predictions SET status='locked'
-                 WHERE guild_id=?1 AND status='open' AND closes_at<=?2",
-                params![guild_id, now],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(prediction_ids)
-    }
-
     pub fn settle_orderbook(
         &self,
         prediction_id: i64,
@@ -213,7 +167,7 @@ impl PredictionResolutionRepository {
             outcome,
             resolved_by,
             adjustments,
-            unix_timestamp()?,
+            unix_now(),
         )
     }
 
@@ -470,13 +424,7 @@ impl PredictionResolutionRepository {
         levels: &[NewLevel],
         rolled_back_by: Option<i64>,
     ) -> Result<RollbackResult, PredictionResolutionError> {
-        self.rollback_orderbook_at(
-            prediction_id,
-            guild_id,
-            levels,
-            rolled_back_by,
-            unix_timestamp()?,
-        )
+        self.rollback_orderbook_at(prediction_id, guild_id, levels, rolled_back_by, unix_now())
     }
 
     pub fn rollback_orderbook_at(
@@ -774,66 +722,6 @@ impl PredictionResolutionRepository {
             lp_pnl: restored_lp_pnl,
             current_price,
         })
-    }
-
-    pub fn user_orderbook_stats(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<UserOrderbookStats, PredictionResolutionError> {
-        let history = self.player_pnl_history(discord_id, guild_id)?;
-        let mut stats = UserOrderbookStats {
-            resolved_markets: i64::try_from(history.len())
-                .map_err(|_| PredictionResolutionError::ArithmeticOverflow)?,
-            ..UserOrderbookStats::default()
-        };
-        for point in history {
-            stats.realized_pnl = stats
-                .realized_pnl
-                .checked_add(point.delta)
-                .ok_or(PredictionResolutionError::ArithmeticOverflow)?;
-            if point.delta > 0 {
-                stats.wins += 1;
-            } else if point.delta < 0 {
-                stats.losses += 1;
-            }
-        }
-        Ok(stats)
-    }
-
-    pub fn player_pnl_history(
-        &self,
-        discord_id: i64,
-        guild_id: i64,
-    ) -> Result<Vec<PnlHistoryPoint>, PredictionResolutionError> {
-        let connection = open_runtime_connection(&self.path)?;
-        let mut statement = connection.prepare(PNL_HISTORY_SQL)?;
-        let rows = statement.query_map(params![discord_id, guild_id], |row| {
-            let outcome: String = row.get(2)?;
-            let yes_contracts: i64 = row.get(3)?;
-            let no_contracts: i64 = row.get(4)?;
-            let cost: i64 = row.get(5)?;
-            let penalty: i64 = row.get(6)?;
-            let vanity_tax: i64 = row.get(7)?;
-            let settlement_count: i64 = row.get(8)?;
-            let credited: i64 = row.get(9)?;
-            let won = if outcome == "yes" {
-                yes_contracts
-            } else {
-                no_contracts
-            };
-            let payout = if settlement_count > 0 {
-                credited
-            } else {
-                won * CONTRACT_VALUE - penalty - vanity_tax
-            };
-            Ok(PnlHistoryPoint {
-                prediction_id: row.get(0)?,
-                settle_time: row.get(1)?,
-                delta: payout - cost,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 
@@ -1246,14 +1134,6 @@ fn parse_side(value: Option<&str>) -> Result<ContractSide, PredictionResolutionE
         Some("no") => Ok(ContractSide::No),
         _ => Err(PredictionResolutionError::MissingOutcome),
     }
-}
-
-fn unix_timestamp() -> Result<i64, PredictionResolutionError> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| PredictionResolutionError::ClockBeforeUnixEpoch)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| PredictionResolutionError::ArithmeticOverflow)
 }
 
 #[cfg(test)]

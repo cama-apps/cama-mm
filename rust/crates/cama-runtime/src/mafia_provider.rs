@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::application_config::ApplicationConfig;
 use crate::discord_transport::{
@@ -28,7 +28,7 @@ use crate::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 use async_trait::async_trait;
 use cama_app::mafia_flavor::MafiaFlavorService;
 use cama_app::mafia_service::{compute_payouts, role_counts};
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::mafia_repository::{
@@ -37,6 +37,7 @@ use cama_db::mafia_repository::{
     MafiaWinner, ThreadIds,
 };
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
 use cama_domain::game_date::{game_date_for_timestamp, get_game_date, weekday_of_game_date};
 use serde::{Deserialize, Serialize};
@@ -228,7 +229,7 @@ impl MafiaRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<std::path::Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn DiscordTransport>,
     ) -> Self {
         let mafia_discord: Arc<dyn MafiaDiscordPort> = Arc::new(DefaultMafiaDiscordPort {
@@ -241,7 +242,7 @@ impl MafiaRegistrationProvider {
     pub fn new_with_mafia_port(
         database_path: impl AsRef<std::path::Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn DiscordTransport>,
         mafia_discord: Arc<dyn MafiaDiscordPort>,
     ) -> Self {
@@ -350,7 +351,7 @@ struct MafiaInteractionHandler {
     players: PlayerRepository,
     database_path: std::path::PathBuf,
     flavor: MafiaFlavorService,
-    vanity_tax: Arc<PersistentVanityTaxService>,
+    vanity_tax: Arc<VanityTaxService>,
     bankruptcy_penalty: BankruptcyPenaltyPolicy,
     vanity_tax_rate: f64,
     low_priority_tax_rate: f64,
@@ -2669,13 +2670,6 @@ where
 fn to_string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or_default()
-}
 fn reject(text: &str) -> ActionReply {
     ActionReply {
         error: Some(text.to_owned()),
@@ -3035,7 +3029,6 @@ fn app_game(game: &MafiaGame) -> cama_app::mafia_service::Game {
         day_number: u8::try_from(game.day_number).unwrap_or_default(),
         winner: game.winner.map(app_winner),
         entry_fee: game.entry_fee,
-        status: cama_app::mafia_service::GameStatus::Active,
     }
 }
 fn parse_winner(value: &str) -> Result<MafiaWinner, String> {

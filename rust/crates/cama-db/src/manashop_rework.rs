@@ -139,20 +139,6 @@ pub struct GrantBuffRequest<'a> {
     pub data: Option<&'a BuffData>,
 }
 
-/// Buff writes supported by either a repository or an active purchase transaction.
-pub trait ManashopBuffGrants {
-    fn grant_buff(&self, request: GrantBuffRequest<'_>) -> Result<i64, ManashopRepositoryError>;
-    fn refresh_buff_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-    ) -> Result<i64, ManashopRepositoryError>;
-    fn grant_dark_bargain_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-        principal: i64,
-    ) -> Result<i64, ManashopRepositoryError>;
-}
-
 /// Local effect operations sharing the purchase's SQLite transaction.
 #[derive(Clone, Copy)]
 pub struct ManashopPurchaseEffects<'a> {
@@ -160,6 +146,72 @@ pub struct ManashopPurchaseEffects<'a> {
 }
 
 impl ManashopPurchaseEffects<'_> {
+    pub fn grant_buff(
+        &self,
+        request: GrantBuffRequest<'_>,
+    ) -> Result<i64, ManashopRepositoryError> {
+        self.connection.execute(
+            "INSERT INTO manashop_buffs (
+                 discord_id, guild_id, buff_type, target_id, granted_at,
+                 expires_at, triggered, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+            params![
+                request.discord_id,
+                ManashopRepository::normalize_guild_id(request.guild_id),
+                request.buff_type,
+                request.target_id,
+                request.granted_at,
+                request.expires_at,
+                request.data.map(buff_data_to_json)
+            ],
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Replace the player's active buffs of this kind instead of stacking them.
+    pub fn refresh_buff(
+        &self,
+        request: GrantBuffRequest<'_>,
+    ) -> Result<i64, ManashopRepositoryError> {
+        self.connection.execute(
+            "UPDATE manashop_buffs SET triggered = 1
+             WHERE discord_id = ?1 AND guild_id = ?2 AND buff_type = ?3
+               AND triggered = 0 AND expires_at > ?4",
+            params![
+                request.discord_id,
+                ManashopRepository::normalize_guild_id(request.guild_id),
+                request.buff_type,
+                request.granted_at
+            ],
+        )?;
+        self.grant_buff(request)
+    }
+
+    /// Book a Dark Bargain's debt and credit its principal.
+    ///
+    /// The default penalty is charged off the debt alone, so a missing player
+    /// fails the purchase and leaves no debt behind.
+    pub fn grant_dark_bargain(
+        &self,
+        request: GrantBuffRequest<'_>,
+        principal: i64,
+    ) -> Result<i64, ManashopRepositoryError> {
+        let buff_id = self.grant_buff(request)?;
+        if self.connection.execute(
+            "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
+             WHERE discord_id = ?2 AND guild_id = ?3",
+            params![
+                principal,
+                request.discord_id,
+                ManashopRepository::normalize_guild_id(request.guild_id)
+            ],
+        )? != 1
+        {
+            return Err(ManashopRepositoryError::StateChanged("dark bargain player"));
+        }
+        Ok(buff_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn adjust_balance(
         &self,
@@ -257,44 +309,6 @@ impl ManashopPurchaseEffects<'_> {
     }
 }
 
-impl ManashopBuffGrants for ManashopPurchaseEffects<'_> {
-    fn grant_buff(&self, request: GrantBuffRequest<'_>) -> Result<i64, ManashopRepositoryError> {
-        grant_buff_in(self.connection, request)
-    }
-    fn refresh_buff_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-    ) -> Result<i64, ManashopRepositoryError> {
-        refresh_buff_in(self.connection, request)
-    }
-    fn grant_dark_bargain_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-        principal: i64,
-    ) -> Result<i64, ManashopRepositoryError> {
-        grant_dark_bargain_in(self.connection, request, principal)
-    }
-}
-
-impl ManashopBuffGrants for ManashopRepository {
-    fn grant_buff(&self, request: GrantBuffRequest<'_>) -> Result<i64, ManashopRepositoryError> {
-        Self::grant_buff(self, request)
-    }
-    fn refresh_buff_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-    ) -> Result<i64, ManashopRepositoryError> {
-        Self::refresh_buff_atomic(self, request)
-    }
-    fn grant_dark_bargain_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-        principal: i64,
-    ) -> Result<i64, ManashopRepositoryError> {
-        Self::grant_dark_bargain_atomic(self, request, principal)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BloodPactClaim {
     pub buff_id: i64,
@@ -347,112 +361,6 @@ impl ManashopRepository {
 
     fn connection(&self) -> Result<crate::RuntimeConnection, rusqlite::Error> {
         open_runtime_connection(&self.path)
-    }
-
-    pub fn claim_mana_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        land: &str,
-        assigned_date: &str,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = transaction
-            .query_row(
-                "SELECT assigned_date FROM player_mana
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        if existing.as_deref() == Some(assigned_date) {
-            transaction.commit()?;
-            return Ok(false);
-        }
-        let white_shield = i64::from(land == "Plains") * 25;
-        transaction.execute(
-            "INSERT INTO player_mana (
-                 discord_id, guild_id, current_land, assigned_date,
-                 bankrupt_insurance_used, bankrupt_reroll_used, consumed_today,
-                 white_shield_remaining, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5, CURRENT_TIMESTAMP)
-             ON CONFLICT(discord_id, guild_id) DO UPDATE SET
-                 current_land = excluded.current_land,
-                 assigned_date = excluded.assigned_date,
-                 bankrupt_insurance_used = 0,
-                 bankrupt_reroll_used = 0,
-                 consumed_today = 0,
-                 white_shield_remaining = excluded.white_shield_remaining,
-                 updated_at = CURRENT_TIMESTAMP",
-            params![discord_id, guild_id, land, assigned_date, white_shield],
-        )?;
-        transaction.commit()?;
-        Ok(true)
-    }
-
-    /// Test fixture: observe the daily mana tap.
-    #[cfg(test)]
-    pub(crate) fn is_mana_consumed(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT consumed_today FROM player_mana
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .is_some_and(|value| value != 0))
-    }
-
-    pub fn mark_mana_consumed_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE player_mana SET consumed_today = 1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?1 AND guild_id = ?2 AND consumed_today = 0",
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-        )?;
-        transaction.commit()?;
-        Ok(changed > 0)
-    }
-
-    /// Test fixture: observe the daily manashop claim.
-    #[cfg(test)]
-    pub(crate) fn was_item_used_today(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        item_id: &str,
-        used_date: &str,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT 1 FROM manashop_daily_uses
-                 WHERE discord_id = ?1 AND guild_id = ?2
-                   AND item_id = ?3 AND used_date = ?4",
-                params![
-                    discord_id,
-                    Self::normalize_guild_id(guild_id),
-                    item_id,
-                    used_date
-                ],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
     }
 
     pub fn try_purchase_item_atomic(
@@ -649,23 +557,6 @@ impl ManashopRepository {
         ))
     }
 
-    pub fn get_item_purchase(
-        &self,
-        purchase_id: &str,
-    ) -> Result<Option<PurchaseRecord>, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT purchase_id, discord_id, guild_id, item_id, used_date,
-                        cost, tap_mana, status, created_at, updated_at
-                 FROM manashop_purchases WHERE purchase_id = ?1",
-                params![purchase_id],
-                map_purchase,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
     pub fn recover_stale_pending_purchases(
         &self,
         now: i64,
@@ -760,34 +651,6 @@ impl ManashopRepository {
         Ok(result)
     }
 
-    pub fn mark_item_purchase_applying_atomic(
-        &self,
-        purchase_id: &str,
-        now: i64,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE manashop_purchases SET status='applying',updated_at=?1
-             WHERE purchase_id=?2 AND status='pending'",
-            params![now, purchase_id],
-        )?;
-        transaction.commit()?;
-        Ok(changed == 1)
-    }
-
-    pub fn complete_item_purchase_atomic(
-        &self,
-        purchase_id: &str,
-        now: i64,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = complete_purchase_in(&transaction, purchase_id, "applying", now, 0)?;
-        transaction.commit()?;
-        Ok(changed)
-    }
-
     pub fn refund_item_purchase_atomic(
         &self,
         purchase_id: &str,
@@ -863,39 +726,17 @@ impl ManashopRepository {
         Ok(true)
     }
 
-    pub fn balance(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<i64>, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
+    /// Seeds a buff without the purchase that would normally grant it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn grant_buff(
         &self,
         request: GrantBuffRequest<'_>,
     ) -> Result<i64, ManashopRepositoryError> {
-        grant_buff_in(&*self.connection()?, request)
-    }
-
-    pub fn refresh_buff_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-    ) -> Result<i64, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = refresh_buff_in(&transaction, request)?;
-        transaction.commit()?;
-        Ok(id)
+        let connection = self.connection()?;
+        ManashopPurchaseEffects {
+            connection: &connection,
+        }
+        .grant_buff(request)
     }
 
     pub fn active_for(
@@ -923,50 +764,11 @@ impl ManashopRepository {
         )
     }
 
-    pub fn buff_by_id(&self, buff_id: i64) -> Result<Option<BuffRecord>, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT id, discord_id, guild_id, buff_type, target_id,
-                        granted_at, expires_at, triggered, data
-                 FROM manashop_buffs WHERE id = ?1",
-                params![buff_id],
-                map_buff,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn active_targeted_at(
-        &self,
-        target_id: i64,
-        guild_id: Option<i64>,
-        buff_type: &str,
-        now: i64,
-    ) -> Result<Vec<BuffRecord>, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        query_buffs(
-            &connection,
-            "SELECT id, discord_id, guild_id, buff_type, target_id,
-                    granted_at, expires_at, triggered, data
-             FROM manashop_buffs
-             WHERE target_id = ?1 AND guild_id = ?2 AND buff_type = ?3
-               AND triggered = 0 AND expires_at > ?4
-             ORDER BY granted_at DESC, id DESC",
-            params![
-                target_id,
-                Self::normalize_guild_id(guild_id),
-                buff_type,
-                now
-            ],
-        )
-    }
-
-    pub fn active_target_ids(
+    /// The players among `target_ids` whose winnings a Blood Pact skims.
+    pub fn blood_pact_targets(
         &self,
         target_ids: &[i64],
-        guild_id: Option<i64>,
-        buff_type: &str,
+        guild_id: i64,
         now: i64,
     ) -> Result<BTreeSet<i64>, ManashopRepositoryError> {
         let unique = target_ids.iter().copied().collect::<BTreeSet<_>>();
@@ -979,7 +781,7 @@ impl ManashopRepository {
         let sql = format!(
             "SELECT DISTINCT target_id FROM manashop_buffs
              WHERE target_id IN ({placeholders})
-               AND guild_id = ? AND buff_type = ?
+               AND guild_id = ? AND buff_type = 'blood_pact'
                AND triggered = 0 AND expires_at > ?"
         );
         let mut bindings = unique
@@ -987,64 +789,12 @@ impl ManashopRepository {
             .copied()
             .map(Value::Integer)
             .collect::<Vec<_>>();
-        bindings.extend([
-            Value::Integer(Self::normalize_guild_id(guild_id)),
-            Value::Text(buff_type.to_owned()),
-            Value::Integer(now),
-        ]);
+        bindings.extend([Value::Integer(guild_id), Value::Integer(now)]);
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(bindings), |row| row.get(0))?;
         rows.collect::<Result<BTreeSet<i64>, _>>()
             .map_err(Into::into)
-    }
-
-    pub fn consume_buff_atomic(&self, buff_id: i64) -> Result<bool, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE manashop_buffs SET triggered = 1
-             WHERE id = ?1 AND triggered = 0",
-            params![buff_id],
-        )?;
-        transaction.commit()?;
-        Ok(changed > 0)
-    }
-
-    pub fn update_buff_data(
-        &self,
-        buff_id: i64,
-        data: &BuffData,
-    ) -> Result<(), ManashopRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute(
-            "UPDATE manashop_buffs SET data = ?1 WHERE id = ?2",
-            params![buff_data_to_json(data), buff_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn claim_blood_pact_skim_atomic(
-        &self,
-        target_id: i64,
-        guild_id: Option<i64>,
-        earning: i64,
-        now: i64,
-    ) -> Result<Option<BloodPactClaim>, ManashopRepositoryError> {
-        if earning <= 0 {
-            return Ok(None);
-        }
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let claim = Self::claim_blood_pact_skim_in(
-            &transaction,
-            target_id,
-            Self::normalize_guild_id(guild_id),
-            earning,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(claim)
     }
 
     /// Reserve one Blood Pact claim inside a caller-owned transaction.
@@ -1184,70 +934,28 @@ impl ManashopRepository {
         Ok(())
     }
 
-    pub fn consume_data_charge_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        buff_type: &str,
-        now: i64,
-    ) -> Result<bool, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let consumed = Self::consume_data_charge_in_transaction(
-            &transaction,
-            discord_id,
-            guild_id,
-            buff_type,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(consumed)
-    }
-
     /// Consume one Overgrowth charge inside a caller-owned Dig transaction.
     ///
     /// Dig settlement already holds a `BEGIN IMMEDIATE` transaction for the
     /// tunnel, wallet, inventory, and audit rows. Opening a second connection
     /// here would let a successful Dig commit while its charge spend fails (or
     /// vice versa), so the live runtime calls this helper before committing
-    /// that transaction. The returned boolean preserves Python's
-    /// `consume_data_charge_atomic` result: `true` spends one charge and
-    /// `false` leaves no usable charge. The transaction remains owned by the
-    /// caller and is neither committed nor rolled back here.
+    /// that transaction. `true` spends one charge and `false` leaves no usable
+    /// charge. The transaction remains owned by the caller and is neither
+    /// committed nor rolled back here.
     pub fn consume_overgrowth_charge_in_transaction(
         transaction: &Transaction<'_>,
         discord_id: i64,
         guild_id: Option<i64>,
         now: i64,
     ) -> Result<bool, ManashopRepositoryError> {
-        Self::consume_data_charge_in_transaction(
-            transaction,
-            discord_id,
-            guild_id,
-            "overgrowth",
-            now,
-        )
-    }
-
-    fn consume_data_charge_in_transaction(
-        transaction: &Transaction<'_>,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        buff_type: &str,
-        now: i64,
-    ) -> Result<bool, ManashopRepositoryError> {
         let row = transaction
             .query_row(
                 "SELECT id, data FROM manashop_buffs
-                 WHERE discord_id = ?1 AND guild_id = ?2 AND buff_type = ?3
-                   AND triggered = 0 AND expires_at > ?4
+                 WHERE discord_id = ?1 AND guild_id = ?2 AND buff_type = 'overgrowth'
+                   AND triggered = 0 AND expires_at > ?3
                  ORDER BY granted_at DESC, id DESC LIMIT 1",
-                params![
-                    discord_id,
-                    Self::normalize_guild_id(guild_id),
-                    buff_type,
-                    now
-                ],
+                params![discord_id, Self::normalize_guild_id(guild_id), now],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()?;
@@ -1271,13 +979,6 @@ impl ManashopRepository {
         Ok(true)
     }
 
-    pub fn settle_due_dark_bargains(
-        &self,
-        now: i64,
-    ) -> Result<Vec<DarkBargainSettlement>, ManashopRepositoryError> {
-        self.settle_due_dark_bargains_scoped(now, None)
-    }
-
     /// Settle due debt only for guilds present in the live gateway snapshot.
     ///
     /// This prevents a development bot using a production database copy from
@@ -1286,14 +987,6 @@ impl ManashopRepository {
         &self,
         now: i64,
         guild_ids: &BTreeSet<i64>,
-    ) -> Result<Vec<DarkBargainSettlement>, ManashopRepositoryError> {
-        self.settle_due_dark_bargains_scoped(now, Some(guild_ids))
-    }
-
-    fn settle_due_dark_bargains_scoped(
-        &self,
-        now: i64,
-        guild_ids: Option<&BTreeSet<i64>>,
     ) -> Result<Vec<DarkBargainSettlement>, ManashopRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1316,7 +1009,7 @@ impl ManashopRepository {
         };
         let mut settlements = Vec::new();
         for (buff_id, discord_id, guild_id, raw) in debts {
-            if guild_ids.is_some_and(|guild_ids| !guild_ids.contains(&guild_id)) {
+            if !guild_ids.contains(&guild_id) {
                 continue;
             }
             let data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
@@ -1396,67 +1089,6 @@ impl ManashopRepository {
         Ok(settlements)
     }
 
-    pub fn bankruptcy_penalty_games(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<i64, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT penalty_games_remaining FROM bankruptcy_state
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
-    }
-
-    pub fn cleanup_expired_buffs(&self, before: i64) -> Result<usize, ManashopRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .execute(
-                "DELETE FROM manashop_buffs
-                 WHERE triggered = 1 OR (expires_at <= ?1 AND buff_type != 'dark_bargain')",
-                params![before],
-            )
-            .map_err(Into::into)
-    }
-
-    /// Explicit data compatibility repair matching Python's historical
-    /// backfill. It never creates or alters schema and is never run implicitly.
-    pub fn backfill_overgrowth_charges(&self, now: i64) -> Result<usize, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows = {
-            let mut statement = transaction.prepare(
-                "SELECT id, data FROM manashop_buffs
-                 WHERE buff_type = 'overgrowth' AND triggered = 0 AND expires_at > ?1",
-            )?;
-            statement
-                .query_map(params![now], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut changed = 0;
-        for (id, raw) in rows {
-            let mut data = buff_data_from_json(raw.as_deref().unwrap_or("{}"));
-            if data.charges_remaining.is_some() {
-                continue;
-            }
-            data.charges_remaining = Some(10);
-            transaction.execute(
-                "UPDATE manashop_buffs SET data = ?1 WHERE id = ?2",
-                params![buff_data_to_json(&data), id],
-            )?;
-            changed += 1;
-        }
-        transaction.commit()?;
-        Ok(changed)
-    }
-
     pub fn slow_drip_today(
         &self,
         discord_id: i64,
@@ -1478,40 +1110,6 @@ impl ManashopRepository {
             )
             .optional()?
             .unwrap_or_default())
-    }
-
-    /// Test fixture: seed Slow Drip claims.
-    #[cfg(test)]
-    pub(crate) fn add_slow_drip_claim(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        claim_date: &str,
-        amount: i64,
-        now: i64,
-    ) -> Result<(), ManashopRepositoryError> {
-        if amount <= 0 {
-            return Ok(());
-        }
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO slow_drip_claims (
-                 discord_id, guild_id, claim_date, claimed_today, last_claim_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(discord_id, guild_id, claim_date) DO UPDATE SET
-                 claimed_today = claimed_today + excluded.claimed_today,
-                 last_claim_at = excluded.last_claim_at",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                claim_date,
-                amount,
-                now
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
     }
 
     /// Start or refresh today's Slow Drip anchor without consuming any of the
@@ -1543,113 +1141,6 @@ impl ManashopRepository {
         transaction.commit()?;
         Ok(())
     }
-
-    /// Book a Dark Bargain's debt buff and credit its principal together.
-    ///
-    /// Splitting these leaves a player owing the debt without ever receiving
-    /// the principal if the process dies or the credit fails in between --
-    /// and the default penalty later charges them for it.
-    pub fn grant_dark_bargain_atomic(
-        &self,
-        request: GrantBuffRequest<'_>,
-        principal: i64,
-    ) -> Result<i64, ManashopRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = grant_dark_bargain_in(&transaction, request, principal)?;
-        transaction.commit()?;
-        Ok(id)
-    }
-}
-
-fn grant_buff_in(
-    connection: &Connection,
-    request: GrantBuffRequest<'_>,
-) -> Result<i64, ManashopRepositoryError> {
-    connection.execute(
-        "INSERT INTO manashop_buffs (
-                 discord_id, guild_id, buff_type, target_id, granted_at,
-                 expires_at, triggered, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-        params![
-            request.discord_id,
-            ManashopRepository::normalize_guild_id(request.guild_id),
-            request.buff_type,
-            request.target_id,
-            request.granted_at,
-            request.expires_at,
-            request.data.map(buff_data_to_json)
-        ],
-    )?;
-    Ok(connection.last_insert_rowid())
-}
-
-fn refresh_buff_in(
-    connection: &Connection,
-    request: GrantBuffRequest<'_>,
-) -> Result<i64, ManashopRepositoryError> {
-    let guild_id = ManashopRepository::normalize_guild_id(request.guild_id);
-    connection.execute(
-        "UPDATE manashop_buffs SET triggered = 1
-             WHERE discord_id = ?1 AND guild_id = ?2 AND buff_type = ?3
-               AND triggered = 0 AND expires_at > ?4",
-        params![
-            request.discord_id,
-            guild_id,
-            request.buff_type,
-            request.granted_at
-        ],
-    )?;
-    connection.execute(
-        "INSERT INTO manashop_buffs (
-                 discord_id, guild_id, buff_type, target_id, granted_at,
-                 expires_at, triggered, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-        params![
-            request.discord_id,
-            guild_id,
-            request.buff_type,
-            request.target_id,
-            request.granted_at,
-            request.expires_at,
-            request.data.map(buff_data_to_json)
-        ],
-    )?;
-    let id = connection.last_insert_rowid();
-    Ok(id)
-}
-
-fn grant_dark_bargain_in(
-    connection: &Connection,
-    request: GrantBuffRequest<'_>,
-    principal: i64,
-) -> Result<i64, ManashopRepositoryError> {
-    let guild_id = ManashopRepository::normalize_guild_id(request.guild_id);
-    connection.execute(
-        "INSERT INTO manashop_buffs (
-                 discord_id, guild_id, buff_type, target_id, granted_at,
-                 expires_at, triggered, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-        params![
-            request.discord_id,
-            guild_id,
-            request.buff_type,
-            request.target_id,
-            request.granted_at,
-            request.expires_at,
-            request.data.map(buff_data_to_json)
-        ],
-    )?;
-    let buff_id = connection.last_insert_rowid();
-    if connection.execute(
-        "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
-             WHERE discord_id = ?2 AND guild_id = ?3",
-        params![principal, request.discord_id, guild_id],
-    )? != 1
-    {
-        return Err(ManashopRepositoryError::StateChanged("dark bargain player"));
-    }
-    Ok(buff_id)
 }
 
 /// A delivered purchase pays the reserve once. Until completion its price remains refundable.

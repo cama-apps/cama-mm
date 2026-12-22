@@ -6,7 +6,7 @@ use std::io::{Cursor, Read};
 use flate2::read::ZlibDecoder;
 use thiserror::Error;
 
-use super::{ScoutImageRenderer, ScoutReportInput};
+use super::ScoutReportInput;
 
 const WIDTH: usize = 360;
 const PADDING: i32 = 12;
@@ -36,20 +36,16 @@ impl NativeScoutImageRenderer {
     pub fn new(portraits: BTreeMap<i64, Vec<u8>>) -> Self {
         Self { portraits }
     }
+
+    pub fn render(&self, report: &ScoutReportInput) -> Result<Vec<u8>, ScoutMediaError> {
+        render_report(report, &self.portraits)
+    }
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ScoutMediaError {
     #[error("Scout raster dimensions overflow")]
     DimensionOverflow,
-}
-
-impl ScoutImageRenderer for NativeScoutImageRenderer {
-    type Error = ScoutMediaError;
-
-    fn render(&self, report: &ScoutReportInput) -> Result<Vec<u8>, Self::Error> {
-        render_report(report, &self.portraits)
-    }
 }
 
 /// Whether bytes can be decoded by the native production portrait path.

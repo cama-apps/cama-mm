@@ -75,6 +75,23 @@ pub fn credit_nonprofit(
     Ok(())
 }
 
+/// Mark a guild's OpenSkill ratings as changed in the caller's transaction, so
+/// a writer that computed ratings from an earlier read can tell they are stale.
+pub fn increment_openskill_revision(
+    connection: &Connection,
+    guild_id: i64,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO openskill_rating_revisions (guild_id,revision,updated_at)
+         VALUES (?1,1,CURRENT_TIMESTAMP)
+         ON CONFLICT(guild_id) DO UPDATE SET
+             revision=openskill_rating_revisions.revision+1,
+             updated_at=CURRENT_TIMESTAMP",
+        [guild_id],
+    )?;
+    Ok(())
+}
+
 /// The ordered migration contract embedded in the Rust runtime.
 ///
 /// The initial manifest was exported from the retired Python runtime. Rust now

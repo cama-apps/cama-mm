@@ -10,21 +10,19 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
-use cama_app::bankruptcy::BankruptcyPolicy;
 use cama_app::boss_duel::RiskTier;
 use cama_app::boss_multi_tier::{BossServiceError, EntropyPort, PausedBossDuel, ResolvedFight};
 use cama_app::dig_abandon_runtime::DigAbandonRuntimeService;
-use cama_app::dig_assets::{BossIdentity, BossScene};
+use cama_app::dig_assets::BossScene;
 use cama_app::dig_boss_runtime::{
     BOSS_DUEL_PROMPT_TIMEOUT_SECONDS, DigBossBrokenGear, DigBossEncounterInfo, DigBossGearDrop,
-    DigBossLowPriorityTaxPort, DigBossPrestigeRelicDrop, DigBossResolvedOutcome,
-    DigBossRetreatOutcome, DigBossRuntimeConfig, DigBossRuntimeError, DigBossRuntimeRequest,
-    DigBossRuntimeResult as DigBossCallResult, DigBossRuntimeService, DigBossScoutOutcome,
-    DigBossStartOutcome, DigPinnacleResolved,
+    DigBossPrestigeRelicDrop, DigBossResolvedOutcome, DigBossRetreatOutcome, DigBossRuntimeConfig,
+    DigBossRuntimeError, DigBossRuntimeRequest, DigBossRuntimeResult as DigBossCallResult,
+    DigBossRuntimeService, DigBossScoutOutcome, DigBossStartOutcome, DigPinnacleResolved,
 };
 use cama_app::dig_bosses::{
     PINNACLE_DEPTH, PINNACLE_SECRET_PHASE_CHANCE, luminosity_combat_penalty, pinnacle_by_id,
@@ -43,9 +41,7 @@ use cama_app::dig_flavor::{
 use cama_app::dig_inventory::DigInventoryService;
 use cama_app::dig_media_runtime::DigMediaRuntime;
 use cama_app::dig_miner_runtime::{DigMinerProfile, DigMinerRuntimeService};
-use cama_app::dig_neon::{
-    BossVictory, DigNeonCooldownPort, DigNeonService, RelicFound, SeededDigNeonRandom,
-};
+use cama_app::dig_neon::{BossVictory, RelicFound};
 use cama_app::dig_prestige_runtime::{
     DigPrestigePreview, DigPrestigeRequest, DigPrestigeResult, DigPrestigeRuntimeService,
 };
@@ -54,20 +50,23 @@ use cama_app::dig_runtime::{
     DigAdminMutationOutcome, DigRuntimeBloodPactSnapshot, DigRuntimeConfig,
     DigRuntimeDeliveryContext, DigRuntimeDeliveryPart, DigRuntimeDeliverySnapshot,
     DigRuntimeExecution, DigRuntimeFinalizeDelivery, DigRuntimeFlavorSnapshot, DigRuntimeFlexData,
-    DigRuntimeLowPriorityTaxPort, DigRuntimeMarkDelivered, DigRuntimePendingDeliveryCursor,
-    DigRuntimePendingDeliveryQuery, DigRuntimeRebindDeliveryChannel, DigRuntimeRenderKind,
-    DigRuntimeRetireDelivery, DigRuntimeSettleBloodPact, DigWeatherEffects,
+    DigRuntimeMarkDelivered, DigRuntimePendingDeliveryCursor, DigRuntimePendingDeliveryQuery,
+    DigRuntimeRebindDeliveryChannel, DigRuntimeRenderKind, DigRuntimeRetireDelivery,
+    DigRuntimeSettleBloodPact, DigWeatherEffects,
 };
 use cama_app::dig_service::{PICKAXE_TIERS, layer_at};
 use cama_app::dig_social_runtime::DigSocialRuntimeService;
-use cama_app::economy_event_service::EconomyEventConfig;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::neon_degen::{NeonDegenService, NeonResult};
+use cama_app::profit_tax::ProfitTax;
+use cama_app::reminders::ReminderKind;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::dig_inventory_repository::DigInventoryRepository;
 use cama_db::dig_miner_runtime::{DigMinerAllocation, DigMinerAutoBuyUpdate};
 use cama_db::low_priority_repository::LowPriorityRepository;
-use cama_db::neon_events::NeonEventRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
+use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::Notify;
@@ -85,6 +84,7 @@ use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
 use crate::ids::signed_id;
+use crate::neon::NeonDesk;
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
@@ -186,17 +186,10 @@ impl DigEventDeliveryFailure {
     }
 }
 
-#[derive(Clone, Debug)]
-enum DigNeonPost {
-    Cave { block_loss: i64 },
-    Relic { name: String, rarity: String },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DigBossNeonVictory {
     boss_name: String,
     boundary: i64,
-    layer_name: String,
     jc_delta: i64,
     gear_drop: bool,
     trophy_relic_drop: bool,
@@ -348,17 +341,6 @@ pub trait DigDiscordPort: Send + Sync {
         after_unix_seconds: i64,
         limit: usize,
     ) -> Result<DigPublicHistory, String>;
-
-    /// Send a best-effort Neon side message and remove it after the canonical
-    /// delay. Test transports may retain it by delegating to `dig_send_public`.
-    async fn dig_send_temporary(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        _delete_after: Duration,
-    ) -> Result<(), String> {
-        self.dig_send_public(channel_id, response).await
-    }
 }
 
 pub use crate::runtime_ports::DigBonusDispatchPort;
@@ -369,41 +351,33 @@ pub enum DigProviderBuildError {
     Database(String),
 }
 
+/// The parts of the bot that `/dig` works with.
+pub struct DigRuntimePorts {
+    pub discord: Arc<dyn DigDiscordPort>,
+    pub reminder_hooks: Option<ReminderHooks>,
+    pub ai_service: Option<Arc<AIService>>,
+    pub neon: Arc<NeonDesk>,
+    pub vanity_tax: Option<Arc<VanityTaxService>>,
+    /// Runs the wheel, package-deal and trivia bonuses a dig can roll.
+    pub bonus_dispatcher: Option<Arc<dyn DigBonusDispatchPort>>,
+}
+
 #[derive(Clone)]
 pub struct DigRegistrationProvider {
     handler: Arc<DigInteractionHandler>,
 }
 
 impl DigRegistrationProvider {
-    /// Compose the fail-closed production `/dig` provider.
-    ///
-    /// Production callers provide the shared AI service when available while
-    /// this constructor owns the canonical media root. The explicit-media
-    /// [`Self::with_media_and_ai`] seam remains available for tests and
-    /// deployment-specific asset fixtures.
+    /// Compose the production `/dig` provider; fails on an unknown schema.
     #[must_use = "inspect the provider admission result"]
     pub fn production(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
-        discord: Arc<dyn DigDiscordPort>,
-        reminder_hooks: Option<ReminderHooks>,
-        ai_service: Option<Arc<AIService>>,
-        bonus_dispatcher: Arc<dyn DigBonusDispatchPort>,
+        ports: DigRuntimePorts,
     ) -> Result<Self, DigProviderBuildError> {
-        let media = Arc::new(DigMediaRuntime::production(&DigRuntimeConfig::production()));
-        let provider = Self::with_media_ai_and_vanity(
-            database_path,
-            config,
-            discord,
-            reminder_hooks,
-            media,
-            ai_service,
-            Some(vanity_tax),
-            DigRuntimeConfig::production().entropy_secret,
-        )?;
-        provider.set_bonus_dispatcher(bonus_dispatcher);
-        Ok(provider)
+        let runtime = DigRuntimeConfig::production();
+        let media = Arc::new(DigMediaRuntime::production(&runtime));
+        Self::with_ports(database_path, config, media, runtime.entropy_secret, ports)
     }
 
     /// Compose the complete production `/dig` command/component surface.
@@ -447,31 +421,34 @@ impl DigRegistrationProvider {
         media: Arc<DigMediaRuntime>,
         ai_service: Option<Arc<AIService>>,
     ) -> Result<Self, DigProviderBuildError> {
-        Self::with_media_ai_and_vanity(
-            database_path,
-            config,
+        let ports = DigRuntimePorts {
             discord,
             reminder_hooks,
-            media,
             ai_service,
-            None,
-            0,
-        )
+            neon: crate::neon::test_desk::quiet_neon(&database_path),
+            vanity_tax: None,
+            bonus_dispatcher: None,
+        };
+        Self::with_ports(database_path, config, media, 0, ports)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_media_ai_and_vanity(
+    /// `entropy_secret` is mixed into dig seeds. Production draws an
+    /// unpredictable value; tests pass zero to keep their seeds fixed.
+    fn with_ports(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        discord: Arc<dyn DigDiscordPort>,
-        reminder_hooks: Option<ReminderHooks>,
         media: Arc<DigMediaRuntime>,
-        ai_service: Option<Arc<AIService>>,
-        vanity_tax: Option<Arc<PersistentVanityTaxService>>,
-        // Server-side secret mixed into dig seeds. Production draws an
-        // unpredictable value; tests pass zero to keep their seeds fixed.
         entropy_secret: u64,
+        ports: DigRuntimePorts,
     ) -> Result<Self, DigProviderBuildError> {
+        let DigRuntimePorts {
+            discord,
+            reminder_hooks,
+            ai_service,
+            neon,
+            vanity_tax,
+            bonus_dispatcher,
+        } = ports;
         let path = database_path.as_ref().to_path_buf();
         let audit = cama_db::schema_manager_contracts::audit_existing_schema(&path)
             .map_err(|error| DigProviderBuildError::Database(error.to_string()))?;
@@ -484,26 +461,10 @@ impl DigRegistrationProvider {
             .with_entropy_secret(entropy_secret)
             .with_runtime_policy(
                 config.values.minigame_jc_delta_scale,
-                EconomyEventConfig {
-                    enabled: config.values.economy_events_enabled,
-                    normal_annual_rate: config.values.economy_normal_annual_rate,
-                    lookback_days: config.values.economy_event_lookback_days,
-                    max_wallet_burn_pct: config.values.economy_event_max_wallet_burn_pct,
-                    trigger_hour_local: u8::try_from(
-                        config.values.economy_event_trigger_hour_local.clamp(0, 23),
-                    )
-                    .unwrap_or_default(),
-                },
+                config.economy_events(),
             )
             .with_bankruptcy_penalty_rate_per_game(config.values.bankruptcy_penalty_rate_per_game)
             .with_pet_decay_per_day(config.values.pet_hunger_decay_per_day);
-        let mut neon = DigNeonService::new(
-            SeededDigNeonRandom::new(fastrand::u64(..)),
-            RuntimeDigNeonCooldown::new(config.values.neon_cooldown_seconds),
-        );
-        neon.set_enabled(config.values.neon_degen_enabled);
-        neon.set_dig_llm_enabled(config.values.dig_llm_enabled);
-        neon.set_dig_chance(config.values.neon_dig_chance);
         let flavor_data = Arc::new(SqliteDigFlavorDataAdapter::new(&path));
         let ai_available = ai_service.is_some();
         let flavor_ai: Arc<dyn DigFlavorAiPort> = ai_service.map_or_else(
@@ -548,13 +509,10 @@ impl DigRegistrationProvider {
                     ),
                     vanity_tax,
                     low_priority_tax_rate: config.values.low_priority_profit_tax_rate,
-                    bankruptcy_policy: BankruptcyPolicy {
-                        fresh_start_balance: config.values.bankruptcy_fresh_start_balance,
-                        cooldown_seconds: config.values.bankruptcy_cooldown_seconds,
-                        penalty_games: config.values.bankruptcy_penalty_games,
-                        penalty_rate_per_game: config.values.bankruptcy_penalty_rate_per_game,
+                    bankruptcy_policy: BankruptcyPenaltyPolicy {
+                        rate_per_game: config.values.bankruptcy_penalty_rate_per_game,
                     },
-                    neon: Mutex::new(neon),
+                    neon,
                     boss_entropy: RuntimeBossEntropy::default(),
                     view_nonce: format!("{:016x}", fastrand::u64(..)),
                     abandon_views: Mutex::new(BTreeMap::new()),
@@ -565,7 +523,7 @@ impl DigRegistrationProvider {
                     route_views: Mutex::new(BTreeMap::new()),
                     rate_limits: Mutex::new(BTreeMap::new()),
                     force_events: Mutex::new(BTreeSet::new()),
-                    bonus_dispatcher: Mutex::new(None),
+                    bonus_dispatcher,
                     lifecycle_events: Mutex::new(None),
                     previous_heartbeat_at: Mutex::new(None),
                     pending_recovery: Mutex::new(PendingRecoveryState::default()),
@@ -595,13 +553,13 @@ impl DigRegistrationProvider {
         })
     }
 
-    /// Attach the composition-layer dispatcher for wheel/package/trivia
-    /// bonus sessions. Keeping this setter separate lets the provider be
-    /// admitted before the gateway has assembled those shared adapters.
-    pub fn set_bonus_dispatcher(&self, dispatcher: Arc<dyn DigBonusDispatchPort>) {
-        if let Ok(mut slot) = self.handler.state.bonus_dispatcher.lock() {
-            *slot = Some(dispatcher);
-        }
+    #[cfg(all(test, feature = "runtime-test-dig"))]
+    fn with_bonus_dispatcher(mut self, dispatcher: Arc<dyn DigBonusDispatchPort>) -> Self {
+        let handler = Arc::get_mut(&mut self.handler).expect("new Dig provider owns its handler");
+        Arc::get_mut(&mut handler.state)
+            .expect("new Dig provider owns its runtime state")
+            .bonus_dispatcher = Some(dispatcher);
+        self
     }
 
     /// Route the background outbox drain's completion report into the
@@ -1219,7 +1177,7 @@ struct DigRuntimeState {
     /// Always present for the fail-closed production constructor. Test-only
     /// constructors keep an explicit no-tax path so policy fixtures remain
     /// independent from gateway membership refresh state.
-    vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+    vanity_tax: Option<Arc<VanityTaxService>>,
     /// Rate applied to Dig JC profit for players in active low priority. The
     /// roster itself is persisted, so no gateway state is cached here.
     low_priority_tax_rate: f64,
@@ -1227,10 +1185,10 @@ struct DigRuntimeState {
     /// the blocking thread per guild; an unreadable roster fails closed.
     profit_deductions: ProfitDeductionSource,
     /// Bankruptcy penalty rate and length applied to boss winnings.
-    bankruptcy_policy: BankruptcyPolicy,
-    neon: Mutex<DigNeonService<SeededDigNeonRandom, RuntimeDigNeonCooldown>>,
+    bankruptcy_policy: BankruptcyPenaltyPolicy,
+    neon: Arc<NeonDesk>,
     boss_entropy: RuntimeBossEntropy,
-    bonus_dispatcher: Mutex<Option<Arc<dyn DigBonusDispatchPort>>>,
+    bonus_dispatcher: Option<Arc<dyn DigBonusDispatchPort>>,
     /// Where the background outbox drain reports its completion so health
     /// still sees a storage failure that happened after the gateway was
     /// ready. Absent in tests and tools that never build a runtime.
@@ -1275,8 +1233,10 @@ impl SqliteDigLowPriorityTax {
             rate,
         }
     }
+}
 
-    fn tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
+impl ProfitTax for SqliteDigLowPriorityTax {
+    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
         if gross_profit <= 0 || self.rate <= 0.0 {
             return 0;
         }
@@ -1293,22 +1253,10 @@ impl SqliteDigLowPriorityTax {
     }
 }
 
-impl DigRuntimeLowPriorityTaxPort for SqliteDigLowPriorityTax {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.tax(discord_id, guild_id, gross_profit)
-    }
-}
-
-impl DigBossLowPriorityTaxPort for SqliteDigLowPriorityTax {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.tax(discord_id, guild_id, gross_profit)
-    }
-}
-
 fn configured_dig_runtime(
     path: PathBuf,
     config: DigRuntimeConfig,
-    vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+    vanity_tax: Option<Arc<VanityTaxService>>,
     low_priority_tax_rate: f64,
 ) -> cama_app::dig_runtime::DigRuntimeService {
     let low_priority_tax = Arc::new(SqliteDigLowPriorityTax::new(&path, low_priority_tax_rate));
@@ -1324,9 +1272,9 @@ fn configured_dig_runtime(
 fn configured_boss_runtime(
     path: PathBuf,
     pet_hunger_decay_per_day: i64,
-    vanity_tax: Option<Arc<PersistentVanityTaxService>>,
+    vanity_tax: Option<Arc<VanityTaxService>>,
     low_priority_tax_rate: f64,
-    bankruptcy_policy: BankruptcyPolicy,
+    bankruptcy_policy: BankruptcyPenaltyPolicy,
 ) -> DigBossRuntimeService {
     let low_priority_tax = Arc::new(SqliteDigLowPriorityTax::new(&path, low_priority_tax_rate));
     let service = DigBossRuntimeService::sqlite(
@@ -1454,35 +1402,6 @@ enum DigPaidViewAdmission {
     WrongOwner,
     Expired,
     AlreadyClaimed,
-}
-
-#[derive(Clone, Debug)]
-struct RuntimeDigNeonCooldown {
-    cooldown_seconds: i64,
-    last_fired: BTreeMap<(u64, u64), i64>,
-}
-
-impl RuntimeDigNeonCooldown {
-    fn new(cooldown_seconds: i64) -> Self {
-        Self {
-            cooldown_seconds: cooldown_seconds.max(0),
-            last_fired: BTreeMap::new(),
-        }
-    }
-}
-
-impl DigNeonCooldownPort for RuntimeDigNeonCooldown {
-    fn is_ready(&self, discord_id: u64, guild_id: Option<u64>) -> bool {
-        let now = unix_now();
-        self.last_fired
-            .get(&(discord_id, guild_id.unwrap_or_default()))
-            .is_none_or(|last| now.saturating_sub(*last) >= self.cooldown_seconds)
-    }
-
-    fn mark_fired(&mut self, discord_id: u64, guild_id: Option<u64>) {
-        self.last_fired
-            .insert((discord_id, guild_id.unwrap_or_default()), unix_now());
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2584,7 +2503,7 @@ impl DigInteractionHandler {
             }
         };
         if boss_resume_is_resolved(&result) {
-            self.reconcile_resolved_boss(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         let action_id = result.action_id;
         let neon_victory = boss_resume_neon_victory(&result);
@@ -2778,13 +2697,15 @@ impl DigInteractionHandler {
                     .discord
                     .dig_send_public(target, announcement)
                     .await;
-                if let Ok(Some(neon)) = self.prestige_neon_response(user_id, guild_id).await {
-                    let _ = self
-                        .state
-                        .discord
-                        .dig_send_temporary(target, neon, Duration::from_secs(60))
-                        .await;
-                }
+                self.state
+                    .neon
+                    .fire(
+                        u64::try_from(target).ok(),
+                        guild_id,
+                        Some(user_id),
+                        move |neon| neon.on_dig_prestige(user_id, guild_id),
+                    )
+                    .await;
             }
             return Ok(());
         }
@@ -2965,7 +2886,7 @@ impl DigInteractionHandler {
                     .await
                     .map_err(|error| error.to_string());
             }
-            self.reconcile_dig_reminder(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
             let delivery = match result.delivery.as_ref() {
                 Some(delivery) => Some(self.prepare_delivery(delivery).await?),
                 None => None,
@@ -3628,7 +3549,7 @@ impl DigInteractionHandler {
                 };
                 let resolved = boss_start_is_resolved(&result);
                 if resolved {
-                    self.reconcile_resolved_boss(user_id, guild_id, now).await;
+                    self.rearm_dig_reminder(user_id, guild_id).await;
                 }
                 let action_id = result.action_id;
                 let neon_victory = boss_start_neon_victory(&result);
@@ -3710,7 +3631,7 @@ impl DigInteractionHandler {
                 }
             };
             if boss_resume_is_resolved(&result) {
-                self.reconcile_resolved_boss(user_id, guild_id, now).await;
+                self.rearm_dig_reminder(user_id, guild_id).await;
             }
             let action_id = result.action_id;
             let neon_victory = boss_resume_neon_victory(&result);
@@ -3955,7 +3876,7 @@ impl DigInteractionHandler {
         };
         let resolved = boss_start_is_resolved(&result);
         if resolved {
-            self.reconcile_resolved_boss(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         let action_id = result.action_id;
         let neon_victory = boss_start_neon_victory(&result);
@@ -4179,7 +4100,7 @@ impl DigInteractionHandler {
             return Ok(());
         }
         if result.success {
-            self.reconcile_dig_reminder(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         if result.paid_dig_available {
             let token = self.create_paid_view(user_id, guild_id, now)?;
@@ -4600,13 +4521,9 @@ impl DigInteractionHandler {
         .await
     }
 
-    async fn reconcile_resolved_boss(&self, user_id: i64, guild_id: i64, now: i64) {
-        self.reconcile_dig_reminder(user_id, guild_id, now).await;
-    }
-
-    async fn reconcile_dig_reminder(&self, user_id: i64, guild_id: i64, now: i64) {
+    async fn rearm_dig_reminder(&self, user_id: i64, guild_id: i64) {
         if let Some(hooks) = &self.state.reminder_hooks
-            && let Err(error) = hooks.reconcile_dig(user_id, guild_id, Some(now)).await
+            && let Err(error) = hooks.rearm(user_id, guild_id, ReminderKind::Dig).await
         {
             warn!(
                 %error,
@@ -4742,7 +4659,7 @@ impl DigInteractionHandler {
             return Ok(());
         };
         if boss_resume_is_resolved(&result) {
-            self.reconcile_resolved_boss(user_id, guild_id, now).await;
+            self.rearm_dig_reminder(user_id, guild_id).await;
         }
         let boss_defeated = boss_resume_neon_victory(&result).is_some();
         let next_phase = boss_resume_has_next_phase(&result);
@@ -5252,27 +5169,6 @@ impl DigInteractionHandler {
         Ok(current)
     }
 
-    async fn prestige_neon_response(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<InteractionResponse>, String> {
-        let user_id =
-            u64::try_from(user_id).map_err(|_| "Dig prestige user id is negative".to_owned())?;
-        let guild_id =
-            u64::try_from(guild_id).map_err(|_| "Dig prestige guild id is negative".to_owned())?;
-        let state = Arc::clone(&self.state);
-        blocking(move || {
-            let result = state
-                .neon
-                .lock()
-                .map_err(|_| "Dig Neon lock poisoned".to_owned())?
-                .on_dig_prestige(user_id, Some(guild_id));
-            Ok(result.map(dig_neon_response))
-        })
-        .await
-    }
-
     async fn run_dig(
         &self,
         user_id: i64,
@@ -5368,17 +5264,27 @@ impl DigInteractionHandler {
             return;
         }
         let action_id = outcome.action_id.expect("checked action id");
+        let depth_after = outcome.depth_after;
+        let layer_name = layer_at(depth_after).name;
 
         if let Some(block_loss) = catastrophic_cave_in_block_loss(outcome) {
-            self.post_catastrophic_flame(action_id, user_id, guild_id, outcome, channel_id)
+            self.post_catastrophic_flame(action_id, user_id, guild_id, depth_after, channel_id)
                 .await;
             self.post_dig_neon(
                 action_id,
-                user_id,
-                guild_id,
-                outcome,
+                "neon",
+                depth_after,
+                (user_id, guild_id),
                 channel_id,
-                DigNeonPost::Cave { block_loss },
+                move |neon| {
+                    neon.on_dig_cave_in(
+                        user_id,
+                        guild_id,
+                        depth_after.saturating_add(block_loss),
+                        depth_after,
+                        layer_name,
+                    )
+                },
             )
             .await;
         } else if let Some(artifact_id) = outcome.artifact_id.as_deref()
@@ -5386,11 +5292,21 @@ impl DigInteractionHandler {
         {
             self.post_dig_neon(
                 action_id,
-                user_id,
-                guild_id,
-                outcome,
+                "neon",
+                depth_after,
+                (user_id, guild_id),
                 channel_id,
-                DigNeonPost::Relic { name, rarity },
+                move |neon| {
+                    neon.on_dig_relic_found(
+                        user_id,
+                        guild_id,
+                        RelicFound {
+                            relic_name: &name,
+                            rarity: &rarity,
+                            layer_name,
+                        },
+                    )
+                },
             )
             .await;
         }
@@ -5401,22 +5317,19 @@ impl DigInteractionHandler {
         action_id: i64,
         user_id: i64,
         guild_id: i64,
-        outcome: &cama_app::dig_runtime::DigRuntimeOutcome,
+        depth_after: i64,
         channel_id: i64,
     ) {
-        let event_type = format!("dig:{action_id}:catastrophic_flame");
-        let path = self.state.database_path.clone();
-        let depth_after = outcome.depth_after;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, depth_after, unix_now())
-                .map_err(|error| error.to_string())
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig catastrophic flame claim failed");
-            }
+        if !self
+            .claim_once(
+                action_id,
+                "catastrophic_flame",
+                depth_after,
+                user_id,
+                guild_id,
+            )
+            .await
+        {
             return;
         }
         let response =
@@ -5436,88 +5349,49 @@ impl DigInteractionHandler {
         }
     }
 
+    /// Claim one of an action's side effects for good, before it happens, so a
+    /// retry or a restart never repeats it. `layer` is stored with the claim.
+    async fn claim_once(
+        &self,
+        action_id: i64,
+        effect: &str,
+        layer: i64,
+        user_id: i64,
+        guild_id: i64,
+    ) -> bool {
+        let event = format!("dig:{action_id}:{effect}");
+        match self.state.neon.claim(user_id, guild_id, event, layer).await {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                warn!(action_id, effect, %error, "Dig side effect claim failed");
+                false
+            }
+        }
+    }
+
+    /// Roll for a Neon line about an action, at most once per action.
     async fn post_dig_neon(
         &self,
         action_id: i64,
-        user_id: i64,
-        guild_id: i64,
-        outcome: &cama_app::dig_runtime::DigRuntimeOutcome,
+        effect: &str,
+        layer: i64,
+        (user_id, guild_id): (i64, i64),
         channel_id: i64,
-        post: DigNeonPost,
+        hook: impl FnOnce(&mut NeonDegenService) -> Option<NeonResult> + Send + 'static,
     ) {
-        let Ok(discord_id) = u64::try_from(user_id) else {
-            return;
-        };
-        let Ok(guild_id_u64) = u64::try_from(guild_id) else {
-            return;
-        };
-        let event_type = format!("dig:{action_id}:neon");
-        let path = self.state.database_path.clone();
-        let depth_after = outcome.depth_after;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, depth_after, unix_now())
-                .map_err(|error| error.to_string())
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig Neon claim failed");
-            }
-            return;
-        }
-
-        let layer_name = layer_at(depth_after).name;
-        let neon_result = {
-            let state = Arc::clone(&self.state);
-            blocking(move || {
-                let mut neon = state
-                    .neon
-                    .lock()
-                    .map_err(|_| "Dig Neon lock poisoned".to_owned())?;
-                let result = match post {
-                    DigNeonPost::Cave { block_loss } => neon.on_dig_cave_in(
-                        discord_id,
-                        Some(guild_id_u64),
-                        depth_after.saturating_add(block_loss),
-                        depth_after,
-                        layer_name,
-                    ),
-                    DigNeonPost::Relic { name, rarity } => neon.on_dig_relic_found(
-                        discord_id,
-                        Some(guild_id_u64),
-                        RelicFound {
-                            relic_name: &name,
-                            rarity: &rarity,
-                            layer_name,
-                        },
-                    ),
-                };
-                Ok(result)
-            })
-            .await
-        };
-        let neon_result = match neon_result {
-            Ok(Some(result)) => result,
-            Ok(None) => return,
-            Err(error) => {
-                warn!(action_id, %error, "Dig Neon hook failed");
-                return;
-            }
-        };
-        if let Err(error) = self
-            .state
-            .discord
-            .dig_send_temporary(
-                channel_id,
-                dig_neon_response(neon_result),
-                Duration::from_secs(60),
-            )
+        if self
+            .claim_once(action_id, effect, layer, user_id, guild_id)
             .await
         {
-            warn!(action_id, %error, "Dig Neon delivery failed");
-            // `String` errors may arrive after Discord accepted the message;
-            // retain the claim to make retries at-most-once.
+            self.state
+                .neon
+                .fire(
+                    u64::try_from(channel_id).ok(),
+                    guild_id,
+                    Some(user_id),
+                    hook,
+                )
+                .await;
         }
     }
 
@@ -5529,78 +5403,32 @@ impl DigInteractionHandler {
         channel_id: Option<i64>,
         victory: Option<DigBossNeonVictory>,
     ) {
-        let Some(action_id) = action_id else {
+        let (Some(action_id), Some(channel_id), Some(victory)) = (action_id, channel_id, victory)
+        else {
             return;
         };
-        let Some(channel_id) = channel_id else {
-            return;
-        };
-        let Some(victory) = victory else {
-            return;
-        };
-        let Ok(discord_id) = u64::try_from(user_id) else {
-            return;
-        };
-        let Ok(guild_id_u64) = u64::try_from(guild_id) else {
-            return;
-        };
-        let event_type = format!("dig:{action_id}:boss_neon");
-        let path = self.state.database_path.clone();
-        let boundary = victory.boundary;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, boundary, unix_now())
-                .map_err(|error| error.to_string())
-        })
+        self.post_dig_neon(
+            action_id,
+            "boss_neon",
+            victory.boundary,
+            (user_id, guild_id),
+            channel_id,
+            move |neon| {
+                neon.on_dig_boss_victory(
+                    user_id,
+                    guild_id,
+                    BossVictory {
+                        boss_name: &victory.boss_name,
+                        boundary: victory.boundary,
+                        layer_name: layer_at(victory.boundary).name,
+                        jc_delta: victory.jc_delta,
+                        gear_drop: victory.gear_drop,
+                        trophy_relic_drop: victory.trophy_relic_drop,
+                    },
+                )
+            },
+        )
         .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig boss Neon claim failed");
-            }
-            return;
-        }
-
-        let state = Arc::clone(&self.state);
-        let neon_result = blocking(move || {
-            let mut neon = state
-                .neon
-                .lock()
-                .map_err(|_| "Dig Neon lock poisoned".to_owned())?;
-            let result = neon.on_dig_boss_victory(
-                discord_id,
-                Some(guild_id_u64),
-                BossVictory {
-                    boss_name: &victory.boss_name,
-                    boundary: victory.boundary,
-                    layer_name: &victory.layer_name,
-                    jc_delta: victory.jc_delta,
-                    gear_drop: victory.gear_drop,
-                    trophy_relic_drop: victory.trophy_relic_drop,
-                },
-            );
-            Ok(result)
-        })
-        .await;
-        let neon_result = match neon_result {
-            Ok(Some(result)) => result,
-            Ok(None) => return,
-            Err(error) => {
-                warn!(action_id, %error, "Dig boss Neon hook failed");
-                return;
-            }
-        };
-        if let Err(error) = self
-            .state
-            .discord
-            .dig_send_temporary(
-                channel_id,
-                dig_neon_response(neon_result),
-                Duration::from_secs(60),
-            )
-            .await
-        {
-            warn!(action_id, %error, "Dig boss Neon delivery failed");
-        }
     }
 
     async fn add_result_reactions(
@@ -5650,13 +5478,7 @@ impl DigInteractionHandler {
         let Some(action_id) = outcome.action_id else {
             return;
         };
-        let dispatcher = self
-            .state
-            .bonus_dispatcher
-            .lock()
-            .ok()
-            .and_then(|dispatcher| dispatcher.clone());
-        let Some(dispatcher) = dispatcher else {
+        let Some(dispatcher) = &self.state.bonus_dispatcher else {
             return;
         };
         let Some(bonus) =
@@ -5664,19 +5486,16 @@ impl DigInteractionHandler {
         else {
             return;
         };
-        let event_type = format!("dig:{action_id}:bonus:{}", bonus.as_str());
-        let path = self.state.database_path.clone();
-        let depth_after = outcome.depth_after;
-        let claimed = blocking(move || {
-            NeonEventRepository::new(path)
-                .claim_one_time_event(user_id, guild_id, &event_type, depth_after, unix_now())
-                .map_err(|error| error.to_string())
-        })
-        .await;
-        if !matches!(claimed, Ok(true)) {
-            if let Err(error) = claimed {
-                warn!(action_id, %error, "Dig bonus claim failed");
-            }
+        if !self
+            .claim_once(
+                action_id,
+                &format!("bonus:{}", bonus.as_str()),
+                outcome.depth_after,
+                user_id,
+                guild_id,
+            )
+            .await
+        {
             return;
         }
 
@@ -8004,38 +7823,18 @@ fn dig_options() -> Vec<CommandOptionSpec> {
                 "autobuy",
                 "Auto-buy Torch, Hard Hat, and/or Grappling Hook for each dig",
                 vec![
-                    CommandOptionSpec {
-                        name: "item".to_owned(),
-                        description: "Which auto-buy setting to update".to_owned(),
-                        kind: CommandOptionKind::String,
-                        required: true,
-                        options: Vec::new(),
-                        choices: vec![
-                            CommandOptionChoice::String {
-                                name: "Torch".to_owned(),
-                                value: "torch".to_owned(),
-                            },
-                            CommandOptionChoice::String {
-                                name: "Hard Hat".to_owned(),
-                                value: "hard_hat".to_owned(),
-                            },
-                            CommandOptionChoice::String {
-                                name: "Grappling Hook".to_owned(),
-                                value: "grappling_hook".to_owned(),
-                            },
-                            CommandOptionChoice::String {
-                                name: "All Three".to_owned(),
-                                value: "all".to_owned(),
-                            },
-                        ],
-                        min_integer: None,
-                        max_integer: None,
-                        min_number: None,
-                        max_number: None,
-                        min_length: None,
-                        max_length: None,
-                        autocomplete: false,
-                    },
+                    CommandOptionSpec::new(
+                        "item",
+                        "Which auto-buy setting to update",
+                        CommandOptionKind::String,
+                    )
+                    .required(true)
+                    .string_choices([
+                        ("Torch", "torch"),
+                        ("Hard Hat", "hard_hat"),
+                        ("Grappling Hook", "grappling_hook"),
+                        ("All Three", "all"),
+                    ]),
                     CommandOptionSpec::new(
                         "enabled",
                         "Whether to auto-buy this item on each real dig",
@@ -8058,10 +7857,6 @@ type DigRuntimeResult = cama_app::dig_runtime::DigRuntimeOutcome;
 struct RuntimeRelicEntropy;
 
 impl cama_app::dig_relic_recycling::RelicEntropy for RuntimeRelicEntropy {
-    fn unit(&mut self) -> f64 {
-        fastrand::f64()
-    }
-
     fn choose_index(&mut self, length: usize) -> usize {
         if length == 0 {
             0
@@ -8210,78 +8005,55 @@ fn boss_start_is_resolved(result: &DigBossCallResult<DigBossStartOutcome>) -> bo
     !matches!(&result.outcome, DigBossStartOutcome::Paused(_))
 }
 
+/// The Neon line's view of a boss fight that ended in a victory, or `None`
+/// while the fight goes on or was lost.
 fn boss_start_neon_victory(
     result: &DigBossCallResult<DigBossStartOutcome>,
 ) -> Option<DigBossNeonVictory> {
-    result.action_id?;
     match &result.outcome {
         DigBossStartOutcome::Paused(_) => None,
-        DigBossStartOutcome::RegularResolved(resolved)
-            if resolved.won && resolved.phase_transition.is_none() =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: cama_app::dig_bosses::boss_by_id(&resolved.boss_id)
-                    .map_or_else(|| resolved.boss_id.clone(), |boss| boss.name.to_owned()),
-                boundary: i64::from(resolved.boundary),
-                layer_name: layer_at(i64::from(resolved.boundary)).name.to_owned(),
-                // `jc_delta` is the committed net payout after economy,
-                // bankruptcy, and vanity sinks—the Rust counterpart to
-                // Python's resolved `payout` field.
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                // `prestige_relic_drop` is a separate Pinnacle/relic reward,
-                // not the Python trophy-relic boost signal.
-                trophy_relic_drop: result.trophy_relic_drop.is_some(),
-            })
-        }
-        DigBossStartOutcome::PinnacleResolved(resolved)
-            if resolved.won && resolved.phase == 3 && resolved.next_phase == 0 =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: resolved.boss_name.clone(),
-                boundary: i64::from(PINNACLE_DEPTH),
-                layer_name: layer_at(i64::from(PINNACLE_DEPTH)).name.to_owned(),
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                trophy_relic_drop: false,
-            })
-        }
-        DigBossStartOutcome::RegularResolved(_) | DigBossStartOutcome::PinnacleResolved(_) => None,
+        DigBossStartOutcome::RegularResolved(resolved) => regular_boss_victory(result, resolved),
+        DigBossStartOutcome::PinnacleResolved(resolved) => pinnacle_victory(result, resolved),
     }
 }
 
+/// [`boss_start_neon_victory`] for a fight that was paused and resumed.
 fn boss_resume_neon_victory(
     result: &DigBossCallResult<DigBossResolvedOutcome>,
 ) -> Option<DigBossNeonVictory> {
-    result.action_id?;
     match &result.outcome {
-        DigBossResolvedOutcome::Regular(resolved)
-            if resolved.won && resolved.phase_transition.is_none() =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: cama_app::dig_bosses::boss_by_id(&resolved.boss_id)
-                    .map_or_else(|| resolved.boss_id.clone(), |boss| boss.name.to_owned()),
-                boundary: i64::from(resolved.boundary),
-                layer_name: layer_at(i64::from(resolved.boundary)).name.to_owned(),
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                trophy_relic_drop: result.trophy_relic_drop.is_some(),
-            })
-        }
-        DigBossResolvedOutcome::Pinnacle(resolved)
-            if resolved.won && resolved.phase == 3 && resolved.next_phase == 0 =>
-        {
-            Some(DigBossNeonVictory {
-                boss_name: resolved.boss_name.clone(),
-                boundary: i64::from(PINNACLE_DEPTH),
-                layer_name: layer_at(i64::from(PINNACLE_DEPTH)).name.to_owned(),
-                jc_delta: resolved.jc_delta,
-                gear_drop: result.gear_drop.is_some(),
-                trophy_relic_drop: false,
-            })
-        }
-        DigBossResolvedOutcome::Regular(_) | DigBossResolvedOutcome::Pinnacle(_) => None,
+        DigBossResolvedOutcome::Regular(resolved) => regular_boss_victory(result, resolved),
+        DigBossResolvedOutcome::Pinnacle(resolved) => pinnacle_victory(result, resolved),
     }
+}
+
+fn regular_boss_victory<T>(
+    result: &DigBossCallResult<T>,
+    resolved: &ResolvedFight,
+) -> Option<DigBossNeonVictory> {
+    result.action_id?;
+    (resolved.won && resolved.phase_transition.is_none()).then(|| DigBossNeonVictory {
+        boss_name: cama_app::dig_bosses::boss_by_id(&resolved.boss_id)
+            .map_or_else(|| resolved.boss_id.clone(), |boss| boss.name.to_owned()),
+        boundary: i64::from(resolved.boundary),
+        jc_delta: resolved.jc_delta,
+        gear_drop: result.gear_drop.is_some(),
+        trophy_relic_drop: result.trophy_relic_drop.is_some(),
+    })
+}
+
+fn pinnacle_victory<T>(
+    result: &DigBossCallResult<T>,
+    resolved: &DigPinnacleResolved,
+) -> Option<DigBossNeonVictory> {
+    result.action_id?;
+    (resolved.won && resolved.phase == 3 && resolved.next_phase == 0).then(|| DigBossNeonVictory {
+        boss_name: resolved.boss_name.clone(),
+        boundary: i64::from(PINNACLE_DEPTH),
+        jc_delta: resolved.jc_delta,
+        gear_drop: result.gear_drop.is_some(),
+        trophy_relic_drop: false,
+    })
 }
 
 fn boss_resume_has_next_phase(result: &DigBossCallResult<DigBossResolvedOutcome>) -> bool {
@@ -8521,19 +8293,6 @@ fn sabotage_result_response(
             .description(description)
             .color(color),
     )
-}
-
-fn dig_neon_response(result: cama_app::neon_degen::NeonResult) -> InteractionResponse {
-    let mut response =
-        InteractionResponse::message(result.text_block.or(result.footer_text).unwrap_or_default())
-            .without_mentions();
-    if let Some(gif) = result.gif_file {
-        response = response.attachment(InteractionAttachment::bytes(
-            "jopat_terminal.gif",
-            gif.bytes,
-        ));
-    }
-    response
 }
 
 fn cave_in_detail(outcome: &cama_app::dig_runtime::DigRuntimeOutcome) -> Option<serde_json::Value> {
@@ -10059,13 +9818,6 @@ fn python_dig_result_embed(
         }
         embed = embed.field("Progress", progress, false);
     }
-    if result.relic_trim_notice {
-        embed = embed.field(
-            "Relic slots capped",
-            "Relics are now capped at **6**. Your extra relics were unequipped and are safe in your inventory — re-pick with `/dig gear`.",
-            false,
-        );
-    }
     if result.cave_in {
         let detail = result
             .cave_in_detail
@@ -10791,11 +10543,7 @@ fn boss_encounter_response_with_roll(
     let art = if info.is_pinnacle {
         media.pinnacle_phase_art(&info.boss_id, info.phase, layer_name, presentation.secret)
     } else {
-        media.boss_art(
-            BossIdentity::Id(&info.boss_id),
-            BossScene::Encounter,
-            layer_name,
-        )
+        media.boss_art(&info.boss_id, BossScene::Encounter, layer_name)
     };
     let mut embed = InteractionEmbed::titled(format!("Boss Encountered: {}!", presentation.name))
         .description(presentation.dialogue)
@@ -10985,7 +10733,7 @@ fn regular_boss_result_response(
     );
     let layer_name = layer_at(i64::from(result.boundary)).name;
     let art = media.boss_art(
-        BossIdentity::Id(&result.boss_id),
+        &result.boss_id,
         if result.won {
             BossScene::Victory
         } else {
@@ -11740,14 +11488,6 @@ fn event_history_matches(
                 .iter()
                 .map(|embed| embed.description.clone())
                 .collect::<Vec<_>>()
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
 }
 
 #[cfg(all(test, feature = "runtime-test-dig"))]

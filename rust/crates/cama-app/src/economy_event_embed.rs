@@ -1,9 +1,9 @@
 //! Public Discord embed for an activated economy event, shared by the
 //! economy-events worker announcement path.
 
+use cama_db::economy_event_repository::EventEffects;
 use cama_domain::formatting::format_grouped;
 
-use crate::economy_event_service::EconomyEventEffects;
 use crate::tax_commands::public_event_footer;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -13,7 +13,7 @@ pub struct EconomyEvent {
     pub direction: String,
     pub announcement: Option<String>,
     pub ends_at: Option<i64>,
-    pub effects: EconomyEventEffects,
+    pub effects: EventEffects,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -54,7 +54,7 @@ fn relative_effect(multiplier: f64, lower: &str, higher: &str) -> Option<String>
     ))
 }
 
-fn event_effect_lines(effects: &EconomyEventEffects) -> Vec<String> {
+fn event_effect_lines(effects: &EventEffects) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(effect) = relative_effect(effects.reward_multiplier, "lower", "higher") {
         lines.push(format!("🎁 Generated rewards are {effect}."));
@@ -103,7 +103,7 @@ fn event_effect_lines(effects: &EconomyEventEffects) -> Vec<String> {
     lines
 }
 
-fn immediate_effect_text(effects: &EconomyEventEffects) -> String {
+fn immediate_effect_text(effects: &EventEffects) -> String {
     let mut actions = Vec::new();
     if effects.reserve_burn_jc != 0 {
         actions.push(format!(
@@ -196,17 +196,17 @@ mod tests {
             direction: "deflationary".to_owned(),
             announcement: Some("A tidal shock tears through the Jopacoin economy.".to_owned()),
             ends_at: Some(1_752_943_600),
-            effects: EconomyEventEffects {
+            effects: EventEffects {
                 reward_multiplier: 0.76,
                 reserve_burn_jc: 300,
-                ..EconomyEventEffects::default()
+                ..EventEffects::default()
             },
         }
     }
 
     #[test]
     fn collections_and_historical_burns_show_the_actual_destination() {
-        let effects = EconomyEventEffects {
+        let effects = EventEffects {
             wallet_collection_jc: 14,
             ..Default::default()
         };
@@ -214,7 +214,7 @@ mod tests {
             immediate_effect_text(&effects)
                 .contains("14 JC** collected from positive wallets for the Jopa Reserve")
         );
-        let historical = EconomyEventEffects {
+        let historical = EventEffects {
             wallet_burn_jc: 14,
             ..Default::default()
         };

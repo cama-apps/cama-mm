@@ -101,15 +101,6 @@ impl Default for FastrandTunnelNameEntropy {
     }
 }
 
-impl FastrandTunnelNameEntropy {
-    #[must_use]
-    pub fn seeded(seed: u64) -> Self {
-        Self {
-            rng: fastrand::Rng::with_seed(seed),
-        }
-    }
-}
-
 impl TunnelNameEntropy for FastrandTunnelNameEntropy {
     fn unit_f64(&mut self) -> f64 {
         self.rng.f64()

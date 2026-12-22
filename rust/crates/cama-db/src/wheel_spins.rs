@@ -108,24 +108,6 @@ pub struct NewWheelSpin {
     pub outcome_metadata: Option<JsonValue>,
 }
 
-impl NewWheelSpin {
-    #[must_use]
-    pub fn legacy(discord_id: i64, guild_id: Option<i64>, result: i64, spin_time: i64) -> Self {
-        Self {
-            discord_id,
-            guild_id,
-            result,
-            spin_time,
-            is_bankrupt: false,
-            is_golden: false,
-            outcome_code: None,
-            is_bonus: false,
-            event_id: None,
-            outcome_metadata: None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WheelSpinRecord {
     pub spin_id: i64,
@@ -145,12 +127,6 @@ pub struct WheelSpinRecord {
 pub enum WheelSpinRepositoryError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
-}
-
-pub trait WheelSpinPort {
-    type Error;
-
-    fn log_wheel_spin(&self, spin: NewWheelSpin) -> Result<i64, Self::Error>;
 }
 
 #[derive(Clone, Debug)]
@@ -193,37 +169,6 @@ impl WheelSpinRepository {
         Ok(connection.last_insert_rowid())
     }
 
-    pub fn get_wheel_spin(
-        &self,
-        spin_id: i64,
-    ) -> Result<Option<WheelSpinRecord>, WheelSpinRepositoryError> {
-        let connection = open_runtime_connection(&self.path)?;
-        let mut statement = connection.prepare(
-            "SELECT spin_id, guild_id, discord_id, result, spin_time,
-                    COALESCE(is_bankrupt, 0), COALESCE(is_golden, 0),
-                    outcome_code, COALESCE(is_bonus, 0), event_id, outcome_metadata
-               FROM wheel_spins
-              WHERE spin_id = ?1",
-        )?;
-        let mut rows = statement.query([spin_id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        Ok(Some(WheelSpinRecord {
-            spin_id: row.get(0)?,
-            guild_id: row.get(1)?,
-            discord_id: row.get(2)?,
-            result: row.get(3)?,
-            spin_time: row.get(4)?,
-            is_bankrupt: row.get::<_, i64>(5)? != 0,
-            is_golden: row.get::<_, i64>(6)? != 0,
-            outcome_code: row.get(7)?,
-            is_bonus: row.get::<_, i64>(8)? != 0,
-            event_id: row.get(9)?,
-            outcome_metadata: row.get(10)?,
-        }))
-    }
-
     /// Return the most recent ordinary, non-bonus spin for Chain Reaction.
     pub fn get_last_normal_wheel_spin(
         &self,
@@ -260,39 +205,45 @@ impl WheelSpinRepository {
     }
 }
 
-impl WheelSpinPort for WheelSpinRepository {
-    type Error = WheelSpinRepositoryError;
-
-    fn log_wheel_spin(&self, spin: NewWheelSpin) -> Result<i64, Self::Error> {
-        WheelSpinRepository::log_wheel_spin(self, &spin)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct WheelSpinService<P> {
-    port: P,
-}
-
-impl<P> WheelSpinService<P> {
-    pub fn new(port: P) -> Self {
-        Self { port }
-    }
-}
-
-impl<P: WheelSpinPort> WheelSpinService<P> {
-    pub fn log_wheel_spin(&self, spin: NewWheelSpin) -> Result<i64, P::Error> {
-        self.port.log_wheel_spin(spin)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use rusqlite::Connection;
     use tempfile::NamedTempFile;
 
     use super::*;
+
+    impl WheelSpinRepository {
+        fn get_wheel_spin(
+            &self,
+            spin_id: i64,
+        ) -> Result<Option<WheelSpinRecord>, WheelSpinRepositoryError> {
+            let connection = open_runtime_connection(&self.path)?;
+            let mut statement = connection.prepare(
+                "SELECT spin_id, guild_id, discord_id, result, spin_time,
+                        COALESCE(is_bankrupt, 0), COALESCE(is_golden, 0),
+                        outcome_code, COALESCE(is_bonus, 0), event_id, outcome_metadata
+                   FROM wheel_spins
+                  WHERE spin_id = ?1",
+            )?;
+            let mut rows = statement.query([spin_id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            Ok(Some(WheelSpinRecord {
+                spin_id: row.get(0)?,
+                guild_id: row.get(1)?,
+                discord_id: row.get(2)?,
+                result: row.get(3)?,
+                spin_time: row.get(4)?,
+                is_bankrupt: row.get::<_, i64>(5)? != 0,
+                is_golden: row.get::<_, i64>(6)? != 0,
+                outcome_code: row.get(7)?,
+                is_bonus: row.get::<_, i64>(8)? != 0,
+                event_id: row.get(9)?,
+                outcome_metadata: row.get(10)?,
+            }))
+        }
+    }
 
     fn fixture() -> NamedTempFile {
         let file = NamedTempFile::new().unwrap();
@@ -319,30 +270,6 @@ mod tests {
     }
 
     #[test]
-    fn test_log_wheel_spin_old_call_remains_compatible() {
-        let file = fixture();
-        let repository = WheelSpinRepository::new(file.path());
-        let spin_id = repository
-            .log_wheel_spin(&NewWheelSpin::legacy(
-                9_101,
-                Some(987_654_321),
-                25,
-                1_700_000_000,
-            ))
-            .unwrap();
-        let row = repository
-            .get_wheel_spin(spin_id)
-            .unwrap()
-            .expect("wheel spin");
-
-        assert_eq!(row.result, 25);
-        assert_eq!(row.outcome_code, None);
-        assert!(!row.is_bonus);
-        assert_eq!(row.event_id, None);
-        assert_eq!(row.outcome_metadata, None);
-    }
-
-    #[test]
     fn test_log_wheel_spin_stores_deterministic_metadata() {
         let file = fixture();
         let repository = WheelSpinRepository::new(file.path());
@@ -359,8 +286,8 @@ mod tests {
                 guild_id: Some(987_654_321),
                 result: 0,
                 spin_time: 1_700_000_001,
-                is_bankrupt: false,
-                is_golden: false,
+                is_bankrupt: true,
+                is_golden: true,
                 outcome_code: Some("LIGHTNING_BOLT".to_owned()),
                 is_bonus: true,
                 event_id: Some("discord-interaction-42".to_owned()),
@@ -373,51 +300,14 @@ mod tests {
             .expect("wheel spin");
 
         assert_eq!(row.outcome_code.as_deref(), Some("LIGHTNING_BOLT"));
+        assert!(row.is_bankrupt);
+        assert!(row.is_golden);
         assert!(row.is_bonus);
         assert_eq!(row.event_id.as_deref(), Some("discord-interaction-42"));
         assert_eq!(
             row.outcome_metadata.as_deref(),
             Some(r#"{"a":{"b":true},"z":2}"#)
         );
-    }
-
-    #[derive(Default)]
-    struct RecordingPort {
-        calls: Mutex<Vec<NewWheelSpin>>,
-    }
-
-    impl WheelSpinPort for RecordingPort {
-        type Error = std::convert::Infallible;
-
-        fn log_wheel_spin(&self, spin: NewWheelSpin) -> Result<i64, Self::Error> {
-            self.calls.lock().unwrap().push(spin);
-            Ok(17)
-        }
-    }
-
-    #[test]
-    fn test_player_service_forwards_exact_wheel_fields() {
-        let port = RecordingPort::default();
-        let metadata = JsonValue::Object(BTreeMap::from([
-            ("lightning_count".to_owned(), JsonValue::Integer(2)),
-            ("lightning_total".to_owned(), JsonValue::Integer(40)),
-        ]));
-        let expected = NewWheelSpin {
-            discord_id: 9_103,
-            guild_id: Some(987_654_321),
-            result: 0,
-            spin_time: 1_700_000_002,
-            is_bankrupt: true,
-            is_golden: false,
-            outcome_code: Some("LIGHTNING_BOLT".to_owned()),
-            is_bonus: true,
-            event_id: Some("event-17".to_owned()),
-            outcome_metadata: Some(metadata),
-        };
-        let service = WheelSpinService::new(port);
-
-        assert_eq!(service.log_wheel_spin(expected.clone()).unwrap(), 17);
-        assert_eq!(*service.port.calls.lock().unwrap(), [expected]);
     }
 
     #[test]

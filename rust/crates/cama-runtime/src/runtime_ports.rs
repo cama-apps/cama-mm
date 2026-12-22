@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cama_app::embeds::LobbyKind;
 use cama_app::match_discovery::DiscoveryResult;
 use cama_app::match_recording::{GamesMilestone, RivalryRecord, WinStreakRecord};
+use cama_db::moderation::SuspensionScope;
+use cama_domain::dota_lobby::LobbyKind;
 
 use crate::registration::{InteractionResponder, InteractionResponse};
 
@@ -107,20 +108,13 @@ pub struct AdminLobbyEjectionResult {
     pub evicted_lobbies: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdminLobbyScope {
-    All,
-    Open,
-    Lowskill,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdminLobbyEjectionRequest {
     pub guild_id: i64,
     pub player_id: i64,
     /// Only explicit moderation suspensions announce the removal in the lobby thread.
     pub announcement_name: Option<String>,
-    pub scope: AdminLobbyScope,
+    pub scope: SuspensionScope,
 }
 
 /// Additive control surface implemented by the production lobby provider.
@@ -205,42 +199,6 @@ pub struct MatchLobbySnapshot {
     pub lobby_message_id: Option<u64>,
     pub origin_channel_id: Option<u64>,
     pub thread_id: Option<u64>,
-}
-
-/// Typed Neon seam for the three Draft events owned by the Python command.
-/// The live composition layer can adapt the existing Neon service without
-/// making this provider depend on Neon implementation details.  Returning
-/// `None` is a normal no-event result; an error is logged and never turns a
-/// durable draft failure-prone.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DraftNeonResult {
-    pub text_block: String,
-    pub attachment: Option<crate::registration::InteractionAttachment>,
-}
-
-#[async_trait]
-pub trait DraftNeonObserver: Send + Sync {
-    async fn on_draft_coinflip(
-        &self,
-        guild_id: i64,
-        winner_id: i64,
-        loser_id: i64,
-    ) -> Result<Option<DraftNeonResult>, String>;
-
-    async fn on_captain_symmetry(
-        &self,
-        guild_id: i64,
-        radiant_captain_id: i64,
-        dire_captain_id: i64,
-        rating_diff: i64,
-    ) -> Result<Option<DraftNeonResult>, String>;
-
-    async fn on_bomb_pot(
-        &self,
-        guild_id: i64,
-        pool_amount: i64,
-        contributor_count: i64,
-    ) -> Result<Option<DraftNeonResult>, String>;
 }
 
 /// Durable facts selected after Match commits its rating history. The

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use cama_app::blame_luke_media::{
-    BLAME_LUKE_FINAL_HOLD_MS, BLAME_LUKE_FRAME_COUNT, BLAME_LUKE_HEIGHT, BLAME_LUKE_WIDTH,
+    BLAME_LUKE_FINAL_HOLD_MS, BLAME_LUKE_HEIGHT, BLAME_LUKE_REASONS, BLAME_LUKE_WIDTH,
 };
 use cama_db::blame_luke::{BLAME_LUKE_COST, BlameLukeOperationIdentity};
 use gif::{ColorOutput, DecodeOptions};
@@ -414,7 +414,7 @@ async fn test_button_charges_clicker_and_posts_public_result_on_migrated_sqlite(
         frames += 1;
         last_duration = u32::from(frame.delay) * 10;
     }
-    assert_eq!(frames, BLAME_LUKE_FRAME_COUNT);
+    assert_eq!(frames, BLAME_LUKE_REASONS.len() + 4);
     assert_eq!(last_duration, BLAME_LUKE_FINAL_HOLD_MS);
 }
 

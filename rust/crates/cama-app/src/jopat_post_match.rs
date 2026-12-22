@@ -21,16 +21,6 @@ pub enum JopatProtocol {
     ChatIngest,
 }
 
-pub const JOPAT_PROTOCOLS: [JopatProtocol; 7] = [
-    JopatProtocol::CombatTelemetry,
-    JopatProtocol::MarketSettlement,
-    JopatProtocol::ClientAscension,
-    JopatProtocol::PerformanceReview,
-    JopatProtocol::PatchDeployment,
-    JopatProtocol::ComplianceIncident,
-    JopatProtocol::ChatIngest,
-];
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NumericFact(String);
 
@@ -48,15 +38,6 @@ impl NumericFact {
             value.to_string()
         };
         Self(rendered)
-    }
-
-    /// Construct an arbitrarily large integer fact, matching Python's
-    /// unbounded integer display without weakening the rest of the context.
-    #[must_use]
-    pub fn arbitrary_integer(value: &str) -> Option<Self> {
-        let digits = value.strip_prefix('-').unwrap_or(value);
-        (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| Self(value.to_owned()))
     }
 
     #[must_use]
@@ -257,18 +238,6 @@ pub struct JopatProtocolSpec {
     pub hype_fallbacks: &'static [FallbackTemplate],
     pub roast_fallbacks: &'static [FallbackTemplate],
     pub neutral_fallbacks: &'static [FallbackTemplate],
-}
-
-impl JopatProtocolSpec {
-    #[must_use]
-    pub fn fallbacks(self) -> Vec<&'static str> {
-        self.hype_fallbacks
-            .iter()
-            .chain(self.roast_fallbacks)
-            .chain(self.neutral_fallbacks)
-            .map(|fallback| fallback.text)
-            .collect()
-    }
 }
 
 const COMBAT_HYPE: &[FallbackTemplate] = &[

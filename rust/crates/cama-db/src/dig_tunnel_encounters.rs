@@ -21,16 +21,6 @@ pub enum EncounterVictimStrategy {
 
 impl EncounterVictimStrategy {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RichestN => "richest_n",
-            Self::ActiveDiggers => "active_diggers",
-            Self::RandomActive => "random_active",
-            Self::DeepestN => "deepest_n",
-        }
-    }
-
-    #[must_use]
     pub const fn uses_random_sample(self) -> bool {
         matches!(self, Self::ActiveDiggers | Self::RandomActive)
     }

@@ -135,11 +135,6 @@ impl SqliteDatabaseInitializer {
         Self { migration_settings }
     }
 
-    #[must_use]
-    pub const fn migration_settings(&self) -> &MigrationSettings {
-        &self.migration_settings
-    }
-
     /// Bring the SQLite schema to the version embedded in this binary and
     /// verify the canonical runtime storage contract before services are built.
     pub async fn initialize(&self, path: &Path) -> Result<DatabaseInitializationReport, String> {

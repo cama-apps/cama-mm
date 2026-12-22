@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+use cama_domain::clock::SharedClock;
 use cama_domain::pet::{Pet, PetStage, PetStatus, SPECIES, get_accessory, get_species};
 use cama_domain::pet_evolution::{PetCalling, PetInstinct, calling_profile, instinct_label};
 
@@ -109,26 +110,8 @@ pub trait FlavorDataPort: Send + Sync {
     ) -> Result<Vec<LedgerEntry>, String>;
 }
 
-pub trait FlavorClock: Send + Sync {
-    fn now(&self) -> i64;
-}
-
 pub trait FlavorRng: Send {
     fn choose_index(&mut self, len: usize) -> usize;
-}
-
-#[derive(Debug, Default)]
-pub struct RoundRobinRng {
-    next: usize,
-}
-
-impl FlavorRng for RoundRobinRng {
-    fn choose_index(&mut self, len: usize) -> usize {
-        assert!(len != 0, "cannot choose from an empty flavor collection");
-        let selected = self.next % len;
-        self.next = self.next.wrapping_add(1);
-        selected
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +232,7 @@ pub struct PetFlavorService {
     ai: Option<Arc<dyn LlmPort>>,
     guild_ai: Option<Arc<dyn GuildAiPort>>,
     data: Option<Arc<dyn FlavorDataPort>>,
-    clock: Arc<dyn FlavorClock>,
+    clock: SharedClock,
     rng: Mutex<Box<dyn FlavorRng>>,
     state: Mutex<ServiceState>,
     provider_slots: ProviderSlots,
@@ -261,7 +244,7 @@ impl PetFlavorService {
         ai: Option<Arc<dyn LlmPort>>,
         guild_ai: Option<Arc<dyn GuildAiPort>>,
         data: Option<Arc<dyn FlavorDataPort>>,
-        clock: Arc<dyn FlavorClock>,
+        clock: SharedClock,
         rng: Box<dyn FlavorRng>,
     ) -> Self {
         Self {
@@ -1073,6 +1056,7 @@ fn parse_instinct(value: &str) -> Option<PetInstinct> {
 
 #[cfg(test)]
 mod tests {
+    use cama_domain::clock::Clock;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::thread;
@@ -1084,6 +1068,19 @@ mod tests {
 
     const T0: i64 = 1_800_000_000;
     const DAY: i64 = 86_400;
+
+    #[derive(Debug, Default)]
+    struct RoundRobinRng {
+        next: usize,
+    }
+
+    impl FlavorRng for RoundRobinRng {
+        fn choose_index(&mut self, len: usize) -> usize {
+            let selected = self.next % len;
+            self.next = self.next.wrapping_add(1);
+            selected
+        }
+    }
 
     #[derive(Debug)]
     struct TestClock {
@@ -1102,7 +1099,7 @@ mod tests {
         }
     }
 
-    impl FlavorClock for TestClock {
+    impl Clock for TestClock {
         fn now(&self) -> i64 {
             self.now.load(Ordering::SeqCst)
         }

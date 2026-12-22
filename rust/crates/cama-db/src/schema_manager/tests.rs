@@ -9,6 +9,15 @@ use super::*;
 use crate::core_repositories::{NewPlayer, PlayerRepository};
 use crate::{audit_database, expected_migrations, open_runtime_connection};
 
+impl MigrationReport {
+    /// Whether the database was already at the current logical migration head.
+    fn was_current(&self) -> bool {
+        self.newly_applied.is_empty()
+            && self.created_tables.is_empty()
+            && self.rebuilt_tables.is_empty()
+    }
+}
+
 fn empty_database() -> NamedTempFile {
     NamedTempFile::new().expect("create disposable database")
 }
@@ -3456,4 +3465,219 @@ fn inflation_target_override_column_supports_fresh_upgrade_and_idempotent_retry(
         [(7, 0.19, Some(0.19)), (8, 0.05, None)]
     );
     assert!(initialize_or_migrate(prior.path()).unwrap().was_current());
+}
+
+fn equipped_ids(connection: &Connection, discord_id: i64) -> Vec<i64> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id FROM dig_artifacts
+              WHERE discord_id=?1 AND guild_id=0 AND equipped=1
+              ORDER BY id",
+        )
+        .expect("prepare equipped relics");
+    statement
+        .query_map([discord_id], |row| row.get(0))
+        .expect("query equipped relics")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect equipped relics")
+}
+
+fn trim_notice(connection: &Connection, discord_id: i64) -> i64 {
+    connection
+        .query_row(
+            "SELECT relic_trim_notice FROM tunnels WHERE discord_id=?1 AND guild_id=0",
+            [discord_id],
+            |row| row.get(0),
+        )
+        .expect("trim notice")
+}
+
+/// Miners above the six-relic cap keep their six newest equipped relics and get
+/// the trim notice; nobody else changes.
+#[test]
+fn relic_cap_migration_trims_only_over_cap_loadouts_to_the_six_newest() {
+    let file = NamedTempFile::new().expect("relic cap fixture");
+    initialize_or_migrate(file.path()).expect("initialize schema");
+    let connection = Connection::open(file.path()).expect("open fixture");
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .expect("match runtime SQLite compatibility mode");
+    let mut ids = BTreeMap::new();
+    for (discord_id, relics) in [(1_i64, 8_i64), (2, 3), (5, 6)] {
+        connection
+            .execute(
+                "INSERT INTO tunnels (discord_id, guild_id) VALUES (?1, 0)",
+                [discord_id],
+            )
+            .expect("insert tunnel");
+        let rows = (0..relics)
+            .map(|found_at| {
+                connection
+                    .execute(
+                        "INSERT INTO dig_artifacts
+                            (discord_id,guild_id,artifact_id,found_at,is_relic,equipped)
+                         VALUES (?1,0,?2,?3,1,1)",
+                        params![discord_id, format!("relic_{found_at}"), found_at],
+                    )
+                    .expect("insert equipped relic");
+                connection.last_insert_rowid()
+            })
+            .collect::<Vec<_>>();
+        ids.insert(discord_id, rows);
+    }
+    connection
+        .execute(
+            "DELETE FROM schema_migrations WHERE name='relic_loadout_cap_and_streak'",
+            [],
+        )
+        .expect("mark the relic cap migration pending");
+    drop(connection);
+
+    let report = initialize_or_migrate(file.path()).expect("rerun migration");
+
+    assert!(
+        report
+            .newly_applied
+            .iter()
+            .any(|name| name == "relic_loadout_cap_and_streak")
+    );
+    let connection = Connection::open(file.path()).expect("reopen fixture");
+    assert_eq!(equipped_ids(&connection, 1), ids[&1][2..]);
+    assert_eq!(trim_notice(&connection, 1), 1);
+    assert_eq!(equipped_ids(&connection, 2), ids[&2]);
+    assert_eq!(trim_notice(&connection, 2), 0);
+    assert_eq!(equipped_ids(&connection, 5), ids[&5]);
+    assert_eq!(trim_notice(&connection, 5), 0);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM dig_artifacts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("artifact count"),
+        17,
+        "trimming unequips; it never deletes inventory"
+    );
+}
+
+#[test]
+fn pet_tables_reject_rows_that_break_their_invariants() {
+    let file = NamedTempFile::new().expect("pet constraint fixture");
+    crate::test_support::copy_migrated_database(file.path()).expect("copy migrated schema");
+    let connection = Connection::open(file.path()).expect("open fixture");
+    let pet = |owner: i64, guild: i64, name: &str, active: bool, died_at: Option<i64>| {
+        connection.execute(
+            "INSERT INTO pets (
+                 discord_id, guild_id, name, species, adopted_at, hatched_at, adopt_fee,
+                 last_fed_at, hunger_at_last_fed, died_at, death_cause, is_active
+             ) VALUES (?1, ?2, ?3, 'common_cama', 1000, 2000, 20, 2000, 100, ?4,
+                       CASE WHEN ?4 IS NULL THEN NULL ELSE 'starvation' END, ?5)",
+            params![owner, guild, name, died_at, active],
+        )
+    };
+
+    pet(1, 100, "Active", true, None).expect("active pet");
+    pet(1, 100, "Stabled", false, None).expect("a stabled pet beside the active one");
+    assert!(pet(1, 100, "Second active", true, None).is_err());
+    pet(1, 200, "Other guild", true, None).expect("one active pet per guild");
+    pet(2, 100, "Old", false, Some(90_000)).expect("dead pet");
+    pet(2, 100, "New", true, None).expect("a dead pet does not block adoption");
+    assert!(pet(3, 100, "", true, None).is_err());
+    for (label, broken) in [
+        ("hunger above the cap", "hunger_at_last_fed=101"),
+        ("hatched before adoption", "hatched_at=999"),
+        ("announced death of a living pet", "death_announced_at=5000"),
+    ] {
+        assert!(
+            connection
+                .execute(
+                    &format!("UPDATE pets SET {broken} WHERE discord_id=1 AND guild_id=200"),
+                    [],
+                )
+                .is_err(),
+            "{label}"
+        );
+    }
+
+    let defaults = connection
+        .query_row(
+            "SELECT training_xp, training_str, training_int, training_dex,
+                    solo_training_sessions, solo_training_recharged_at
+             FROM pets WHERE name='Active'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )
+        .expect("training defaults");
+    assert_eq!(defaults, (0, 0, 0, 0, 3, None));
+
+    for (label, sql) in [
+        (
+            "negative supply count",
+            "INSERT INTO pet_supplies (discord_id, guild_id, item_id, qty, updated_at)
+             VALUES (1, 100, 'tango', -1, 0)",
+        ),
+        (
+            "upbringing day outside the week",
+            "INSERT INTO pet_evolution_daily (
+                 pet_id, guild_id, upbringing_day, instinct, score, first_activity, first_source_key
+             ) VALUES (1, 100, 7, 'social', 1, 'tip', 'one')",
+        ),
+    ] {
+        assert!(connection.execute(sql, []).is_err(), "{label}");
+    }
+
+    let claim_week = |total: i64| {
+        connection.execute(
+            "INSERT INTO pet_refund_windows (guild_id, week_key, paid_at, total_paid)
+             VALUES (100, '2026-W30', 1, ?1)",
+            [total],
+        )
+    };
+    claim_week(50).expect("first refund claim of the week");
+    assert!(claim_week(60).is_err());
+}
+
+#[test]
+fn pet_brawls_reject_self_challenges_unknown_statuses_and_outside_winners() {
+    let file = NamedTempFile::new().expect("brawl constraint fixture");
+    crate::test_support::copy_migrated_database(file.path()).expect("copy migrated schema");
+    let connection = Connection::open(file.path()).expect("open fixture");
+    let brawl = |challenger: i64, recipient: i64, status: &str, winner: Option<i64>| {
+        connection.execute(
+            "INSERT INTO pet_brawls (
+                 guild_id, channel_id, challenger_id, recipient_id, challenger_pet_id,
+                 status, created_at, expires_at, winner_id
+             ) VALUES (100, 5, ?1, ?2, 10, ?3, 1000, 1300, ?4)",
+            params![challenger, recipient, status, winner],
+        )
+    };
+    brawl(1, 2, "pending", None).expect("valid brawl");
+    assert!(brawl(3, 3, "pending", None).is_err());
+    assert!(brawl(4, 5, "brewing", None).is_err());
+    assert!(brawl(6, 7, "done", Some(8)).is_err());
+    let defaults = connection
+        .query_row(
+            "SELECT wager, fee, challenger_xp_delta, recipient_xp_delta, personality_event_key
+             FROM pet_brawls WHERE challenger_id=1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .expect("brawl defaults");
+    assert_eq!(defaults, (0, 0, 0, 0, None));
 }

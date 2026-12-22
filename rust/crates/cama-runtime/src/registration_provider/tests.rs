@@ -3,6 +3,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex as StdMutex;
 use std::thread;
 
+use cama_app::neon_degen::NeonConfig;
 use cama_app::opendota_http::OpenDotaHttpConfig;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
@@ -12,6 +13,7 @@ use crate::discord_transport::{
     DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt, DiscordMessageSnapshot,
     DiscordPresence, DiscordUserSnapshot,
 };
+use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
 use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
 use crate::test_support::initialize_test_database as initialize_or_migrate;
 
@@ -490,7 +492,6 @@ fn config() -> PlayerRegistrationConfig {
         mmr_modal_retry_limit: 3,
         mmr_modal_timeout: Duration::from_secs(300),
         new_player_exclusion_boost: 4,
-        neon_degen_enabled: false,
         lobby_rally_cooldown: Duration::from_secs(120),
         lobby_ready_cooldown: Duration::from_secs(60),
         lobby_channel_id: None,
@@ -498,6 +499,28 @@ fn config() -> PlayerRegistrationConfig {
         rating_system: cama_domain::rating::CamaRatingSystem::default(),
         openskill: cama_domain::openskill::CamaOpenSkillSystem::default(),
     }
+}
+
+/// A provider whose Neon desk is switched on and posts through `discord`.
+fn provider_with_neon(
+    database: &NamedTempFile,
+    server: &RouteServer,
+    discord: &Arc<MockDiscord>,
+) -> (PlayerRegistrationProvider, Arc<NeonDesk>) {
+    let neon = Arc::new(NeonDesk::new(
+        database.path(),
+        NeonConfig::default(),
+        discord.clone(),
+        None,
+    ));
+    let provider = PlayerRegistrationProvider::with_config(
+        database.path(),
+        services(server),
+        discord.clone(),
+        config(),
+        Arc::clone(&neon),
+    );
+    (provider, neon)
 }
 
 fn registry(provider: &PlayerRegistrationProvider) -> Registry {
@@ -543,6 +566,7 @@ fn command_schema_matches_python_extension() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let schema_registry = registry(&provider);
     let names = schema_registry
@@ -731,6 +755,7 @@ async fn test_referral_uses_private_ack_before_public_onboarding() {
         services(&server),
         discord,
         registration_config,
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -801,6 +826,7 @@ async fn test_referral_onboarding_falls_back_when_lobby_channels_do_not_resolve(
         services(&server),
         discord,
         registration_config,
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -845,6 +871,7 @@ fn test_player_lobby_status_has_no_target_player_option() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let schema_registry = registry(&provider);
     let player = schema_registry
@@ -875,6 +902,7 @@ async fn player_status_response(
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -936,7 +964,7 @@ async fn timezone_status_identifies_the_wrapped_default_and_saved_preference() {
 #[tokio::test]
 async fn test_player_lobby_status_exposes_only_the_callers_suspension_and_low_priority() {
     let database = database();
-    let now = now_seconds();
+    let now = unix_now();
     Connection::open(database.path())
         .expect("open lobby status database")
         .execute_batch(&format!(
@@ -1048,29 +1076,6 @@ async fn test_player_lobby_status_reports_no_active_suspension() {
     );
 }
 
-#[test]
-fn neon_registration_one_time_event_is_restart_safe_in_migrated_sqlite() {
-    let database = database();
-    let port: Arc<dyn NeonEventPort> = Arc::new(SqliteNeonEventPort {
-        repository: NeonEventRepository::new(database.path()),
-    });
-    let mut first = NeonDegenService::with_event_port(1, port.clone());
-    first.queue_rolls([0.0]);
-    assert!(
-        first
-            .on_registration(901, Some(42), "Neon Player")
-            .and_then(|result| result.text_block)
-            .is_some()
-    );
-    let mut restarted = NeonDegenService::with_event_port(2, port);
-    restarted.queue_rolls([0.0]);
-    assert!(
-        restarted
-            .on_registration(901, Some(42), "Neon Player")
-            .is_none()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_registration_uses_one_loopback_fetch_and_atomic_migrated_sqlite() {
     let database = database();
@@ -1083,6 +1088,7 @@ async fn production_registration_uses_one_loopback_fetch_and_atomic_migrated_sql
         services(&server),
         discord,
         config(),
+        quiet_neon(database.path()),
     );
     let production_registry = registry(&provider);
     let responder = Arc::new(CapturingResponder::default());
@@ -1138,50 +1144,6 @@ async fn production_registration_uses_one_loopback_fetch_and_atomic_migrated_sql
     assert_eq!(primary, (12_345, true));
 }
 
-#[tokio::test]
-async fn registration_neon_renders_cached_server_nickname() {
-    let database = database();
-    let server = RouteServer::start(Vec::new());
-    let discord = Arc::new(MockDiscord::default());
-    discord.set_server_nickname(42, 101, "Server Nick");
-    let mut runtime_config = config();
-    runtime_config.neon_degen_enabled = true;
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        discord.clone(),
-        runtime_config,
-    );
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("Neon service")
-        .queue_rolls([0.0]);
-
-    provider
-        .handler
-        .best_effort_neon(
-            &CommandContext {
-                interaction_id: 1,
-                name: "player".to_owned(),
-                user_id: 101,
-                user_display_name: "account_name".to_owned(),
-                guild_id: Some(42),
-                channel_id: Some(9),
-                options: Vec::new(),
-            },
-            42,
-        )
-        .await;
-
-    let state = discord.state.lock().expect("Discord state");
-    assert_eq!(state.channel_messages.len(), 1);
-    let content = &state.channel_messages[0].1.response.content;
-    assert!(content.contains("Server Nick"), "{content}");
-    assert!(!content.contains("account_name"), "{content}");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_register_with_opendota_failure() {
     let database = database();
@@ -1191,6 +1153,7 @@ async fn test_register_with_opendota_failure() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -1248,6 +1211,7 @@ async fn test_register_with_valid_opendota_response() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -1295,6 +1259,38 @@ async fn test_register_with_valid_opendota_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registering_posts_a_neon_line_with_the_server_nickname() {
+    let database = database();
+    let server = RouteServer::start(vec![
+        r#"{"profile":{"personaname":"Dota Name"},"rank_tier":50,"mmr_estimate":{"estimate":2000}}"#,
+    ]);
+    let discord = Arc::new(MockDiscord::default());
+    discord.set_server_nickname(42, 101, "Server Nick");
+    let (provider, neon) = provider_with_neon(&database, &server, &discord);
+    queue_neon_rolls(&neon, vec![0.0]).await;
+    registry(&provider)
+        .command_handler("player")
+        .expect("player handler")
+        .handle(
+            player_command(
+                9,
+                101,
+                "register",
+                vec![option("steam_id", InteractionValue::Integer(87_654_321))],
+            ),
+            Arc::new(CapturingResponder::default()),
+        )
+        .await
+        .expect("successful registration response");
+
+    let state = discord.state.lock().expect("Discord state");
+    assert_eq!(state.channel_messages.len(), 1);
+    assert_eq!(state.channel_messages[0].0, 9);
+    let content = &state.channel_messages[0].1.response.content;
+    assert!(content.contains("Server Nick"), "{content}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn computed_mmr_float_registers_without_manual_mmr_prompt() {
     let database = database();
     let server = RouteServer::start(vec![
@@ -1306,6 +1302,7 @@ async fn computed_mmr_float_registers_without_manual_mmr_prompt() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
 
@@ -1368,6 +1365,7 @@ async fn mmr_button_and_modal_survive_provider_restart_without_refetch() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let first_registry = registry(&first);
     let prompt = Arc::new(CapturingResponder::default());
@@ -1395,6 +1393,7 @@ async fn mmr_button_and_modal_survive_provider_restart_without_refetch() {
         services(&server),
         discord,
         config(),
+        quiet_neon(database.path()),
     );
     let restarted_registry = registry(&restarted);
     let button = Arc::new(CapturingResponder::default());
@@ -1478,6 +1477,7 @@ async fn one_shot_autonotify_preflights_persists_and_delivers_after_restart() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let initial_registry = registry(&provider);
     let responder = Arc::new(CapturingResponder::default());
@@ -1524,6 +1524,7 @@ async fn one_shot_autonotify_preflights_persists_and_delivers_after_restart() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     restarted
         .lobby_join_observer()
@@ -1532,7 +1533,7 @@ async fn one_shot_autonotify_preflights_persists_and_delivers_after_restart() {
             player_id: 201,
             player_name: "Target".to_owned(),
             player_display_name: "Target_*".to_owned(),
-            lobby_kind: cama_app::embeds::LobbyKind::Open,
+            lobby_kind: cama_domain::dota_lobby::LobbyKind::Open,
             joined_at_ns: i64::MAX,
             player_ids: BTreeSet::from([201]),
             ready_threshold: 10,
@@ -1574,6 +1575,7 @@ async fn blocked_dm_does_not_persist_one_shot_subscription() {
         services(&server),
         discord,
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -1644,6 +1646,7 @@ async fn persistent_autonotify_restarts_and_combines_clipboard_rally_mentions() 
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -1679,6 +1682,7 @@ async fn persistent_autonotify_restarts_and_combines_clipboard_rally_mentions() 
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     restarted
         .lobby_join_observer()
@@ -1687,7 +1691,7 @@ async fn persistent_autonotify_restarts_and_combines_clipboard_rally_mentions() 
             player_id: 308,
             player_name: "Eighth".to_owned(),
             player_display_name: "Eighth".to_owned(),
-            lobby_kind: cama_app::embeds::LobbyKind::Open,
+            lobby_kind: cama_domain::dota_lobby::LobbyKind::Open,
             joined_at_ns: i64::MAX,
             player_ids: (301..=308).collect(),
             ready_threshold: 10,
@@ -1735,7 +1739,7 @@ fn confirmed_join(
         player_id,
         player_name: format!("Player {player_id}"),
         player_display_name: format!("Display {player_id}"),
-        lobby_kind: cama_app::embeds::LobbyKind::Open,
+        lobby_kind: cama_domain::dota_lobby::LobbyKind::Open,
         joined_at_ns: i64::MAX,
         player_ids: (1..=u64::try_from(player_count).expect("player count")).collect(),
         ready_threshold,
@@ -1756,6 +1760,7 @@ async fn exact_threshold_sends_one_python_ready_embed_instead_of_a_rally() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let event = confirmed_join(10, 10, 10);
 
@@ -1803,6 +1808,7 @@ async fn lobby_reset_clears_both_ready_and_rally_generation_cooldowns() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let observer = provider.lobby_join_observer();
     let rally = confirmed_join(8, 8, 10);
@@ -1841,7 +1847,7 @@ async fn lobby_reset_clears_both_ready_and_rally_generation_cooldowns() {
     );
 
     observer
-        .lobby_reset(42, cama_app::embeds::LobbyKind::Open)
+        .lobby_reset(42, cama_domain::dota_lobby::LobbyKind::Open)
         .await
         .expect("reset cooldowns");
     observer
@@ -1874,14 +1880,7 @@ async fn lobby_neon_resolves_mm_independently_of_origin_and_lobby_channel() {
         .expect("Discord state")
         .named_channels
         .insert((42, "dota-mm".to_owned()), 74);
-    let mut runtime_config = config();
-    runtime_config.neon_degen_enabled = true;
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        discord.clone(),
-        runtime_config,
-    );
+    let (provider, neon) = provider_with_neon(&database, &server, &discord);
     for (index, (origin, lobby_channel)) in [
         (Some(70), Some(70)),
         (Some(72), Some(70)),
@@ -1891,14 +1890,9 @@ async fn lobby_neon_resolves_mm_independently_of_origin_and_lobby_channel() {
     .into_iter()
     .enumerate()
     {
-        provider
-            .handler
-            .neon
-            .lock()
-            .expect("Neon service")
-            .queue_rolls([0.0, 0.0]);
+        queue_neon_rolls(&neon, vec![0.0, 0.0]).await;
         let mut event = confirmed_join(100 + index as u64, 7, 10);
-        event.lobby_kind = cama_app::embeds::LobbyKind::LowSkill;
+        event.lobby_kind = cama_domain::dota_lobby::LobbyKind::LowSkill;
         event.origin_channel_id = origin;
         event.lobby_channel_id = lobby_channel;
         provider
@@ -1928,20 +1922,8 @@ async fn lobby_neon_missing_mm_never_falls_back_to_lobby_or_another_guild() {
         .expect("Discord state")
         .named_channels
         .insert((99, "dota-mm".to_owned()), 74);
-    let mut runtime_config = config();
-    runtime_config.neon_degen_enabled = true;
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        discord.clone(),
-        runtime_config,
-    );
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("Neon service")
-        .queue_rolls([0.0, 0.0]);
+    let (provider, neon) = provider_with_neon(&database, &server, &discord);
+    queue_neon_rolls(&neon, vec![0.0, 0.0]).await;
     assert!(
         provider
             .lobby_join_observer()
@@ -1970,20 +1952,8 @@ async fn lobby_neon_routes_explicit_join_to_mm_and_spectators_to_gamba() {
         .expect("Discord state")
         .named_channels
         .insert((42, "dota-mm".to_owned()), 74);
-    let mut runtime_config = config();
-    runtime_config.neon_degen_enabled = true;
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        discord.clone(),
-        runtime_config,
-    );
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("Neon service")
-        .queue_rolls([0.0]);
+    let (provider, neon) = provider_with_neon(&database, &server, &discord);
+    queue_neon_rolls(&neon, vec![0.0]).await;
     let event = confirmed_join(100, 7, 10);
 
     provider
@@ -1991,12 +1961,7 @@ async fn lobby_neon_routes_explicit_join_to_mm_and_spectators_to_gamba() {
         .explicit_lobby_join_neon(event)
         .await
         .expect("explicit join Neon");
-    provider
-        .handler
-        .neon
-        .lock()
-        .expect("Neon service")
-        .queue_rolls([0.0]);
+    queue_neon_rolls(&neon, vec![0.0]).await;
     provider
         .lobby_join_observer()
         .gamba_spectator(LobbyGambaSpectator {
@@ -2058,6 +2023,7 @@ async fn roles_deduplicate_in_order_commit_atomically_and_reply_publicly() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -2114,6 +2080,7 @@ async fn player_roles_supports_lobby_overrides_and_global_reset() {
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let registry = registry(&provider);
     let handler = registry.command_handler("player").unwrap();
@@ -2167,8 +2134,7 @@ async fn player_roles_supports_lobby_overrides_and_global_reset() {
                 responder.clone(),
             )
             .await
-            .unwrap();
-        assert!(responder.captured.lock().unwrap().followups[0].ephemeral);
+            .expect_err("an unknown lobby is refused");
         assert_eq!(
             players
                 .get_by_id(300, Some(42))
@@ -2191,6 +2157,7 @@ async fn invalid_mmr_attempts_and_timeout_are_restart_safe() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let initial_registry = registry(&provider);
     let prompt = Arc::new(CapturingResponder::default());
@@ -2243,6 +2210,7 @@ async fn invalid_mmr_attempts_and_timeout_are_restart_safe() {
         services(&server),
         discord,
         config(),
+        quiet_neon(database.path()),
     );
     let blocked = Arc::new(CapturingResponder::default());
     registry(&restarted)
@@ -2311,7 +2279,7 @@ async fn invalid_mmr_attempts_and_timeout_are_restart_safe() {
             guild_id: 42,
             steam_id: 55_555,
             attempts: 0,
-            expires_at: now_seconds() - 1,
+            expires_at: unix_now() - 1,
             completed: false,
         })
         .expect("save expired MMR state");
@@ -2424,6 +2392,7 @@ async fn curfew_response(
         services(&server),
         Arc::new(MockDiscord::default()),
         config(),
+        quiet_neon(database.path()),
     );
     let responder = Arc::new(CapturingResponder::default());
     registry(&provider)
@@ -2707,7 +2676,7 @@ fn is_prewritten_plea(line: &str) -> bool {
     (0..1_000).any(|seed| {
         QueueHype::new(None).plea(
             &PleaFacts {
-                lobby: cama_app::embeds::LobbyKind::Open,
+                lobby: cama_domain::dota_lobby::LobbyKind::Open,
                 players_in: 8,
                 players_needed: 2,
                 names: Vec::new(),
@@ -2760,6 +2729,7 @@ async fn rally_gains_a_plea_before_the_first_game_of_the_day() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     provider
         .attach_queue_hype(Arc::new(QueueHype::new(None)))
@@ -2813,7 +2783,7 @@ async fn jv_rally_pings_eligible_subscribers_and_posts_a_jv_plea() {
         player.glicko_rating = rating;
         players.add(&player).expect("register subscriber");
         notifications
-            .set_preference(id, Some(42), NotificationKind::Lobby, true, 1)
+            .set_preference(id, Some(42), ReminderKind::Lobby, true, 1)
             .expect("enable auto-notify");
     }
     let server = RouteServer::start(Vec::new());
@@ -2823,6 +2793,7 @@ async fn jv_rally_pings_eligible_subscribers_and_posts_a_jv_plea() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     provider
         .attach_queue_hype(Arc::new(QueueHype::new(None)))
@@ -2830,7 +2801,7 @@ async fn jv_rally_pings_eligible_subscribers_and_posts_a_jv_plea() {
     provider
         .lobby_join_observer()
         .confirmed_lobby_join(ConfirmedLobbyJoin {
-            lobby_kind: cama_app::embeds::LobbyKind::LowSkill,
+            lobby_kind: cama_domain::dota_lobby::LobbyKind::LowSkill,
             ..plea_join(8)
         })
         .await
@@ -2955,6 +2926,7 @@ async fn a_slow_model_does_not_delay_the_rally() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
     let ai = crate::test_support::ScriptedAi::held("Get in here.");
     provider
@@ -2991,6 +2963,7 @@ async fn rally_is_unchanged_without_queue_hype() {
         services(&server),
         discord.clone(),
         config(),
+        quiet_neon(database.path()),
     );
 
     provider
@@ -3002,83 +2975,4 @@ async fn rally_is_unchanged_without_queue_hype() {
     let state = discord.state.lock().expect("Discord state");
     assert_eq!(state.channel_messages.len(), 2);
     assert!(state.message_edits.is_empty());
-}
-
-#[tokio::test]
-async fn neon_text_is_model_written_off_the_callers_path() {
-    let database = database();
-    let server = RouteServer::start(Vec::new());
-    let discord = Arc::new(MockDiscord::default());
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        discord.clone(),
-        config(),
-    );
-    let template = cama_app::neon_degen::ansi_block("[QUEUE] Client: Display 7\nPosition: 8");
-
-    // Without a model the block is sent inline, exactly as rendered.
-    provider
-        .handler
-        .deliver_neon_text(70, 42, 7, template.clone(), false)
-        .await
-        .expect("inline Neon send");
-    assert_eq!(
-        discord
-            .state
-            .lock()
-            .expect("Discord state")
-            .channel_messages[0]
-            .1
-            .response
-            .content,
-        template
-    );
-
-    let ai = crate::test_support::ScriptedAi::held("[11:00:00.001] STATUS: SEATED");
-    provider
-        .attach_neon_llm(NeonLlm::new(
-            ai.service(),
-            Arc::new(crate::player_context::ProductionPlayerContext::new(
-                database.path(),
-                Arc::new(crate::discord_transport::DiscordIdPlayerNameResolver),
-            )),
-        ))
-        .expect("attach Neon model");
-    provider
-        .handler
-        .deliver_neon_text(70, 42, 7, template, false)
-        .await
-        .expect("detached Neon send");
-    assert_eq!(
-        discord
-            .state
-            .lock()
-            .expect("Discord state")
-            .channel_messages
-            .len(),
-        1,
-        "the caller returned while the model was still held"
-    );
-
-    ai.release();
-    for _ in 0..1_000 {
-        if discord
-            .state
-            .lock()
-            .expect("Discord state")
-            .channel_messages
-            .len()
-            == 2
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let state = discord.state.lock().expect("Discord state");
-    assert_eq!(state.channel_messages[1].0, 70);
-    assert_eq!(
-        state.channel_messages[1].1.response.content,
-        cama_app::neon_degen::ansi_block("[11:00:00.001] STATUS: SEATED")
-    );
 }

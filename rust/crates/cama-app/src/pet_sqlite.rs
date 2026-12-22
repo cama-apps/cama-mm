@@ -17,17 +17,15 @@ use cama_db::pet_repository::{
     PetRepository, PetRepositoryError, SacrificePetOutcome, SacrificePetRequest, SaltLickRequest,
     TrinketPurchaseOutcome, TrinketPurchaseRequest, UpgradeEggRequest,
 };
+use cama_domain::clock::{Clock, SystemClock};
 use cama_domain::pet::{Pet, PetStatus, RENAME_COST, RefundNotice, adoption_fee};
 use cama_domain::pet_keepsakes::{AlbumEntry, DiaryEntry, GiftReceipt};
-use cama_domain::service_result::ServiceResult;
 
 use crate::pet::{
-    AdoptOutcome, BuyOutcome, Clock, NO_PET, PetRandom, PetService, PetStore, PlayerPort,
-    SacrificeOutcome as ApplicationSacrificeOutcome, SacrificePreview, SweepOutcome,
-    map_repo_error, validate_name,
+    AdoptOutcome, BuyOutcome, PetRandom, PetRefusal, PetResult, PetService, PetStore, PlayerPort,
+    SacrificeOutcome as ApplicationSacrificeOutcome, SacrificePreview, SweepOutcome, valid_name,
 };
-use crate::pet_commands::PetCommandService;
-use crate::pet_evolution_app::{PetEvolutionService, SystemEvolutionClock};
+use crate::pet_evolution_app::PetEvolutionService;
 
 impl PetStore for PetRepository {
     fn get_active_pet(
@@ -157,15 +155,6 @@ impl PetStore for PetRepository {
         guild_id: Option<i64>,
     ) -> Result<Vec<String>, PetRepositoryError> {
         PetRepository::get_accessories(self, discord_id, guild_id)
-    }
-
-    fn species_raised(
-        &mut self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        now: i64,
-    ) -> Result<Vec<String>, PetRepositoryError> {
-        PetRepository::species_raised(self, discord_id, guild_id, now)
     }
 
     fn get_active_pets_for(
@@ -321,8 +310,7 @@ impl PlayerPort for SqlitePetPlayerPort {
     }
 }
 
-type SqlitePetEvolution =
-    PetEvolutionService<PetEvolutionRepository, PetRepository, SystemEvolutionClock>;
+type SqlitePetEvolution = PetEvolutionService<PetEvolutionRepository, PetRepository, SystemClock>;
 
 /// Fully composed application service used by the live command provider and
 /// supervised sweep. It owns only cloneable path-backed repositories; every
@@ -343,7 +331,7 @@ where
         let evolution = PetEvolutionService::new(
             PetEvolutionRepository::new(&database_path),
             PetRepository::new(&database_path),
-            SystemEvolutionClock,
+            SystemClock,
         );
         Self {
             service: PetService::new(
@@ -356,13 +344,6 @@ where
             ),
             database_path,
         }
-    }
-
-    #[must_use]
-    pub const fn service(
-        &self,
-    ) -> &PetService<PetRepository, SqlitePetPlayerPort, R, C, SqlitePetEvolution> {
-        &self.service
     }
 
     /// Mutable access for application adapters that compose the same
@@ -415,18 +396,8 @@ where
             )
             .map_err(|error| error.to_string())
     }
-}
 
-impl<R, C> PetCommandService for SqlitePetCommandService<R, C>
-where
-    R: PetRandom,
-    C: Clock,
-{
-    fn decay_per_day(&self) -> i64 {
-        self.service.decay_per_day()
-    }
-
-    fn sweep(&mut self) -> Result<SweepOutcome, String> {
+    pub fn sweep(&mut self) -> Result<SweepOutcome, String> {
         let mut outcome = self.service.sweep(100).map_err(|error| error.to_string())?;
         let eating = PetEatingRepository::new(&self.database_path);
         for notice in &mut outcome.deaths {
@@ -463,84 +434,84 @@ where
         Ok(outcome)
     }
 
-    fn mark_hatch_announced(&mut self, pet: &Pet) -> Result<(), String> {
+    pub fn mark_hatch_announced(&mut self, pet: &Pet) -> Result<(), String> {
         self.service
             .mark_hatch_announced(pet)
             .map_err(|error| error.to_string())
     }
 
-    fn mark_evolution_announced(&mut self, pet: &Pet) -> Result<(), String> {
+    pub fn mark_evolution_announced(&mut self, pet: &Pet) -> Result<(), String> {
         PetEvolutionRepository::new(&self.database_path)
             .mark_announced(pet.pet_id, Some(pet.guild_id), self.service.now())
             .map_err(|error| error.to_string())
     }
 
-    fn mark_death_announced(&mut self, pet: &Pet) -> Result<(), String> {
+    pub fn mark_death_announced(&mut self, pet: &Pet) -> Result<(), String> {
         self.service
             .mark_death_announced(pet)
             .map_err(|error| error.to_string())
     }
 
-    fn mark_refund_announced(&mut self, notice: &RefundNotice) -> Result<(), String> {
+    pub fn mark_refund_announced(&mut self, notice: &RefundNotice) -> Result<(), String> {
         self.service
             .mark_refund_announced(notice)
             .map_err(|error| error.to_string())
     }
 
-    fn adopt(
+    pub fn adopt(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         name: &str,
         egg_tier: &str,
-    ) -> ServiceResult<AdoptOutcome> {
+    ) -> PetResult<AdoptOutcome> {
         self.service.adopt(discord_id, guild_id, name, egg_tier)
     }
 
-    fn stable(&mut self, discord_id: i64, guild_id: Option<i64>) -> ServiceResult<Vec<Pet>> {
+    pub fn stable(&mut self, discord_id: i64, guild_id: Option<i64>) -> PetResult<Vec<Pet>> {
         self.service.stable(discord_id, guild_id)
     }
 
-    fn activate(
+    pub fn activate(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         pet_id: i64,
-    ) -> ServiceResult<ActivatePetOutcome> {
+    ) -> PetResult<ActivatePetOutcome> {
         self.service.activate(discord_id, guild_id, pet_id)
     }
 
-    fn upgrade(
+    pub fn upgrade(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         pet_id: i64,
-    ) -> ServiceResult<Pet> {
+    ) -> PetResult<Pet> {
         self.service.upgrade(discord_id, guild_id, pet_id)
     }
 
-    fn sacrifice_preview(
+    pub fn sacrifice_preview(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<SacrificePreview> {
+    ) -> PetResult<SacrificePreview> {
         self.service.sacrifice_preview(discord_id, guild_id)
     }
 
-    fn sacrifice(
+    pub fn sacrifice(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         name: &str,
-    ) -> ServiceResult<ApplicationSacrificeOutcome> {
+    ) -> PetResult<ApplicationSacrificeOutcome> {
         self.service.sacrifice(discord_id, guild_id, name)
     }
 
-    fn status(&mut self, discord_id: i64, guild_id: Option<i64>) -> ServiceResult<PetStatus> {
+    pub fn status(&mut self, discord_id: i64, guild_id: Option<i64>) -> PetResult<PetStatus> {
         self.service.get_status(discord_id, guild_id)
     }
 
-    fn next_adoption_fee(&mut self, discord_id: i64, guild_id: Option<i64>) -> i64 {
+    pub fn next_adoption_fee(&mut self, discord_id: i64, guild_id: Option<i64>) -> i64 {
         self.service
             .store_mut()
             .count_dead_pets(discord_id, guild_id)
@@ -548,7 +519,7 @@ where
             .unwrap_or_else(|_| adoption_fee(0))
     }
 
-    fn balance(&mut self, discord_id: i64, guild_id: Option<i64>) -> Option<i64> {
+    pub fn balance(&mut self, discord_id: i64, guild_id: Option<i64>) -> Option<i64> {
         PlayerRepository::new(&self.database_path)
             .get_by_id(discord_id, guild_id)
             .ok()
@@ -556,85 +527,74 @@ where
             .map(|player| player.jopacoin_balance)
     }
 
-    fn buy(
+    pub fn buy(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         item_id: &str,
         quantity: i64,
-    ) -> ServiceResult<BuyOutcome> {
+    ) -> PetResult<BuyOutcome> {
         self.service.buy(discord_id, guild_id, item_id, quantity)
     }
 
-    fn feed(
+    pub fn feed(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         item_id: &str,
-    ) -> ServiceResult<cama_domain::pet::FeedOutcome> {
+    ) -> PetResult<cama_domain::pet::FeedOutcome> {
         self.service.feed(discord_id, guild_id, item_id)
     }
 
-    fn roll_trinket(
+    pub fn roll_trinket(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
-    ) -> ServiceResult<cama_domain::pet::TrinketOutcome> {
+    ) -> PetResult<cama_domain::pet::TrinketOutcome> {
         self.service.roll_trinket(discord_id, guild_id)
     }
 
-    fn wear_trinket(
+    pub fn wear_trinket(
         &mut self,
         discord_id: i64,
         guild_id: Option<i64>,
         accessory_id: &str,
-    ) -> ServiceResult<String> {
+    ) -> PetResult<String> {
         self.service
             .wear_trinket(discord_id, guild_id, accessory_id)
     }
 
-    fn owned_trinkets(&mut self, discord_id: i64, guild_id: Option<i64>) -> Vec<String> {
+    pub fn owned_trinkets(&mut self, discord_id: i64, guild_id: Option<i64>) -> Vec<String> {
         self.service
             .store_mut()
             .get_accessories(discord_id, guild_id)
             .unwrap_or_default()
     }
 
-    fn rename(&mut self, discord_id: i64, guild_id: Option<i64>, name: &str) -> ServiceResult<Pet> {
-        if let Some(error) = validate_name(name) {
-            return error;
-        }
-        let trimmed = name.trim();
-        let Some(pet) = self
+    pub fn rename(&mut self, discord_id: i64, guild_id: Option<i64>, name: &str) -> PetResult<Pet> {
+        let name = valid_name(name)?;
+        let now = self.service.now();
+        let pet = self
             .service
-            .living_pet(discord_id, guild_id, self.service.now())
+            .living_pet(discord_id, guild_id, now)
             .unwrap_or_default()
-        else {
-            return ServiceResult::fail_with_code("You have no living pet.", NO_PET);
-        };
-        if let Err(error) = self.service.store_mut().rename_pet(
-            pet.pet_id,
-            discord_id,
-            guild_id,
-            trimmed,
-            RENAME_COST,
-        ) {
-            return map_repo_error(error, Some(RENAME_COST));
-        }
-        match self.service.store_mut().get_pet_by_id(pet.pet_id, guild_id) {
-            Ok(Some(pet)) => ServiceResult::ok(pet),
-            Ok(None) => ServiceResult::fail_with_code("You have no living pet.", NO_PET),
-            Err(error) => map_repo_error(error, None),
-        }
+            .ok_or_else(PetRefusal::no_living_pet)?;
+        let store = self.service.store_mut();
+        store
+            .rename_pet(pet.pet_id, discord_id, guild_id, name, RENAME_COST)
+            .map_err(|error| PetRefusal::from_repository(&error, Some(RENAME_COST)))?;
+        store
+            .get_pet_by_id(pet.pet_id, guild_id)?
+            .ok_or_else(PetRefusal::no_living_pet)
     }
 
-    fn graveyard(&mut self, discord_id: i64, guild_id: Option<i64>) -> Vec<Pet> {
+    pub fn graveyard(&mut self, discord_id: i64, guild_id: Option<i64>) -> Vec<Pet> {
         PetRepository::new(&self.database_path)
             .get_graveyard(discord_id, guild_id, 10)
             .unwrap_or_default()
     }
 
-    fn leaderboard(&mut self, guild_id: Option<i64>) -> Vec<Pet> {
+    pub fn leaderboard(&mut self, guild_id: Option<i64>) -> Vec<Pet> {
         PetRepository::new(&self.database_path)
             .get_oldest_living(guild_id, 10)
             .unwrap_or_default()

@@ -178,7 +178,10 @@ fn request(credential: &str, model: &str) -> ProviderRequest {
 }
 
 fn provider_for(provider: ProviderName, url: String) -> OpenAiCompatibleProvider {
-    let endpoint = OpenAiCompatibleEndpoint::custom(provider, url);
+    let endpoint = OpenAiCompatibleEndpoint {
+        url,
+        ..OpenAiCompatibleEndpoint::for_provider(provider).expect("a known provider")
+    };
     OpenAiCompatibleProvider::new(endpoint).expect("fixture OpenAI-compatible provider")
 }
 
@@ -190,7 +193,10 @@ fn service_for(provider: ProviderName, model: &str, credential: &str, url: Strin
         64,
     )
     .expect("fixture service config");
-    let endpoint = OpenAiCompatibleEndpoint::custom(provider, url);
+    let endpoint = OpenAiCompatibleEndpoint {
+        url,
+        ..OpenAiCompatibleEndpoint::for_provider(provider).expect("a known provider")
+    };
     let loader: Arc<dyn ProviderLoader> = Arc::new(OpenAiCompatibleProviderLoader::new(endpoint));
     AIService::new(config, loader)
 }
@@ -329,40 +335,19 @@ fn llm_rate_limit_and_server_failure_recordings_map_to_typed_errors() {
 }
 
 #[test]
-fn llm_rate_limit_recording_falls_back_to_second_provider_and_records_only_metadata() {
-    let primary = FixtureServer::start(vec![ResponseSpec {
-        status: 429,
-        body: RATE_LIMITED,
-    }]);
-    let fallback = FixtureServer::start(vec![ResponseSpec {
+fn llm_attempt_records_hold_only_metadata() {
+    let server = FixtureServer::start(vec![ResponseSpec {
         status: 200,
         body: SUCCESS,
     }]);
-
-    let primary_config = ProviderConfig::new(
-        "groq/qwen/qwen3.6-27b",
-        ProviderCredential::new("primary-secret").expect("primary credential"),
-        Duration::from_secs(1),
-        64,
-    )
-    .expect("primary config");
-    let primary_loader: Arc<dyn ProviderLoader> = Arc::new(OpenAiCompatibleProviderLoader::new(
-        OpenAiCompatibleEndpoint::custom(ProviderName::Groq, primary.url.clone()),
-    ));
-    let fallback_config = ProviderConfig::new(
-        "cerebras/gemma-4-31b",
-        ProviderCredential::new("fallback-secret").expect("fallback credential"),
-        Duration::from_secs(1),
-        64,
-    )
-    .expect("fallback config");
-    let fallback_loader: Arc<dyn ProviderLoader> = Arc::new(OpenAiCompatibleProviderLoader::new(
-        OpenAiCompatibleEndpoint::custom(ProviderName::Cerebras, fallback.url.clone()),
-    ));
     let recorder = Arc::new(RecordingAttemptRecorder::default());
-    let service = AIService::new(primary_config, primary_loader)
-        .with_fallback(fallback_config, fallback_loader)
-        .with_attempt_recorder(Arc::clone(&recorder) as Arc<dyn AttemptRecorder>);
+    let service = service_for(
+        ProviderName::Cerebras,
+        "cerebras/gemma-4-31b",
+        "recorded-secret",
+        server.url.clone(),
+    )
+    .with_attempt_recorder(Arc::clone(&recorder) as Arc<dyn AttemptRecorder>);
 
     assert_eq!(
         service
@@ -371,27 +356,21 @@ fn llm_rate_limit_recording_falls_back_to_second_provider_and_records_only_metad
                 Some("Synthetic system body."),
                 0.2,
                 Some(64),
-                "fixture.llm.fallback",
+                "fixture.llm.recorded",
             )
-            .expect("fallback completion"),
+            .expect("recorded completion"),
         "Synthetic provider completion."
     );
 
-    assert_eq!(primary.finish().len(), 1);
-    assert_eq!(fallback.finish().len(), 1);
+    assert_eq!(server.finish().len(), 1);
     let attempts = recorder.attempts.lock().expect("attempt recorder lock");
-    assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[0].provider, "groq");
-    assert_eq!(attempts[0].model, "qwen/qwen3.6-27b");
-    assert_eq!(attempts[0].error_kind, Some(ProviderErrorKind::RateLimit));
-    assert!(!attempts[0].success);
-    assert_eq!(attempts[1].provider, "cerebras");
-    assert_eq!(attempts[1].model, "gemma-4-31b");
-    assert!(attempts[1].success);
-    assert_eq!(attempts[1].usage.total_tokens, Some(16));
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].provider, "cerebras");
+    assert_eq!(attempts[0].model, "gemma-4-31b");
+    assert!(attempts[0].success);
+    assert_eq!(attempts[0].usage.total_tokens, Some(16));
     let debug = format!("{attempts:?}");
-    assert!(!debug.contains("primary-secret"));
-    assert!(!debug.contains("fallback-secret"));
+    assert!(!debug.contains("recorded-secret"));
     assert!(!debug.contains("Synthetic prompt body."));
 }
 

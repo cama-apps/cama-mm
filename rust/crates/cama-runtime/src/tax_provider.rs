@@ -12,25 +12,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cama_app::economy_event_service::{
-    DeterministicEventRng, EconomyEventConfig, EconomyEventService, FixedClock, MemoryEconomy,
-    MemoryEventStore,
-};
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::tax_commands::{
     BalanceSheet, BankruptcyAction, BankruptcyCommandRequest, BankruptcyRequest, BankruptcyResult,
     CommandResponse, Distribution, EconomyDirection, EconomyEffects, EconomyEvent, EconomyPolicy,
     EconomyStatusPort, FineCommandRequest, FineRequest, FineResult, FlowIndicator, LedgerAccount,
-    LedgerCommandRequest, LedgerReadPort, LedgerRow, ManualTaxationRequest, MonetaryTrend,
-    PLAYER_LEDGER_DEFAULT_LIMIT, PlayerAuditReadPort, PlayerSnapshot, PolicyStatus,
-    PredictionExposure, PredictionPosition, PredictionSummary, ResetCooldownCommandRequest,
-    ResetFineCooldownRequest, ResetFineCooldownResult, SpellIconPort, TaxCommandAuthorization,
-    TaxEmbed, TaxEnforcementPort, TaxLedgerView, TaxPlayerLedgerView, UserRef, VanityEligibility,
-    VanityTaxPort, bankruptcy_command, build_player_embed, clamp_ledger_page, event_command,
-    fine_command, ledger_command, ledger_offset, ledger_total_pages, policy_command,
+    LedgerCommandRequest, LedgerPager, LedgerReadPort, LedgerRow, LedgerSubject, MonetaryTrend,
+    PLAYER_LEDGER_DEFAULT_LIMIT, PlayerSnapshot, PolicyStatus, PredictionExposure,
+    PredictionPosition, PredictionSummary, ResetCooldownCommandRequest, ResetFineCooldownRequest,
+    ResetFineCooldownResult, SpellIconPort, TaxCommandAuthorization, TaxEmbed, TaxEnforcementPort,
+    UserRef, bankruptcy_command, event_command, fine_command, ledger_command, policy_command,
     resetcooldown_command, vanity_command,
 };
-use cama_app::vanity_tax_service::VanityEligibility as PersistentVanityEligibility;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::economy_event_repository::{EconomyEventRepository, EventDirection, PolicyMode};
 use cama_db::tax_repository::{
     TaxBankruptcyAction, TaxBankruptcyOutcome, TaxBankruptcyRequest, TaxFineOutcome,
@@ -50,14 +44,15 @@ use crate::discord_transport::{
 use crate::ids::signed_id;
 use crate::option_ext::{boolean_option, integer_option, string_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionValue, RegistrationError,
-    RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionOption, InteractionRequest, InteractionResponder,
+    InteractionResponse, InteractionValue, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
+const TARGET_NOT_REGISTERED: &str = "That user is not registered in this guild.";
 const COMPONENT_PREFIX: &str = "tax:";
 const LEDGER_TIMEOUT_SECONDS: i64 = 300;
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
@@ -74,7 +69,7 @@ impl TaxRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
     ) -> Self {
         let values = &config.values;
         let tax = Arc::new(SqliteTaxPort {
@@ -86,18 +81,9 @@ impl TaxRegistrationProvider {
             fine_cooldown_seconds: values.tax_fine_cooldown_seconds,
             player_names: Arc::new(DiscordIdPlayerNameResolver),
         });
-        let economy_config = EconomyEventConfig {
-            enabled: values.economy_events_enabled,
-            normal_annual_rate: values.economy_normal_annual_rate,
-            lookback_days: values.economy_event_lookback_days,
-            max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
-            trigger_hour_local: u8::try_from(values.economy_event_trigger_hour_local.clamp(0, 23))
-                .unwrap_or(10),
-        }
-        .normalized();
         let economy = Arc::new(SqliteEconomyStatusPort {
             repository: EconomyEventRepository::new(database_path.as_ref()),
-            config: economy_config,
+            config: config.economy_events(),
         });
         let admin_user_ids = config
             .identities
@@ -116,14 +102,10 @@ impl TaxRegistrationProvider {
                 tax,
                 player_names: Arc::new(DiscordIdPlayerNameResolver),
                 economy,
-                vanity: Arc::new(PersistentVanityPort {
-                    service: vanity_tax,
-                    rate_fraction: values.vanity_tax_rate,
-                }),
+                vanity: vanity_tax,
                 admin_user_ids,
                 tax_man_user_ids,
                 bankruptcy_penalty_games: values.bankruptcy_penalty_games,
-                vanity_tax_rate: values.vanity_tax_rate,
                 views: Arc::new(Mutex::new(BTreeMap::new())),
             }),
         }
@@ -145,7 +127,7 @@ impl RegistrationProvider for TaxRegistrationProvider {
         registry.command(CommandSpec {
             name: "tax".to_owned(),
             description: "Jopacoin economy and Tax Man tools".to_owned(),
-            options: tax_subcommands(self.handler.vanity_tax_rate),
+            options: tax_subcommands(self.handler.vanity.rate()),
             handler: self.handler.clone(),
         })?;
         registry.component(ComponentRoute {
@@ -156,43 +138,28 @@ impl RegistrationProvider for TaxRegistrationProvider {
 }
 
 fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
-    let subcommand = |name: &str, description: &str, options: Vec<CommandOptionSpec>| {
-        CommandOptionSpec::new(name, description, CommandOptionKind::Subcommand).options(options)
-    };
-    let mut bankruptcy_action = CommandOptionSpec::new(
+    let bankruptcy_action = CommandOptionSpec::new(
         "action",
         "Add or remove the bankruptcy modifier",
         CommandOptionKind::String,
     )
-    .required(true);
-    bankruptcy_action.choices = vec![
-        CommandOptionChoice::String {
-            name: "add".to_owned(),
-            value: "add".to_owned(),
-        },
-        CommandOptionChoice::String {
-            name: "remove".to_owned(),
-            value: "remove".to_owned(),
-        },
-    ];
-    let mut bankruptcy_games = CommandOptionSpec::new(
+    .required(true)
+    .string_choices([("add", "add"), ("remove", "remove")]);
+    let bankruptcy_games = CommandOptionSpec::new(
         "games",
         "Penalty games to add; ignored when removing",
         CommandOptionKind::Integer,
-    );
-    bankruptcy_games.min_integer = Some(0);
-    bankruptcy_games.max_integer = Some(100);
-    let mut ledger_limit = CommandOptionSpec::new(
+    )
+    .integer_range(0, 100);
+    let ledger_limit = CommandOptionSpec::new(
         "limit",
         "Number of ledger entries to show",
         CommandOptionKind::Integer,
-    );
-    ledger_limit.min_integer = Some(1);
-    ledger_limit.max_integer = Some(25);
-    let mut ledger_page =
-        CommandOptionSpec::new("page", "Ledger page to show", CommandOptionKind::Integer);
-    ledger_page.min_integer = Some(1);
-    ledger_page.max_integer = Some(10_000);
+    )
+    .integer_range(1, 25);
+    let ledger_page =
+        CommandOptionSpec::new("page", "Ledger page to show", CommandOptionKind::Integer)
+            .integer_range(1, 10_000);
     let mut inflation_percent = CommandOptionSpec::new(
         "percent",
         "Annual target in percent; omit to restore the default",
@@ -200,16 +167,16 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
     );
     inflation_percent.min_number = Some(-99.0);
     vec![
-        subcommand("audit", "View guild-wide monetary exposure", Vec::new()),
-        subcommand("policy", "View daily Jopacoin monetary policy", Vec::new()),
-        subcommand(
+        CommandOptionSpec::subcommand("audit", "View guild-wide monetary exposure", Vec::new()),
+        CommandOptionSpec::subcommand("policy", "View daily Jopacoin monetary policy", Vec::new()),
+        CommandOptionSpec::subcommand(
             "event",
             "Reveal today's server-wide Jopacoin event",
             Vec::new(),
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "vanity",
-            &format!(
+            format!(
                 "Check the nickname vanity tax ({:.0}% of profits)",
                 vanity_tax_rate * 100.0
             ),
@@ -226,7 +193,7 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                 ),
             ],
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "player",
             "View one player's full monetary exposure",
             vec![
@@ -234,7 +201,7 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                     .required(true),
             ],
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "fine",
             "Levy a Tax Man fine against a player",
             vec![
@@ -253,7 +220,7 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                 ),
             ],
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "resetcooldown",
             "Reset a player's Tax Man fine cooldown",
             vec![
@@ -265,7 +232,7 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                 .required(true),
             ],
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "bankruptcy",
             "Add or remove a player's bankruptcy modifier",
             vec![
@@ -280,7 +247,7 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                 ),
             ],
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "ledger",
             "View recent central ledger entries",
             vec![
@@ -289,7 +256,7 @@ fn tax_subcommands(vanity_tax_rate: f64) -> Vec<CommandOptionSpec> {
                 ledger_page,
             ],
         ),
-        subcommand(
+        CommandOptionSpec::subcommand(
             "inflation",
             "Set the annual inflation target (admin only)",
             vec![inflation_percent],
@@ -301,56 +268,17 @@ struct TaxHandler {
     tax: Arc<SqliteTaxPort>,
     player_names: Arc<dyn GuildPlayerNameResolver>,
     economy: Arc<SqliteEconomyStatusPort>,
-    vanity: Arc<PersistentVanityPort>,
+    vanity: Arc<VanityTaxService>,
     admin_user_ids: Vec<u64>,
     tax_man_user_ids: Vec<u64>,
     bankruptcy_penalty_games: i64,
-    vanity_tax_rate: f64,
     views: Arc<Mutex<BTreeMap<u64, StoredTaxView>>>,
 }
 
 #[derive(Clone)]
-enum StoredTaxView {
-    Ledger {
-        expires_at: Instant,
-        view: TaxLedgerView,
-    },
-    Player {
-        expires_at: Instant,
-        view: TaxPlayerLedgerView,
-    },
-}
-
-impl StoredTaxView {
-    fn ledger(view: TaxLedgerView) -> Self {
-        Self::ledger_at(view, view_expiration())
-    }
-
-    fn player(view: TaxPlayerLedgerView) -> Self {
-        Self::player_at(view, view_expiration())
-    }
-
-    const fn ledger_at(view: TaxLedgerView, expires_at: Instant) -> Self {
-        Self::Ledger { expires_at, view }
-    }
-
-    const fn player_at(view: TaxPlayerLedgerView, expires_at: Instant) -> Self {
-        Self::Player { expires_at, view }
-    }
-
-    fn refreshed(self) -> Self {
-        let expires_at = view_expiration();
-        match self {
-            Self::Ledger { view, .. } => Self::ledger_at(view, expires_at),
-            Self::Player { view, .. } => Self::player_at(view, expires_at),
-        }
-    }
-
-    const fn expires_at(&self) -> Instant {
-        match self {
-            Self::Ledger { expires_at, .. } | Self::Player { expires_at, .. } => *expires_at,
-        }
-    }
+struct StoredTaxView {
+    expires_at: Instant,
+    pager: LedgerPager,
 }
 
 fn view_expiration() -> Instant {
@@ -562,7 +490,7 @@ impl TaxHandler {
                 admin_user_ids: &admin,
                 tax_man_user_ids: &tax_men,
             };
-            policy_command(guild_id, &authorization, Some(economy.as_ref()))
+            policy_command(guild_id, &authorization, economy.as_ref())
         })
         .await
         .map_err(|error| format!("tax policy task failed: {error}"))?;
@@ -630,7 +558,7 @@ impl TaxHandler {
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
         let response = tokio::task::spawn_blocking(move || {
-            event_command(guild_id, Some(economy.as_ref()), &CatalogSpellIcons)
+            event_command(guild_id, economy.as_ref(), &CatalogSpellIcons)
         })
         .await
         .map_err(|error| format!("tax event task failed: {error}"))?;
@@ -663,7 +591,7 @@ impl TaxHandler {
         let actor_id = command.actor_id;
         let response = tokio::task::spawn_blocking(move || {
             vanity_command(
-                Some(vanity.as_ref()),
+                &vanity,
                 &permissions,
                 &admin,
                 guild_id,
@@ -693,25 +621,21 @@ impl TaxHandler {
         self.render_command_names(&mut command).await?;
         let target = required_user_option(&command.options, "user")?;
         let tax = Arc::clone(&self.tax);
-        let guild_id = command.guild_id;
-        let target_id = target.id;
-        let output = tokio::task::spawn_blocking(move || {
-            let snapshot =
-                tax.get_player_snapshot(target_id, guild_id, PLAYER_LEDGER_DEFAULT_LIMIT, 0)?;
-            let total_entries = tax.count_ledger_entries(guild_id, Some(target_id))?;
-            Ok::<_, String>((snapshot, total_entries))
+        let mut pager = LedgerPager::new(
+            command.guild_id,
+            command.actor_id,
+            LedgerSubject::PlayerAudit(target),
+            PLAYER_LEDGER_DEFAULT_LIMIT,
+        );
+        let (pager, page) = tokio::task::spawn_blocking(move || {
+            let page = pager.show_page(tax.as_ref(), 1);
+            (pager, page)
         })
         .await
         .map_err(|error| format!("tax player task failed: {error}"))?;
-        let (snapshot, total_entries) = match output {
-            Ok(output) => output,
-            Err(error) if error == "target_not_registered" => {
-                return followup_ephemeral(
-                    &responder,
-                    "That user is not registered in this guild.",
-                )
-                .await;
-            }
+        let embed = match page {
+            Ok(Some(embed)) => embed,
+            Ok(None) => return followup_ephemeral(&responder, TARGET_NOT_REGISTERED).await,
             Err(_) => {
                 return followup_ephemeral(
                     &responder,
@@ -720,39 +644,12 @@ impl TaxHandler {
                 .await;
             }
         };
-        let embed = build_player_embed(
-            &target,
-            &snapshot,
-            1,
-            Some(total_entries),
-            PLAYER_LEDGER_DEFAULT_LIMIT,
-        );
-        let view =
-            (ledger_total_pages(total_entries, PLAYER_LEDGER_DEFAULT_LIMIT) > 1).then(|| {
-                TaxPlayerLedgerView::new(
-                    command.guild_id,
-                    command.actor_id,
-                    target,
-                    PLAYER_LEDGER_DEFAULT_LIMIT,
-                    1,
-                    total_entries,
-                )
-            });
-        let components = view.as_ref().map_or_else(Vec::new, |view| {
-            pager_components(command.interaction_id, "player", view.buttons)
-        });
-        followup(
-            &responder,
-            InteractionResponse::message("")
-                .embed(tax_embed(embed))
-                .ephemeral()
-                .action_rows(components),
-        )
-        .await?;
-        if let Some(view) = view {
-            self.store_view(command.interaction_id, StoredTaxView::player(view))?;
-        }
-        Ok(())
+        let response = InteractionResponse::message("")
+            .embed(tax_embed(embed))
+            .ephemeral();
+        let pager = (pager.total_pages > 1).then_some(pager);
+        self.followup_with_pager(command.interaction_id, response, pager, &responder)
+            .await
     }
 
     async fn fine(
@@ -904,16 +801,35 @@ impl TaxHandler {
         })
         .await
         .map_err(|error| format!("tax ledger task failed: {error}"))?;
-        let components = output.view.as_ref().map_or_else(Vec::new, |view| {
-            pager_components(command.interaction_id, "ledger", view.buttons)
-        });
-        followup(
+        self.followup_with_pager(
+            command.interaction_id,
+            command_response(output.response),
+            output.pager,
             &responder,
-            command_response(output.response).action_rows(components),
         )
-        .await?;
-        if let Some(view) = output.view {
-            self.store_view(command.interaction_id, StoredTaxView::ledger(view))?;
+        .await
+    }
+
+    /// Send the first page, keeping the pager when there are more.
+    async fn followup_with_pager(
+        &self,
+        session_id: u64,
+        response: InteractionResponse,
+        pager: Option<LedgerPager>,
+        responder: &Arc<dyn InteractionResponder>,
+    ) -> Result<(), InteractionHandlerError> {
+        let components = pager
+            .as_ref()
+            .map_or_else(Vec::new, |pager| pager_components(session_id, pager));
+        followup(responder, response.action_rows(components)).await?;
+        if let Some(pager) = pager {
+            self.store_view(
+                session_id,
+                StoredTaxView {
+                    expires_at: view_expiration(),
+                    pager,
+                },
+            )?;
         }
         Ok(())
     }
@@ -925,150 +841,53 @@ impl TaxHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let (kind, session_id, direction) = parse_component_id(custom_id)?;
-        let Some(stored) = self.load_view(session_id)? else {
+        let Some(mut stored) = self.load_view(session_id)? else {
             // A timed-out discord.py View is no longer dispatched. Preserve
             // that no-ack behavior for stale buttons after timeout or restart.
             return Ok(());
         };
-        if Instant::now() >= stored.expires_at() {
+        if Instant::now() >= stored.expires_at {
             self.remove_view(session_id)?;
             return Ok(());
         }
         // discord.py refreshes a View timeout before its ownership check and
         // callback, including denied clicks and callback failures.
-        let stored = stored.refreshed();
+        stored.expires_at = view_expiration();
         self.store_view(session_id, stored.clone())?;
-        match stored {
-            StoredTaxView::Ledger { expires_at, view } if kind == "ledger" => {
-                if actor_id != view.requester_id {
-                    return respond_ephemeral(
-                        &responder,
-                        "This ledger view belongs to another Tax Man.",
-                    )
-                    .await;
-                }
-                defer(&responder, false).await?;
-                self.paginate_ledger(session_id, expires_at, view, direction, responder)
-                    .await
-            }
-            StoredTaxView::Player { expires_at, view } if kind == "player" => {
-                if actor_id != view.requester_id {
-                    return respond_ephemeral(
-                        &responder,
-                        "This player audit view belongs to another Tax Man.",
-                    )
-                    .await;
-                }
-                defer(&responder, false).await?;
-                self.paginate_player(session_id, expires_at, view, direction, responder)
-                    .await
-            }
-            _ => Err("tax pager kind does not match stored view".into()),
+        if kind != pager_kind(&stored.pager) {
+            return Err("tax pager kind does not match stored view".into());
         }
-    }
-
-    async fn paginate_ledger(
-        &self,
-        session_id: u64,
-        expires_at: Instant,
-        mut view: TaxLedgerView,
-        direction: PageDirection,
-        responder: Arc<dyn InteractionResponder>,
-    ) -> Result<(), InteractionHandlerError> {
-        let requested_page = direction.apply(view.current_page);
-        let tax = Arc::clone(&self.tax);
-        let mut candidate = view.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let page = candidate.show_page(tax.as_ref(), requested_page);
-            (candidate, page)
-        })
-        .await
-        .map_err(|error| format!("tax ledger pagination task failed: {error}"))?;
-        let (candidate, page) = result;
-        if let Some(error) = page.ephemeral_error {
-            return followup_ephemeral(&responder, &error).await;
-        }
-        let Some(embed) = page.edited_embed else {
-            return followup_ephemeral(&responder, "Couldn't load that ledger page right now.")
-                .await;
+        let (foreign_view, unavailable) = match stored.pager.subject {
+            LedgerSubject::Ledger(_) => (
+                "This ledger view belongs to another Tax Man.",
+                "Couldn't load that ledger page right now.",
+            ),
+            LedgerSubject::PlayerAudit(_) => (
+                "This player audit view belongs to another Tax Man.",
+                "Couldn't load that player ledger page right now.",
+            ),
         };
-        view = candidate;
-        let response = InteractionResponse::message("")
-            .embed(tax_embed(embed))
-            .action_rows(pager_components(session_id, "ledger", view.buttons));
-        self.store_view(session_id, StoredTaxView::ledger_at(view, expires_at))?;
-        edit_original(&responder, response).await
-    }
-
-    async fn paginate_player(
-        &self,
-        session_id: u64,
-        expires_at: Instant,
-        view: TaxPlayerLedgerView,
-        direction: PageDirection,
-        responder: Arc<dyn InteractionResponder>,
-    ) -> Result<(), InteractionHandlerError> {
-        let requested_page = direction.apply(view.current_page);
+        if actor_id != stored.pager.requester_id {
+            return respond_ephemeral(&responder, foreign_view).await;
+        }
+        defer(&responder, false).await?;
         let tax = Arc::clone(&self.tax);
-        let result = tokio::task::spawn_blocking(move || {
-            let total_entries = tax
-                .count_ledger_entries(view.guild_id, Some(view.user.id))
-                .map_err(|_| PlayerPageError::Database)?;
-            let current_page = clamp_ledger_page(requested_page, view.limit, total_entries);
-            let snapshot = tax
-                .get_player_snapshot(
-                    view.user.id,
-                    view.guild_id,
-                    view.limit,
-                    ledger_offset(current_page, view.limit),
-                )
-                .map_err(|error| {
-                    if error == "target_not_registered" {
-                        PlayerPageError::TargetNotRegistered
-                    } else {
-                        PlayerPageError::Database
-                    }
-                })?;
-            let embed = build_player_embed(
-                &view.user,
-                &snapshot,
-                current_page,
-                Some(total_entries),
-                view.limit,
-            );
-            let candidate = TaxPlayerLedgerView::new(
-                view.guild_id,
-                view.requester_id,
-                view.user,
-                view.limit,
-                current_page,
-                total_entries,
-            );
-            Ok::<_, PlayerPageError>((candidate, embed))
+        let (stored, page) = tokio::task::spawn_blocking(move || {
+            let page = direction.apply(stored.pager.page);
+            let page = stored.pager.show_page(tax.as_ref(), page);
+            (stored, page)
         })
         .await
-        .map_err(|error| format!("tax player pagination task failed: {error}"))?;
-        let (view, embed) = match result {
-            Ok(result) => result,
-            Err(PlayerPageError::TargetNotRegistered) => {
-                return followup_ephemeral(
-                    &responder,
-                    "That user is not registered in this guild.",
-                )
-                .await;
-            }
-            Err(PlayerPageError::Database) => {
-                return followup_ephemeral(
-                    &responder,
-                    "Couldn't load that player ledger page right now.",
-                )
-                .await;
-            }
+        .map_err(|error| format!("tax pagination task failed: {error}"))?;
+        let embed = match page {
+            Ok(Some(embed)) => embed,
+            Ok(None) => return followup_ephemeral(&responder, TARGET_NOT_REGISTERED).await,
+            Err(_) => return followup_ephemeral(&responder, unavailable).await,
         };
         let response = InteractionResponse::message("")
             .embed(tax_embed(embed))
-            .action_rows(pager_components(session_id, "player", view.buttons));
-        self.store_view(session_id, StoredTaxView::player_at(view, expires_at))?;
+            .action_rows(pager_components(session_id, &stored.pager));
+        self.store_view(session_id, stored)?;
         edit_original(&responder, response).await
     }
 
@@ -1077,7 +896,7 @@ impl TaxHandler {
         session_id: u64,
         view: StoredTaxView,
     ) -> Result<(), InteractionHandlerError> {
-        let expires_at = view.expires_at();
+        let expires_at = view.expires_at;
         self.views
             .lock()
             .map_err(|_| InteractionHandlerError::from("tax view registry lock was poisoned"))?
@@ -1091,7 +910,7 @@ impl TaxHandler {
             };
             let is_current_expiration = views
                 .get(&session_id)
-                .is_some_and(|stored| stored.expires_at() == expires_at);
+                .is_some_and(|stored| stored.expires_at == expires_at);
             if is_current_expiration {
                 views.remove(&session_id);
             }
@@ -1115,11 +934,6 @@ impl TaxHandler {
             .remove(&session_id);
         Ok(())
     }
-}
-
-enum PlayerPageError {
-    TargetNotRegistered,
-    Database,
 }
 
 #[derive(Clone)]
@@ -1208,20 +1022,17 @@ impl LedgerReadPort for SqliteTaxPort {
             .map_err(|error| error.to_string())?;
         self.named_ledger_rows(guild_id, entries)
     }
-}
 
-impl PlayerAuditReadPort for SqliteTaxPort {
     fn get_player_snapshot(
         &self,
         user_id: u64,
         guild_id: u64,
         ledger_limit: usize,
         ledger_offset: usize,
-    ) -> Result<PlayerSnapshot, Self::Error> {
+    ) -> Result<Option<PlayerSnapshot>, Self::Error> {
         let user_id = signed_id(user_id, "user").map_err(|error| error.to_string())?;
         let guild_id = signed_id(guild_id, "guild").map_err(|error| error.to_string())?;
-        let snapshot = self
-            .repository
+        self.repository
             .player_snapshot(
                 user_id,
                 guild_id,
@@ -1230,10 +1041,12 @@ impl PlayerAuditReadPort for SqliteTaxPort {
                 Utc::now().timestamp(),
             )
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "target_not_registered".to_owned())?;
-        player_snapshot(snapshot, |entries| {
-            self.named_ledger_rows(guild_id, entries)
-        })
+            .map(|snapshot| {
+                player_snapshot(snapshot, |entries| {
+                    self.named_ledger_rows(guild_id, entries)
+                })
+            })
+            .transpose()
     }
 }
 
@@ -1337,63 +1150,6 @@ impl TaxEnforcementPort for SqliteTaxPort {
 }
 
 #[derive(Clone)]
-struct PersistentVanityPort {
-    service: Arc<PersistentVanityTaxService>,
-    rate_fraction: f64,
-}
-
-impl VanityTaxPort for PersistentVanityPort {
-    type Error = String;
-
-    fn tax_rate_basis_points(&self) -> i64 {
-        (self.rate_fraction * 10_000.0).round() as i64
-    }
-
-    fn tax_rate_fraction(&self) -> f64 {
-        self.rate_fraction
-    }
-
-    fn eligibility_status(
-        &self,
-        guild_id: u64,
-        user_id: u64,
-    ) -> Result<VanityEligibility, Self::Error> {
-        Ok(vanity_eligibility(self.service.eligibility_status(
-            signed_id(guild_id, "guild").map_err(|error| error.to_string())?,
-            signed_id(user_id, "user").map_err(|error| error.to_string())?,
-        )))
-    }
-
-    fn set_manual_taxation_atomic(
-        &self,
-        request: ManualTaxationRequest,
-    ) -> Result<VanityEligibility, Self::Error> {
-        let guild_id = signed_id(request.guild_id, "guild").map_err(|error| error.to_string())?;
-        let user_id = signed_id(request.user_id, "user").map_err(|error| error.to_string())?;
-        self.service
-            .set_manual_taxation(
-                guild_id,
-                user_id,
-                request.enforced,
-                signed_id(request.actor_id, "actor").map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(vanity_eligibility(
-            self.service.eligibility_status(guild_id, user_id),
-        ))
-    }
-}
-
-fn vanity_eligibility(value: PersistentVanityEligibility) -> VanityEligibility {
-    match value {
-        PersistentVanityEligibility::ManualTaxation => VanityEligibility::ManualTaxation,
-        PersistentVanityEligibility::Taxable => VanityEligibility::Taxable,
-        PersistentVanityEligibility::NicknameExemption => VanityEligibility::NicknameExemption,
-        PersistentVanityEligibility::Unknown => VanityEligibility::Unknown,
-    }
-}
-
-#[derive(Clone)]
 struct SqliteEconomyStatusPort {
     repository: EconomyEventRepository,
     config: EconomyEventConfig,
@@ -1443,14 +1199,8 @@ impl EconomyStatusPort for SqliteEconomyStatusPort {
             .repository
             .get_distribution_indicators(Some(guild_id))
             .map_err(|error| error.to_string())?;
-        let planner = EconomyEventService::new(
-            MemoryEventStore::default(),
-            MemoryEconomy::default(),
-            FixedClock::new(now),
-            DeterministicEventRng,
-            self.config.clone(),
-        );
-        let event_date = planner
+        let event_date = self
+            .config
             .event_date_for_timestamp(now)
             .map_err(|error| error.to_string())?;
         let event = self
@@ -1824,18 +1574,23 @@ fn command_response(response: CommandResponse) -> InteractionResponse {
     result
 }
 
-fn pager_components(
-    session_id: u64,
-    kind: &str,
-    buttons: cama_app::tax_commands::PaginationButtons,
-) -> Vec<InteractionActionRow> {
+/// The kind segment of a pager's component IDs.
+const fn pager_kind(pager: &LedgerPager) -> &'static str {
+    match pager.subject {
+        LedgerSubject::Ledger(_) => "ledger",
+        LedgerSubject::PlayerAudit(_) => "player",
+    }
+}
+
+fn pager_components(session_id: u64, pager: &LedgerPager) -> Vec<InteractionActionRow> {
+    let kind = pager_kind(pager);
     vec![InteractionActionRow::buttons(vec![
         InteractionButton::new(format!("tax:{kind}:{session_id}:previous"), "Previous")
             .style(InteractionButtonStyle::Secondary)
-            .disabled(buttons.previous_disabled),
+            .disabled(pager.page <= 1),
         InteractionButton::new(format!("tax:{kind}:{session_id}:next"), "Next")
             .style(InteractionButtonStyle::Secondary)
-            .disabled(buttons.next_disabled),
+            .disabled(pager.page >= pager.total_pages),
     ])]
 }
 

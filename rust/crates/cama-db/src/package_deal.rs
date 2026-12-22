@@ -7,7 +7,6 @@
 //! Python repository's serialization boundary for pricing, debit, and top-up.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{
     Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
@@ -15,13 +14,10 @@ use rusqlite::{
 use thiserror::Error;
 
 use crate::open_runtime_connection;
+use cama_domain::clock::unix_now;
 
 pub const PACKAGE_DEAL_MAX_GAMES: i64 = 10;
-pub const PACKAGE_DEAL_NO_ACTIVE_COST: i64 = 1;
 pub const PACKAGE_DEAL_CANCELLATION_INACTIVITY_DAYS: i64 = 30;
-pub const SHOP_PACKAGE_DEAL_BASE_COST: i64 = 500;
-pub const SHOP_PACKAGE_DEAL_RATING_DIVISOR: f64 = 10.0;
-pub const DEFAULT_PACKAGE_DEAL_RATING: f64 = 1_500.0;
 
 /// One mutable row from Python's `package_deals` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,35 +82,6 @@ pub enum PackageDealRepositoryError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// Calculate the command-layer scalar price using Python's defaults.
-///
-/// Python uses `rating or 1500`, so both a missing rating and numeric zero use
-/// the default. Converting the rating bonus to `i64` truncates toward zero,
-/// matching Python's `int(float)` for finite values.
-#[must_use]
-pub fn calculate_package_deal_cost(
-    active_deal_count: i64,
-    is_extend: bool,
-    buyer_rating: Option<f64>,
-    partner_rating: Option<f64>,
-) -> i64 {
-    if active_deal_count == 0 && !is_extend {
-        return PACKAGE_DEAL_NO_ACTIVE_COST;
-    }
-
-    let buyer_rating = python_rating_or_default(buyer_rating);
-    let partner_rating = python_rating_or_default(partner_rating);
-    SHOP_PACKAGE_DEAL_BASE_COST
-        + ((buyer_rating + partner_rating) / SHOP_PACKAGE_DEAL_RATING_DIVISOR) as i64
-}
-
-fn python_rating_or_default(rating: Option<f64>) -> f64 {
-    match rating {
-        Some(value) if value != 0.0 => value,
-        _ => DEFAULT_PACKAGE_DEAL_RATING,
-    }
-}
-
 /// Repository for Python's existing package-deal and economy tables.
 #[derive(Clone, Debug)]
 pub struct PackageDealRepository {
@@ -152,7 +119,7 @@ impl PackageDealRepository {
     ) -> Result<PackageDeal, PackageDealRepositoryError> {
         validate_pair_and_games(buyer_id, partner_id, games)?;
         let guild_id = Self::normalize_guild_id(guild_id);
-        let now = unix_timestamp();
+        let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = find_deal(&transaction, guild_id, buyer_id, partner_id)?;
@@ -196,7 +163,7 @@ impl PackageDealRepository {
         }
 
         let guild_id = Self::normalize_guild_id(guild_id);
-        let now = unix_timestamp();
+        let now = unix_now();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -353,35 +320,6 @@ impl PackageDealRepository {
             .query_map(params![guild_id, discord_id], row_to_deal)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(deals)
-    }
-
-    /// Test fixture: consume one game from each still-active deal ID. Match
-    /// recording consumes deals inside its own transaction in `core_repositories`.
-    #[cfg(test)]
-    pub(crate) fn decrement_deals(
-        &self,
-        guild_id: Option<i64>,
-        deal_ids: &[i64],
-    ) -> Result<usize, PackageDealRepositoryError> {
-        if deal_ids.is_empty() {
-            return Ok(0);
-        }
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let now = unix_timestamp();
-        let placeholders = std::iter::repeat_n("?", deal_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "UPDATE package_deals
-             SET games_remaining = games_remaining - 1, updated_at = ?
-             WHERE guild_id = ? AND id IN ({placeholders}) AND games_remaining > 0"
-        );
-        let mut values = Vec::with_capacity(2 + deal_ids.len());
-        values.push(now);
-        values.push(guild_id);
-        values.extend_from_slice(deal_ids);
-        let connection = self.connection()?;
-        Ok(connection.execute(&sql, params_from_iter(values))?)
     }
 
     /// Cancel an active package deal owned by `buyer_id`.
@@ -574,13 +512,6 @@ fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::E
     Ok(())
 }
 
-fn unix_timestamp() -> i64 {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs());
-    i64::try_from(seconds).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -593,9 +524,8 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        PACKAGE_DEAL_NO_ACTIVE_COST, PackageDealCancellationFailureReason,
-        PackageDealPurchaseFailureReason, PackageDealRepository, PackageDealRepositoryError,
-        SHOP_PACKAGE_DEAL_BASE_COST, SHOP_PACKAGE_DEAL_RATING_DIVISOR, calculate_package_deal_cost,
+        PackageDealCancellationFailureReason, PackageDealPurchaseFailureReason,
+        PackageDealRepository, PackageDealRepositoryError,
     };
 
     const GUILD_ID: i64 = 123;
@@ -791,6 +721,17 @@ mod tests {
                 .expect("read purchase log")
                 .collect::<Result<_, _>>()
                 .expect("purchase log rows")
+        }
+
+        /// Play out the buyer's deal; match recording owns the live decrement.
+        fn consume(&self, partner_id: i64) {
+            self.connection()
+                .execute(
+                    "UPDATE package_deals SET games_remaining = 0
+                     WHERE guild_id = ?1 AND buyer_discord_id = ?2 AND partner_discord_id = ?3",
+                    params![GUILD_ID, BUYER_ID, partner_id],
+                )
+                .expect("consume package deal");
         }
 
         fn seed_player(&self, discord_id: i64, guild_id: i64, balance: i64) {
@@ -1068,14 +1009,11 @@ mod tests {
     #[test]
     fn test_get_active_deals_excludes_expired() {
         let fixture = Fixture::new();
-        let deal = fixture
+        fixture
             .repository
             .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 1, 0)
             .unwrap();
-        fixture
-            .repository
-            .decrement_deals(Some(GUILD_ID), &[deal.id])
-            .unwrap();
+        fixture.consume(PARTNER_ID);
         assert!(
             fixture
                 .repository
@@ -1100,57 +1038,6 @@ mod tests {
             .unwrap();
         assert_eq!(deals.len(), 2);
         assert!(deals.iter().all(|deal| deal.buyer_discord_id == BUYER_ID));
-    }
-
-    #[test]
-    fn test_decrement_deals() {
-        let fixture = Fixture::new();
-        let deal = fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 5, 0)
-            .unwrap();
-        assert_eq!(
-            fixture
-                .repository
-                .decrement_deals(Some(GUILD_ID), &[deal.id])
-                .unwrap(),
-            1
-        );
-        let deals = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap();
-        assert_eq!(deals.len(), 1);
-        assert_eq!(deals[0].games_remaining, 4);
-    }
-
-    #[test]
-    fn test_decrement_multiple_deals() {
-        let fixture = Fixture::new();
-        let first = fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, 200, 5, 0)
-            .unwrap();
-        let second = fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, 300, 3, 0)
-            .unwrap();
-        assert_eq!(
-            fixture
-                .repository
-                .decrement_deals(Some(GUILD_ID), &[first.id, second.id])
-                .unwrap(),
-            2
-        );
-        let games = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap()
-            .into_iter()
-            .map(|deal| (deal.partner_discord_id, deal.games_remaining))
-            .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(games.get(&200), Some(&4));
-        assert_eq!(games.get(&300), Some(&2));
     }
 
     #[test]
@@ -1451,16 +1338,11 @@ mod tests {
     #[test]
     fn test_purchase_log_survives_consumption() {
         let fixture = Fixture::new();
-        let deal = fixture
+        fixture
             .repository
             .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 3, 90)
             .unwrap();
-        for _ in 0..3 {
-            fixture
-                .repository
-                .decrement_deals(Some(GUILD_ID), &[deal.id])
-                .unwrap();
-        }
+        fixture.consume(PARTNER_ID);
         assert!(
             fixture
                 .repository
@@ -1473,157 +1355,24 @@ mod tests {
     }
 
     #[test]
-    fn test_no_active_deals_costs_one_jopacoin() {
+    fn test_introductory_price_applies_only_without_an_active_deal() {
         let fixture = Fixture::new();
-        let active = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap();
-        assert!(active.is_empty());
-        assert_eq!(
-            calculate_package_deal_cost(active.len() as i64, false, Some(1_500.0), Some(1_500.0)),
-            PACKAGE_DEAL_NO_ACTIVE_COST
-        );
-        assert_eq!(PACKAGE_DEAL_NO_ACTIVE_COST, 1);
-    }
-
-    #[test]
-    fn test_second_deal_costs_normal() {
-        let fixture = Fixture::new();
-        fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 10, 1)
-            .unwrap();
-        let active = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap();
-        let is_extend = active.iter().any(|deal| deal.partner_discord_id == 300);
-        assert!(!is_extend);
-        let cost = calculate_package_deal_cost(
-            active.len() as i64,
-            is_extend,
-            Some(1_500.0),
-            Some(1_500.0),
-        );
-        let expected =
-            SHOP_PACKAGE_DEAL_BASE_COST + (3_000.0 / SHOP_PACKAGE_DEAL_RATING_DIVISOR) as i64;
-        assert_eq!(cost, expected);
-    }
-
-    #[test]
-    fn test_extending_existing_deal_costs_normal() {
-        let fixture = Fixture::new();
-        fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 10, 1)
-            .unwrap();
-        let active = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap();
-        let is_extend = active
-            .iter()
-            .any(|deal| deal.partner_discord_id == PARTNER_ID);
-        assert!(is_extend);
-        let cost = calculate_package_deal_cost(
-            active.len() as i64,
-            is_extend,
-            Some(1_500.0),
-            Some(1_500.0),
-        );
-        let expected =
-            SHOP_PACKAGE_DEAL_BASE_COST + (3_000.0 / SHOP_PACKAGE_DEAL_RATING_DIVISOR) as i64;
-        assert_eq!(cost, expected);
-    }
-
-    #[test]
-    fn test_all_deals_expired_resets_to_one_jopacoin() {
-        let fixture = Fixture::new();
-        let deal = fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 1, 0)
-            .unwrap();
-        fixture
-            .repository
-            .decrement_deals(Some(GUILD_ID), &[deal.id])
-            .unwrap();
-        let active = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap();
-        assert!(active.is_empty());
-        assert_eq!(
-            calculate_package_deal_cost(active.len() as i64, false, Some(1_500.0), Some(1_500.0)),
-            1
-        );
-    }
-
-    #[test]
-    fn test_one_expired_one_active_still_paid() {
-        let fixture = Fixture::new();
-        let expired = fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, 200, 1, 0)
-            .unwrap();
-        fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, 300, 10, 500)
-            .unwrap();
-        fixture
-            .repository
-            .decrement_deals(Some(GUILD_ID), &[expired.id])
-            .unwrap();
-        let active = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap();
-        assert_eq!(active.len(), 1);
-        let is_extend = active.iter().any(|deal| deal.partner_discord_id == 400);
-        let cost = calculate_package_deal_cost(
-            active.len() as i64,
-            is_extend,
-            Some(1_500.0),
-            Some(1_500.0),
-        );
-        let expected =
-            SHOP_PACKAGE_DEAL_BASE_COST + (3_000.0 / SHOP_PACKAGE_DEAL_RATING_DIVISOR) as i64;
-        assert_eq!(cost, expected);
-    }
-
-    #[test]
-    fn test_rating_affects_cost() {
-        let fixture = Fixture::new();
-        fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 10, 0)
-            .unwrap();
-        let active_count = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap()
-            .len() as i64;
-        let low = calculate_package_deal_cost(active_count, false, Some(1_000.0), Some(1_000.0));
-        let high = calculate_package_deal_cost(active_count, false, Some(2_000.0), Some(2_000.0));
-        assert!(high > low);
-    }
-
-    #[test]
-    fn test_missing_ratings_default_to_1500() {
-        let fixture = Fixture::new();
-        fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 10, 0)
-            .unwrap();
-        let active_count = fixture
-            .repository
-            .get_user_deals(Some(GUILD_ID), BUYER_ID)
-            .unwrap()
-            .len() as i64;
-        let cost = calculate_package_deal_cost(active_count, false, None, None);
-        let expected =
-            SHOP_PACKAGE_DEAL_BASE_COST + (3_000.0 / SHOP_PACKAGE_DEAL_RATING_DIVISOR) as i64;
-        assert_eq!(cost, expected);
+        fixture.seed_player(BUYER_ID, GUILD_ID, 10_000);
+        let cost = |partner_id: i64| {
+            fixture
+                .repository
+                .purchase_deal(Some(GUILD_ID), BUYER_ID, partner_id, 5, 1, 800)
+                .unwrap()
+                .cost
+        };
+        assert_eq!(cost(200), 1, "first deal");
+        assert_eq!(cost(200), 800, "extending an active deal");
+        assert_eq!(cost(300), 800, "second partner");
+        fixture.consume(200);
+        assert_eq!(cost(400), 800, "one consumed, one still active");
+        fixture.consume(300);
+        fixture.consume(400);
+        assert_eq!(cost(500), 1, "every deal consumed");
     }
 
     /// Extra migration invariant: a failed top-up rolls back debit and trigger ledger.

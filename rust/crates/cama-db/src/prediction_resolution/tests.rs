@@ -5,7 +5,9 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::predictions_repository::{Book, Position, PredictionRepository, Trade};
+use crate::predictions_repository::{
+    Book, Position, PredictionRepository, Trade, read_recent_trades,
+};
 use crate::test_support::FastTestDatabase;
 
 const GUILD: i64 = 7_777;
@@ -107,20 +109,6 @@ impl Fixture {
             .expect("create orderbook market")
     }
 
-    fn bare_market(&self, guild_id: i64, status: &str, created_at: i64, closes_at: i64) -> i64 {
-        let connection = self.connection();
-        connection
-            .execute(
-                "INSERT INTO predictions
-                     (guild_id,creator_id,question,status,created_at,closes_at,
-                      current_price,initial_fair,last_refresh_at,lp_pnl)
-                 VALUES (?1,1,'expiry?',?2,?3,?4,50,50,?3,0)",
-                params![guild_id, status, created_at, closes_at],
-            )
-            .expect("insert bare market");
-        connection.last_insert_rowid()
-    }
-
     fn buy(&self, prediction_id: i64, discord_id: i64, side: ContractSide, amount: i64) {
         self.orderbook
             .buy_contracts_atomic(prediction_id, discord_id, side, amount)
@@ -197,9 +185,38 @@ impl Fixture {
     }
 
     fn trades(&self, prediction_id: i64) -> Vec<Trade> {
-        self.orderbook
-            .recent_trades(prediction_id, 20)
-            .expect("trades")
+        read_recent_trades(&self.connection(), prediction_id, 20).expect("trades")
+    }
+
+    /// An early sale from when holders could still sell back to the book.
+    fn record_historical_sale(&self, prediction_id: i64, discord_id: i64, sold: i64, total: i64) {
+        let connection = self.connection();
+        connection
+            .execute(
+                "UPDATE prediction_positions
+                 SET yes_cost_basis_total=
+                         yes_cost_basis_total-yes_cost_basis_total*?1/yes_contracts,
+                     yes_contracts=yes_contracts-?1
+                 WHERE prediction_id=?2 AND discord_id=?3",
+                params![sold, prediction_id, discord_id],
+            )
+            .expect("reduce the sold position");
+        connection
+            .execute(
+                "INSERT INTO prediction_trades(
+                     prediction_id,discord_id,action,contracts,jopacoins,
+                     vwap_x100,last_fill_price,trade_time)
+                 VALUES (?1,?2,'sell_yes',?3,-?4,?4*1000/?3,?4*10/?3,?5)",
+                params![prediction_id, discord_id, sold, total, NOW - 1],
+            )
+            .expect("record the sell trade");
+        connection
+            .execute(
+                "UPDATE predictions SET lp_pnl=COALESCE(lp_pnl,0)-?1 WHERE prediction_id=?2",
+                params![total, prediction_id],
+            )
+            .expect("charge the market maker");
+        self.set_balance(discord_id, self.balance(discord_id) + total);
     }
 
     fn ledger_count(&self, prediction_id: i64, source: &str) -> i64 {
@@ -274,60 +291,6 @@ fn low_priority_adjustments(discord_id: i64) -> SettlementAdjustments {
         low_priority_taxable_ids: BTreeSet::from([discord_id]),
         ..SettlementAdjustments::default()
     }
-}
-
-#[test]
-fn test_lock_expired_predictions_is_atomic_ordered_and_guild_scoped() {
-    let fixture = Fixture::new();
-    let old = fixture.bare_market(GUILD, "open", 100, NOW - 30);
-    let newest = fixture.bare_market(GUILD, "open", 300, NOW);
-    let middle = fixture.bare_market(GUILD, "open", 200, NOW - 10);
-    let future = fixture.bare_market(GUILD, "open", 400, NOW + 1);
-    let already_locked = fixture.bare_market(GUILD, "locked", 500, NOW - 20);
-    let other = fixture.bare_market(OTHER_GUILD, "open", 600, NOW - 20);
-
-    assert_eq!(
-        fixture
-            .repository
-            .lock_expired_predictions(GUILD, NOW)
-            .expect("bulk lock"),
-        vec![newest, middle, old]
-    );
-    assert_eq!(fixture.status(old), "locked");
-    assert_eq!(fixture.status(middle), "locked");
-    assert_eq!(fixture.status(newest), "locked");
-    assert_eq!(fixture.status(future), "open");
-    assert_eq!(fixture.status(already_locked), "locked");
-    assert_eq!(fixture.status(other), "open");
-}
-
-#[test]
-fn test_check_and_lock_expired_locks_only_past_close() {
-    let fixture = Fixture::new();
-    let expired = fixture.bare_market(GUILD, "open", 1, NOW - 10);
-    let future = fixture.bare_market(GUILD, "open", 2, NOW + 3_600);
-    let locked = fixture
-        .repository
-        .lock_expired_predictions(GUILD, NOW)
-        .expect("lock expired");
-    assert!(locked.contains(&expired));
-    assert!(!locked.contains(&future));
-    assert_eq!(fixture.status(expired), "locked");
-    assert_eq!(fixture.status(future), "open");
-}
-
-#[test]
-fn test_check_and_lock_expired_ignores_already_locked() {
-    let fixture = Fixture::new();
-    let prediction_id = fixture.bare_market(GUILD, "locked", 1, NOW - 10);
-    assert!(
-        fixture
-            .repository
-            .lock_expired_predictions(GUILD, NOW)
-            .expect("lock expired")
-            .is_empty()
-    );
-    assert_eq!(fixture.status(prediction_id), "locked");
 }
 
 #[test]
@@ -485,8 +448,8 @@ fn test_resolve_orderbook_vanity_tax_is_audited_and_rollback_safe() {
     assert_eq!(fixture.balance(1) - before, gross - tax);
     assert_eq!(
         fixture
-            .repository
-            .user_orderbook_stats(1, GUILD)
+            .orderbook
+            .user_orderbook_stats(1, Some(GUILD))
             .expect("stats")
             .realized_pnl,
         gross - cost - tax
@@ -535,8 +498,8 @@ fn test_resolve_orderbook_low_priority_tax_is_audited_and_rollback_safe() {
     assert_eq!(fixture.balance(1) - before, gross - tax);
     assert_eq!(
         fixture
-            .repository
-            .user_orderbook_stats(1, GUILD)
+            .orderbook
+            .user_orderbook_stats(1, Some(GUILD))
             .expect("stats")
             .realized_pnl,
         gross - cost - tax
@@ -740,14 +703,14 @@ fn test_orderbook_stats_net_bankruptcy_penalty_for_winner() {
     let credited = fixture.balance(1) - before;
     assert_eq!(credited, payout - penalty);
     let stats = fixture
-        .repository
-        .user_orderbook_stats(1, GUILD)
+        .orderbook
+        .user_orderbook_stats(1, Some(GUILD))
         .expect("stats");
     assert_eq!(stats.realized_pnl, payout - cost - penalty);
     assert_eq!(stats.wins, 1);
     let history = fixture
-        .repository
-        .player_pnl_history(1, GUILD)
+        .orderbook
+        .player_pnl_history(1, Some(GUILD))
         .expect("history");
     assert_eq!(history[0].prediction_id, prediction_id);
     assert_eq!(history[0].delta, payout - cost - penalty);
@@ -1238,16 +1201,16 @@ fn test_event_multiplier_changes_atomic_resolution_and_audit() {
 
     assert_eq!(
         fixture
-            .repository
-            .user_orderbook_stats(1, GUILD)
+            .orderbook
+            .user_orderbook_stats(1, Some(GUILD))
             .expect("event-adjusted stats")
             .realized_pnl,
         expected_payout - position.yes_cost_basis_total
     );
     assert_eq!(
         fixture
-            .repository
-            .player_pnl_history(1, GUILD)
+            .orderbook
+            .player_pnl_history(1, Some(GUILD))
             .expect("event-adjusted history")[0]
             .delta,
         expected_payout - position.yes_cost_basis_total
@@ -1305,8 +1268,8 @@ fn test_zero_payout_event_remains_auditable_and_rollback_safe() {
     assert_eq!(fixture.balance(1), balance_before);
     assert_eq!(
         fixture
-            .repository
-            .user_orderbook_stats(1, GUILD)
+            .orderbook
+            .user_orderbook_stats(1, Some(GUILD))
             .expect("zero-payout stats")
             .realized_pnl,
         -position.yes_cost_basis_total
@@ -1484,10 +1447,7 @@ fn rollback_succeeds_on_a_market_that_contains_a_sell_trade() {
     fixture.player(1, 1_000);
     let prediction_id = fixture.market("sell then resolve?");
     fixture.buy(prediction_id, 1, ContractSide::Yes, 10);
-    fixture
-        .orderbook
-        .sell_contracts_atomic(prediction_id, 1, ContractSide::Yes, 4)
-        .expect("sell contracts");
+    fixture.record_historical_sale(prediction_id, 1, 4, 19);
     let before = fixture.balance(1);
 
     let settled = fixture
@@ -1598,17 +1558,10 @@ fn expired_market_can_be_cancelled_and_refunded_once() {
     fixture
         .connection()
         .execute(
-            "UPDATE predictions SET closes_at=?1 WHERE prediction_id=?2",
+            "UPDATE predictions SET closes_at=?1,status='locked' WHERE prediction_id=?2",
             params![NOW - 1, market],
         )
-        .expect("expire market");
-    assert_eq!(
-        fixture
-            .repository
-            .lock_expired_predictions(GUILD, NOW)
-            .expect("lock expired market"),
-        vec![market]
-    );
+        .expect("expire and lock market");
     assert!(matches!(
         fixture
             .orderbook

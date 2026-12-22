@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cama_app::curfew_service::{CurfewKick, CurfewService};
-use cama_app::embeds::LobbyKind;
+use cama_domain::dota_lobby::LobbyKind;
 use chrono::Utc;
 use tracing::{debug, info};
 

@@ -57,22 +57,6 @@ impl DistributionMethod {
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|method| method.as_str() == code)
     }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Even => "Even Split",
-            Self::Proportional => "Proportional",
-            Self::Neediest => "Neediest First",
-            Self::Stimulus => "Stimulus",
-            Self::Lottery => "Lottery",
-            Self::SocialSecurity => "Social Security",
-            Self::Richest => "Richest",
-            Self::Burn => "Burn",
-            Self::NextMatchPot => "Next Match Pot",
-            Self::Cancel => "Cancel",
-        }
-    }
 }
 
 impl fmt::Display for DistributionMethod {

@@ -1,10 +1,10 @@
 use super::*;
 
-use cama_app::dedicated_lobby_channel::GuildId;
 use cama_app::match_discovery::{MatchDiscoveryReadPort, ValveMatchId};
 use cama_db::match_draft::{
     DraftBackfillCandidate, DraftHistoryPage, DraftMatchEntry, DrafterLeaderboardPage, DrafterStats,
 };
+use cama_domain::guild::GuildId;
 
 impl EnrichmentHandler {
     pub(super) async fn handle_draft_backfill(

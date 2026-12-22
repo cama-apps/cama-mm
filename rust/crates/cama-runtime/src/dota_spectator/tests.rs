@@ -370,10 +370,7 @@ impl DiscordTransport for FakeDiscord {
                 return Err("unknown message".into());
             }
             if message.response.attachments.is_empty() {
-                assert_eq!(
-                    message.response.attachment_policy,
-                    crate::registration::InteractionAttachmentPolicy::Preserve
-                );
+                assert!(message.response.keep_attachments);
                 self.map_status_edits.lock().unwrap().push(message);
                 return Ok(());
             }
@@ -1250,10 +1247,7 @@ async fn stale_map_marks_last_image_once_and_resumes_without_replacing_attachmen
         let edits = f.discord.map_status_edits.lock().unwrap();
         assert_eq!(edits.len(), 1);
         assert!(edits[0].response.attachments.is_empty());
-        assert_eq!(
-            edits[0].response.attachment_policy,
-            crate::registration::InteractionAttachmentPolicy::Preserve
-        );
+        assert!(edits[0].response.keep_attachments);
         assert_eq!(
             edits[0].response.embeds[0].title.as_deref(),
             Some("Latest map · 1:40 · feed stale")

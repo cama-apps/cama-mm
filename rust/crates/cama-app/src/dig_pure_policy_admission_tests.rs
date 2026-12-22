@@ -1,26 +1,18 @@
-// Unadmitted parity tests for the pure-policy Dig tranche.
-//
-// This file is intentionally not declared from `cama-app/src/lib.rs` yet.
-// The parity admission step can attach it once the owner is ready.  Every
-// test has a one-to-one Python source node; ignored tests are concrete API
-// gaps, not aliases or catalog-only substitutes.
+//! Authored events, unique gear and boss mechanics working together.
 
 use std::collections::BTreeSet;
 
 use cama_domain::dig_gear::{GearLoadout, GearPiece, unique_gear};
-use serde_json::json;
 
+use crate::boss_multi_tier::tests::SequenceEntropy;
 use crate::boss_multi_tier::{
     CombatEffects, CombatState, Combatant, MechanicOption, MechanicStatusEffect, OutcomeRoll,
-    SequenceEntropy, apply_option_outcome, run_combat_round,
+    apply_option_outcome, run_combat_round,
 };
 use crate::dig_loot::{
     CanonicalEventOutcome, CanonicalEventPolicy, CanonicalEventResolution, CanonicalEventRolls,
     CanonicalReward, canonical_event, canonical_event_catalog, resolve_canonical_event_with_policy,
     select_canonical_reward,
-};
-use crate::dig_prestige_runtime::{
-    event_has_risk, reading_the_stone_direction, reading_the_stone_hint,
 };
 
 fn policy() -> CanonicalEventPolicy {
@@ -520,75 +512,4 @@ fn dig_new_relic_effects_bottled_quake_adds_damage_to_first_landed_hit() {
     assert_eq!(round.boss_hp, 3);
     assert!(round.effect_log.bottled_quake);
     assert!(!state.effects.relic_bottled_quake);
-}
-
-// Shifting Idol's source node likewise lives in the active
-// `dig_relic_rework::tests` module now that the fresh-attempt API is public.
-
-// test_orphan_perks.py::TestEventHasRisk::test_event_with_only_positive_outcomes_is_not_risky
-#[test]
-fn orphan_event_with_only_positive_outcomes_is_not_risky() {
-    let event = json!({
-        "safe_option": {
-            "success": {"jc": 2},
-            "failure": {"jc": 0}
-        }
-    });
-    assert!(!event_has_risk(&event));
-}
-
-// test_orphan_perks.py::TestEventHasRisk::test_legacy_outcomes_format_with_negative
-#[test]
-fn orphan_legacy_outcomes_format_with_negative_is_risky() {
-    let event = json!({
-        "outcomes": {
-            "safe": {"jc": 1},
-            "risky": {"jc": -10}
-        }
-    });
-    assert!(event_has_risk(&event));
-}
-
-// test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure0]
-#[test]
-fn orphan_non_jc_advance_downside_is_risky() {
-    let event = json!({"risky_option": {"success": {"jc": 5}, "failure": {"advance": -1}}});
-    assert!(event_has_risk(&event));
-}
-
-// test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure1]
-#[test]
-fn orphan_non_jc_cave_in_downside_is_risky() {
-    let event = json!({"risky_option": {"success": {"jc": 5}, "failure": {"cave_in": true}}});
-    assert!(event_has_risk(&event));
-}
-
-// test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure2]
-#[test]
-fn orphan_non_jc_streak_loss_downside_is_risky() {
-    let event = json!({"risky_option": {"success": {"jc": 5}, "failure": {"streak_loss": 1}}});
-    assert!(event_has_risk(&event));
-}
-
-// test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure3]
-#[test]
-fn orphan_non_jc_curse_downside_is_risky() {
-    let event = json!({
-        "risky_option": {
-            "success": {"jc": 5},
-            "failure": {"curse": {"id": "bad_luck"}}
-        }
-    });
-    assert!(event_has_risk(&event));
-}
-
-// test_orphan_perks.py::TestReadingTheStoneHint::test_returns_none_for_event_with_no_options
-#[test]
-fn orphan_reading_the_stone_returns_none_without_options() {
-    assert_eq!(reading_the_stone_direction(&json!({})), None);
-    assert_eq!(reading_the_stone_hint(&json!({}), 0), None);
-    assert_eq!(
-        reading_the_stone_hint(&json!({"name": "no choices"}), 1),
-        None
-    );
 }

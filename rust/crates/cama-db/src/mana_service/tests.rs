@@ -121,6 +121,22 @@ impl Fixture {
     }
 }
 
+impl ManaRepository {
+    /// Claim one player's day through the live batch claim; false when it already stood.
+    pub(crate) fn claim_mana_atomic(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        land: &str,
+        assigned_date: &str,
+    ) -> Result<bool, ManaRepositoryError> {
+        let assignments = [(discord_id, land.to_owned())];
+        Ok(!self
+            .claim_mana_batch_atomic(&assignments, guild_id, assigned_date, 0)?
+            .is_empty())
+    }
+}
+
 #[test]
 fn test_get_mana_returns_none_when_not_set() {
     let fixture = Fixture::new();
@@ -253,12 +269,13 @@ fn test_claim_mana_batch_is_one_connection_and_returns_only_new_claims() {
             .claim_mana_atomic(2, Some(GUILD), "Mountain", "2025-06-14")
             .expect("claim old mana")
     );
-    assert!(
-        fixture
-            .repository
-            .mark_mana_consumed_atomic(2, Some(GUILD))
-            .expect("consume old mana")
-    );
+    fixture
+        .connection()
+        .execute(
+            "UPDATE player_mana SET consumed_today = 1 WHERE discord_id = 2",
+            [],
+        )
+        .expect("consume old mana");
     assert!(
         fixture
             .repository
@@ -674,4 +691,42 @@ fn test_unknown_buff_raises() {
             .to_string(),
         "unknown bankrupt buff \"bogus\""
     );
+}
+
+#[test]
+fn only_todays_unspent_mana_has_effects() {
+    // 2025-06-15 12:00 UTC is 5 AM in Los Angeles, one hour into mana day TODAY.
+    const NOW: i64 = 1_749_988_800;
+    let fixture = Fixture::new();
+    let effects = |discord_id, now| {
+        fixture
+            .repository
+            .active_effects(discord_id, Some(GUILD), now)
+            .expect("read mana effects")
+    };
+
+    for (discord_id, land) in (1_i64..).zip(Land::ORDERED) {
+        fixture
+            .repository
+            .set_mana(discord_id, Some(GUILD), land.name(), TODAY)
+            .expect("assign mana");
+        assert_eq!(effects(discord_id, NOW), ManaEffects::for_land(land));
+    }
+
+    let neutral = ManaEffects::default();
+    assert_eq!(effects(99, NOW), neutral, "never assigned");
+    assert_eq!(
+        effects(1, NOW - 2 * 3_600),
+        neutral,
+        "before the 4 AM reset"
+    );
+    assert_eq!(effects(1, NOW + 86_400), neutral, "a day old");
+    fixture
+        .connection()
+        .execute(
+            "UPDATE player_mana SET consumed_today = 1 WHERE discord_id = 1",
+            [],
+        )
+        .expect("spend mana");
+    assert_eq!(effects(1, NOW), neutral, "spent");
 }

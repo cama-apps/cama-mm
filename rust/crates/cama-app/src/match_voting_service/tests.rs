@@ -91,6 +91,46 @@ impl MatchVotingPort for MemoryPort {
 
 type TestService = MatchVotingService<MemoryPort>;
 
+/// What the stored votes add up to.
+impl TestService {
+    fn stored(&self, key: PendingVoteKey) -> Option<PendingVoteSnapshot> {
+        self.port.snapshot(key).expect("infallible port")
+    }
+
+    fn vote_counts(&self, key: PendingVoteKey) -> MatchVoteCounts {
+        self.stored(key)
+            .as_ref()
+            .map(vote_counts)
+            .unwrap_or_default()
+    }
+
+    fn record_vote_count(&self, key: PendingVoteKey) -> usize {
+        self.stored(key).as_ref().map_or(0, non_admin_record_count)
+    }
+
+    fn abort_vote_count(&self, key: PendingVoteKey) -> usize {
+        self.stored(key).as_ref().map_or(0, non_admin_abort_count)
+    }
+
+    fn record_result(&self, key: PendingVoteKey) -> Option<TeamSide> {
+        self.stored(key).as_ref().and_then(pending_record_result)
+    }
+
+    fn abort_ready(&self, key: PendingVoteKey) -> bool {
+        self.stored(key)
+            .is_some_and(|snapshot| abort_summary(&snapshot).is_ready)
+    }
+
+    fn admin_votes(&self, key: PendingVoteKey) -> Vec<String> {
+        self.stored(key)
+            .into_iter()
+            .flat_map(|snapshot| snapshot.submissions)
+            .filter(|submission| submission.is_admin)
+            .filter_map(|submission| submission.result)
+            .collect()
+    }
+}
+
 fn pending_match(pending_match_id: i64) -> PendingVoteSnapshot {
     PendingVoteSnapshot {
         pending_match_id,
@@ -142,50 +182,24 @@ fn add_abort(service: &TestService, user_id: i64, is_admin: bool) {
 fn test_no_pending_match_reports_no_votes_and_not_ready() {
     let service = service(Vec::new());
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts::default()
     );
-    assert_eq!(
-        service
-            .get_non_admin_submission_count(implicit_key())
-            .expect("count"),
-        0
-    );
-    assert_eq!(
-        service
-            .get_abort_submission_count(implicit_key())
-            .expect("count"),
-        0
-    );
-    assert_eq!(
-        service
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
-        None
-    );
-    assert!(!service.can_record_match(implicit_key()).expect("ready"));
-    assert!(!service.can_abort_match(implicit_key()).expect("ready"));
-    assert!(!service.has_admin_submission(implicit_key()).expect("admin"));
-    assert!(
-        !service
-            .has_admin_abort_submission(implicit_key())
-            .expect("admin abort")
-    );
+    assert_eq!(service.record_vote_count(implicit_key()), 0);
+    assert_eq!(service.abort_vote_count(implicit_key()), 0);
+    assert_eq!(service.record_result(implicit_key()), None);
+    assert!(service.record_result(implicit_key()).is_none());
+    assert!(!service.abort_ready(implicit_key()));
+    assert!(service.admin_votes(implicit_key()).is_empty());
 }
 
 #[test]
 fn test_query_for_unknown_match_id_is_safe() {
     let service = populated_service();
     let missing = explicit_key(1_000);
-    assert_eq!(
-        service.get_vote_counts(missing).expect("counts"),
-        MatchVoteCounts::default()
-    );
-    assert!(!service.can_record_match(missing).expect("ready"));
-    assert_eq!(
-        service.get_pending_record_result(missing).expect("result"),
-        None
-    );
+    assert_eq!(service.vote_counts(missing), MatchVoteCounts::default());
+    assert!(service.record_result(missing).is_none());
+    assert_eq!(service.record_result(missing), None);
 }
 
 #[test]
@@ -221,7 +235,7 @@ fn test_invalid_result_string_rejected() {
             ))
         ));
     }
-    assert_eq!(service.port().state().cas_calls, 0);
+    assert_eq!(service.port.state().cas_calls, 0);
 }
 
 #[test]
@@ -275,7 +289,7 @@ fn test_duplicate_identical_vote_is_idempotent() {
         }
     );
     assert_eq!((result.total_count, result.non_admin_count), (1, 1));
-    assert_eq!(service.port().state().cas_calls, 1);
+    assert_eq!(service.port.state().cas_calls, 1);
 }
 
 #[test]
@@ -288,10 +302,10 @@ fn test_non_participant_cannot_vote_on_result() {
         ))
     ));
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts::default()
     );
-    assert!(!service.can_record_match(implicit_key()).expect("ready"));
+    assert!(service.record_result(implicit_key()).is_none());
 }
 
 #[test]
@@ -330,37 +344,22 @@ fn test_persisted_ineligible_result_votes_do_not_count_toward_quorum() {
         .collect();
     let service = service(vec![pending]);
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts::default()
     );
-    assert_eq!(
-        service
-            .get_non_admin_submission_count(implicit_key())
-            .expect("count"),
-        0
-    );
-    assert_eq!(
-        service
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
-        None
-    );
+    assert_eq!(service.record_vote_count(implicit_key()), 0);
+    assert_eq!(service.record_result(implicit_key()), None);
     for user_id in 1..=3 {
         add_record(&service, user_id, "dire", false);
     }
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts {
             radiant: 0,
             dire: 3
         }
     );
-    assert_eq!(
-        service
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
-        Some(TeamSide::Dire)
-    );
+    assert_eq!(service.record_result(implicit_key()), Some(TeamSide::Dire));
 }
 
 #[test]
@@ -379,7 +378,7 @@ fn test_below_threshold_non_admin_votes_cannot_record() {
     );
     assert!(!result.is_ready);
     assert_eq!(result.result, None);
-    assert!(!service.can_record_match(implicit_key()).expect("ready"));
+    assert!(service.record_result(implicit_key()).is_none());
 }
 
 #[test]
@@ -392,7 +391,7 @@ fn test_third_matching_non_admin_vote_reaches_threshold() {
         .expect("third vote");
     assert!(result.is_ready);
     assert_eq!(result.result, Some(TeamSide::Radiant));
-    assert!(service.can_record_match(implicit_key()).expect("ready"));
+    assert!(service.record_result(implicit_key()).is_some());
 }
 
 #[test]
@@ -402,18 +401,13 @@ fn test_split_non_admin_votes_do_not_reach_threshold() {
         add_record(&service, user_id, side, false);
     }
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts {
             radiant: 2,
             dire: 2
         }
     );
-    assert_eq!(
-        service
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
-        None
-    );
+    assert_eq!(service.record_result(implicit_key()), None);
 }
 
 #[test]
@@ -444,7 +438,7 @@ fn test_single_admin_record_vote_is_decisive() {
     assert!(result.is_ready);
     assert_eq!(result.result, Some(TeamSide::Dire));
     assert_eq!(result.non_admin_count, 0);
-    assert!(service.has_admin_submission(implicit_key()).expect("admin"));
+    assert_eq!(service.admin_votes(implicit_key()), ["dire"]);
 }
 
 #[test]
@@ -454,12 +448,7 @@ fn test_admin_vote_overrides_contested_non_admin_majority() {
         add_record(&service, user_id, "radiant", false);
     }
     add_record(&service, 999, "dire", true);
-    assert_eq!(
-        service
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
-        Some(TeamSide::Dire)
-    );
+    assert_eq!(service.record_result(implicit_key()), Some(TeamSide::Dire));
 }
 
 #[test]
@@ -469,19 +458,14 @@ fn test_admin_vote_excluded_from_non_admin_tallies() {
     add_record(&service, 2, "radiant", false);
     add_record(&service, 999, "radiant", true);
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts {
             radiant: 2,
             dire: 0
         }
     );
-    assert_eq!(
-        service
-            .get_non_admin_submission_count(implicit_key())
-            .expect("count"),
-        2
-    );
-    assert!(service.can_record_match(implicit_key()).expect("ready"));
+    assert_eq!(service.record_vote_count(implicit_key()), 2);
+    assert!(service.record_result(implicit_key()).is_some());
 }
 
 #[test]
@@ -491,12 +475,8 @@ fn test_single_admin_abort_vote_is_decisive() {
         .add_abort_submission(implicit_key(), 999, true)
         .expect("admin abort");
     assert!(result.is_ready);
-    assert!(
-        service
-            .has_admin_abort_submission(implicit_key())
-            .expect("admin abort")
-    );
-    assert!(service.can_abort_match(implicit_key()).expect("ready"));
+    assert_eq!(service.admin_votes(implicit_key()), ["abort"]);
+    assert!(service.abort_ready(implicit_key()));
 }
 
 #[test]
@@ -522,7 +502,7 @@ fn test_fourth_non_admin_abort_reaches_threshold() {
         .expect("fourth abort");
     assert_eq!(result.non_admin_count, 4);
     assert!(result.is_ready);
-    assert!(service.can_abort_match(implicit_key()).expect("ready"));
+    assert!(service.abort_ready(implicit_key()));
 }
 
 #[test]
@@ -532,29 +512,19 @@ fn test_abort_votes_do_not_count_as_record_votes() {
         add_abort(&service, user_id, false);
     }
     assert_eq!(
-        service.get_vote_counts(implicit_key()).expect("counts"),
+        service.vote_counts(implicit_key()),
         MatchVoteCounts::default()
     );
-    assert!(!service.can_record_match(implicit_key()).expect("ready"));
-    assert_eq!(
-        service
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
-        None
-    );
+    assert!(service.record_result(implicit_key()).is_none());
+    assert_eq!(service.record_result(implicit_key()), None);
 }
 
 #[test]
 fn test_admin_abort_vote_does_not_make_match_recordable() {
     let service = populated_service();
     add_abort(&service, 999, true);
-    assert!(
-        !service
-            .has_admin_submission(implicit_key())
-            .expect("admin record")
-    );
-    assert!(!service.can_record_match(implicit_key()).expect("record"));
-    assert!(service.can_abort_match(implicit_key()).expect("abort"));
+    assert!(service.record_result(implicit_key()).is_none());
+    assert!(service.abort_ready(implicit_key()));
 }
 
 #[test]
@@ -565,7 +535,7 @@ fn test_duplicate_abort_vote_is_idempotent() {
         .add_abort_submission(implicit_key(), 1, false)
         .expect("duplicate abort");
     assert_eq!((result.non_admin_count, result.total_count), (1, 1));
-    assert_eq!(service.port().state().cas_calls, 1);
+    assert_eq!(service.port.state().cas_calls, 1);
 }
 
 #[test]
@@ -577,12 +547,7 @@ fn test_non_lobby_player_cannot_vote_to_abort() {
             MatchVotingPolicyError::AbortVoterNotEligible
         ))
     ));
-    assert_eq!(
-        service
-            .get_abort_submission_count(implicit_key())
-            .expect("count"),
-        0
-    );
+    assert_eq!(service.abort_vote_count(implicit_key()), 0);
 }
 
 #[test]
@@ -608,17 +573,15 @@ fn test_votes_persist_across_service_instances() {
     }
     let reloaded = MatchVotingService::new(port);
     assert_eq!(
-        reloaded.get_vote_counts(implicit_key()).expect("counts"),
+        reloaded.vote_counts(implicit_key()),
         MatchVoteCounts {
             radiant: 3,
             dire: 0
         }
     );
-    assert!(reloaded.can_record_match(implicit_key()).expect("ready"));
+    assert!(reloaded.record_result(implicit_key()).is_some());
     assert_eq!(
-        reloaded
-            .get_pending_record_result(implicit_key())
-            .expect("result"),
+        reloaded.record_result(implicit_key()),
         Some(TeamSide::Radiant)
     );
 }
@@ -632,12 +595,10 @@ fn test_votes_isolated_between_concurrent_matches() {
     service
         .add_record_submission(explicit_key(1), 999, "radiant", true)
         .expect("match A admin vote");
-    assert!(service.can_record_match(explicit_key(1)).expect("match A"));
-    assert!(!service.can_record_match(explicit_key(2)).expect("match B"));
+    assert!(service.record_result(explicit_key(1)).is_some());
+    assert!(service.record_result(explicit_key(2)).is_none());
     assert_eq!(
-        service
-            .get_vote_counts(explicit_key(2))
-            .expect("match B counts"),
+        service.vote_counts(explicit_key(2)),
         MatchVoteCounts::default()
     );
 }

@@ -17,8 +17,11 @@
 //! absent.
 
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::dota_lobby::LobbyKind;
 
-use crate::registration::{InteractionOption, InteractionValue};
+use crate::registration::{
+    CommandOptionKind, CommandOptionSpec, InteractionOption, InteractionValue,
+};
 
 /// Find the raw value of a top-level option by name.
 pub fn option_value<'a>(
@@ -65,6 +68,20 @@ pub fn boolean_option(options: &[InteractionOption], name: &str) -> Option<bool>
         Some(InteractionValue::Boolean(value)) => Some(*value),
         _ => None,
     }
+}
+
+/// The optional `lobby` choice, read back with [`selected_lobby`].
+#[must_use]
+pub fn lobby_choice_option(description: &str) -> CommandOptionSpec {
+    CommandOptionSpec::new("lobby", description, CommandOptionKind::String)
+        .string_choices(LobbyKind::ALL.map(|kind| (kind.label(), kind.as_str())))
+}
+
+/// Read the `lobby` choice; `Ok(None)` means the player left it out.
+pub fn selected_lobby(options: &[InteractionOption]) -> Result<Option<LobbyKind>, String> {
+    string_value(option_value(options, "lobby"), "lobby")?
+        .map(|value| LobbyKind::parse(&value).ok_or_else(|| format!("unknown lobby {value:?}")))
+        .transpose()
 }
 
 /// A resolved user option with its SQLite-signed ID.

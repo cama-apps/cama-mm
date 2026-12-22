@@ -40,28 +40,6 @@ impl ManaProtectionRepository {
         open_runtime_connection(&self.path)
     }
 
-    pub fn reconcile_guardian(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        since_timestamp: i64,
-        mana_date: &str,
-        now: i64,
-    ) -> Result<i64, ManaProtectionRepositoryError> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let refunded = reconcile_one(
-            &transaction,
-            discord_id,
-            guild_id.unwrap_or_default(),
-            since_timestamp,
-            mana_date,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(refunded)
-    }
-
     /// Reconcile an ordered batch under one write lock. Each recipient is
     /// isolated by a savepoint; a malformed recipient is omitted while the
     /// remaining claims commit, matching Python's `dict[id] = Exception`

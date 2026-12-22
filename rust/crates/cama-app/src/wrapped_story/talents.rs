@@ -27,8 +27,6 @@ pub struct TalentTier {
 }
 
 pub const TALENT_LEVELS: [u8; 4] = [25, 20, 15, 10];
-/// Longest option text, in characters.
-pub const MAX_TALENT_TEXT: usize = 18;
 
 /// Known results each side of a pair needs.
 const MIN_SIDE_GAMES: usize = 5;
@@ -200,6 +198,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    /// Longest option text, in characters, that fits the card.
+    const MAX_TALENT_TEXT: usize = 18;
 
     fn game(id: i64) -> DistinctMatch {
         DistinctMatch {

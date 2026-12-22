@@ -45,22 +45,19 @@ impl ReminderRepository {
         open_runtime_connection(&self.path)
     }
 
+    /// Everything the free-dig cooldown depends on, for each player who has dug.
     pub fn dig_anchors_bulk(
         &self,
         discord_ids: &[i64],
         guild_id: Option<i64>,
-    ) -> Result<BTreeMap<i64, Option<DigReminderAnchor>>, ReminderRepositoryError> {
+    ) -> Result<BTreeMap<i64, DigReminderAnchor>, ReminderRepositoryError> {
         let unique_ids: Vec<_> = discord_ids
             .iter()
             .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let mut anchors: BTreeMap<_, _> = unique_ids
-            .iter()
-            .copied()
-            .map(|discord_id| (discord_id, None))
-            .collect();
+        let mut anchors = BTreeMap::new();
         if unique_ids.is_empty() {
             return Ok(anchors);
         }
@@ -75,24 +72,22 @@ impl ReminderRepository {
                 "SELECT discord_id,last_dig_at,mutations,injury_state,
                         COALESCE(stat_stamina,0),temp_curses
                    FROM tunnels
-                  WHERE guild_id=? AND discord_id IN ({placeholders})"
+                  WHERE guild_id=? AND last_dig_at IS NOT NULL
+                    AND discord_id IN ({placeholders})"
             );
             let mut statement = connection.prepare(&sql)?;
             let parameters = std::iter::once(guild_id).chain(chunk.iter().copied());
             let rows = statement.query_map(params_from_iter(parameters), |row| {
-                let last_dig_at = row.get::<_, Option<i64>>(1)?;
-                let anchor = if let Some(last_dig_at) = last_dig_at {
-                    Some(DigReminderAnchor {
-                        last_dig_at,
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    DigReminderAnchor {
+                        last_dig_at: row.get(1)?,
                         mutations_json: row.get(2)?,
                         injury_state_json: row.get(3)?,
                         stat_stamina: row.get(4)?,
                         temp_curse_json: row.get(5)?,
-                    })
-                } else {
-                    None
-                };
-                Ok((row.get::<_, i64>(0)?, anchor))
+                    },
+                ))
             })?;
             for row in rows {
                 let (discord_id, anchor) = row?;

@@ -2,16 +2,25 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::player::Player;
 
 pub const STEAM_INDIVIDUAL_BASE: u64 = 76_561_197_960_265_728;
 pub const LOWSKILL_RATING_CUTOFF: f64 = 1_500.0;
+pub const AMBIGUOUS_LOBBY_MESSAGE: &str = concat!(
+    "❓ You're queued in both 🍽️ All You Can Feed and 🧀 Whine & Cheese — ",
+    "add the `lobby` option to pick one."
+);
 
 pub fn is_lowskill_eligible(glicko_rating: Option<f64>) -> bool {
     glicko_rating.is_some_and(|rating| rating < LOWSKILL_RATING_CUTOFF)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum LobbyKind {
     #[default]
     Open,
@@ -19,6 +28,22 @@ pub enum LobbyKind {
 }
 
 impl LobbyKind {
+    pub const ALL: [Self; 2] = [Self::Open, Self::LowSkill];
+
+    /// The value stored in SQLite and sent by command options.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::LowSkill => "lowskill",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+
     /// Unset lobby overrides inherit the original all-lobby preferences.
     pub fn preferred_roles(self, player: &Player) -> Option<&Vec<String>> {
         match self {

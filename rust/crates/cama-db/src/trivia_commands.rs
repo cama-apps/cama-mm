@@ -150,42 +150,6 @@ impl TriviaCommandsRepository {
             .map_err(Into::into)
     }
 
-    pub fn adjust_balance(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        amount: i64,
-    ) -> Result<i64, TriviaCommandsRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE players SET
-                 jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
-                 lowest_balance_ever = MIN(
-                     COALESCE(lowest_balance_ever, COALESCE(jopacoin_balance, 0) + ?1),
-                     COALESCE(jopacoin_balance, 0) + ?1
-                 ),
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![amount, discord_id, guild_id],
-        )?;
-        if changed == 0 {
-            return Err(TriviaCommandsRepositoryError::MissingPlayer {
-                discord_id,
-                guild_id,
-            });
-        }
-        let balance = transaction.query_row(
-            "SELECT COALESCE(jopacoin_balance, 0)
-             FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )?;
-        transaction.commit()?;
-        Ok(balance)
-    }
-
     /// Settle one correct answer in a single `BEGIN IMMEDIATE` transaction:
     /// credit the gross reward, withhold the shared profit deductions as their
     /// own ledger rows, then move the Plains tithe (a share of what the player

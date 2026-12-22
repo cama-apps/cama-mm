@@ -4,16 +4,14 @@ use std::sync::Arc;
 
 use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResolver};
 use crate::embed_colors::DISCORD_BLUE;
-use crate::option_ext::{integer_option, string_option};
+use crate::option_ext::{integer_option, lobby_choice_option, selected_lobby, string_option};
 use crate::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionRequest,
-    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
-    RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionRequest, InteractionResponder,
+    InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 use async_trait::async_trait;
 use cama_app::draft::DraftStateManager;
-use cama_app::embeds::LobbyKind;
 use cama_app::herogrid::{
     HeroGridAttachment, HeroGridCommandError, HeroGridCommandOutcome, HeroGridCommandRequest,
     HeroGridCommandService, HeroGridSource, HeroGridSources, Teams,
@@ -21,6 +19,7 @@ use cama_app::herogrid::{
 use cama_db::herogrid_repository::{
     HeroGridDataPort, HeroGridRepository, PersistedHeroGridSources,
 };
+use cama_domain::dota_lobby::LobbyKind;
 use tracing::{error, warn};
 
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
@@ -61,18 +60,16 @@ impl RegistrationProvider for HeroGridRegistrationProvider {
             description: "Generate a player x hero grid showing hero pools and win rates"
                 .to_owned(),
             options: vec![
-                CommandOptionSpec {
-                    choices: vec![
-                        string_choice("Auto (lobby if available)", "auto"),
-                        string_choice("Current Lobby", "lobby"),
-                        string_choice("All Players", "all"),
-                    ],
-                    ..CommandOptionSpec::new(
-                        "source",
-                        "Player source: auto picks lobby if available, otherwise all players",
-                        CommandOptionKind::String,
-                    )
-                },
+                CommandOptionSpec::new(
+                    "source",
+                    "Player source: auto picks lobby if available, otherwise all players",
+                    CommandOptionKind::String,
+                )
+                .string_choices([
+                    ("Auto (lobby if available)", "auto"),
+                    ("Current Lobby", "lobby"),
+                    ("All Players", "all"),
+                ]),
                 CommandOptionSpec::new(
                     "min_games",
                     "Minimum games on a hero for it to appear (default: 2)",
@@ -83,27 +80,10 @@ impl RegistrationProvider for HeroGridRegistrationProvider {
                     "Maximum number of players to include",
                     CommandOptionKind::Integer,
                 ),
-                CommandOptionSpec {
-                    choices: vec![
-                        string_choice("🍽️ All You Can Feed", "open"),
-                        string_choice("🧀 Whine & Cheese", "lowskill"),
-                    ],
-                    ..CommandOptionSpec::new(
-                        "lobby",
-                        "Lobby to read (defaults to the lobby you're in)",
-                        CommandOptionKind::String,
-                    )
-                },
+                lobby_choice_option("Lobby to read (defaults to the lobby you're in)"),
             ],
             handler: self.handler.clone(),
         })
-    }
-}
-
-fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
-    CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
     }
 }
 
@@ -151,7 +131,7 @@ impl InteractionHandler for HeroGridHandler {
         }
 
         let source = parse_source(string_option(&options, "source"))?;
-        let explicit_lobby = parse_lobby(string_option(&options, "lobby"))?;
+        let explicit_lobby = selected_lobby(&options)?;
         let min_games = integer_option(&options, "min_games").unwrap_or(2);
         let limit = integer_option(&options, "limit");
         let repository = self.repository.clone();
@@ -202,7 +182,6 @@ impl InteractionHandler for HeroGridHandler {
                 .execute(&HeroGridCommandRequest {
                     source,
                     guild_id: Some(guild_id),
-                    invoking_user_id: Some(user_id),
                     explicit_lobby,
                     min_games,
                     limit,
@@ -242,19 +221,11 @@ fn possible_hero_grid_player_ids(sources: &HeroGridSources) -> BTreeSet<i64> {
         .open_lobby
         .iter()
         .chain(&sources.low_skill_lobby)
+        .chain(&sources.draft_pool_ids)
         .chain(&sources.last_match_ids)
         .copied()
         .collect::<BTreeSet<_>>();
-    if let Some(draft_pool_ids) = &sources.draft_pool_ids {
-        player_ids.extend(draft_pool_ids);
-    }
-    for teams in [
-        sources.invoking_pending_match.as_ref(),
-        sources.guild_pending_match.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    if let Some(teams) = &sources.pending_match {
         player_ids.extend(teams.radiant.iter().chain(&teams.dire).copied());
     }
     player_ids
@@ -270,13 +241,16 @@ fn runtime_sources(
     draft_states: &DraftStateManager,
     guild_id: i64,
 ) -> HeroGridSources {
-    let draft_pool_ids = draft_states.get_state(Some(guild_id)).map(|state| {
-        state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .player_pool_ids
-            .clone()
-    });
+    let draft_pool_ids = draft_states
+        .get_state(Some(guild_id))
+        .map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .player_pool_ids
+                .clone()
+        })
+        .unwrap_or_default();
     HeroGridSources {
         open_lobby: persisted.open_lobby,
         low_skill_lobby: persisted.low_skill_lobby,
@@ -291,12 +265,9 @@ fn runtime_sources(
                 }
             })
             .collect(),
-        invoking_pending_match: persisted.invoking_pending_match.map(teams),
-        guild_pending_match: persisted.guild_pending_match.map(teams),
-        invoking_pending_lookup_available: true,
+        pending_match: persisted.invoking_pending_match.map(teams),
         draft_pool_ids,
         last_match_ids: persisted.last_match_ids,
-        ..HeroGridSources::default()
     }
 }
 
@@ -310,15 +281,6 @@ fn parse_source(value: Option<&str>) -> Result<HeroGridSource, String> {
         "lobby" => Ok(HeroGridSource::Lobby),
         "all" => Ok(HeroGridSource::All),
         value => Err(format!("invalid Hero Grid source {value:?}")),
-    }
-}
-
-fn parse_lobby(value: Option<&str>) -> Result<Option<LobbyKind>, String> {
-    match value {
-        None => Ok(None),
-        Some("open") => Ok(Some(LobbyKind::Open)),
-        Some("lowskill") => Ok(Some(LobbyKind::LowSkill)),
-        Some(value) => Err(format!("invalid Hero Grid lobby {value:?}")),
     }
 }
 
@@ -346,6 +308,7 @@ fn attachment_response(attachment: HeroGridAttachment) -> InteractionResponse {
 
 #[cfg(all(test, feature = "runtime-test-core"))]
 mod tests {
+    use crate::registration::CommandOptionChoice;
     use std::sync::Mutex;
 
     use crate::registration::{InteractionOption, InteractionResponseError, InteractionValue};
@@ -354,6 +317,13 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
+
+    fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
+        CommandOptionChoice::String {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
 
     #[derive(Default)]
     struct CapturedResponses {
@@ -492,7 +462,6 @@ mod tests {
                 .bytes
                 .starts_with(b"\x89PNG\r\n\x1a\n")
         );
-        assert!(!registry.global_command_sync_enabled());
     }
 
     #[test]
@@ -562,7 +531,6 @@ mod tests {
                 ),
             ]
         );
-        assert!(!registry.global_command_sync_enabled());
     }
 
     #[test]
@@ -617,7 +585,7 @@ mod tests {
 
         let drafts = DraftStateManager::default();
         let draft = drafts
-            .create_draft(Some(42), cama_app::draft::LobbyKind::Open)
+            .create_draft(Some(42), LobbyKind::Open)
             .expect("create live draft");
         draft
             .lock()
@@ -629,7 +597,7 @@ mod tests {
             sources.invoking_user_lobbies,
             [LobbyKind::Open, LobbyKind::LowSkill]
         );
-        assert_eq!(sources.draft_pool_ids, Some(vec![60, 61]));
+        assert_eq!(sources.draft_pool_ids, [60, 61]);
         assert_eq!(sources.last_match_ids, [70, 71, 72]);
     }
 

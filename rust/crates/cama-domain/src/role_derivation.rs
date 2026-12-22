@@ -50,23 +50,6 @@ pub struct LaneStats {
     pub wards: Option<i64>,
 }
 
-impl LaneStats {
-    #[must_use]
-    pub const fn new(lane_role: i64, last_hits_at_10: i64) -> Self {
-        Self {
-            lane_role: Some(lane_role),
-            last_hits_at_10: Some(last_hits_at_10),
-            wards: None,
-        }
-    }
-
-    #[must_use]
-    pub const fn with_wards(mut self, wards: i64) -> Self {
-        self.wards = Some(wards);
-        self
-    }
-}
-
 /// Why a team's lane data could not be resolved into five distinct positions.
 ///
 /// Carried so a backfill can report *why* it skipped rows instead of only how

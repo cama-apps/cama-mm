@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use cama_app::dota_info::DotaInfoSource;
 use cama_app::dotabase_sqlite::DotabaseSqliteSource;
-use cama_app::hero_lookup::{HeroImageSize, HeroLookup, HeroRoleClass};
+use cama_app::hero_lookup::{HeroImageSize, HeroLookup};
 use cama_app::trivia_data::{TriviaDataRegistry, TriviaDataSource};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -141,7 +141,6 @@ fn dotabase_success_recording_replays_through_public_adapters() {
     );
     assert_eq!(registry.load_facets().expect("recorded facets").len(), 3);
 
-    let source = registry.source();
     assert_eq!(source.all_heroes().expect("hero choices").len(), 2);
     assert_eq!(source.all_abilities().expect("ability choices").len(), 2);
     let anti_mage = source
@@ -165,9 +164,6 @@ fn dotabase_success_recording_replays_through_public_adapters() {
     assert_eq!(meat_hook.damage_type.as_deref(), Some("Pure"));
 
     let lookup = HeroLookup::new(&path);
-    assert_eq!(lookup.color(1), Some(0x78_40_94));
-    assert_eq!(lookup.roles(1), ["Carry", "Escape", "Nuker"]);
-    assert_eq!(lookup.classify_role(1), HeroRoleClass::Core);
     assert_eq!(
         lookup.image_url(1, HeroImageSize::Full).as_deref(),
         Some(

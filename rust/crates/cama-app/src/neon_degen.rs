@@ -1,20 +1,18 @@
-//! Typed Neon Degen/JOPA-T policies.
-//!
-//! The module deliberately keeps Discord, SQLite, image encoding, and model
-//! providers behind data contracts, so the trigger, privacy, persistence, and
-//! upload policies stay testable without a live bot process.
+//! Neon, the bot's running commentary: which events earn a line, how often, and
+//! what the line says or shows. `/dig` lines live in [`crate::dig_neon`].
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 
+use cama_db::neon_events::NeonEventRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::formatting::format_grouped;
 use cama_domain::openskill::CamaOpenSkillSystem;
 use fontdue::Font;
 use gif::{Encoder, Frame, Repeat};
 
-use crate::dig_neon::{BigWinFlavor, BigWinSource};
 use crate::font_assets::{DejaVuFace, dejavu_font};
 use crate::jopat_match_routing::{
     ContractGifRenderer, POST_MATCH_GIF_CHANCE, PostMatchGifPort, post_match_gif_theme,
@@ -22,10 +20,7 @@ use crate::jopat_match_routing::{
 use crate::jopat_post_match::{
     JopatPostMatchContext, SeededJopatChoice, choose_protocol, render_fallback,
 };
-use crate::neon_bigwin_media::render_big_win;
-
-const DISCORD_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
-const DEFAULT_COOLDOWN_SECONDS: u64 = 60;
+use crate::neon_bigwin_media::{BigWinFlavor, BigWinSource, render_big_win};
 
 #[must_use]
 pub fn ansi_block(text: &str) -> String {
@@ -66,12 +61,19 @@ fn strip_sgr(text: &str) -> String {
     output
 }
 
-/// Small dependency-free entropy source. Runtime adapters should seed it from
-/// operating-system entropy; tests can inject exact roll samples.
+/// The dice behind every Neon line.
 #[derive(Clone, Debug)]
 pub struct RollSource {
-    state: u64,
-    queued: VecDeque<f64>,
+    random: fastrand::Rng,
+    #[cfg(any(test, feature = "test-support"))]
+    script: RollScript,
+}
+
+/// Rolls a test queued, and every chance that was rolled.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, Default)]
+struct RollScript {
+    queued: std::collections::VecDeque<f64>,
     observed_chances: Vec<f64>,
 }
 
@@ -79,36 +81,30 @@ impl RollSource {
     #[must_use]
     pub fn seeded(seed: u64) -> Self {
         Self {
-            state: seed.max(1),
-            queued: VecDeque::new(),
-            observed_chances: Vec::new(),
+            random: fastrand::Rng::with_seed(seed),
+            #[cfg(any(test, feature = "test-support"))]
+            script: RollScript::default(),
         }
-    }
-
-    pub fn queue(&mut self, samples: impl IntoIterator<Item = f64>) {
-        self.queued.extend(samples);
     }
 
     fn sample(&mut self) -> f64 {
-        if let Some(sample) = self.queued.pop_front() {
-            return sample.clamp(0.0, 1.0);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(sample) = self.script.queued.pop_front() {
+            return sample;
         }
-        let mut state = self.state;
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        self.state = state;
-        (state as f64) / (u64::MAX as f64)
+        self.random.f64()
     }
 
-    fn roll(&mut self, chance: f64) -> bool {
-        self.observed_chances.push(chance);
+    pub(crate) fn roll(&mut self, chance: f64) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        self.script.observed_chances.push(chance);
         self.sample() < chance
     }
 
-    #[must_use]
-    pub fn observed_chances(&self) -> &[f64] {
-        &self.observed_chances
+    /// One of `options`, each equally likely.
+    pub(crate) fn pick<T: Copy>(&mut self, options: &[T]) -> T {
+        let index = (self.sample() * options.len() as f64) as usize;
+        options[index.min(options.len() - 1)]
     }
 }
 
@@ -124,8 +120,7 @@ pub fn corrupt_text(text: &str, intensity: f64, random: &mut RollSource) -> Stri
             if character == ' ' || random.sample() >= intensity {
                 character
             } else {
-                let index = (random.sample() * GLITCHES.len() as f64) as usize;
-                GLITCHES[index.min(GLITCHES.len() - 1)]
+                random.pick(GLITCHES)
             }
         })
         .collect()
@@ -391,12 +386,11 @@ pub fn render_lobby_join(name: &str, queue_position: usize, random: &mut RollSou
         "Queue secured. Judgment pending.",
         "The queue grows. So do expectations.",
     ];
-    let index = (random.sample() * CLOSING_LINES.len() as f64) as usize;
     terminal_lines(&[
         "QUEUE JOIN".into(),
         format!("Client: {name}"),
         format!("Position: {queue_position}"),
-        CLOSING_LINES[index.min(CLOSING_LINES.len() - 1)].into(),
+        random.pick(CLOSING_LINES).into(),
     ])
 }
 
@@ -419,13 +413,12 @@ pub fn render_rivalry_detected(player1: &str, player2: &str, games: u32, winrate
     ])
 }
 
-/// Encoded animation contract passed to the future Discord attachment adapter.
+/// An encoded animation, ready to attach to a message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GifAsset {
     pub kind: &'static str,
     pub bytes: Vec<u8>,
     pub frame_durations_ms: Vec<u32>,
-    pub shared_palette: bool,
 }
 
 impl GifAsset {
@@ -598,13 +591,6 @@ impl GifAsset {
                 }
             },
         )
-    }
-
-    #[must_use]
-    pub fn upload_safe(&self) -> bool {
-        self.bytes.starts_with(b"GIF")
-            && !self.bytes.is_empty()
-            && self.bytes.len() < DISCORD_UPLOAD_LIMIT
     }
 }
 
@@ -930,7 +916,6 @@ where
         kind,
         bytes,
         frame_durations_ms: durations.to_vec(),
-        shared_palette: true,
     }
 }
 
@@ -978,7 +963,6 @@ where
         kind,
         bytes,
         frame_durations_ms: durations.to_vec(),
-        shared_palette: true,
     }
 }
 
@@ -1392,390 +1376,217 @@ pub fn render_win_streak_record(name: &str, streak: i64) -> String {
     ])
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct EventKey {
-    pub discord_id: u64,
-    pub guild_id: u64,
-    pub event_type: String,
-}
-
-impl EventKey {
-    #[must_use]
-    pub fn new(discord_id: u64, guild_id: Option<u64>, event_type: impl Into<String>) -> Self {
-        Self {
-            discord_id,
-            guild_id: guild_id.unwrap_or(0),
-            event_type: event_type.into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreError(pub String);
-
-impl fmt::Display for StoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for StoreError {}
-
-/// SQLite-backed implementations must preserve the Python repository's
-/// `INSERT OR IGNORE` and write-error propagation semantics.
-pub trait NeonEventPort: Send + Sync {
-    fn load_one_time_events(&self) -> Result<Vec<EventKey>, StoreError>;
-    fn check_one_time_event(&self, key: &EventKey) -> Result<bool, StoreError>;
-    fn persist_one_time_event(&self, key: EventKey, layer: u8) -> Result<(), StoreError>;
-}
-
-#[derive(Debug, Default)]
-struct MemoryEventState {
-    events: HashMap<EventKey, u8>,
-    fail_writes: bool,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct MemoryNeonEventPort {
-    state: Arc<Mutex<MemoryEventState>>,
-}
-
-impl MemoryNeonEventPort {
-    pub fn fail_writes(&self, fail: bool) {
-        self.state.lock().expect("memory event lock").fail_writes = fail;
-    }
-}
-
-impl NeonEventPort for MemoryNeonEventPort {
-    fn load_one_time_events(&self) -> Result<Vec<EventKey>, StoreError> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| StoreError("event store lock poisoned".into()))?
-            .events
-            .keys()
-            .cloned()
-            .collect())
-    }
-
-    fn check_one_time_event(&self, key: &EventKey) -> Result<bool, StoreError> {
-        Ok(self
-            .state
-            .lock()
-            .map_err(|_| StoreError("event store lock poisoned".into()))?
-            .events
-            .contains_key(key))
-    }
-
-    fn persist_one_time_event(&self, key: EventKey, layer: u8) -> Result<(), StoreError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| StoreError("event store lock poisoned".into()))?;
-        if state.fail_writes {
-            return Err(StoreError("database is locked".into()));
-        }
-        state.events.entry(key).or_insert(layer);
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NeonResult {
-    pub layer: u8,
     pub text_block: Option<String>,
     pub gif_file: Option<GifAsset>,
-    pub footer_text: Option<String>,
 }
 
 impl NeonResult {
     #[must_use]
-    pub fn text(layer: u8, text_block: impl Into<String>) -> Self {
+    pub fn text(text_block: impl Into<String>) -> Self {
         Self {
-            layer,
             text_block: Some(text_block.into()),
             gif_file: None,
-            footer_text: None,
         }
     }
 
-    fn with_gif(mut self, gif: GifAsset) -> Self {
+    pub(crate) fn with_gif(mut self, gif: GifAsset) -> Self {
         self.gif_file = Some(gif);
         self
     }
 }
 
+/// Deployment settings for Neon lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NeonConfig {
+    pub enabled: bool,
+    /// How long a player waits between ordinary lines.
+    pub cooldown_seconds: i64,
+    /// The betting service's debt floor; reaching it is an event of its own.
+    pub max_debt: i64,
+    /// A win of `bigwin_min_payout` or more is announced with a chance that
+    /// climbs from `bigwin_floor` to 95% at `bigwin_full_payout`.
+    pub bigwin_floor: f64,
+    pub bigwin_full_payout: i64,
+    pub bigwin_min_payout: i64,
+    /// Chance of an ordinary `/dig` line before its scale raises it.
+    pub dig_chance: f64,
+}
+
+impl Default for NeonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cooldown_seconds: 60,
+            max_debt: 500,
+            bigwin_floor: 0.05,
+            bigwin_full_payout: 5_000,
+            bigwin_min_payout: 500,
+            dig_chance: 0.12,
+        }
+    }
+}
+
+/// Decides whether an event earns a Neon line, and renders it.
 pub struct NeonDegenService {
-    enabled: bool,
-    cooldown_seconds: u64,
-    max_debt: i64,
-    bigwin_floor: f64,
-    bigwin_full_payout: i64,
-    bigwin_min_payout: i64,
-    now_seconds: u64,
-    cooldowns: HashMap<(u64, u64), u64>,
-    one_time_seen: HashSet<EventKey>,
-    event_port: Option<Arc<dyn NeonEventPort>>,
-    player_names: Option<Arc<dyn NeonPlayerNames>>,
-    pub rolls: RollSource,
+    pub(crate) config: NeonConfig,
+    /// When each player last got a line, by player and guild.
+    last_fired: HashMap<(i64, i64), i64>,
+    events: NeonEventRepository,
+    player_names: Arc<dyn NeonPlayerNames>,
+    pub(crate) rolls: RollSource,
 }
 
 /// Readable display names for the players Neon copy names. Lookups must be
 /// cache-only, because Neon runs under its service lock on async paths.
 pub trait NeonPlayerNames: Send + Sync {
-    fn cached_display_name(&self, guild_id: Option<u64>, discord_id: u64) -> Option<String>;
-}
-
-impl fmt::Debug for NeonDegenService {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("NeonDegenService")
-            .field("enabled", &self.enabled)
-            .field("cooldown_seconds", &self.cooldown_seconds)
-            .field("max_debt", &self.max_debt)
-            .field("now_seconds", &self.now_seconds)
-            .field("cooldowns", &self.cooldowns)
-            .field("one_time_seen", &self.one_time_seen)
-            .field("rolls", &self.rolls)
-            .finish_non_exhaustive()
-    }
+    fn cached_display_name(&self, guild_id: i64, discord_id: i64) -> Option<String>;
 }
 
 impl NeonDegenService {
     #[must_use]
-    pub fn new(seed: u64) -> Self {
+    pub fn new(
+        config: NeonConfig,
+        events: NeonEventRepository,
+        player_names: Arc<dyn NeonPlayerNames>,
+    ) -> Self {
         Self {
-            enabled: true,
-            cooldown_seconds: DEFAULT_COOLDOWN_SECONDS,
-            max_debt: 500,
-            bigwin_floor: 0.05,
-            bigwin_full_payout: 5_000,
-            bigwin_min_payout: 500,
-            now_seconds: 10_000,
-            cooldowns: HashMap::new(),
-            one_time_seen: HashSet::new(),
-            event_port: None,
-            player_names: None,
-            rolls: RollSource::seeded(seed),
+            config: NeonConfig {
+                max_debt: config.max_debt.max(0),
+                bigwin_floor: if config.bigwin_floor.is_finite() {
+                    config.bigwin_floor.clamp(0.0, 0.95)
+                } else {
+                    0.05
+                },
+                bigwin_full_payout: config.bigwin_full_payout.max(1),
+                ..config
+            },
+            last_fired: HashMap::new(),
+            events,
+            player_names,
+            rolls: RollSource::seeded(fastrand::u64(..)),
         }
     }
 
-    #[must_use]
-    pub fn with_event_port(seed: u64, event_port: Arc<dyn NeonEventPort>) -> Self {
-        let mut service = Self::new(seed);
-        service.one_time_seen = event_port
-            .load_one_time_events()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        service.event_port = Some(event_port);
-        service
+    /// Queue the next rolls; a roll of 0.0 always fires and 1.0 never does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn queue_rolls(&mut self, samples: impl IntoIterator<Item = f64>) {
+        self.rolls.script.queued.extend(samples);
     }
 
-    /// Resolve player names for Neon copy; without one, players read as
-    /// `Unknown player`.
-    pub fn set_player_names(&mut self, player_names: Arc<dyn NeonPlayerNames>) {
-        self.player_names = Some(player_names);
+    /// Every chance rolled so far.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn observed_chances(&self) -> &[f64] {
+        &self.rolls.script.observed_chances
     }
 
     /// The readable name Neon shows for a player: never an ID or part of one.
-    fn player_label(&self, discord_id: u64, guild_id: Option<u64>) -> String {
+    fn player_label(&self, discord_id: i64, guild_id: i64) -> String {
         self.player_names
-            .as_ref()
-            .and_then(|names| names.cached_display_name(guild_id, discord_id))
+            .cached_display_name(guild_id, discord_id)
             .and_then(|name| readable_player_name(&name).map(str::to_owned))
             .unwrap_or_else(|| UNKNOWN_PLAYER.to_owned())
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
+    /// Whether Neon is on and the player's cooldown has passed.
+    pub(crate) fn ready(&self, discord_id: i64, guild_id: i64) -> bool {
+        self.config.enabled
+            && self
+                .last_fired
+                .get(&(discord_id, guild_id))
+                .is_none_or(|last| unix_now() - last >= self.config.cooldown_seconds)
     }
 
-    /// Refresh the production clock used by the process-local Neon cooldown.
-    /// Deterministic tests may keep using the constructor's fixed default.
-    pub fn set_now_seconds(&mut self, now_seconds: u64) {
-        self.now_seconds = now_seconds;
+    pub(crate) fn mark_fired(&mut self, discord_id: i64, guild_id: i64) {
+        self.last_fired.insert((discord_id, guild_id), unix_now());
     }
 
-    /// Apply the deployment's configured Neon cooldown.
-    pub fn set_cooldown_seconds(&mut self, cooldown_seconds: u64) {
-        self.cooldown_seconds = cooldown_seconds;
-    }
-
-    /// Apply the same debt-floor value used by the betting/economy service.
-    /// Keeping this in the Neon policy avoids silently diverging when a
-    /// deployment changes `MAX_DEBT` from its historical 500 JC default.
-    pub fn set_max_debt(&mut self, max_debt: i64) {
-        self.max_debt = max_debt.max(0);
-    }
-
-    /// Apply the deployment's Python-compatible scaled big-win policy.
-    /// Invalid configuration is normalized to the same safe defaults used by
-    /// the standalone Neon service.
-    pub fn set_bigwin_policy(&mut self, floor: f64, full_payout: i64, min_payout: i64) {
-        self.bigwin_floor = if floor.is_finite() {
-            floor.clamp(0.0, 0.95)
-        } else {
-            0.05
-        };
-        self.bigwin_full_payout = full_payout.max(1);
-        self.bigwin_min_payout = min_payout.max(0);
-    }
-
-    pub fn queue_rolls(&mut self, samples: impl IntoIterator<Item = f64>) {
-        self.rolls.queue(samples);
-    }
-
-    fn normalized_guild(guild_id: Option<u64>) -> u64 {
-        guild_id.unwrap_or(0)
-    }
-
-    fn check_cooldown(&self, discord_id: u64, guild_id: Option<u64>) -> bool {
-        let key = (discord_id, Self::normalized_guild(guild_id));
-        self.cooldowns
-            .get(&key)
-            .is_none_or(|last| self.now_seconds.saturating_sub(*last) >= self.cooldown_seconds)
-    }
-
-    fn set_cooldown(&mut self, discord_id: u64, guild_id: Option<u64>) {
-        self.cooldowns.insert(
-            (discord_id, Self::normalized_guild(guild_id)),
-            self.now_seconds,
-        );
-    }
-
-    fn unseen(&mut self, key: &EventKey) -> bool {
-        if self.one_time_seen.contains(key) {
-            return false;
-        }
-        let persisted = self
-            .event_port
-            .as_ref()
-            .and_then(|port| port.check_one_time_event(key).ok())
-            .unwrap_or(false);
-        if persisted {
-            self.one_time_seen.insert(key.clone());
-            false
-        } else {
-            true
-        }
-    }
-
-    fn mark_one_time(&mut self, key: EventKey, layer: u8) -> Result<(), StoreError> {
-        if let Some(port) = &self.event_port {
-            port.persist_one_time_event(key.clone(), layer)?;
-        }
-        self.one_time_seen.insert(key);
-        Ok(())
+    /// Claim a one-time line for a player. False when it already fired or the
+    /// claim cannot be saved, so it is never posted twice.
+    fn claim_once(&self, discord_id: i64, guild_id: i64, event: &str, layer: i64) -> bool {
+        self.events
+            .claim_one_time_event(discord_id, guild_id, event, layer)
+            .unwrap_or(false)
     }
 
     #[must_use]
     pub fn on_balance_check(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         balance: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.30) {
+        if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.30) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            1,
-            render_balance_check(&self.player_label(discord_id, guild_id), balance),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_balance_check(
+            &self.player_label(discord_id, guild_id),
+            balance,
+        )))
     }
 
-    /// Python-compatible process-local cooldown-hit flavor hook.
+    /// A command refused because its cooldown is still running.
     #[must_use]
     pub fn on_cooldown_hit(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         cooldown_type: &str,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.40) {
+        if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.40) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(1, render_cooldown_hit(cooldown_type)))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_cooldown_hit(cooldown_type)))
     }
 
-    /// Variant used by durable wheel settlement paths that know the balance
-    /// immediately before the result.  Python's Freefall branch requires the
-    /// player to have started with at least 100 JC; keeping that input at the
-    /// call boundary prevents a negative result from being mistaken for a
-    /// high-balance collapse after a restart or concurrent debit.
+    /// A losing `/gamba` spin. Falling to zero or below from 100 JC or more has
+    /// a second chance at the freefall animation.
     #[must_use]
-    pub fn on_wheel_result_with_prior_balance(
+    pub fn on_wheel_loss(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
-        result_value: i64,
-        prior_balance: Option<i64>,
-        new_balance: i64,
+        discord_id: i64,
+        guild_id: i64,
+        loss: i64,
+        balance_before: i64,
+        balance_after: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled {
             return None;
         }
-        if result_value > 0 {
-            return self.on_big_win(
-                discord_id,
-                guild_id,
-                BigWinSource::Gamba,
-                result_value,
-                BigWinFlavor::BigWin,
-            );
-        }
-        if result_value < 0 && self.rolls.roll(0.30) {
-            self.set_cooldown(discord_id, guild_id);
-            return Some(NeonResult::text(
-                2,
-                render_wheel_bankrupt(&self.player_label(discord_id, guild_id), result_value),
-            ));
-        }
-        let freefall_eligible = prior_balance.is_some_and(|balance| balance >= 100)
-            || (prior_balance.is_none() && new_balance <= 0);
-        if result_value < 0 && freefall_eligible && new_balance <= 0 && self.rolls.roll(0.25) {
-            self.set_cooldown(discord_id, guild_id);
-            return Some(
-                NeonResult {
-                    layer: 3,
-                    text_block: None,
-                    gif_file: None,
-                    footer_text: None,
-                }
-                .with_gif(create_freefall_gif(
-                    &self.player_label(discord_id, guild_id),
-                    prior_balance.unwrap_or(100),
-                    new_balance,
-                )),
-            );
-        }
-        None
+        let name = self.player_label(discord_id, guild_id);
+        let result = if self.rolls.roll(0.30) {
+            NeonResult::text(render_wheel_bankrupt(&name, loss))
+        } else if balance_before >= 100 && balance_after <= 0 && self.rolls.roll(0.25) {
+            NeonResult {
+                text_block: None,
+                gif_file: Some(create_freefall_gif(&name, balance_before, balance_after)),
+            }
+        } else {
+            return None;
+        };
+        self.mark_fired(discord_id, guild_id);
+        Some(result)
     }
 
-    /// Python-compatible big-win route shared by `/gamba`, prediction, and
-    /// match settlement adapters.  The betting provider uses the Gamba
-    /// source; keeping the policy here ensures the payout threshold, scaled
-    /// chance, cooldown, and native attachment are one implementation.
+    /// A win worth announcing, from `/gamba`, a prediction market or a match.
     #[must_use]
     pub fn on_big_win(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         source: BigWinSource,
         payout: i64,
         flavor: BigWinFlavor,
     ) -> Option<NeonResult> {
-        if !self.enabled
-            || payout < self.bigwin_min_payout
-            || !self.check_cooldown(discord_id, guild_id)
-        {
+        if payout < self.config.bigwin_min_payout || !self.ready(discord_id, guild_id) {
             return None;
         }
-        let fraction = (payout as f64 / self.bigwin_full_payout as f64).clamp(0.0, 1.0);
-        let chance = self.bigwin_floor + (0.95 - self.bigwin_floor) * fraction;
+        let fraction = (payout as f64 / self.config.bigwin_full_payout as f64).clamp(0.0, 1.0);
+        let chance = self.config.bigwin_floor + (0.95 - self.config.bigwin_floor) * fraction;
         if !self.rolls.roll(chance) {
             return None;
         }
@@ -1786,144 +1597,109 @@ impl NeonDegenService {
             flavor,
         )
         .ok()?;
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         Some(
-            NeonResult::text(
-                3,
-                ansi_block(&format!(
-                    "[LEDGER] +{payout} JC settled. The house keeps receipts on winners too."
-                )),
-            )
+            NeonResult::text(ansi_block(&format!(
+                "[LEDGER] +{} JC settled. The house keeps receipts on winners too.",
+                format_grouped(payout)
+            )))
             .with_gif(gif),
         )
     }
 
-    /// Python-compatible post-settlement debt/zero-balance hook.  This hook
-    /// intentionally does not consult the ordinary Neon cooldown: Match
-    /// chooses at most one settlement candidate, and Python still evaluates
-    /// the high-impact event even when a prior low-layer event consumed the
-    /// player's cooldown.
+    /// A lost bet that left the player at the debt limit or at zero. This and a
+    /// leveraged loss ignore the cooldown: a match posts at most one line.
     #[must_use]
-    pub fn on_bet_settled(
+    pub fn on_bet_lost(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
-        won: bool,
+        discord_id: i64,
+        guild_id: i64,
         new_balance: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled {
             return None;
         }
-        if new_balance <= -self.max_debt && self.rolls.roll(0.90) {
-            self.set_cooldown(discord_id, guild_id);
-            return Some(NeonResult::text(
-                2,
-                render_system_breach(&self.player_label(discord_id, guild_id)),
-            ));
+        if new_balance <= -self.config.max_debt && self.rolls.roll(0.90) {
+            self.mark_fired(discord_id, guild_id);
+            return Some(NeonResult::text(render_system_breach(
+                &self.player_label(discord_id, guild_id),
+            )));
         }
-        if new_balance == 0 && !won && self.rolls.roll(0.70) {
-            self.set_cooldown(discord_id, guild_id);
-            return Some(NeonResult::text(
-                2,
-                render_balance_zero(&self.player_label(discord_id, guild_id)),
-            ));
+        if new_balance == 0 && self.rolls.roll(0.70) {
+            self.mark_fired(discord_id, guild_id);
+            return Some(NeonResult::text(render_balance_zero(
+                &self.player_label(discord_id, guild_id),
+            )));
         }
         None
     }
 
-    /// Python-compatible leveraged-loss hook.  A successful layer-2 debt
-    /// collector consumes the shared cooldown, and the optional layer-3 GIF
-    /// roll follows the Python ordering after the text event is selected.
+    /// A bet at 5x or more that left the player in debt.
     #[must_use]
     pub fn on_leverage_loss(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
-        amount: i64,
+        discord_id: i64,
+        guild_id: i64,
         leverage: i64,
         new_balance: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled || leverage < 5 || new_balance >= 0 || !self.rolls.roll(0.80) {
+        if !self.config.enabled || leverage < 5 || new_balance >= 0 || !self.rolls.roll(0.80) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         let debt = new_balance.saturating_abs();
         let text = render_debt_collector(&self.player_label(discord_id, guild_id), debt);
-        if leverage >= 5 && new_balance <= -self.max_debt && self.rolls.roll(0.30) {
-            return Some(
-                NeonResult::text(3, text).with_gif(create_debt_collector_gif(
-                    &self.player_label(discord_id, guild_id),
-                    debt,
-                )),
-            );
+        if new_balance <= -self.config.max_debt && self.rolls.roll(0.30) {
+            return Some(NeonResult::text(text).with_gif(create_debt_collector_gif(
+                &self.player_label(discord_id, guild_id),
+                debt,
+            )));
         }
-        let _ = amount;
-        Some(NeonResult::text(2, text))
+        Some(NeonResult::text(text))
     }
 
-    /// Python-compatible Lightning Bolt server-wide tax hook: one 20% Neon
-    /// chance, with the Layer 2 assessment for totals of 500 JC or more.
+    /// The wheel's server-wide tax.
     #[must_use]
     pub fn on_lightning_bolt(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         total_taxed: i64,
         players_hit: usize,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.20) {
+        if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.20) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            if total_taxed >= 500 { 2 } else { 1 },
-            render_lightning_bolt(total_taxed, players_hit, total_taxed >= 500),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_lightning_bolt(
+            total_taxed,
+            players_hit,
+            total_taxed >= 500,
+        )))
     }
 
+    /// A bankruptcy filing always gets a line; the first and every one from the
+    /// third on come with an animation.
     #[must_use]
     pub fn on_bankruptcy(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
-        debt_cleared: i64,
-        filing_number: u32,
-    ) -> Option<NeonResult> {
-        let display_name = self.player_label(discord_id, guild_id);
-        self.on_bankruptcy_named(
-            discord_id,
-            guild_id,
-            &display_name,
-            debt_cleared,
-            filing_number,
-        )
-    }
-
-    /// Named bankruptcy hook for runtime adapters that already resolved the
-    /// Discord display name.  The source-compatible `on_bankruptcy` wrapper
-    /// above retains the deterministic client placeholder used by offline
-    /// callers while production adapters can preserve the Python name input.
-    #[must_use]
-    pub fn on_bankruptcy_named(
-        &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         display_name: &str,
         debt_cleared: i64,
         filing_number: u32,
     ) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled {
             return None;
         }
         let text = render_bankruptcy_filing(display_name, debt_cleared, filing_number);
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         let result = if filing_number == 1 {
-            NeonResult::text(3, text).with_gif(create_void_welcome_gif(display_name))
+            NeonResult::text(text).with_gif(create_void_welcome_gif(display_name))
         } else if filing_number >= 3 {
-            NeonResult::text(3, text)
-                .with_gif(GifAsset::terminal_crash(display_name, filing_number))
+            NeonResult::text(text).with_gif(GifAsset::terminal_crash(display_name, filing_number))
         } else {
-            NeonResult::text(2, text)
+            NeonResult::text(text)
         };
         Some(result)
     }
@@ -1931,148 +1707,135 @@ impl NeonDegenService {
     #[must_use]
     pub fn on_bet_placed(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         amount: i64,
         leverage: u8,
         team: &str,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) {
+        if !self.ready(discord_id, guild_id) {
             return None;
         }
         let chance = if leverage == 1 { 0.10 } else { 0.20 };
         if !self.rolls.roll(chance) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            1,
-            render_bet_placed(amount, team, leverage),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_bet_placed(amount, team, leverage)))
     }
 
-    /// Python-compatible all-in candidate: a base stake consuming at least
-    /// 90% of the pre-wager balance has a 35% Layer 2 chance.
+    /// A stake of at least 90% of the balance before the bet.
     #[must_use]
     pub fn on_all_in_bet(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         amount: i64,
         balance_before: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled || balance_before <= 0 {
+        if balance_before <= 0 {
             return None;
         }
         let percentage = amount as f64 / balance_before as f64 * 100.0;
-        if percentage < 90.0 || !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.35)
-        {
+        if percentage < 90.0 || !self.ready(discord_id, guild_id) || !self.rolls.roll(0.35) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            2,
-            render_all_in_bet(&self.player_label(discord_id, guild_id), amount, percentage),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_all_in_bet(
+            &self.player_label(discord_id, guild_id),
+            amount,
+            percentage,
+        )))
     }
 
-    /// Python-compatible final-window candidate.  The command layer only
-    /// queues positive values, while the service keeps the original
-    /// `seconds_remaining <= 60` policy for direct callers.
+    /// A bet in the final minute of the window.
     #[must_use]
     pub fn on_last_second_bet(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         seconds_remaining: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled
-            || seconds_remaining > 60
-            || !self.check_cooldown(discord_id, guild_id)
+        if !(1..=60).contains(&seconds_remaining)
+            || !self.ready(discord_id, guild_id)
             || !self.rolls.roll(0.05)
         {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            2,
-            render_last_second_bet(&self.player_label(discord_id, guild_id), seconds_remaining),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_last_second_bet(
+            &self.player_label(discord_id, guild_id),
+            seconds_remaining,
+        )))
     }
 
-    /// Python-compatible first-ever leveraged wager candidate.  The marker
-    /// is persisted before the result is returned, exactly like the Python
-    /// helper's successful-event callback and its existing one-time store.
+    /// A player's first leveraged wager, announced once.
     #[must_use]
     pub fn on_first_leverage_bet(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         leverage: u8,
     ) -> Option<NeonResult> {
-        if !self.enabled || leverage < 2 {
+        if !self.config.enabled
+            || leverage < 2
+            || !self.rolls.roll(0.80)
+            || !self.claim_once(discord_id, guild_id, "first_leverage", 1)
+        {
             return None;
         }
-        let key = EventKey::new(discord_id, guild_id, "first_leverage");
-        if !self.unseen(&key) || !self.rolls.roll(0.80) || self.mark_one_time(key, 1).is_err() {
-            return None;
-        }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            1,
-            render_first_leverage(&self.player_label(discord_id, guild_id), leverage),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_first_leverage(
+            &self.player_label(discord_id, guild_id),
+            leverage,
+        )))
     }
 
-    /// Python-compatible one-time 100-bets milestone candidate.
+    /// A player's hundredth bet, announced once.
     #[must_use]
     pub fn on_100_bets_milestone(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         total_bets: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled || total_bets != 100 {
+        if !self.config.enabled
+            || total_bets != 100
+            || !self.rolls.roll(0.50)
+            || !self.claim_once(discord_id, guild_id, "100_bets", 2)
+        {
             return None;
         }
-        let key = EventKey::new(discord_id, guild_id, "100_bets");
-        if !self.unseen(&key) || !self.rolls.roll(0.50) || self.mark_one_time(key, 2).is_err() {
-            return None;
-        }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            2,
-            render_bets_milestone(&self.player_label(discord_id, guild_id), total_bets),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_bets_milestone(
+            &self.player_label(discord_id, guild_id),
+            total_bets,
+        )))
     }
 
-    /// Python-compatible `/economy tip` hook: try the Layer 2 surveillance
-    /// report first, then the Layer 1 transfer notice.  Both branches share
-    /// the normal per-user/guild Neon cooldown and consume one cooldown only
-    /// when a message actually fires.
+    /// A tip: a rare surveillance report, otherwise a transfer notice.
     #[must_use]
     pub fn on_tip(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         sender: &str,
         recipient: &str,
         amount: i64,
         fee: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) {
+        if !self.ready(discord_id, guild_id) {
             return None;
         }
         if self.rolls.roll(0.05) {
-            self.set_cooldown(discord_id, guild_id);
-            return Some(NeonResult::text(
-                2,
-                render_tip_surveillance(sender, recipient, amount, fee),
-            ));
+            self.mark_fired(discord_id, guild_id);
+            return Some(NeonResult::text(render_tip_surveillance(
+                sender, recipient, amount, fee,
+            )));
         }
         if self.rolls.roll(0.20) {
-            self.set_cooldown(discord_id, guild_id);
-            return Some(NeonResult::text(1, render_tip(sender, recipient, amount)));
+            self.mark_fired(discord_id, guild_id);
+            return Some(NeonResult::text(render_tip(sender, recipient, amount)));
         }
         None
     }
@@ -2080,47 +1843,39 @@ impl NeonDegenService {
     #[must_use]
     pub fn on_loan(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         amount: i64,
         total_owed: i64,
         is_negative: bool,
     ) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled {
             return None;
         }
         let text = if is_negative {
             if !self.rolls.roll(0.80) {
                 return None;
             }
-            NeonResult::text(
-                2,
-                render_negative_loan(
-                    &self.player_label(discord_id, guild_id),
-                    amount,
-                    -total_owed.abs(),
-                ),
-            )
+            NeonResult::text(render_negative_loan(
+                &self.player_label(discord_id, guild_id),
+                amount,
+                -total_owed.abs(),
+            ))
         } else {
-            if !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.50) {
+            if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.50) {
                 return None;
             }
-            NeonResult::text(1, render_loan_taken(amount, total_owed))
+            NeonResult::text(render_loan_taken(amount, total_owed))
         };
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         Some(text)
     }
 
-    /// Python-compatible post-match debrief route. Match supplies only
-    /// committed, typed facts; this method performs the same base/notable/
-    /// extreme chance gate and renders the bounded JOPA-T fallback without
-    /// querying or mutating Match-owned state. When the committed facts match
-    /// one of the authored post-match themes, the existing ContractGifRenderer
-    /// gets a second, independent 20% chance after the text gate, preserving
-    /// the Python ordering while keeping media at the Match provider boundary.
+    /// A match debrief. Remarkable results are likelier to get one, and results
+    /// with a scene of their own may come with it.
     #[must_use]
     pub fn on_post_match_debrief(&mut self, context: &JopatPostMatchContext) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled {
             return None;
         }
         let extreme = context.payout >= 750
@@ -2186,41 +1941,33 @@ impl NeonDegenService {
         {
             let mut renderer = ContractGifRenderer;
             if let Ok(gif) = renderer.render(&spec) {
-                return Some(NeonResult {
-                    layer: 3,
-                    text_block: Some(fallback),
-                    gif_file: Some(gif),
-                    footer_text: None,
-                });
+                return Some(NeonResult::text(fallback).with_gif(gif));
             }
         }
-        Some(NeonResult::text(2, fallback))
+        Some(NeonResult::text(fallback))
     }
 
+    /// A Degen Score of 90 or more, announced once.
     #[must_use]
     pub fn on_degen_milestone(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         degen_score: u8,
     ) -> Option<NeonResult> {
-        if !self.enabled || degen_score < 90 {
+        if !self.config.enabled
+            || degen_score < 90
+            || !self.claim_once(discord_id, guild_id, "degen_90", 3)
+        {
             return None;
         }
-        let key = EventKey::new(discord_id, guild_id, "degen_90");
-        if !self.unseen(&key) || self.mark_one_time(key, 3).is_err() {
-            return None;
-        }
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         Some(
-            NeonResult::text(
-                3,
-                terminal_lines(&[
-                    "ACHIEVEMENT UNLOCKED".into(),
-                    format!("Degen Score: {degen_score}"),
-                    "Classification: LEGENDARY".into(),
-                ]),
-            )
+            NeonResult::text(terminal_lines(&[
+                "ACHIEVEMENT UNLOCKED".into(),
+                format!("Degen Score: {degen_score}"),
+                "Classification: LEGENDARY".into(),
+            ]))
             .with_gif(create_degen_certificate_gif(
                 &self.player_label(discord_id, guild_id),
                 i64::from(degen_score),
@@ -2228,81 +1975,70 @@ impl NeonDegenService {
         )
     }
 
-    /// Python-compatible games milestone hook. The match recorder supplies
-    /// committed totals; this service owns only the exact milestone set,
-    /// cooldown/chance gate, and the 100+ animated certificate promotion.
+    /// The 10th, 50th, 100th, 200th and 500th game; from 100 on with a
+    /// certificate.
     #[must_use]
     pub fn on_games_milestone(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         total_games: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled
-            || !matches!(total_games, 10 | 50 | 100 | 200 | 500)
-            || !self.check_cooldown(discord_id, guild_id)
+        if !matches!(total_games, 10 | 50 | 100 | 200 | 500)
+            || !self.ready(discord_id, guild_id)
             || !self.rolls.roll(0.10)
         {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         let name = self.player_label(discord_id, guild_id);
         let text = render_games_milestone(&name, total_games);
         if total_games >= 100 {
-            Some(
-                NeonResult::text(3, text)
-                    .with_gif(create_degen_certificate_gif(&name, total_games)),
-            )
+            Some(NeonResult::text(text).with_gif(create_degen_certificate_gif(&name, total_games)))
         } else {
-            Some(NeonResult::text(2, text))
+            Some(NeonResult::text(text))
         }
     }
 
-    /// Python-compatible personal win-streak record hook. Match recording
-    /// performs the durable previous-best update and passes both values here;
-    /// a GIF is selected only for an 8+ streak, matching the Python layer
-    /// split and its 20% chance gate.
+    /// A personal-best streak of five or more wins; from eight on with an
+    /// animation.
     #[must_use]
     pub fn on_win_streak_record(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         current_streak: i64,
         previous_best: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled
-            || current_streak < 5
+        if current_streak < 5
             || current_streak <= previous_best
-            || !self.check_cooldown(discord_id, guild_id)
+            || !self.ready(discord_id, guild_id)
             || !self.rolls.roll(0.20)
         {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         let name = self.player_label(discord_id, guild_id);
         let text = render_win_streak_record(&name, current_streak);
         if current_streak >= 8 {
-            Some(
-                NeonResult::text(3, text).with_gif(create_streak_record_gif(&name, current_streak)),
-            )
+            Some(NeonResult::text(text).with_gif(create_streak_record_gif(&name, current_streak)))
         } else {
-            Some(NeonResult::text(2, text))
+            Some(NeonResult::text(text))
         }
     }
 
-    /// Python-compatible one-sided head-to-head hook. Rivalries are evaluated
-    /// after milestone/streak candidates and do not consume the per-player
-    /// cooldown; Match still limits the committed chain to one delivery.
+    /// A one-sided head-to-head record over at least ten games. It ignores the
+    /// cooldown.
     #[must_use]
     pub fn on_rivalry_detected(
         &mut self,
-        guild_id: Option<u64>,
-        player1_id: u64,
-        player2_id: u64,
+        guild_id: i64,
+        player1_id: i64,
+        player2_id: i64,
         games_against: i64,
         winrate_vs: f64,
     ) -> Option<NeonResult> {
-        if !self.enabled
+        if !self.config.enabled
             || games_against < 10
             || !winrate_vs.is_finite()
             || (30.0 < winrate_vs && winrate_vs < 70.0)
@@ -2310,104 +2046,85 @@ impl NeonDegenService {
         {
             return None;
         }
-        Some(NeonResult::text(
-            2,
-            render_rivalry_detected(
-                &self.player_label(player1_id, guild_id),
-                &self.player_label(player2_id, guild_id),
-                u32::try_from(games_against.max(0)).unwrap_or(u32::MAX),
-                winrate_vs,
-            ),
-        ))
+        Some(NeonResult::text(render_rivalry_detected(
+            &self.player_label(player1_id, guild_id),
+            &self.player_label(player2_id, guild_id),
+            u32::try_from(games_against.max(0)).unwrap_or(u32::MAX),
+            winrate_vs,
+        )))
     }
 
     #[must_use]
     pub fn on_double_or_nothing(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         won: bool,
         balance_at_risk: i64,
         final_balance: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled {
             return None;
         }
         let name = self.player_label(discord_id, guild_id);
         let result = if won {
-            NeonResult::text(1, render_don_win(&name, final_balance))
+            NeonResult::text(render_don_win(&name, final_balance))
         } else if balance_at_risk > 100 && self.rolls.roll(0.18) {
-            NeonResult::text(3, render_don_loss_box(&name, balance_at_risk))
+            NeonResult::text(render_don_loss_box(&name, balance_at_risk))
                 .with_gif(create_don_coin_flip_gif(&name, balance_at_risk))
         } else if balance_at_risk > 50 && self.rolls.roll(0.80) {
-            NeonResult::text(2, render_don_loss_box(&name, balance_at_risk))
+            NeonResult::text(render_don_loss_box(&name, balance_at_risk))
         } else {
-            NeonResult::text(1, render_don_lose(&name, balance_at_risk))
+            NeonResult::text(render_don_lose(&name, balance_at_risk))
         };
-        self.set_cooldown(discord_id, guild_id);
+        self.mark_fired(discord_id, guild_id);
         Some(result)
     }
 
     #[must_use]
     pub fn on_draft_coinflip(
         &mut self,
-        guild_id: Option<u64>,
-        winner_id: u64,
-        loser_id: u64,
+        guild_id: i64,
+        winner_id: i64,
+        loser_id: i64,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.rolls.roll(0.40) {
+        if !self.config.enabled || !self.rolls.roll(0.40) {
             return None;
         }
-        let _ = guild_id;
-        Some(NeonResult::text(
-            1,
-            render_coinflip(
-                &self.player_label(winner_id, guild_id),
-                &self.player_label(loser_id, guild_id),
-            ),
-        ))
+        Some(NeonResult::text(render_coinflip(
+            &self.player_label(winner_id, guild_id),
+            &self.player_label(loser_id, guild_id),
+        )))
     }
 
-    /// Python-compatible captain-symmetry hook: a 20% Layer 1 event for
-    /// captains within fifty rating points.
+    /// Captains rated within fifty points of each other.
     #[must_use]
     pub fn on_captain_symmetry(
         &mut self,
-        guild_id: Option<u64>,
-        captain1_id: u64,
-        captain2_id: u64,
+        guild_id: i64,
+        captain1_id: i64,
+        captain2_id: i64,
         rating_diff: i64,
     ) -> Option<NeonResult> {
         let diff = rating_diff.saturating_abs();
-        if !self.enabled || diff > 50 || !self.rolls.roll(0.20) {
+        if !self.config.enabled || diff > 50 || !self.rolls.roll(0.20) {
             return None;
         }
-        Some(NeonResult::text(
-            1,
-            render_captain_symmetry(
-                &self.player_label(captain1_id, guild_id),
-                &self.player_label(captain2_id, guild_id),
-                diff,
-            ),
-        ))
+        Some(NeonResult::text(render_captain_symmetry(
+            &self.player_label(captain1_id, guild_id),
+            &self.player_label(captain2_id, guild_id),
+            diff,
+        )))
     }
 
-    /// Python-compatible bomb-pot hook: a 25% Layer 3 event with an
-    /// upload-safe GIF attachment and a text fallback represented by the
-    /// same typed result.
+    /// The pool of a bomb-pot match.
     #[must_use]
-    pub fn on_bomb_pot(
-        &mut self,
-        guild_id: Option<u64>,
-        pool_amount: i64,
-        contributor_count: i64,
-    ) -> Option<NeonResult> {
-        let _ = guild_id;
-        if !self.enabled || !self.rolls.roll(0.25) {
+    pub fn on_bomb_pot(&mut self, pool_amount: i64, contributor_count: i64) -> Option<NeonResult> {
+        if !self.config.enabled || !self.rolls.roll(0.25) {
             return None;
         }
         Some(
-            NeonResult::text(3, render_bomb_pot(pool_amount, contributor_count))
+            NeonResult::text(render_bomb_pot(pool_amount, contributor_count))
                 .with_gif(create_bomb_pot_gif(pool_amount, contributor_count)),
         )
     }
@@ -2415,64 +2132,57 @@ impl NeonDegenService {
     #[must_use]
     pub fn on_registration(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         player_name: &str,
     ) -> Option<NeonResult> {
-        if !self.enabled {
+        if !self.config.enabled
+            || !self.rolls.roll(0.50)
+            || !self.claim_once(discord_id, guild_id, "registration", 1)
+        {
             return None;
         }
-        let key = EventKey::new(discord_id, guild_id, "registration");
-        if !self.unseen(&key) || !self.rolls.roll(0.50) {
-            return None;
-        }
-        if self.mark_one_time(key, 1).is_err() {
-            return None;
-        }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(1, render_registration(player_name)))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_registration(player_name)))
     }
 
-    /// Python `on_lobby_join`: explicit `/join` only, 3% and per-user/guild
-    /// cooldown guarded.
+    /// A player who typed `/join`.
     #[must_use]
     pub fn on_lobby_join(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         player_name: &str,
         queue_position: usize,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.03) {
+        if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.03) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(
-            1,
-            render_lobby_join(player_name, queue_position, &mut self.rolls),
-        ))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_lobby_join(
+            player_name,
+            queue_position,
+            &mut self.rolls,
+        )))
     }
 
-    /// Python jopacoin lobby reaction hook: 5% and per-user/guild cooldown
-    /// guarded. The runtime adapter owns the 60-second Discord cleanup.
+    /// A player who joined only to bet.
     #[must_use]
     pub fn on_gamba_spectator(
         &mut self,
-        discord_id: u64,
-        guild_id: Option<u64>,
+        discord_id: i64,
+        guild_id: i64,
         display_name: &str,
     ) -> Option<NeonResult> {
-        if !self.enabled || !self.check_cooldown(discord_id, guild_id) || !self.rolls.roll(0.05) {
+        if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.05) {
             return None;
         }
-        self.set_cooldown(discord_id, guild_id);
-        Some(NeonResult::text(1, render_gamba_spectator(display_name)))
+        self.mark_fired(discord_id, guild_id);
+        Some(NeonResult::text(render_gamba_spectator(display_name)))
     }
 }
 
-/// Durable rating facts supplied by Match after settlement.  The Neon layer
-/// does not query Match's repositories itself; this value object keeps the
-/// Python `_get_notable_winner` selection policy reusable by either runtime.
+/// One player's rating before and after a settled match.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RatingHistorySnapshot {
     pub discord_id: i64,
@@ -2539,10 +2249,9 @@ fn notable_details(
     }
 }
 
-/// Pick the Python-compatible notable winner: lowest-probability winner below
-/// 45% first, otherwise the winner with the largest available display-point
-/// gain across Glicko and OpenSkill.  Ties retain input order like Python's
-/// stable `min`/`max`; an empty history returns `None` for Match's fallback.
+/// The winner worth writing about: the least likely one if their odds were under
+/// 45%, otherwise the one who gained the most display points in Glicko or
+/// OpenSkill. Ties go to the earlier entry.
 #[must_use]
 pub fn choose_notable_winner(
     history: &[RatingHistorySnapshot],
@@ -2553,9 +2262,7 @@ pub fn choose_notable_winner(
         .iter()
         .filter(|entry| winning_ids.contains(&entry.discord_id))
         .collect::<Vec<_>>();
-    // Keep Python's stable ``min``/``max`` behavior explicitly.  Rust's
-    // iterator ``max_by`` is allowed to select the last equal item, while
-    // the Python implementation keeps the first winner on a tie.
+    // `Iterator::max_by` would keep the last of equal entries, not the first.
     let underdog = winners.iter().copied().fold(None, |best, candidate| {
         let Some(best) = best else {
             return Some(candidate);

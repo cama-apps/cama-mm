@@ -9,13 +9,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cama_app::unified_leaderboard::{
     ApmEntry, BankruptcyState, ButtonStyle, GamblingEntry, GamblingServerStats, GamblingSnapshot,
     GuildMemberDirectory, LeaderboardTab, NegativeBalanceEntry, RatingKind,
-    ScopedTipLeaderboardEntry, TRIVIA_WINDOW_DAYS, TabState, TipsSnapshot, TriviaEntry,
+    ScopedTipLeaderboardEntry, TabState, TipsSnapshot, TriviaEntry,
     UnifiedLeaderboardRepositoryPort, UnifiedLeaderboardView,
 };
 use cama_db::bankruptcy_repository::BankruptcyRepository;
@@ -24,69 +24,11 @@ use cama_db::gambling_stats_repository::{GamblingStatsRepository, GamblingStatsS
 use cama_db::tip_repository::TipRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
 use cama_db::wrapped_repository::WrappedRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::formatting::JOPACOIN_EMOTE;
 use cama_domain::tip_service::{TipLeaderboardEntry, TipVolume};
 use tracing::warn;
-
-/// Read-only counts returned by the production `/leaderboard` repository
-/// adapters.  The snapshot smoke uses these normalized values so a copied
-/// current-schema database can be exercised without a Discord transport.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InfoAnalyticsSnapshot {
-    pub player_count: usize,
-    pub balance_candidates: usize,
-    pub glicko_candidates: usize,
-    pub openskill_candidates: usize,
-    pub gambling_entries: usize,
-    pub tip_sender_entries: usize,
-    pub tip_receiver_entries: usize,
-    pub trivia_entries: usize,
-    pub apm_entries: usize,
-}
-
-/// Read the production Info/profile analytics surfaces from an already
-/// admitted SQLite database.  This calls the same repository implementation
-/// used by `/leaderboard`; it does not migrate or write the database.
-pub fn read_info_analytics_snapshot(
-    database_path: impl AsRef<Path>,
-    guild_id: i64,
-    limit: usize,
-) -> Result<InfoAnalyticsSnapshot, String> {
-    let mut repository = InfoLeaderboardRepository::new(database_path);
-    let guild = Some(guild_id);
-    let player_count = repository.player_count(guild)?;
-    let balance_candidates = repository.balance_candidates(guild, limit)?.len();
-    let glicko_candidates = repository
-        .rating_candidates(guild, RatingKind::Glicko, limit)?
-        .len();
-    let openskill_candidates = repository
-        .rating_candidates(guild, RatingKind::OpenSkill, limit)?
-        .len();
-    let gambling_entries = repository
-        .gambling_snapshot(guild, limit)?
-        .map_or(0, |snapshot| snapshot.entries.len());
-    let (tip_sender_entries, tip_receiver_entries) = repository
-        .tips_snapshot(guild, limit)?
-        .map_or((0, 0), |snapshot| {
-            (snapshot.top_senders.len(), snapshot.top_receivers.len())
-        });
-    let trivia_entries = repository
-        .trivia_candidates(guild, TRIVIA_WINDOW_DAYS, limit)?
-        .len();
-    let apm_entries = repository.apm_candidates(guild, limit)?.len();
-    Ok(InfoAnalyticsSnapshot {
-        player_count,
-        balance_candidates,
-        glicko_candidates,
-        openskill_candidates,
-        gambling_entries,
-        tip_sender_entries,
-        tip_receiver_entries,
-        trivia_entries,
-        apm_entries,
-    })
-}
 
 use crate::application_config::ApplicationConfig;
 use crate::discord_transport::{
@@ -96,11 +38,11 @@ use crate::discord_transport::{
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_GOLD};
 use crate::option_ext::{integer_option, string_option, user_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionMessageDelivery,
-    InteractionMessageReceipt, InteractionRequest, InteractionResponder, InteractionResponse,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionMessageDelivery, InteractionMessageReceipt,
+    InteractionRequest, InteractionResponder, InteractionResponse, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 
 #[path = "info_provider/calibration.rs"]
@@ -175,14 +117,14 @@ impl RegistrationProvider for InfoRegistrationProvider {
                     "Leaderboard type (default: balance)",
                     CommandOptionKind::String,
                 )
-                .choices(vec![
-                    string_choice("Balance", "balance"),
-                    string_choice("Glicko-2 Rating", "glicko"),
-                    string_choice("OpenSkill Rating", "openskill"),
-                    string_choice("Gambling", "gambling"),
-                    string_choice("Tips", "tips"),
-                    string_choice("Trivia", "trivia"),
-                    string_choice("Actions Per Minute", "apm"),
+                .string_choices([
+                    ("Balance", "balance"),
+                    ("Glicko-2 Rating", "glicko"),
+                    ("OpenSkill Rating", "openskill"),
+                    ("Gambling", "gambling"),
+                    ("Tips", "tips"),
+                    ("Trivia", "trivia"),
+                    ("Actions Per Minute", "apm"),
                 ]),
                 CommandOptionSpec::new(
                     "limit",
@@ -206,13 +148,6 @@ impl RegistrationProvider for InfoRegistrationProvider {
             custom_id_prefix: COMPONENT_PREFIX.to_owned(),
             handler: self.handler.clone(),
         })
-    }
-}
-
-fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
-    CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
     }
 }
 
@@ -1092,28 +1027,12 @@ fn help_embed(
 #[derive(Clone)]
 struct InfoLeaderboardRepository {
     path: PathBuf,
-    clock: Arc<dyn InfoClock>,
-}
-
-trait InfoClock: Send + Sync {
-    fn unix_timestamp(&self) -> i64;
-}
-
-struct SystemInfoClock;
-
-impl InfoClock for SystemInfoClock {
-    fn unix_timestamp(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_secs() as i64)
-    }
 }
 
 impl InfoLeaderboardRepository {
     fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
-            clock: Arc::new(SystemInfoClock),
         }
     }
 
@@ -1344,10 +1263,7 @@ impl UnifiedLeaderboardRepositoryPort for InfoLeaderboardRepository {
         days: i64,
         limit: usize,
     ) -> Result<Vec<TriviaEntry>, Self::Error> {
-        let since = self
-            .clock
-            .unix_timestamp()
-            .saturating_sub(days.saturating_mul(86_400));
+        let since = unix_now().saturating_sub(days.saturating_mul(86_400));
         TriviaCommandsRepository::new(&self.path)
             .get_trivia_leaderboard(guild_id, since, limit)
             .map(|entries| {
@@ -1366,17 +1282,6 @@ impl UnifiedLeaderboardRepositoryPort for InfoLeaderboardRepository {
 
 fn sqlite_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
-}
-
-trait CommandOptionChoices {
-    fn choices(self, choices: Vec<CommandOptionChoice>) -> Self;
-}
-
-impl CommandOptionChoices for CommandOptionSpec {
-    fn choices(mut self, choices: Vec<CommandOptionChoice>) -> Self {
-        self.choices = choices;
-        self
-    }
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

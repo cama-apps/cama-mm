@@ -2,6 +2,7 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
+use crate::test_support::{copy_migrated_database, open_test_database};
 
 const GUILD: i64 = 42_424;
 
@@ -13,10 +14,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let database = NamedTempFile::new().expect("temporary registration database");
-        Connection::open(database.path())
-            .expect("open fixture")
-            .execute_batch(FIXTURE_SCHEMA)
-            .expect("create disposable schema");
+        copy_migrated_database(database.path()).expect("migrated registration database");
         let repository = RegistrationRepository::new(database.path());
         Self {
             database,
@@ -25,7 +23,7 @@ impl Fixture {
     }
 
     fn connection(&self) -> Connection {
-        Connection::open(self.database.path()).expect("open fixture")
+        open_test_database(self.database.path())
     }
 
     fn roles(&self, discord_id: i64) -> Option<Vec<String>> {
@@ -37,7 +35,11 @@ impl Fixture {
             )
             .optional()
             .expect("read roles")
-            .map(|raw| raw.map_or_else(Vec::new, |raw| decode_roles(&raw)))
+            .map(|raw| {
+                raw.map_or_else(Vec::new, |raw| {
+                    serde_json::from_str(&raw).expect("role list JSON")
+                })
+            })
     }
 
     fn primary_steam_id(&self, discord_id: i64) -> Option<i64> {
@@ -95,7 +97,7 @@ fn test_set_roles_persists_to_database() {
     assert_eq!(
         fixture
             .repository
-            .set_roles_atomic(12_346, Some(GUILD), &desired)
+            .set_lobby_roles_atomic(12_346, Some(GUILD), &desired, None)
             .expect("set roles"),
         SetRolesOutcome::Updated(desired.clone())
     );
@@ -109,7 +111,7 @@ fn test_set_roles_updates_existing_roles() {
     let desired = roles(&["4", "5"]);
     fixture
         .repository
-        .set_roles_atomic(12_347, Some(GUILD), &desired)
+        .set_lobby_roles_atomic(12_347, Some(GUILD), &desired, None)
         .expect("update roles");
     assert_eq!(fixture.roles(12_347), Some(desired));
 }
@@ -120,7 +122,7 @@ fn test_set_roles_unregistered_player_raises() {
     assert_eq!(
         fixture
             .repository
-            .set_roles_atomic(99_999, Some(GUILD), &roles(&["1", "2"]))
+            .set_lobby_roles_atomic(99_999, Some(GUILD), &roles(&["1", "2"]), None)
             .expect("missing player is a typed outcome"),
         SetRolesOutcome::MissingPlayer
     );
@@ -550,76 +552,6 @@ fn test_dota_play_hours_guild_scoped() {
     );
 }
 
-const FIXTURE_SCHEMA: &str = "
-CREATE TABLE players (
-    discord_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    discord_username TEXT NOT NULL,
-    dotabuff_url TEXT,
-    steam_id INTEGER,
-    initial_mmr INTEGER,
-    current_mmr REAL,
-    preferred_roles TEXT,
-    open_preferred_roles TEXT,
-    lowskill_preferred_roles TEXT,
-    glicko_rating REAL,
-    glicko_rd REAL,
-    glicko_volatility REAL,
-    os_mu REAL,
-    os_sigma REAL,
-    os_rating_version INTEGER NOT NULL DEFAULT 3,
-    os_algorithm_fingerprint TEXT,
-    exclusion_count INTEGER DEFAULT 0,
-    jopacoin_balance INTEGER DEFAULT 3,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    preferred_region TEXT,
-    inferred_region TEXT,
-    timezone TEXT,
-    dota_play_hours TEXT,
-    PRIMARY KEY (discord_id, guild_id)
-);
-CREATE TABLE deadlock_players (guild_id INTEGER NOT NULL,discord_id INTEGER NOT NULL,steam_id INTEGER NOT NULL,PRIMARY KEY(guild_id,discord_id));
-CREATE TABLE player_steam_ids (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    discord_id INTEGER NOT NULL,
-    steam_id INTEGER NOT NULL,
-    is_primary INTEGER DEFAULT 0,
-    added_at INTEGER NOT NULL,
-    UNIQUE (discord_id, steam_id),
-    UNIQUE (steam_id)
-);
-CREATE TABLE player_curfew_windows (
-    discord_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    name TEXT NOT NULL,
-    start_hour INTEGER NOT NULL,
-    start_minute INTEGER NOT NULL DEFAULT 0,
-    end_hour INTEGER NOT NULL,
-    end_minute INTEGER NOT NULL DEFAULT 0,
-    timezone TEXT,
-    days INTEGER,
-    mode TEXT NOT NULL DEFAULT 'default',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (discord_id, guild_id, name)
-);
-CREATE TABLE player_curfew_pending_changes (
-    discord_id INTEGER NOT NULL,
-    guild_id INTEGER NOT NULL DEFAULT 0,
-    name TEXT NOT NULL,
-    action TEXT NOT NULL,
-    start_hour INTEGER,
-    start_minute INTEGER,
-    end_hour INTEGER,
-    end_minute INTEGER,
-    timezone TEXT,
-    days INTEGER,
-    mode TEXT,
-    effective_at TIMESTAMP NOT NULL,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (discord_id, guild_id, name)
-);
-";
-
 #[test]
 fn wallet_only_identity_can_register_for_dota_without_resetting_balance() {
     let fixture = Fixture::new();
@@ -678,7 +610,8 @@ fn dota_signup_respects_orphaned_deadlock_ownership_across_guilds() {
     fixture
         .connection()
         .execute(
-            "INSERT INTO deadlock_players(guild_id,discord_id,steam_id) VALUES(999,100,12345)",
+            "INSERT INTO deadlock_players(guild_id,discord_id,steam_id,created_at)
+             VALUES(999,100,12345,1)",
             [],
         )
         .unwrap();
@@ -698,15 +631,6 @@ fn dota_signup_respects_orphaned_deadlock_ownership_across_guilds() {
 #[test]
 fn corrupt_mmr_prompts_report_a_typed_decode_error() {
     let fixture = Fixture::new();
-    fixture
-        .connection()
-        .execute_batch(
-            "CREATE TABLE app_kv (
-                guild_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-                PRIMARY KEY (guild_id, key)
-            );",
-        )
-        .unwrap();
     let state = MmrPromptState {
         nonce: 7,
         discord_id: 100,

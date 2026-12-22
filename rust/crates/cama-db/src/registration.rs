@@ -110,15 +110,6 @@ impl RegistrationRepository {
         open_runtime_connection(&self.path)
     }
 
-    pub fn set_roles_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        roles: &[String],
-    ) -> Result<SetRolesOutcome, RegistrationRepositoryError> {
-        self.set_lobby_roles_atomic(discord_id, guild_id, roles, None)
-    }
-
     pub fn set_lobby_roles_atomic(
         &self,
         discord_id: i64,
@@ -150,24 +141,6 @@ impl RegistrationRepository {
         }
         transaction.commit()?;
         Ok(SetRolesOutcome::Updated(roles.to_vec()))
-    }
-
-    pub fn get_roles(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Vec<String>>, RegistrationRepositoryError> {
-        let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT preferred_roles FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, Self::normalize_guild_id(guild_id)],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .map(|row| row.map(|raw| raw.map_or_else(Vec::new, |raw| decode_roles(&raw))))
-            .map_err(Into::into)
     }
 
     /// Atomically create the guild player row and globally unique primary link.
@@ -592,10 +565,6 @@ fn validate_steam_id(steam_id: i64) -> Result<(), RegistrationRepositoryError> {
 // from `core_repositories`' codec for the same column.
 fn encode_roles(roles: &[String]) -> String {
     serde_json::to_string(roles).unwrap_or_else(|_| "[]".to_owned())
-}
-
-fn decode_roles(raw: &str) -> Vec<String> {
-    serde_json::from_str(raw).unwrap_or_default()
 }
 
 #[cfg(test)]

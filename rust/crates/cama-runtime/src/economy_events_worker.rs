@@ -17,8 +17,8 @@ use cama_app::economy_event_embed::{
 };
 use cama_app::economy_event_service::{EVENT_CATALOG, EconomyEventConfig};
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
-use cama_db::economy_event_repository::EconomyEvent;
-use chrono::Utc;
+use cama_db::economy_event_repository::{EconomyEvent, EventDirection, EventEffects};
+use cama_domain::clock::{SharedClock, SystemClock};
 use tracing::{info, warn};
 
 use crate::application_config::ApplicationConfig;
@@ -46,30 +46,8 @@ impl EconomyEventsWorkerConfig {
             wake_interval: Duration::from_secs(
                 u64::try_from(values.economy_event_wake_seconds.max(1)).unwrap_or(u64::MAX),
             ),
-            event: EconomyEventConfig {
-                enabled: values.economy_events_enabled,
-                normal_annual_rate: values.economy_normal_annual_rate,
-                lookback_days: values.economy_event_lookback_days,
-                max_wallet_burn_pct: values.economy_event_max_wallet_burn_pct,
-                trigger_hour_local: u8::try_from(
-                    values.economy_event_trigger_hour_local.clamp(0, 23),
-                )
-                .unwrap_or(10),
-            }
-            .normalized(),
+            event: config.economy_events(),
         }
-    }
-}
-
-trait EconomyEventsClock: Send + Sync {
-    fn now(&self) -> i64;
-}
-
-struct SystemEconomyEventsClock;
-
-impl EconomyEventsClock for SystemEconomyEventsClock {
-    fn now(&self) -> i64 {
-        Utc::now().timestamp()
     }
 }
 
@@ -108,24 +86,10 @@ impl EconomyEventAnnouncementPort for DiscordEconomyEventAnnouncement {
             direction: event.direction.as_str().to_owned(),
             announcement: Some(event.announcement.clone()),
             ends_at: Some(event.ends_at),
-            effects: cama_app::economy_event_service::EconomyEventEffects {
-                reward_multiplier: event.effects.reward_multiplier,
-                gamba_win_multiplier: event.effects.gamba_win_multiplier,
-                gamba_loss_multiplier: event.effects.gamba_loss_multiplier,
-                bet_payout_multiplier: event.effects.bet_payout_multiplier,
-                prediction_payout_multiplier: event.effects.prediction_payout_multiplier,
-                prediction_depth_multiplier: event.effects.prediction_depth_multiplier,
-                prediction_spread_ticks_delta: i32::try_from(
-                    event.effects.prediction_spread_ticks_delta,
-                )
-                .unwrap_or_default(),
-                reserve_burn_jc: event.effects.reserve_burn_jc,
-                reserve_release_jc: event.effects.reserve_release_jc,
-                wallet_burn_rate: event.effects.wallet_burn_rate,
-                wallet_burn_jc: event.effects.wallet_burn_jc,
-                wallet_collection_jc: event.effects.wallet_collection_jc,
+            effects: EventEffects {
                 reserve_voting_disabled: event.effects.reserve_voting_disabled
-                    || (event.direction.as_str() == "deflationary" && event.severity >= 3),
+                    || (event.direction == EventDirection::Deflationary && event.severity >= 3),
+                ..event.effects.clone()
             },
         };
         let public =
@@ -155,7 +119,7 @@ pub struct EconomyEventsWorker {
     guild_source: Arc<dyn FirstGamePoolGuildSource>,
     gamba_source: Arc<dyn GambaGuildSource>,
     announcements: Arc<dyn EconomyEventAnnouncementPort>,
-    clock: Arc<dyn EconomyEventsClock>,
+    clock: SharedClock,
     wake_interval: Duration,
 }
 
@@ -173,7 +137,7 @@ impl EconomyEventsWorker {
             guild_source,
             gamba_source,
             announcements,
-            clock: Arc::new(SystemEconomyEventsClock),
+            clock: Arc::new(SystemClock),
             wake_interval: config.wake_interval,
         }
     }
@@ -185,7 +149,7 @@ impl EconomyEventsWorker {
         guild_source: Arc<dyn FirstGamePoolGuildSource>,
         gamba_source: Arc<dyn GambaGuildSource>,
         announcements: Arc<dyn EconomyEventAnnouncementPort>,
-        clock: Arc<dyn EconomyEventsClock>,
+        clock: SharedClock,
     ) -> Self {
         let mut worker = Self::new(
             database_path,
@@ -273,10 +237,8 @@ impl EconomyEventsWorker {
             let Some((event, target_annual_rate)) = event else {
                 continue;
             };
-            let Some(slot) = SqliteEconomyEventService::<
-                cama_app::economy_event_service::SystemClock,
-                cama_app::economy_event_service::DeterministicEventRng,
-            >::pending_announcement_slot(&event, now) else {
+            let Some(slot) = SqliteEconomyEventService::pending_announcement_slot(&event, now)
+            else {
                 continue;
             };
             let Some(&channel_id) = destinations.get(&guild_id) else {

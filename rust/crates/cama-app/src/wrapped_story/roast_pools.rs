@@ -59,6 +59,7 @@ pub enum Punch {
     Clock,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Punch {
     pub const ALL: [Self; 11] = [
         Self::Plain,
@@ -73,6 +74,25 @@ impl Punch {
         Self::SkillIssue,
         Self::Clock,
     ];
+}
+
+/// Every beat in every pool, for fit and tone checks.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn all_beats() -> Vec<&'static Beat> {
+    let story = STORY_POOLS.iter().flat_map(|(_, _, _, lines)| lines.iter());
+    let items = ITEM_POOLS.iter().flat_map(|(_, _, lines)| lines.iter());
+    let people = PEOPLE_POOLS.iter().flat_map(|(_, lines)| lines.iter());
+    let side = SIDE_POOLS.iter().flat_map(|(_, _, lines)| lines.iter());
+    let records = RECORD_POOLS.iter().flat_map(|(_, _, lines)| lines.iter());
+    let heroes = HERO_POOLS.iter().flat_map(|(_, lines)| lines.iter());
+    story
+        .chain(items)
+        .chain(people)
+        .chain(side)
+        .chain(records)
+        .chain(heroes)
+        .collect()
 }
 
 /// Readable values the caller knows about a story. Ranks come from the story
@@ -99,19 +119,6 @@ pub struct StoryCopy {
     pub credit: String,
     pub treatment: Punch,
 }
-
-pub const PEOPLE_KINDS: [&str; 4] = ["duo", "cursed_duo", "nemesis", "punching_bag"];
-
-/// Side-game keys. `pet_lost` and `cave_in` are the Press F cards.
-pub const SIDE_GAME_KEYS: [&str; 7] = [
-    "gamba_up",
-    "gamba_down",
-    "dig",
-    "cave_in",
-    "pet",
-    "pet_lost",
-    "mafia",
-];
 
 /// Longer names would shrink a beat below its design size, so they appear
 /// only in the credit line.
@@ -553,24 +560,6 @@ fn hero_pool(kind: &str) -> &'static [Beat] {
         .iter()
         .find(|(key, _)| *key == kind)
         .map_or(&[], |(_, lines)| *lines)
-}
-
-/// Every beat in every pool, for fit and tone checks.
-#[must_use]
-pub fn all_beats() -> Vec<&'static Beat> {
-    let story = STORY_POOLS.iter().flat_map(|(_, _, _, lines)| lines.iter());
-    let items = ITEM_POOLS.iter().flat_map(|(_, _, lines)| lines.iter());
-    let people = PEOPLE_POOLS.iter().flat_map(|(_, lines)| lines.iter());
-    let side = SIDE_POOLS.iter().flat_map(|(_, _, lines)| lines.iter());
-    let records = RECORD_POOLS.iter().flat_map(|(_, _, lines)| lines.iter());
-    let heroes = HERO_POOLS.iter().flat_map(|(_, lines)| lines.iter());
-    story
-        .chain(items)
-        .chain(people)
-        .chain(side)
-        .chain(records)
-        .chain(heroes)
-        .collect()
 }
 
 fn item_pool(item: &str) -> &'static [Beat] {

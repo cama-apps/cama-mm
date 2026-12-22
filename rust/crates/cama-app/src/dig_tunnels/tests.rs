@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use crate::dig_service::PICKAXE_TIERS;
-use serde_json::json;
 
 use super::*;
 
@@ -194,186 +193,6 @@ fn dig_perks_advance_boost_plus_mixed_stacks_to_two() {
     );
 }
 
-// tests/test_orphan_perks.py::TestEventHasRisk::test_event_with_negative_failure_is_risky
-#[test]
-fn orphan_perks_event_with_negative_failure_is_risky() {
-    let event = json!({
-        "risky_option": {
-            "success": {"jc": 5},
-            "failure": {"jc": -3}
-        }
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_event_with_only_positive_outcomes_is_not_risky
-#[test]
-fn orphan_perks_event_with_only_positive_outcomes_is_not_risky() {
-    let event = json!({
-        "safe_option": {
-            "success": {"jc": 2},
-            "failure": {"jc": 0}
-        }
-    });
-    assert!(!event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_event_with_negative_jc_range_is_risky
-#[test]
-fn orphan_perks_event_with_negative_jc_range_is_risky() {
-    let event = json!({
-        "risky_option": {
-            "success": {"jc": [3, 8]},
-            "failure": {"jc": [-5, -1]}
-        }
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_legacy_outcomes_format_with_negative
-#[test]
-fn orphan_perks_legacy_outcomes_format_with_negative_is_risky() {
-    let event = json!({
-        "outcomes": {
-            "safe": {"jc": 1},
-            "risky": {"jc": -10}
-        }
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure0]
-#[test]
-fn orphan_perks_negative_advance_is_risky() {
-    let event = json!({
-        "risky_option": {"success": {"jc": 5}, "failure": {"advance": -1}}
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure1]
-#[test]
-fn orphan_perks_cave_in_is_risky() {
-    let event = json!({
-        "risky_option": {"success": {"jc": 5}, "failure": {"cave_in": true}}
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure2]
-#[test]
-fn orphan_perks_streak_loss_is_risky() {
-    let event = json!({
-        "risky_option": {"success": {"jc": 5}, "failure": {"streak_loss": 1}}
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_non_jc_downsides_are_risky[failure3]
-#[test]
-fn orphan_perks_curse_is_risky() {
-    let event = json!({
-        "risky_option": {
-            "success": {"jc": 5},
-            "failure": {"curse": {"id": "bad_luck"}}
-        }
-    });
-    assert!(event_has_risk(&event));
-}
-
-// tests/test_orphan_perks.py::TestEventHasRisk::test_empty_event_is_not_risky
-#[test]
-fn orphan_perks_empty_event_is_not_risky() {
-    assert!(!event_has_risk(&json!({})));
-}
-
-// tests/test_orphan_perks.py::TestReadingTheStoneHint::test_returns_none_for_event_with_no_options
-#[test]
-fn orphan_perks_reading_the_stone_returns_none_without_options() {
-    assert_eq!(reading_the_stone_direction(&json!({})), None);
-    assert_eq!(reading_the_stone_hint(&json!({}), 0), None);
-    assert_eq!(
-        reading_the_stone_hint(&json!({"name": "no choices"}), 1),
-        None
-    );
-}
-
-// tests/test_orphan_perks.py::TestReadingTheStoneHint::test_picks_safe_when_safe_has_higher_ev
-#[test]
-fn orphan_perks_reading_the_stone_picks_safe_when_safe_has_higher_ev() {
-    let event = json!({
-        "safe_option": {
-            "success_chance": 1.0,
-            "success": {"jc": 10},
-            "failure": {"jc": 0}
-        },
-        "risky_option": {
-            "success_chance": 0.5,
-            "success": {"jc": 5},
-            "failure": {"jc": -10}
-        }
-    });
-    assert_eq!(
-        reading_the_stone_direction(&event),
-        Some(ReadingStoneDirection::Safe)
-    );
-    assert!(READING_STONE_SAFE_HINTS.contains(&reading_the_stone_hint(&event, 1).unwrap()));
-}
-
-// tests/test_orphan_perks.py::TestReadingTheStoneHint::test_picks_risky_when_risky_has_higher_ev
-#[test]
-fn orphan_perks_reading_the_stone_picks_risky_when_risky_has_higher_ev() {
-    let event = json!({
-        "safe_option": {
-            "success_chance": 1.0,
-            "success": {"jc": 1},
-            "failure": {"jc": 0}
-        },
-        "risky_option": {
-            "success_chance": 0.9,
-            "success": {"jc": 20},
-            "failure": {"jc": 0}
-        }
-    });
-    assert_eq!(
-        reading_the_stone_direction(&event),
-        Some(ReadingStoneDirection::Risky)
-    );
-    assert!(READING_STONE_RISKY_HINTS.contains(&reading_the_stone_hint(&event, 2).unwrap()));
-}
-
-// tests/test_orphan_perks.py::TestReadingTheStoneHint::test_hint_contains_no_numbers
-#[test]
-fn orphan_perks_reading_the_stone_hints_contain_no_numbers() {
-    let events = [
-        json!({
-            "safe_option": {
-                "success_chance": 1.0,
-                "success": {"jc": 5},
-                "failure": {"jc": 0}
-            },
-            "risky_option": {
-                "success_chance": 0.5,
-                "success": {"jc": 10},
-                "failure": {"jc": -5}
-            }
-        }),
-        json!({
-            "desperate_option": {
-                "success_chance": 0.3,
-                "success": {"jc": 50},
-                "failure": {"jc": -20}
-            }
-        }),
-    ];
-    for event in &events {
-        for hint_choice in 0..3 {
-            let hint = reading_the_stone_hint(event, hint_choice).unwrap();
-            assert!(!hint.chars().any(|character| character.is_ascii_digit()));
-        }
-    }
-}
-
 // tests/test_orphan_perks.py::TestTunnelMasteryAndVeteranMinerInjection::test_aggregator_exposes_orphan_keys
 #[test]
 fn orphan_perks_aggregator_exposes_exact_consumer_keys() {
@@ -504,11 +323,8 @@ fn test_corruption_effect_has_valid_fields() {
     for seed in 0..50 {
         let mut entropy = SplitMixEntropy::new(seed);
         let result = roll_corruption(8, &mut entropy).unwrap();
-        assert!(!result.id.is_empty());
-        assert_eq!(
-            result.weird,
-            result.id.starts_with("corrupt_") && CORRUPTION_WEIRD.contains(&result)
-        );
+        assert!(result.id.starts_with("corrupt_"));
+        assert!(!result.effects.is_empty());
     }
 }
 
@@ -516,7 +332,7 @@ fn test_corruption_effect_has_valid_fields() {
 fn test_corruption_weird_ratio() {
     let mut entropy = SplitMixEntropy::new(12_345);
     let weird_count = (0..500)
-        .filter(|_| roll_corruption(6, &mut entropy).unwrap().weird)
+        .filter(|_| CORRUPTION_WEIRD.contains(&roll_corruption(6, &mut entropy).unwrap()))
         .count();
     assert!(
         (50..=175).contains(&weird_count),

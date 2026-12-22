@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::profit_deductions::OwnedProfitDeductionPolicy;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
@@ -35,14 +35,14 @@ pub(crate) struct ProfitDeductionSource {
     pub(crate) low_priority_tax_rate: f64,
     /// Production passes the shared service; test constructors may pass
     /// `None`, which withholds no vanity tax.
-    pub(crate) vanity: Option<Arc<PersistentVanityTaxService>>,
+    pub(crate) vanity: Option<Arc<VanityTaxService>>,
 }
 
 impl ProfitDeductionSource {
     pub(crate) fn from_config(
         config: &ApplicationConfig,
         database_path: PathBuf,
-        vanity: Option<Arc<PersistentVanityTaxService>>,
+        vanity: Option<Arc<VanityTaxService>>,
     ) -> Self {
         Self {
             database_path,

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -19,6 +19,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use cama_domain::clock::unix_now;
 use cama_domain::dota_lobby::{account_id as dota_account_id, gameplay_has_started};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -330,7 +331,7 @@ impl DotaLiveFeed {
     ///
     /// Before closure the registration remains private: Valve polling and
     /// authenticated GSI ingestion can establish game-start evidence, while
-    /// public snapshot, summary, and HTTP access remain unavailable.
+    /// public snapshot and HTTP access remain unavailable.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_match(
         &self,
@@ -406,7 +407,7 @@ impl DotaLiveFeed {
                     gameplay_started: false,
                     poll_observation: Default::default(),
                     active: true,
-                    published_at: now_unix(),
+                    published_at: unix_now(),
                     snapshot: None,
                 },
             );
@@ -416,7 +417,7 @@ impl DotaLiveFeed {
 
     /// Stop polling a match while retaining its last sample for post-match
     /// status and replay reconciliation.  The retained view is marked stale
-    /// when returned by [`Self::snapshot`] or [`Self::summary`].
+    /// when returned by [`Self::snapshot`].
     pub async fn finish_match(&self, guild_id: i64, pending_match_id: i64) {
         if let Ok(mut matches) = self.matches.write()
             && let Some(registration) = matches.get_mut(&(guild_id, pending_match_id))
@@ -428,7 +429,7 @@ impl DotaLiveFeed {
     /// Read the cached snapshot without making a network request.
     #[must_use]
     pub fn snapshot(&self, guild_id: i64, pending_match_id: i64) -> Option<LiveMatchSnapshot> {
-        self.snapshot_at(guild_id, pending_match_id, now_unix())
+        self.snapshot_at(guild_id, pending_match_id, unix_now())
     }
 
     fn snapshot_at(
@@ -461,39 +462,6 @@ impl DotaLiveFeed {
             .is_some_and(|registration| {
                 registration.match_id == match_id && registration.gameplay_started
             })
-    }
-
-    /// Render a small Discord-friendly status from cached data.
-    #[must_use]
-    pub async fn summary(&self, guild_id: i64, pending_match_id: i64) -> Option<String> {
-        let snapshot = self.snapshot(guild_id, pending_match_id)?;
-        let mut parts = vec![format!("Live Dota match {}", snapshot.match_id)];
-        if let Some(seconds) = snapshot.game_time_seconds {
-            let sign = if seconds < 0 { "-" } else { "" };
-            let absolute = seconds.unsigned_abs();
-            parts.push(format!(
-                "time {sign}{:02}:{:02}",
-                absolute / 60,
-                absolute % 60
-            ));
-        }
-        if let (Some(radiant), Some(dire)) = (snapshot.radiant_score, snapshot.dire_score) {
-            parts.push(format!("R {radiant}–{dire} D"));
-        }
-        if let Some(players) = &snapshot.players {
-            parts.push(format!("{} players", players.len()));
-        }
-        parts.push(format!("source {}", snapshot.source.as_str()));
-        let age = now_unix().saturating_sub(snapshot.fetched_at).max(0);
-        parts.push(if snapshot.stale {
-            format!("stale ({age}s old)")
-        } else {
-            format!("updated {age}s ago")
-        });
-        if let Some(delay) = snapshot.delay_seconds {
-            parts.push(format!("delay {delay}s"));
-        }
-        Some(parts.join(" · "))
     }
 
     /// Build the configured live-feed workers.  Both workers are supervised by
@@ -540,7 +508,7 @@ impl DotaLiveFeed {
                     // Give the independent league fallback a chance first.
                     // Only a failed combined fetch slows the shared poller.
                     self.upstream_retry_at.fetch_max(
-                        now_unix().saturating_add(UPSTREAM_NETWORK_BACKOFF_SECONDS),
+                        unix_now().saturating_add(UPSTREAM_NETWORK_BACKOFF_SECONDS),
                         Ordering::Relaxed,
                     );
                     break;
@@ -600,7 +568,7 @@ impl DotaLiveFeed {
                         target.guild_id,
                         target.pending_match_id,
                         target.match_id,
-                        now_unix(),
+                        unix_now(),
                     );
                     if let Some(snapshot) = &snapshot {
                         self.observe_valve_start(
@@ -638,7 +606,7 @@ impl DotaLiveFeed {
                     target.guild_id,
                     target.pending_match_id,
                     target.match_id,
-                    now_unix(),
+                    unix_now(),
                 );
                 if let Some(snapshot) = &snapshot
                     && let Some(game) = body
@@ -678,7 +646,7 @@ impl DotaLiveFeed {
     ) -> Result<Value, UpstreamError> {
         // One cooldown covers both endpoints and all matches sharing this feed,
         // so a fallback request cannot immediately bypass Valve's Retry-After.
-        if self.upstream_retry_at.load(Ordering::Relaxed) > now_unix() {
+        if self.upstream_retry_at.load(Ordering::Relaxed) > unix_now() {
             return Err(UpstreamError::RetryDeferred);
         }
         let response = self
@@ -696,7 +664,7 @@ impl DotaLiveFeed {
                 }
             })?;
         if response.status().as_u16() == 429 || response.status().is_server_error() {
-            let now = now_unix();
+            let now = unix_now();
             self.upstream_retry_at.fetch_max(
                 retry_deadline(
                     response
@@ -735,7 +703,7 @@ impl DotaLiveFeed {
             && current.match_id == target.match_id
             && current
                 .poll_observation
-                .observe(source, &status, now_unix())
+                .observe(source, &status, unix_now())
         {
             // Normal poll health is useful while diagnosing the feed, but it
             // is too chatty for the default production log level. Upstream
@@ -821,7 +789,7 @@ impl DotaLiveFeed {
         {
             if let Some(existing) = registration.snapshot.as_ref()
                 && existing.source == LiveSnapshotSource::Gsi
-                && now_unix().saturating_sub(existing.fetched_at) <= GSI_FRESHNESS_SECONDS
+                && unix_now().saturating_sub(existing.fetched_at) <= GSI_FRESHNESS_SECONDS
                 && snapshot.source != LiveSnapshotSource::Gsi
             {
                 // Keep a fresh observer feed ahead of a thinner Valve sample
@@ -839,7 +807,7 @@ impl DotaLiveFeed {
             && let Some(snapshot) = registration.snapshot.as_mut()
         {
             if snapshot.source == LiveSnapshotSource::Gsi
-                && now_unix().saturating_sub(snapshot.fetched_at) <= GSI_FRESHNESS_SECONDS
+                && unix_now().saturating_sub(snapshot.fetched_at) <= GSI_FRESHNESS_SECONDS
             {
                 return;
             }
@@ -925,7 +893,7 @@ impl DotaLiveFeed {
             match_id,
             source: LiveSnapshotSource::Gsi,
             observed_at,
-            fetched_at: now_unix(),
+            fetched_at: unix_now(),
             stale: false,
             delay_seconds: source_delay.or(configured_delay_seconds),
             delay_source: source_delay
@@ -1038,7 +1006,7 @@ async fn get_match(
     let Some(snapshot) = feed.snapshot(guild_id, pending_match_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let age_seconds = now_unix().saturating_sub(snapshot.fetched_at).max(0);
+    let age_seconds = unix_now().saturating_sub(snapshot.fetched_at).max(0);
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -1055,7 +1023,7 @@ async fn post_gsi(State(feed): State<Arc<DotaLiveFeed>>, body: Bytes) -> Respons
         Ok(payload) => payload,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match feed.ingest_gsi(payload, now_unix()) {
+    match feed.ingest_gsi(payload, unix_now()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(LiveIngestError::Unauthorized) => StatusCode::UNAUTHORIZED.into_response(),
         Err(LiveIngestError::UnknownMatch) => StatusCode::NOT_FOUND.into_response(),
@@ -1288,7 +1256,7 @@ fn snapshot_from_scoreboard(
         match_id,
         source,
         observed_at,
-        fetched_at: now_unix(),
+        fetched_at: unix_now(),
         stale: false,
         delay_seconds: source_delay,
         delay_source: source_delay.map(|_| LiveDelaySource::Source),
@@ -2021,14 +1989,6 @@ fn trim_match_cache(matches: &mut BTreeMap<MatchKey, MatchRegistration>) {
         let Some(candidate) = candidate else { break };
         matches.remove(&candidate);
     }
-}
-
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

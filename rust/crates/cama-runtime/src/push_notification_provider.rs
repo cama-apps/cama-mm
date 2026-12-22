@@ -18,6 +18,7 @@ use cama_db::push_notifications::{
     PushNotificationChannel, PushNotificationConfig, PushNotificationKind,
     PushNotificationRepository,
 };
+use cama_domain::clock::unix_now;
 use tokio::sync::Semaphore;
 use tracing::warn;
 
@@ -446,7 +447,7 @@ impl PushNotificationHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
-        let updated_at = now_seconds();
+        let updated_at = unix_now();
         let existing_config = self.config(discord_id, guild_id).await?;
         let enabled = !existing_config
             .as_ref()
@@ -619,7 +620,7 @@ impl PushNotificationHandler {
     ) -> Result<(), InteractionHandlerError> {
         let topic = generate_topic()?;
         let repository = self.repository.clone();
-        let updated_at = now_seconds();
+        let updated_at = unix_now();
         {
             let topic = topic.clone();
             tokio::task::spawn_blocking(move || {
@@ -762,13 +763,6 @@ const fn kind_str(kind: PushNotificationKind) -> &'static str {
         PushNotificationKind::Readycheck => "readycheck",
         PushNotificationKind::MatchStarted => "match_started",
     }
-}
-
-fn now_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default() as i64
 }
 
 fn generate_topic() -> Result<String, String> {

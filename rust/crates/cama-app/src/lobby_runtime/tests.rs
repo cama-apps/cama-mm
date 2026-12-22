@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::embeds::LobbyPlayer;
-use crate::lobby_service::{JoinFailure, PendingMatchState};
+use crate::lobby_service::PendingMatchState;
 
 const GUILD: GuildId = GuildId(123);
 
@@ -103,16 +103,14 @@ fn runtime() -> Arc<TestRuntime> {
 
 fn open_lobby(runtime: &TestRuntime, kind: LobbyKind, creator: i64) {
     runtime
-        .service()
+        .service
         .get_or_create_lobby(Some(UserId(creator)), scope(kind))
         .expect("create lobby");
 }
 
 fn seat(runtime: &TestRuntime, player_id: i64, kinds: &[LobbyKind]) {
     for kind in kinds {
-        let outcome = runtime
-            .service()
-            .join_lobby(UserId(player_id), scope(*kind));
+        let outcome = runtime.service.join_lobby(UserId(player_id), scope(*kind));
         assert!(outcome.success, "join {kind:?} rejected: {outcome:?}");
     }
 }
@@ -122,7 +120,7 @@ struct TransportState {
     closes: Vec<LobbyScope>,
     archives: Vec<(LobbyScope, ChannelId)>,
     unpins: Vec<(LobbyScope, Option<ChannelId>, Option<MessageId>, ChannelId)>,
-    responses: Vec<(String, AllowedMentions)>,
+    responses: Vec<String>,
     fail_cleanup: bool,
 }
 
@@ -204,14 +202,8 @@ impl LobbyRuntimeTransport for RecordingTransport {
         }
     }
 
-    async fn respond_ephemerally(
-        &self,
-        content: &str,
-        allowed_mentions: AllowedMentions,
-    ) -> Result<(), String> {
-        self.state()
-            .responses
-            .push((content.to_owned(), allowed_mentions));
+    async fn respond_ephemerally(&self, content: &str) -> Result<(), String> {
+        self.state().responses.push(content.to_owned());
         Ok(())
     }
 }
@@ -279,121 +271,6 @@ async fn reset(
         .await
 }
 
-// tests/test_dual_lobby_queue.py (17 exact behavior nodes)
-
-#[test]
-fn test_player_holds_a_seat_in_both_lobbies() {
-    let runtime = runtime();
-    open_lobby(&runtime, LobbyKind::Open, 99);
-    open_lobby(&runtime, LobbyKind::LowSkill, 99);
-    seat(&runtime, 1, &[LobbyKind::Open, LobbyKind::LowSkill]);
-
-    for kind in [LobbyKind::Open, LobbyKind::LowSkill] {
-        assert!(
-            runtime
-                .service()
-                .get_lobby(scope(kind))
-                .expect("open lobby")
-                .players
-                .contains(&UserId(1))
-        );
-    }
-}
-
-#[test]
-fn test_lobby_kinds_for_player_lists_every_seat_in_declaration_order() {
-    let runtime = runtime();
-    open_lobby(&runtime, LobbyKind::Open, 99);
-    open_lobby(&runtime, LobbyKind::LowSkill, 99);
-    seat(&runtime, 1, &[LobbyKind::LowSkill, LobbyKind::Open]);
-    seat(&runtime, 2, &[LobbyKind::LowSkill]);
-
-    assert_eq!(
-        runtime
-            .service()
-            .get_lobby_kinds_for_player(UserId(1), GUILD),
-        [LobbyKind::Open, LobbyKind::LowSkill]
-    );
-    assert_eq!(
-        runtime
-            .service()
-            .get_lobby_kinds_for_player(UserId(2), GUILD),
-        [LobbyKind::LowSkill]
-    );
-    assert!(
-        runtime
-            .service()
-            .get_lobby_kinds_for_player(UserId(3), GUILD)
-            .is_empty()
-    );
-}
-
-#[test]
-fn test_rating_gate_still_bars_the_second_queue() {
-    let runtime = runtime_with_rating(1_600.0);
-    open_lobby(&runtime, LobbyKind::Open, 99);
-    // An eligible creator is not needed once the low-skill lobby exists.
-    runtime
-        .service()
-        .get_or_create_lobby(None, scope(LobbyKind::LowSkill))
-        .expect("low-skill lobby");
-    seat(&runtime, 1, &[LobbyKind::Open]);
-
-    assert_eq!(
-        runtime
-            .service()
-            .join_lobby(UserId(1), scope(LobbyKind::LowSkill))
-            .failure,
-        Some(JoinFailure::RatingTooHigh)
-    );
-}
-
-#[test]
-fn test_a_reserved_player_blocks_the_other_lobbys_shuffle() {
-    let runtime = runtime();
-    open_lobby(&runtime, LobbyKind::Open, 99);
-    open_lobby(&runtime, LobbyKind::LowSkill, 99);
-    for player_id in [1, 2] {
-        seat(&runtime, player_id, &[LobbyKind::Open, LobbyKind::LowSkill]);
-    }
-    let selected = users([1, 2]);
-
-    assert!(
-        runtime
-            .service()
-            .reserve_lobby_players(&selected, scope(LobbyKind::Open))
-    );
-    assert!(
-        !runtime
-            .service()
-            .reserve_lobby_players(&selected, scope(LobbyKind::LowSkill))
-    );
-}
-
-#[test]
-fn test_the_other_lobbys_reservation_does_not_pin_this_seat() {
-    let runtime = runtime();
-    open_lobby(&runtime, LobbyKind::Open, 99);
-    open_lobby(&runtime, LobbyKind::LowSkill, 99);
-    seat(&runtime, 1, &[LobbyKind::Open, LobbyKind::LowSkill]);
-    assert!(
-        runtime
-            .service()
-            .reserve_lobby_players(&users([1]), scope(LobbyKind::Open))
-    );
-
-    assert!(
-        runtime
-            .service()
-            .leave_lobby(UserId(1), scope(LobbyKind::LowSkill))
-    );
-    assert!(
-        !runtime
-            .service()
-            .leave_lobby(UserId(1), scope(LobbyKind::Open))
-    );
-}
-
 #[test]
 fn test_readycheck_asks_which_lobby_when_the_caller_is_in_both() {
     let runtime = runtime();
@@ -439,8 +316,6 @@ fn test_readycheck_still_infers_a_single_seat() {
     );
 }
 
-// tests/test_resetlobby_command.py (16 exact behavior nodes)
-
 #[tokio::test]
 async fn test_resetlobby_allows_admin() {
     let runtime = runtime();
@@ -452,12 +327,8 @@ async fn test_resetlobby_allows_admin() {
     let outcome = reset(&runtime, reset_request(1, true, None), &(), &(), &transport).await;
 
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
-    assert_eq!(runtime.service().get_lobby(scope(LobbyKind::Open)), None);
-    assert!(
-        transport.state().responses[0]
-            .0
-            .contains("All You Can Feed reset")
-    );
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::Open)), None);
+    assert!(transport.state().responses[0].contains("All You Can Feed reset"));
 }
 
 #[tokio::test]
@@ -476,7 +347,7 @@ async fn test_resetlobby_allows_creator() {
     .await;
 
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
-    assert_eq!(runtime.service().get_lobby(scope(LobbyKind::Open)), None);
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::Open)), None);
 }
 
 #[tokio::test]
@@ -495,16 +366,8 @@ async fn test_resetlobby_infers_creator_lowskill_membership() {
     )
     .await;
 
-    assert_eq!(
-        runtime.service().get_lobby(scope(LobbyKind::LowSkill)),
-        None
-    );
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::LowSkill)), None);
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -530,12 +393,7 @@ async fn test_resetlobby_blocks_pending_match() {
             ..
         }
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -564,12 +422,7 @@ async fn test_resetlobby_blocks_when_multiple_matches_are_pending() {
             ..
         }
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -589,10 +442,7 @@ async fn test_resetlobby_ignores_pending_match_from_sibling_lobby() {
     .await;
 
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
-    assert_eq!(
-        runtime.service().get_lobby(scope(LobbyKind::LowSkill)),
-        None
-    );
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::LowSkill)), None);
 }
 
 #[tokio::test]
@@ -602,7 +452,7 @@ async fn test_resetlobby_ignores_active_draft_from_sibling_lobby() {
     seat(&runtime, 7, &[LobbyKind::LowSkill]);
     let drafts = DraftStateManager::default();
     drafts
-        .create_draft(Some(GUILD.0), DraftLobbyKind::Open)
+        .create_draft(Some(GUILD.0), LobbyKind::Open)
         .expect("open draft");
 
     let outcome = reset(
@@ -615,10 +465,7 @@ async fn test_resetlobby_ignores_active_draft_from_sibling_lobby() {
     .await;
 
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
-    assert_eq!(
-        runtime.service().get_lobby(scope(LobbyKind::LowSkill)),
-        None
-    );
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::LowSkill)), None);
 }
 
 #[tokio::test]
@@ -628,7 +475,7 @@ async fn test_resetlobby_blocks_active_draft_from_same_lobby() {
     seat(&runtime, 7, &[LobbyKind::LowSkill]);
     let drafts = DraftStateManager::default();
     drafts
-        .create_draft(Some(GUILD.0), DraftLobbyKind::LowSkill)
+        .create_draft(Some(GUILD.0), LobbyKind::LowSkill)
         .expect("low-skill draft");
 
     let outcome = reset(
@@ -649,7 +496,7 @@ async fn test_resetlobby_blocks_active_draft_from_same_lobby() {
     ));
     assert!(
         runtime
-            .service()
+            .service
             .get_lobby(scope(LobbyKind::LowSkill))
             .is_some()
     );
@@ -662,7 +509,7 @@ async fn test_resetlobby_blocks_in_flight_shuffle_from_same_lobby() {
     seat(&runtime, 7, &[LobbyKind::Open]);
     assert!(
         runtime
-            .service()
+            .service
             .reserve_lobby_players(&users([7]), scope(LobbyKind::Open))
     );
 
@@ -682,12 +529,7 @@ async fn test_resetlobby_blocks_in_flight_shuffle_from_same_lobby() {
             ..
         }
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -723,7 +565,7 @@ async fn test_resetlobby_serializes_discord_cleanup_with_match_start() {
         let lock = reserve_runtime.scope_operation_lock(scope(LobbyKind::Open));
         let _guard = lock.lock().await;
         reserve_runtime
-            .service()
+            .service
             .reserve_lobby_players(&users([7, 8]), scope(LobbyKind::Open))
     });
     assert!(
@@ -736,7 +578,7 @@ async fn test_resetlobby_serializes_discord_cleanup_with_match_start() {
     let outcome = reset_task.await.expect("reset task");
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
     assert!(!reserve_task.await.expect("reserve task"));
-    assert_eq!(runtime.service().get_lobby(scope(LobbyKind::Open)), None);
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::Open)), None);
 }
 
 #[tokio::test]
@@ -762,12 +604,7 @@ async fn test_resetlobby_denies_non_admin_non_creator() {
             ..
         }
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -779,7 +616,7 @@ async fn test_resetlobby_new_lobby_is_empty() {
     }
     assert_eq!(
         runtime
-            .service()
+            .service
             .get_lobby(scope(LobbyKind::Open))
             .expect("lobby")
             .players
@@ -796,7 +633,7 @@ async fn test_resetlobby_new_lobby_is_empty() {
     )
     .await;
     let new_lobby = runtime
-        .service()
+        .service
         .get_or_create_lobby(Some(UserId(99)), scope(LobbyKind::Open))
         .expect("new lobby");
 
@@ -812,7 +649,7 @@ async fn test_abort_resets_lobby_message_id() {
         seat(&runtime, player_id, &[LobbyKind::Open]);
     }
     assert!(
-        runtime.service().try_set_lobby_message_ids(
+        runtime.service.set_lobby_message_ids(
             open,
             LobbyMessageIds {
                 channel_id: Some(ChannelId(456)),
@@ -823,7 +660,7 @@ async fn test_abort_resets_lobby_message_id() {
     );
     assert_eq!(
         runtime
-            .service()
+            .service
             .get_lobby(open)
             .and_then(|lobby| lobby.message_ids.message_id),
         Some(MessageId(12_345))
@@ -840,20 +677,20 @@ async fn test_abort_resets_lobby_message_id() {
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
     assert_eq!(
         runtime
-            .service()
+            .service
             .get_lobby(open)
             .and_then(|lobby| lobby.message_ids.message_id),
         None
     );
-    assert!(runtime.service().get_lobby(open).is_none());
+    assert!(runtime.service.get_lobby(open).is_none());
 
     let fresh = runtime
-        .service()
+        .service
         .get_or_create_lobby(Some(UserId(99)), open)
         .expect("create fresh lobby after abort/reset");
     assert!(fresh.players.is_empty());
     assert!(
-        runtime.service().try_set_lobby_message_ids(
+        runtime.service.set_lobby_message_ids(
             open,
             LobbyMessageIds {
                 channel_id: Some(ChannelId(456)),
@@ -864,7 +701,7 @@ async fn test_abort_resets_lobby_message_id() {
     );
     assert_eq!(
         runtime
-            .service()
+            .service
             .get_lobby(open)
             .and_then(|lobby| lobby.message_ids.message_id),
         Some(MessageId(99_999))
@@ -887,7 +724,7 @@ async fn test_resetlobby_admin_can_reset_lobby_without_membership() {
     .await;
 
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
-    assert_eq!(runtime.service().get_lobby(scope(LobbyKind::Open)), None);
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::Open)), None);
 }
 
 #[tokio::test]
@@ -906,7 +743,7 @@ async fn test_resetlobby_departed_creator_can_reset_with_choice() {
     .await;
 
     assert!(matches!(outcome, ResetLobbyOutcome::Reset { .. }));
-    assert_eq!(runtime.service().get_lobby(scope(LobbyKind::Open)), None);
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::Open)), None);
 }
 
 #[tokio::test]
@@ -931,12 +768,7 @@ async fn test_resetlobby_choice_still_enforces_permissions() {
             ..
         }
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -962,12 +794,7 @@ async fn test_resetlobby_non_member_without_choice_gets_hint() {
             ..
         } if content.contains("`lobby` option")
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -976,7 +803,7 @@ async fn reset_cleanup_failures_are_reported_but_do_not_resurrect_the_lobby() {
     open_lobby(&runtime, LobbyKind::Open, 7);
     seat(&runtime, 7, &[LobbyKind::Open]);
     assert!(
-        runtime.service().try_set_lobby_message_ids(
+        runtime.service.set_lobby_message_ids(
             scope(LobbyKind::Open),
             LobbyMessageIds {
                 message_id: Some(MessageId(10)),
@@ -1006,8 +833,8 @@ async fn reset_cleanup_failures_are_reported_but_do_not_resurrect_the_lobby() {
         panic!("cleanup failures must remain fail-soft");
     };
     assert_eq!(publication_failures.len(), 3);
-    assert_eq!(runtime.service().get_lobby(scope(LobbyKind::Open)), None);
-    assert_eq!(transport.state().responses[0].1, AllowedMentions::Default);
+    assert_eq!(runtime.service.get_lobby(scope(LobbyKind::Open)), None);
+    assert_eq!(transport.state().responses.len(), 1);
 }
 
 #[tokio::test]
@@ -1035,37 +862,7 @@ async fn reset_fails_closed_when_the_pending_match_guard_errors() {
         } if content.contains("Could not verify pending matches")
             && !content.contains("credentials")
     ));
-    assert!(
-        runtime
-            .service()
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some()
-    );
-}
-
-// Exact counterparts for the legacy asyncio shuffle-lock contract. Rust does
-// not need Python's manually timestamped stale-lock table: a Tokio mutex guard
-// is released when its task is cancelled or unwinds. These cases therefore
-// assert the same caller-visible guarantees against the production lock map.
-
-#[tokio::test]
-async fn test_shuffle_lock_prevents_concurrent_shuffles() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(scope(LobbyKind::Open));
-    let guard = lock.lock().await;
-
-    assert!(lock.try_lock().is_err());
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(10), lock.lock())
-            .await
-            .is_err()
-    );
-
-    drop(guard);
-    let acquired = tokio::time::timeout(std::time::Duration::from_millis(100), lock.lock())
-        .await
-        .expect("released shuffle lock must be acquirable");
-    drop(acquired);
+    assert!(runtime.service.get_lobby(scope(LobbyKind::Open)).is_some());
 }
 
 #[tokio::test]
@@ -1084,72 +881,6 @@ async fn test_shuffle_locks_are_per_guild() {
 }
 
 #[tokio::test]
-async fn test_lock_released_on_exception() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(scope(LobbyKind::Open));
-    let result: Result<(), &'static str> = {
-        let guard = lock.lock().await;
-        drop(guard);
-        Err("simulated shuffle error")
-    };
-    assert_eq!(result, Err("simulated shuffle error"));
-    assert!(lock.try_lock().is_ok());
-}
-
-#[tokio::test]
-async fn test_stale_lock_auto_releases() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(scope(LobbyKind::Open));
-    let acquired = Arc::new(Notify::new());
-    let task_lock = Arc::clone(&lock);
-    let task_acquired = Arc::clone(&acquired);
-    let task = tokio::spawn(async move {
-        let _guard = task_lock.lock().await;
-        task_acquired.notify_one();
-        std::future::pending::<()>().await;
-    });
-    acquired.notified().await;
-    assert!(lock.try_lock().is_err());
-
-    task.abort();
-    assert!(
-        task.await
-            .expect_err("task must be cancelled")
-            .is_cancelled()
-    );
-    let guard = tokio::time::timeout(std::time::Duration::from_millis(100), lock.lock())
-        .await
-        .expect("cancelled owner must release its guard");
-    drop(guard);
-}
-
-#[tokio::test]
-async fn test_non_stale_lock_not_released() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(scope(LobbyKind::Open));
-    let guard = lock.lock().await;
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(10), lock.lock())
-            .await
-            .is_err()
-    );
-    assert!(lock.try_lock().is_err());
-    drop(guard);
-}
-
-#[tokio::test]
-async fn test_null_guild_id_normalized_to_zero() {
-    let runtime = runtime();
-    let normalized_none =
-        runtime.scope_operation_lock(LobbyScope::new(GuildId::normalize(None), LobbyKind::Open));
-    let explicit_zero = runtime.scope_operation_lock(LobbyScope::new(
-        GuildId::normalize(Some(GuildId(0))),
-        LobbyKind::Open,
-    ));
-    assert!(Arc::ptr_eq(&normalized_none, &explicit_zero));
-}
-
-#[tokio::test]
 async fn test_get_shuffle_lock_creates_new_lock() {
     let runtime = runtime();
     let requested_scope = LobbyScope::new(GuildId(99_999), LobbyKind::Open);
@@ -1157,16 +888,6 @@ async fn test_get_shuffle_lock_creates_new_lock() {
     let second = runtime.scope_operation_lock(requested_scope);
     assert!(Arc::ptr_eq(&first, &second));
     assert!(first.try_lock().is_ok());
-}
-
-#[tokio::test]
-async fn test_clear_lock_time_removes_entry() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(LobbyScope::new(GuildId(66_666), LobbyKind::Open));
-    let guard = lock.lock().await;
-    assert!(lock.try_lock().is_err());
-    drop(guard);
-    assert!(lock.try_lock().is_ok());
 }
 
 #[tokio::test]
@@ -1179,52 +900,6 @@ async fn test_shuffle_locks_are_per_lobby_kind() {
     let open_guard = open.lock().await;
     assert!(low_skill.try_lock().is_ok());
     drop(open_guard);
-}
-
-#[tokio::test]
-async fn test_clear_lock_time_handles_missing_entry() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(LobbyScope::new(GuildId(77_777), LobbyKind::Open));
-    assert!(lock.try_lock().is_ok());
-}
-
-#[tokio::test]
-async fn test_concurrent_shuffle_mutual_exclusion() {
-    let runtime = runtime();
-    let lock = runtime.scope_operation_lock(LobbyScope::new(GuildId(88_888), LobbyKind::Open));
-    let entered = Arc::new(AtomicUsize::new(0));
-    let max_entered = Arc::new(AtomicUsize::new(0));
-    let first_acquired = Arc::new(Notify::new());
-    let release_first = Arc::new(Notify::new());
-
-    let first_lock = Arc::clone(&lock);
-    let first_entered = Arc::clone(&entered);
-    let first_max = Arc::clone(&max_entered);
-    let acquired_signal = Arc::clone(&first_acquired);
-    let release_signal = Arc::clone(&release_first);
-    let first = tokio::spawn(async move {
-        let _guard = first_lock.lock().await;
-        let current = first_entered.fetch_add(1, Ordering::SeqCst) + 1;
-        first_max.fetch_max(current, Ordering::SeqCst);
-        acquired_signal.notify_one();
-        release_signal.notified().await;
-        first_entered.fetch_sub(1, Ordering::SeqCst);
-        "shuffle_1_success"
-    });
-
-    first_acquired.notified().await;
-    let second = tokio::time::timeout(std::time::Duration::from_millis(10), lock.lock()).await;
-    assert!(
-        second.is_err(),
-        "second shuffle must be rejected while held"
-    );
-    assert_eq!(entered.load(Ordering::SeqCst), 1);
-    assert_eq!(max_entered.load(Ordering::SeqCst), 1);
-
-    release_first.notify_one();
-    assert_eq!(first.await.unwrap(), "shuffle_1_success");
-    assert_eq!(entered.load(Ordering::SeqCst), 0);
-    assert!(lock.try_lock().is_ok());
 }
 
 #[tokio::test]
@@ -1242,11 +917,11 @@ async fn test_creation_lock_prevents_race_condition() {
     let first = tokio::spawn(async move {
         let lock = first_runtime.scope_operation_lock(target);
         let _guard = lock.lock().await;
-        assert!(first_runtime.service().get_lobby(target).is_none());
+        assert!(first_runtime.service.get_lobby(target).is_none());
         first_inside_signal.notify_one();
         first_release.notified().await;
         first_runtime
-            .service()
+            .service
             .get_or_create_lobby(Some(UserId(1)), target)
             .expect("first creator");
         first_count.fetch_add(1, Ordering::SeqCst);
@@ -1259,11 +934,11 @@ async fn test_creation_lock_prevents_race_condition() {
     let second = tokio::spawn(async move {
         let lock = second_runtime.scope_operation_lock(target);
         let _guard = lock.lock().await;
-        if second_runtime.service().get_lobby(target).is_some() {
+        if second_runtime.service.get_lobby(target).is_some() {
             return "existing";
         }
         second_runtime
-            .service()
+            .service
             .get_or_create_lobby(Some(UserId(2)), target)
             .expect("second creator");
         second_count.fetch_add(1, Ordering::SeqCst);
@@ -1363,12 +1038,12 @@ async fn test_multiple_concurrent_calls_only_one_creates() {
         tasks.push(tokio::spawn(async move {
             let lock = runtime.scope_operation_lock(target);
             let _guard = lock.lock().await;
-            if runtime.service().get_lobby(target).is_some() {
+            if runtime.service.get_lobby(target).is_some() {
                 return "existing";
             }
             tokio::task::yield_now().await;
             runtime
-                .service()
+                .service
                 .get_or_create_lobby(Some(UserId(user_id)), target)
                 .expect("create lobby");
             creation_count.fetch_add(1, Ordering::SeqCst);

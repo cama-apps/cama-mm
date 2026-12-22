@@ -4,6 +4,7 @@
 //! Unknown or absent lobby kinds remain legacy-unscoped so reset policy
 //! conservatively guards both queues.
 
+use cama_domain::dota_lobby::LobbyKind;
 use std::path::{Path, PathBuf};
 
 use rusqlite::params;
@@ -16,7 +17,7 @@ use crate::open_runtime_connection;
 pub struct PendingLobbyMatch {
     pub pending_match_id: i64,
     pub guild_id: i64,
-    pub lobby_kind: Option<String>,
+    pub lobby_kind: Option<LobbyKind>,
     pub shuffle_message_jump_url: Option<String>,
     pub player_ids: Vec<i64>,
 }
@@ -124,8 +125,7 @@ fn decode_pending_match(
     let lobby_kind = object
         .get("lobby_kind")
         .and_then(Value::as_str)
-        .filter(|kind| matches!(*kind, "open" | "lowskill"))
-        .map(str::to_owned);
+        .and_then(LobbyKind::parse);
     let shuffle_message_jump_url = object
         .get("shuffle_message_jump_url")
         .and_then(Value::as_str)
@@ -170,7 +170,7 @@ mod tests {
         let repository = PendingLobbyRepository::new(file.path());
         let rows = repository.all_for_guild(7).expect("read pending rows");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].lobby_kind.as_deref(), Some("open"));
+        assert_eq!(rows[0].lobby_kind, Some(LobbyKind::Open));
         assert_eq!(rows[0].player_ids, [11, 12, 21]);
         assert_eq!(rows[1].lobby_kind, None);
         assert_eq!(

@@ -70,15 +70,6 @@ impl WrappedRow {
             ..Self::default()
         }
     }
-
-    #[must_use]
-    pub fn bar(primary: impl Into<String>, value: f64) -> Self {
-        Self {
-            primary: primary.into(),
-            value,
-            ..Self::default()
-        }
-    }
 }
 
 /// How a card arranges its content.
@@ -137,8 +128,6 @@ pub enum WrappedTheme {
     QueueAlt,
     Heroes,
     Months,
-    Squad,
-    Rivals,
     Rating,
     GambaUp,
     GambaDown,
@@ -200,12 +189,6 @@ impl WrappedTheme {
     #[must_use]
     pub fn is_roast_beat(self) -> bool {
         ROAST_PALETTES.contains(&self)
-    }
-
-    /// Whether this is one of the popoff two-beat palettes.
-    #[must_use]
-    pub fn is_popoff_beat(self) -> bool {
-        POPOFF_PALETTES.contains(&self)
     }
 }
 
@@ -381,8 +364,8 @@ pub fn render_wrapped_slide(slide: &WrappedSlideData) -> Result<Vec<u8>, Wrapped
     Ok(encode_png(&stage::render_still(slide)))
 }
 
-/// Render one instant of a card's reveal as a PNG, for visual review.
-/// `progress` runs from 0 to 1, where 1 is the finished still.
+/// Render one instant of a card's reveal as a PNG, for the `wrapped_preview`
+/// example. `progress` runs from 0 to 1, where 1 is the finished still.
 pub fn render_wrapped_frame(
     slide: &WrappedSlideData,
     progress: f32,
@@ -597,22 +580,6 @@ pub fn vary_beat_palettes(slides: &mut [WrappedSlideData]) {
         next_turn[turn] = pick + 1;
         last_used[turn].insert(pick, index);
     }
-}
-
-/// Whether two-beat copy fits its card at the designed type size, without
-/// shrinking below the layout's minimum or breaking a word, under every
-/// punchline treatment.
-#[must_use]
-pub fn two_beat_copy_fits(setup: &str, punch: &str) -> bool {
-    beats::copy_fits(setup, punch)
-}
-
-/// Whether a two-beat card's unit label and fact line fit where a
-/// `treatment` card sets them, without shrinking below the minimum or
-/// breaking a word.
-#[must_use]
-pub fn two_beat_facts_fit(label: &str, credit: &str, treatment: WrappedPunch) -> bool {
-    beats::facts_fit(label, credit, treatment)
 }
 
 fn validate_slide(slide: &WrappedSlideData) -> Result<(), WrappedMediaError> {

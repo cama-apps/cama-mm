@@ -1,6 +1,6 @@
 //! Discord-independent duel application service.
 //!
-//! Duel policy routing sits behind typed repository and clock ports so it
+//! Duel policy routing sits behind a typed repository port so it
 //! stays independent of the Discord transport.
 
 use cama_db::duel_repository::{
@@ -131,8 +131,6 @@ pub trait DuelRepositoryPort {
         now: i64,
         actor_id: i64,
     ) -> Result<DuelChallenge, CommandError>;
-    fn list_outstanding(&mut self, guild_id: i64) -> Result<Vec<DuelChallenge>, CommandError>;
-    fn list_pending_all(&mut self) -> Result<Vec<DuelChallenge>, CommandError>;
     fn get_due_challenge_ids(&mut self, now: i64) -> Result<Vec<(i64, i64)>, CommandError>;
     fn claim_reminder_atomic(
         &mut self,
@@ -333,15 +331,6 @@ impl DuelRepositoryPort for DuelChallengeRepository {
         .map_err(map_duel_repository_error)
     }
 
-    fn list_outstanding(&mut self, guild_id: i64) -> Result<Vec<DuelChallenge>, CommandError> {
-        DuelChallengeRepository::list_outstanding(self, Some(guild_id))
-            .map_err(map_duel_repository_error)
-    }
-
-    fn list_pending_all(&mut self) -> Result<Vec<DuelChallenge>, CommandError> {
-        DuelChallengeRepository::list_pending_all(self).map_err(map_duel_repository_error)
-    }
-
     fn get_due_challenge_ids(&mut self, now: i64) -> Result<Vec<(i64, i64)>, CommandError> {
         DuelChallengeRepository::get_due_challenge_ids(self, now).map_err(map_duel_repository_error)
     }
@@ -433,19 +422,6 @@ impl DuelRepositoryPort for DuelChallengeRepository {
     }
 }
 
-pub trait DuelClockPort {
-    fn now(&mut self) -> f64;
-}
-
-impl<F> DuelClockPort for F
-where
-    F: FnMut() -> f64,
-{
-    fn now(&mut self) -> f64 {
-        self()
-    }
-}
-
 pub trait DuelEvolutionPort {
     fn record_activity(
         &mut self,
@@ -473,44 +449,39 @@ impl DuelEvolutionPort for NoopDuelEvolution {
 }
 
 /// Python-compatible duel use-case facade over the atomic repository.
-pub struct DuelApplicationService<R, C, E = NoopDuelEvolution> {
+pub struct DuelApplicationService<R, E = NoopDuelEvolution> {
     pub repository: R,
-    pub clock: C,
+    pub now: i64,
     pub evolution: Option<E>,
 }
 
-impl<R, C> DuelApplicationService<R, C, NoopDuelEvolution> {
+impl<R> DuelApplicationService<R> {
     #[must_use]
-    pub const fn new(repository: R, clock: C) -> Self {
+    pub const fn new(repository: R, now: i64) -> Self {
         Self {
             repository,
-            clock,
+            now,
             evolution: None,
         }
     }
 }
 
-impl<R, C, E> DuelApplicationService<R, C, E> {
+impl<R, E> DuelApplicationService<R, E> {
     #[must_use]
-    pub const fn with_evolution(repository: R, clock: C, evolution: E) -> Self {
+    pub const fn with_evolution(repository: R, now: i64, evolution: E) -> Self {
         Self {
             repository,
-            clock,
+            now,
             evolution: Some(evolution),
         }
     }
 }
 
-impl<R, C, E> DuelApplicationService<R, C, E>
+impl<R, E> DuelApplicationService<R, E>
 where
     R: DuelRepositoryPort,
-    C: DuelClockPort,
     E: DuelEvolutionPort,
 {
-    fn integer_now(&mut self) -> i64 {
-        self.clock.now() as i64
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &mut self,
@@ -526,7 +497,7 @@ where
                 "Bots cannot answer a challenge of honor.".to_owned(),
             ));
         }
-        let now = self.integer_now();
+        let now = self.now;
         self.repository.create_challenge_atomic(
             guild_id,
             channel_id,
@@ -539,15 +510,6 @@ where
             RESPONSE_SECONDS,
             challenger_id,
         )
-    }
-
-    pub fn respond(
-        &mut self,
-        guild_id: i64,
-        recipient_id: i64,
-        choice: &str,
-    ) -> Result<DuelChallenge, CommandError> {
-        self.respond_to(guild_id, recipient_id, choice, None)
     }
 
     /// Respond to a specific challenge when the caller knows which one.
@@ -573,7 +535,7 @@ where
                 .get_pending_for_recipient(recipient_id, guild_id)?,
         }
         .ok_or_else(|| CommandError::Invalid("You have no pending duel challenge.".to_owned()))?;
-        let now = self.integer_now();
+        let now = self.now;
         if choice == "decline" {
             return self.repository.decline_atomic(
                 challenge.challenge_id,
@@ -624,7 +586,7 @@ where
                 )));
             }
         };
-        let now = self.integer_now();
+        let now = self.now;
         let resolved = self.repository.resolve_atomic(
             challenge_id,
             guild_id,
@@ -674,30 +636,22 @@ where
         guild_id: i64,
         actor_id: i64,
     ) -> Result<DuelChallenge, CommandError> {
-        let now = self.integer_now();
+        let now = self.now;
         self.repository
             .mark_delivery_failed_atomic(challenge_id, guild_id, now, actor_id)
     }
 
-    pub fn list_outstanding(&mut self, guild_id: i64) -> Result<Vec<DuelChallenge>, CommandError> {
-        self.repository.list_outstanding(guild_id)
-    }
-
-    pub fn list_pending_all(&mut self) -> Result<Vec<DuelChallenge>, CommandError> {
-        self.repository.list_pending_all()
-    }
-
-    pub fn get_due_challenge_ids(&mut self, now: i64) -> Result<Vec<(i64, i64)>, CommandError> {
-        self.repository.get_due_challenge_ids(now)
+    pub fn get_due_challenge_ids(&mut self) -> Result<Vec<(i64, i64)>, CommandError> {
+        self.repository.get_due_challenge_ids(self.now)
     }
 
     pub fn process_due(
         &mut self,
         challenge_id: i64,
         guild_id: i64,
-        now: i64,
         claim_reminders: bool,
     ) -> Result<Option<DuelDueResult>, CommandError> {
+        let now = self.now;
         if claim_reminders {
             if let Some(reminder) =
                 self.repository
@@ -763,7 +717,7 @@ where
         let Some(next_reminder_at) = result.challenge.next_reminder_at else {
             return Ok(false);
         };
-        let retry_at = next_reminder_at.min(self.integer_now() + REMINDER_RETRY_BACKOFF_SECONDS);
+        let retry_at = next_reminder_at.min(self.now + REMINDER_RETRY_BACKOFF_SECONDS);
         self.repository.rearm_reminder_atomic(
             result.challenge.challenge_id,
             result.challenge.guild_id,
@@ -916,22 +870,11 @@ mod tests {
         challenge
     }
 
-    #[derive(Clone, Debug)]
-    struct RecordingClock {
-        value: f64,
-        calls: usize,
-    }
-
-    impl RecordingClock {
-        const fn new(value: f64) -> Self {
-            Self { value, calls: 0 }
-        }
-    }
-
-    impl DuelClockPort for RecordingClock {
-        fn now(&mut self) -> f64 {
-            self.calls += 1;
-            self.value
+    impl<R> DuelApplicationService<R> {
+        /// Move the service to another time.
+        fn at(&mut self, now: i64) -> &mut Self {
+            self.now = now;
+            self
         }
     }
 
@@ -946,8 +889,6 @@ mod tests {
         resolve_result: Result<DuelChallenge, CommandError>,
         bind_result: Result<DuelChallenge, CommandError>,
         mark_result: Result<DuelChallenge, CommandError>,
-        outstanding_result: Result<Vec<DuelChallenge>, CommandError>,
-        pending_all_result: Result<Vec<DuelChallenge>, CommandError>,
         due_ids_result: Result<Vec<(i64, i64)>, CommandError>,
         reminder_results: VecDeque<Result<Option<DuelDueResult>, CommandError>>,
         unresolved_results: VecDeque<Result<Option<DuelDueResult>, CommandError>>,
@@ -964,8 +905,6 @@ mod tests {
         resolve_calls: Vec<(i64, i64, Option<i64>, i64, i64)>,
         bind_calls: Vec<(i64, i64, i64)>,
         mark_calls: Vec<(i64, i64, i64, i64)>,
-        outstanding_calls: Vec<i64>,
-        pending_all_calls: usize,
         due_ids_calls: Vec<i64>,
         reminder_calls: Vec<(i64, i64, i64)>,
         unresolved_calls: Vec<(i64, i64, i64)>,
@@ -987,8 +926,6 @@ mod tests {
                 resolve_result: Ok(challenge.clone()),
                 bind_result: Ok(challenge.clone()),
                 mark_result: Ok(challenge.clone()),
-                outstanding_result: Ok(vec![challenge.clone()]),
-                pending_all_result: Ok(vec![challenge]),
                 due_ids_result: Ok(vec![(7, SERVICE_GUILD_ID)]),
                 reminder_results: VecDeque::new(),
                 unresolved_results: VecDeque::new(),
@@ -1005,8 +942,6 @@ mod tests {
                 resolve_calls: Vec::new(),
                 bind_calls: Vec::new(),
                 mark_calls: Vec::new(),
-                outstanding_calls: Vec::new(),
-                pending_all_calls: 0,
                 due_ids_calls: Vec::new(),
                 reminder_calls: Vec::new(),
                 unresolved_calls: Vec::new(),
@@ -1139,18 +1074,6 @@ mod tests {
             self.mark_result.clone()
         }
 
-        fn list_outstanding(&mut self, guild_id: i64) -> Result<Vec<DuelChallenge>, CommandError> {
-            self.operations.push("list");
-            self.outstanding_calls.push(guild_id);
-            self.outstanding_result.clone()
-        }
-
-        fn list_pending_all(&mut self) -> Result<Vec<DuelChallenge>, CommandError> {
-            self.operations.push("list_pending");
-            self.pending_all_calls += 1;
-            self.pending_all_result.clone()
-        }
-
         fn get_due_challenge_ids(&mut self, now: i64) -> Result<Vec<(i64, i64)>, CommandError> {
             self.operations.push("due_ids");
             self.due_ids_calls.push(now);
@@ -1237,14 +1160,10 @@ mod tests {
         }
     }
 
-    type RecordingDuelService =
-        DuelApplicationService<RecordingDuelRepository, RecordingClock, NoopDuelEvolution>;
+    type RecordingDuelService = DuelApplicationService<RecordingDuelRepository>;
 
-    fn recording_duel_service(clock: f64) -> RecordingDuelService {
-        DuelApplicationService::new(
-            RecordingDuelRepository::default(),
-            RecordingClock::new(clock),
-        )
+    fn recording_duel_service() -> RecordingDuelService {
+        DuelApplicationService::new(RecordingDuelRepository::default(), SERVICE_NOW)
     }
 
     fn service_due_result(kind: DuelDueKind, status: DuelStatus) -> DuelDueResult {
@@ -1262,8 +1181,8 @@ mod tests {
     }
 
     #[test]
-    fn test_service_issue_routes_policy_and_integer_clock() {
-        let mut service = recording_duel_service(1_000_000.75);
+    fn test_service_issue_routes_policy() {
+        let mut service = recording_duel_service();
         service
             .issue(SERVICE_GUILD_ID, 20, 1, 2, 500, false)
             .expect("issue");
@@ -1282,27 +1201,25 @@ mod tests {
                 1,
             )]
         );
-        assert_eq!(service.clock.calls, 1);
     }
 
     #[test]
     fn test_service_rejects_bot_before_repository_issue() {
-        let mut service = recording_duel_service(1_000_000.0);
+        let mut service = recording_duel_service();
         assert_eq!(
             service.issue(SERVICE_GUILD_ID, 20, 1, 2, 500, true),
             Err(CommandError::Invalid(
                 "Bots cannot answer a challenge of honor.".to_owned()
             ))
         );
-        assert_eq!(service.clock.calls, 0);
         assert!(service.repository.create_calls.is_empty());
     }
 
     #[test]
     fn test_service_routes_response_choices() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         service
-            .respond(SERVICE_GUILD_ID, 2, "trial_by_combat")
+            .respond_to(SERVICE_GUILD_ID, 2, "trial_by_combat", None)
             .expect("accept");
         assert_eq!(service.repository.pending_calls, [(2, SERVICE_GUILD_ID)]);
         assert_eq!(
@@ -1323,7 +1240,7 @@ mod tests {
         // A button carries the challenge it was rendered for. Resolving
         // "whatever is pending" would answer a newer challenge that arrived
         // between the render and the click.
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         let mut clicked = service_challenge();
         clicked.challenge_id = 11;
         service.repository.challenge = Ok(Some(clicked));
@@ -1342,7 +1259,7 @@ mod tests {
 
     #[test]
     fn test_service_rejects_a_clicked_challenge_owned_by_someone_else() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         let mut clicked = service_challenge();
         clicked.challenge_id = 11;
         clicked.recipient_id = 999;
@@ -1359,9 +1276,9 @@ mod tests {
 
     #[test]
     fn test_service_routes_decline_choice() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         service
-            .respond(SERVICE_GUILD_ID, 2, "decline")
+            .respond_to(SERVICE_GUILD_ID, 2, "decline", None)
             .expect("decline");
         assert_eq!(
             service.repository.decline_calls,
@@ -1372,21 +1289,20 @@ mod tests {
 
     #[test]
     fn test_service_rejects_response_without_pending_challenge() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         service.repository.pending = Ok(None);
         assert_eq!(
-            service.respond(SERVICE_GUILD_ID, 2, "trial_of_five"),
+            service.respond_to(SERVICE_GUILD_ID, 2, "trial_of_five", None),
             Err(CommandError::Invalid(
                 "You have no pending duel challenge.".to_owned()
             ))
         );
         assert!(service.repository.accept_calls.is_empty());
         assert!(service.repository.decline_calls.is_empty());
-        assert_eq!(service.clock.calls, 0);
     }
 
     fn assert_service_resolution(outcome: &str, winner_id: Option<i64>) {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         service
             .resolve(
                 SERVICE_GUILD_ID,
@@ -1419,7 +1335,7 @@ mod tests {
 
     #[test]
     fn test_service_rejects_resolution_for_missing_challenge() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         service.repository.challenge = Ok(None);
         assert_eq!(
             service.resolve(
@@ -1432,34 +1348,31 @@ mod tests {
             Err(CommandError::Invalid("Challenge not found.".to_owned()))
         );
         assert!(service.repository.resolve_calls.is_empty());
-        assert_eq!(service.clock.calls, 0);
     }
 
     #[test]
     fn test_service_bind_message_is_thin_wrapper() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let expected = service_challenge();
         service.repository.bind_result = Ok(expected.clone());
         assert_eq!(service.bind_message(7, SERVICE_GUILD_ID, 44), Ok(expected));
         assert_eq!(service.repository.bind_calls, [(7, SERVICE_GUILD_ID, 44)]);
-        assert_eq!(service.clock.calls, 0);
     }
 
     #[test]
     fn test_service_get_challenge_is_thin_wrapper() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let expected = service_challenge();
         assert_eq!(
             service.get_challenge(7, SERVICE_GUILD_ID),
             Ok(Some(expected))
         );
         assert_eq!(service.repository.get_calls, [(7, SERVICE_GUILD_ID)]);
-        assert_eq!(service.clock.calls, 0);
     }
 
     #[test]
-    fn test_service_mark_delivery_failed_uses_integer_clock() {
-        let mut service = recording_duel_service(1_000_000.75);
+    fn test_service_mark_delivery_failed_uses_the_current_time() {
+        let mut service = recording_duel_service();
         let expected = service_challenge();
         assert_eq!(
             service.mark_delivery_failed(7, SERVICE_GUILD_ID, 1),
@@ -1472,26 +1385,10 @@ mod tests {
     }
 
     #[test]
-    fn test_service_list_outstanding_is_thin_wrapper() {
-        let mut service = recording_duel_service(0.0);
-        let expected = vec![service_challenge()];
-        assert_eq!(service.list_outstanding(SERVICE_GUILD_ID), Ok(expected));
-        assert_eq!(service.repository.outstanding_calls, [SERVICE_GUILD_ID]);
-    }
-
-    #[test]
-    fn test_service_list_pending_all_is_thin_wrapper() {
-        let mut service = recording_duel_service(0.0);
-        let expected = vec![service_challenge()];
-        assert_eq!(service.list_pending_all(), Ok(expected));
-        assert_eq!(service.repository.pending_all_calls, 1);
-    }
-
-    #[test]
     fn test_service_get_due_challenge_ids_is_thin_wrapper() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         assert_eq!(
-            service.get_due_challenge_ids(SERVICE_NOW),
+            service.at(SERVICE_NOW).get_due_challenge_ids(),
             Ok(vec![(7, SERVICE_GUILD_ID)])
         );
         assert_eq!(service.repository.due_ids_calls, [SERVICE_NOW]);
@@ -1499,7 +1396,7 @@ mod tests {
 
     #[test]
     fn test_service_process_due_returns_expiry_after_reminder_declines() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let mut expired = service_challenge();
         expired.status = DuelStatus::Expired;
         service
@@ -1507,7 +1404,8 @@ mod tests {
             .expire_results
             .push_back(Ok(expired.clone()));
         let result = service
-            .process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, true)
+            .at(SERVICE_NOW)
+            .process_due(7, SERVICE_GUILD_ID, true)
             .expect("process")
             .expect("expiry");
         assert_eq!(result.kind, DuelDueKind::Expired);
@@ -1534,14 +1432,16 @@ mod tests {
 
     #[test]
     fn test_service_process_due_returns_claimed_reminder() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let reminder = service_due_result(DuelDueKind::Reminder, DuelStatus::Pending);
         service
             .repository
             .reminder_results
             .push_back(Ok(Some(reminder.clone())));
         assert_eq!(
-            service.process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, true),
+            service
+                .at(SERVICE_NOW)
+                .process_due(7, SERVICE_GUILD_ID, true),
             Ok(Some(reminder))
         );
         assert_eq!(
@@ -1554,14 +1454,16 @@ mod tests {
 
     #[test]
     fn test_service_process_due_returns_claimed_unresolved_reminder() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let unresolved = service_due_result(DuelDueKind::Unresolved, DuelStatus::Accepted);
         service
             .repository
             .unresolved_results
             .push_back(Ok(Some(unresolved.clone())));
         assert_eq!(
-            service.process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, true),
+            service
+                .at(SERVICE_NOW)
+                .process_due(7, SERVICE_GUILD_ID, true),
             Ok(Some(unresolved))
         );
         assert_eq!(
@@ -1573,9 +1475,11 @@ mod tests {
 
     #[test]
     fn test_service_process_due_can_skip_reminder_claims() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         assert_eq!(
-            service.process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, false),
+            service
+                .at(SERVICE_NOW)
+                .process_due(7, SERVICE_GUILD_ID, false),
             Ok(None)
         );
         assert!(service.repository.reminder_calls.is_empty());
@@ -1588,14 +1492,16 @@ mod tests {
 
     #[test]
     fn test_service_process_due_deferred_still_claims_expired_announcement() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let announcement = service_due_result(DuelDueKind::Expired, DuelStatus::Expired);
         service
             .repository
             .announcement_results
             .push_back(Ok(Some(announcement.clone())));
         assert_eq!(
-            service.process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, false),
+            service
+                .at(SERVICE_NOW)
+                .process_due(7, SERVICE_GUILD_ID, false),
             Ok(Some(announcement))
         );
         assert!(service.repository.reminder_calls.is_empty());
@@ -1613,7 +1519,7 @@ mod tests {
     }
 
     fn assert_service_rearm(kind: DuelDueKind, status: DuelStatus) {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         let result = service_due_result(kind, status);
         assert_eq!(service.rearm_reminder(&result), Ok(true));
         assert_eq!(
@@ -1640,7 +1546,7 @@ mod tests {
 
     #[test]
     fn test_service_rearm_retry_never_delays_past_scheduled_reminder() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         let mut result = service_due_result(DuelDueKind::Reminder, DuelStatus::Pending);
         result.challenge.next_reminder_at = Some(SERVICE_NOW + 60);
         assert_eq!(service.rearm_reminder(&result), Ok(true));
@@ -1658,9 +1564,11 @@ mod tests {
 
     #[test]
     fn test_service_process_due_returns_none_for_stale_challenge() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         assert_eq!(
-            service.process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, true),
+            service
+                .at(SERVICE_NOW)
+                .process_due(7, SERVICE_GUILD_ID, true),
             Ok(None)
         );
         assert_eq!(
@@ -1676,14 +1584,16 @@ mod tests {
 
     #[test]
     fn test_service_process_due_returns_claimed_expired_announcement() {
-        let mut service = recording_duel_service(0.0);
+        let mut service = recording_duel_service();
         let announcement = service_due_result(DuelDueKind::Expired, DuelStatus::Expired);
         service
             .repository
             .announcement_results
             .push_back(Ok(Some(announcement.clone())));
         assert_eq!(
-            service.process_due(7, SERVICE_GUILD_ID, SERVICE_NOW, true),
+            service
+                .at(SERVICE_NOW)
+                .process_due(7, SERVICE_GUILD_ID, true),
             Ok(Some(announcement))
         );
         assert_eq!(
@@ -1700,7 +1610,7 @@ mod tests {
 
     #[test]
     fn test_service_confirm_expiry_announced_clears_the_claimed_marker() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         let mut result = service_due_result(DuelDueKind::Expired, DuelStatus::Expired);
         result.challenge.next_reminder_at = Some(SERVICE_NOW + REMINDER_RETRY_BACKOFF_SECONDS);
         assert_eq!(service.confirm_expiry_announced(&result), Ok(true));
@@ -1716,14 +1626,13 @@ mod tests {
 
     #[test]
     fn test_service_confirm_expiry_announced_ignores_non_expiry_results() {
-        let mut service = recording_duel_service(SERVICE_NOW as f64);
+        let mut service = recording_duel_service();
         let reminder = service_due_result(DuelDueKind::Reminder, DuelStatus::Pending);
         let mut unmarked = service_due_result(DuelDueKind::Expired, DuelStatus::Expired);
         unmarked.challenge.next_reminder_at = None;
         assert_eq!(service.confirm_expiry_announced(&reminder), Ok(false));
         assert_eq!(service.confirm_expiry_announced(&unmarked), Ok(false));
         assert!(service.repository.clear_calls.is_empty());
-        assert_eq!(service.clock.calls, 0);
     }
 
     struct StatefulDuelRepository {
@@ -1972,29 +1881,6 @@ mod tests {
             }))
         }
 
-        fn list_outstanding(&mut self, guild_id: i64) -> Result<Vec<DuelChallenge>, CommandError> {
-            Ok(self
-                .challenge
-                .as_ref()
-                .filter(|challenge| {
-                    challenge.guild_id == guild_id
-                        && matches!(challenge.status, DuelStatus::Pending | DuelStatus::Accepted)
-                })
-                .cloned()
-                .into_iter()
-                .collect())
-        }
-
-        fn list_pending_all(&mut self) -> Result<Vec<DuelChallenge>, CommandError> {
-            Ok(self
-                .challenge
-                .as_ref()
-                .filter(|challenge| challenge.status == DuelStatus::Pending)
-                .cloned()
-                .into_iter()
-                .collect())
-        }
-
         fn get_due_challenge_ids(&mut self, now: i64) -> Result<Vec<(i64, i64)>, CommandError> {
             let due = self
                 .challenge
@@ -2197,14 +2083,10 @@ mod tests {
         }
     }
 
-    type StatefulDuelService =
-        DuelApplicationService<StatefulDuelRepository, RecordingClock, NoopDuelEvolution>;
+    type StatefulDuelService = DuelApplicationService<StatefulDuelRepository>;
 
     fn stateful_duel_service(bind_message: bool) -> (StatefulDuelService, DuelChallenge) {
-        let mut service = DuelApplicationService::new(
-            StatefulDuelRepository::new(),
-            RecordingClock::new(SERVICE_NOW as f64),
-        );
+        let mut service = DuelApplicationService::new(StatefulDuelRepository::new(), SERVICE_NOW);
         let mut challenge = service
             .issue(SERVICE_GUILD_ID, 77, 1, 2, 500, false)
             .expect("issue");
@@ -2221,7 +2103,8 @@ mod tests {
         let (mut service, challenge) = stateful_duel_service(true);
         let now = SERVICE_NOW + RESPONSE_SECONDS;
         let settled = service
-            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, now, true)
+            .at(now)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("process")
             .expect("settled expiry");
         assert_eq!(settled.kind, DuelDueKind::Expired);
@@ -2229,11 +2112,12 @@ mod tests {
         assert_eq!(balances, (750, 250));
 
         assert_eq!(
-            service.get_due_challenge_ids(now),
+            service.at(now).get_due_challenge_ids(),
             Ok(vec![(challenge.challenge_id, SERVICE_GUILD_ID)])
         );
         let retry = service
-            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, now + 60, true)
+            .at(now + 60)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("retry")
             .expect("announcement");
         assert_eq!(retry.kind, DuelDueKind::Expired);
@@ -2242,23 +2126,24 @@ mod tests {
             (service.repository.balance(1), service.repository.balance(2),),
             balances
         );
-        assert_eq!(service.get_due_challenge_ids(now + 61), Ok(Vec::new()));
+        assert_eq!(service.at(now + 61).get_due_challenge_ids(), Ok(Vec::new()));
         assert_eq!(
-            service.get_due_challenge_ids(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS),
+            service
+                .at(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS)
+                .get_due_challenge_ids(),
             Ok(vec![(challenge.challenge_id, SERVICE_GUILD_ID)])
         );
         assert_eq!(service.confirm_expiry_announced(&retry), Ok(true));
         assert_eq!(
-            service.get_due_challenge_ids(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS),
+            service
+                .at(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS)
+                .get_due_challenge_ids(),
             Ok(Vec::new())
         );
         assert_eq!(
-            service.process_due(
-                challenge.challenge_id,
-                SERVICE_GUILD_ID,
-                now + 60 + REMINDER_RETRY_BACKOFF_SECONDS,
-                true,
-            ),
+            service
+                .at(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS)
+                .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true),
             Ok(None)
         );
     }
@@ -2268,18 +2153,22 @@ mod tests {
         let (mut service, challenge) = stateful_duel_service(true);
         let now = SERVICE_NOW + RESPONSE_SECONDS;
         let settled = service
-            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, now, false)
+            .at(now)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, false)
             .expect("process")
             .expect("settled expiry");
         assert_eq!(settled.kind, DuelDueKind::Expired);
         let retry = service
-            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, now + 60, false)
+            .at(now + 60)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, false)
             .expect("retry")
             .expect("announcement");
         assert_eq!(retry.kind, DuelDueKind::Expired);
-        assert_eq!(service.get_due_challenge_ids(now + 61), Ok(Vec::new()));
+        assert_eq!(service.at(now + 61).get_due_challenge_ids(), Ok(Vec::new()));
         assert_eq!(
-            service.get_due_challenge_ids(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS),
+            service
+                .at(now + 60 + REMINDER_RETRY_BACKOFF_SECONDS)
+                .get_due_challenge_ids(),
             Ok(vec![(challenge.challenge_id, SERVICE_GUILD_ID)])
         );
     }
@@ -2288,18 +2177,13 @@ mod tests {
     fn test_unresolved_daily_ping_returns_to_grid_after_backoff() {
         let (mut service, challenge) = stateful_duel_service(true);
         let accepted = service
-            .respond(SERVICE_GUILD_ID, 2, "trial_by_combat")
+            .respond_to(SERVICE_GUILD_ID, 2, "trial_by_combat", None)
             .expect("accept");
         assert_eq!(accepted.next_reminder_at, Some(SERVICE_NOW + SERVICE_DAY));
 
-        service.clock.value = (SERVICE_NOW + SERVICE_DAY + 30) as f64;
         let claimed = service
-            .process_due(
-                challenge.challenge_id,
-                SERVICE_GUILD_ID,
-                SERVICE_NOW + SERVICE_DAY + 30,
-                true,
-            )
+            .at(SERVICE_NOW + SERVICE_DAY + 30)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("claim")
             .expect("unresolved");
         assert_eq!(claimed.kind, DuelDueKind::Unresolved);
@@ -2313,14 +2197,9 @@ mod tests {
             Some(SERVICE_NOW + SERVICE_DAY + 30 + REMINDER_RETRY_BACKOFF_SECONDS)
         );
 
-        service.clock.value = stored.next_reminder_at.expect("retry") as f64;
         let retried = service
-            .process_due(
-                challenge.challenge_id,
-                SERVICE_GUILD_ID,
-                stored.next_reminder_at.expect("retry"),
-                true,
-            )
+            .at(stored.next_reminder_at.expect("retry"))
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("process")
             .expect("retried unresolved");
         assert_eq!(retried.kind, DuelDueKind::Unresolved);
@@ -2334,12 +2213,8 @@ mod tests {
     fn test_service_process_due_real_repository_returns_reminder() {
         let (mut service, challenge) = stateful_duel_service(true);
         let result = service
-            .process_due(
-                challenge.challenge_id,
-                SERVICE_GUILD_ID,
-                SERVICE_NOW + SERVICE_DAY,
-                true,
-            )
+            .at(SERVICE_NOW + SERVICE_DAY)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("process")
             .expect("reminder");
         assert_eq!(result.kind, DuelDueKind::Reminder);
@@ -2354,12 +2229,8 @@ mod tests {
     fn test_service_process_due_real_repository_returns_expiry() {
         let (mut service, challenge) = stateful_duel_service(true);
         let result = service
-            .process_due(
-                challenge.challenge_id,
-                SERVICE_GUILD_ID,
-                SERVICE_NOW + RESPONSE_SECONDS,
-                true,
-            )
+            .at(SERVICE_NOW + RESPONSE_SECONDS)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("process")
             .expect("expiry");
         assert_eq!(result.kind, DuelDueKind::Expired);
@@ -2371,11 +2242,10 @@ mod tests {
         let (mut service, challenge) = stateful_duel_service(false);
         let balances_before = (service.repository.balance(1), service.repository.balance(2));
         assert_eq!(
-            service.process_due(
+            service.at(challenge.expires_at).process_due(
                 challenge.challenge_id,
                 SERVICE_GUILD_ID,
-                challenge.expires_at,
-                true,
+                true
             ),
             Ok(None)
         );
@@ -2392,11 +2262,10 @@ mod tests {
     fn test_service_process_due_real_repository_returns_none_when_not_due() {
         let (mut service, challenge) = stateful_duel_service(true);
         assert_eq!(
-            service.process_due(
+            service.at(SERVICE_NOW + SERVICE_DAY - 1).process_due(
                 challenge.challenge_id,
                 SERVICE_GUILD_ID,
-                SERVICE_NOW + SERVICE_DAY - 1,
-                true,
+                true
             ),
             Ok(None)
         );
@@ -2407,17 +2276,13 @@ mod tests {
     fn test_service_process_due_real_repository_cycles_unresolved_until_resolution() {
         let (mut service, challenge) = stateful_duel_service(true);
         let accepted = service
-            .respond(SERVICE_GUILD_ID, 2, "trial_by_combat")
+            .respond_to(SERVICE_GUILD_ID, 2, "trial_by_combat", None)
             .expect("accept");
         assert_eq!(accepted.status, DuelStatus::Accepted);
         assert_eq!(accepted.next_reminder_at, Some(SERVICE_NOW + SERVICE_DAY));
         let result = service
-            .process_due(
-                challenge.challenge_id,
-                SERVICE_GUILD_ID,
-                SERVICE_NOW + SERVICE_DAY,
-                true,
-            )
+            .at(SERVICE_NOW + SERVICE_DAY)
+            .process_due(challenge.challenge_id, SERVICE_GUILD_ID, true)
             .expect("process")
             .expect("unresolved");
         assert_eq!(result.kind, DuelDueKind::Unresolved);
@@ -2436,11 +2301,10 @@ mod tests {
             )
             .expect("resolve");
         assert_eq!(
-            service.process_due(
+            service.at(SERVICE_NOW + 2 * SERVICE_DAY).process_due(
                 challenge.challenge_id,
                 SERVICE_GUILD_ID,
-                SERVICE_NOW + 2 * SERVICE_DAY,
-                true,
+                true
             ),
             Ok(None)
         );

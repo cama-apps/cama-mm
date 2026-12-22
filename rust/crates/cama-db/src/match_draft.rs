@@ -157,42 +157,6 @@ impl MatchDraftRepository {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Rank recorded draft estimates by distance from an even draft. Only the
-    /// currently linked Valve match is eligible, independently of game outcome.
-    pub fn most_imbalanced(
-        &self,
-        guild_id: i64,
-        drafter_discord_id: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<MatchDraftAnalysis>, MatchDraftRepositoryError> {
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction()?;
-        let ids = {
-            let mut statement = transaction.prepare(
-                "SELECT a.match_id FROM match_draft_analysis a JOIN matches m
-                   ON m.match_id=a.match_id AND m.guild_id=a.guild_id
-                  AND m.valve_match_id=a.valve_match_id
-                 WHERE a.guild_id=?1 AND a.radiant_win_probability_bps IS NOT NULL
-                   AND (?2 IS NULL OR a.radiant_drafter_discord_id=?2 OR a.dire_drafter_discord_id=?2)
-                 ORDER BY ABS(a.radiant_win_probability_bps-5000) DESC,a.match_id DESC LIMIT ?3",
-            )?;
-            statement
-                .query_map(
-                    params![guild_id, drafter_discord_id, limit.clamp(1, 10) as i64],
-                    |row| row.get::<_, i64>(0),
-                )?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut analyses = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(analysis) = read_current(&transaction, id, guild_id)? {
-                analyses.push(analysis);
-            }
-        }
-        transaction.commit()?;
-        Ok(analyses)
-    }
-
     /// Browse all recorded matches, including those awaiting a Valve link or a
     /// prediction. Explicit imbalance sorting selects current predictions only.
     /// Both the page and its count are read from the same SQLite snapshot.
@@ -763,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn match_draft_stats_and_rankings_use_drafter_side_and_current_guild_links() {
+    fn match_draft_stats_use_drafter_side_and_current_guild_links() {
         let (database, repository) = fixture();
         let connection = open_runtime_connection(database.path()).unwrap();
         for (match_id, guild_id) in [(2, 10), (3, 10), (4, 10), (5, 10), (6, 20), (7, 10)] {
@@ -829,29 +793,6 @@ mod tests {
         assert_eq!(
             repository.drafter_stats(10, 99).unwrap(),
             DrafterStats::default()
-        );
-        let ranked = repository.most_imbalanced(10, None, 10).unwrap();
-        assert_eq!(
-            ranked.iter().map(|row| row.match_id).collect::<Vec<_>>(),
-            [3, 2, 1, 4]
-        );
-        assert_eq!(
-            repository.most_imbalanced(10, Some(21), 2).unwrap(),
-            ranked[..2]
-        );
-        assert_eq!(
-            repository.most_imbalanced(10, None, 0).unwrap(),
-            ranked[..1]
-        );
-        assert!(
-            repository
-                .most_imbalanced(10, Some(99), 10)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            repository.most_imbalanced(20, None, 10).unwrap()[0].match_id,
-            6
         );
     }
 

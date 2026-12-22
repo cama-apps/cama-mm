@@ -14,6 +14,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
+use cama_db_core::increment_openskill_revision;
 use cama_db_core::profit_deductions::{
     ProfitDeductionPolicy, bet_settlement_rates, resolve_profit_deduction_rates,
 };
@@ -22,13 +23,12 @@ use cama_domain::openskill::{
     CamaOpenSkillSystem, Rating as OpenSkillRating, WeightedPlayer, WinningTeam,
 };
 use cama_domain::rating::{
-    CamaRatingSystem, NEW_PLAYER_MMR_DISCOUNT, RecordedValue, cap_glicko_rd, recorded_streak_rate,
-    recorded_streak_threshold,
+    CamaRatingSystem, cap_glicko_rd, recorded_streak_rate, recorded_streak_threshold,
 };
 use cama_domain::rating_match::{MatchRatingParticipant, MatchRatingRequest, rate_match};
 
+use crate::core_repositories::{CoreRepositoryError, MatchRepository};
 use crate::open_runtime_connection;
-use crate::rating_history_repository::RatingHistoryRepository;
 
 pub const LEGACY_WIN_REWARD_JC: i64 = 4;
 pub const OPENSKILL_REPLAY_ALGORITHM_VERSION: i64 = 5;
@@ -56,22 +56,6 @@ impl MatchSide {
         match self {
             Self::Radiant => 1,
             Self::Dire => 2,
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Radiant => "radiant",
-            Self::Dire => "dire",
-        }
-    }
-
-    #[must_use]
-    pub const fn opposite(self) -> Self {
-        match self {
-            Self::Radiant => Self::Dire,
-            Self::Dire => Self::Radiant,
         }
     }
 }
@@ -164,26 +148,6 @@ pub struct BetCorrectionOptions<'a> {
     pub low_priority_taxable_ids: &'a BTreeSet<i64>,
 }
 
-impl<'a> BetCorrectionOptions<'a> {
-    #[must_use]
-    pub const fn pool(
-        vanity_tax_rate: f64,
-        vanity_taxable_ids: &'a BTreeSet<i64>,
-        low_priority_tax_rate: f64,
-        low_priority_taxable_ids: &'a BTreeSet<i64>,
-    ) -> Self {
-        Self {
-            pool_mode: true,
-            house_payout_multiplier: 1.0,
-            bankruptcy: None,
-            vanity_tax_rate,
-            vanity_taxable_ids,
-            low_priority_tax_rate,
-            low_priority_taxable_ids,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BetCorrectionResult {
     pub bets_affected: usize,
@@ -241,24 +205,16 @@ pub struct RatingSnapshot {
     pub low_priority_gain_multiplier: Option<f64>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CorrectionAudit {
-    pub correction_id: i64,
-    pub old_winning_team: MatchSide,
-    pub new_winning_team: MatchSide,
-    pub corrected_by: i64,
-}
-
 #[derive(Debug, Error)]
 pub enum MatchCorrectionError {
     #[error("match correction SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("match correction could not read recorded outcomes: {0}")]
+    Outcomes(#[from] CoreRepositoryError),
     #[error("new_winning_team must be 1 or 2, got {0}")]
     InvalidWinningTeam(i64),
     #[error("match {0} not found")]
     MatchNotFound(i64),
-    #[error("match {match_id} already has {side} as winner")]
-    AlreadyWinner { match_id: i64, side: &'static str },
     #[error("owner_token is required")]
     MissingOwnerToken,
     #[error("match {0} correction is already in progress")]
@@ -279,81 +235,6 @@ pub enum MatchCorrectionError {
     Invariant(&'static str),
     #[error("rating correction failed: {0}")]
     Rating(String),
-}
-
-/// Compile-time persistence contract for correction orchestration. A
-/// coordinator generic over this trait cannot be constructed when an
-/// exact-once money or ownership primitive is absent.
-pub trait MatchCorrectionPersistence {
-    fn update_participant_bonus_jc(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        bonus_by_player: &BTreeMap<i64, i64>,
-        win_bonus_by_player: &BTreeMap<i64, i64>,
-    ) -> Result<(), MatchCorrectionError>;
-
-    fn claim_match_bonuses_paid(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError>;
-
-    fn release_match_bonuses_claim(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError>;
-
-    fn apply_win_bonus_reversal_atomic(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        debits_by_player: &BTreeMap<i64, i64>,
-    ) -> Result<(), MatchCorrectionError>;
-
-    fn get_win_bonus_credited_ids(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<BTreeSet<i64>, MatchCorrectionError>;
-
-    fn claim_match_correction(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        new_winning_team: MatchSide,
-        owner_token: &str,
-        now: i64,
-        stale_after_seconds: i64,
-    ) -> Result<CorrectionClaim, MatchCorrectionError>;
-
-    fn release_match_correction_claim(
-        &self,
-        match_id: i64,
-        owner_token: &str,
-    ) -> Result<bool, MatchCorrectionError>;
-
-    fn complete_match_correction_claim(
-        &self,
-        match_id: i64,
-        owner_token: &str,
-    ) -> Result<bool, MatchCorrectionError>;
-}
-
-pub trait BetCorrectionPersistence {
-    fn get_settled_bets_for_match(
-        &self,
-        match_id: i64,
-    ) -> Result<Vec<SettledBetRecord>, MatchCorrectionError>;
-
-    fn settle_bet_correction_atomic(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        new_winning_team: MatchSide,
-        options: BetCorrectionOptions<'_>,
-    ) -> Result<BetCorrectionResult, MatchCorrectionError>;
 }
 
 #[derive(Clone, Debug)]
@@ -444,25 +325,6 @@ impl MatchCorrectionRepository {
         })
     }
 
-    /// Recompute the correction's Glicko and OpenSkill rows from persisted
-    /// pre-match snapshots. Recording-time streak, base-delta, and low-priority
-    /// inputs are authoritative; the compatibility entry point uses default
-    /// OpenSkill model parameters.
-    pub fn prepare_rating_correction(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        new_winning_team: MatchSide,
-    ) -> Result<Vec<RatingCorrection>, MatchCorrectionError> {
-        self.prepare_rating_correction_configured(
-            match_id,
-            guild_id,
-            new_winning_team,
-            &CamaOpenSkillSystem::default(),
-            &CamaRatingSystem::default(),
-        )
-    }
-
     /// Production variant retaining deployment-provided OpenSkill and Glicko
     /// policy (Python reads the same env-derived constants at import time).
     /// Streak/base/gain inputs still come from the recorded match rows.
@@ -507,23 +369,20 @@ impl MatchCorrectionRepository {
 
         // This repository operation is the sole pre-match outcome read for the
         // preparation, retaining Python's one bulk-query invariant.
-        let outcomes = RatingHistoryRepository::new(&self.path)
-            .get_player_outcomes_before_match_bulk(
-                &participant_ids,
-                Some(guild_id),
-                match_id,
-                20,
-            )?;
+        let outcomes = MatchRepository::new(&self.path).get_player_outcomes_before_match_bulk(
+            &participant_ids,
+            Some(guild_id),
+            match_id,
+            20,
+        )?;
         let mut streak_metadata = BTreeMap::new();
         for &discord_id in &participant_ids {
             let snapshot = snapshot_by_id.get(&discord_id).copied();
             let won = side_for_player(discord_id, &radiant_ids) == new_winning_team;
-            let rate = recorded_streak_rate(optional_real(
-                snapshot.and_then(|row| row.streak_multiplier_per_game),
-            ));
-            let threshold = recorded_streak_threshold(optional_integer(
-                snapshot.and_then(|row| row.streak_threshold),
-            ));
+            let rate =
+                recorded_streak_rate(snapshot.and_then(|row| row.streak_multiplier_per_game));
+            let threshold =
+                recorded_streak_threshold(snapshot.and_then(|row| row.streak_threshold));
             let adjustment = rating_system.calculate_streak_multiplier(
                 outcomes
                     .get(&discord_id)
@@ -880,66 +739,6 @@ impl MatchCorrectionRepository {
         Ok(changed)
     }
 
-    /// Persist one service-resolved match-win balance movement. Garnishment,
-    /// bankruptcy, vanity tax, buffs, and hostile skims remain service policy;
-    /// the caller supplies their already-resolved balance delta rather than a
-    /// gross configured reward. The ledger trigger makes this credit itself an
-    /// exact-once marker even though the participant snapshot is a later seam.
-    pub fn credit_resolved_win_bonus(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        discord_id: i64,
-        balance_delta: i64,
-    ) -> Result<bool, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stored = transaction
-            .query_row(
-                "SELECT win_bonus_jc FROM match_participants
-                 WHERE match_id=?1 AND discord_id=?2 AND guild_id=?3",
-                params![match_id, discord_id, guild_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .ok_or(MatchCorrectionError::MissingParticipant {
-                match_id,
-                discord_id,
-            })?;
-        if stored.is_some_and(|amount| amount > 0)
-            || (stored.is_none()
-                && win_bonus_ledger_marker_exists(&transaction, match_id, guild_id, discord_id)?)
-        {
-            transaction.commit()?;
-            return Ok(false);
-        }
-
-        install_ledger_context(
-            &transaction,
-            "match_win_bonus",
-            "match_win_bonus",
-            match_id,
-            "match win bonus",
-        )?;
-        let changed = transaction.execute(
-            "UPDATE players
-             SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
-                 updated_at=CURRENT_TIMESTAMP
-             WHERE discord_id=?2 AND guild_id=?3",
-            params![balance_delta, discord_id, guild_id],
-        )?;
-        clear_ledger_context(&transaction)?;
-        if changed != 1 {
-            return Err(MatchCorrectionError::MissingPlayer {
-                discord_id,
-                guild_id,
-            });
-        }
-        transaction.commit()?;
-        Ok(true)
-    }
-
     pub fn snapshot_win_bonus(
         &self,
         match_id: i64,
@@ -994,61 +793,6 @@ impl MatchCorrectionRepository {
         }
         transaction.commit()?;
         Ok(())
-    }
-
-    pub fn claim_match_bonuses_paid(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError> {
-        self.set_match_bonus_claim(match_id, guild_id, 0, 1)
-    }
-
-    pub fn release_match_bonuses_claim(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError> {
-        self.set_match_bonus_claim(match_id, guild_id, 1, 0)
-    }
-
-    fn set_match_bonus_claim(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        expected: i64,
-        replacement: i64,
-    ) -> Result<bool, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE matches SET bonuses_paid=?1
-             WHERE match_id=?2 AND guild_id=?3
-               AND COALESCE(bonuses_paid,0)=?4",
-            params![replacement, match_id, guild_id, expected],
-        )? == 1;
-        transaction.commit()?;
-        Ok(changed)
-    }
-
-    pub fn win_bonus_credited_ids(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<BTreeSet<i64>, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT DISTINCT account_id FROM economy_ledger_entries
-             WHERE guild_id=?1 AND account_type='player'
-               AND related_type='match_win_bonus' AND related_id=?2
-               AND account_id IS NOT NULL",
-        )?;
-        statement
-            .query_map(params![guild_id, match_id.to_string()], |row| row.get(0))?
-            .collect::<Result<BTreeSet<_>, _>>()
-            .map_err(Into::into)
     }
 
     /// Debit win bonuses back off the previous winners during a correction.
@@ -1326,14 +1070,7 @@ impl MatchCorrectionRepository {
             .iter()
             .any(|update| update.os_mu.is_some())
         {
-            transaction.execute(
-                "INSERT INTO openskill_rating_revisions (guild_id,revision,updated_at)
-                 VALUES (?1,1,CURRENT_TIMESTAMP)
-                 ON CONFLICT(guild_id) DO UPDATE SET
-                    revision=openskill_rating_revisions.revision+1,
-                    updated_at=CURRENT_TIMESTAMP",
-                [guild_id],
-            )?;
+            increment_openskill_revision(&transaction, guild_id)?;
         }
         let claim_changed = transaction.execute(
             "UPDATE match_correction_claims
@@ -1539,18 +1276,6 @@ impl MatchCorrectionRepository {
         })
     }
 
-    pub fn bet_correction_complete(
-        &self,
-        match_id: i64,
-        new_winning_team: MatchSide,
-    ) -> Result<bool, MatchCorrectionError> {
-        let connection = self.connection()?;
-        let bets = load_bets(&connection, match_id)?;
-        Ok(bets
-            .iter()
-            .all(|bet| bet.payout.is_some() == (bet.team == new_winning_team)))
-    }
-
     pub fn pending_openskill_replay(
         &self,
         guild_id: Option<i64>,
@@ -1612,25 +1337,6 @@ impl MatchCorrectionRepository {
         )?;
         transaction.commit()?;
         Ok(())
-    }
-
-    /// Rebuild a guild's OpenSkill state from every persisted match and apply
-    /// the result atomically. Loading and calculation remain under the same
-    /// writer lock as persistence so a newly-recorded match cannot race the
-    /// replay snapshot. Recording-time streak and low-priority values remain
-    /// authoritative throughout the rebuild.
-    pub fn replay_openskill_atomic(
-        &self,
-        guild_id: Option<i64>,
-    ) -> Result<OpenSkillReplaySummary, MatchCorrectionError> {
-        let system = CamaOpenSkillSystem::default();
-        self.replay_openskill_atomic_configured(
-            guild_id,
-            &system,
-            &CamaRatingSystem::default(),
-            NEW_PLAYER_MMR_DISCOUNT,
-        )
-        .map(|(summary, _)| summary)
     }
 
     /// Configured production replay used by the lift-and-shift runtime.
@@ -1699,24 +1405,6 @@ impl MatchCorrectionRepository {
         Ok(result)
     }
 
-    /// Compatibility boundary for an external replay worker that has already
-    /// durably persisted its result. New Rust callers should prefer
-    /// [`Self::replay_openskill_atomic`].
-    pub fn complete_openskill_replay(
-        &self,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "DELETE FROM openskill_replay_jobs WHERE guild_id=?1",
-            [guild_id],
-        )? == 1;
-        transaction.commit()?;
-        Ok(changed)
-    }
-
     pub fn current_winner(
         &self,
         match_id: i64,
@@ -1733,33 +1421,6 @@ impl MatchCorrectionRepository {
             .optional()?
             .ok_or(MatchCorrectionError::MatchNotFound(match_id))?;
         MatchSide::try_from(value)
-    }
-
-    pub fn corrections(&self, match_id: i64) -> Result<Vec<CorrectionAudit>, MatchCorrectionError> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT correction_id,old_winning_team,new_winning_team,corrected_by
-             FROM match_corrections WHERE match_id=?1
-             ORDER BY corrected_at,correction_id",
-        )?;
-        let rows = statement.query_map([match_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (correction_id, old_winning_team, new_winning_team, corrected_by) = row?;
-            Ok(CorrectionAudit {
-                correction_id,
-                old_winning_team: MatchSide::try_from(old_winning_team)?,
-                new_winning_team: MatchSide::try_from(new_winning_team)?,
-                corrected_by,
-            })
-        })
-        .collect()
     }
 
     pub fn rating_snapshots(
@@ -1795,118 +1456,6 @@ impl MatchCorrectionRepository {
             })?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-}
-
-impl MatchCorrectionPersistence for MatchCorrectionRepository {
-    fn update_participant_bonus_jc(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        bonus_by_player: &BTreeMap<i64, i64>,
-        win_bonus_by_player: &BTreeMap<i64, i64>,
-    ) -> Result<(), MatchCorrectionError> {
-        MatchCorrectionRepository::update_participant_bonus_jc(
-            self,
-            match_id,
-            guild_id,
-            bonus_by_player,
-            win_bonus_by_player,
-        )
-    }
-
-    fn claim_match_bonuses_paid(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError> {
-        MatchCorrectionRepository::claim_match_bonuses_paid(self, match_id, guild_id)
-    }
-
-    fn release_match_bonuses_claim(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<bool, MatchCorrectionError> {
-        MatchCorrectionRepository::release_match_bonuses_claim(self, match_id, guild_id)
-    }
-
-    fn apply_win_bonus_reversal_atomic(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        debits_by_player: &BTreeMap<i64, i64>,
-    ) -> Result<(), MatchCorrectionError> {
-        self.reverse_win_bonuses_atomic(match_id, guild_id, debits_by_player)
-    }
-
-    fn get_win_bonus_credited_ids(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<BTreeSet<i64>, MatchCorrectionError> {
-        self.win_bonus_credited_ids(match_id, guild_id)
-    }
-
-    fn claim_match_correction(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        new_winning_team: MatchSide,
-        owner_token: &str,
-        now: i64,
-        stale_after_seconds: i64,
-    ) -> Result<CorrectionClaim, MatchCorrectionError> {
-        MatchCorrectionRepository::claim_match_correction(
-            self,
-            match_id,
-            guild_id,
-            new_winning_team,
-            owner_token,
-            now,
-            stale_after_seconds,
-        )
-    }
-
-    fn release_match_correction_claim(
-        &self,
-        match_id: i64,
-        owner_token: &str,
-    ) -> Result<bool, MatchCorrectionError> {
-        MatchCorrectionRepository::release_match_correction_claim(self, match_id, owner_token)
-    }
-
-    fn complete_match_correction_claim(
-        &self,
-        match_id: i64,
-        owner_token: &str,
-    ) -> Result<bool, MatchCorrectionError> {
-        MatchCorrectionRepository::complete_match_correction_claim(self, match_id, owner_token)
-    }
-}
-
-impl BetCorrectionPersistence for MatchCorrectionRepository {
-    fn get_settled_bets_for_match(
-        &self,
-        match_id: i64,
-    ) -> Result<Vec<SettledBetRecord>, MatchCorrectionError> {
-        MatchCorrectionRepository::get_settled_bets_for_match(self, match_id)
-    }
-
-    fn settle_bet_correction_atomic(
-        &self,
-        match_id: i64,
-        guild_id: Option<i64>,
-        new_winning_team: MatchSide,
-        options: BetCorrectionOptions<'_>,
-    ) -> Result<BetCorrectionResult, MatchCorrectionError> {
-        MatchCorrectionRepository::settle_bet_correction_atomic(
-            self,
-            match_id,
-            guild_id,
-            new_winning_team,
-            options,
-        )
     }
 }
 
@@ -2274,8 +1823,8 @@ fn run_replay(
             return Ok(None);
         }
 
-        let rate = recorded_streak_rate(optional_real(replay_match.streak_rate));
-        let threshold = recorded_streak_threshold(optional_integer(replay_match.streak_threshold));
+        let rate = recorded_streak_rate(replay_match.streak_rate);
+        let threshold = recorded_streak_threshold(replay_match.streak_threshold);
         let streak_multipliers = match replay_streak_multipliers(
             rating_system,
             &all_ids,
@@ -2481,14 +2030,7 @@ fn finish_replay(
         &current,
         &fingerprint,
     )?;
-    transaction.execute(
-        "INSERT INTO openskill_rating_revisions(guild_id,revision,updated_at)
-         VALUES (?1,1,CURRENT_TIMESTAMP)
-         ON CONFLICT(guild_id) DO UPDATE SET
-             revision=openskill_rating_revisions.revision+1,
-             updated_at=CURRENT_TIMESTAMP",
-        [guild_id],
-    )?;
+    increment_openskill_revision(transaction, guild_id)?;
     let cleared = transaction.execute(
         "DELETE FROM openskill_replay_jobs WHERE guild_id=?1",
         [guild_id],
@@ -2993,26 +2535,6 @@ fn parse_json_id_array(value: Option<&str>) -> Option<Vec<i64>> {
         .collect()
 }
 
-#[cfg(test)]
-fn persist_openskill_replay(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-    history_rows: &[ReplayHistoryRow],
-    prediction_rows: &[ReplayPrediction],
-    current: &BTreeMap<i64, OpenSkillRating>,
-    fingerprint: &str,
-) -> Result<(), rusqlite::Error> {
-    persist_openskill_replay_window(
-        transaction,
-        guild_id,
-        None,
-        history_rows,
-        prediction_rows,
-        current,
-        fingerprint,
-    )
-}
-
 /// Persist replay rows. A resumed replay (`start`) compares against only the
 /// rows of its window, which are the only rows it produced.
 fn persist_openskill_replay_window(
@@ -3198,20 +2720,6 @@ fn persist_openskill_replay_window(
 
 fn matches_current_or_requested(current: MatchSide, old: MatchSide, requested: MatchSide) -> bool {
     current == old || current == requested
-}
-
-fn optional_real(value: Option<f64>) -> RecordedValue<'static> {
-    match value {
-        Some(value) => RecordedValue::Real(value),
-        None => RecordedValue::Null,
-    }
-}
-
-fn optional_integer(value: Option<i64>) -> RecordedValue<'static> {
-    match value {
-        Some(value) => RecordedValue::Integer(value),
-        None => RecordedValue::Null,
-    }
 }
 
 fn replay_streak_multipliers(
@@ -3441,25 +2949,6 @@ fn install_ledger_context(
 fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     transaction.execute("DELETE FROM economy_ledger_context", [])?;
     Ok(())
-}
-
-fn win_bonus_ledger_marker_exists(
-    transaction: &Transaction<'_>,
-    match_id: i64,
-    guild_id: i64,
-    discord_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    transaction
-        .query_row(
-            "SELECT 1 FROM economy_ledger_entries
-             WHERE guild_id=?1 AND account_type='player' AND account_id=?2
-               AND related_type='match_win_bonus' AND related_id=?3
-             LIMIT 1",
-            params![guild_id, discord_id, match_id.to_string()],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|marker| marker.is_some())
 }
 
 #[derive(Clone, Debug)]

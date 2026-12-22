@@ -1,13 +1,5 @@
 //! Independent leaf command providers compiled beside the remaining runtime.
 
-#[cfg(all(test, feature = "runtime-test-core"))]
-extern crate self as cama_runtime;
-
-#[allow(dead_code)]
-#[cfg(all(test, feature = "runtime-test-core"))]
-#[path = "../../cama-runtime/examples/profile_snapshot_smoke.rs"]
-mod profile_snapshot_smoke_tests;
-
 pub use cama_runtime_core::*;
 
 #[path = "../../cama-runtime/src/advstats_provider.rs"]
@@ -31,10 +23,7 @@ pub mod scout_provider;
 #[path = "../../cama-runtime/src/tax_provider.rs"]
 pub mod tax_provider;
 
-pub use info_provider::read_info_analytics_snapshot;
-pub use profile_provider::read_balance_history_snapshot;
-
 #[cfg(test)]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../../cama-runtime/src/test_support.rs"]
 mod test_support;

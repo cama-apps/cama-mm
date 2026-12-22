@@ -170,17 +170,6 @@ pub struct MigrationReport {
     pub historical_extra_migrations: Vec<String>,
 }
 
-#[cfg(test)]
-impl MigrationReport {
-    /// Whether the database was already at the current logical migration head.
-    #[must_use]
-    pub fn was_current(&self) -> bool {
-        self.newly_applied.is_empty()
-            && self.created_tables.is_empty()
-            && self.rebuilt_tables.is_empty()
-    }
-}
-
 /// Startup schema error.  Every variant raised after `BEGIN IMMEDIATE` causes
 /// the complete pending batch (including DDL and ledger rows) to roll back.
 #[derive(Debug, Error)]

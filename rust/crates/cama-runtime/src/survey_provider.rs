@@ -29,7 +29,7 @@ use crate::option_ext::{
     boolean_option as optional_boolean, option_value, string_option as optional_string, user_option,
 };
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionButton,
     InteractionButtonStyle, InteractionEmbed, InteractionHandler, InteractionHandlerError,
     InteractionModal, InteractionOption, InteractionRequest, InteractionResponder,
@@ -253,18 +253,11 @@ struct SurveyResponseEditRetry {
     retry_at: Instant,
 }
 
+/// One guild's survey deliveries, optionally narrowed to a single survey.
 #[derive(Clone, Copy)]
-enum SurveyRecoveryScope {
-    Guild(i64),
-    Survey(i64, i64),
-}
-
-impl SurveyRecoveryScope {
-    const fn guild_id(self) -> i64 {
-        match self {
-            Self::Guild(guild_id) | Self::Survey(guild_id, _) => guild_id,
-        }
-    }
+struct SurveyRecoveryScope {
+    guild_id: i64,
+    survey_id: Option<i64>,
 }
 
 impl SurveyRuntimeState {
@@ -294,16 +287,19 @@ impl SurveyRuntimeState {
 
     fn recovery_scopes(&self, scope: Option<(i64, i64)>) -> Vec<SurveyRecoveryScope> {
         match scope {
-            Some((guild_id, survey_id)) => {
-                vec![SurveyRecoveryScope::Survey(guild_id, survey_id)]
-            }
+            Some((guild_id, survey_id)) => vec![SurveyRecoveryScope {
+                guild_id,
+                survey_id: Some(survey_id),
+            }],
             None => self
                 .active_guilds
                 .lock()
                 .expect("survey active guild registry poisoned")
                 .iter()
-                .copied()
-                .map(SurveyRecoveryScope::Guild)
+                .map(|&guild_id| SurveyRecoveryScope {
+                    guild_id,
+                    survey_id: None,
+                })
                 .collect(),
         }
     }
@@ -496,40 +492,33 @@ impl SurveyRuntimeState {
             loop {
                 self.reconcile_receipts(recovery_scope).await?;
                 let repository = self.repository.clone();
-                let guild_id = recovery_scope.guild_id();
+                let SurveyRecoveryScope {
+                    guild_id,
+                    survey_id,
+                } = recovery_scope;
                 sqlite("queue survey retries", move || {
                     repository
-                        .queue_requested_delivery_retries_for_guild(Some(guild_id))
+                        .queue_requested_delivery_retries(guild_id)
                         .map_err(|error| error.to_string())
                 })
                 .await?;
                 let repository = self.repository.clone();
                 sqlite("recover stale survey claims", move || {
                     repository
-                        .recover_stale_deliveries_for_guild(
-                            Some(guild_id),
-                            policy::DELIVERY_STALE_SECONDS,
-                        )
+                        .recover_stale_deliveries(guild_id, policy::DELIVERY_STALE_SECONDS)
                         .map_err(|error| error.to_string())
                 })
                 .await?;
                 let repository = self.repository.clone();
                 let claims = sqlite("claim survey deliveries", move || {
-                    let result = match recovery_scope {
-                        SurveyRecoveryScope::Guild(_) => repository.claim_deliveries_for_guild(
-                            Some(guild_id),
+                    repository
+                        .claim_deliveries(
+                            guild_id,
+                            survey_id,
                             policy::DELIVERY_BATCH_SIZE,
                             policy::DELIVERY_STALE_SECONDS,
-                        ),
-                        SurveyRecoveryScope::Survey(_, survey_id) => repository
-                            .claim_deliveries_for_survey(
-                                guild_id,
-                                survey_id,
-                                policy::DELIVERY_BATCH_SIZE,
-                                policy::DELIVERY_STALE_SECONDS,
-                            ),
-                    };
-                    result.map_err(|error| error.to_string())
+                        )
+                        .map_err(|error| error.to_string())
                 })
                 .await?;
                 if claims.is_empty() {
@@ -669,21 +658,14 @@ impl SurveyRuntimeState {
     async fn reconcile_receipts(&self, scope: SurveyRecoveryScope) -> Result<usize, String> {
         let repository = self.repository.clone();
         let recipients = sqlite("list unconfirmed survey deliveries", move || {
-            let result = match scope {
-                SurveyRecoveryScope::Guild(guild_id) => repository
-                    .list_unconfirmed_deliveries_for_guild(
-                        guild_id,
-                        policy::DELIVERY_STALE_SECONDS,
-                        policy::DELIVERY_RECEIPT_GRACE_SECONDS,
-                    ),
-                SurveyRecoveryScope::Survey(guild_id, survey_id) => repository
-                    .list_unconfirmed_deliveries(
-                        Some((guild_id, survey_id)),
-                        policy::DELIVERY_STALE_SECONDS,
-                        policy::DELIVERY_RECEIPT_GRACE_SECONDS,
-                    ),
-            };
-            result.map_err(|error| error.to_string())
+            repository
+                .list_unconfirmed_deliveries(
+                    scope.guild_id,
+                    scope.survey_id,
+                    policy::DELIVERY_STALE_SECONDS,
+                    policy::DELIVERY_RECEIPT_GRACE_SECONDS,
+                )
+                .map_err(|error| error.to_string())
         })
         .await?;
         let count = recipients.len();
@@ -756,16 +738,12 @@ impl SurveyRuntimeState {
         let repository = self.repository.clone();
         let sessions = sqlite("list recoverable survey responses", move || {
             repository
-                .list_recoverable_response_sessions_for_guild(Some(scope.guild_id()))
+                .list_recoverable_response_sessions(scope.guild_id, scope.survey_id)
                 .map_err(|error| error.to_string())
         })
         .await?;
         let sessions = sessions
             .into_iter()
-            .filter(|session| match scope {
-                SurveyRecoveryScope::Guild(_) => true,
-                SurveyRecoveryScope::Survey(_, survey_id) => session.survey.survey_id == survey_id,
-            })
             .filter(|session| {
                 self.response_edit_is_due((session.survey.survey_id, session.recipient.discord_id))
             })
@@ -1536,10 +1514,12 @@ impl SurveyInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let survey_id = integer_option(options, "survey_id")?;
+        let scope = SurveyRecoveryScope {
+            guild_id,
+            survey_id: Some(survey_id),
+        };
         let _delivery = self.state.delivery_lock.lock().await;
-        self.state
-            .reconcile_receipts(SurveyRecoveryScope::Survey(guild_id, survey_id))
-            .await?;
+        self.state.reconcile_receipts(scope).await?;
         let repository = self.state.repository.clone();
         let survey = sqlite("close survey", move || {
             repository
@@ -1547,13 +1527,9 @@ impl SurveyInteractionHandler {
                 .map_err(|error| error.to_string())
         })
         .await?;
-        self.state
-            .reconcile_receipts(SurveyRecoveryScope::Survey(guild_id, survey_id))
-            .await?;
+        self.state.reconcile_receipts(scope).await?;
         drop(_delivery);
-        self.state
-            .reconcile_response_messages(SurveyRecoveryScope::Survey(guild_id, survey_id))
-            .await?;
+        self.state.reconcile_response_messages(scope).await?;
         followup(
             responder.as_ref(),
             InteractionResponse::message(format!(
@@ -2210,22 +2186,30 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "list",
             "List this server's surveys",
-            vec![choices(
-                "status",
-                "Filter by status",
-                false,
-                &[("Draft", "draft"), ("Open", "open"), ("Closed", "closed")],
-            )],
+            vec![
+                CommandOptionSpec::new("status", "Filter by status", CommandOptionKind::String)
+                    .string_choices([("Draft", "draft"), ("Open", "open"), ("Closed", "closed")]),
+            ],
         ),
         CommandOptionSpec::subcommand(
             "preview",
             "Preview a survey and its questions",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::subcommand(
             "delete",
             "Delete a survey draft",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::new(
             "question",
@@ -2237,17 +2221,23 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "add",
                 "Add a question to a survey draft",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    choices(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    CommandOptionSpec::new(
                         "question_type",
                         "Answer format",
-                        true,
-                        &[
-                            ("NPS (0–10)", "nps"),
-                            ("Rating (1–5)", "rating"),
-                            ("Free text", "text"),
-                        ],
-                    ),
+                        CommandOptionKind::String,
+                    )
+                    .required(true)
+                    .string_choices([
+                        ("NPS (0–10)", "nps"),
+                        ("Rating (1–5)", "rating"),
+                        ("Free text", "text"),
+                    ]),
                     string("prompt", "Question shown to respondents", true, 1, 1_000),
                     boolean(
                         "required",
@@ -2260,25 +2250,29 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "edit",
                 "Edit a draft survey question",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    integer(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    scalar(
                         "question_id",
                         "Question ID shown by /survey preview",
+                        CommandOptionKind::Integer,
                         true,
-                        None,
-                        None,
                     ),
                     string("prompt", "Replacement prompt", false, 1, 1_000),
-                    choices(
+                    CommandOptionSpec::new(
                         "question_type",
                         "Replacement answer format",
-                        false,
-                        &[
-                            ("NPS (0–10)", "nps"),
-                            ("Rating (1–5)", "rating"),
-                            ("Free text", "text"),
-                        ],
-                    ),
+                        CommandOptionKind::String,
+                    )
+                    .string_choices([
+                        ("NPS (0–10)", "nps"),
+                        ("Rating (1–5)", "rating"),
+                        ("Free text", "text"),
+                    ]),
                     boolean("required", "Replacement required/optional setting", false),
                 ],
             ),
@@ -2286,13 +2280,17 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "remove",
                 "Remove a draft survey question",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    integer(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    scalar(
                         "question_id",
                         "Question ID shown by /survey preview",
+                        CommandOptionKind::Integer,
                         true,
-                        None,
-                        None,
                     ),
                 ],
             ),
@@ -2300,21 +2298,25 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
                 "move",
                 "Move a draft question to a new position",
                 vec![
-                    integer("survey_id", "Survey number", true, None, None),
-                    integer(
+                    scalar(
+                        "survey_id",
+                        "Survey number",
+                        CommandOptionKind::Integer,
+                        true,
+                    ),
+                    scalar(
                         "question_id",
                         "Question ID shown by /survey preview",
+                        CommandOptionKind::Integer,
                         true,
-                        None,
-                        None,
                     ),
-                    integer(
+                    scalar(
                         "new_position",
                         "New question position",
+                        CommandOptionKind::Integer,
                         true,
-                        Some(1),
-                        Some(10),
-                    ),
+                    )
+                    .integer_range(1, 10),
                 ],
             ),
         ]),
@@ -2322,17 +2324,19 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
             "send",
             "Send a survey immediately by DM",
             vec![
-                integer("survey_id", "Survey number", true, None, None),
-                choices(
-                    "target",
-                    "Recipient source",
+                scalar(
+                    "survey_id",
+                    "Survey number",
+                    CommandOptionKind::Integer,
                     true,
-                    &[
+                ),
+                CommandOptionSpec::new("target", "Recipient source", CommandOptionKind::String)
+                    .required(true)
+                    .string_choices([
                         ("All registered players", "all_registered"),
                         ("One member", "member"),
                         ("A role", "role"),
-                    ],
-                ),
+                    ]),
                 scalar(
                     "member",
                     "Required only for member targeting",
@@ -2355,17 +2359,32 @@ fn survey_subcommands() -> Vec<CommandOptionSpec> {
         CommandOptionSpec::subcommand(
             "retry",
             "Retry failed DMs for an open survey",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::subcommand(
             "results",
             "View anonymous survey results",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
         CommandOptionSpec::subcommand(
             "close",
             "Close an open survey",
-            vec![integer("survey_id", "Survey number", true, None, None)],
+            vec![scalar(
+                "survey_id",
+                "Survey number",
+                CommandOptionKind::Integer,
+                true,
+            )],
         ),
     ]
 }
@@ -2380,47 +2399,11 @@ fn scalar(
 }
 
 fn string(name: &str, description: &str, required: bool, min: u16, max: u16) -> CommandOptionSpec {
-    CommandOptionSpec {
-        min_length: Some(min),
-        max_length: Some(max),
-        ..scalar(name, description, CommandOptionKind::String, required)
-    }
-}
-
-fn integer(
-    name: &str,
-    description: &str,
-    required: bool,
-    min: Option<i64>,
-    max: Option<i64>,
-) -> CommandOptionSpec {
-    CommandOptionSpec {
-        min_integer: min,
-        max_integer: max,
-        ..scalar(name, description, CommandOptionKind::Integer, required)
-    }
+    scalar(name, description, CommandOptionKind::String, required).length(min, max)
 }
 
 fn boolean(name: &str, description: &str, required: bool) -> CommandOptionSpec {
     scalar(name, description, CommandOptionKind::Boolean, required)
-}
-
-fn choices(
-    name: &str,
-    description: &str,
-    required: bool,
-    values: &[(&str, &str)],
-) -> CommandOptionSpec {
-    CommandOptionSpec {
-        choices: values
-            .iter()
-            .map(|(name, value)| CommandOptionChoice::String {
-                name: (*name).to_owned(),
-                value: (*value).to_owned(),
-            })
-            .collect(),
-        ..scalar(name, description, CommandOptionKind::String, required)
-    }
 }
 
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {

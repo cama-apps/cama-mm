@@ -26,6 +26,7 @@ use cama_db::dig_gear_runtime::DigGearRuntimeRepository;
 use cama_db::dig_inventory_repository::DigInventoryRepository;
 use cama_db::mana_service_repository::ManaRepository;
 use cama_db::pet_repository::PetRepository;
+use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::dig_economy::{
     DIG_POSITIVE_JC_MULTIPLIER, WagerMultiplier, WinChance, effective_wager_multiplier,
     scale_positive_dig_jc, settled_wager_multiplier,
@@ -35,12 +36,11 @@ use cama_domain::dig_gear::{
     GearSlot as DomainGearSlot, apply_gear_to_combat, drop_tier_at_depth, tier_table, unique_gear,
 };
 use cama_domain::dig_stats::survival_roll_bonus;
-use cama_domain::mana::{ManaEffects, mana_day_label_at};
+use cama_domain::mana::ManaEffects;
 use cama_domain::pet::{PetMood as DomainPetMood, PetStage as DomainPetStage, get_species};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::bankruptcy::{BankruptcyPolicy, BankruptcyService};
 use crate::boss_duel::{
     PET_TRAINING_CAP, PHASE_TRANSITION_EVENTS, PetAssist, PetMood, PetStage, RiskTier,
     transition_event,
@@ -51,9 +51,8 @@ use crate::boss_multi_tier::{
     BossOutcomeSinkPort, BossPreparationActivationPort, BossPreparationMutation,
     BossPreparationState, BossProgress, BossProgressEntry, BossProgressValue, BossRepositoryPort,
     BossServiceError, BossStake, BossStatus, CombatEffects, CombatState, Combatant, CurseKind,
-    EchoRecord, EconomyEventPort, EntropyPort, FixedClock, GearRepairPort, GearSnapshot,
-    GearWearResult, GuildId, MechanicDefinition, MechanicOption as CoreMechanicOption,
-    MechanicRoundRecord, MechanicStatusEffect, OutcomeRoll as CoreOutcomeRoll, PLAYER_HIT_CEILING,
+    EchoRecord, EconomyEventPort, EntropyPort, GearRepairPort, GearSnapshot, GearWearResult,
+    GuildId, MechanicDefinition, MechanicRoundRecord, MechanicStatusEffect, PLAYER_HIT_CEILING,
     PLAYER_HIT_FLOOR, PausedBossDuel, PendingPrompt, PlayerKey, PromptOption, RepositoryCommit,
     RepositoryError, ResolvedFight, RoundEffectLog, RoundRecord, ScoutResult, StartBossDuelOutcome,
     StingerCurseState, WAGERED_PLAYER_HIT_FLOOR, WagerEscrow, apply_option_outcome,
@@ -62,10 +61,9 @@ use crate::boss_multi_tier::{
 };
 use crate::dig_bosses::{
     BarkContext, CombatStats as BossCombatStats, DialogueSlots, DuelOddsInput, PINNACLE_DEPTH,
-    PINNACLE_POOL_IDS, PinnacleRelic, boss_by_id, calibrate_player_hit_for_survival,
-    dialogue_slots, duel_win_probability_with_damage_bonus, luminosity_combat_penalty,
-    mechanic as pinnacle_mechanic, pinnacle_by_id, regular_phase, render_boss_bark,
-    roll_pinnacle_relic, scale_boss_stats_for_archetype,
+    PINNACLE_POOL_IDS, PinnacleRelic, calibrate_player_hit_for_survival, dialogue_slots,
+    duel_win_probability_with_damage_bonus, luminosity_combat_penalty, pinnacle_by_id,
+    regular_phase, render_boss_bark, roll_pinnacle_relic, scale_boss_stats_for_archetype,
 };
 use crate::dig_carry_wager::{
     MAX_NEW_BOSS_WAGER, active_pinnacle_carry, current_boss_boundary, pinnacle_wager_profit,
@@ -76,9 +74,7 @@ use crate::dig_service::{BOSS_REST_PENDING_KEY, DIG_STARTING_STAT_POINTS};
 use crate::dig_tunnel_naming::DigTunnelNamingService;
 use crate::economy_event_service::EconomyEventConfig;
 use crate::economy_event_sqlite::SqliteEconomyEventService;
-use crate::mana_effects_service::color_for_land;
-use crate::service_container::PersistentVanityTaxService;
-use crate::vanity_tax_service::VanityTaxService;
+use crate::profit_tax::{NoProfitTax, ProfitTax};
 
 /// Audit action for a paused duel's escrowed stake. It is not a boss fight,
 /// so fight statistics never count it.
@@ -429,23 +425,6 @@ impl BossRepositoryPort for SqliteBossRepository {
             .map_err(|error| self.repository_error(error))
     }
 
-    fn active_duel(&self, key: PlayerKey) -> Option<PausedBossDuel> {
-        match self.repository.active_duel(database_key(key)) {
-            Ok(Some(row)) => match paused_duel_from_row(&row) {
-                Ok(duel) => Some(duel),
-                Err(error) => {
-                    self.fail(error);
-                    None
-                }
-            },
-            Ok(None) => None,
-            Err(error) => {
-                self.fail(error);
-                None
-            }
-        }
-    }
-
     fn active_echo(&self, guild_id: GuildId, boss_id: &str, now: i64) -> Option<EchoRecord> {
         match self.repository.active_echo(guild_id.0, boss_id, now) {
             Ok(Some((boundary, killer_id, weakened_until))) => Some(EchoRecord {
@@ -460,10 +439,6 @@ impl BossRepositoryPort for SqliteBossRepository {
                 None
             }
         }
-    }
-
-    fn audits(&self) -> &[BossAuditRecord] {
-        &self.audits
     }
 }
 
@@ -504,7 +479,7 @@ fn apply_preparation_mutation(
 impl SqliteBossRepository {
     fn repository_error(&self, error: impl ToString) -> RepositoryError {
         self.fail(error);
-        RepositoryError::InjectedFailure
+        RepositoryError::Storage
     }
 }
 
@@ -604,7 +579,7 @@ impl SqliteBossPreparationActivation {
 
     fn fail(&self, error: impl ToString) -> RepositoryError {
         *self.last_error.borrow_mut() = Some(error.to_string());
-        RepositoryError::InjectedFailure
+        RepositoryError::Storage
     }
 }
 
@@ -746,20 +721,12 @@ impl SqliteBossCombatPreparation {
     }
 
     fn mana_effects(&self, key: PlayerKey, now: i64) -> ManaEffects {
-        let Some(today) = mana_day_label_at(now) else {
-            return ManaEffects::default();
-        };
-        match ManaRepository::new(&self.database_path).get_mana(key.player_id, Some(key.guild_id.0))
-        {
-            Ok(Some(mana)) if mana.assigned_date == today && !mana.consumed_today => {
-                mana_effects_for_land(&mana.current_land)
-            }
-            Ok(_) => ManaEffects::default(),
-            Err(error) => {
+        ManaRepository::new(&self.database_path)
+            .active_effects(key.player_id, Some(key.guild_id.0), now)
+            .unwrap_or_else(|error| {
                 self.fail(error);
                 ManaEffects::default()
-            }
-        }
+            })
     }
 
     fn pet_assist(&self, key: PlayerKey, now: i64) -> Option<PetAssist> {
@@ -985,11 +952,6 @@ impl BossCombatPreparationPort for SqliteBossCombatPreparation {
     fn take_error(&self) -> Option<String> {
         SqliteBossCombatPreparation::take_error(self)
     }
-}
-
-fn mana_effects_for_land(land: &str) -> ManaEffects {
-    let color = color_for_land(land);
-    ManaEffects::for_color(color, color.map(|_| land))
 }
 
 fn database_key(key: PlayerKey) -> DigBossRuntimeKey {
@@ -1457,7 +1419,7 @@ fn paused_duel_row(
 }
 
 fn paused_duel_from_row(row: &DigBossPausedDuelRow) -> Result<PausedBossDuel, String> {
-    let mechanic = runtime_mechanic_by_id(&row.mechanic_id)
+    let mechanic = mechanic_by_id(&row.mechanic_id)
         .ok_or_else(|| format!("paused duel has unknown mechanic {}", row.mechanic_id))?;
     let status: Value =
         serde_json::from_str(&row.status_effects_json).unwrap_or_else(|_| json!({}));
@@ -1551,55 +1513,6 @@ fn paused_duel_from_row(row: &DigBossPausedDuelRow) -> Result<PausedBossDuel, St
         wager_escrowed: json_bool(status.get("wager_escrowed")),
         echo_applied: row.echo_applied,
         echo_killer_id: row.echo_killer_id,
-    })
-}
-
-fn runtime_mechanic_by_id(mechanic_id: &str) -> Option<MechanicDefinition> {
-    mechanic_by_id(mechanic_id).or_else(|| {
-        let mechanic = pinnacle_mechanic(mechanic_id)?;
-        Some(MechanicDefinition {
-            id: mechanic.mechanic_id.to_owned(),
-            archetype: "pinnacle".to_owned(),
-            trigger_round: mechanic.trigger_round,
-            prompt_title: mechanic.mechanic_id.replace('_', " "),
-            prompt_description: "The pinnacle shifts the shape of the fight.".to_owned(),
-            options: mechanic
-                .options
-                .into_iter()
-                .map(|option| CoreMechanicOption {
-                    label: option.label.to_owned(),
-                    flavor: option.flavor.to_owned(),
-                    outcome_rolls: option
-                        .outcome_rolls
-                        .into_iter()
-                        .map(|outcome| CoreOutcomeRoll {
-                            probability: outcome.probability,
-                            player_hp_delta: outcome.player_hp_delta,
-                            boss_hp_delta: outcome.boss_hp_delta,
-                            skip_next_round_for: outcome.skip_next_round_for.map(|combatant| {
-                                match combatant {
-                                    crate::dig_bosses::Combatant::Player => Combatant::Player,
-                                    crate::dig_bosses::Combatant::Boss => Combatant::Boss,
-                                }
-                            }),
-                            status_effect: outcome.status_effect.map(|effect| match effect {
-                                crate::dig_bosses::StatusEffect::Bleed => {
-                                    MechanicStatusEffect::Bleed
-                                }
-                                crate::dig_bosses::StatusEffect::Reveal => {
-                                    MechanicStatusEffect::Reveal
-                                }
-                                crate::dig_bosses::StatusEffect::Silence => {
-                                    MechanicStatusEffect::Silence
-                                }
-                            }),
-                            narrative: option.flavor.to_owned(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            safe_option_index: mechanic.safe_option_index,
-        })
     })
 }
 
@@ -1948,55 +1861,6 @@ fn json_f64(value: Option<&Value>, default: f64) -> f64 {
     value.and_then(Value::as_f64).unwrap_or(default)
 }
 
-/// Runtime hook for the gateway-maintained vanity eligibility cache.
-pub trait DigBossVanityTaxPort: Send + Sync {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64;
-}
-
-impl DigBossVanityTaxPort for VanityTaxService {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.calculate_tax(discord_id, Some(guild_id), gross_profit)
-    }
-}
-
-impl DigBossVanityTaxPort for PersistentVanityTaxService {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64 {
-        self.calculate_tax(discord_id, guild_id, gross_profit)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoDigBossVanityTax;
-
-impl DigBossVanityTaxPort for NoDigBossVanityTax {
-    fn calculate_tax(&self, _discord_id: i64, _guild_id: i64, _gross_profit: i64) -> i64 {
-        0
-    }
-}
-
-/// Separately accounted sibling of [`DigBossVanityTaxPort`] for players in
-/// active low priority. Both sinks read the same gross boss winnings.
-pub trait DigBossLowPriorityTaxPort: Send + Sync {
-    fn calculate_tax(&self, discord_id: i64, guild_id: i64, gross_profit: i64) -> i64;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoDigBossLowPriorityTax;
-
-impl DigBossLowPriorityTaxPort for NoDigBossLowPriorityTax {
-    fn calculate_tax(&self, _discord_id: i64, _guild_id: i64, _gross_profit: i64) -> i64 {
-        0
-    }
-}
-
-/// Amount the profit policy withheld for low priority on the settlement in
-/// flight.
-///
-/// The multi-tier commit contract carries the vanity amount only, so the
-/// profit policy and the repository adapter share this handle to keep the
-/// gross credit and the separate low-priority debit in one transaction. A
-/// victory settlement always taxes immediately before its commit, and the
-/// commit consumes the value, so no settlement can inherit another's.
 struct SqliteBossEconomyEvent {
     service: SqliteEconomyEventService,
     now: i64,
@@ -2026,9 +1890,10 @@ impl EconomyEventPort for SqliteBossEconomyEvent {
 }
 
 struct SqliteBossProfitPolicy {
-    bankruptcy: BankruptcyService<BankruptcyRepository>,
-    vanity_tax: Arc<dyn DigBossVanityTaxPort>,
-    low_priority_tax: Arc<dyn DigBossLowPriorityTaxPort>,
+    bankruptcies: BankruptcyRepository,
+    bankruptcy: BankruptcyPenaltyPolicy,
+    vanity_tax: Arc<dyn ProfitTax>,
+    low_priority_tax: Arc<dyn ProfitTax>,
     warnings: Vec<String>,
 }
 
@@ -2044,52 +1909,37 @@ impl std::fmt::Debug for SqliteBossProfitPolicy {
 impl SqliteBossProfitPolicy {
     fn new(
         path: &Path,
-        policy: BankruptcyPolicy,
-        vanity_tax: Arc<dyn DigBossVanityTaxPort>,
-        low_priority_tax: Arc<dyn DigBossLowPriorityTaxPort>,
+        bankruptcy: BankruptcyPenaltyPolicy,
+        vanity_tax: Arc<dyn ProfitTax>,
+        low_priority_tax: Arc<dyn ProfitTax>,
     ) -> Self {
-        let mut warnings = Vec::new();
-        let bankruptcy = match BankruptcyService::new(BankruptcyRepository::new(path), policy) {
-            Ok(service) => service,
-            Err(error) => {
-                warnings.push(format!(
-                    "invalid bankruptcy policy, falling back to defaults: {error}"
-                ));
-                BankruptcyService::new(BankruptcyRepository::new(path), BankruptcyPolicy::default())
-                    .expect("the default bankruptcy policy is valid")
-            }
-        };
         Self {
+            bankruptcies: BankruptcyRepository::new(path),
             bankruptcy,
             vanity_tax,
             low_priority_tax,
-            warnings,
+            warnings: Vec::new(),
         }
     }
 }
 
 impl BankruptcyPort for SqliteBossProfitPolicy {
     fn apply_penalty(&mut self, key: PlayerKey, positive_winnings: i64) -> BankruptcyAdjustment {
-        let penalty = match self.bankruptcy.apply_penalty_to_winnings(
-            key.player_id,
-            positive_winnings,
-            Some(key.guild_id.0),
-        ) {
-            Ok(penalty) => penalty,
+        let withheld_rate = match self
+            .bankruptcies
+            .get_penalty_games(key.player_id, Some(key.guild_id.0))
+        {
+            Ok(remaining) => self.bankruptcy.withheld_rate(remaining),
             Err(error) => {
                 self.warnings.push(error.to_string());
-                crate::bankruptcy::PenaltyResult {
-                    original: positive_winnings,
-                    penalized: positive_winnings,
-                    penalty_applied: 0,
-                }
+                0.0
             }
         };
         // Both taxes read the same gross winnings and chain after the
         // penalty under the shared profit-deduction rule.
         let shares = cama_db::profit_deductions::trim_profit_deductions(
             positive_winnings,
-            penalty.penalty_applied,
+            (positive_winnings as f64 * withheld_rate) as i64,
             self.vanity_tax
                 .calculate_tax(key.player_id, key.guild_id.0, positive_winnings),
             self.low_priority_tax
@@ -2118,7 +1968,6 @@ impl BossOutcomeSinkPort for DigBossOutcomeCollector {
 type ComposedBossService<E> = BossMultiTierService<
     SqliteBossRepository,
     E,
-    FixedClock,
     SqliteBossEconomyEvent,
     SqliteBossProfitPolicy,
     SqliteBossGearRepair,
@@ -2415,8 +2264,8 @@ pub struct DigBossRuntimeConfig {
     pub database_path: PathBuf,
     pub pet_hunger_decay_per_day: i64,
     pub economy_event: EconomyEventConfig,
-    /// Bankruptcy penalty rate and length applied to boss winnings.
-    pub bankruptcy: BankruptcyPolicy,
+    /// Bankruptcy penalty applied to boss winnings.
+    pub bankruptcy: BankruptcyPenaltyPolicy,
 }
 
 impl DigBossRuntimeConfig {
@@ -2426,12 +2275,12 @@ impl DigBossRuntimeConfig {
             database_path: database_path.as_ref().to_path_buf(),
             pet_hunger_decay_per_day,
             economy_event: EconomyEventConfig::default(),
-            bankruptcy: BankruptcyPolicy::default(),
+            bankruptcy: BankruptcyPenaltyPolicy::default(),
         }
     }
 
     #[must_use]
-    pub fn with_bankruptcy_policy(mut self, policy: BankruptcyPolicy) -> Self {
+    pub fn with_bankruptcy_policy(mut self, policy: BankruptcyPenaltyPolicy) -> Self {
         self.bankruptcy = policy;
         self
     }
@@ -2440,20 +2289,11 @@ impl DigBossRuntimeConfig {
 /// Production regular-boss application boundary. Entropy stays injected per
 /// call so tests can replay Python fixtures while the Serenity adapter can use
 /// OS-backed randomness without sharing mutable RNG state across blocking jobs.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DigBossRuntimeService {
     config: DigBossRuntimeConfig,
-    vanity_tax: Arc<dyn DigBossVanityTaxPort>,
-    low_priority_tax: Arc<dyn DigBossLowPriorityTaxPort>,
-}
-
-impl std::fmt::Debug for DigBossRuntimeService {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DigBossRuntimeService")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
+    vanity_tax: Arc<dyn ProfitTax>,
+    low_priority_tax: Arc<dyn ProfitTax>,
 }
 
 struct BorrowedBossEntropy<'a, E>(&'a mut E);
@@ -2477,29 +2317,21 @@ impl DigBossRuntimeService {
     pub fn sqlite(config: DigBossRuntimeConfig) -> Self {
         Self {
             config,
-            vanity_tax: Arc::new(NoDigBossVanityTax),
-            low_priority_tax: Arc::new(NoDigBossLowPriorityTax),
+            vanity_tax: Arc::new(NoProfitTax),
+            low_priority_tax: Arc::new(NoProfitTax),
         }
     }
 
     #[must_use]
-    pub fn with_vanity_tax(mut self, vanity_tax: Arc<dyn DigBossVanityTaxPort>) -> Self {
+    pub fn with_vanity_tax(mut self, vanity_tax: Arc<dyn ProfitTax>) -> Self {
         self.vanity_tax = vanity_tax;
         self
     }
 
     #[must_use]
-    pub fn with_low_priority_tax(
-        mut self,
-        low_priority_tax: Arc<dyn DigBossLowPriorityTaxPort>,
-    ) -> Self {
+    pub fn with_low_priority_tax(mut self, low_priority_tax: Arc<dyn ProfitTax>) -> Self {
         self.low_priority_tax = low_priority_tax;
         self
-    }
-
-    #[must_use]
-    pub const fn config(&self) -> &DigBossRuntimeConfig {
-        &self.config
     }
 
     /// Lock and describe the boss currently blocking the tunnel. The returned
@@ -3304,7 +3136,7 @@ impl DigBossRuntimeService {
             )));
         }
         let mut paused = paused_duel_from_row(row).map_err(DigBossRuntimeError::InvalidPinnacle)?;
-        let mechanic = runtime_mechanic_by_id(&paused.mechanic_id)
+        let mechanic = mechanic_by_id(&paused.mechanic_id)
             .ok_or_else(|| BossServiceError::UnknownMechanic(paused.mechanic_id.clone()))?;
         let option_index = if requested_option_index < mechanic.options.len() {
             requested_option_index
@@ -3628,8 +3460,6 @@ impl DigBossRuntimeService {
         };
         let tunnel =
             tunnel_from_snapshot(&loaded, 0).map_err(DigBossRuntimeError::Infrastructure)?;
-        let placeholder = boss_by_id("grothak")
-            .ok_or_else(|| DigBossRuntimeError::InvalidPinnacle("missing base boss".to_owned()))?;
         let preparation_adapter = SqliteBossCombatPreparation::new(
             &self.config.database_path,
             self.config.pet_hunger_decay_per_day,
@@ -3638,11 +3468,7 @@ impl DigBossRuntimeService {
             BossCombatPreparationRequest {
                 key: request.player_key(),
                 tunnel: &tunnel,
-                boss: placeholder,
                 boundary: PINNACLE_DEPTH,
-                risk_tier,
-                wager,
-                echo_applied: false,
                 now: request.now,
             },
             pinnacle_base_combat(risk_tier),
@@ -3821,7 +3647,7 @@ impl DigBossRuntimeService {
         }
         let mechanic_id = phase_definition.mechanic_pool
             [entropy.choose_index(phase_definition.mechanic_pool.len())];
-        let mechanic = runtime_mechanic_by_id(mechanic_id)
+        let mechanic = mechanic_by_id(mechanic_id)
             .ok_or_else(|| BossServiceError::UnknownMechanic(mechanic_id.to_owned()))?;
         let win_chance = pinnacle_duel_win_probability(
             DuelOddsInput {
@@ -4482,8 +4308,6 @@ impl DigBossRuntimeService {
         };
         let tunnel =
             tunnel_from_snapshot(&loaded, 0).map_err(DigBossRuntimeError::Infrastructure)?;
-        let placeholder = boss_by_id("grothak")
-            .ok_or_else(|| DigBossRuntimeError::InvalidPinnacle("missing base boss".to_owned()))?;
         let preparation_adapter = SqliteBossCombatPreparation::new(
             &self.config.database_path,
             self.config.pet_hunger_decay_per_day,
@@ -4616,11 +4440,7 @@ impl DigBossRuntimeService {
                 BossCombatPreparationRequest {
                     key: request.player_key(),
                     tunnel: &tunnel,
-                    boss: placeholder,
                     boundary: PINNACLE_DEPTH,
-                    risk_tier,
-                    wager: 1,
-                    echo_applied: false,
                     now: request.now,
                 },
                 pinnacle_base_combat(risk_tier),
@@ -5018,7 +4838,7 @@ impl DigBossRuntimeService {
         BossMultiTierService::new(
             SqliteBossRepository::new(&self.config.database_path, now),
             entropy,
-            FixedClock { unix_seconds: now },
+            now,
             SqliteBossEconomyEvent::new(
                 &self.config.database_path,
                 self.config.economy_event.clone(),

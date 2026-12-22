@@ -12,7 +12,7 @@ fn enrichment_request(
     EnrichMatchRequest {
         internal_match_id: InternalMatchId(match_id),
         valve_match_id: ValveMatchId(valve_match_id),
-        guild_id: Some(cama_app::dedicated_lobby_channel::GuildId(guild_id)),
+        guild_id: Some(cama_domain::guild::GuildId(guild_id)),
         source: EnrichmentSource::Auto,
         confidence: Some(1.0),
         skip_validation: false,

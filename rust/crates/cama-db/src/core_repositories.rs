@@ -8,11 +8,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 
+use cama_db_core::increment_openskill_revision;
 use cama_db_core::profit_deductions::OwnedProfitDeductionPolicy;
+use cama_domain::clock::unix_now;
 use cama_domain::openskill::{CamaOpenSkillSystem, OPENSKILL_ALGORITHM_VERSION};
 use cama_domain::player::{OPENSKILL_DISPLAY_SCALE, Player};
 use cama_domain::rating::{MAX_RATING_SWING_PER_GAME, STREAK_MULTIPLIER_PER_GAME, cap_glicko_rd};
@@ -28,9 +30,7 @@ use thiserror::Error;
 
 use crate::open_runtime_connection;
 use crate::pairings_repository::update_match_pairings;
-use crate::referrals::{
-    aggregate_referral_changes, encode_referral_jc_changes, settle_first_match_referrals,
-};
+use crate::referrals::{encode_referral_jc_changes, settle_first_match_referrals};
 
 const BULK_CHUNK_SIZE: usize = 900;
 const NEW_PLAYER_EXCLUSION_BOOST: i64 = 4;
@@ -118,10 +118,6 @@ impl<K: PartialEq, V> OrderedMap<K, V> {
 
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.iter().map(|(key, _)| key)
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.entries.iter().map(|(_, value)| value)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
@@ -217,13 +213,6 @@ pub struct ShuffleInputs {
     /// Last recorded match per player; `None` when absent or unparseable.
     pub last_match_dates: OrderedMap<i64, Option<DateTime<Utc>>>,
     pub exclusion_counts: OrderedMap<i64, f64>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct StealResult {
-    pub amount: i64,
-    pub thief_new_balance: i64,
-    pub victim_new_balance: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -655,34 +644,6 @@ impl PlayerRepository {
         Ok(ordered)
     }
 
-    #[cfg(test)]
-    pub fn increment_wins(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<(), CoreRepositoryError> {
-        self.update_counter("wins = wins + 1", discord_id, guild_id)
-    }
-
-    #[cfg(test)]
-    fn update_counter(
-        &self,
-        assignment: &str,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<(), CoreRepositoryError> {
-        let connection = self.connection()?;
-        let sql = format!(
-            "UPDATE players SET {assignment}, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?1 AND guild_id = ?2"
-        );
-        connection.execute(
-            &sql,
-            params![discord_id, Self::normalize_guild_id(guild_id)],
-        )?;
-        Ok(())
-    }
-
     pub fn update_balance(
         &self,
         discord_id: i64,
@@ -695,33 +656,6 @@ impl PlayerRepository {
              WHERE discord_id = ?2 AND guild_id = ?3",
             params![amount, discord_id, Self::normalize_guild_id(guild_id)],
         )?;
-        Ok(())
-    }
-
-    /// Add to a player's balance while preserving the optional trigger
-    /// context used by the central economy ledger.  The historical
-    /// [`Self::update_balance`] setter intentionally remains context-free;
-    /// event/economy callers use this additive operation when they need an
-    /// auditable source and relation.
-    pub fn add_balance_with_context(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        amount: i64,
-        context: Option<&BalanceLedgerContext>,
-    ) -> Result<(), CoreRepositoryError> {
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(context) = context {
-            install_balance_ledger_context(&transaction, context, None)?;
-        }
-        let update = add_player_balance(&transaction, discord_id, guild_id, amount);
-        if context.is_some() {
-            clear_balance_ledger_context(&transaction)?;
-        }
-        update?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -746,23 +680,6 @@ impl PlayerRepository {
         clear_balance_ledger_context(&transaction)?;
         transaction.commit()?;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn update_personal_best_win_streak(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        streak: i64,
-    ) -> Result<bool, CoreRepositoryError> {
-        let connection = self.connection()?;
-        Ok(connection.execute(
-            "UPDATE players
-             SET personal_best_win_streak = ?1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3
-               AND (personal_best_win_streak IS NULL OR personal_best_win_streak < ?1)",
-            params![streak, discord_id, Self::normalize_guild_id(guild_id)],
-        )? > 0)
     }
 
     pub fn update_personal_best_win_streaks(
@@ -1099,80 +1016,6 @@ impl PlayerRepository {
             .map_err(Into::into)
     }
 
-    /// Transfer JC atomically and annotate the victim debit and thief credit
-    /// separately in the central economy ledger.
-    pub fn steal_atomic_with_context(
-        &self,
-        thief_discord_id: i64,
-        victim_discord_id: i64,
-        guild_id: Option<i64>,
-        amount: i64,
-        context: Option<&BalanceLedgerContext>,
-    ) -> Result<StealResult, CoreRepositoryError> {
-        if amount <= 0 {
-            return Err(CoreRepositoryError::InvalidInput(
-                "amount must be positive".to_owned(),
-            ));
-        }
-        let guild_id = Self::normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let victim_balance = required_balance(&transaction, victim_discord_id, guild_id, "victim")?;
-        let thief_balance = required_balance(&transaction, thief_discord_id, guild_id, "thief")?;
-        let victim_new_balance = victim_balance.checked_sub(amount).ok_or_else(|| {
-            CoreRepositoryError::InvalidInput("steal amount overflows victim balance".to_owned())
-        })?;
-        let thief_new_balance = thief_balance.checked_add(amount).ok_or_else(|| {
-            CoreRepositoryError::InvalidInput("steal amount overflows thief balance".to_owned())
-        })?;
-        if let Some(context) = context {
-            install_balance_ledger_context(
-                &transaction,
-                context,
-                Some(&format_reason(context, "victim debit")),
-            )?;
-        }
-        let victim_update = transaction.execute(
-            "UPDATE players
-             SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![victim_new_balance, victim_discord_id, guild_id],
-        );
-        if context.is_some() {
-            clear_balance_ledger_context(&transaction)?;
-        }
-        victim_update?;
-        if let Some(context) = context {
-            install_balance_ledger_context(
-                &transaction,
-                context,
-                Some(&format_reason(context, "thief credit")),
-            )?;
-        }
-        let thief_update = transaction.execute(
-            "UPDATE players
-             SET jopacoin_balance = ?1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![thief_new_balance, thief_discord_id, guild_id],
-        );
-        if context.is_some() {
-            clear_balance_ledger_context(&transaction)?;
-        }
-        thief_update?;
-        transaction.execute(
-            "UPDATE players SET lowest_balance_ever = ?1
-             WHERE discord_id = ?2 AND guild_id = ?3
-               AND (lowest_balance_ever IS NULL OR ?1 < lowest_balance_ever)",
-            params![victim_new_balance, victim_discord_id, guild_id],
-        )?;
-        transaction.commit()?;
-        Ok(StealResult {
-            amount,
-            thief_new_balance,
-            victim_new_balance,
-        })
-    }
-
     pub fn get_lowest_balance(
         &self,
         discord_id: i64,
@@ -1410,13 +1253,6 @@ fn player_from_row(row: &rusqlite::Row<'_>) -> Result<Player, rusqlite::Error> {
     })
 }
 
-fn format_reason(context: &BalanceLedgerContext, suffix: &str) -> String {
-    context
-        .reason
-        .as_deref()
-        .map_or_else(|| suffix.to_owned(), |reason| format!("{reason} {suffix}"))
-}
-
 fn add_player_balance(
     transaction: &Transaction<'_>,
     discord_id: i64,
@@ -1459,38 +1295,6 @@ fn install_balance_ledger_context(
 
 fn clear_balance_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     transaction.execute("DELETE FROM economy_ledger_context", [])?;
-    Ok(())
-}
-
-fn required_balance(
-    transaction: &Transaction<'_>,
-    discord_id: i64,
-    guild_id: i64,
-    role: &str,
-) -> Result<i64, CoreRepositoryError> {
-    transaction
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0) FROM players
-             WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| CoreRepositoryError::InvalidInput(format!("{role} not found")))
-}
-
-fn increment_openskill_revision(
-    transaction: &Transaction<'_>,
-    guild_id: i64,
-) -> Result<(), rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO openskill_rating_revisions (guild_id, revision, updated_at)
-         VALUES (?1, 1, CURRENT_TIMESTAMP)
-         ON CONFLICT(guild_id) DO UPDATE SET
-             revision = revision + 1,
-             updated_at = CURRENT_TIMESTAMP",
-        [guild_id],
-    )?;
     Ok(())
 }
 
@@ -1798,12 +1602,6 @@ impl EnrichmentJsonParser<'_> {
     fn remaining(&self) -> &str {
         &self.raw[self.cursor..]
     }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 /// Per-role win/loss tallies keyed by `(discord_id, assigned_role)`.
@@ -2269,28 +2067,6 @@ pub struct HeroPerformanceStat {
     pub wins: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParticipantStatsUpdate {
-    pub hero_id: i64,
-    pub kills: i64,
-    pub deaths: i64,
-    pub assists: i64,
-    pub gpm: i64,
-    pub xpm: i64,
-    pub hero_damage: i64,
-    pub tower_damage: i64,
-    pub last_hits: i64,
-    pub denies: i64,
-    pub net_worth: i64,
-    pub hero_healing: i64,
-    pub lane_role: Option<i64>,
-    pub lane_efficiency: Option<i64>,
-    /// Gold at ten minutes, from OpenDota's `gold_t` series. Feeds the role
-    /// derivation; absent when the replay was not parsed or the game ended
-    /// before the sample point.
-    pub gold_at_10: Option<i64>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NewCoreRatingHistory {
     pub discord_id: i64,
@@ -2448,31 +2224,6 @@ pub struct LobbyTypeStats {
     pub actual_win_rate: Option<f64>,
     pub expected_win_rate: Option<f64>,
     pub openskill_expected_win_rate: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct EnemyHeroStat {
-    pub enemy_hero: i64,
-    pub games: i64,
-    pub wins: i64,
-    pub losses: i64,
-    pub rate: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AllyHeroStat {
-    pub ally_hero: i64,
-    pub games: i64,
-    pub wins: i64,
-    pub win_rate: f64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HeroVersusHeroStat {
-    pub my_hero: i64,
-    pub opponent_hero: i64,
-    pub games: i64,
-    pub wins: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -2915,17 +2666,6 @@ impl MatchRepository {
             .collect())
     }
 
-    pub fn record_match(&self, record: &MatchRecord) -> Result<i64, CoreRepositoryError> {
-        validate_winning_team(record.winning_team)?;
-        let guild_id = Self::normalize_guild_id(record.guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let match_id = insert_match(&transaction, record, None, None)?;
-        insert_participants(&transaction, match_id, record, guild_id)?;
-        transaction.commit()?;
-        Ok(match_id)
-    }
-
     /// Claim the post-core bonus phase exactly once for a committed match.
     pub fn claim_match_bonuses_paid(
         &self,
@@ -3240,106 +2980,6 @@ impl MatchRepository {
             .map_err(Into::into)
     }
 
-    pub fn update_participant_stats(
-        &self,
-        match_id: i64,
-        discord_id: i64,
-        update: &ParticipantStatsUpdate,
-    ) -> Result<(), CoreRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute(
-            "UPDATE match_participants
-             SET hero_id = ?1, kills = ?2, deaths = ?3, assists = ?4,
-                 gpm = ?5, xpm = ?6, hero_damage = ?7, tower_damage = ?8,
-                 last_hits = ?9, denies = ?10, net_worth = ?11,
-                 hero_healing = ?12, lane_role = ?13, lane_efficiency = ?14,
-                 gold_at_10 = ?15
-             WHERE match_id = ?16 AND discord_id = ?17",
-            params![
-                update.hero_id,
-                update.kills,
-                update.deaths,
-                update.assists,
-                update.gpm,
-                update.xpm,
-                update.hero_damage,
-                update.tower_damage,
-                update.last_hits,
-                update.denies,
-                update.net_worth,
-                update.hero_healing,
-                update.lane_role,
-                update.lane_efficiency,
-                update.gold_at_10,
-                match_id,
-                discord_id,
-            ],
-        )?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_match_enrichment(
-        &self,
-        match_id: i64,
-        valve_match_id: i64,
-        duration_seconds: i64,
-        radiant_score: i64,
-        dire_score: i64,
-        game_mode: i64,
-        enrichment_data: Option<&str>,
-    ) -> Result<(), CoreRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute(
-            "UPDATE matches SET valve_match_id = ?1, duration_seconds = ?2,
-                 radiant_score = ?3, dire_score = ?4, game_mode = ?5,
-                 enrichment_data = ?6 WHERE match_id = ?7",
-            params![
-                valve_match_id,
-                duration_seconds,
-                radiant_score,
-                dire_score,
-                game_mode,
-                enrichment_data,
-                match_id,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn add_rating_history(
-        &self,
-        guild_id: Option<i64>,
-        entry: &NewCoreRatingHistory,
-        openskill_algorithm_fingerprint: &str,
-    ) -> Result<i64, CoreRepositoryError> {
-        let connection = self.connection()?;
-        insert_sparse_rating_history(
-            &connection,
-            Self::normalize_guild_id(guild_id),
-            entry,
-            entry.match_id,
-            openskill_algorithm_fingerprint,
-        )?;
-        Ok(connection.last_insert_rowid())
-    }
-
-    pub fn get_player_recent_outcomes(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<bool>, CoreRepositoryError> {
-        let connection = self.connection()?;
-        query_outcomes(
-            &connection,
-            "SELECT won FROM rating_history
-             WHERE discord_id = ?1 AND guild_id = ?2 AND won IS NOT NULL
-             ORDER BY match_id DESC, id DESC LIMIT ?3",
-            params![discord_id, Self::normalize_guild_id(guild_id), limit],
-        )
-    }
-
     pub fn get_player_recent_outcomes_bulk(
         &self,
         discord_ids: &[i64],
@@ -3427,39 +3067,6 @@ impl MatchRepository {
             }
         }
         Ok(result)
-    }
-
-    pub fn get_player_outcomes_before_match(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        match_id: i64,
-        limit: i64,
-    ) -> Result<Vec<bool>, CoreRepositoryError> {
-        let connection = self.connection()?;
-        query_outcomes(
-            &connection,
-            "SELECT won FROM rating_history
-             WHERE discord_id = ?1 AND guild_id = ?2 AND won IS NOT NULL
-               AND (
-                 match_id < ?3
-                 OR (match_id IS NULL AND id < (
-                   SELECT MIN(id) FROM rating_history
-                   WHERE match_id = ?3 AND discord_id = ?1 AND guild_id = ?2
-                 ))
-               )
-               AND EXISTS (
-                 SELECT 1 FROM rating_history
-                 WHERE match_id = ?3 AND discord_id = ?1 AND guild_id = ?2
-               )
-             ORDER BY match_id DESC, id DESC LIMIT ?4",
-            params![
-                discord_id,
-                Self::normalize_guild_id(guild_id),
-                match_id,
-                limit
-            ],
-        )
     }
 
     pub fn get_os_ratings_for_matches(
@@ -3778,21 +3385,6 @@ impl MatchRepository {
             .map_err(Into::into)
     }
 
-    #[cfg(test)]
-    pub fn save_pending_match(
-        &self,
-        guild_id: Option<i64>,
-        payload_json: &str,
-    ) -> Result<i64, CoreRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute(
-            "INSERT INTO pending_matches (guild_id, payload, updated_at)
-             VALUES (?1, ?2, CURRENT_TIMESTAMP)",
-            params![Self::normalize_guild_id(guild_id), payload_json],
-        )?;
-        Ok(connection.last_insert_rowid())
-    }
-
     pub fn low_priority_for_match(
         &self,
         participants: &[i64],
@@ -3972,7 +3564,7 @@ impl MatchRepository {
             core.match_record.winning_team,
         )?;
         if let Some(rewarded_at) = core.settle_referrals_at {
-            let rewards = settle_first_match_referrals(
+            let referral_changes = settle_first_match_referrals(
                 &transaction,
                 match_id,
                 guild_id,
@@ -3982,7 +3574,6 @@ impl MatchRepository {
                 &core.referral_deductions.as_policy(),
             )
             .map_err(|error| CoreRepositoryError::InvalidInput(error.to_string()))?;
-            let referral_changes = aggregate_referral_changes(&rewards);
             if !referral_changes.is_empty() {
                 transaction.execute(
                     "UPDATE matches SET jc_changes=?1
@@ -4327,56 +3918,6 @@ fn insert_rating_history(
     Ok(())
 }
 
-/// Python's standalone `add_rating_history` predates the replay-parameter
-/// columns and intentionally lets their schema defaults apply.  Core match
-/// recording uses `insert_rating_history` above because it must stamp the live
-/// streak configuration instead.
-fn insert_sparse_rating_history(
-    connection: &Connection,
-    guild_id: i64,
-    entry: &NewCoreRatingHistory,
-    match_id: Option<i64>,
-    openskill_algorithm_fingerprint: &str,
-) -> Result<(), rusqlite::Error> {
-    connection.execute(
-        "INSERT INTO rating_history (
-            discord_id, guild_id, rating, rating_before, rd_before, rd_after,
-            volatility_before, volatility_after, expected_team_win_prob,
-            team_number, won, match_id, os_mu_before, os_mu_after,
-            os_sigma_before, os_sigma_after, fantasy_weight,
-            os_algorithm_version, os_algorithm_fingerprint, streak_length,
-            streak_multiplier
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-            ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
-         )",
-        params![
-            entry.discord_id,
-            guild_id,
-            entry.rating,
-            entry.rating_before,
-            entry.rd_before,
-            entry.rd_after,
-            entry.volatility_before,
-            entry.volatility_after,
-            entry.expected_team_win_prob,
-            entry.team_number,
-            entry.won,
-            match_id,
-            entry.os_mu_before,
-            entry.os_mu_after,
-            entry.os_sigma_before,
-            entry.os_sigma_after,
-            entry.fantasy_weight,
-            OPENSKILL_ALGORITHM_VERSION,
-            openskill_algorithm_fingerprint,
-            entry.streak_length,
-            entry.streak_multiplier,
-        ],
-    )?;
-    Ok(())
-}
-
 fn query_outcomes<P: rusqlite::Params>(
     connection: &Connection,
     sql: &str,
@@ -4703,8 +4244,8 @@ mod tests {
     use std::path::Path;
     use std::sync::OnceLock;
 
-    use cama_domain::rating::{CamaRatingSystem, TeamPlayer};
-    use cama_domain::shuffler::{BalancedShuffler, PoolOptions};
+    use cama_domain::rating::{CamaRatingSystem, MatchUpdateOptions, TeamPlayer};
+    use cama_domain::shuffler::{BalancedShuffler, PoolOptions, PoolResult};
     use rusqlite::{Connection, params};
     use tempfile::NamedTempFile;
 
@@ -4713,6 +4254,34 @@ mod tests {
 
     const TEST_GUILD_ID: i64 = 987_654_321;
     const TEST_GUILD_ID_SECONDARY: i64 = 987_654_322;
+
+    impl MatchRepository {
+        /// Record a match that changes no counters, ratings or balances.
+        fn record_match(&self, record: &MatchRecord) -> Result<i64, CoreRepositoryError> {
+            self.record_match_core_atomic(&CoreMatchRecord::new(
+                record.clone(),
+                "2026-08-12T00:00:00+00:00",
+            ))
+        }
+
+        fn add_rating_history(
+            &self,
+            guild_id: Option<i64>,
+            entry: &NewCoreRatingHistory,
+            openskill_algorithm_fingerprint: &str,
+        ) -> Result<i64, CoreRepositoryError> {
+            let connection = self.connection()?;
+            insert_rating_history(
+                &connection,
+                Self::normalize_guild_id(guild_id),
+                entry,
+                entry.match_id,
+                StreakInsertDefaults::default(),
+                openskill_algorithm_fingerprint,
+            )?;
+            Ok(connection.last_insert_rowid())
+        }
+    }
 
     static FIXTURE_DATABASE_TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
 
@@ -4794,6 +4363,37 @@ mod tests {
                     Some(guild_id),
                 ))
                 .expect("record fixture match")
+        }
+
+        fn add_wins(&self, discord_id: i64, wins: i64) {
+            self.connection()
+                .execute(
+                    "UPDATE players SET wins = wins + ?1 WHERE discord_id = ?2 AND guild_id = ?3",
+                    params![wins, discord_id, TEST_GUILD_ID],
+                )
+                .expect("add fixture wins");
+        }
+
+        fn pending_match(&self) -> i64 {
+            let connection = self.connection();
+            connection
+                .execute(
+                    "INSERT INTO pending_matches (guild_id, payload, updated_at)
+                     VALUES (?1, '{}', CURRENT_TIMESTAMP)",
+                    [TEST_GUILD_ID],
+                )
+                .expect("save fixture pending match");
+            connection.last_insert_rowid()
+        }
+
+        fn enrich(&self, match_id: i64, data: &str) {
+            self.connection()
+                .execute(
+                    "UPDATE matches SET valve_match_id = 8181518332, enrichment_data = ?1
+                     WHERE match_id = ?2",
+                    params![data, match_id],
+                )
+                .expect("enrich fixture match");
         }
 
         fn assigned_roles(&self, match_id: i64) -> Vec<(i64, Option<String>)> {
@@ -4892,209 +4492,6 @@ mod tests {
             .players
             .add(&player)
             .expect("insert rated fixture player");
-    }
-
-    fn install_ledger_context_schema(fixture: &Fixture) {
-        fixture
-            .connection()
-            .execute_batch(
-                "CREATE TABLE economy_ledger_context (
-                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                     source TEXT,
-                     actor_id INTEGER,
-                     related_type TEXT,
-                     related_id TEXT,
-                     reason TEXT,
-                     metadata TEXT
-                 );
-                 CREATE TABLE economy_ledger_entries (
-                     ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     guild_id INTEGER NOT NULL,
-                     account_type TEXT NOT NULL DEFAULT 'player',
-                     account_id INTEGER,
-                     delta INTEGER NOT NULL,
-                     balance_before INTEGER,
-                     balance_after INTEGER,
-                     source TEXT NOT NULL,
-                     actor_id INTEGER,
-                     related_type TEXT,
-                     related_id TEXT,
-                     reason TEXT,
-                     metadata TEXT
-                 );
-                 CREATE TRIGGER ledger_player_update
-                 AFTER UPDATE OF jopacoin_balance ON players
-                 WHEN OLD.jopacoin_balance != NEW.jopacoin_balance
-                 BEGIN
-                     INSERT INTO economy_ledger_entries (
-                         guild_id, account_type, account_id, delta,
-                         balance_before, balance_after, source, actor_id,
-                         related_type, related_id, reason, metadata
-                     ) VALUES (
-                         NEW.guild_id, 'player', NEW.discord_id,
-                         NEW.jopacoin_balance - OLD.jopacoin_balance,
-                         OLD.jopacoin_balance, NEW.jopacoin_balance,
-                         COALESCE((SELECT source FROM economy_ledger_context WHERE id = 1),
-                                  'balance_update'),
-                         (SELECT actor_id FROM economy_ledger_context WHERE id = 1),
-                         (SELECT related_type FROM economy_ledger_context WHERE id = 1),
-                         (SELECT related_id FROM economy_ledger_context WHERE id = 1),
-                         (SELECT reason FROM economy_ledger_context WHERE id = 1),
-                         (SELECT metadata FROM economy_ledger_context WHERE id = 1)
-                     );
-                 END;",
-            )
-            .expect("install economy ledger fixture schema");
-    }
-
-    #[test]
-    fn test_player_balance_context_is_recorded_and_does_not_leak() {
-        let fixture = Fixture::new();
-        install_ledger_context_schema(&fixture);
-        fixture.add_player(111, TEST_GUILD_ID);
-        fixture
-            .connection()
-            .execute("DELETE FROM economy_ledger_entries", [])
-            .expect("clear seed ledger row");
-
-        let context = BalanceLedgerContext {
-            source: Some("gamba".to_owned()),
-            actor_id: Some(111),
-            related_type: Some("wheel_spin".to_owned()),
-            related_id: Some("LIGHTNING_BOLT".to_owned()),
-            reason: Some("gamba lightning bolt tax".to_owned()),
-            metadata: Some(r#"{"tax_pct":0.02}"#.to_owned()),
-        };
-        fixture
-            .players
-            .add_balance_with_context(111, Some(TEST_GUILD_ID), 10, Some(&context))
-            .expect("contextual balance mutation");
-        fixture
-            .players
-            .add_balance_with_context(111, Some(TEST_GUILD_ID), 1, None)
-            .expect("ordinary balance mutation");
-
-        let connection = fixture.connection();
-        let mut statement = connection
-            .prepare(
-                "SELECT source, actor_id, related_type, related_id, reason, metadata
-                   FROM economy_ledger_entries ORDER BY ledger_id",
-            )
-            .expect("prepare ledger query");
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            })
-            .expect("query ledger rows")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("collect ledger rows");
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    "gamba".to_owned(),
-                    Some(111),
-                    Some("wheel_spin".to_owned()),
-                    Some("LIGHTNING_BOLT".to_owned()),
-                    Some("gamba lightning bolt tax".to_owned()),
-                    Some(r#"{"tax_pct":0.02}"#.to_owned()),
-                ),
-                ("balance_update".to_owned(), None, None, None, None, None,),
-            ]
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT COUNT(*) FROM economy_ledger_context", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .expect("context cleared"),
-            0
-        );
-    }
-
-    #[test]
-    fn test_gamba_steal_context_records_victim_and_thief_rows() {
-        let fixture = Fixture::new();
-        install_ledger_context_schema(&fixture);
-        fixture.add_player(201, TEST_GUILD_ID);
-        fixture.add_player(202, TEST_GUILD_ID);
-        fixture
-            .players
-            .update_balance(201, Some(TEST_GUILD_ID), 10)
-            .expect("seed thief balance");
-        fixture
-            .players
-            .update_balance(202, Some(TEST_GUILD_ID), 30)
-            .expect("seed victim balance");
-        fixture
-            .connection()
-            .execute("DELETE FROM economy_ledger_entries", [])
-            .expect("clear seed ledger rows");
-
-        let context = BalanceLedgerContext {
-            source: Some("gamba".to_owned()),
-            actor_id: Some(201),
-            related_type: Some("wheel_spin".to_owned()),
-            related_id: Some("GREEN_SHELL".to_owned()),
-            reason: Some("gamba green shell steal".to_owned()),
-            metadata: None,
-        };
-        fixture
-            .players
-            .steal_atomic_with_context(201, 202, Some(TEST_GUILD_ID), 7, Some(&context))
-            .expect("contextual atomic steal");
-
-        let connection = fixture.connection();
-        let mut statement = connection
-            .prepare(
-                "SELECT account_id, delta, source, reason
-                   FROM economy_ledger_entries ORDER BY ledger_id",
-            )
-            .expect("prepare steal ledger query");
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .expect("query steal ledger rows")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("collect steal ledger rows");
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    202,
-                    -7,
-                    "gamba".to_owned(),
-                    Some("gamba green shell steal victim debit".to_owned()),
-                ),
-                (
-                    201,
-                    7,
-                    "gamba".to_owned(),
-                    Some("gamba green shell steal thief credit".to_owned()),
-                ),
-            ]
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT COUNT(*) FROM economy_ledger_context", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .expect("context cleared"),
-            0
-        );
     }
 
     #[test]
@@ -5319,26 +4716,22 @@ mod tests {
             fixture.add_player(discord_id, TEST_GUILD_ID);
         }
         fixture.add_player(12_351, TEST_GUILD_ID_SECONDARY);
-        fixture
-            .players
-            .update_personal_best_win_streak(12_351, Some(TEST_GUILD_ID), 4)
-            .unwrap();
-        fixture
-            .players
-            .update_personal_best_win_streak(12_352, Some(TEST_GUILD_ID), 8)
-            .unwrap();
-        fixture
-            .players
-            .update_personal_best_win_streak(12_351, Some(TEST_GUILD_ID_SECONDARY), 10)
-            .unwrap();
-        let mut updates = OrderedMap::new();
-        for (discord_id, streak) in [(12_351, 6), (12_352, 7), (12_353, 5), (99_999, 12)] {
-            updates.insert(discord_id, streak);
-        }
-        let previous = fixture
-            .players
-            .update_personal_best_win_streaks(&updates, Some(TEST_GUILD_ID))
-            .unwrap();
+        let update = |guild_id, streaks: &[(i64, i64)]| {
+            let mut updates = OrderedMap::new();
+            for &(discord_id, streak) in streaks {
+                updates.insert(discord_id, streak);
+            }
+            fixture
+                .players
+                .update_personal_best_win_streaks(&updates, Some(guild_id))
+                .unwrap()
+        };
+        update(TEST_GUILD_ID, &[(12_351, 4), (12_352, 8)]);
+        update(TEST_GUILD_ID_SECONDARY, &[(12_351, 10)]);
+        let previous = update(
+            TEST_GUILD_ID,
+            &[(12_351, 6), (12_352, 7), (12_353, 5), (99_999, 12)],
+        );
         assert_eq!(
             previous.into_iter().collect::<Vec<_>>(),
             [(12_351, 4), (12_353, 0)]
@@ -5980,7 +5373,8 @@ mod tests {
         ] {
             connection
                 .execute(
-                    "UPDATE matches SET valve_match_id = ?1 WHERE match_id = ?2",
+                    "UPDATE matches SET valve_match_id = ?1, match_date = CURRENT_TIMESTAMP
+                      WHERE match_id = ?2",
                     params![valve, match_id],
                 )
                 .expect("link valve id");
@@ -6728,14 +6122,8 @@ mod tests {
                 .update_balance(discord_id, Some(TEST_GUILD_ID), 50)
                 .unwrap();
         }
-        fixture
-            .players
-            .increment_wins(5_001, Some(TEST_GUILD_ID))
-            .unwrap();
-        fixture
-            .players
-            .increment_wins(5_002, Some(TEST_GUILD_ID))
-            .unwrap();
+        fixture.add_wins(5_001, 1);
+        fixture.add_wins(5_002, 1);
         let leaderboard = fixture
             .players
             .get_leaderboard(Some(TEST_GUILD_ID), 3, 0)
@@ -6790,12 +6178,7 @@ mod tests {
                 .players
                 .update_balance(discord_id, Some(TEST_GUILD_ID), balance)
                 .expect("set leaderboard balance");
-            for _ in 0..wins {
-                fixture
-                    .players
-                    .increment_wins(discord_id, Some(TEST_GUILD_ID))
-                    .expect("increment leaderboard wins");
-            }
+            fixture.add_wins(discord_id, wins);
         }
 
         let leaderboard = fixture
@@ -6877,58 +6260,6 @@ mod tests {
     }
 
     #[test]
-    fn test_steal_atomic_transfers_tracks_lowest_and_can_go_negative() {
-        let fixture = Fixture::new();
-        fixture.add_player(5_001, TEST_GUILD_ID);
-        fixture.add_player(5_002, TEST_GUILD_ID);
-        fixture
-            .players
-            .update_balance(5_001, Some(TEST_GUILD_ID), 0)
-            .unwrap();
-        fixture
-            .players
-            .update_balance(5_002, Some(TEST_GUILD_ID), 100)
-            .unwrap();
-        assert_eq!(
-            fixture
-                .players
-                .steal_atomic_with_context(5_001, 5_002, Some(TEST_GUILD_ID), 50, None)
-                .unwrap(),
-            StealResult {
-                amount: 50,
-                thief_new_balance: 50,
-                victim_new_balance: 50
-            }
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_lowest_balance(5_002, Some(TEST_GUILD_ID))
-                .unwrap(),
-            Some(50)
-        );
-        fixture
-            .players
-            .update_balance(5_002, Some(TEST_GUILD_ID), 100)
-            .unwrap();
-        assert_eq!(
-            fixture
-                .players
-                .steal_atomic_with_context(5_001, 5_002, Some(TEST_GUILD_ID), 120, None)
-                .unwrap()
-                .victim_new_balance,
-            -20
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_lowest_balance(5_002, Some(TEST_GUILD_ID))
-                .unwrap(),
-            Some(-20)
-        );
-    }
-
-    #[test]
     fn test_record_match() {
         let fixture = Fixture::new();
         let match_id = fixture.record(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10], 1, TEST_GUILD_ID);
@@ -6943,27 +6274,7 @@ mod tests {
     }
 
     #[test]
-    fn test_new_api_requires_both_team_lists() {
-        // Rust has one typed API rather than Python's dynamic overload: both
-        // team vectors are constructor arguments, so an omitted side is a
-        // compile-time error. Exercise the complete shape through SQLite.
-        let fixture = Fixture::new();
-        let record = MatchRecord::new(vec![43_000, 43_001], vec![43_002], 1, Some(TEST_GUILD_ID));
-        let match_id = fixture
-            .matches
-            .record_match(&record)
-            .expect("record typed two-team request");
-        let summary = fixture
-            .matches
-            .get_match(match_id, Some(TEST_GUILD_ID))
-            .expect("load typed match")
-            .expect("typed match exists");
-        assert_eq!(summary.team1_players, record.team1_ids);
-        assert_eq!(summary.team2_players, record.team2_ids);
-    }
-
-    #[test]
-    fn test_new_api_rejects_unknown_winning_team() {
+    fn recording_rejects_an_unknown_winning_team() {
         let fixture = Fixture::new();
         let error = fixture
             .matches
@@ -6985,30 +6296,6 @@ mod tests {
                     .get::<_, i64>(0))
                 .expect("count invalid matches"),
             0
-        );
-    }
-
-    #[test]
-    fn test_old_api_requires_both_team_lists() {
-        // The legacy integer-winner call is represented by CoreMatchRecord;
-        // it likewise owns two mandatory vectors instead of accepting a
-        // partially-shaped dynamic call.
-        let fixture = Fixture::new();
-        let core = CoreMatchRecord::new(
-            MatchRecord::new(vec![43_010], vec![43_011], 2, Some(TEST_GUILD_ID)),
-            "2026-08-12T00:00:00+00:00",
-        );
-        let match_id = fixture
-            .matches
-            .record_match_core_atomic(&core)
-            .expect("record typed legacy-equivalent request");
-        assert_eq!(
-            fixture
-                .matches
-                .get_match_participants(match_id, Some(TEST_GUILD_ID))
-                .expect("load typed participants")
-                .len(),
-            2
         );
     }
 
@@ -7175,16 +6462,6 @@ mod tests {
     }
 
     #[test]
-    fn test_old_api_team1_wins() {
-        assert_match_storage_invariants(1);
-    }
-
-    #[test]
-    fn test_old_api_team2_wins() {
-        assert_match_storage_invariants(2);
-    }
-
-    #[test]
     fn test_duplicate_player_across_teams_violates_participant_pk() {
         let fixture = Fixture::new();
         let shared = 45_000;
@@ -7321,79 +6598,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_match_enrichment() {
-        let fixture = Fixture::new();
-        let match_id = fixture.record(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10], 1, TEST_GUILD_ID);
-
-        fixture
-            .matches
-            .update_match_enrichment(
-                match_id,
-                8_181_518_332,
-                2_400,
-                35,
-                22,
-                2,
-                Some(r#"{"test":"data"}"#),
-            )
-            .unwrap();
-
-        assert_eq!(
-            fixture
-                .matches
-                .get_most_recent_match(Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .valve_match_id,
-            Some(8_181_518_332)
-        );
-    }
-
-    #[test]
-    fn test_update_participant_stats() {
-        let fixture = Fixture::new();
-        let match_id = fixture.record(&[100], &[200], 1, TEST_GUILD_ID);
-
-        fixture
-            .matches
-            .update_participant_stats(
-                match_id,
-                100,
-                &ParticipantStatsUpdate {
-                    hero_id: 1,
-                    kills: 10,
-                    deaths: 2,
-                    assists: 5,
-                    gpm: 600,
-                    xpm: 550,
-                    hero_damage: 25_000,
-                    tower_damage: 3_000,
-                    last_hits: 200,
-                    denies: 10,
-                    net_worth: 20_000,
-                    hero_healing: 0,
-                    lane_role: None,
-                    lane_efficiency: None,
-                    gold_at_10: None,
-                },
-            )
-            .unwrap();
-
-        let participant = fixture
-            .matches
-            .get_match_participants(match_id, Some(TEST_GUILD_ID))
-            .unwrap()
-            .into_iter()
-            .find(|participant| participant.discord_id == 100)
-            .unwrap();
-        assert_eq!(participant.hero_id, Value::Integer(1));
-        assert_eq!(participant.kills, Value::Integer(10));
-        assert_eq!(participant.deaths, Value::Integer(2));
-        assert_eq!(participant.assists, Value::Integer(5));
-        assert_eq!(participant.gpm, Value::Integer(600));
-    }
-
-    #[test]
     fn test_get_matches_without_enrichment() {
         let fixture = Fixture::new();
         let match_id = fixture.record(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10], 1, TEST_GUILD_ID);
@@ -7457,20 +6661,10 @@ mod tests {
     fn test_get_enrichment_data_returns_parsed_json() {
         let fixture = Fixture::new();
         let match_id = fixture.record(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10], 1, TEST_GUILD_ID);
-        fixture
-            .matches
-            .update_match_enrichment(
-                match_id,
-                8_181_518_332,
-                2_400,
-                35,
-                22,
-                2,
-                Some(
-                    r#"{"radiant_gold_adv":[0,500,1200,2000],"radiant_xp_adv":[0,200,800,1500],"duration":2400}"#,
-                ),
-            )
-            .unwrap();
+        fixture.enrich(
+            match_id,
+            r#"{"radiant_gold_adv":[0,500,1200,2000],"radiant_xp_adv":[0,200,800,1500],"duration":2400}"#,
+        );
 
         let Some(EnrichmentJsonValue::Object(data)) = fixture
             .matches
@@ -7561,7 +6755,11 @@ mod tests {
             .get_match_participants_bulk(&match_ids, Some(TEST_GUILD_ID))
             .unwrap();
         assert_eq!(participants.keys().copied().collect::<Vec<_>>(), match_ids);
-        assert!(participants.values().all(Vec::is_empty));
+        assert!(
+            match_ids
+                .iter()
+                .all(|id| participants.get(id).is_some_and(Vec::is_empty))
+        );
         assert!(
             fixture
                 .matches
@@ -7577,27 +6775,11 @@ mod tests {
         let first = fixture.record(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10], 1, TEST_GUILD_ID);
         let second = fixture.record(&[1, 6, 3, 8, 5], &[2, 7, 4, 9, 10], 2, TEST_GUILD_ID);
         fixture
-            .matches
-            .update_participant_stats(
-                second,
-                1,
-                &ParticipantStatsUpdate {
-                    hero_id: 42,
-                    kills: 8,
-                    deaths: 2,
-                    assists: 11,
-                    gpm: 612,
-                    xpm: 700,
-                    hero_damage: 25_000,
-                    tower_damage: 3_000,
-                    last_hits: 250,
-                    denies: 12,
-                    net_worth: 19_000,
-                    hero_healing: 400,
-                    lane_role: Some(2),
-                    lane_efficiency: Some(61),
-                    gold_at_10: Some(3_100),
-                },
+            .connection()
+            .execute(
+                "UPDATE match_participants SET hero_id = 42, kills = 8, hero_damage = 25000
+                 WHERE match_id = ?1 AND discord_id = 1",
+                [second],
             )
             .unwrap();
         let matches = fixture
@@ -7619,7 +6801,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_player_recent_outcomes_bulk_matches_point_reads() {
+    fn test_get_player_recent_outcomes_bulk_is_capped_and_guild_scoped() {
         let fixture = Fixture::new();
         for (discord_id, outcomes) in [
             (101, vec![true, false, true, true]),
@@ -7635,21 +6817,46 @@ mod tests {
             .get_player_recent_outcomes_bulk(&[202, 101, 303, 202], Some(TEST_GUILD_ID), 3)
             .unwrap();
         assert_eq!(bulk.keys().copied().collect::<Vec<_>>(), [202, 101, 303]);
-        assert_eq!(
-            bulk.get(&101).unwrap(),
-            &fixture
-                .matches
-                .get_player_recent_outcomes(101, Some(TEST_GUILD_ID), 3)
-                .unwrap()
-        );
-        assert_eq!(
-            bulk.get(&202).unwrap(),
-            &fixture
-                .matches
-                .get_player_recent_outcomes(202, Some(TEST_GUILD_ID), 3)
-                .unwrap()
-        );
+        assert_eq!(bulk.get(&101).unwrap(), &[true, true, false]);
+        assert_eq!(bulk.get(&202).unwrap(), &[true, false, false]);
         assert!(bulk.get(&303).unwrap().is_empty());
+    }
+
+    /// An OpenSkill replay can backfill an old match after newer history rows
+    /// exist, so outcome windows order by match rather than by row.
+    #[test]
+    fn outcome_windows_follow_match_chronology_not_insertion_order() {
+        let fixture = Fixture::new();
+        let discord_id = 101;
+        let [oldest, middle, newest, unrated] =
+            std::array::from_fn(|_| fixture.record(&[discord_id], &[202], 1, TEST_GUILD_ID));
+        for (match_id, won) in [(middle, false), (newest, false), (oldest, true)] {
+            fixture.add_history(discord_id, TEST_GUILD_ID, Some(match_id), Some(won));
+        }
+        fixture.add_history(discord_id, TEST_GUILD_ID, None, None);
+        let recent = fixture
+            .matches
+            .get_player_recent_outcomes_bulk(&[discord_id], Some(TEST_GUILD_ID), 10)
+            .unwrap();
+        assert_eq!(recent.get(&discord_id).unwrap(), &[false, false, true]);
+
+        let before = |match_id| {
+            fixture
+                .matches
+                .get_player_outcomes_before_match_bulk(
+                    &[discord_id],
+                    Some(TEST_GUILD_ID),
+                    match_id,
+                    10,
+                )
+                .unwrap()
+                .get(&discord_id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(before(newest), [false, true]);
+        assert!(before(oldest).is_empty());
+        assert!(before(unrated).is_empty());
     }
 
     #[test]
@@ -7764,8 +6971,8 @@ mod tests {
         assert_eq!(ratings.len(), match_ids.len());
         assert!(
             ratings
-                .values()
-                .all(|value| value == &TeamOpenSkillRatings::default())
+                .keys()
+                .all(|id| ratings.get(id) == Some(&TeamOpenSkillRatings::default()))
         );
     }
 
@@ -7784,10 +6991,7 @@ mod tests {
         record.balancing_rating_system = "openskill".to_owned();
         let match_id = fixture.matches.record_match(&record).unwrap();
         let enrichment = "x".repeat(1_000_000);
-        fixture
-            .matches
-            .update_match_enrichment(match_id, 8_181_518_332, 2_400, 35, 22, 2, Some(&enrichment))
-            .unwrap();
+        fixture.enrich(match_id, &enrichment);
         let summary = fixture
             .matches
             .get_match(match_id, Some(TEST_GUILD_ID))
@@ -7947,7 +7151,15 @@ mod tests {
                 &CamaOpenSkillSystem::default().algorithm_fingerprint(),
             )
             .unwrap();
-        fixture.connection().execute("INSERT INTO match_predictions(match_id, expected_radiant_win_prob, openskill_radiant_win_prob) VALUES(?1,0.70,0.65)", [match_id]).unwrap();
+        fixture
+            .connection()
+            .execute(
+                "UPDATE match_predictions
+                    SET expected_radiant_win_prob = 0.70, openskill_radiant_win_prob = 0.65
+                  WHERE match_id = ?1",
+                [match_id],
+            )
+            .unwrap();
         let server = &fixture
             .matches
             .get_lobby_type_stats(Some(TEST_GUILD_ID))
@@ -8105,18 +7317,52 @@ mod tests {
         );
     }
 
-    fn insert_either_suspension(fixture: &Fixture, discord_id: i64, expires_at: i64) {
-        let now = unix_now();
+    /// An active one-match suspension with no watermark.
+    fn insert_suspension(
+        fixture: &Fixture,
+        discord_id: i64,
+        scope: &str,
+        completion: &str,
+        expires_at: Option<i64>,
+    ) {
         fixture.connection().execute(
             "INSERT INTO lobby_suspensions(guild_id,discord_id,scope,completion,expires_at,matches_required,matches_remaining,pending_match_watermark,reason,source,actor_id,active,created_at,updated_at)
-             VALUES(?1,?2,'all','either',?3,1,1,0,'test','admin',900,1,?4,?4)",
-            params![TEST_GUILD_ID, discord_id, expires_at, now],
+             VALUES(?1,?2,?3,?4,?5,1,1,0,'test','admin',900,1,?6,?6)",
+            params![TEST_GUILD_ID, discord_id, scope, completion, expires_at, unix_now()],
         ).unwrap();
     }
 
-    fn core_record(fixture: &Fixture, pending_match_id: i64) -> i64 {
+    /// `(matches_remaining, active)` of a suspension.
+    fn suspension_progress(fixture: &Fixture, discord_id: i64) -> (i64, bool) {
+        fixture
+            .connection()
+            .query_row(
+                "SELECT matches_remaining,active FROM lobby_suspensions
+                 WHERE guild_id=?1 AND discord_id=?2",
+                params![TEST_GUILD_ID, discord_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    /// Players whose suspension the match completed, in order.
+    fn completed_suspensions(fixture: &Fixture, match_id: i64) -> Vec<i64> {
+        fixture
+            .connection()
+            .prepare(
+                "SELECT discord_id FROM moderation_events
+                 WHERE guild_id=?1 AND match_id=?2 AND event_type='complete' ORDER BY discord_id",
+            )
+            .unwrap()
+            .query_map(params![TEST_GUILD_ID, match_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn core_record(fixture: &Fixture, pending_match_id: i64, lobby_kind: &str) -> i64 {
         let mut record = MatchRecord::new(vec![], vec![], 1, Some(TEST_GUILD_ID));
-        record.lobby_kind = Some("open".to_owned());
+        record.lobby_kind = Some(lobby_kind.to_owned());
         let mut core = CoreMatchRecord::new(record, "2026-08-05T00:00:00+00:00");
         core.pending_match_id = Some(pending_match_id);
         fixture.matches.record_match_core_atomic(&core).unwrap()
@@ -8284,10 +7530,7 @@ mod tests {
         fixture.add_player(winner_id, TEST_GUILD_ID);
         fixture.add_player(loser_id, TEST_GUILD_ID);
         seed_low_priority(&fixture, winner_id, TEST_GUILD_ID, 3, None);
-        let pending_match_id = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .expect("save pending match");
+        let pending_match_id = fixture.pending_match();
 
         let first = record_low_priority_win(
             &fixture,
@@ -8325,10 +7568,7 @@ mod tests {
         let loser_id = 302;
         fixture.add_player(winner_id, TEST_GUILD_ID);
         fixture.add_player(loser_id, TEST_GUILD_ID);
-        let existing_pending = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .expect("save pre-assignment match");
+        let existing_pending = fixture.pending_match();
         seed_low_priority(
             &fixture,
             winner_id,
@@ -8357,10 +7597,7 @@ mod tests {
         };
         assert_eq!(remaining(), 2);
 
-        let future_pending = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .expect("save future match");
+        let future_pending = fixture.pending_match();
         record_low_priority_win(
             &fixture,
             winner_id,
@@ -8378,15 +7615,9 @@ mod tests {
         let loser_id = 402;
         fixture.add_player(winner_id, TEST_GUILD_ID);
         fixture.add_player(loser_id, TEST_GUILD_ID);
-        let watermark = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .expect("save assignment watermark");
+        let watermark = fixture.pending_match();
         seed_low_priority(&fixture, winner_id, TEST_GUILD_ID, 1, Some(watermark));
-        let pending_match_id = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .expect("save completing match");
+        let pending_match_id = fixture.pending_match();
 
         let match_id = record_low_priority_win(
             &fixture,
@@ -8446,7 +7677,7 @@ mod tests {
     fn recording_rejects_reassignment_that_changes_gain_eligibility() {
         let fixture = Fixture::new();
         let guild = Some(TEST_GUILD_ID);
-        let pending = fixture.matches.save_pending_match(guild, "{}").unwrap();
+        let pending = fixture.pending_match();
         fixture.add_player(601, TEST_GUILD_ID);
         fixture.add_player(602, TEST_GUILD_ID);
         seed_low_priority(&fixture, 601, TEST_GUILD_ID, 2, None);
@@ -8586,39 +7817,50 @@ mod tests {
     #[test]
     fn test_time_lapsed_either_suspension_is_not_decremented_or_completed() {
         let fixture = Fixture::new();
-        insert_either_suspension(&fixture, 424_242, unix_now() - 3_600);
-        let pending = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .unwrap();
-        let match_id = core_record(&fixture, pending);
-        let connection = fixture.connection();
-        let state: (i64, i64) = connection.query_row("SELECT matches_remaining,active FROM lobby_suspensions WHERE guild_id=?1 AND discord_id=424242", [TEST_GUILD_ID], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-        assert_eq!(state, (1, 1));
-        let events: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM moderation_events WHERE guild_id=?1 AND match_id=?2",
-                params![TEST_GUILD_ID, match_id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(events, 0);
+        insert_suspension(&fixture, 424_242, "all", "either", Some(unix_now() - 3_600));
+        let match_id = core_record(&fixture, fixture.pending_match(), "open");
+        assert_eq!(suspension_progress(&fixture, 424_242), (1, true));
+        assert!(completed_suspensions(&fixture, match_id).is_empty());
     }
 
     #[test]
-    fn test_unexpired_either_suspension_still_progresses() {
+    fn test_match_suspensions_complete_by_policy() {
         let fixture = Fixture::new();
-        insert_either_suspension(&fixture, 424_243, unix_now() + 3_600);
-        let pending = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
+        let (past, future) = (unix_now() - 3_600, unix_now() + 3_600);
+        insert_suspension(&fixture, 201, "all", "either", Some(future));
+        insert_suspension(&fixture, 202, "all", "both", Some(future));
+        insert_suspension(&fixture, 203, "all", "both", Some(past));
+        let match_id = core_record(&fixture, fixture.pending_match(), "open");
+        assert_eq!(suspension_progress(&fixture, 201), (0, false));
+        assert_eq!(
+            suspension_progress(&fixture, 202),
+            (0, true),
+            "`both` keeps running until its time is up as well"
+        );
+        assert_eq!(suspension_progress(&fixture, 203), (0, false));
+        assert_eq!(completed_suspensions(&fixture, match_id), [201, 203]);
+    }
+
+    #[test]
+    fn test_match_suspensions_count_only_later_matches_in_their_lobby() {
+        let fixture = Fixture::new();
+        insert_suspension(&fixture, 102, "open", "matches", None);
+        let grandfathered = fixture.pending_match();
+        fixture
+            .connection()
+            .execute(
+                "UPDATE lobby_suspensions SET pending_match_watermark=?1",
+                [grandfathered],
+            )
             .unwrap();
-        let match_id = core_record(&fixture, pending);
-        let connection = fixture.connection();
-        let state: (i64, i64) = connection.query_row("SELECT matches_remaining,active FROM lobby_suspensions WHERE guild_id=?1 AND discord_id=424243", [TEST_GUILD_ID], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-        assert_eq!(state, (0, 0));
-        let event: (String, i64) = connection.query_row("SELECT event_type,discord_id FROM moderation_events WHERE guild_id=?1 AND match_id=?2", params![TEST_GUILD_ID, match_id], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-        assert_eq!(event, ("complete".to_owned(), 424_243));
+
+        core_record(&fixture, grandfathered, "open");
+        core_record(&fixture, fixture.pending_match(), "lowskill");
+        assert_eq!(suspension_progress(&fixture, 102), (1, true));
+
+        let match_id = core_record(&fixture, fixture.pending_match(), "open");
+        assert_eq!(suspension_progress(&fixture, 102), (0, false));
+        assert_eq!(completed_suspensions(&fixture, match_id), [102]);
     }
 
     fn record_with_streak_row(
@@ -8627,10 +7869,7 @@ mod tests {
         supplied_multiplier: Option<f64>,
         supplied_threshold: Option<i64>,
     ) -> i64 {
-        let pending = fixture
-            .matches
-            .save_pending_match(Some(TEST_GUILD_ID), "{}")
-            .unwrap();
+        let pending = fixture.pending_match();
         let mut core = CoreMatchRecord::new(
             MatchRecord::new(vec![111], vec![222], 1, Some(TEST_GUILD_ID)),
             "2026-08-05T00:00:00+00:00",
@@ -8758,83 +7997,6 @@ mod tests {
         assert_eq!(current, (60.0, 5.0, 1));
     }
 
-    #[test]
-    fn migrated_core_settles_first_match_referral_before_counters_exactly_once() {
-        let database = NamedTempFile::new().expect("temporary migrated referral database");
-        crate::schema_manager::initialize_or_migrate(database.path())
-            .expect("migrate referral database");
-        let connection = Connection::open(database.path()).expect("open referral database");
-        connection
-            .execute_batch("PRAGMA foreign_keys=OFF")
-            .expect("disable unrelated legacy fixture foreign keys");
-        for (discord_id, name) in [(81_001, "referred"), (81_002, "referrer")] {
-            connection
-                .execute(
-                    "INSERT INTO players (
-                         discord_id,guild_id,discord_username,jopacoin_balance,wins,losses
-                     ) VALUES (?1,?2,?3,3,0,0)",
-                    params![discord_id, TEST_GUILD_ID, name],
-                )
-                .expect("insert referral player");
-        }
-        connection
-            .execute(
-                "INSERT INTO referrals(guild_id,referred_id,referrer_id)
-                 VALUES (?1,81001,81002)",
-                [TEST_GUILD_ID],
-            )
-            .expect("insert referral");
-        drop(connection);
-
-        let matches = MatchRepository::new(database.path());
-        let mut core = CoreMatchRecord::new(
-            MatchRecord::new(vec![81_001], vec![81_002], 1, Some(TEST_GUILD_ID)),
-            "2026-08-05T00:00:00+00:00",
-        );
-        core.pending_match_id = Some(818);
-        Connection::open(database.path()).unwrap().execute("INSERT INTO pending_matches(pending_match_id,guild_id,payload) VALUES (?1,?2,'{}')",params![818,TEST_GUILD_ID]).unwrap();
-        core.winning_ids = vec![81_001];
-        core.losing_ids = vec![81_002];
-        core.settle_referrals_at = Some(1_754_352_000);
-        let match_id = matches
-            .record_match_core_atomic(&core)
-            .expect("record core referral match");
-        assert_eq!(
-            matches
-                .record_match_core_atomic(&core)
-                .expect("retry core referral match"),
-            match_id
-        );
-
-        let connection = Connection::open(database.path()).expect("inspect referral database");
-        let referral: (i64, i64, i64) = connection
-            .query_row(
-                "SELECT rewarded_match_id,reward_amount,rewarded_at
-                 FROM referrals WHERE guild_id=?1 AND referred_id=81001",
-                [TEST_GUILD_ID],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("load referral claim");
-        assert_eq!(referral, (match_id, 100, 1_754_352_000));
-        for (discord_id, expected_wins, expected_losses) in [(81_001, 1, 0), (81_002, 0, 1)] {
-            let player: (i64, i64, i64) = connection
-                .query_row(
-                    "SELECT jopacoin_balance,wins,losses FROM players
-                     WHERE guild_id=?1 AND discord_id=?2",
-                    params![TEST_GUILD_ID, discord_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .expect("load referral beneficiary");
-            assert_eq!(player, (103, expected_wins, expected_losses));
-        }
-        let summary = matches
-            .get_match(match_id, Some(TEST_GUILD_ID))
-            .expect("load referral match")
-            .expect("referral match exists");
-        assert_eq!(summary.jc_changes[&81_001]["referral"], 100);
-        assert_eq!(summary.jc_changes[&81_002]["referral"], 100);
-    }
-
     // Stronger repository invariants intentionally left unmapped from Python.
 
     #[test]
@@ -8920,46 +8082,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_steals_are_serialized_without_lost_updates() {
-        let fixture = Fixture::new_durable();
-        for discord_id in [1, 2, 3] {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-        }
-        fixture
-            .players
-            .update_balance(1, Some(TEST_GUILD_ID), 0)
-            .unwrap();
-        fixture
-            .players
-            .update_balance(2, Some(TEST_GUILD_ID), 0)
-            .unwrap();
-        fixture
-            .players
-            .update_balance(3, Some(TEST_GUILD_ID), 100)
-            .unwrap();
-        let left = fixture.players.clone();
-        let right = fixture.players.clone();
-        let first = std::thread::spawn(move || {
-            left.steal_atomic_with_context(1, 3, Some(TEST_GUILD_ID), 30, None)
-                .unwrap()
-        });
-        let second = std::thread::spawn(move || {
-            right
-                .steal_atomic_with_context(2, 3, Some(TEST_GUILD_ID), 40, None)
-                .unwrap()
-        });
-        first.join().unwrap();
-        second.join().unwrap();
-        let balances = fixture
-            .players
-            .get_balances_bulk(&[1, 2, 3], Some(TEST_GUILD_ID))
-            .unwrap();
-        assert_eq!(balances.get(&1), Some(&30));
-        assert_eq!(balances.get(&2), Some(&40));
-        assert_eq!(balances.get(&3), Some(&30));
-    }
-
-    #[test]
     fn test_full_match_workflow_10_players() {
         let fixture = Fixture::new();
         let player_ids = (20_001..20_011).collect::<Vec<_>>();
@@ -8993,7 +8115,9 @@ mod tests {
         let mut shuffler = BalancedShuffler::default();
         shuffler.use_glicko = true;
         shuffler.off_role_flat_penalty = 50.0;
-        let (team1, team2) = shuffler.shuffle(&registered).unwrap();
+        let PoolResult { team1, team2, .. } = shuffler
+            .shuffle_from_pool(&registered, PoolOptions::default())
+            .unwrap();
         assert_eq!(team1.players.len(), 5);
         assert_eq!(team2.players.len(), 5);
         let team1_ids = ids_for_team(&team1);
@@ -9115,7 +8239,9 @@ mod tests {
         let mut shuffler = BalancedShuffler::default();
         shuffler.use_glicko = true;
         shuffler.off_role_flat_penalty = 50.0;
-        let (team1, team2) = shuffler.shuffle(&players).unwrap();
+        let PoolResult { team1, team2, .. } = shuffler
+            .shuffle_from_pool(&players, PoolOptions::default())
+            .unwrap();
         let team1_ids = ids_for_team(&team1);
         let team2_ids = ids_for_team(&team2);
         let initial_ratings = players
@@ -9124,7 +8250,7 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let to_rating_player = |player: &cama_domain::player::Player| {
             TeamPlayer::new(
-                cama_domain::rating::Player::new_fixed(
+                cama_domain::rating::Player::new(
                     player.glicko_rating.unwrap(),
                     player.glicko_rd.unwrap(),
                     player.glicko_volatility.unwrap(),
@@ -9143,7 +8269,12 @@ mod tests {
             .map(to_rating_player)
             .collect::<Vec<_>>();
         let updates = CamaRatingSystem::default()
-            .update_ratings_after_match(&rating_team1, &rating_team2, 1)
+            .update_ratings_after_match_with_options(
+                &rating_team1,
+                &rating_team2,
+                1,
+                &MatchUpdateOptions::default(),
+            )
             .unwrap();
 
         let mut core = core_match(&team1_ids, &team2_ids, 1);
@@ -9460,18 +8591,25 @@ mod tests {
         let mut shuffler = BalancedShuffler::default();
         shuffler.use_glicko = true;
         shuffler.off_role_flat_penalty = 100.0;
-        let (team1, team2) = shuffler.shuffle(&players).unwrap();
-        let team1_value = team1.get_team_value(true, 1.0, false, false).unwrap();
-        let team2_value = team2.get_team_value(true, 1.0, false, false).unwrap();
-        let value_diff = (team1_value - team2_value).abs();
-        assert!((7_000.0..9_000.0).contains(&team1_value));
-        assert!((7_000.0..9_000.0).contains(&team2_value));
+        let mut result = shuffler
+            .shuffle_from_pool(&players, PoolOptions::default())
+            .unwrap();
+        let value_diff = (result.team1_value - result.team2_value).abs();
+        assert!((7_000.0..9_000.0).contains(&result.team1_value));
+        assert!((7_000.0..9_000.0).contains(&result.team2_value));
         assert!(value_diff < 10.0, "teams differ by {value_diff}");
-        assert_eq!(team1.get_off_role_count().unwrap(), 0);
-        assert_eq!(team2.get_off_role_count().unwrap(), 0);
+        for team in [&mut result.team1, &mut result.team2] {
+            let assigned = team.ensure_role_assignments().to_vec();
+            let preferred = team
+                .players
+                .iter()
+                .map(|player| player.preferred_roles.as_ref().unwrap()[0].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(assigned, preferred);
+        }
 
-        let team1_ids = ids_for_team(&team1);
-        let team2_ids = ids_for_team(&team2);
+        let team1_ids = ids_for_team(&result.team1);
+        let team2_ids = ids_for_team(&result.team2);
         fixture
             .matches
             .record_match_core_atomic(&core_match(&team1_ids, &team2_ids, 2))

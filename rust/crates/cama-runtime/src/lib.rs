@@ -15,12 +15,8 @@ pub use advstats_provider::AdvancedStatsRegistrationProvider;
 pub use ask_provider::AskRegistrationProvider;
 pub use blame_luke_provider::BlameLukeRegistrationProvider;
 pub use dota_info_provider::DotaInfoRegistrationProvider;
-pub use info_provider::{
-    InfoAnalyticsSnapshot, InfoRegistrationProvider, read_info_analytics_snapshot,
-};
-pub use profile_provider::{
-    ProfileBalanceHistorySnapshot, ProfileRegistrationProvider, read_balance_history_snapshot,
-};
+pub use info_provider::InfoRegistrationProvider;
+pub use profile_provider::ProfileRegistrationProvider;
 pub use rating_analysis_provider::{
     RatingAnalysisProviderBuildError, RatingAnalysisRegistrationProvider,
 };

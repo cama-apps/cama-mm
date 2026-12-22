@@ -22,10 +22,6 @@ pub const STAMINA_MAX_REDUCTION: f64 = 0.50;
 pub const SURVIVAL_ROLL_BONUS_PER_POINT: f64 = 0.01;
 /// Largest event roll bonus granted by Survival.
 pub const SURVIVAL_ROLL_BONUS_MAX: f64 = 0.20;
-/// Stake that reaches the full wager-skin hit bonus.
-pub const WAGER_SKIN_BONUS_DENOMINATOR: i64 = 500;
-/// Largest silent hit-chance bonus granted for a wager.
-pub const WAGER_SKIN_BONUS_MAX: f64 = 0.03;
 
 /// Identifies one of the four miner stats at an input boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,6 +171,11 @@ pub fn survival_roll_bonus(survival: i64) -> f64 {
 
     (survival as f64 * SURVIVAL_ROLL_BONUS_PER_POINT).min(SURVIVAL_ROLL_BONUS_MAX)
 }
+
+/// Stake that reaches the full wager-skin hit bonus.
+pub const WAGER_SKIN_BONUS_DENOMINATOR: i64 = 500;
+/// Largest silent hit-chance bonus granted for a wager.
+pub const WAGER_SKIN_BONUS_MAX: f64 = 0.03;
 
 /// Return the silent hit-chance bonus contributed by a wager.
 ///

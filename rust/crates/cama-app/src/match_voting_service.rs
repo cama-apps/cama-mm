@@ -17,6 +17,7 @@ use thiserror::Error;
 pub const MIN_NON_ADMIN_SUBMISSIONS: usize = 3;
 pub const MIN_ABORT_SUBMISSIONS: usize = 4;
 const MAX_CAS_ATTEMPTS: usize = 16;
+const ABORT: &str = "abort";
 
 pub trait MatchVotingPort {
     type Error;
@@ -101,73 +102,6 @@ impl<P: MatchVotingPort> MatchVotingService<P> {
         Self { port }
     }
 
-    #[must_use]
-    pub const fn port(&self) -> &P {
-        &self.port
-    }
-
-    pub fn get_vote_counts(&self, key: PendingVoteKey) -> Result<MatchVoteCounts, P::Error> {
-        Ok(self
-            .port
-            .snapshot(key)?
-            .as_ref()
-            .map_or_else(MatchVoteCounts::default, vote_counts))
-    }
-
-    pub fn get_non_admin_submission_count(&self, key: PendingVoteKey) -> Result<usize, P::Error> {
-        Ok(self
-            .port
-            .snapshot(key)?
-            .as_ref()
-            .map_or(0, non_admin_record_count))
-    }
-
-    pub fn get_abort_submission_count(&self, key: PendingVoteKey) -> Result<usize, P::Error> {
-        Ok(self
-            .port
-            .snapshot(key)?
-            .as_ref()
-            .map_or(0, non_admin_abort_count))
-    }
-
-    pub fn has_admin_submission(&self, key: PendingVoteKey) -> Result<bool, P::Error> {
-        Ok(self
-            .port
-            .snapshot(key)?
-            .as_ref()
-            .is_some_and(has_admin_record_submission))
-    }
-
-    pub fn has_admin_abort_submission(&self, key: PendingVoteKey) -> Result<bool, P::Error> {
-        Ok(self
-            .port
-            .snapshot(key)?
-            .as_ref()
-            .is_some_and(has_admin_abort))
-    }
-
-    pub fn get_pending_record_result(
-        &self,
-        key: PendingVoteKey,
-    ) -> Result<Option<TeamSide>, P::Error> {
-        Ok(self
-            .port
-            .snapshot(key)?
-            .as_ref()
-            .and_then(pending_record_result))
-    }
-
-    pub fn can_record_match(&self, key: PendingVoteKey) -> Result<bool, P::Error> {
-        self.get_pending_record_result(key)
-            .map(|result| result.is_some())
-    }
-
-    pub fn can_abort_match(&self, key: PendingVoteKey) -> Result<bool, P::Error> {
-        Ok(self.port.snapshot(key)?.as_ref().is_some_and(|snapshot| {
-            has_admin_abort(snapshot) || non_admin_abort_count(snapshot) >= MIN_ABORT_SUBMISSIONS
-        }))
-    }
-
     pub fn add_record_submission(
         &self,
         key: PendingVoteKey,
@@ -178,55 +112,15 @@ impl<P: MatchVotingPort> MatchVotingService<P> {
         let side = TeamSide::parse(result).ok_or(MatchVotingServiceError::Policy(
             MatchVotingPolicyError::InvalidResult,
         ))?;
-        let mut snapshot = self
-            .port
-            .snapshot(key)
-            .map_err(MatchVotingServiceError::Port)?
-            .ok_or(MatchVotingServiceError::Policy(
-                MatchVotingPolicyError::NoRecentShuffle,
-            ))?;
-        for _ in 0..MAX_CAS_ATTEMPTS {
-            if !is_admin && !record_voter_eligible(&snapshot, user_id) {
-                return Err(MatchVotingServiceError::Policy(
-                    MatchVotingPolicyError::RecordVoterNotEligible,
-                ));
-            }
-            if let Some(existing) = submission_for(&snapshot, user_id) {
-                if existing.result.as_deref() != Some(side.name()) {
-                    return Err(MatchVotingServiceError::Policy(
-                        MatchVotingPolicyError::AlreadySubmitted,
-                    ));
-                }
-                if existing.is_admin == is_admin {
-                    return Ok(record_summary(&snapshot));
-                }
-            }
-            match self
-                .port
-                .compare_and_set_submission(VoteSubmissionCas {
-                    guild_id: key.guild_id,
-                    pending_match_id: snapshot.pending_match_id,
-                    expected_payload: &snapshot.payload,
-                    user_id,
-                    result: side.name(),
-                    is_admin,
-                })
-                .map_err(MatchVotingServiceError::Port)?
-            {
-                VoteSubmissionCasOutcome::Applied(applied) => {
-                    return Ok(record_summary(&applied));
-                }
-                VoteSubmissionCasOutcome::Conflict(persisted) => snapshot = persisted,
-                VoteSubmissionCasOutcome::MissingMatch => {
-                    return Err(MatchVotingServiceError::Policy(
-                        MatchVotingPolicyError::NoRecentShuffle,
-                    ));
-                }
-            }
-        }
-        Err(MatchVotingServiceError::Policy(
-            MatchVotingPolicyError::ConcurrencyExhausted,
-        ))
+        self.submit(
+            key,
+            user_id,
+            side.name(),
+            is_admin,
+            record_voter_eligible,
+            MatchVotingPolicyError::RecordVoterNotEligible,
+        )
+        .map(|snapshot| record_summary(&snapshot))
     }
 
     pub fn add_abort_submission(
@@ -235,6 +129,28 @@ impl<P: MatchVotingPort> MatchVotingService<P> {
         user_id: i64,
         is_admin: bool,
     ) -> Result<AbortSubmissionResult, MatchVotingServiceError<P::Error>> {
+        self.submit(
+            key,
+            user_id,
+            ABORT,
+            is_admin,
+            abort_voter_eligible,
+            MatchVotingPolicyError::AbortVoterNotEligible,
+        )
+        .map(|snapshot| abort_summary(&snapshot))
+    }
+
+    /// Store one vote and return the match as it stands afterwards. Repeating
+    /// a vote changes nothing unless the voter's admin status differs.
+    fn submit(
+        &self,
+        key: PendingVoteKey,
+        user_id: i64,
+        result: &str,
+        is_admin: bool,
+        eligible: fn(&PendingVoteSnapshot, i64) -> bool,
+        not_eligible: MatchVotingPolicyError,
+    ) -> Result<PendingVoteSnapshot, MatchVotingServiceError<P::Error>> {
         let mut snapshot = self
             .port
             .snapshot(key)
@@ -243,19 +159,17 @@ impl<P: MatchVotingPort> MatchVotingService<P> {
                 MatchVotingPolicyError::NoRecentShuffle,
             ))?;
         for _ in 0..MAX_CAS_ATTEMPTS {
-            if !is_admin && !abort_voter_eligible(&snapshot, user_id) {
-                return Err(MatchVotingServiceError::Policy(
-                    MatchVotingPolicyError::AbortVoterNotEligible,
-                ));
+            if !is_admin && !eligible(&snapshot, user_id) {
+                return Err(MatchVotingServiceError::Policy(not_eligible));
             }
             if let Some(existing) = submission_for(&snapshot, user_id) {
-                if existing.result.as_deref() != Some("abort") {
+                if existing.result.as_deref() != Some(result) {
                     return Err(MatchVotingServiceError::Policy(
                         MatchVotingPolicyError::AlreadySubmitted,
                     ));
                 }
                 if existing.is_admin == is_admin {
-                    return Ok(abort_summary(&snapshot));
+                    return Ok(snapshot);
                 }
             }
             match self
@@ -265,14 +179,12 @@ impl<P: MatchVotingPort> MatchVotingService<P> {
                     pending_match_id: snapshot.pending_match_id,
                     expected_payload: &snapshot.payload,
                     user_id,
-                    result: "abort",
+                    result,
                     is_admin,
                 })
                 .map_err(MatchVotingServiceError::Port)?
             {
-                VoteSubmissionCasOutcome::Applied(applied) => {
-                    return Ok(abort_summary(&applied));
-                }
+                VoteSubmissionCasOutcome::Applied(applied) => return Ok(applied),
                 VoteSubmissionCasOutcome::Conflict(persisted) => snapshot = persisted,
                 VoteSubmissionCasOutcome::MissingMatch => {
                     return Err(MatchVotingServiceError::Policy(
@@ -357,7 +269,7 @@ fn non_admin_abort_count(snapshot: &PendingVoteSnapshot) -> usize {
         .iter()
         .filter(|submission| {
             !submission.is_admin
-                && submission.result.as_deref() == Some("abort")
+                && submission.result.as_deref() == Some(ABORT)
                 && submission
                     .user_id
                     .is_some_and(|user_id| lobby_members.contains(&user_id))
@@ -365,22 +277,11 @@ fn non_admin_abort_count(snapshot: &PendingVoteSnapshot) -> usize {
         .count()
 }
 
-fn has_admin_record_submission(snapshot: &PendingVoteSnapshot) -> bool {
-    snapshot.submissions.iter().any(|submission| {
-        submission.is_admin
-            && submission
-                .result
-                .as_deref()
-                .and_then(TeamSide::parse)
-                .is_some()
-    })
-}
-
 fn has_admin_abort(snapshot: &PendingVoteSnapshot) -> bool {
     snapshot
         .submissions
         .iter()
-        .any(|submission| submission.is_admin && submission.result.as_deref() == Some("abort"))
+        .any(|submission| submission.is_admin && submission.result.as_deref() == Some(ABORT))
 }
 
 fn submission_for(

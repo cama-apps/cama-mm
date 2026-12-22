@@ -6,7 +6,6 @@
 //! modifier -> splash -> actor -> chain -> quest ordering, and returns the
 //! entire typed result needed to render or recover the interaction.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cama_db::dig_event_runtime::{
@@ -29,27 +28,26 @@ use cama_domain::dig_cave_in::{CAVE_IN_BLOCK_LOSS_RANGES, cave_in_band};
 use cama_domain::dig_economy::scale_positive_dig_jc;
 use cama_domain::dig_splash::{HOSTILE_LOSS_MIN_BALANCE, strengthen_dig_event_penalty};
 use cama_domain::economy_scaling::{scale_deflationary_minigame_jc_delta, scale_minigame_jc_delta};
-use cama_domain::mana::{ManaEffects, mana_day_label_at};
+use cama_domain::mana::mana_day_label_at;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::dig_loot::{
     CANONICAL_EVENT_CHAIN_CHANCE, CanonicalEventPolicy, CanonicalEventPresentation,
-    CanonicalEventResolution, CanonicalEventResolutionRequest, CanonicalEventRollContext,
-    CanonicalEventRolls, CanonicalQuestFinale, CanonicalQuestFinaleOutcome, CanonicalQuestProgress,
-    CanonicalReward, CanonicalSplash, EventComplexity, LootEntropy, SeededLootEntropy,
-    advance_canonical_quest_on_desperate_success, artifact_catalog, canonical_chain_event,
-    canonical_eligible_quest_event_ids, canonical_event, canonical_event_needs_cruel_echo_roll,
-    canonical_event_presentation, canonical_quest_for_event, resolve_canonical_event_with_policy,
+    CanonicalEventResolution, CanonicalEventResolutionRequest, CanonicalEventRolls,
+    CanonicalQuestFinale, CanonicalQuestFinaleOutcome, CanonicalQuestProgress, CanonicalReward,
+    CanonicalSplash, EventComplexity, LootEntropy, SeededLootEntropy, artifact_catalog,
+    canonical_chain_event, canonical_event, canonical_event_needs_cruel_echo_roll,
+    canonical_event_presentation, resolve_canonical_event_with_policy,
     resolve_canonical_event_with_policy_and_rewards, resolve_canonical_quest_finale,
-    roll_canonical_event, scale_canonical_splash_payout, select_canonical_reward,
+    scale_canonical_splash_payout, select_canonical_reward,
 };
+use crate::dig_quest_policy::{advance_on_desperate_success, quest_for_event};
 use crate::dig_runtime::{DigRuntimeConfig, DigRuntimeEventRequest};
 use crate::dig_service::{defeated_boundaries_from_json, next_undefeated_boss};
 use crate::dig_tunnels::ascension_effects;
 use crate::economy_event_sqlite::SqliteEconomyEventService;
-use crate::mana_effects_service::color_for_land;
 
 const EVENT_INVENTORY_CAPACITY: usize = 8;
 pub const DIG_EVENT_VIEW_TIMEOUT_SECONDS: i64 = 60;
@@ -74,19 +72,6 @@ pub struct DigEventGuildModifierOutcome {
     pub payload: Value,
     pub expires_at: i64,
     pub applied_now: bool,
-}
-
-/// All request-local inputs for one canonical event roll.  Keeping the
-/// policy inputs typed prevents the live Dig callsite from silently dropping
-/// post-boss depth, Void Bait, or ascension rarity modifiers.
-pub struct CanonicalEventRollInput<'a> {
-    pub snapshot: &'a DigEventActorSnapshot,
-    pub quest_snapshot: &'a DigEventQuestSnapshot,
-    pub include_quest_events: bool,
-    pub in_boss: bool,
-    pub void_bait_active: bool,
-    pub rare_event_multiplier: f64,
-    pub legendary_event_multiplier: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -168,10 +153,6 @@ pub enum DigEventRuntimeError {
     EventRepository(#[from] DigEventRuntimeRepositoryError),
     #[error("Dig event splash failed: {0}")]
     Splash(String),
-    #[error("Dig event economy policy failed: {0}")]
-    Economy(String),
-    #[error("Dig event quest finale failed: {0}")]
-    Finale(String),
 }
 
 #[derive(Clone, Debug)]
@@ -368,97 +349,6 @@ impl DigEventRuntimeService {
         }
     }
 
-    #[must_use]
-    pub const fn config(&self) -> &DigRuntimeConfig {
-        &self.config
-    }
-
-    /// Roll an event from one already-loaded actor/tunnel snapshot.
-    ///
-    /// This is the application seam used by callers that have a tunnel in
-    /// scope already (for example, `/dig` preconditions). It deliberately
-    /// accepts the snapshot instead of fetching it again, and resolves quest
-    /// eligibility from the separately loaded quest snapshot. Thus a picker
-    /// can pass the tunnel through to the quest filter without a second DB
-    /// read, matching Python's `roll_event(..., tunnel=...)` contract.
-    pub fn roll_event_for_snapshot(
-        &self,
-        snapshot: &DigEventActorSnapshot,
-        quest_snapshot: &DigEventQuestSnapshot,
-        include_quest_events: bool,
-        in_boss: bool,
-        entropy: &mut impl LootEntropy,
-    ) -> Option<CanonicalEventPresentation> {
-        let void_bait_active = snapshot
-            .temp_buff_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|value| {
-                value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(|id| id == "void_bait")
-            })
-            .unwrap_or(false);
-        self.roll_event_for_snapshot_with_modifiers(
-            CanonicalEventRollInput {
-                snapshot,
-                quest_snapshot,
-                include_quest_events,
-                in_boss,
-                void_bait_active,
-                rare_event_multiplier: 0.0,
-                legendary_event_multiplier: 0.0,
-            },
-            entropy,
-        )
-    }
-
-    /// Roll the canonical catalog against the post-gate runtime context.
-    /// Unlike the compatibility wrapper above, this accepts the live
-    /// `void_bait_digs` charge and ascension rarity multipliers explicitly;
-    /// the tunnel snapshot remains the source for all other quest/predicate
-    /// context.
-    pub fn roll_event_for_snapshot_with_modifiers(
-        &self,
-        input: CanonicalEventRollInput<'_>,
-        entropy: &mut impl LootEntropy,
-    ) -> Option<CanonicalEventPresentation> {
-        let predicates = if input.quest_snapshot.recent_bet {
-            BTreeSet::from(["bet_within_7d".to_owned()])
-        } else {
-            BTreeSet::new()
-        };
-        let eligible_quest_ids = canonical_eligible_quest_event_ids(
-            input.snapshot.depth,
-            input.snapshot.prestige_level,
-            input.quest_snapshot.active_quest_id.as_deref(),
-            input.quest_snapshot.active_quest_step,
-            &input.quest_snapshot.completed_quest_ids,
-            &predicates,
-        );
-        let context = CanonicalEventRollContext {
-            depth: input.snapshot.depth,
-            luminosity: input.snapshot.luminosity,
-            prestige_level: input.snapshot.prestige_level,
-            eligible_quest_ids: &eligible_quest_ids,
-            include_quest_events: input.include_quest_events,
-            in_boss: input.in_boss,
-            void_bait_active: input.void_bait_active,
-            rare_event_multiplier: input.rare_event_multiplier,
-            legendary_event_multiplier: input.legendary_event_multiplier,
-        };
-        roll_canonical_event(context, entropy)
-            .and_then(|event| canonical_event_presentation(&event.id).ok())
-    }
-
-    pub fn presentation(
-        &self,
-        event_id: &str,
-    ) -> Result<CanonicalEventPresentation, DigEventRuntimeError> {
-        canonical_event_presentation(event_id).map_err(DigEventRuntimeError::Policy)
-    }
-
     /// Load the exact live prompt policy for a committed Dig action. The
     /// action lookup enforces actor/guild ownership, while the actor snapshot
     /// supplies the luminosity and perk state used by Python's view builder.
@@ -493,45 +383,8 @@ impl DigEventRuntimeService {
         .map(Some)
     }
 
-    /// Resolve a Discord event component without trusting an event id carried
-    /// by the client. `dig_action_id` is also the stable idempotency key, so
-    /// retries and double clicks return the original settlement receipt.
-    pub fn resolve_action_event(
-        &self,
-        request: DigEventActionRequest<'_>,
-    ) -> Result<DigEventRuntimeOutcome, DigEventRuntimeError> {
-        let repository = DigEventRuntimeRepository::new(&self.path);
-        let Some(pending) = repository.pending_event(
-            request.dig_action_id,
-            request.discord_id,
-            Some(request.guild_id),
-        )?
-        else {
-            return Ok(DigEventRuntimeOutcome::blocked(
-                "This Dig event expired or belongs to another player.",
-            ));
-        };
-        if event_view_expired(pending.created_at, request.now) {
-            return Ok(DigEventRuntimeOutcome::blocked(
-                "This Dig event expired or belongs to another player.",
-            ));
-        }
-        let event_key = format!("dig-action:{}", pending.action_id);
-        self.resolve_event(DigRuntimeEventRequest {
-            discord_id: request.discord_id,
-            guild_id: request.guild_id,
-            event_id: &pending.event_id,
-            choice: request.choice,
-            event_key: &event_key,
-            now: request.now,
-            chained: pending.chained,
-        })
-    }
-
-    /// Resolve an event and atomically seed its immutable public-result
-    /// outbox. The event settlement itself receives the delivery draft when a
-    /// caller supplies this context; the separate persistence helper remains
-    /// useful for upgrading already-settled pre-outbox actions.
+    /// Resolve the event a Dig action offered, for the player it was offered
+    /// to and while its prompt lasts.
     pub fn resolve_action_event_with_delivery(
         &self,
         request: DigEventActionRequest<'_>,
@@ -796,36 +649,17 @@ impl DigEventRuntimeService {
         )
     }
 
-    pub fn resolve_event(
-        &self,
-        request: DigRuntimeEventRequest<'_>,
-    ) -> Result<DigEventRuntimeOutcome, DigEventRuntimeError> {
-        self.resolve_event_inner(request, None)
-    }
-
-    /// Resolve one event while atomically seeding the immutable public-result
-    /// delivery projection. The normal `resolve_event` API remains transport
-    /// independent; provider code should use this variant when the result is
-    /// going to Discord.
+    /// Resolve one event. Its public result is stored in the same transaction,
+    /// so a restart can still deliver it.
     pub fn resolve_event_with_delivery(
         &self,
         request: DigRuntimeEventRequest<'_>,
         context: DigEventDeliveryContext,
     ) -> Result<DigEventRuntimeOutcome, DigEventRuntimeError> {
-        self.resolve_event_inner(request, Some(context))
-    }
-
-    fn resolve_event_inner(
-        &self,
-        request: DigRuntimeEventRequest<'_>,
-        delivery_context: Option<DigEventDeliveryContext>,
-    ) -> Result<DigEventRuntimeOutcome, DigEventRuntimeError> {
         let Some(authored) = canonical_event(request.event_id) else {
             return Ok(DigEventRuntimeOutcome::blocked("Unknown event."));
         };
-        if delivery_context.as_ref().is_some_and(|context| {
-            context.discord_id != request.discord_id || context.guild_id != request.guild_id
-        }) {
+        if context.discord_id != request.discord_id || context.guild_id != request.guild_id {
             return Err(DigEventRuntimeRepositoryError::IdempotencyConflict.into());
         }
         if request.event_key.trim().is_empty() {
@@ -946,7 +780,7 @@ impl DigEventRuntimeService {
             chain_event_id,
             now: request.now,
             chained: request.chained,
-            delivery: delivery_context,
+            delivery: Some(context.clone()),
         };
         // Even a harmless answer competes with answers that affect other wallets.
         let (selected, effect_plan) =
@@ -959,9 +793,8 @@ impl DigEventRuntimeService {
                     json!(proposed),
                 )?;
                 if let Some(stored) = stored {
-                    let mut selected: EventEffectPlan = serde_json::from_value(stored.clone())
+                    let selected: EventEffectPlan = serde_json::from_value(stored.clone())
                         .map_err(DigEventRuntimeRepositoryError::Json)?;
-                    selected.delivery = selected.delivery.or(proposed.delivery);
                     (selected, Some(stored))
                 } else if let Some(delivery) = repository.event_delivery_by_key(
                     key,
@@ -992,8 +825,9 @@ impl DigEventRuntimeService {
             chain_event_id,
             now,
             chained,
-            delivery: delivery_context,
+            delivery,
         } = selected;
+        let context = delivery.unwrap_or(context);
         let request = DigRuntimeEventRequest {
             now,
             chained,
@@ -1098,41 +932,24 @@ impl DigEventRuntimeService {
             detail["effect_plan"] = plan.clone();
         }
         let delivery_source_key = format!("dig-event:{}", request.event_key);
-        let delivery_outcome_json = delivery_context
-            .as_ref()
-            .map(|_| {
-                serde_json::to_string(&DigEventRuntimeOutcome {
-                    success: true,
-                    error: None,
-                    resolution: Some(resolution.clone()),
-                    depth_before: expected.depth,
-                    depth_after,
-                    balance_after: expected.balance.saturating_add(resolution.jc),
-                    action_id: None,
-                    reward_row_id: None,
-                    applied_now: true,
-                    splash: splash_execution.outcome.clone(),
-                    guild_modifier: guild_modifier.clone(),
-                    chain_event: chain_event.clone(),
-                    chain_prompt: chain_prompt.clone(),
-                    quest_finale: None,
-                    retryable: false,
-                })
-            })
-            .transpose()
-            .map_err(|error| DigEventRuntimeError::Policy(error.to_string()))?;
-        let delivery_draft = delivery_context
-            .as_ref()
-            .zip(delivery_outcome_json.as_ref())
-            .map(|(context, outcome_json)| DigEventDeliveryDraft {
-                source_key: &delivery_source_key,
-                discord_id: context.discord_id,
-                guild_id: context.guild_id,
-                interaction_id: context.interaction_id,
-                channel_id: context.channel_id,
-                committed_at: request.now,
-                outcome_json,
-            });
+        let delivery_outcome_json = serde_json::to_string(&DigEventRuntimeOutcome {
+            success: true,
+            error: None,
+            resolution: Some(resolution.clone()),
+            depth_before: expected.depth,
+            depth_after,
+            balance_after: expected.balance.saturating_add(resolution.jc),
+            action_id: None,
+            reward_row_id: None,
+            applied_now: true,
+            splash: splash_execution.outcome.clone(),
+            guild_modifier: guild_modifier.clone(),
+            chain_event: chain_event.clone(),
+            chain_prompt: chain_prompt.clone(),
+            quest_finale: None,
+            retryable: false,
+        })
+        .map_err(|error| DigEventRuntimeError::Policy(error.to_string()))?;
         let settlement = repository.settle_actor_atomic_for_event(AtomicDigEventSettlement {
             expected: &expected,
             event_key: request.event_key,
@@ -1158,12 +975,20 @@ impl DigEventRuntimeService {
             inventory_capacity: EVENT_INVENTORY_CAPACITY,
             detail_json: &detail.to_string(),
             created_at: request.now,
-            delivery: delivery_draft,
+            delivery: Some(DigEventDeliveryDraft {
+                source_key: &delivery_source_key,
+                discord_id: context.discord_id,
+                guild_id: context.guild_id,
+                interaction_id: context.interaction_id,
+                channel_id: context.channel_id,
+                committed_at: request.now,
+                outcome_json: &delivery_outcome_json,
+            }),
         })?;
         let receipt = match settlement {
             DigEventSettlementOutcome::Applied(receipt) => receipt,
             DigEventSettlementOutcome::Conflict => {
-                if effect_plan.is_some() && delivery_context.is_some() {
+                if effect_plan.is_some() {
                     return Ok(DigEventRuntimeOutcome::blocked(
                         "Your choice is saved. Use /dig go to finish resolving it.",
                     ));
@@ -1210,7 +1035,7 @@ impl DigEventRuntimeService {
             &mut quest_entropy,
         );
 
-        let followup_complete = quest_followup.is_ok();
+        let quest_followup_complete = quest_followup.is_ok();
         let outcome = DigEventRuntimeOutcome {
             success: true,
             error: None,
@@ -1228,14 +1053,11 @@ impl DigEventRuntimeService {
             quest_finale: quest_followup.unwrap_or(None),
             retryable: false,
         };
-        if let Some(context) = delivery_context.as_ref()
-            && outcome.action_id.is_some()
-            && followup_complete
-        {
+        if quest_followup_complete {
             let outcome_json = serde_json::to_string(&outcome)
                 .map_err(|error| DigEventRuntimeError::Policy(error.to_string()))?;
             let completed = repository.update_event_delivery_outcome(
-                outcome.action_id.expect("checked above"),
+                receipt.action_id,
                 context.discord_id,
                 context.guild_id,
                 &delivery_source_key,
@@ -1363,9 +1185,7 @@ impl DigEventRuntimeService {
         if amount <= 0 {
             return Ok(SplashExecution::empty(splash, &resolution.event_name));
         }
-        let mana_date = mana_day_label_at(request.now).ok_or_else(|| {
-            DigEventRuntimeError::Splash("timestamp is outside the supported range".to_owned())
-        })?;
+        let mana_date = mana_day_label_at(request.now);
         let destination = if splash.mode == "steal" {
             HostileDestination::Player
         } else {
@@ -1448,7 +1268,7 @@ impl DigEventRuntimeService {
         &self,
         request: DigRuntimeEventRequest<'_>,
         repository: &DigEventRuntimeRepository,
-        quest_snapshot: &cama_db::dig_event_runtime::DigEventQuestSnapshot,
+        quest_snapshot: &DigEventQuestSnapshot,
         resolution: &CanonicalEventResolution,
         depth_after: i64,
         prestige_level: i64,
@@ -1461,15 +1281,11 @@ impl DigEventRuntimeService {
         {
             return Ok(None);
         }
-        let mut predicates = BTreeSet::new();
-        if quest_snapshot.recent_bet {
-            predicates.insert("bet_within_7d".to_owned());
-        }
         // Completion intentionally commits before its finale. A duplicate
         // actor delivery resumes that idempotent follow-up after a process
         // stop in the visible completion/reward window.
         if !actor_applied_now
-            && let Some((quest, event_step)) = canonical_quest_for_event(request.event_id)
+            && let Some((quest, event_step)) = quest_for_event(request.event_id)
             && event_step == quest.step_event_ids.len() as i64
             && quest_snapshot.completed_quest_ids.contains(&quest.quest_id)
         {
@@ -1481,14 +1297,11 @@ impl DigEventRuntimeService {
                 entropy,
             );
         }
-        let progress = advance_canonical_quest_on_desperate_success(
+        let progress = advance_on_desperate_success(
             request.event_id,
-            quest_snapshot.active_quest_id.as_deref(),
-            quest_snapshot.active_quest_step,
-            &quest_snapshot.completed_quest_ids,
+            quest_snapshot,
             depth_after,
             prestige_level,
-            &predicates,
         );
         match progress {
             CanonicalQuestProgress::Noop => Ok(None),
@@ -1514,7 +1327,7 @@ impl DigEventRuntimeService {
                 Ok(None)
             }
             CanonicalQuestProgress::Completed { quest_id, finale } => {
-                let completion = repository.apply_quest_mutation(
+                repository.apply_quest_mutation(
                     DigEventActorKey {
                         discord_id: request.discord_id,
                         guild_id: Some(request.guild_id),
@@ -1524,11 +1337,6 @@ impl DigEventRuntimeService {
                     },
                     request.now,
                 )?;
-                if !completion.applied_now {
-                    return self.resolve_and_dispatch_quest_finale(
-                        request, repository, &quest_id, &finale, entropy,
-                    );
-                }
                 self.resolve_and_dispatch_quest_finale(
                     request, repository, &quest_id, &finale, entropy,
                 )
@@ -1685,15 +1493,8 @@ impl DigEventRuntimeService {
         if amount <= 0 {
             return amount;
         }
-        let Some(today) = mana_day_label_at(request.now) else {
-            return amount;
-        };
         let effects = ManaRepository::new(&self.path)
-            .get_mana(request.discord_id, Some(request.guild_id))
-            .ok()
-            .flatten()
-            .filter(|mana| mana.assigned_date == today && !mana.consumed_today)
-            .map(|mana| mana_effects_for_land(&mana.current_land))
+            .active_effects(request.discord_id, Some(request.guild_id), request.now)
             .unwrap_or_default();
         let mut modified = amount;
         if effects.plains_tithe_rate > 0.0 {
@@ -2272,11 +2073,6 @@ fn event_view_expired(created_at: i64, now: i64) -> bool {
 
 fn next_boss_boundary(raw: &str) -> Option<i64> {
     next_undefeated_boss(&defeated_boundaries_from_json(raw))
-}
-
-fn mana_effects_for_land(land: &str) -> ManaEffects {
-    let color = color_for_land(land);
-    ManaEffects::for_color(color, color.map(|_| land))
 }
 
 #[cfg(test)]

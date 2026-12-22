@@ -200,6 +200,7 @@ impl LowPriorityRepository {
             .optional()?)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Assign or replace a player's current state in an immediate transaction.
     ///
     /// Validation happens before opening the database, matching Python's
@@ -226,6 +227,7 @@ impl LowPriorityRepository {
         state.ok_or(LowPriorityRepositoryError::MissingStateAfterWrite)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Clear an active assignment, retaining the row as audit-visible state.
     pub fn clear_low_priority(
         &self,

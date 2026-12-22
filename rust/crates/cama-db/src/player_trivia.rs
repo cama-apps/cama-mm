@@ -8,8 +8,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use cama_domain::clock::unix_now;
 use cama_domain::rating::cap_glicko_rd;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
@@ -24,7 +24,6 @@ use cama_db_core::profit_deductions::{
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayerTriviaPlayer {
     pub discord_id: i64,
-    pub username: String,
     pub wins: i64,
     pub losses: i64,
     pub balance: i64,
@@ -69,12 +68,9 @@ pub struct ParticipantRow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RatingRow {
-    pub history_id: i64,
     pub discord_id: i64,
-    pub match_id: i64,
     pub rating: Option<f64>,
     pub rating_before: Option<f64>,
-    pub match_time: i64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -85,18 +81,12 @@ pub struct PairingRow {
     pub wins_together: i64,
     pub games_against: i64,
     pub player1_wins_against: i64,
-    pub last_match_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DoubleSpinRow {
-    pub spin_id: i64,
     pub discord_id: i64,
-    pub cost: i64,
-    pub balance_before: i64,
-    pub balance_after: i64,
     pub won: bool,
-    pub spin_time: i64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -129,7 +119,6 @@ pub struct BankruptcyRow {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DisbursementVoteRow {
-    pub proposal_id: i64,
     pub discord_id: i64,
     pub vote_method: String,
     pub proposal_outcome: String,
@@ -154,21 +143,14 @@ pub struct PredictionPositionRow {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PredictionTradeRow {
-    pub trade_id: i64,
     pub prediction_id: i64,
     pub discord_id: i64,
-    pub action: String,
     pub contracts: i64,
-    pub jopacoins: i64,
-    pub trade_time: i64,
     pub status: String,
-    pub outcome: String,
-    pub resolved_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SettledBetRow {
-    pub bet_id: i64,
     pub discord_id: i64,
     pub match_id: i64,
     pub team_bet_on: String,
@@ -200,51 +182,34 @@ pub struct MafiaPlayerRow {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DigArtifactRow {
-    pub row_id: i64,
     pub discord_id: i64,
-    pub artifact_id: String,
-    pub found_at: i64,
     pub is_relic: bool,
-    pub equipped: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DigAchievementRow {
     pub discord_id: i64,
-    pub achievement_id: String,
-    pub unlocked_at: i64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DigActionRow {
-    pub row_id: i64,
     pub actor_id: i64,
-    pub target_id: Option<i64>,
     pub action_type: String,
     pub depth_before: Option<i64>,
     pub depth_after: Option<i64>,
-    pub jc_delta: i64,
-    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MafiaActionRow {
-    pub action_id: i64,
     pub game_id: i64,
     pub actor_id: i64,
-    pub target_id: Option<i64>,
     pub action_type: String,
-    pub phase: String,
-    pub day_number: i64,
-    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecalibrationRow {
     pub discord_id: i64,
-    pub last_recalibration_at: Option<i64>,
     pub total_recalibrations: i64,
-    pub rating_at_recalibration: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -273,17 +238,6 @@ pub struct PlayerTriviaSnapshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlayerTriviaQuestionRecord {
-    pub question_key: String,
-    pub category: String,
-    pub question_text: String,
-    pub options: [String; 4],
-    pub correct_index: usize,
-    pub explanation: String,
-    pub spicy: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlayerTriviaQuestion {
     pub key: String,
     pub category: String,
@@ -292,6 +246,23 @@ pub struct PlayerTriviaQuestion {
     pub correct_index: usize,
     pub explanation: String,
     pub spicy: bool,
+}
+
+impl PlayerTriviaQuestion {
+    fn check_answers(&self) -> Result<(), PlayerTriviaRepositoryError> {
+        let distinct = self
+            .options
+            .iter()
+            .map(|option| option.to_lowercase())
+            .collect::<BTreeSet<_>>();
+        if distinct.len() != self.options.len() {
+            return Err(PlayerTriviaRepositoryError::InvalidOptions);
+        }
+        if self.correct_index >= self.options.len() {
+            return Err(PlayerTriviaRepositoryError::InvalidCorrectIndex);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -390,8 +361,6 @@ pub enum PlayerTriviaRepositoryError {
     InvalidFinishStatus(String),
     #[error("stored player-trivia option index is outside the supported range")]
     StoredIndexOverflow,
-    #[error("system clock is before the Unix epoch")]
-    Clock,
 }
 
 #[derive(Clone, Debug)]
@@ -550,16 +519,6 @@ impl PlayerTriviaRepository {
                 .map_err(|_| PlayerTriviaRepositoryError::InvalidOptions)?;
             let correct_index = usize::try_from(correct_index)
                 .map_err(|_| PlayerTriviaRepositoryError::StoredIndexOverflow)?;
-            let distinct = options
-                .iter()
-                .map(|option| option.to_lowercase())
-                .collect::<BTreeSet<_>>();
-            if distinct.len() != 4 {
-                return Err(PlayerTriviaRepositoryError::InvalidOptions);
-            }
-            if correct_index >= 4 {
-                return Err(PlayerTriviaRepositoryError::InvalidCorrectIndex);
-            }
             let question = PlayerTriviaQuestion {
                 key,
                 category,
@@ -569,6 +528,7 @@ impl PlayerTriviaRepository {
                 explanation,
                 spicy,
             };
+            question.check_answers()?;
             questions.push(StoredPlayerTriviaQuestion {
                 question_number: number,
                 question,
@@ -679,7 +639,7 @@ impl PlayerTriviaRepository {
         &self,
         discord_id: i64,
         guild_id: i64,
-        questions: &[PlayerTriviaQuestionRecord],
+        questions: &[PlayerTriviaQuestion],
         now: i64,
         cooldown_seconds: i64,
         bypass: bool,
@@ -691,23 +651,13 @@ impl PlayerTriviaRepository {
             return Err(PlayerTriviaRepositoryError::NegativeCooldown);
         }
         for question in questions {
-            if question.question_key.trim().is_empty()
+            if question.key.trim().is_empty()
                 || question.category.trim().is_empty()
-                || question.question_text.trim().is_empty()
+                || question.text.trim().is_empty()
             {
                 return Err(PlayerTriviaRepositoryError::InvalidQuestionShape);
             }
-            let distinct = question
-                .options
-                .iter()
-                .map(|value| value.to_lowercase())
-                .collect::<BTreeSet<_>>();
-            if distinct.len() != 4 {
-                return Err(PlayerTriviaRepositoryError::InvalidOptions);
-            }
-            if question.correct_index >= 4 {
-                return Err(PlayerTriviaRepositoryError::InvalidCorrectIndex);
-            }
+            question.check_answers()?;
         }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -743,10 +693,10 @@ impl PlayerTriviaRepository {
                 params![
                     session_id,
                     index as i64 + 1,
-                    question.question_key,
+                    question.key,
                     question.category,
                     question.spicy,
-                    question.question_text,
+                    question.text,
                     serde_json::to_string(&question.options)?,
                     question.correct_index as i64,
                     question.explanation
@@ -975,7 +925,7 @@ impl PlayerTriviaRepository {
         &self,
         session_id: i64,
     ) -> Result<bool, PlayerTriviaRepositoryError> {
-        self.cancel_session_if_unanswered_at(session_id, unix_timestamp()?)
+        self.cancel_session_if_unanswered_at(session_id, unix_now())
     }
 }
 
@@ -985,7 +935,7 @@ fn load_snapshot_from_connection(
 ) -> Result<PlayerTriviaSnapshot, PlayerTriviaRepositoryError> {
     let players = query_rows(
         connection,
-        "SELECT discord_id, discord_username, COALESCE(wins,0), COALESCE(losses,0),
+        "SELECT discord_id, COALESCE(wins,0), COALESCE(losses,0),
                 COALESCE(jopacoin_balance,0), lowest_balance_ever, glicko_rating, glicko_rd,
                 os_mu, os_sigma,
                 CASE
@@ -998,16 +948,15 @@ fn load_snapshot_from_connection(
         |row| {
             Ok(PlayerTriviaPlayer {
                 discord_id: row.get(0)?,
-                username: row.get(1)?,
-                wins: row.get(2)?,
-                losses: row.get(3)?,
-                balance: row.get(4)?,
-                lowest_balance_ever: row.get(5)?,
-                glicko_rating: row.get(6)?,
-                glicko_rd: row.get::<_, Option<f64>>(7)?.map(cap_glicko_rd),
-                openskill_mu: row.get(8)?,
-                openskill_sigma: row.get(9)?,
-                last_match_unix: row.get(10)?,
+                wins: row.get(1)?,
+                losses: row.get(2)?,
+                balance: row.get(3)?,
+                lowest_balance_ever: row.get(4)?,
+                glicko_rating: row.get(5)?,
+                glicko_rd: row.get::<_, Option<f64>>(6)?.map(cap_glicko_rd),
+                openskill_mu: row.get(7)?,
+                openskill_sigma: row.get(8)?,
+                last_match_unix: row.get(9)?,
             })
         },
     )?;
@@ -1043,23 +992,20 @@ fn load_snapshot_from_connection(
     )?;
     let ratings = query_rows(
         connection,
-        "SELECT rh.id, rh.discord_id, rh.match_id, rh.rating, rh.rating_before,
-                CASE
-                    WHEN typeof(m.match_date) IN ('integer','real') THEN CAST(m.match_date AS INTEGER)
-                    ELSE COALESCE(CAST(strftime('%s', m.match_date) AS INTEGER), 0)
-                END
+        "SELECT rh.discord_id, rh.rating, rh.rating_before
          FROM rating_history rh JOIN matches m
            ON m.guild_id=rh.guild_id AND m.match_id=rh.match_id
-         WHERE rh.guild_id=?1 ORDER BY 6, rh.match_id, rh.id",
+         WHERE rh.guild_id=?1
+         ORDER BY CASE
+                    WHEN typeof(m.match_date) IN ('integer','real') THEN CAST(m.match_date AS INTEGER)
+                    ELSE COALESCE(CAST(strftime('%s', m.match_date) AS INTEGER), 0)
+                END, rh.match_id, rh.id",
         guild_id,
         |row| {
             Ok(RatingRow {
-                history_id: row.get(0)?,
-                discord_id: row.get(1)?,
-                match_id: row.get(2)?,
-                rating: row.get(3)?,
-                rating_before: row.get(4)?,
-                match_time: row.get(5)?,
+                discord_id: row.get(0)?,
+                rating: row.get(1)?,
+                rating_before: row.get(2)?,
             })
         },
     )?;
@@ -1067,7 +1013,7 @@ fn load_snapshot_from_connection(
         connection,
         "SELECT player1_id, player2_id, COALESCE(games_together,0),
                 COALESCE(wins_together,0), COALESCE(games_against,0),
-                COALESCE(player1_wins_against,0), last_match_id
+                COALESCE(player1_wins_against,0)
          FROM player_pairings WHERE guild_id=?1 ORDER BY player1_id, player2_id",
         guild_id,
         |row| {
@@ -1078,7 +1024,6 @@ fn load_snapshot_from_connection(
                 wins_together: row.get(3)?,
                 games_against: row.get(4)?,
                 player1_wins_against: row.get(5)?,
-                last_match_id: row.get(6)?,
             })
         },
     )?;
@@ -1111,19 +1056,13 @@ fn load_snapshot_from_connection(
     )?;
     let double_spins = query_rows(
         connection,
-        "SELECT spin_id, discord_id, cost, balance_before, balance_after,
-                COALESCE(won,0), spin_time
-         FROM double_or_nothing_spins WHERE guild_id=?1 ORDER BY spin_time, spin_id",
+        "SELECT discord_id, COALESCE(won,0) FROM double_or_nothing_spins
+         WHERE guild_id=?1 ORDER BY spin_time, spin_id",
         guild_id,
         |row| {
             Ok(DoubleSpinRow {
-                spin_id: row.get(0)?,
-                discord_id: row.get(1)?,
-                cost: row.get(2)?,
-                balance_before: row.get(3)?,
-                balance_after: row.get(4)?,
-                won: row.get(5)?,
-                spin_time: row.get(6)?,
+                discord_id: row.get(0)?,
+                won: row.get(1)?,
             })
         },
     )?;
@@ -1179,17 +1118,16 @@ fn load_snapshot_from_connection(
     )?;
     let disbursement_votes = query_rows(
         connection,
-        "SELECT proposal_id, discord_id, COALESCE(vote_method,''),
+        "SELECT discord_id, COALESCE(vote_method,''),
                 COALESCE(proposal_outcome,''), finalized_at FROM disburse_vote_history
          WHERE guild_id=?1 ORDER BY voted_at, proposal_id, discord_id",
         guild_id,
         |row| {
             Ok(DisbursementVoteRow {
-                proposal_id: row.get(0)?,
-                discord_id: row.get(1)?,
-                vote_method: row.get(2)?,
-                proposal_outcome: row.get(3)?,
-                finalized_at: row.get(4)?,
+                discord_id: row.get(0)?,
+                vote_method: row.get(1)?,
+                proposal_outcome: row.get(2)?,
+                finalized_at: row.get(3)?,
             })
         },
     )?;
@@ -1223,30 +1161,22 @@ fn load_snapshot_from_connection(
     )?;
     let prediction_trades = query_rows(
         connection,
-        "SELECT pt.trade_id, pt.prediction_id, pt.discord_id, pt.action,
-                pt.contracts, pt.jopacoins, pt.trade_time, p.status,
-                COALESCE(p.outcome,''), p.resolved_at
+        "SELECT pt.prediction_id, pt.discord_id, pt.contracts, p.status
          FROM prediction_trades pt JOIN predictions p USING(prediction_id)
          WHERE p.guild_id=?1 ORDER BY pt.trade_time, pt.trade_id",
         guild_id,
         |row| {
             Ok(PredictionTradeRow {
-                trade_id: row.get(0)?,
-                prediction_id: row.get(1)?,
-                discord_id: row.get(2)?,
-                action: row.get(3)?,
-                contracts: row.get(4)?,
-                jopacoins: row.get(5)?,
-                trade_time: row.get(6)?,
-                status: row.get(7)?,
-                outcome: row.get(8)?,
-                resolved_at: row.get(9)?,
+                prediction_id: row.get(0)?,
+                discord_id: row.get(1)?,
+                contracts: row.get(2)?,
+                status: row.get(3)?,
             })
         },
     )?;
     let bets = query_rows(
         connection,
-        "SELECT b.bet_id, b.discord_id, b.match_id, b.team_bet_on, m.winning_team,
+        "SELECT b.discord_id, b.match_id, b.team_bet_on, m.winning_team,
                 b.amount, COALESCE(b.leverage,1), b.amount*COALESCE(b.leverage,1),
                 COALESCE(b.payout,0), COALESCE(bst.vanity_tax,0),
                 COALESCE(bst.low_priority_tax,0), COALESCE(bst.bankruptcy_penalty,0)
@@ -1257,67 +1187,54 @@ fn load_snapshot_from_connection(
         guild_id,
         |row| {
             Ok(SettledBetRow {
-                bet_id: row.get(0)?,
-                discord_id: row.get(1)?,
-                match_id: row.get(2)?,
-                team_bet_on: row.get(3)?,
-                winning_team: row.get(4)?,
-                amount: row.get(5)?,
-                leverage: row.get(6)?,
-                effective_bet: row.get(7)?,
-                payout: row.get(8)?,
-                settlement_vanity_tax: row.get(9)?,
-                settlement_low_priority_tax: row.get(10)?,
-                settlement_bankruptcy_penalty: row.get(11)?,
+                discord_id: row.get(0)?,
+                match_id: row.get(1)?,
+                team_bet_on: row.get(2)?,
+                winning_team: row.get(3)?,
+                amount: row.get(4)?,
+                leverage: row.get(5)?,
+                effective_bet: row.get(6)?,
+                payout: row.get(7)?,
+                settlement_vanity_tax: row.get(8)?,
+                settlement_low_priority_tax: row.get(9)?,
+                settlement_bankruptcy_penalty: row.get(10)?,
             })
         },
     )?;
     let dig_artifacts = query_rows(
         connection,
-        "SELECT id, discord_id, artifact_id, found_at, COALESCE(is_relic,0),
-                COALESCE(equipped,0) FROM dig_artifacts
+        "SELECT discord_id, COALESCE(is_relic,0) FROM dig_artifacts
          WHERE guild_id=?1 ORDER BY found_at,id",
         guild_id,
         |row| {
             Ok(DigArtifactRow {
-                row_id: row.get(0)?,
-                discord_id: row.get(1)?,
-                artifact_id: row.get(2)?,
-                found_at: row.get(3)?,
-                is_relic: row.get(4)?,
-                equipped: row.get(5)?,
+                discord_id: row.get(0)?,
+                is_relic: row.get(1)?,
             })
         },
     )?;
     let dig_achievements = query_rows(
         connection,
-        "SELECT discord_id, achievement_id, unlocked_at FROM dig_achievements
+        "SELECT discord_id FROM dig_achievements
          WHERE guild_id=?1 ORDER BY unlocked_at,discord_id,achievement_id",
         guild_id,
         |row| {
             Ok(DigAchievementRow {
                 discord_id: row.get(0)?,
-                achievement_id: row.get(1)?,
-                unlocked_at: row.get(2)?,
             })
         },
     )?;
     let dig_actions = query_rows(
         connection,
-        "SELECT id, actor_id, target_id, action_type, depth_before, depth_after,
-                COALESCE(jc_delta,0), created_at FROM dig_actions
+        "SELECT actor_id, action_type, depth_before, depth_after FROM dig_actions
          WHERE guild_id=?1 ORDER BY created_at,id",
         guild_id,
         |row| {
             Ok(DigActionRow {
-                row_id: row.get(0)?,
-                actor_id: row.get(1)?,
-                target_id: row.get(2)?,
-                action_type: row.get(3)?,
-                depth_before: row.get(4)?,
-                depth_after: row.get(5)?,
-                jc_delta: row.get(6)?,
-                created_at: row.get(7)?,
+                actor_id: row.get(0)?,
+                action_type: row.get(1)?,
+                depth_before: row.get(2)?,
+                depth_after: row.get(3)?,
             })
         },
     )?;
@@ -1352,8 +1269,7 @@ fn load_snapshot_from_connection(
     )?;
     let mafia_actions = query_rows(
         connection,
-        "SELECT ma.action_id, ma.game_id, ma.actor_id, ma.target_id,
-                ma.action_type, ma.phase, COALESCE(ma.day_number,0), ma.created_at
+        "SELECT ma.game_id, ma.actor_id, ma.action_type
          FROM mafia_actions ma JOIN mafia_games mg
            ON mg.guild_id=ma.guild_id AND mg.game_id=ma.game_id
          WHERE ma.guild_id=?1 AND mg.phase='RESOLVED'
@@ -1361,29 +1277,21 @@ fn load_snapshot_from_connection(
         guild_id,
         |row| {
             Ok(MafiaActionRow {
-                action_id: row.get(0)?,
-                game_id: row.get(1)?,
-                actor_id: row.get(2)?,
-                target_id: row.get(3)?,
-                action_type: row.get(4)?,
-                phase: row.get(5)?,
-                day_number: row.get(6)?,
-                created_at: row.get(7)?,
+                game_id: row.get(0)?,
+                actor_id: row.get(1)?,
+                action_type: row.get(2)?,
             })
         },
     )?;
     let recalibrations = query_rows(
         connection,
-        "SELECT discord_id, last_recalibration_at, COALESCE(total_recalibrations,0),
-                rating_at_recalibration FROM recalibration_state
+        "SELECT discord_id, COALESCE(total_recalibrations,0) FROM recalibration_state
          WHERE guild_id=?1 ORDER BY discord_id",
         guild_id,
         |row| {
             Ok(RecalibrationRow {
                 discord_id: row.get(0)?,
-                last_recalibration_at: row.get(1)?,
-                total_recalibrations: row.get(2)?,
-                rating_at_recalibration: row.get(3)?,
+                total_recalibrations: row.get(1)?,
             })
         },
     )?;
@@ -1445,13 +1353,6 @@ fn set_ledger_context(
 fn clear_ledger_context(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     transaction.execute("DELETE FROM economy_ledger_context", [])?;
     Ok(())
-}
-
-fn unix_timestamp() -> Result<i64, PlayerTriviaRepositoryError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .map_err(|_| PlayerTriviaRepositoryError::Clock)
 }
 
 #[cfg(test)]

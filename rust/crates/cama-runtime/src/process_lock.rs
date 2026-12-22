@@ -18,7 +18,6 @@ pub const DEFAULT_LOCK_FILE_NAME: &str = ".cama-runtime.lock";
 #[derive(Debug)]
 pub struct ProcessLock {
     file: File,
-    path: PathBuf,
 }
 
 impl ProcessLock {
@@ -59,12 +58,7 @@ impl ProcessLock {
                 }
             }
         })?;
-        Ok(Self { file, path })
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+        Ok(Self { file })
     }
 }
 

@@ -199,6 +199,19 @@ impl Fixture {
         GamblingStatsService::new(self.stats_repository())
     }
 
+    /// A settled spin that cost 50 coins on top of the amount at risk.
+    fn add_double_or_nothing(&self, discord_id: i64, at_risk: i64, after: i64, spin_time: i64) {
+        Connection::open(self.path())
+            .expect("open fixture")
+            .execute(
+                "INSERT INTO double_or_nothing_spins
+                     (guild_id, discord_id, cost, balance_before, balance_after, won, spin_time)
+                 VALUES (0, ?1, 50, ?2, ?3, ?4, ?5)",
+                params![discord_id, at_risk, after, after > 0, spin_time],
+            )
+            .expect("record double-or-nothing spin");
+    }
+
     fn add_player(&self, discord_id: i64, balance: i64, guild_id: i64) {
         Connection::open(self.path())
             .expect("open fixture")
@@ -288,13 +301,14 @@ impl Fixture {
             .expect("record participant");
         drop(connection);
         betting
-            .settle_pending_bets_atomic(
+            .settle_pending_bets_with_adjustments_atomic(
                 match_id,
                 Some(guild_id),
                 bet_time - 100,
                 Some(pending_id),
                 winner,
                 BettingMode::House,
+                &BetSettlementAdjustments::default(),
             )
             .expect("settle bet through production adapter");
         match_id
@@ -536,13 +550,14 @@ fn test_real_investment_bet_persists_attribution_and_uses_settled_pnl() {
         )
         .expect("record investment match");
     betting
-        .settle_pending_bets_atomic(
+        .settle_pending_bets_with_adjustments_atomic(
             match_id,
             Some(DEFAULT_GUILD),
             shuffle_timestamp,
             Some(pending_id),
             BettingTeam::Radiant,
             BettingMode::House,
+            &BetSettlementAdjustments::default(),
         )
         .expect("settle attributed investment");
 
@@ -1307,29 +1322,8 @@ fn test_cumulative_pnl_series() {
 fn test_cumulative_pnl_series_with_double_or_nothing() {
     let fixture = Fixture::new();
     fixture.add_player(1001, 1_000, DEFAULT_GUILD);
-    let repository = fixture.stats_repository();
-    repository
-        .log_double_or_nothing_atomic(DoubleOrNothingWrite {
-            discord_id: 1001,
-            guild_id: None,
-            cost: 50,
-            balance_before: 950,
-            balance_after: 1_900,
-            won: true,
-            spin_time: 1_000,
-        })
-        .expect("winning spin");
-    repository
-        .log_double_or_nothing_atomic(DoubleOrNothingWrite {
-            discord_id: 1001,
-            guild_id: None,
-            cost: 50,
-            balance_before: 1_850,
-            balance_after: 0,
-            won: false,
-            spin_time: 1_100,
-        })
-        .expect("losing spin");
+    fixture.add_double_or_nothing(1001, 950, 1_900, 1_000);
+    fixture.add_double_or_nothing(1001, 1_850, 0, 1_100);
     let series = fixture
         .service()
         .cumulative_pnl_series(1001, None)
@@ -1349,16 +1343,6 @@ fn test_cumulative_pnl_series_with_double_or_nothing() {
     assert_eq!(series[1].event.profit, -1_900);
     assert_eq!(series[1].event.amount, 1_900);
     assert_eq!(series[1].event.effective_bet, 1_850);
-    let cooldown = Connection::open(fixture.path())
-        .expect("open fixture")
-        .query_row(
-            "SELECT last_double_or_nothing FROM players
-             WHERE discord_id = 1001 AND guild_id = 0",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .expect("cooldown");
-    assert_eq!(cooldown, 1_100);
 }
 
 #[test]

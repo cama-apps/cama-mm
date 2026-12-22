@@ -456,15 +456,6 @@ impl DiscordTransport for RecordingTransport {
         Ok(())
     }
 
-    async fn add_thread_member(&self, thread_id: u64, member_id: u64) -> Result<(), String> {
-        let mut state = self.state.lock().expect("transport state");
-        if state.archived_threads.contains(&thread_id) {
-            return Err("cannot add a member to an archived thread".to_owned());
-        }
-        state.thread_members.push((thread_id, member_id));
-        Ok(())
-    }
-
     async fn pin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
         Ok(())
     }
@@ -865,7 +856,7 @@ fn registry_for(provider: &LobbyRegistrationProvider) -> Registry {
 fn lobby_option(kind: LobbyKind) -> InteractionOption {
     InteractionOption {
         name: "lobby".to_owned(),
-        value: InteractionValue::String(lobby_kind_value(kind).to_owned()),
+        value: InteractionValue::String(kind.as_str().to_owned()),
     }
 }
 
@@ -2089,7 +2080,7 @@ async fn test_creator_who_left_lobby_can_no_longer_kick() {
             .handler
             .state
             .service
-            .try_leave_lobby(
+            .leave_lobby(
                 AppUserId(7),
                 LobbyScope::new(AppGuildId(42), LobbyKind::Open),
             )
@@ -2145,8 +2136,8 @@ async fn test_creator_kick_audits_optional_reason_without_posting_it_publicly() 
     )
     .await;
 
-    let history = ModerationService::new(ModerationRepository::new(database.path()))
-        .history(Some(42), Some(20))
+    let history = ModerationRepository::new(database.path())
+        .history(Some(42), Some(20), 50, 0)
         .expect("moderation history");
     assert_eq!(history.len(), 1);
     assert_eq!(
@@ -2203,8 +2194,8 @@ async fn test_admin_kick_clears_both_lobbies_with_a_single_dm() {
                 .contains(&AppUserId(42))
         );
     }
-    let history = ModerationService::new(ModerationRepository::new(database.path()))
-        .history(Some(42), Some(42))
+    let history = ModerationRepository::new(database.path())
+        .history(Some(42), Some(42), 50, 0)
         .expect("moderation history");
     assert_eq!(history.len(), 2);
     assert_eq!(
@@ -2676,8 +2667,9 @@ async fn readycheck_sweep_waits_for_the_response_deadline() {
         .handler
         .state
         .readychecks
-        .readycheck_created_at(LobbyScope::new(AppGuildId(42), LobbyKind::Open))
-        .expect("posted ready check");
+        .readycheck_generation(LobbyScope::new(AppGuildId(42), LobbyKind::Open))
+        .expect("posted ready check")
+        .created_at;
 
     assert_eq!(
         provider
@@ -2803,9 +2795,10 @@ async fn halfway_readycheck_reminder_skips_confirmed_players_and_leavers() {
     assert!(state.readychecks.add_readycheck_reaction(
         scope,
         AppUserId(20),
-        Some(generation.message_id)
+        generation.message_id,
+        unix_time_now(),
     ));
-    assert!(state.service.leave_lobby(AppUserId(30), scope));
+    assert_eq!(state.service.leave_lobby(AppUserId(30), scope), Ok(true));
     let sent_before = transport.sent_messages().len();
 
     assert_eq!(
@@ -3049,7 +3042,8 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
         assert!(provider.handler.state.readychecks.add_readycheck_reaction(
             scope,
             AppUserId(player_id),
-            None
+            AppMessageId(5_000),
+            unix_time_now(),
         ));
     }
     let edits_before = transport.edit_count();
@@ -3075,6 +3069,43 @@ async fn fully_confirmed_readycheck_still_expires_at_the_deadline() {
         transport.edit_count(),
         edits_before + 1,
         "only the expired ready check is repainted when nobody is removed"
+    );
+}
+
+/// Message 5,000 is a ready check that player 10 started at `created_at`.
+fn seed_readycheck(
+    provider: &LobbyRegistrationProvider,
+    scope: LobbyScope,
+    channel_id: AppChannelId,
+    confirm_invoker: bool,
+    created_at: f64,
+) {
+    let readychecks = &provider.handler.state.readychecks;
+    let plan = readychecks
+        .prepare_command(
+            ReadycheckCommandRequest {
+                scope,
+                invoker_id: AppUserId(10),
+                confirm_invoker,
+                message_available: false,
+                minimum_players: 0,
+                now: created_at,
+            },
+            BTreeMap::new(),
+        )
+        .expect("start a ready check");
+    let ReadycheckPublication::Post { permit, .. } = plan.publication else {
+        panic!("expected a new ready check");
+    };
+    assert_eq!(
+        readychecks.commit_publication(
+            permit,
+            AppMessageId(5_000),
+            channel_id,
+            BTreeMap::new(),
+            created_at,
+        ),
+        CommitPublicationResult::Applied
     );
 }
 
@@ -3128,17 +3159,7 @@ async fn unconfirmed_readycheck_fixture(
         .message_ids
         .thread_id
         .expect("lobby thread");
-    restarted.handler.state.readychecks.set_readycheck_state(
-        scope,
-        cama_app::readycheck::ReadycheckStateInput {
-            message_id: AppMessageId(5_000),
-            channel_id: thread_id,
-            lobby_ids: BTreeSet::from([AppUserId(10), AppUserId(20), AppUserId(30)]),
-            player_data: BTreeMap::new(),
-            created_at: Some(overdue_check_at),
-            initial_reacted: BTreeSet::from([AppUserId(10)]),
-        },
-    );
+    seed_readycheck(&restarted, scope, thread_id, true, overdue_check_at);
     restarted
 }
 
@@ -4719,17 +4740,7 @@ async fn failed_readycheck_publication_releases_the_permit_for_the_next_attempt(
         );
     }
     // A generation stale enough to replace but recent enough to sweep.
-    provider.handler.state.readychecks.set_readycheck_state(
-        scope,
-        cama_app::readycheck::ReadycheckStateInput {
-            message_id: AppMessageId(5_000),
-            channel_id: AppChannelId(9),
-            lobby_ids: BTreeSet::from([AppUserId(10), AppUserId(20)]),
-            player_data: BTreeMap::new(),
-            created_at: Some(stale_check_at),
-            initial_reacted: BTreeSet::new(),
-        },
-    );
+    seed_readycheck(&provider, scope, AppChannelId(9), false, stale_check_at);
     transport.fail_edits();
 
     let first = dispatch_command_allowing_failure(
@@ -5815,7 +5826,7 @@ async fn recovery_upgrades_legacy_thread_preview_and_reuses_controls_after_resta
         .handler
         .state
         .service
-        .try_set_lobby_message_ids(lobby.scope, ids)
+        .set_lobby_message_ids(lobby.scope, ids)
         .unwrap();
     drop(provider);
     let provider = provider_for(&database, transport.clone());
@@ -5941,7 +5952,7 @@ async fn concurrent_refreshes_recover_a_thread_send_without_duplicate_controls()
         .handler
         .state
         .service
-        .try_set_lobby_message_ids(lobby.scope, ids)
+        .set_lobby_message_ids(lobby.scope, ids)
         .unwrap();
     let before = transport.sent_messages().len();
     let (first, second) = tokio::join!(

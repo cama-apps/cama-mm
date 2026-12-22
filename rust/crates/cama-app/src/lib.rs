@@ -7,13 +7,13 @@
 
 pub use cama_app_dig::{
     dig_assets, dig_bosses, dig_event_threats, dig_gear_runtime, dig_inventory, dig_loot,
-    dig_new_events, dig_quest_policy, dig_relic_rework, dig_routes, dig_service, dig_sweep_fixes,
-    dig_tunnel_naming, dig_tunnels, dig_view_supplements,
+    dig_quest_policy, dig_relic_rework, dig_routes, dig_service, dig_tunnel_naming, dig_tunnels,
+    dig_view_supplements,
 };
 pub use cama_app_gameplay::{
-    duel, mafia_service, mana_effects_service, mana_service, manashop_rework, pet, pet_assets,
-    pet_brawl, pet_commands, pet_eating, pet_evolution_app, pet_flavor, pet_keepsake_commands,
-    pet_sqlite, png_encoder, shop_commands,
+    duel, mafia_service, mana_service, manashop_rework, pet, pet_assets, pet_brawl, pet_commands,
+    pet_eating, pet_evolution_app, pet_flavor, pet_keepsake_commands, pet_sqlite, png_encoder,
+    shop_commands,
 };
 pub use cama_app_match::{
     disburse_service, dota_info, draft, economy_actions, loan, match_recording,
@@ -21,8 +21,8 @@ pub use cama_app_match::{
 };
 pub use cama_app_platform::{
     admin_low_priority, blame_luke_media, embeds, font_assets, moderation, player_mmr_fallback,
-    player_trivia_service, playtime_service, python_random, registration, reminders,
-    survey_commands, timezone_service, trivia_questions, unified_leaderboard, wrapped_story,
+    player_trivia_service, playtime_service, python_random, registration, survey_commands,
+    timezone_service, trivia_questions, unified_leaderboard, wrapped_story,
 };
 
 pub mod ai_http;
@@ -30,14 +30,12 @@ pub mod ai_query_sqlite;
 pub mod ai_services;
 pub mod ask;
 pub mod balance_history_service;
-pub mod bankruptcy;
 pub mod betting_reminder_messaging;
 pub mod betting_service;
 pub mod boss_duel;
 pub mod boss_encounter_view_guard;
 pub mod boss_multi_tier;
 pub mod curfew_service;
-pub mod dedicated_lobby_channel;
 pub mod dig_abandon_runtime;
 pub mod dig_bonus_events;
 pub mod dig_boss_runtime;
@@ -82,14 +80,15 @@ pub mod opendota_http;
 pub mod opendota_player_service;
 pub mod pet_brawl_commands;
 pub mod post_match_gif_media;
+pub mod profit_tax;
 pub mod queue_hype;
 pub mod rating_analysis_command;
 pub mod rating_analysis_media;
 pub mod readycheck;
 pub mod recent_matches;
 pub mod reminder_sqlite;
+pub mod reminders;
 pub mod scout;
-pub mod service_container;
 #[cfg(test)]
 mod test_support;
 pub mod trivia_data;

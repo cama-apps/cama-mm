@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cama_domain::dota_hosting::{DotaHostingOptions, HostingMode};
+use cama_domain::dota_lobby::LobbyKind;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -139,6 +140,15 @@ impl Default for PendingMatchState {
 }
 
 impl PendingMatchState {
+    /// The queue this match came from; rows without a stored kind are open.
+    #[must_use]
+    pub fn lobby(&self) -> LobbyKind {
+        self.lobby_kind
+            .as_deref()
+            .and_then(LobbyKind::parse)
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn has_retired_participant(&self) -> bool {
         self.radiant_team_ids
@@ -285,8 +295,6 @@ pub enum PendingMatchRepositoryError {
     ParticipantAlreadyPending(i64),
     #[error("pending match {0} setup is incomplete")]
     SetupIncomplete(i64),
-    #[error("pending match {0} requires atomic financial abort")]
-    FinancialAbortRequired(i64),
     #[error("pending match {0} has no betting window")]
     MissingBettingWindow(i64),
     #[error("betting for pending match {0} was closed by Dota lobby automation")]
@@ -384,6 +392,7 @@ impl PendingMatchRepository {
             .transpose()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Backward-compatible selection: return a row only when the guild has
     /// exactly one pending match.
     pub fn single_pending_match(
@@ -475,6 +484,7 @@ impl PendingMatchRepository {
             .collect())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     /// Test support: replace the complete JSON document under a strict guild
     /// guard, without the revision or lifecycle checks production mutations
     /// apply. Production code must use the dedicated atomic operations.
@@ -654,64 +664,6 @@ impl PendingMatchRepository {
         Ok(changed == 1)
     }
 
-    /// Atomically consume one aborted match and credit its participants once.
-    ///
-    /// A missing pending row is a no-op so retrying a stale abort cannot grant
-    /// the exclusion-factor credit more than once. A committed `matches` row
-    /// for the same pending identity refuses the abort outright: the record
-    /// path already committed durably (its pending-row cleanup may still be in
-    /// flight), so a late abort must not stack a spurious exclusion credit on
-    /// a completed match or claim its bets were refunded.
-    pub fn finalize_abort(
-        &self,
-        guild_id: i64,
-        pending_match_id: i64,
-        participant_ids: &[i64],
-    ) -> Result<bool, PendingMatchRepositoryError> {
-        let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let recorded = transaction
-            .query_row(
-                "SELECT match_id FROM matches
-                 WHERE guild_id=?1 AND pending_match_id=?2",
-                params![guild_id, pending_match_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        if recorded.is_some() {
-            return Err(PendingMatchRepositoryError::MatchAlreadyRecorded(
-                pending_match_id,
-            ));
-        }
-        let finances_pending: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bets WHERE guild_id=?1 AND pending_match_id=?2 AND match_id IS NULL)
-                OR EXISTS(SELECT 1 FROM first_game_pool_claims WHERE guild_id=?1 AND pending_match_id=?2 AND settled=0)
-                OR EXISTS(SELECT 1 FROM wednesday_pool_claims WHERE guild_id=?1 AND pending_match_id=?2 AND settled=0)
-                OR EXISTS(SELECT 1 FROM pending_matches WHERE guild_id=?1 AND pending_match_id=?2
-                    AND (COALESCE(json_extract(payload,'$.bet_seed_reserved'),0)>0
-                        OR COALESCE(json_extract(payload,'$.bet_seed_radiant'),0)>0
-                        OR COALESCE(json_extract(payload,'$.bet_seed_dire'),0)>0
-                        OR COALESCE(json_extract(payload,'$.bet_seed_bonus'),0)>0))",
-            params![guild_id,pending_match_id], |row| row.get(0),
-        )?;
-        if finances_pending {
-            return Err(PendingMatchRepositoryError::FinancialAbortRequired(
-                pending_match_id,
-            ));
-        }
-        let changed = transaction.execute(
-            "DELETE FROM pending_matches WHERE guild_id=?1 AND pending_match_id=?2",
-            params![guild_id, pending_match_id],
-        )?;
-        if changed == 1 {
-            for discord_id in participant_ids.iter().copied().collect::<BTreeSet<_>>() {
-                cama_db_core::grant_exclusion_credit(&transaction, guild_id, discord_id, 1)?;
-            }
-        }
-        transaction.commit()?;
-        Ok(changed == 1)
-    }
-
     /// Extend betting from `max(current_lock, now)` under one immediate
     /// SQLite writer lock.
     ///
@@ -804,28 +756,6 @@ impl PendingMatchRepository {
             old_lock_until,
             new_lock_until,
         })
-    }
-
-    /// Explicit operator stop, stronger than a bounded betting extension.
-    pub fn set_betting_suspended(
-        &self,
-        guild_id: i64,
-        pending_match_id: i64,
-        suspended: bool,
-    ) -> Result<bool, PendingMatchRepositoryError> {
-        let connection = open_runtime_connection(&self.path)?;
-        Ok(connection.execute(
-            "UPDATE pending_matches SET payload=json_set(json_remove(payload,
-                '$.dota_hosted_betting_observed_at'),'$.dota_betting_suspended',json(?1)),
-                updated_at=CURRENT_TIMESTAMP
-             WHERE guild_id=?2 AND pending_match_id=?3
-               AND NOT EXISTS(SELECT 1 FROM matches WHERE guild_id=?2 AND pending_match_id=?3)",
-            params![
-                if suspended { "true" } else { "false" },
-                guild_id,
-                pending_match_id
-            ],
-        )? == 1)
     }
 
     /// Apply and journal an operator betting control in one writer transaction.
@@ -1190,9 +1120,6 @@ fn encode_state(state: &PendingMatchState) -> Result<String, PendingMatchReposit
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Barrier};
-    use std::thread;
-
     use rusqlite::Connection;
     use serde_json::json;
     use tempfile::NamedTempFile;
@@ -1484,29 +1411,6 @@ mod tests {
         (file, repository)
     }
 
-    fn create_abort_fixture_schema(connection: &Connection) {
-        connection
-            .execute_batch(
-                "CREATE TABLE players (
-                    discord_id INTEGER NOT NULL,
-                    guild_id INTEGER NOT NULL,
-                    exclusion_count INTEGER NOT NULL DEFAULT 0,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (discord_id, guild_id)
-                );
-                 CREATE TABLE IF NOT EXISTS matches (
-                    match_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER,
-                    pending_match_id INTEGER
-                );
-                CREATE TABLE low_priority_state(guild_id INTEGER,discord_id INTEGER,active INTEGER,wins_remaining INTEGER);
-                CREATE TABLE bets(guild_id INTEGER,pending_match_id INTEGER,match_id INTEGER);
-                CREATE TABLE first_game_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);
-                CREATE TABLE wednesday_pool_claims(guild_id INTEGER,pending_match_id INTEGER,settled INTEGER);",
-            )
-            .expect("create abort fixture schema");
-    }
-
     fn state(players: &[i64]) -> PendingMatchState {
         PendingMatchState {
             radiant_team_ids: players.iter().copied().take(2).collect(),
@@ -1680,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn single_and_player_selection_are_scoped_and_deterministic() {
+    fn player_selection_is_scoped_and_deterministic() {
         let (_file, repository) = fixture();
         let first = repository
             .create_pending_match(GUILD_A, &state(&[11, 12, 13]))
@@ -1694,12 +1598,6 @@ mod tests {
             .create_pending_match(GUILD_B, &state(&[11, 99]))
             .expect("create other guild");
 
-        assert!(
-            repository
-                .single_pending_match(GUILD_A)
-                .expect("select single")
-                .is_none()
-        );
         assert_eq!(
             repository
                 .pending_match_for_participant(GUILD_A, 11)
@@ -1731,252 +1629,6 @@ mod tests {
     }
 
     #[test]
-    fn update_and_delete_have_strict_guild_guards() {
-        let (_file, repository) = fixture();
-        let created = repository
-            .create_pending_match(GUILD_A, &state(&[11, 12]))
-            .expect("create pending match");
-        let mut changed_state = created.state.clone();
-        changed_state.lobby_kind = Some("open".to_owned());
-
-        assert!(
-            !repository
-                .replace_pending_match_for_tests(GUILD_B, created.pending_match_id, &changed_state)
-                .expect("cross-guild update")
-        );
-        assert_eq!(
-            repository
-                .pending_match(GUILD_A, created.pending_match_id)
-                .expect("load pending")
-                .expect("pending exists")
-                .state
-                .lobby_kind,
-            None
-        );
-        assert!(
-            !repository
-                .delete_pending_match(GUILD_B, created.pending_match_id)
-                .expect("cross-guild delete")
-        );
-        assert!(
-            repository
-                .delete_pending_match(GUILD_A, created.pending_match_id)
-                .expect("delete pending")
-        );
-    }
-
-    #[test]
-    fn concurrent_finalize_abort_credits_once_and_preserves_pending_and_guild_scopes() {
-        let (_file, repository) = fixture();
-        let connection = Connection::open(&repository.path).expect("open abort fixture");
-        create_abort_fixture_schema(&connection);
-        for (guild_id, discord_id, exclusion_count) in [
-            (GUILD_A, 11, 5),
-            (GUILD_A, 12, 5),
-            (GUILD_B, 11, 9),
-            (GUILD_B, 12, 9),
-            (GUILD_A, 21, 7),
-            (GUILD_A, 22, 7),
-        ] {
-            connection
-                .execute(
-                    "INSERT INTO players (discord_id,guild_id,exclusion_count)
-                     VALUES (?1,?2,?3)",
-                    params![discord_id, guild_id, exclusion_count],
-                )
-                .expect("insert abort player fixture");
-        }
-        connection
-            .execute(
-                "INSERT INTO low_priority_state VALUES (?1,11,1,2)",
-                [GUILD_A],
-            )
-            .unwrap();
-        let aborted = repository
-            .create_pending_match(GUILD_A, &state(&[11, 12]))
-            .expect("create aborted pending match");
-        let sibling = repository
-            .create_pending_match(GUILD_A, &state(&[21, 22]))
-            .expect("create sibling pending match");
-
-        let barrier = Arc::new(Barrier::new(3));
-        let workers = (0..2)
-            .map(|_| {
-                let repository = repository.clone();
-                let barrier = Arc::clone(&barrier);
-                let pending_match_id = aborted.pending_match_id;
-                thread::spawn(move || {
-                    barrier.wait();
-                    repository
-                        .finalize_abort(GUILD_A, pending_match_id, &[11, 12])
-                        .expect("finalize concurrent abort")
-                })
-            })
-            .collect::<Vec<_>>();
-        barrier.wait();
-        let mut outcomes = workers
-            .into_iter()
-            .map(|worker| worker.join().expect("join abort worker"))
-            .collect::<Vec<_>>();
-        outcomes.sort_unstable();
-        assert_eq!(outcomes, [false, true]);
-
-        let exclusion_count = |guild_id, discord_id| {
-            connection
-                .query_row(
-                    "SELECT exclusion_count FROM players
-                     WHERE guild_id=?1 AND discord_id=?2",
-                    params![guild_id, discord_id],
-                    |row| row.get::<_, f64>(0),
-                )
-                .expect("read abort exclusion count")
-        };
-        assert_eq!(exclusion_count(GUILD_A, 11), 5.5);
-        assert_eq!(exclusion_count(GUILD_A, 12), 6.0);
-        assert_eq!(exclusion_count(GUILD_B, 11), 9.0);
-        assert_eq!(exclusion_count(GUILD_B, 12), 9.0);
-        assert_eq!(exclusion_count(GUILD_A, 21), 7.0);
-        assert_eq!(exclusion_count(GUILD_A, 22), 7.0);
-        assert!(
-            repository
-                .pending_match(GUILD_A, aborted.pending_match_id)
-                .expect("read aborted pending match")
-                .is_none()
-        );
-        assert!(
-            repository
-                .pending_match(GUILD_A, sibling.pending_match_id)
-                .expect("read sibling pending match")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn legacy_abort_refuses_unresolved_wagers_reserves_or_claims() {
-        let (file, repository) = fixture();
-        let connection = Connection::open(file.path()).unwrap();
-        create_abort_fixture_schema(&connection);
-        let pending = repository
-            .create_pending_match(GUILD_A, &state(&[11, 12]))
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO bets(guild_id,pending_match_id) VALUES (?1,?2)",
-                params![GUILD_A, pending.pending_match_id],
-            )
-            .unwrap();
-        assert!(matches!(
-            repository.finalize_abort(GUILD_A, pending.pending_match_id, &[]),
-            Err(PendingMatchRepositoryError::FinancialAbortRequired(_))
-        ));
-        connection.execute("DELETE FROM bets", []).unwrap();
-        connection
-            .execute(
-                "INSERT INTO first_game_pool_claims VALUES (?1,?2,0)",
-                params![GUILD_A, pending.pending_match_id],
-            )
-            .unwrap();
-        assert!(matches!(
-            repository.finalize_abort(GUILD_A, pending.pending_match_id, &[]),
-            Err(PendingMatchRepositoryError::FinancialAbortRequired(_))
-        ));
-        connection
-            .execute("DELETE FROM first_game_pool_claims", [])
-            .unwrap();
-        repository
-            .mutate_pending_match(GUILD_A, pending.pending_match_id, |state| {
-                state.bet_seed_reserved = 10
-            })
-            .unwrap();
-        assert!(matches!(
-            repository.finalize_abort(GUILD_A, pending.pending_match_id, &[]),
-            Err(PendingMatchRepositoryError::FinancialAbortRequired(_))
-        ));
-        assert!(
-            repository
-                .pending_match(GUILD_A, pending.pending_match_id)
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn finalize_abort_refuses_recorded_match_and_grants_no_credit() {
-        let (_file, repository) = fixture();
-        let connection = Connection::open(&repository.path).expect("open recorded-abort fixture");
-        create_abort_fixture_schema(&connection);
-        for discord_id in [11, 12] {
-            connection
-                .execute(
-                    "INSERT INTO players (discord_id,guild_id,exclusion_count)
-                     VALUES (?1,?2,5)",
-                    params![discord_id, GUILD_A],
-                )
-                .expect("insert recorded-abort player fixture");
-        }
-        let pending = repository
-            .create_pending_match(GUILD_A, &state(&[11, 12]))
-            .expect("create recorded pending match");
-        // Another guild's committed match with the same pending identity must
-        // not block this guild's abort.
-        connection
-            .execute(
-                "INSERT INTO matches (guild_id,pending_match_id) VALUES (?1,?2)",
-                params![GUILD_B, pending.pending_match_id],
-            )
-            .expect("insert cross-guild match row");
-        connection
-            .execute(
-                "INSERT INTO matches (guild_id,pending_match_id) VALUES (?1,?2)",
-                params![GUILD_A, pending.pending_match_id],
-            )
-            .expect("insert committed match row");
-
-        let refused = repository.finalize_abort(GUILD_A, pending.pending_match_id, &[11, 12]);
-        assert!(matches!(
-            refused,
-            Err(PendingMatchRepositoryError::MatchAlreadyRecorded(id))
-                if id == pending.pending_match_id
-        ));
-
-        // The refusal leaves the pending row to the record path's own cleanup
-        // and grants no exclusion credit on top of the record's accounting.
-        assert!(
-            repository
-                .pending_match(GUILD_A, pending.pending_match_id)
-                .expect("read refused pending match")
-                .is_some()
-        );
-        let exclusion_count = |discord_id: i64| {
-            connection
-                .query_row(
-                    "SELECT exclusion_count FROM players
-                     WHERE guild_id=?1 AND discord_id=?2",
-                    params![GUILD_A, discord_id],
-                    |row| row.get::<_, i64>(0),
-                )
-                .expect("read refused exclusion count")
-        };
-        assert_eq!(exclusion_count(11), 5);
-        assert_eq!(exclusion_count(12), 5);
-
-        // Once the committed row is gone the abort is allowed again.
-        connection
-            .execute(
-                "DELETE FROM matches WHERE guild_id=?1 AND pending_match_id=?2",
-                params![GUILD_A, pending.pending_match_id],
-            )
-            .expect("remove committed match row");
-        assert!(
-            repository
-                .finalize_abort(GUILD_A, pending.pending_match_id, &[11, 12])
-                .expect("finalize unrecorded abort")
-        );
-        assert_eq!(exclusion_count(11), 6);
-        assert_eq!(exclusion_count(12), 6);
-    }
-
-    #[test]
     fn test_consume_pending_match_by_id_guild_guard() {
         let (_file, repository) = fixture();
         let created = repository
@@ -1994,48 +1646,6 @@ mod tests {
                 .expect("load guild B pending match")
                 .is_some()
         );
-    }
-
-    #[test]
-    fn test_update_pending_match_guild_guard() {
-        let (_file, repository) = fixture();
-        let created = repository
-            .create_pending_match(GUILD_A, &state(&[11, 12]))
-            .expect("create guild A pending match");
-        let mut tampered = created.state.clone();
-        tampered.extra.insert("tampered".to_owned(), json!(true));
-
-        assert!(
-            !repository
-                .replace_pending_match_for_tests(GUILD_B, created.pending_match_id, &tampered)
-                .expect("reject cross-guild update")
-        );
-        let stored = repository
-            .pending_match(GUILD_A, created.pending_match_id)
-            .expect("load guild A pending match")
-            .expect("pending match exists");
-        assert!(!stored.state.extra.contains_key("tampered"));
-    }
-
-    #[test]
-    fn test_update_pending_match_correct_guild_succeeds() {
-        let (_file, repository) = fixture();
-        let created = repository
-            .create_pending_match(GUILD_A, &state(&[11, 12]))
-            .expect("create guild A pending match");
-        let mut updated = created.state.clone();
-        updated.extra.insert("updated".to_owned(), json!(true));
-
-        assert!(
-            repository
-                .replace_pending_match_for_tests(GUILD_A, created.pending_match_id, &updated)
-                .expect("update matching guild")
-        );
-        let stored = repository
-            .pending_match(GUILD_A, created.pending_match_id)
-            .expect("load guild A pending match")
-            .expect("pending match exists");
-        assert_eq!(stored.state.extra.get("updated"), Some(&json!(true)));
     }
 
     #[test]
@@ -2376,6 +1986,14 @@ mod tests {
             .expect("persist simulated vote");
         drop(connection);
 
+        assert!(
+            repository
+                .mutate_pending_match(GUILD_B, created.pending_match_id, |state| {
+                    state.shuffle_channel_id = Some(1);
+                })
+                .expect("cross-guild mutation")
+                .is_none()
+        );
         let (updated, old_channel) = repository
             .mutate_pending_match(GUILD_A, created.pending_match_id, |state| {
                 let old_channel = state.shuffle_channel_id;
@@ -2438,7 +2056,6 @@ mod tests {
         let second = repository
             .create_pending_match(GUILD_A, &state(&[2_000, 2_001, 2_002, 2_003]))
             .expect("create second shuffle");
-        assert!(repository.single_pending_match(GUILD_A).unwrap().is_none());
         let first_loaded = repository
             .pending_match(GUILD_A, first.pending_match_id)
             .unwrap()

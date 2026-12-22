@@ -1,12 +1,128 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use tempfile::NamedTempFile;
 
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{copy_migrated_database, open_test_database};
 
 use super::*;
+
+impl ManashopRepository {
+    fn get_item_purchase(
+        &self,
+        purchase_id: &str,
+    ) -> Result<Option<PurchaseRecord>, ManashopRepositoryError> {
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT purchase_id, discord_id, guild_id, item_id, used_date,
+                        cost, tap_mana, status, created_at, updated_at
+                 FROM manashop_purchases WHERE purchase_id = ?1",
+                params![purchase_id],
+                map_purchase,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn balance(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<Option<i64>, ManashopRepositoryError> {
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT COALESCE(jopacoin_balance, 0) FROM players
+                 WHERE discord_id = ?1 AND guild_id = ?2",
+                params![discord_id, Self::normalize_guild_id(guild_id)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+}
+
+impl ManashopRepository {
+    /// Test fixture: observe the daily mana tap.
+    fn is_mana_consumed(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+    ) -> Result<bool, ManashopRepositoryError> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT consumed_today FROM player_mana
+                 WHERE discord_id = ?1 AND guild_id = ?2",
+                params![discord_id, Self::normalize_guild_id(guild_id)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|value| value != 0))
+    }
+
+    /// Test fixture: observe the daily manashop claim.
+    fn was_item_used_today(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        item_id: &str,
+        used_date: &str,
+    ) -> Result<bool, ManashopRepositoryError> {
+        let connection = self.connection()?;
+        Ok(connection
+            .query_row(
+                "SELECT 1 FROM manashop_daily_uses
+                 WHERE discord_id = ?1 AND guild_id = ?2
+                   AND item_id = ?3 AND used_date = ?4",
+                params![
+                    discord_id,
+                    Self::normalize_guild_id(guild_id),
+                    item_id,
+                    used_date
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Test fixture: seed Slow Drip claims.
+    fn add_slow_drip_claim(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        claim_date: &str,
+        amount: i64,
+        now: i64,
+    ) -> Result<(), ManashopRepositoryError> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO slow_drip_claims (
+                 discord_id, guild_id, claim_date, claimed_today, last_claim_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(discord_id, guild_id, claim_date) DO UPDATE SET
+                 claimed_today = claimed_today + excluded.claimed_today,
+                 last_claim_at = excluded.last_claim_at",
+            params![
+                discord_id,
+                Self::normalize_guild_id(guild_id),
+                claim_date,
+                amount,
+                now
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
 
 const USER: i64 = 111;
 const ALLY: i64 = 222;
@@ -23,95 +139,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let file = NamedTempFile::new().expect("temporary SQLite file");
-        let connection = Connection::open(file.path()).expect("open fixture");
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA foreign_keys = OFF;
-                 CREATE TABLE players (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     discord_username TEXT,
-                     jopacoin_balance INTEGER DEFAULT 3,
-                     lowest_balance_ever INTEGER,
-                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                     PRIMARY KEY (discord_id, guild_id)
-                 );
-                 CREATE TABLE nonprofit_fund (guild_id INTEGER PRIMARY KEY, total_collected INTEGER DEFAULT 0, updated_at TIMESTAMP);
-                 CREATE TABLE player_mana (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     current_land TEXT,
-                     assigned_date TEXT,
-                     bankrupt_insurance_used INTEGER DEFAULT 0,
-                     bankrupt_reroll_used INTEGER DEFAULT 0,
-                     consumed_today INTEGER DEFAULT 0,
-                     white_shield_remaining INTEGER DEFAULT 0,
-                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                     PRIMARY KEY (discord_id, guild_id)
-                 );
-                 CREATE TABLE manashop_daily_uses (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     item_id TEXT NOT NULL,
-                     used_date TEXT NOT NULL,
-                     purchase_id TEXT,
-                     PRIMARY KEY (discord_id, guild_id, item_id, used_date)
-                 );
-                 CREATE UNIQUE INDEX idx_manashop_daily_purchase
-                     ON manashop_daily_uses(purchase_id) WHERE purchase_id IS NOT NULL;
-                 CREATE TABLE manashop_purchases (
-                     purchase_id TEXT PRIMARY KEY,
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     item_id TEXT NOT NULL,
-                     used_date TEXT NOT NULL,
-                     cost INTEGER NOT NULL,
-                     tap_mana INTEGER NOT NULL DEFAULT 0,
-                     status TEXT NOT NULL DEFAULT 'pending',
-                     created_at INTEGER NOT NULL,
-                     updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE manashop_buffs (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     buff_type TEXT NOT NULL,
-                     target_id INTEGER,
-                     granted_at INTEGER NOT NULL,
-                     expires_at INTEGER NOT NULL,
-                     triggered INTEGER NOT NULL DEFAULT 0,
-                     data TEXT
-                 );
-                 CREATE TABLE bankruptcy_state (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL,
-                     last_bankruptcy_at INTEGER,
-                     penalty_games_remaining INTEGER NOT NULL DEFAULT 0,
-                     bankruptcy_count INTEGER NOT NULL DEFAULT 0,
-                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                     PRIMARY KEY (discord_id, guild_id)
-                 );
-                 CREATE TABLE slow_drip_claims (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     claim_date TEXT NOT NULL,
-                     claimed_today INTEGER NOT NULL DEFAULT 0,
-                     last_claim_at INTEGER NOT NULL,
-                     PRIMARY KEY (discord_id, guild_id, claim_date)
-                 );
-                 CREATE TABLE economy_ledger_context (
-                     id INTEGER PRIMARY KEY CHECK(id = 1),
-                     source TEXT,
-                     actor_id INTEGER,
-                     related_type TEXT,
-                     related_id TEXT,
-                     reason TEXT,
-                     metadata TEXT
-                 );",
-            )
-            .expect("create Python-shaped temporary schema");
-        drop(connection);
+        copy_migrated_database(file.path()).expect("copy the migrated schema");
         Self {
             repository: ManashopRepository::new(file.path()),
             file,
@@ -119,7 +147,7 @@ impl Fixture {
     }
 
     fn connection(&self) -> Connection {
-        Connection::open(self.file.path()).expect("open fixture connection")
+        open_test_database(self.file.path())
     }
 
     fn register(&self, discord_id: i64, guild_id: i64, balance: i64) {
@@ -152,77 +180,22 @@ fn purchase<'a>(
     }
 }
 
-#[test]
-fn test_mark_mana_consumed_atomic_first_call_succeeds() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .claim_mana_atomic(USER, Some(GUILD), "Mountain", TODAY)
-        .expect("claim mana");
-    assert!(
-        !fixture
-            .repository
-            .is_mana_consumed(USER, Some(GUILD))
-            .unwrap()
-    );
-    assert!(
-        fixture
-            .repository
-            .mark_mana_consumed_atomic(USER, Some(GUILD))
-            .unwrap()
-    );
-    assert!(
-        fixture
-            .repository
-            .is_mana_consumed(USER, Some(GUILD))
-            .unwrap()
-    );
-}
-
-#[test]
-fn test_mark_mana_consumed_atomic_idempotent_within_day() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .claim_mana_atomic(USER, Some(GUILD), "Mountain", TODAY)
-        .unwrap();
-    assert!(
-        fixture
-            .repository
-            .mark_mana_consumed_atomic(USER, Some(GUILD))
-            .unwrap()
-    );
-    assert!(
-        !fixture
-            .repository
-            .mark_mana_consumed_atomic(USER, Some(GUILD))
-            .unwrap()
-    );
-}
-
-#[test]
-fn test_claim_mana_resets_consumed_flag_next_day() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .claim_mana_atomic(USER, Some(GUILD), "Mountain", TODAY)
-        .unwrap();
-    fixture
-        .repository
-        .mark_mana_consumed_atomic(USER, Some(GUILD))
-        .unwrap();
-    assert!(
-        fixture
-            .repository
-            .claim_mana_atomic(USER, Some(GUILD), "Forest", "2026-05-10")
-            .unwrap()
-    );
-    assert!(
-        !fixture
-            .repository
-            .is_mana_consumed(USER, Some(GUILD))
-            .unwrap()
-    );
+impl ManashopRepository {
+    /// Claim one player's day through the live batch claim.
+    pub(crate) fn claim_mana_atomic(
+        &self,
+        discord_id: i64,
+        guild_id: Option<i64>,
+        land: &str,
+        assigned_date: &str,
+    ) -> Result<bool, crate::mana_service_repository::ManaRepositoryError> {
+        crate::mana_service_repository::ManaRepository::new(&self.path).claim_mana_atomic(
+            discord_id,
+            guild_id,
+            land,
+            assigned_date,
+        )
+    }
 }
 
 #[test]
@@ -405,33 +378,6 @@ fn purchase_completion_failure_rolls_back_effect_and_rebate_then_recovers_pendin
             .status,
         "refunded"
     );
-}
-
-#[test]
-fn applying_purchase_credits_its_price_only_when_completed() {
-    let fixture = Fixture::new();
-    fixture.register(USER, GUILD, 100);
-    let repo = &fixture.repository;
-    repo.try_purchase_item_atomic(purchase("legacy", "insight", 20, false))
-        .unwrap();
-    assert!(
-        repo.mark_item_purchase_applying_atomic("legacy", NOW)
-            .unwrap()
-    );
-    let collected = || {
-        fixture
-            .connection()
-            .query_row(
-                "SELECT COALESCE(SUM(total_collected),0) FROM nonprofit_fund WHERE guild_id=?1",
-                [GUILD],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(collected(), 0);
-    assert!(repo.complete_item_purchase_atomic("legacy", NOW).unwrap());
-    assert!(!repo.complete_item_purchase_atomic("legacy", NOW).unwrap());
-    assert_eq!(collected(), 20);
 }
 
 #[test]
@@ -786,49 +732,11 @@ fn test_manashop_retry_recovers_purchase_abandoned_before_effects() {
     );
 }
 
-#[test]
-fn test_overgrowth_migration_backfills_missing_charges() {
+fn overgrowth_fixture() -> Fixture {
     let fixture = Fixture::new();
+    fixture.register(USER, GUILD, 100);
     fixture
         .repository
-        .grant_buff(GrantBuffRequest {
-            discord_id: USER,
-            guild_id: Some(GUILD),
-            buff_type: "overgrowth",
-            target_id: None,
-            granted_at: NOW,
-            expires_at: NOW + 3_600,
-            data: Some(&BuffData::default()),
-        })
-        .unwrap();
-    assert_eq!(
-        fixture.repository.backfill_overgrowth_charges(NOW).unwrap(),
-        1
-    );
-    let active = fixture
-        .repository
-        .active_for(USER, Some(GUILD), "overgrowth", NOW)
-        .unwrap();
-    assert_eq!(active[0].data.charges_remaining, Some(10));
-}
-
-fn migrated_overgrowth_fixture() -> (NamedTempFile, ManashopRepository) {
-    let file = NamedTempFile::new().expect("temporary migrated SQLite file");
-    copy_migrated_database(file.path()).expect("copy canonical SQLite schema");
-    let connection = Connection::open(file.path()).expect("open migrated SQLite fixture");
-    connection
-        .pragma_update(None, "foreign_keys", false)
-        .expect("disable historical foreign-key mismatch for fixture");
-    connection
-        .execute(
-            "INSERT INTO players(discord_id,guild_id,discord_username,jopacoin_balance)
-             VALUES (?1,?2,'overgrowth miner',100)",
-            params![USER, GUILD],
-        )
-        .expect("insert migrated player");
-    drop(connection);
-    let repository = ManashopRepository::new(file.path());
-    repository
         .grant_buff(GrantBuffRequest {
             discord_id: USER,
             guild_id: Some(GUILD),
@@ -841,14 +749,14 @@ fn migrated_overgrowth_fixture() -> (NamedTempFile, ManashopRepository) {
                 ..BuffData::default()
             }),
         })
-        .expect("grant migrated Overgrowth buff");
-    (file, repository)
+        .expect("grant Overgrowth");
+    fixture
 }
 
 #[test]
 fn test_overgrowth_charge_consumption_commits_with_caller_transaction() {
-    let (file, repository) = migrated_overgrowth_fixture();
-    let mut connection = Connection::open(file.path()).expect("open migrated fixture");
+    let fixture = overgrowth_fixture();
+    let mut connection = fixture.connection();
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("begin caller transaction");
@@ -870,17 +778,21 @@ fn test_overgrowth_charge_consumption_commits_with_caller_transaction() {
         .expect("write sibling Dig settlement in same transaction");
     transaction.commit().expect("commit caller transaction");
 
-    let active = repository
+    let active = fixture
+        .repository
         .active_for(USER, Some(GUILD), "overgrowth", NOW)
         .expect("read committed Overgrowth state");
     assert_eq!(active[0].data.charges_remaining, Some(1));
-    assert_eq!(repository.balance(USER, Some(GUILD)).unwrap(), Some(101));
+    assert_eq!(
+        fixture.repository.balance(USER, Some(GUILD)).unwrap(),
+        Some(101)
+    );
 }
 
 #[test]
 fn test_overgrowth_charge_consumption_rolls_back_with_caller_transaction() {
-    let (file, repository) = migrated_overgrowth_fixture();
-    let mut connection = Connection::open(file.path()).expect("open migrated fixture");
+    let fixture = overgrowth_fixture();
+    let mut connection = fixture.connection();
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("begin caller transaction");
@@ -895,7 +807,8 @@ fn test_overgrowth_charge_consumption_rolls_back_with_caller_transaction() {
     );
     transaction.rollback().expect("rollback caller transaction");
 
-    let active = repository
+    let active = fixture
+        .repository
         .active_for(USER, Some(GUILD), "overgrowth", NOW)
         .expect("read rolled-back Overgrowth state");
     assert_eq!(active[0].data.charges_remaining, Some(2));
@@ -1023,7 +936,7 @@ fn test_blood_pact_extra_claim_in_transaction_treats_missing_cap_as_unlimited() 
     let fixture = Fixture::new();
     let buff_id = grant_uncapped_blood_pact(&fixture);
 
-    let mut connection = Connection::open(fixture.file.path()).expect("open fixture connection");
+    let mut connection = open_test_database(fixture.file.path());
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .expect("begin caller transaction");
@@ -1040,4 +953,125 @@ fn test_blood_pact_extra_claim_in_transaction_treats_missing_cap_as_unlimited() 
         .active_for(USER, Some(GUILD), "blood_pact", NOW)
         .expect("read pact data");
     assert_eq!(active[0].data.skimmed_total, Some(40));
+}
+
+#[test]
+fn blood_pact_targets_are_active_pacts_in_one_guild() {
+    let fixture = Fixture::new();
+    let pact = |guild_id, target_id| {
+        fixture
+            .repository
+            .grant_buff(GrantBuffRequest {
+                discord_id: USER,
+                guild_id: Some(guild_id),
+                buff_type: "blood_pact",
+                target_id: Some(target_id),
+                granted_at: NOW,
+                expires_at: NOW + 86_400,
+                data: None,
+            })
+            .expect("grant Blood Pact")
+    };
+    pact(GUILD, TARGET);
+    pact(GUILD + 1, ALLY);
+    let triggered = pact(GUILD, ALLY);
+    fixture
+        .connection()
+        .execute(
+            "UPDATE manashop_buffs SET triggered = 1 WHERE id = ?1",
+            [triggered],
+        )
+        .expect("trigger one pact");
+
+    let targets = [ALLY, TARGET, 999_999, TARGET];
+    let lookup = |now| {
+        fixture
+            .repository
+            .blood_pact_targets(&targets, GUILD, now)
+            .expect("pact targets")
+    };
+    assert_eq!(lookup(NOW), BTreeSet::from([TARGET]));
+    assert_eq!(lookup(NOW + 86_400), BTreeSet::new());
+}
+
+/// Book a bargain that fell due a second ago, then settle it.
+fn settle_overdue_bargain(fixture: &Fixture, discord_id: i64) -> Vec<DarkBargainSettlement> {
+    fixture
+        .repository
+        .grant_buff(GrantBuffRequest {
+            discord_id,
+            guild_id: Some(GUILD),
+            buff_type: "dark_bargain",
+            target_id: None,
+            granted_at: NOW - 100,
+            expires_at: NOW - 1,
+            data: Some(&BuffData {
+                amount_due: Some(700),
+                default_penalty: Some(1_600),
+                default_penalty_games: Some(5),
+                ..BuffData::default()
+            }),
+        })
+        .expect("grant Dark Bargain");
+    settle_bargains(fixture, GUILD)
+}
+
+fn settle_bargains(fixture: &Fixture, live_guild: i64) -> Vec<DarkBargainSettlement> {
+    fixture
+        .repository
+        .settle_due_dark_bargains_for_guilds(NOW, &BTreeSet::from([live_guild]))
+        .expect("settle due Dark Bargains")
+}
+
+#[test]
+fn an_affordable_dark_bargain_is_paid_once() {
+    let fixture = Fixture::new();
+    fixture.register(USER, GUILD, 1_103);
+    let settled = settle_overdue_bargain(&fixture, USER);
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].status, DarkBargainStatus::Paid);
+    assert_eq!(settled[0].amount, 700);
+    assert!(settle_bargains(&fixture, GUILD).is_empty());
+    assert_eq!(
+        fixture.repository.balance(USER, Some(GUILD)).unwrap(),
+        Some(403)
+    );
+}
+
+#[test]
+fn an_unaffordable_dark_bargain_adds_the_default_penalty() {
+    let fixture = Fixture::new();
+    fixture.register(USER, GUILD, 303);
+    let settled = settle_overdue_bargain(&fixture, USER);
+    assert_eq!(settled[0].status, DarkBargainStatus::Defaulted);
+    assert_eq!(settled[0].amount, 1_600);
+    assert_eq!(
+        fixture.repository.balance(USER, Some(GUILD)).unwrap(),
+        Some(-1_297)
+    );
+    let penalty_games: i64 = fixture
+        .connection()
+        .query_row(
+            "SELECT penalty_games_remaining FROM bankruptcy_state
+             WHERE discord_id = ?1 AND guild_id = ?2",
+            params![USER, GUILD],
+            |row| row.get(0),
+        )
+        .expect("bankruptcy state");
+    assert_eq!(penalty_games, 5);
+}
+
+#[test]
+fn a_dark_bargain_stays_due_while_its_player_or_guild_is_missing() {
+    let fixture = Fixture::new();
+    let settled = settle_overdue_bargain(&fixture, USER);
+    assert_eq!(settled[0].status, DarkBargainStatus::MissingPlayer);
+    assert_eq!(settled[0].amount, 0);
+
+    fixture.register(USER, GUILD, 700);
+    assert!(settle_bargains(&fixture, GUILD + 1).is_empty());
+    assert_eq!(
+        settle_bargains(&fixture, GUILD)[0].status,
+        DarkBargainStatus::Paid
+    );
 }

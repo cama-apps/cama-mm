@@ -21,12 +21,14 @@ use cama_domain::curfew::{
     CurfewWindow, effective_timezone, find_active_window, is_valid_timezone, next_local_morning,
     parse_mode, retains_coverage,
 };
+use cama_domain::dota_lobby::LobbyKind;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 
-use crate::dedicated_lobby_channel::{GuildId, LobbyScope, UserId};
-use crate::embeds::LobbyKind;
-use crate::lobby_service::{LobbyClock, LobbyPlayerPort, LobbyService, PendingMatchPort};
+use crate::lobby_service::{
+    LobbyClock, LobbyPlayerPort, LobbyScope, LobbyService, PendingMatchPort,
+};
+use cama_domain::guild::{GuildId, UserId};
 
 pub const MAX_WINDOW_NAME_LENGTH: usize = 40;
 
@@ -347,7 +349,10 @@ impl CurfewService {
         }
 
         let player_ids = due.keys().map(|discord_id| UserId(*discord_id)).collect();
-        let removed = lobby.remove_players_from_lobby(&player_ids, scope);
+        // A failed write leaves everyone seated for the next sweep.
+        let removed = lobby
+            .remove_players_from_lobby(&player_ids, scope)
+            .unwrap_or_default();
         removed
             .into_iter()
             .filter_map(|user_id| {

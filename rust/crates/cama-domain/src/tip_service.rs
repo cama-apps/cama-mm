@@ -4,7 +4,7 @@
 //! keeps the storage-independent leaderboard aggregates and the fee/tithe
 //! calculation applied before the transfer is attempted.
 
-use crate::mana::ManaEffects;
+use crate::mana::{Land, ManaEffects};
 
 /// One sender or receiver leaderboard aggregate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,8 +29,7 @@ pub struct TipVolume {
 /// at least one coin.
 #[must_use]
 pub fn tip_fee_and_tithe(amount: i64, fee_rate: f64, effects: &ManaEffects) -> (i64, i64) {
-    let fee = if effects.color.as_deref() == Some("White") && effects.plains_tip_fee_rate.is_some()
-    {
+    let fee = if effects.land == Some(Land::Plains) && effects.plains_tip_fee_rate.is_some() {
         0
     } else {
         ((amount as f64 * fee_rate).ceil() as i64).max(1)
@@ -58,7 +57,7 @@ mod tests {
     #[test]
     fn white_plains_waives_the_fee_and_tithe_truncates_with_a_floor() {
         let effects = ManaEffects {
-            color: Some("White".to_owned()),
+            land: Some(Land::Plains),
             plains_tip_fee_rate: Some(0.0),
             plains_tithe_rate: 0.05,
             ..ManaEffects::default()
@@ -68,9 +67,9 @@ mod tests {
     }
 
     #[test]
-    fn plains_fee_rate_without_white_color_still_charges_the_fee() {
+    fn plains_fee_rate_on_another_land_still_charges_the_fee() {
         let effects = ManaEffects {
-            color: Some("Green".to_owned()),
+            land: Some(Land::Forest),
             plains_tip_fee_rate: Some(0.0),
             ..ManaEffects::default()
         };

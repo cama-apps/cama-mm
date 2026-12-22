@@ -8,16 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cama_app::ai_services::AIService;
-use cama_app::dig_neon::{BigWinFlavor, BigWinSource};
 use cama_app::drawing::draw_prediction_market_chart;
-use cama_app::neon_bigwin_media::render_big_win;
-use cama_app::neon_degen::ansi_block;
+use cama_app::neon_bigwin_media::{BigWinFlavor, BigWinSource};
 use cama_app::predictions::position_mark;
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::loan_repository::LoanRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
@@ -32,42 +29,33 @@ use cama_db::predictions_repository::{
     Book, Cancellation, ContractSide, Market, MarketSnapshot, NewLevel, OpenPositionSummary,
     Position, PredictionRepository, PredictionRepositoryError, Trade, TradeReceipt,
 };
+use cama_domain::clock::unix_now;
 use cama_domain::embed_safety::truncate_field;
-use cama_domain::formatting::{format_duration_short, format_grouped};
+use cama_domain::formatting::{JOPACOIN_EMOTE, format_duration_short};
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::prediction_ladder::{adjusted_spread, build_levels};
 use tracing::{debug, warn};
 
 use crate::ApplicationConfig;
 use crate::discord_transport::{
-    DiscordAllowedMentions, DiscordGuildPlayerNameResolver, DiscordIdPlayerNameResolver,
-    DiscordMessage, DiscordTransport, GuildPlayerNameDirectory, GuildPlayerNameResolver,
+    DiscordAllowedMentions, DiscordIdPlayerNameResolver, DiscordMessage, DiscordTransport,
+    GuildPlayerNameDirectory, GuildPlayerNameResolver,
 };
 use crate::gamba_guild_source::GambaGuildSource;
 use crate::ids::signed_id;
-use crate::neon_llm::NeonLlm;
+use crate::neon::NeonDesk;
 use crate::option_ext::{boolean_option, integer_option, string_option};
 use crate::prediction_workers::{
     PredictionDiscordPort, summary_mention_users, unresolved_prediction_text,
 };
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionAttachment,
     InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
     InteractionHandlerError, InteractionModal, InteractionOption, InteractionRequest,
     InteractionResponder, InteractionResponse, InteractionTextInput, RegistrationError,
     RegistrationProvider, RegistryBuilder,
 };
-
-trait PredictionVanityTaxPort: Send + Sync {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64>;
-}
-
-impl PredictionVanityTaxPort for PersistentVanityTaxService {
-    fn taxable_ids(&self, guild_id: i64) -> BTreeSet<i64> {
-        Self::taxable_ids(self, guild_id)
-    }
-}
 
 const PREDICTION_COMPONENT_PREFIX: &str = "predict:";
 const BUY_YES_ID: &str = "predict:buy:yes";
@@ -85,214 +73,6 @@ const FIELD_CAP: usize = 25;
 /// Longest market question accepted, comfortably inside the announcement's
 /// 2000-character message limit and every embed's 4096-character description.
 const MAX_QUESTION_CHARS: usize = 300;
-const JOPACOIN_EMOTE: &str = "<:jopacoin:954159801049440297>";
-const NEON_MESSAGE_DELETE_AFTER: Duration = Duration::from_secs(60);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PredictionBigWin {
-    pub discord_id: i64,
-    pub guild_id: i64,
-    pub channel_id: i64,
-    pub payout: i64,
-}
-
-#[async_trait]
-pub trait PredictionNeonPort: Send + Sync {
-    /// Python's exact `on_big_win(source="prediction", flavor="top_dog")`
-    /// side effect, including invocation-channel delivery and delayed delete.
-    async fn on_big_win(&self, event: PredictionBigWin) -> Result<(), String>;
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PredictionNeonConfig {
-    pub bigwin_floor: f64,
-    pub bigwin_full_payout: i64,
-    pub bigwin_min_payout: i64,
-    pub cooldown_seconds: i64,
-    pub enabled: bool,
-}
-
-impl PredictionNeonConfig {
-    #[must_use]
-    pub fn from_application_config(config: &ApplicationConfig) -> Self {
-        Self {
-            bigwin_floor: config.values.neon_bigwin_floor,
-            bigwin_full_payout: config.values.neon_bigwin_full_payout,
-            bigwin_min_payout: config.values.neon_bigwin_min_payout,
-            cooldown_seconds: config.values.neon_cooldown_seconds,
-            enabled: config.values.neon_degen_enabled,
-        }
-    }
-}
-
-trait PredictionNeonRandomPort: Send + Sync {
-    fn roll(&self, chance: f64) -> bool;
-}
-
-#[derive(Debug)]
-struct ProductionPredictionNeonRandom;
-
-impl PredictionNeonRandomPort for ProductionPredictionNeonRandom {
-    fn roll(&self, chance: f64) -> bool {
-        fastrand::f64() < chance
-    }
-}
-
-#[async_trait]
-trait PredictionNeonSleepPort: Send + Sync {
-    async fn sleep(&self, duration: Duration);
-}
-
-#[derive(Debug)]
-struct TokioPredictionNeonSleep;
-
-#[async_trait]
-impl PredictionNeonSleepPort for TokioPredictionNeonSleep {
-    async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-}
-
-#[derive(Clone)]
-pub struct ProductionPredictionNeonPort {
-    neon_llm: Option<NeonLlm>,
-    config: PredictionNeonConfig,
-    cooldowns: Arc<Mutex<BTreeMap<(i64, i64), Instant>>>,
-    discord: Arc<dyn DiscordTransport>,
-    player_names: Arc<dyn GuildPlayerNameResolver>,
-    random: Arc<dyn PredictionNeonRandomPort>,
-    sleep: Arc<dyn PredictionNeonSleepPort>,
-}
-
-impl ProductionPredictionNeonPort {
-    #[must_use]
-    pub fn new(
-        database_path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        discord: Arc<dyn DiscordTransport>,
-        ai: Option<Arc<AIService>>,
-    ) -> Self {
-        let player_names: Arc<dyn GuildPlayerNameResolver> =
-            Arc::new(DiscordGuildPlayerNameResolver::new(Arc::clone(&discord)));
-        Self {
-            neon_llm: NeonLlm::production(database_path.as_ref(), ai, Arc::clone(&player_names)),
-            config: PredictionNeonConfig::from_application_config(config),
-            cooldowns: Arc::new(Mutex::new(BTreeMap::new())),
-            discord,
-            player_names,
-            random: Arc::new(ProductionPredictionNeonRandom),
-            sleep: Arc::new(TokioPredictionNeonSleep),
-        }
-    }
-
-    #[cfg(all(test, feature = "runtime-test-draft"))]
-    fn with_test_ports(
-        config: PredictionNeonConfig,
-        discord: Arc<dyn DiscordTransport>,
-        random: Arc<dyn PredictionNeonRandomPort>,
-        sleep: Arc<dyn PredictionNeonSleepPort>,
-    ) -> Self {
-        Self {
-            neon_llm: None,
-            config,
-            cooldowns: Arc::new(Mutex::new(BTreeMap::new())),
-            discord,
-            player_names: Arc::new(DiscordIdPlayerNameResolver),
-            random,
-            sleep,
-        }
-    }
-
-    fn ready(&self, event: PredictionBigWin) -> Result<bool, String> {
-        if !self.config.enabled || event.payout < self.config.bigwin_min_payout {
-            return Ok(false);
-        }
-        if self.config.cooldown_seconds <= 0 {
-            return Ok(true);
-        }
-        let cooldown =
-            Duration::from_secs(u64::try_from(self.config.cooldown_seconds).unwrap_or(u64::MAX));
-        let cooldowns = self
-            .cooldowns
-            .lock()
-            .map_err(|_| "prediction Neon cooldown lock poisoned".to_owned())?;
-        Ok(cooldowns
-            .get(&(event.discord_id, event.guild_id))
-            .is_none_or(|fired| fired.elapsed() >= cooldown))
-    }
-
-    fn mark_fired(&self, event: PredictionBigWin) -> Result<(), String> {
-        if self.config.cooldown_seconds > 0 {
-            self.cooldowns
-                .lock()
-                .map_err(|_| "prediction Neon cooldown lock poisoned".to_owned())?
-                .insert((event.discord_id, event.guild_id), Instant::now());
-        }
-        Ok(())
-    }
-
-    fn chance(&self, payout: i64) -> f64 {
-        if self.config.bigwin_full_payout <= 0 {
-            return 0.95;
-        }
-        let fraction = (payout as f64 / self.config.bigwin_full_payout as f64).clamp(0.0, 1.0);
-        self.config.bigwin_floor + (0.95 - self.config.bigwin_floor) * fraction
-    }
-}
-
-fn prediction_neon_fallback(payout: i64) -> String {
-    ansi_block(&format!(
-        "[LEDGER] +{} JC settled. The house keeps receipts on winners too.",
-        format_grouped(payout)
-    ))
-}
-
-#[async_trait]
-impl PredictionNeonPort for ProductionPredictionNeonPort {
-    async fn on_big_win(&self, event: PredictionBigWin) -> Result<(), String> {
-        if !self.ready(event)? || !self.random.roll(self.chance(event.payout)) {
-            return Ok(());
-        }
-        let render_name = self
-            .player_names
-            .names_for_guild(event.guild_id, &[event.discord_id])
-            .unwrap_or_default()
-            .resolve(event.discord_id);
-        let gif = tokio::task::spawn_blocking(move || {
-            render_big_win(
-                &render_name,
-                event.payout,
-                BigWinSource::Prediction,
-                BigWinFlavor::TopDog,
-            )
-            .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("prediction Neon render task failed: {error}"))??;
-        let mut text = prediction_neon_fallback(event.payout);
-        if let Some(llm) = &self.neon_llm {
-            text = llm.text(event.guild_id, Some(event.discord_id), text).await;
-        }
-        self.mark_fired(event)?;
-
-        let channel_id = u64::try_from(event.channel_id)
-            .map_err(|_| "prediction Neon channel ID is outside Discord's range")?;
-        let message =
-            DiscordMessage::default_mentions(InteractionResponse::message(text).attachment(
-                InteractionAttachment::bytes("jopat_terminal.gif", gif.bytes),
-            ));
-        let receipt = self.discord.send_message(channel_id, message).await?;
-        let discord = Arc::clone(&self.discord);
-        let sleep = Arc::clone(&self.sleep);
-        tokio::spawn(async move {
-            sleep.sleep(NEON_MESSAGE_DELETE_AFTER).await;
-            let _ = discord
-                .delete_message(receipt.channel_id, receipt.message_id)
-                .await;
-        });
-        Ok(())
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PredictionMarketSurface {
@@ -446,48 +226,18 @@ pub struct PredictionRuntimePorts {
     pub market_discord: Arc<dyn PredictionDiscordPort>,
     pub gamba_guilds: Arc<dyn GambaGuildSource>,
     pub discord: Arc<dyn DiscordTransport>,
-    pub ai: Option<Arc<AIService>>,
+    pub neon: Arc<NeonDesk>,
 }
 
 impl PredictionRegistrationProvider {
     #[must_use]
-    pub fn new(
-        database_path: impl AsRef<Path>,
-        config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
-        command_discord: Arc<dyn PredictionCommandDiscordPort>,
-        market_discord: Arc<dyn PredictionDiscordPort>,
-        gamba_guilds: Arc<dyn GambaGuildSource>,
-        discord: Arc<dyn DiscordTransport>,
-    ) -> Self {
-        Self::from_ports(
-            database_path,
-            config,
-            vanity_tax,
-            PredictionRuntimePorts {
-                command_discord,
-                market_discord,
-                gamba_guilds,
-                discord,
-                ai: None,
-            },
-        )
-    }
-
-    #[must_use]
     pub fn from_ports(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         ports: PredictionRuntimePorts,
     ) -> Self {
         let path = database_path.as_ref().to_path_buf();
-        let neon: Arc<dyn PredictionNeonPort> = Arc::new(ProductionPredictionNeonPort::new(
-            &path,
-            config,
-            Arc::clone(&ports.discord),
-            ports.ai,
-        ));
         Self {
             handler: Arc::new(PredictionInteractionHandler {
                 predictions: PredictionRepository::new(&path),
@@ -502,7 +252,7 @@ impl PredictionRegistrationProvider {
                 market_discord: ports.market_discord,
                 gamba_guilds: ports.gamba_guilds,
                 discord: ports.discord,
-                neon,
+                neon: ports.neon,
                 player_names: Arc::new(DiscordIdPlayerNameResolver),
                 help_cooldowns: Mutex::new(BTreeMap::new()),
             }),
@@ -542,12 +292,12 @@ struct PredictionInteractionHandler {
     pets: PetEvolutionRepository,
     low_priority: LowPriorityRepository,
     config: PredictionCommandConfig,
-    vanity_tax: Arc<dyn PredictionVanityTaxPort>,
+    vanity_tax: Arc<VanityTaxService>,
     command_discord: Arc<dyn PredictionCommandDiscordPort>,
     market_discord: Arc<dyn PredictionDiscordPort>,
     gamba_guilds: Arc<dyn GambaGuildSource>,
     discord: Arc<dyn DiscordTransport>,
-    neon: Arc<dyn PredictionNeonPort>,
+    neon: Arc<NeonDesk>,
     player_names: Arc<dyn GuildPlayerNameResolver>,
     help_cooldowns: Mutex<BTreeMap<u64, Instant>>,
 }
@@ -898,7 +648,7 @@ impl PredictionInteractionHandler {
         let prediction_id = spawn_sqlite("create prediction market", move || {
             let effects = repository.active_prediction_effects(
                 Some(guild_id),
-                now_seconds(),
+                unix_now(),
                 config.economy_events_enabled,
             )?;
             let levels = configured_levels(
@@ -1424,7 +1174,7 @@ impl PredictionInteractionHandler {
         let (mut open, resolved, cancelled) = spawn_sqlite("list prediction markets", move || {
             let open = repository.list_open_markets_with_refresh(
                 Some(guild_id),
-                now_seconds(),
+                unix_now(),
                 refresh_seconds,
             )?;
             let (resolved, cancelled) = if show_all {
@@ -1626,11 +1376,7 @@ impl PredictionInteractionHandler {
         let repository = self.predictions.clone();
         let refresh_seconds = self.config.refresh_seconds;
         let markets = spawn_sqlite("load prediction refresh status", move || {
-            repository.list_open_markets_with_refresh(
-                Some(guild_id),
-                now_seconds(),
-                refresh_seconds,
-            )
+            repository.list_open_markets_with_refresh(Some(guild_id), unix_now(), refresh_seconds)
         })
         .await?;
         if markets.is_empty() {
@@ -1640,7 +1386,7 @@ impl PredictionInteractionHandler {
             )
             .await;
         }
-        let now = now_seconds();
+        let now = unix_now();
         let mut rows = vec![
             format!(
                 "{:>4}  {:<32}  {:>14}  {:>16}",
@@ -1782,7 +1528,7 @@ impl PredictionInteractionHandler {
         let guild_id = market.guild_id;
         let settings = self.config.refresh_settings(request);
         let Some(refresh) = spawn_sqlite("refresh prediction market", move || {
-            repository.refresh_market(guild_id, prediction_id, now_seconds(), request, &settings)
+            repository.refresh_market(guild_id, prediction_id, unix_now(), request, &settings)
         })
         .await?
         else {
@@ -1936,7 +1682,7 @@ impl PredictionInteractionHandler {
             let effects = repository
                 .active_prediction_effects(
                     Some(market.guild_id),
-                    now_seconds(),
+                    unix_now(),
                     config.economy_events_enabled,
                 )
                 .map_err(|error| error.to_string())?;
@@ -2059,7 +1805,7 @@ impl PredictionInteractionHandler {
             let effects = repository
                 .active_prediction_effects(
                     Some(market_guild_id),
-                    now_seconds(),
+                    unix_now(),
                     config.economy_events_enabled,
                 )
                 .map_err(|error| error.to_string())?;
@@ -2120,22 +1866,25 @@ impl PredictionInteractionHandler {
             .await?;
         }
 
-        // Python evaluates this only after the public settlement chunks have
-        // succeeded and before it rewrites/archives the durable market thread.
-        // Neon remains best-effort: media/provider/Discord failures never turn
-        // a committed settlement into an interaction failure.
-        if let Some(channel_id) = command.channel_id
-            && let Some(participant) = biggest_prediction_winner(&resolution)
-        {
-            let event = PredictionBigWin {
-                discord_id: participant.discord_id,
-                guild_id: resolution.guild_id,
-                channel_id,
-                payout: participant.payout,
-            };
-            if let Err(error) = self.neon.on_big_win(event).await {
-                debug!(prediction_id, %error, "prediction big-win Neon failed");
-            }
+        // The winner's line comes after the public settlement and before the
+        // market thread is rewritten and archived.
+        if let Some(participant) = biggest_prediction_winner(&resolution) {
+            let channel_id = command
+                .channel_id
+                .and_then(|channel_id| u64::try_from(channel_id).ok());
+            let guild_id = resolution.guild_id;
+            let (winner, payout) = (participant.discord_id, participant.payout);
+            self.neon
+                .fire(channel_id, guild_id, Some(winner), move |neon| {
+                    neon.on_big_win(
+                        winner,
+                        guild_id,
+                        BigWinSource::Prediction,
+                        payout,
+                        BigWinFlavor::TopDog,
+                    )
+                })
+                .await;
         }
 
         let repository = self.predictions.clone();
@@ -2287,18 +2036,9 @@ impl PredictionInteractionHandler {
 }
 
 fn prediction_subcommands() -> Vec<CommandOptionSpec> {
-    let mut outcome =
-        CommandOptionSpec::new("outcome", "YES or NO", CommandOptionKind::String).required(true);
-    outcome.choices = vec![
-        CommandOptionChoice::String {
-            name: "YES".to_owned(),
-            value: "yes".to_owned(),
-        },
-        CommandOptionChoice::String {
-            name: "NO".to_owned(),
-            value: "no".to_owned(),
-        },
-    ];
+    let outcome = CommandOptionSpec::new("outcome", "YES or NO", CommandOptionKind::String)
+        .required(true)
+        .string_choices([("YES", "yes"), ("NO", "no")]);
     vec![
         CommandOptionSpec::subcommand(
             "create",
@@ -2423,7 +2163,7 @@ async fn render_market_chart(
             Some(&title),
             &history,
             created_at,
-            now_seconds(),
+            unix_now(),
         )
         .into_inner())
     })
@@ -2467,13 +2207,6 @@ async fn followup(
         .map_err(|error| error.to_string())
 }
 
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs().try_into().unwrap_or(i64::MAX))
-        .unwrap_or_default()
-}
-
 fn parse_side(value: &str) -> Result<ContractSide, String> {
     match value {
         "yes" => Ok(ContractSide::Yes),
@@ -2486,7 +2219,6 @@ fn prediction_trade_error_is_public(error: &PredictionRepositoryError) -> bool {
     !matches!(
         error,
         PredictionRepositoryError::Sqlite(_)
-            | PredictionRepositoryError::ClockBeforeUnixEpoch
             | PredictionRepositoryError::ArithmeticOverflow
             | PredictionRepositoryError::InvalidLevel
             | PredictionRepositoryError::InvalidStatus(_)

@@ -4,8 +4,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use cama_app::blame_luke_media::{
-    BLAME_LUKE_FINAL_HOLD_MS, BLAME_LUKE_FRAME_COUNT, BLAME_LUKE_HEIGHT, BLAME_LUKE_REASONS,
-    BLAME_LUKE_WIDTH, render_blame_luke,
+    BLAME_LUKE_FINAL_HOLD_MS, BLAME_LUKE_HEIGHT, BLAME_LUKE_REASONS, BLAME_LUKE_WIDTH,
+    render_blame_luke,
 };
 use cama_app::dig_assets::{DigRenderPort, MediaFormat, RenderRequest, inspect_media};
 use cama_app::dig_media_runtime::NativeDigRenderer;
@@ -19,8 +19,8 @@ use cama_app::drawing::{
 use cama_app::herogrid::draw_hero_grid;
 use cama_app::neon_degen::GifAsset;
 use cama_app::pet_assets::{
-    FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetRenderRequest, decode_png_raster,
-    inspect_png, render_pet_card,
+    FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetCardRenderer, PetRenderRequest,
+    decode_png_raster, inspect_png,
 };
 use cama_app::post_match_gif_media::render_post_match_gif;
 use cama_app::rating_analysis_command::{
@@ -31,7 +31,7 @@ use cama_app::rating_comparison_service::{
     RatingComparisonMatchData, RatingComparisonResult, RatingSystemStats,
 };
 use cama_app::scout::media::NativeScoutImageRenderer;
-use cama_app::scout::{ScoutData, ScoutHero, ScoutImageRenderer, ScoutReportInput};
+use cama_app::scout::{ScoutData, ScoutHero, ScoutReportInput};
 use cama_db::herogrid_repository::{HeroGridPlayer, HeroGridStat};
 use cama_domain::pet::{PetMood, PetStage};
 use gif::{ColorOutput, DecodeOptions};
@@ -1185,7 +1185,9 @@ fn native_blame_luke_fixture_render_has_exact_playback_contract() {
         .expect("render fixture Blame Luke GIF again");
     assert_eq!(first.bytes, second.bytes);
     assert_eq!(first.selected_index, fixture.blame_luke.selected_index);
-    assert_eq!(first.frame_durations_ms.len(), BLAME_LUKE_FRAME_COUNT);
+    // One frame per reason on the wheel, then the four that hold the result.
+    let expected_frames = BLAME_LUKE_REASONS.len() + 4;
+    assert_eq!(first.frame_durations_ms.len(), expected_frames);
     assert_eq!(
         first.frame_durations_ms.last(),
         Some(&BLAME_LUKE_FINAL_HOLD_MS)
@@ -1209,7 +1211,7 @@ fn native_blame_luke_fixture_render_has_exact_playback_contract() {
         durations.push(u32::from(frame.delay) * 10);
         frame_count += 1;
     }
-    assert_eq!(frame_count, BLAME_LUKE_FRAME_COUNT);
+    assert_eq!(frame_count, expected_frames);
     assert_eq!(durations, first.frame_durations_ms);
     assert_eq!(durations.last(), Some(&BLAME_LUKE_FINAL_HOLD_MS));
 }
@@ -1289,7 +1291,9 @@ fn native_pet_fixture_render_uses_production_hybrid_and_attachment_contract() {
             > 10_000,
         "pet fixture must contain a visible foreground"
     );
-    let procedural = render_pet_card(&request).encode_png();
+    let procedural = HybridPetRenderer::new("no-component-pack")
+        .render(&request)
+        .encode_png();
     assert_ne!(
         first.bytes(),
         procedural,
@@ -1748,7 +1752,6 @@ fn native_terminal_crash_fixture_render_has_exact_playback_contract() {
         first.frame_durations_ms[50..],
         [1_100, 300, 300, 300, 300, 600, 300, 60_000]
     );
-    assert!(first.shared_palette);
     assert_eq!(first.kind, "terminal_crash");
 
     let mut options = DecodeOptions::new();

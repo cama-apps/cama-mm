@@ -7,29 +7,30 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::draft::DraftStateManager;
-use cama_app::embeds::LobbyKind;
 use cama_app::scout::media::{NativeScoutImageRenderer, portrait_png_is_supported};
 use cama_app::scout::{
-    ContextSources, DraftContext, LinksOutcome, LinksRequest, PlayerProfile, ReportOutcome,
-    ReportRequest, ScoutData, ScoutImageRenderer, ScoutReportInput, ScoutService, TeamFilter,
-    Teams, plan_links, plan_report,
+    ContextSources, DraftContext, LinksOutcome, LinksRequest, NO_HERO_DATA_MESSAGE, PlayerProfile,
+    ReportOutcome, ReportRequest, ScoutData, ScoutReportInput, ScoutService, TeamFilter, Teams,
+    plan_links, plan_report,
 };
 use cama_app::trivia_data::{TriviaDataSource, hero_image_url};
 use cama_app::trivia_image_cache::production_steam_image_cache_root;
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::herogrid_repository::{HeroGridRepository, HeroGridTeams, PersistedHeroGridSources};
+use cama_db::opendota_player::OpenDotaPlayerRepository;
 use cama_db::scout_repository::ScoutRepository;
+use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
 use thiserror::Error;
 use tracing::{error, warn};
 
 use crate::discord_transport::{GuildPlayerNameResolver, ScoutChannelPort};
 use crate::embed_colors::{DISCORD_BLUE, DISCORD_GOLD};
 use crate::ids::signed_id;
-use crate::option_ext::string_option;
+use crate::option_ext::{lobby_choice_option, selected_lobby, string_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionAttachment, InteractionButton, InteractionButtonStyle,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionMessageDelivery,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionAttachment, InteractionButton, InteractionButtonStyle, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionMessageDelivery,
     InteractionMessageReceipt, InteractionOption, InteractionRequest, InteractionResponder,
     InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
@@ -95,6 +96,7 @@ impl ScoutRegistrationProvider {
         Ok(Self {
             handler: Arc::new(ScoutHandler {
                 scout_repository: ScoutRepository::new(&database_path),
+                steam_repository: OpenDotaPlayerRepository::new(&database_path),
                 context_repository: HeroGridRepository::new(&database_path),
                 player_repository: PlayerRepository::new(&database_path),
                 player_names,
@@ -112,28 +114,15 @@ impl ScoutRegistrationProvider {
 
 impl RegistrationProvider for ScoutRegistrationProvider {
     fn register(&self, registry: &mut RegistryBuilder) -> Result<(), RegistrationError> {
-        let team = || CommandOptionSpec {
-            choices: vec![
-                string_choice("Radiant", "radiant"),
-                string_choice("Dire", "dire"),
-            ],
-            ..CommandOptionSpec::new(
+        let team = || {
+            CommandOptionSpec::new(
                 "team",
                 "Team to use from the active match: radiant or dire",
                 CommandOptionKind::String,
             )
+            .string_choices([("Radiant", "radiant"), ("Dire", "dire")])
         };
-        let lobby = || CommandOptionSpec {
-            choices: vec![
-                string_choice("🍽️ All You Can Feed", "open"),
-                string_choice("🧀 Whine & Cheese", "lowskill"),
-            ],
-            ..CommandOptionSpec::new(
-                "lobby",
-                "Lobby to use (defaults to the lobby you're in)",
-                CommandOptionKind::String,
-            )
-        };
+        let lobby = || lobby_choice_option("Lobby to use (defaults to the lobby you're in)");
         let players = || {
             CommandOptionSpec::new(
                 "players",
@@ -145,18 +134,16 @@ impl RegistrationProvider for ScoutRegistrationProvider {
             name: "scout".to_owned(),
             description: "Player scouting tools".to_owned(),
             options: vec![
-                CommandOptionSpec::new(
+                CommandOptionSpec::subcommand(
                     "report",
                     "Generate hero scouting report for players",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![players(), team(), lobby()]),
-                CommandOptionSpec::new(
+                    vec![players(), team(), lobby()],
+                ),
+                CommandOptionSpec::subcommand(
                     "links",
                     "List Dotabuff profile links for players in the current game",
-                    CommandOptionKind::Subcommand,
-                )
-                .options(vec![players(), team(), lobby()]),
+                    vec![players(), team(), lobby()],
+                ),
             ],
             handler: self.handler.clone(),
         })?;
@@ -167,15 +154,9 @@ impl RegistrationProvider for ScoutRegistrationProvider {
     }
 }
 
-fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
-    CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    }
-}
-
 struct ScoutHandler {
     scout_repository: ScoutRepository,
+    steam_repository: OpenDotaPlayerRepository,
     context_repository: HeroGridRepository,
     player_repository: PlayerRepository,
     player_names: Arc<dyn GuildPlayerNameResolver>,
@@ -281,7 +262,7 @@ impl ScoutHandler {
         }
         let (subcommand, options) = subcommand(&options)?;
         let team_filter = parse_team(string_option(options, "team"))?;
-        let explicit_lobby = parse_lobby(string_option(options, "lobby"))?;
+        let explicit_lobby = selected_lobby(options)?;
         let mentions = string_option(options, "players").map(str::to_owned);
         let sources = self
             .load_context(guild_id, invoking_user_id)
@@ -347,11 +328,9 @@ impl ScoutHandler {
     ) -> Result<(), InteractionHandlerError> {
         let initial_plan = plan_report(&ReportRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: mentions.as_deref(),
             team_filter,
             explicit_lobby,
-            has_hero_data: true,
         });
         let plan = match initial_plan {
             ReportOutcome::Message(message) => {
@@ -379,19 +358,8 @@ impl ScoutHandler {
         .map_err(|error| format!("Scout report task failed: {error}"))?
         .map_err(InteractionHandlerError::from)?;
         if loaded.0.heroes.is_empty() {
-            let outcome = plan_report(&ReportRequest {
-                sources: &sources,
-                has_invoking_user: true,
-                mentions: mentions.as_deref(),
-                team_filter,
-                explicit_lobby,
-                has_hero_data: false,
-            });
-            let ReportOutcome::Message(message) = outcome else {
-                return Err("Scout empty-data plan unexpectedly requested rendering".into());
-            };
             return responder
-                .followup(InteractionResponse::message(message))
+                .followup(InteractionResponse::message(NO_HERO_DATA_MESSAGE))
                 .await
                 .map_err(|error| error.to_string().into());
         }
@@ -475,7 +443,6 @@ impl ScoutHandler {
         if ids.is_empty() {
             let outcome = plan_links(&LinksRequest {
                 sources: &sources,
-                has_invoking_user: true,
                 mentions: mentions.as_deref(),
                 team_filter,
                 explicit_lobby,
@@ -497,7 +464,7 @@ impl ScoutHandler {
             .filter_map(|id| player_names.cached_name(*id).map(|name| (*id, name)))
             .collect::<BTreeMap<_, _>>();
         let player_repository = self.player_repository.clone();
-        let scout_repository = self.scout_repository.clone();
+        let steam_repository = self.steam_repository.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let players = player_repository
                 .get_by_ids(&ids, Some(guild_id))
@@ -515,9 +482,11 @@ impl ScoutHandler {
                 .iter()
                 .map(|profile| profile.discord_id)
                 .collect::<Vec<_>>();
-            let steam_ids = scout_repository
+            let steam_ids = steam_repository
                 .get_steam_ids_bulk(&registered, Some(guild_id))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .collect();
             Ok::<_, String>((profiles, steam_ids))
         })
         .await
@@ -529,7 +498,6 @@ impl ScoutHandler {
         }
         match plan_links(&LinksRequest {
             sources: &sources,
-            has_invoking_user: true,
             mentions: mentions.as_deref(),
             team_filter,
             explicit_lobby,
@@ -871,10 +839,7 @@ fn runtime_sources(
                 dire: draft.dire_player_ids.clone(),
             },
             player_pool: draft.player_pool_ids.clone(),
-            lobby_kind: match draft.lobby_kind {
-                cama_app::draft::LobbyKind::Open => LobbyKind::Open,
-                cama_app::draft::LobbyKind::LowSkill => LobbyKind::LowSkill,
-            },
+            lobby_kind: draft.lobby_kind,
         }
     });
     ContextSources {
@@ -916,8 +881,8 @@ fn link_player_ids(
     if !mentioned.is_empty() {
         return Ok(stable_unique(&mentioned));
     }
-    let context = cama_app::scout::resolve_team_context(sources, true, explicit_lobby)
-        .map_err(|_| cama_app::scout::AMBIGUOUS_LOBBY_MESSAGE.to_owned())?;
+    let context = cama_app::scout::resolve_team_context(sources, explicit_lobby)
+        .map_err(|_| AMBIGUOUS_LOBBY_MESSAGE.to_owned())?;
     if context.split {
         return Ok(match team_filter {
             Some(TeamFilter::Radiant) => context.radiant,
@@ -954,15 +919,6 @@ fn parse_team(value: Option<&str>) -> Result<Option<TeamFilter>, String> {
         Some("radiant") => Ok(Some(TeamFilter::Radiant)),
         Some("dire") => Ok(Some(TeamFilter::Dire)),
         Some(value) => Err(format!("invalid Scout team {value:?}")),
-    }
-}
-
-fn parse_lobby(value: Option<&str>) -> Result<Option<LobbyKind>, String> {
-    match value {
-        None => Ok(None),
-        Some("open") => Ok(Some(LobbyKind::Open)),
-        Some("lowskill") => Ok(Some(LobbyKind::LowSkill)),
-        Some(value) => Err(format!("invalid Scout lobby {value:?}")),
     }
 }
 

@@ -1,34 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
-
 use super::*;
 
 const USER: i64 = 1;
 const GUILD: i64 = 123;
-
-#[derive(Clone)]
-struct ConcurrencyTracker {
-    barrier: Arc<Barrier>,
-    active: Arc<AtomicUsize>,
-    peak: Arc<AtomicUsize>,
-}
-
-impl ConcurrencyTracker {
-    fn new(worker_count: usize) -> Self {
-        Self {
-            barrier: Arc::new(Barrier::new(worker_count)),
-            active: Arc::new(AtomicUsize::new(0)),
-            peak: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn visit(&self) {
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(active, Ordering::SeqCst);
-        self.barrier.wait();
-        self.active.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 #[derive(Clone, Default)]
 struct FakeHistoryPort {
@@ -40,20 +13,10 @@ struct FakeHistoryPort {
     disbursements: Vec<DisbursementHistoryRow>,
     bonuses: Vec<MatchBonusHistoryRow>,
     dig: Option<Vec<DigHistoryRow>>,
-    tracker: Option<ConcurrencyTracker>,
-}
-
-impl FakeHistoryPort {
-    fn track(&self) {
-        if let Some(tracker) = &self.tracker {
-            tracker.visit();
-        }
-    }
 }
 
 impl BalanceHistoryPort for FakeHistoryPort {
     fn bet_history(&self, _discord_id: DiscordId, _guild_id: GuildId) -> Vec<BetHistoryRow> {
-        self.track();
         self.bets.clone()
     }
 
@@ -62,12 +25,10 @@ impl BalanceHistoryPort for FakeHistoryPort {
         _discord_id: DiscordId,
         _guild_id: GuildId,
     ) -> Vec<PredictionHistoryRow> {
-        self.track();
         self.predictions.clone()
     }
 
     fn wheel_history(&self, _discord_id: DiscordId, _guild_id: GuildId) -> Vec<WheelHistoryRow> {
-        self.track();
         self.wheel.clone()
     }
 
@@ -76,12 +37,10 @@ impl BalanceHistoryPort for FakeHistoryPort {
         _discord_id: DiscordId,
         _guild_id: GuildId,
     ) -> Vec<DoubleOrNothingHistoryRow> {
-        self.track();
         self.doubles.clone()
     }
 
     fn tip_history(&self, _discord_id: DiscordId, _guild_id: GuildId) -> Vec<TipHistoryRow> {
-        self.track();
         self.tips.clone()
     }
 
@@ -90,7 +49,6 @@ impl BalanceHistoryPort for FakeHistoryPort {
         _discord_id: DiscordId,
         _guild_id: GuildId,
     ) -> Vec<DisbursementHistoryRow> {
-        self.track();
         self.disbursements.clone()
     }
 
@@ -99,7 +57,6 @@ impl BalanceHistoryPort for FakeHistoryPort {
         _discord_id: DiscordId,
         _guild_id: GuildId,
     ) -> Vec<MatchBonusHistoryRow> {
-        self.track();
         self.bonuses.clone()
     }
 
@@ -108,7 +65,6 @@ impl BalanceHistoryPort for FakeHistoryPort {
         _discord_id: DiscordId,
         _guild_id: GuildId,
     ) -> Option<Vec<DigHistoryRow>> {
-        self.track();
         self.dig.clone()
     }
 }
@@ -160,29 +116,6 @@ fn test_empty_history_returns_empty_series_and_totals() {
     assert!(history.series.is_empty());
     assert!(history.source_totals.is_empty());
     assert!(history.chart_points().is_empty());
-}
-
-#[test]
-fn test_async_history_loads_all_sources_concurrently() {
-    let base = FakeHistoryPort {
-        bets: vec![bet(2_000, 10, 1)],
-        wheel: vec![WheelHistoryRow {
-            spin_time: 1_000,
-            result: 20,
-            outcome_metadata: None,
-        }],
-        dig: Some(Vec::new()),
-        ..FakeHistoryPort::default()
-    };
-    let expected = service(base.clone()).get_balance_event_series(USER, GUILD);
-    let tracker = ConcurrencyTracker::new(8);
-    let mut concurrent = base;
-    concurrent.tracker = Some(tracker.clone());
-    let actual = service(concurrent)
-        .get_balance_event_series_concurrently(USER, GUILD)
-        .expect("parallel history");
-    assert_eq!(actual, expected);
-    assert_eq!(tracker.peak.load(Ordering::SeqCst), 8);
 }
 
 #[test]

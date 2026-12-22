@@ -29,10 +29,9 @@ use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResol
 use crate::ids::signed_id;
 use crate::option_ext::{string_option, user_option};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionRequest,
-    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
-    RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionAttachment, InteractionEmbed,
+    InteractionHandler, InteractionHandlerError, InteractionRequest, InteractionResponder,
+    InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 
 const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
@@ -125,23 +124,15 @@ impl RegistrationProvider for RatingAnalysisRegistrationProvider {
 }
 
 fn action_option() -> CommandOptionSpec {
-    let mut option =
-        CommandOptionSpec::new("action", "Action to perform", CommandOptionKind::String)
-            .required(true);
-    option.choices = [
-        ("compare - Show Glicko vs OpenSkill comparison", "compare"),
-        ("calibration - Show calibration curves", "calibration"),
-        ("trend - Show accuracy over time", "trend"),
-        ("backfill - Recalculate OpenSkill from history", "backfill"),
-        ("player - Show player's OpenSkill rating details", "player"),
-    ]
-    .into_iter()
-    .map(|(name, value)| CommandOptionChoice::String {
-        name: name.to_owned(),
-        value: value.to_owned(),
-    })
-    .collect();
-    option
+    CommandOptionSpec::new("action", "Action to perform", CommandOptionKind::String)
+        .required(true)
+        .string_choices([
+            ("compare - Show Glicko vs OpenSkill comparison", "compare"),
+            ("calibration - Show calibration curves", "calibration"),
+            ("trend - Show accuracy over time", "trend"),
+            ("backfill - Recalculate OpenSkill from history", "backfill"),
+            ("player - Show player's OpenSkill rating details", "player"),
+        ])
 }
 
 struct RatingAnalysisHandler {
@@ -384,8 +375,7 @@ impl ProductionComparisonPort {
         &self,
         guild_id: Option<i64>,
     ) -> Result<Option<cama_app::rating_comparison_service::RatingComparisonResult>, String> {
-        RatingComparisonService::with_openskill(self, self.openskill.clone())
-            .analyze_rating_systems(guild_id)
+        RatingComparisonService::new(self, self.openskill.clone()).analyze_rating_systems(guild_id)
     }
 }
 

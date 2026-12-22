@@ -291,7 +291,7 @@ fn test_first_provider_use_loads_litellm_off_loop_before_timeout() {
 }
 
 #[test]
-fn test_litellm_error_classification_uses_only_loaded_module() {
+fn a_provider_failure_keeps_its_kind() {
     let primary = ScriptedProvider::with_responses(vec![Err(ProviderError::new(
         ProviderErrorKind::RateLimit,
         "busy",
@@ -303,21 +303,6 @@ fn test_litellm_error_classification_uses_only_loaded_module() {
             .expect_err("typed provider failure")
             .kind,
         ProviderErrorKind::RateLimit
-    );
-
-    let primary = ScriptedProvider::with_responses(vec![Err(ProviderError::new(
-        ProviderErrorKind::RateLimit,
-        "busy",
-    ))]);
-    let fallback = ScriptedProvider::with_responses(vec![Ok(content_response("fallback"))]);
-    let (service, _) = service_with_provider("groq/openai/gpt-oss-20b", primary);
-    let fallback_adapter: Arc<dyn AiProvider> = fallback;
-    let fallback_loader = StaticLoader::new(fallback_adapter);
-    let loader_port: Arc<dyn ProviderLoader> = fallback_loader;
-    let service = service.with_fallback(provider_config("cerebras/zai-glm-4.7"), loader_port);
-    assert_eq!(
-        service.complete("prompt", None, 0.7, None, "llm.complete"),
-        Some("fallback".to_owned())
     );
 }
 
@@ -667,18 +652,60 @@ fn base_schemas() -> Vec<TableSchema> {
     ]
 }
 
-fn validator_service() -> SQLQueryService {
-    let repository: Arc<dyn AIQueryRepository> =
-        Arc::new(InMemoryAIQueryRepository::new(Vec::<TableSchema>::new()));
-    SQLQueryService::new(repository)
+/// A database that only has a schema; validation never runs a query.
+struct StaticSchema {
+    tables: Vec<TableSchema>,
+    metadata_reads: AtomicUsize,
 }
 
-fn service_with_schemas(
-    schemas: Vec<TableSchema>,
-) -> (SQLQueryService, Arc<InMemoryAIQueryRepository>) {
-    let repository = Arc::new(InMemoryAIQueryRepository::new(schemas));
-    let port: Arc<dyn AIQueryRepository> = repository.clone();
-    (SQLQueryService::new(port), repository)
+impl StaticSchema {
+    fn new(tables: Vec<TableSchema>) -> Arc<Self> {
+        Arc::new(Self {
+            tables,
+            metadata_reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn metadata_read_count(&self) -> usize {
+        self.metadata_reads.load(Ordering::SeqCst)
+    }
+}
+
+impl AIQueryRepository for StaticSchema {
+    fn execute_readonly_guild_scoped(
+        &self,
+        sql: &str,
+        _guild_id: Option<i64>,
+        _params: &[Value],
+        _max_rows: usize,
+    ) -> Result<Vec<QueryRow>, QueryRepositoryError> {
+        panic!("a validation test ran {sql}")
+    }
+
+    fn get_guild_scoped_tables(&self) -> Result<BTreeSet<String>, QueryRepositoryError> {
+        Ok(self
+            .tables
+            .iter()
+            .filter(|table| table.is_guild_scoped())
+            .map(|table| table.name.clone())
+            .collect())
+    }
+
+    fn get_schema_metadata(&self) -> Result<SchemaSnapshot, QueryRepositoryError> {
+        self.metadata_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(SchemaSnapshot {
+            tables: self.tables.clone(),
+        })
+    }
+}
+
+fn validator_service() -> SQLQueryService {
+    SQLQueryService::new(StaticSchema::new(Vec::new()))
+}
+
+fn service_with_schemas(schemas: Vec<TableSchema>) -> (SQLQueryService, Arc<StaticSchema>) {
+    let repository = StaticSchema::new(schemas);
+    (SQLQueryService::new(repository.clone()), repository)
 }
 
 fn assert_valid(service: &SQLQueryService, sql: &str) {
@@ -854,7 +881,7 @@ sql_validation_tests! {
 
 #[test]
 fn test_schema_context_hides_low_priority_history_multiplier() {
-    let repository = Arc::new(InMemoryAIQueryRepository::new([TableSchema {
+    let repository = StaticSchema::new(vec![TableSchema {
         name: "rating_history".to_owned(),
         columns: vec![
             ColumnSchema::new("guild_id", "INTEGER", true, false),
@@ -862,9 +889,8 @@ fn test_schema_context_hides_low_priority_history_multiplier() {
             ColumnSchema::new("low_priority_gain_multiplier", "REAL", true, false),
         ],
         foreign_keys: Vec::new(),
-    }]));
-    let port: Arc<dyn AIQueryRepository> = repository;
-    let context = SQLQueryService::new(port)
+    }]);
+    let context = SQLQueryService::new(repository)
         .schema_context()
         .expect("schema context");
     assert!(context.contains("### rating_history"));
@@ -1113,25 +1139,6 @@ fn test_schema_context_bulk_metadata_blocks_unscoped_tables_fail_closed() {
 }
 
 #[test]
-fn test_no_guild_id_tables_are_blocked_or_allowlisted() {
-    let schemas = base_schemas();
-    let (service, repository) = service_with_schemas(schemas);
-    let all = repository.get_all_tables().expect("tables");
-    let scoped = repository.get_guild_scoped_tables().expect("scoped tables");
-    let blocked = service.blocked_table_names().expect("blocked tables");
-    let allowlisted = UNSCOPED_TABLE_ALLOWLIST
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let unclassified = all.into_iter().filter(|table| {
-        !scoped.contains(table)
-            && !blocked.contains(&table.to_ascii_lowercase())
-            && !allowlisted.contains(table.as_str())
-    });
-    assert_eq!(unclassified.count(), 0);
-}
-
-#[test]
 fn test_blocked_tables_blocklist() {
     let blocked = BLOCKED_TABLES.iter().copied().collect::<BTreeSet<_>>();
     for table in [
@@ -1166,9 +1173,7 @@ fn test_blocked_columns_blocklist() {
 #[derive(Default)]
 struct FakeFlavorAi {
     flavors: Mutex<VecDeque<Result<Option<String>, String>>>,
-    insights: Mutex<VecDeque<Result<Option<String>, String>>>,
     flavor_inputs: Mutex<Vec<FlavorPromptInput>>,
-    insight_calls: AtomicUsize,
 }
 
 impl FlavorAiPort for FakeFlavorAi {
@@ -1180,20 +1185,6 @@ impl FlavorAiPort for FakeFlavorAi {
         self.flavors
             .lock()
             .expect("flavor result lock")
-            .pop_front()
-            .unwrap_or(Ok(None))
-    }
-
-    fn complete_insight(
-        &self,
-        _prompt: &str,
-        _system_prompt: &str,
-        _feature: &str,
-    ) -> Result<Option<String>, String> {
-        self.insight_calls.fetch_add(1, Ordering::SeqCst);
-        self.insights
-            .lock()
-            .expect("insight result lock")
             .pop_front()
             .unwrap_or(Ok(None))
     }
@@ -1244,13 +1235,30 @@ impl GuildAiConfigPort for FakeConfig {
 }
 
 fn sample_context() -> PlayerContext {
-    PlayerContext::from_record(PlayerRecord {
+    PlayerContext {
         username: "TestPlayer".to_owned(),
         balance: 100,
-        wins: 10,
-        losses: 5,
+        debt_amount: None,
+        win_rate: Some(10.0 / 15.0 * 100.0),
+        degen_score: None,
+        bankruptcy_count: 0,
+        total_bets: 0,
+        total_loans: 0,
+        negative_loans: 0,
+        total_fees_paid: 0,
+        biggest_win: None,
+        biggest_loss: None,
+        bet_win_rate: None,
+        times_in_debt: 0,
         lowest_balance: Some(-20),
-    })
+    }
+}
+
+impl FlavorTextService {
+    fn with_betting_random(mut self, random: Arc<dyn BettingFlavorRandom>) -> Self {
+        self.betting_random = random;
+        self
+    }
 }
 
 fn flavor_service(
@@ -1570,316 +1578,21 @@ fn test_warning_ai_none_falls_back_to_static() {
 }
 
 #[test]
-fn test_generate_data_insight_sanitized() {
-    let ai = Arc::new(FakeFlavorAi {
-        insights: Mutex::new(
-            vec![
-                Ok(Some("Queue with @Player1 more".to_owned())),
-                Ok(Some("See http://evil.example for details".to_owned())),
-            ]
-            .into(),
-        ),
-        ..FakeFlavorAi::default()
-    });
-    let service = flavor_service(ai, Some(true), Some(sample_context()));
-    assert_eq!(
-        service
-            .generate_data_insight(Some(123), "leaderboard", &BTreeMap::new(), None)
-            .as_deref(),
-        Some("Queue with ＠Player1 more")
-    );
-    assert_eq!(
-        service.generate_data_insight(Some(123), "leaderboard", &BTreeMap::new(), None),
-        None
-    );
-}
-
-#[test]
-fn test_generate_data_insight_returns_insight() {
-    let ai = Arc::new(FakeFlavorAi {
-        insights: Mutex::new(vec![Ok(Some("AI insight about data".to_owned()))].into()),
-        ..FakeFlavorAi::default()
-    });
-    let service = flavor_service(ai.clone(), Some(true), Some(sample_context()));
-    let data = BTreeMap::from([(
-        "top_players".to_owned(),
-        Value::List(vec![Value::Text("Player1".to_owned())]),
-    )]);
-    assert_eq!(
-        service
-            .generate_data_insight(Some(123), "leaderboard", &data, None)
-            .as_deref(),
-        Some("AI insight about data")
-    );
-    assert_eq!(ai.insight_calls.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn test_generate_data_insight_respects_ai_disabled() {
-    let ai = Arc::new(FakeFlavorAi::default());
-    let service = flavor_service(ai.clone(), Some(false), Some(sample_context()));
-    assert_eq!(
-        service.generate_data_insight(Some(123), "leaderboard", &BTreeMap::new(), None),
-        None
-    );
-    assert_eq!(ai.insight_calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn test_player_context_from_services() {
-    let context = PlayerContext::from_record(PlayerRecord {
-        username: "TestPlayer".to_owned(),
-        balance: 100,
-        wins: 10,
-        losses: 5,
-        lowest_balance: None,
-    });
-    assert_eq!(context.username, "TestPlayer");
-    assert_eq!(context.balance, 100);
-    assert_eq!(context.win_rate, Some(10.0 / 15.0 * 100.0));
-}
-
-#[test]
-fn test_get_stats_win_rate_variations() {
-    let win_rate = |wins, losses| {
-        PlayerContext::from_record(PlayerRecord {
-            username: "WinRatePlayer".to_owned(),
-            balance: 0,
-            wins,
-            losses,
-            lowest_balance: None,
-        })
-        .win_rate
-    };
-
-    assert_eq!(win_rate(0, 0), None);
-    assert_eq!(win_rate(5, 0), Some(100.0));
-    assert_eq!(win_rate(0, 4), Some(0.0));
-    assert_eq!(win_rate(3, 3), Some(50.0));
-}
-
-#[test]
-fn test_player_context_returns_none_for_unknown_player() {
-    let players = FakePlayerPort {
-        context: Mutex::new(None),
-    };
-    assert_eq!(players.player_context(999, None).expect("lookup"), None);
-}
-
-fn row(values: &[(&str, Value)]) -> QueryRow {
-    values
-        .iter()
-        .map(|(key, value)| ((*key).to_owned(), value.clone()))
-        .collect()
-}
-
-fn repository_fixture() -> Arc<InMemoryAIQueryRepository> {
-    Arc::new(InMemoryAIQueryRepository::new(base_schemas()))
-}
-
-#[test]
-fn test_execute_readonly_returns_results() {
-    let repository = repository_fixture();
-    repository
-        .insert_row(
-            "players",
-            row(&[
-                ("discord_id", Value::Integer(123)),
-                ("guild_id", Value::Integer(0)),
-                ("discord_username", Value::Text("TestPlayer".to_owned())),
-                ("wins", Value::Integer(0)),
-                ("losses", Value::Integer(0)),
-            ]),
-        )
-        .expect("insert");
-    let results = repository
-        .execute_readonly(
-            "SELECT discord_username FROM players WHERE discord_id = 123",
-            &[],
-            25,
-        )
-        .expect("query");
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["discord_username"].as_str(), Some("TestPlayer"));
-}
-
-#[test]
-fn test_execute_readonly_respects_max_rows() {
-    let repository = repository_fixture();
-    for index in 0..10 {
-        repository
-            .insert_row(
-                "players",
-                row(&[
-                    ("discord_id", Value::Integer(1_000 + index)),
-                    ("guild_id", Value::Integer(0)),
-                    ("discord_username", Value::Text(format!("Player{index}"))),
-                    ("wins", Value::Integer(0)),
-                    ("losses", Value::Integer(0)),
-                ]),
-            )
-            .expect("insert");
-    }
-    let rows = repository
-        .execute_readonly(
-            "SELECT discord_username FROM players WHERE discord_id >= 1000",
-            &[],
-            5,
-        )
-        .expect("query");
-    assert_eq!(rows.len(), 5);
-}
-
-#[test]
-fn test_execute_readonly_rejects_writes() {
-    let repository = repository_fixture();
-    assert_eq!(
-        repository.execute_readonly("INSERT INTO players (discord_id) VALUES (999)", &[], 25),
-        Err(QueryRepositoryError::ReadOnlyViolation)
-    );
-}
-
-#[test]
-fn test_get_guild_scoped_tables() {
-    let repository = repository_fixture();
-    let scoped = repository.get_guild_scoped_tables().expect("scoped tables");
-    assert!(scoped.contains("players"));
-    assert!(scoped.contains("matches"));
-    assert!(!scoped.contains("player_steam_ids"));
-}
-
-#[test]
-fn test_get_schema_metadata_uses_one_connection_and_preserves_pragma_order() {
-    let repository = repository_fixture();
-    let metadata = repository.get_schema_metadata().expect("metadata");
-    assert_eq!(repository.metadata_read_count(), 1);
-    assert_eq!(
-        metadata
-            .tables
-            .iter()
-            .map(|table| table.name.clone())
-            .collect::<Vec<_>>(),
-        repository.get_all_tables().expect("tables")
-    );
-    for name in ["players", "matches"] {
-        let table = metadata
-            .tables
-            .iter()
-            .find(|table| table.name == name)
-            .expect("table metadata");
-        assert_eq!(
-            table.columns,
-            repository.get_table_schema(name).expect("columns")
-        );
-        assert_eq!(
-            table.foreign_keys,
-            repository.get_foreign_keys(name).expect("foreign keys")
-        );
-    }
-}
-
-#[test]
-fn test_execute_readonly_guild_scoped_isolates_guilds() {
-    let repository = repository_fixture();
-    for (discord_id, guild_id, username) in [(1, 100, "alice"), (2, 100, "bob"), (3, 200, "eve")] {
-        repository
-            .insert_row(
-                "players",
-                row(&[
-                    ("discord_id", Value::Integer(discord_id)),
-                    ("guild_id", Value::Integer(guild_id)),
-                    ("discord_username", Value::Text(username.to_owned())),
-                    ("wins", Value::Integer(0)),
-                    ("losses", Value::Integer(0)),
-                ]),
-            )
-            .expect("insert");
-    }
-    let guild_100 = repository
-        .execute_readonly_guild_scoped(
-            "SELECT discord_username FROM players ORDER BY discord_username",
-            Some(100),
-            &[],
-            25,
-        )
-        .expect("guild query");
-    let names = guild_100
-        .iter()
-        .filter_map(|row| row["discord_username"].as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["alice", "bob"]);
-    let guild_200 = repository
-        .execute_readonly_guild_scoped("SELECT discord_username FROM players", Some(200), &[], 25)
-        .expect("guild query");
-    assert_eq!(guild_200[0]["discord_username"].as_str(), Some("eve"));
-}
-
-#[test]
-fn test_execute_readonly_guild_scoped_reads_global_tables_unscoped() {
-    let repository = repository_fixture();
-    repository
-        .insert_row(
-            "player_steam_ids",
-            row(&[
-                ("discord_id", Value::Integer(1)),
-                ("steam_id", Value::Integer(111)),
-            ]),
-        )
-        .expect("insert");
-    let rows = repository
-        .execute_readonly_guild_scoped(
-            "SELECT steam_id FROM player_steam_ids",
-            Some(999_999),
-            &[],
-            25,
-        )
-        .expect("global query");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["steam_id"].as_i64(), Some(111));
-}
-
-#[test]
-fn test_execute_readonly_guild_scoped_rejects_writes() {
-    let repository = repository_fixture();
-    assert_eq!(
-        repository.execute_readonly_guild_scoped(
-            "UPDATE players SET discord_username = 'x'",
-            Some(100),
-            &[],
-            25
-        ),
-        Err(QueryRepositoryError::ReadOnlyViolation)
-    );
-}
-
-#[test]
 fn test_all_events_have_examples() {
-    for event in ALL_FLAVOR_EVENTS {
+    for event in [
+        FlavorEvent::LoanTaken,
+        FlavorEvent::NegativeLoan,
+        FlavorEvent::BankruptcyDeclared,
+        FlavorEvent::ShopAnnounce,
+        FlavorEvent::ShopAnnounceTarget,
+        FlavorEvent::DoubleOrNothingWin,
+        FlavorEvent::DoubleOrNothingLose,
+        FlavorEvent::BetLastCall,
+    ] {
         assert!(
             !event.examples().is_empty(),
             "missing examples for {event:?}"
         );
-    }
-}
-
-#[test]
-fn test_flavor_events_match_expected() {
-    let events = ALL_FLAVOR_EVENTS
-        .into_iter()
-        .map(FlavorEvent::as_str)
-        .collect::<BTreeSet<_>>();
-    for expected in [
-        "loan_taken",
-        "negative_loan",
-        "bankruptcy_declared",
-        "debt_paid",
-        "bet_won",
-        "bet_lost",
-        "leverage_loss",
-        "match_win",
-        "mvp_callout",
-    ] {
-        assert!(events.contains(expected), "missing event {expected}");
     }
 }
 

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use cama_domain::clock::unix_now;
 use cama_domain::disbursement::{
     DistributionMethod, PlayerSnapshot, calculate_method_distributions,
 };
@@ -106,8 +107,6 @@ pub enum DisbursementRepositoryError {
     InsufficientFunds { available: i64, minimum: i64 },
     #[error("disbursement amount arithmetic overflowed")]
     AmountOverflow,
-    #[error("Disbursement aborted: recipient {0} is not registered")]
-    MissingRecipient(i64),
     #[error("Insufficient funds in nonprofit. Available: {available}, needed: {needed}")]
     InsufficientDistributionFunds { available: i64, needed: i64 },
     #[error(transparent)]
@@ -309,7 +308,7 @@ impl DisbursementRepository {
         if active_id != proposal_id {
             return Err(DisbursementRepositoryError::StaleProposal);
         }
-        let now = unix_seconds();
+        let now = unix_now();
         transaction.execute(
             "INSERT INTO disburse_votes(guild_id, proposal_id, discord_id, vote_method, voted_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -478,7 +477,7 @@ impl DisbursementRepository {
             "INSERT INTO disburse_history
                  (guild_id, disbursed_at, total_amount, method, recipient_count, recipients)
              VALUES (?1, ?2, ?3, ?4, 0, '[]')",
-            params![guild_id, unix_seconds(), amount, method],
+            params![guild_id, unix_now(), amount, method],
         )?;
         transaction.commit()?;
         Ok(amount)
@@ -591,7 +590,7 @@ impl DisbursementRepository {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     guild_id,
-                    unix_seconds(),
+                    unix_now(),
                     total,
                     method,
                     i64::try_from(distributions.len()).unwrap_or(i64::MAX),
@@ -842,17 +841,9 @@ fn archive_votes(
               proposal_outcome, finalized_at)
          SELECT guild_id, proposal_id, discord_id, vote_method, voted_at, ?1, ?2
          FROM disburse_votes WHERE guild_id = ?3 AND proposal_id = ?4",
-        params![outcome, unix_seconds(), guild_id, proposal_id],
+        params![outcome, unix_now(), guild_id, proposal_id],
     )?;
     Ok(())
-}
-
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
 }
 
 #[cfg(test)]

@@ -11,45 +11,6 @@ use cama_db::dota_bet_seed_repository::BettingTeam;
 
 pub type DiscordId = i64;
 
-pub use crate::vanity_tax_service::DEFAULT_VANITY_TAX_BASIS_POINTS;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Team {
-    pub player_ids: Vec<DiscordId>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RatingSystem {
-    OpenSkill,
-    Glicko,
-    Jopacoin,
-}
-
-impl RatingSystem {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenSkill => "openskill",
-            Self::Glicko => "glicko",
-            Self::Jopacoin => "jopacoin",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingMatchState {
-    pub radiant_team_ids: Vec<DiscordId>,
-    pub dire_team_ids: Vec<DiscordId>,
-    pub shuffle_timestamp: i64,
-    pub bet_lock_until: i64,
-    pub is_draft: bool,
-    pub is_bomb_pot: bool,
-    pub is_openskill_shuffle: bool,
-    pub balancing_rating_system: RatingSystem,
-}
-
-impl PendingMatchState {}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WealthSnapshot {
     pub discord_id: DiscordId,

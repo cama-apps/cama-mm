@@ -8,7 +8,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
@@ -16,9 +15,10 @@ use cama_app::duel::{
     CommandError, DuelApplicationService, DuelEvolutionPort, FlavorEvent, TRIAL_BY_COMBAT_RULES,
     resolution_detail,
 };
-use cama_app::service_container::PersistentVanityTaxService;
+use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::duel_repository::{DuelChallenge, DuelChallengeRepository, DuelStatus, DuelTrial};
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
+use cama_domain::clock::unix_now;
 use cama_domain::formatting::escape_discord_text;
 use cama_domain::pet_evolution::PetActivity;
 
@@ -34,11 +34,11 @@ use crate::ids::{signed_id, unsigned_id};
 use crate::option_ext::{integer_option, string_option, user_option};
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
-    InteractionActionRow, InteractionButton, InteractionButtonStyle, InteractionEmbed,
-    InteractionHandler, InteractionHandlerError, InteractionMessageReceipt, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, RegistrationError,
-    RegistrationProvider, RegistryBuilder,
+    CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
+    InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
+    InteractionHandlerError, InteractionMessageReceipt, InteractionOption, InteractionRequest,
+    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 
 const COMPONENT_PREFIX: &str = "duel:";
@@ -55,7 +55,7 @@ impl DuelRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
         config: &ApplicationConfig,
-        vanity_tax: Arc<PersistentVanityTaxService>,
+        vanity_tax: Arc<VanityTaxService>,
         discord: Arc<dyn DiscordTransport>,
         ai_service: Option<Arc<AIService>>,
     ) -> Self {
@@ -401,7 +401,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.mark_delivery_failed(challenge_id, guild_id, actor_id)
@@ -508,7 +508,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.issue(
@@ -600,7 +600,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.bind_message(
@@ -630,7 +630,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.mark_delivery_failed(challenge_id, guild_id, actor_id)
@@ -686,7 +686,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.respond_to(guild_id, recipient_id, &choice, challenge_id)
@@ -859,7 +859,7 @@ impl DuelInteractionHandler {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
-                move || now as f64,
+                now,
                 RepositoryDuelEvolution(evolution),
             );
             service.resolve(
@@ -918,76 +918,53 @@ impl DuelInteractionHandler {
 }
 
 fn duel_subcommands() -> Vec<CommandOptionSpec> {
-    let mut wager = CommandOptionSpec::new(
+    let wager = CommandOptionSpec::new(
         "wager",
         "Wager per duelist (500-1000 JC)",
         CommandOptionKind::Integer,
     )
-    .required(true);
-    wager.min_integer = Some(500);
-    wager.max_integer = Some(1_000);
+    .required(true)
+    .integer_range(500, 1_000);
     vec![
-        CommandOptionSpec::new(
+        CommandOptionSpec::subcommand(
             "issue",
             "Challenge a player to a duel of honor",
-            CommandOptionKind::Subcommand,
-        )
-        .options(vec![
-            CommandOptionSpec::new("player", "Player to challenge", CommandOptionKind::User)
-                .required(true),
-            wager,
-        ]),
-        CommandOptionSpec::new(
+            vec![
+                CommandOptionSpec::new("player", "Player to challenge", CommandOptionKind::User)
+                    .required(true),
+                wager,
+            ],
+        ),
+        CommandOptionSpec::subcommand(
             "respond",
             "Answer your pending duel challenge",
-            CommandOptionKind::Subcommand,
-        )
-        .options(vec![choice_option(
-            "choice",
-            "Your answer",
-            &[
-                ("Decline in Cowardice", "decline"),
-                ("Trial by Combat", "trial_by_combat"),
-                ("Trial of Five", "trial_of_five"),
+            vec![
+                CommandOptionSpec::new("choice", "Your answer", CommandOptionKind::String)
+                    .required(true)
+                    .string_choices([
+                        ("Decline in Cowardice", "decline"),
+                        ("Trial by Combat", "trial_by_combat"),
+                        ("Trial of Five", "trial_of_five"),
+                    ]),
             ],
-        )]),
-        CommandOptionSpec::new(
-            "list",
-            "List outstanding duel challenges",
-            CommandOptionKind::Subcommand,
         ),
-        CommandOptionSpec::new(
+        CommandOptionSpec::subcommand("list", "List outstanding duel challenges", Vec::new()),
+        CommandOptionSpec::subcommand(
             "resolve",
             "Resolve an accepted duel challenge",
-            CommandOptionKind::Subcommand,
-        )
-        .options(vec![
-            CommandOptionSpec::new("challenge_id", "Challenge ID", CommandOptionKind::Integer)
-                .required(true),
-            choice_option(
-                "outcome",
-                "Duel outcome",
-                &[
-                    ("Challenger Victory", "challenger_victory"),
-                    ("Recipient Victory", "recipient_victory"),
-                    ("Void", "void"),
-                ],
-            ),
-        ]),
+            vec![
+                CommandOptionSpec::new("challenge_id", "Challenge ID", CommandOptionKind::Integer)
+                    .required(true),
+                CommandOptionSpec::new("outcome", "Duel outcome", CommandOptionKind::String)
+                    .required(true)
+                    .string_choices([
+                        ("Challenger Victory", "challenger_victory"),
+                        ("Recipient Victory", "recipient_victory"),
+                        ("Void", "void"),
+                    ]),
+            ],
+        ),
     ]
-}
-
-fn choice_option(name: &str, description: &str, values: &[(&str, &str)]) -> CommandOptionSpec {
-    let mut option =
-        CommandOptionSpec::new(name, description, CommandOptionKind::String).required(true);
-    option.choices = values
-        .iter()
-        .map(|(label, value)| CommandOptionChoice::String {
-            name: (*label).to_owned(),
-            value: (*value).to_owned(),
-        })
-        .collect();
-    option
 }
 
 fn challenge_buttons(challenge_id: i64) -> InteractionActionRow {
@@ -1176,13 +1153,6 @@ async fn followup_silent(
         .map_err(|error| error.to_string())
 }
 
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
-}
 #[cfg(all(test, feature = "runtime-test-draft"))]
 #[path = "duel_provider/tests.rs"]
 mod tests;

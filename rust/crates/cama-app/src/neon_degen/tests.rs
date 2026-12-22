@@ -1,12 +1,34 @@
+use std::collections::HashSet;
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::Arc;
 
 use gif::{ColorOutput, DecodeOptions};
 
 use super::*;
+use crate::test_support::fast_migrated_database;
 
+const UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
+
+struct NoNames;
+
+impl NeonPlayerNames for NoNames {
+    fn cached_display_name(&self, _guild_id: i64, _discord_id: i64) -> Option<String> {
+        None
+    }
+}
+
+/// A service for hooks that never reach the one-time store.
 fn service() -> NeonDegenService {
-    NeonDegenService::new(41)
+    service_at(Path::new("unused.db"))
+}
+
+fn service_at(database: &Path) -> NeonDegenService {
+    NeonDegenService::new(
+        NeonConfig::default(),
+        NeonEventRepository::new(database),
+        Arc::new(NoNames),
+    )
 }
 
 fn text(result: &NeonResult) -> &str {
@@ -14,45 +36,45 @@ fn text(result: &NeonResult) -> &str {
 }
 
 #[test]
-fn test_wheel_freefall_requires_high_prior_balance() {
+fn freefall_needs_a_high_balance_before_the_spin() {
     let mut low = service();
     low.queue_rolls([0.99, 0.0]);
-    assert!(
-        low.on_wheel_result_with_prior_balance(7, Some(42), -10, Some(99), -1)
-            .is_none()
-    );
+    assert!(low.on_wheel_loss(7, 42, -10, 99, -1).is_none());
 
     let mut high = service();
     high.queue_rolls([0.99, 0.0]);
     let result = high
-        .on_wheel_result_with_prior_balance(7, Some(42), -10, Some(100), -1)
-        .expect("Freefall result");
-    assert_eq!(result.layer, 3);
+        .on_wheel_loss(7, 42, -10, 100, -1)
+        .expect("freefall animation");
     assert!(result.text_block.is_none());
-    assert!(result.gif_file.is_some());
+    assert_eq!(result.gif_file.map(|gif| gif.kind), Some("freefall"));
+    assert_eq!(high.observed_chances(), &[0.30, 0.25]);
+
+    let mut ordinary = service();
+    ordinary.queue_rolls([0.0]);
+    let result = ordinary
+        .on_wheel_loss(7, 42, -10, 100, 90)
+        .expect("ordinary loss line");
+    assert!(result.gif_file.is_none());
+    assert!(result.text_block.is_some());
 }
 
 #[test]
-fn test_wheel_positive_routes_to_scaled_big_win_media() {
-    let mut below_floor = service();
-    below_floor.queue_rolls([0.0]);
-    assert!(
-        below_floor
-            .on_wheel_result_with_prior_balance(7, Some(42), 499, Some(500), 999)
-            .is_none()
-    );
-    assert!(below_floor.rolls.observed_chances().is_empty());
-
-    let mut winner = service();
-    winner.queue_rolls([0.0]);
-    let result = winner
-        .on_wheel_result_with_prior_balance(7, Some(42), 500, Some(0), 500)
-        .expect("big-win result");
-    assert_eq!(result.layer, 3);
+fn big_wins_roll_from_the_minimum_payout_up_to_ninety_five_percent() {
+    let mut neon = service();
+    neon.queue_rolls([1.0, 1.0, 1.0, 0.0]);
+    let mut win =
+        |payout| neon.on_big_win(7, 42, BigWinSource::Match, payout, BigWinFlavor::TopDog);
+    assert!(win(499).is_none());
+    assert!(win(500).is_none());
+    assert!(win(5_000).is_none());
+    assert!(win(50_000).is_none());
+    let result = win(5_000).expect("big-win animation");
+    assert!(text(&result).contains("[LEDGER] +5,000 JC settled."));
     let gif = result.gif_file.expect("big-win attachment");
     assert_eq!(gif.kind, "bigwin");
     assert_eq!(gif.frame_durations_ms.len(), 40);
-    assert!(gif.upload_safe());
+    assert_eq!(neon.observed_chances(), &[0.14, 0.95, 0.95, 0.95]);
 }
 
 #[test]
@@ -60,9 +82,8 @@ fn test_lightning_hook_preserves_total_and_player_count() {
     let mut neon = service();
     neon.queue_rolls([0.0]);
     let result = neon
-        .on_lightning_bolt(7, Some(42), 500, 9)
+        .on_lightning_bolt(7, 42, 500, 9)
         .expect("Lightning result");
-    assert_eq!(result.layer, 2);
     let text = result.text_block.expect("Lightning text");
     assert!(text.contains("Accounts levied: 9"));
     assert!(text.contains("Total extracted: 500 JC"));
@@ -73,20 +94,18 @@ fn test_tip_hook_prefers_surveillance_then_layer_one() {
     let mut surveillance = service();
     surveillance.queue_rolls([0.0]);
     let result = surveillance
-        .on_tip(7, Some(42), "Sender", "Recipient", 25, 1)
+        .on_tip(7, 42, "Sender", "Recipient", 25, 1)
         .expect("surveillance result");
-    assert_eq!(result.layer, 2);
     assert!(text(&result).contains("Reserve fee: 1 JC"));
-    assert_eq!(surveillance.rolls.observed_chances(), &[0.05]);
+    assert_eq!(surveillance.observed_chances(), &[0.05]);
 
     let mut one_liner = service();
     one_liner.queue_rolls([0.99, 0.0]);
     let result = one_liner
-        .on_tip(7, Some(42), "Sender", "Recipient", 25, 1)
+        .on_tip(7, 42, "Sender", "Recipient", 25, 1)
         .expect("layer one result");
-    assert_eq!(result.layer, 1);
     assert!(text(&result).contains("Amount: 25 JC"));
-    assert_eq!(one_liner.rolls.observed_chances(), &[0.05, 0.20]);
+    assert_eq!(one_liner.observed_chances(), &[0.05, 0.20]);
 }
 
 #[test]
@@ -204,98 +223,79 @@ fn test_all_renders_produce_ansi_block_under_45_lines() {
 }
 
 #[test]
-fn test_on_balance_check_layer1_when_fires() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    let result = service
-        .on_balance_check(123, Some(456), 100)
-        .expect("forced trigger");
-    assert_eq!(result.layer, 1);
-    assert!(text(&result).contains("```ansi"));
-}
-
-#[test]
-fn test_on_bankruptcy_always_fires() {
-    let result = service()
-        .on_bankruptcy(123, Some(456), 300, 2)
-        .expect("bankruptcy trigger");
-    assert!(result.layer >= 2);
-}
-
-#[test]
-fn test_on_bankruptcy_high_layer_filing_1() {
-    let result = service()
-        .on_bankruptcy(123, Some(456), 200, 1)
-        .expect("bankruptcy trigger");
-    assert!(result.layer >= 2);
-    assert!(result.gif_file.is_some());
-}
-
-#[test]
-fn test_on_bankruptcy_high_layer_filing_3() {
-    let result = service()
-        .on_bankruptcy(123, Some(456), 200, 3)
-        .expect("bankruptcy trigger");
-    assert!(result.layer >= 2);
-    assert!(result.gif_file.is_some());
-}
-
-#[test]
-fn test_named_bankruptcy_preserves_display_name_in_terminal_crash() {
-    let result = service()
-        .on_bankruptcy_named(123, Some(456), "Alice", 200, 3)
-        .expect("bankruptcy trigger");
-    let actual = result.gif_file.expect("terminal crash attachment");
-    assert_eq!(actual.bytes, GifAsset::terminal_crash("Alice", 3).bytes);
-    assert_ne!(
-        actual.bytes,
-        GifAsset::terminal_crash("Client-123", 3).bytes
-    );
-}
-
-#[test]
-fn test_cooldown_prevents_rapid_fire() {
-    let mut service = service();
-    assert!(service.on_bankruptcy(123, Some(456), 100, 2).is_some());
-    service.queue_rolls([0.0; 10]);
-    for _ in 0..10 {
-        assert!(service.on_balance_check(123, Some(456), 100).is_none());
+fn every_bankruptcy_gets_a_line_and_milestone_filings_an_animation() {
+    for (filing, animation) in [
+        (1, Some("void_welcome")),
+        (2, None),
+        (3, Some("terminal_crash")),
+    ] {
+        let result = service()
+            .on_bankruptcy(123, 456, "Alice", 300, filing)
+            .expect("bankruptcy line");
+        assert!(text(&result).contains("BANKRUPTCY"));
+        assert_eq!(
+            result.gif_file.map(|gif| gif.kind),
+            animation,
+            "filing {filing}"
+        );
     }
 }
 
 #[test]
-fn test_disabled_returns_none_on_balance_check() {
-    let mut service = service();
-    service.set_enabled(false);
-    assert!(service.on_balance_check(123, Some(456), 100).is_none());
+fn the_terminal_crash_names_the_bankrupt_player() {
+    let gif = service()
+        .on_bankruptcy(123, 456, "Alice", 200, 3)
+        .and_then(|result| result.gif_file)
+        .expect("terminal crash attachment");
+    assert_eq!(gif.bytes, GifAsset::terminal_crash("Alice", 3).bytes);
 }
 
 #[test]
-fn test_disabled_returns_none_on_bankruptcy() {
-    let mut service = service();
-    service.set_enabled(false);
-    assert!(service.on_bankruptcy(123, Some(456), 300, 5).is_none());
-}
-
-#[test]
-fn test_disabled_returns_none_on_double_or_nothing() {
-    let mut service = service();
-    service.set_enabled(false);
+fn a_line_mutes_the_player_until_the_cooldown_passes() {
+    let mut neon = service();
+    assert!(neon.on_bankruptcy(123, 456, "Alice", 100, 2).is_some());
+    neon.queue_rolls([0.0; 3]);
+    assert!(neon.on_balance_check(123, 456, 100).is_none());
     assert!(
-        service
-            .on_double_or_nothing(123, Some(456), true, 100, 200)
+        neon.observed_chances().is_empty(),
+        "a muted player never rolls"
+    );
+    assert!(neon.on_balance_check(124, 456, 100).is_some());
+    assert!(neon.on_balance_check(123, 457, 100).is_some());
+
+    let last = neon.last_fired.get_mut(&(123, 456)).expect("last line");
+    *last -= neon.config.cooldown_seconds;
+    let result = neon
+        .on_balance_check(123, 456, 100)
+        .expect("the cooldown has passed");
+    assert!(text(&result).contains("CREDIT CHECK"));
+}
+
+#[test]
+fn a_disabled_service_stays_silent() {
+    let mut neon = service();
+    neon.config.enabled = false;
+    neon.queue_rolls([0.0; 4]);
+    assert!(neon.on_balance_check(123, 456, 100).is_none());
+    assert!(neon.on_bankruptcy(123, 456, "Alice", 300, 5).is_none());
+    assert!(
+        neon.on_double_or_nothing(123, 456, true, 100, 200)
             .is_none()
     );
+    assert!(neon.on_registration(123, 456, "Alice").is_none());
+    assert!(neon.observed_chances().is_empty());
 }
 
 #[test]
-fn test_on_bet_placed_fires_layer1() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    let result = service
-        .on_bet_placed(999, Some(456), 50, 1, "radiant")
-        .expect("forced trigger");
-    assert_eq!(result.layer, 1);
+fn leveraged_bets_roll_twice_the_chance() {
+    let mut neon = service();
+    neon.queue_rolls([1.0, 0.0]);
+    assert!(neon.on_bet_placed(999, 456, 50, 1, "radiant").is_none());
+    let result = neon
+        .on_bet_placed(999, 456, 50, 2, "radiant")
+        .expect("forced wager line");
+    assert!(text(&result).contains("Position: 50 JC on radiant"));
+    assert_eq!(neon.observed_chances(), &[0.10, 0.20]);
 }
 
 #[test]
@@ -303,30 +303,25 @@ fn betting_settlement_hooks_match_python_thresholds_and_roll_order() {
     let mut debt = service();
     debt.queue_rolls([0.79, 0.29]);
     let result = debt
-        .on_leverage_loss(999, Some(456), 100, 5, -500)
+        .on_leverage_loss(999, 456, 5, -500)
         .expect("leveraged debt trigger");
-    assert_eq!(result.layer, 3);
     assert!(result.gif_file.is_some());
-    assert_eq!(debt.rolls.observed_chances(), &[0.80, 0.30]);
+    assert_eq!(debt.observed_chances(), &[0.80, 0.30]);
 
     let mut zero = service();
     zero.queue_rolls([0.69]);
-    let result = zero
-        .on_bet_settled(998, Some(456), false, 0)
-        .expect("zero-balance trigger");
-    assert_eq!(result.layer, 2);
+    let result = zero.on_bet_lost(998, 456, 0).expect("zero-balance trigger");
     assert!(text(&result).contains("BALANCE ZERO"));
-    assert_eq!(zero.rolls.observed_chances(), &[0.70]);
+    assert_eq!(zero.observed_chances(), &[0.70]);
 }
 
 #[test]
-fn betting_settlement_hooks_do_not_apply_cooldown_gate_before_high_impact_roll() {
+fn settlement_lines_ignore_the_cooldown() {
     let mut neon = service();
-    assert!(neon.on_bankruptcy(1, Some(2), 200, 1).is_some());
-    neon.set_now_seconds(10_001);
+    assert!(neon.on_bankruptcy(1, 2, "Alice", 200, 1).is_some());
     neon.queue_rolls([0.0]);
-    assert!(neon.on_bet_settled(1, Some(2), false, -500).is_some());
-    assert_eq!(neon.rolls.observed_chances().last(), Some(&0.90));
+    assert!(neon.on_bet_lost(1, 2, -500).is_some());
+    assert_eq!(neon.observed_chances(), &[0.90]);
 }
 
 #[test]
@@ -334,47 +329,69 @@ fn betting_rare_neon_candidates_keep_python_thresholds_and_layers() {
     let mut all_in = service();
     all_in.queue_rolls([0.0]);
     let result = all_in
-        .on_all_in_bet(999, Some(456), 90, 100)
+        .on_all_in_bet(999, 456, 90, 100)
         .expect("forced all-in trigger");
-    assert_eq!(result.layer, 2);
     assert!(text(&result).contains("Portfolio exposure: 90%"));
-    assert_eq!(all_in.rolls.observed_chances(), &[0.35]);
+    assert_eq!(all_in.observed_chances(), &[0.35]);
 
     let mut last_second = service();
     last_second.queue_rolls([0.0]);
     let result = last_second
-        .on_last_second_bet(998, Some(456), 12)
+        .on_last_second_bet(998, 456, 12)
         .expect("forced last-second trigger");
-    assert_eq!(result.layer, 2);
     assert!(text(&result).contains("Time remaining: 12s"));
-    assert_eq!(last_second.rolls.observed_chances(), &[0.05]);
+    assert_eq!(last_second.observed_chances(), &[0.05]);
 }
 
 #[test]
-fn betting_rare_neon_one_time_candidates_persist_and_mark_once() {
-    let port = Arc::new(MemoryNeonEventPort::default());
-    let mut first_leverage = NeonDegenService::with_event_port(1, port.clone());
-    first_leverage.queue_rolls([0.0]);
-    let result = first_leverage
-        .on_first_leverage_bet(997, Some(456), 5)
-        .expect("forced first-leverage trigger");
-    assert_eq!(result.layer, 1);
-    assert!(text(&result).contains("First leverage: 5x"));
-    let mut restarted = NeonDegenService::with_event_port(2, port.clone());
-    assert!(restarted.on_first_leverage_bet(997, Some(456), 5).is_none());
-
-    let mut milestone = NeonDegenService::with_event_port(3, port);
-    milestone.queue_rolls([0.0]);
-    let result = milestone
-        .on_100_bets_milestone(996, Some(456), 100)
-        .expect("forced 100-bet trigger");
-    assert_eq!(result.layer, 2);
-    assert!(text(&result).contains("Total wagers: 100"));
-    assert!(
-        milestone
-            .on_100_bets_milestone(996, Some(456), 100)
-            .is_none()
+fn one_time_lines_fire_once_per_player_and_guild() {
+    let database = fast_migrated_database();
+    let mut neon = service_at(database.path());
+    assert!(neon.on_degen_milestone(123, 456, 89).is_none());
+    let result = neon
+        .on_degen_milestone(123, 456, 95)
+        .expect("first degen milestone");
+    assert_eq!(
+        result.gif_file.map(|gif| gif.kind),
+        Some("degen_certificate")
     );
+    assert!(neon.on_degen_milestone(123, 456, 95).is_none());
+    assert!(neon.on_degen_milestone(123, 789, 95).is_some());
+
+    let mut restarted = service_at(database.path());
+    assert!(restarted.on_degen_milestone(123, 456, 95).is_none());
+    restarted.queue_rolls([0.0; 2]);
+    assert!(restarted.on_registration(123, 456, "Alice").is_some());
+    assert!(restarted.on_registration(123, 456, "Alice").is_none());
+}
+
+#[test]
+fn one_time_betting_lines_wait_for_a_winning_roll() {
+    let database = fast_migrated_database();
+    let mut neon = service_at(database.path());
+    neon.queue_rolls([1.0, 0.0, 0.0]);
+    assert!(neon.on_first_leverage_bet(997, 456, 1).is_none());
+    assert!(neon.on_first_leverage_bet(997, 456, 5).is_none());
+    let result = neon
+        .on_first_leverage_bet(997, 456, 5)
+        .expect("a missed roll does not use up the line");
+    assert!(text(&result).contains("First leverage: 5x"));
+    assert!(neon.on_first_leverage_bet(997, 456, 5).is_none());
+
+    neon.queue_rolls([0.0; 2]);
+    assert!(neon.on_100_bets_milestone(996, 456, 99).is_none());
+    let result = neon
+        .on_100_bets_milestone(996, 456, 100)
+        .expect("forced 100-bet line");
+    assert!(text(&result).contains("Total wagers: 100"));
+    assert!(neon.on_100_bets_milestone(996, 456, 100).is_none());
+}
+
+#[test]
+fn a_one_time_line_that_cannot_be_saved_stays_silent() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut neon = service_at(&directory.path().join("missing.db"));
+    assert!(neon.on_degen_milestone(123, 456, 95).is_none());
 }
 
 #[test]
@@ -435,23 +452,21 @@ fn notable_winner_prefers_an_underdog_before_rating_gain() {
 }
 
 #[test]
-fn test_on_loan_layer_non_negative() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    let result = service
-        .on_loan(777, Some(456), 50, 60, false)
-        .expect("forced normal loan");
-    assert_eq!(result.layer, 1);
-}
-
-#[test]
-fn test_on_loan_layer_negative() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    let result = service
-        .on_loan(778, Some(456), 50, 200, true)
-        .expect("forced negative loan");
-    assert_eq!(result.layer, 2);
+fn loans_warn_louder_when_they_deepen_debt() {
+    let mut neon = service();
+    neon.queue_rolls([0.0, 0.0]);
+    let ordinary = neon
+        .on_loan(777, 456, 50, 60, false)
+        .expect("forced ordinary loan");
+    let negative = neon
+        .on_loan(777, 456, 50, 200, true)
+        .expect("a loan taken in debt ignores the cooldown");
+    assert_eq!(text(&ordinary), render_loan_taken(50, 60));
+    assert_eq!(
+        text(&negative),
+        render_negative_loan(UNKNOWN_PLAYER, 50, -200)
+    );
+    assert_eq!(neon.observed_chances(), &[0.50, 0.80]);
 }
 
 #[test]
@@ -466,9 +481,8 @@ fn test_post_match_debrief_uses_settlement_facts_and_notable_chance() {
     let result = service
         .on_post_match_debrief(&context)
         .expect("forced notable debrief");
-    assert_eq!(result.layer, 2);
     assert!(text(&result).contains("500"));
-    assert_eq!(service.rolls.observed_chances(), &[0.55]);
+    assert_eq!(service.observed_chances(), &[0.55]);
 }
 
 #[test]
@@ -480,7 +494,7 @@ fn test_post_match_debrief_uses_base_chance_for_ordinary_match() {
     };
     service.queue_rolls([0.99]);
     assert!(service.on_post_match_debrief(&context).is_none());
-    assert_eq!(service.rolls.observed_chances(), &[0.35]);
+    assert_eq!(service.observed_chances(), &[0.35]);
 }
 
 #[test]
@@ -496,11 +510,10 @@ fn test_post_match_debrief_keeps_ansi_text_when_gif_roll_misses() {
     let result = service
         .on_post_match_debrief(&context)
         .expect("forced extreme debrief");
-    assert_eq!(result.layer, 2);
     assert!(result.gif_file.is_none());
     assert!(text(&result).starts_with("```ansi\n"));
     assert!(text(&result).contains("JOPA-T"));
-    assert_eq!(service.rolls.observed_chances(), &[0.75, 0.50]);
+    assert_eq!(service.observed_chances(), &[0.75, 0.50]);
 }
 
 #[test]
@@ -516,13 +529,12 @@ fn test_post_match_debrief_composes_authored_gif_after_text_gate() {
     let result = service
         .on_post_match_debrief(&context)
         .expect("forced themed debrief");
-    assert_eq!(result.layer, 3);
     assert!(text(&result).contains("JOPA-T"));
     let gif = result.gif_file.expect("buyback-denied post-match GIF");
     assert_eq!(gif.kind, "buyback_denied");
     assert!(gif.frame_durations_ms.len() >= 2);
     assert!(gif.bytes.len() > 1_000);
-    assert_eq!(service.rolls.observed_chances(), &[0.75, 0.50]);
+    assert_eq!(service.observed_chances(), &[0.75, 0.50]);
 }
 
 #[test]
@@ -530,75 +542,54 @@ fn test_rivalry_hook_requires_one_sided_ten_game_record() {
     let mut service = service();
     service.queue_rolls([0.0]);
     let result = service
-        .on_rivalry_detected(Some(456), 123, 124, 10, 80.0)
+        .on_rivalry_detected(456, 123, 124, 10, 80.0)
         .expect("forced rivalry hook");
-    assert_eq!(result.layer, 2);
     assert!(text(&result).contains("RIVALRY DETECTED"));
-    assert_eq!(service.rolls.observed_chances(), &[0.01]);
+    assert_eq!(service.observed_chances(), &[0.01]);
     assert!(
         service
-            .on_rivalry_detected(Some(456), 123, 124, 9, 80.0)
+            .on_rivalry_detected(456, 123, 124, 9, 80.0)
             .is_none()
     );
 }
 
 #[test]
-fn test_on_degen_milestone_one_time() {
-    let mut service = service();
-    assert!(service.on_degen_milestone(123, Some(456), 95).is_some());
-    assert!(service.on_degen_milestone(123, Some(456), 95).is_none());
+fn double_or_nothing_escalates_with_the_amount_lost() {
+    let mut neon = service();
+    let win = neon
+        .on_double_or_nothing(123, 456, true, 100, 200)
+        .expect("a win always gets a line");
+    assert_eq!(text(&win), render_don_win(UNKNOWN_PLAYER, 200));
+    let small = neon
+        .on_double_or_nothing(123, 456, false, 20, 0)
+        .expect("a loss always gets a line");
+    assert_eq!(text(&small), render_don_lose(UNKNOWN_PLAYER, 20));
+    assert!(neon.observed_chances().is_empty());
+
+    neon.queue_rolls([0.0, 0.0]);
+    let medium = neon
+        .on_double_or_nothing(123, 456, false, 80, 0)
+        .expect("forced loss box");
+    assert_eq!(text(&medium), render_don_loss_box(UNKNOWN_PLAYER, 80));
+    assert!(medium.gif_file.is_none());
+    let large = neon
+        .on_double_or_nothing(123, 456, false, 200, 0)
+        .expect("forced loss animation");
+    assert!(large.gif_file.is_some());
+    assert_eq!(neon.observed_chances(), &[0.80, 0.18]);
 }
 
 #[test]
-fn test_neon_result_dataclass_defaults() {
-    let result = NeonResult::text(1, "test");
-    assert_eq!(result.layer, 1);
-    assert_eq!(result.text_block.as_deref(), Some("test"));
-    assert!(result.gif_file.is_none());
-    assert!(result.footer_text.is_none());
-
-    let result = NeonResult::text(3, "text").with_gif(create_void_welcome_gif("TestUser"));
-    assert_eq!(result.layer, 3);
-    assert!(result.gif_file.is_some());
-}
-
-#[test]
-fn test_on_double_or_nothing_fires_win_100_200() {
-    let result = service()
-        .on_double_or_nothing(123, Some(456), true, 100, 200)
-        .expect("win always fires");
-    assert!(result.layer >= 1);
-    assert!(text(&result).contains("```ansi"));
-}
-
-#[test]
-fn test_on_double_or_nothing_fires_loss_20_0() {
-    let result = service()
-        .on_double_or_nothing(123, Some(456), false, 20, 0)
-        .expect("loss always falls back");
-    assert!(result.layer >= 1);
-    assert!(text(&result).contains("```ansi"));
-}
-
-#[test]
-fn test_on_double_or_nothing_fires_loss_80_0() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    let result = service
-        .on_double_or_nothing(123, Some(456), false, 80, 0)
-        .expect("forced layer two loss");
-    assert!(result.layer >= 1);
-    assert!(text(&result).contains("```ansi"));
-}
-
-#[test]
-fn test_on_draft_coinflip_fires_layer1() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    let result = service
-        .on_draft_coinflip(Some(456), 1001, 1002)
+fn a_draft_coinflip_names_both_captains() {
+    let mut neon = service();
+    neon.queue_rolls([0.0]);
+    let result = neon
+        .on_draft_coinflip(456, 1001, 1002)
         .expect("forced coinflip");
-    assert_eq!(result.layer, 1);
+    assert_eq!(
+        text(&result),
+        render_coinflip(UNKNOWN_PLAYER, UNKNOWN_PLAYER)
+    );
 }
 
 #[test]
@@ -606,16 +597,15 @@ fn draft_captain_symmetry_uses_python_threshold_and_chance() {
     let mut matching_service = service();
     matching_service.queue_rolls([0.0]);
     let result = matching_service
-        .on_captain_symmetry(Some(456), 1001, 1002, -50)
+        .on_captain_symmetry(456, 1001, 1002, -50)
         .expect("forced symmetry");
-    assert_eq!(result.layer, 1);
     assert!(text(&result).contains("Rating delta: 50"));
 
     let mut over_threshold = service();
     over_threshold.queue_rolls([0.0]);
     assert!(
         over_threshold
-            .on_captain_symmetry(Some(456), 1001, 1002, 51)
+            .on_captain_symmetry(456, 1001, 1002, 51)
             .is_none()
     );
 }
@@ -624,35 +614,12 @@ fn draft_captain_symmetry_uses_python_threshold_and_chance() {
 fn draft_bomb_pot_uses_python_chance_and_media_contract() {
     let mut service = service();
     service.queue_rolls([0.0]);
-    let result = service
-        .on_bomb_pot(Some(456), 125, 10)
-        .expect("forced bomb pot");
-    assert_eq!(result.layer, 3);
+    let result = service.on_bomb_pot(125, 10).expect("forced bomb pot");
     assert!(text(&result).contains("Pool size: 125 JC"));
     assert_eq!(
         result.gif_file.as_ref().map(|gif| gif.kind),
         Some("bomb_pot")
     );
-    assert!(result.gif_file.as_ref().is_some_and(GifAsset::upload_safe));
-}
-
-#[test]
-fn test_on_registration_one_time() {
-    let mut service = service();
-    service.queue_rolls([0.0]);
-    assert!(
-        service
-            .on_registration(126, Some(456), "NewPlayer")
-            .is_some()
-    );
-    service.queue_rolls([0.0; 10]);
-    for _ in 0..10 {
-        assert!(
-            service
-                .on_registration(126, Some(456), "NewPlayer")
-                .is_none()
-        );
-    }
 }
 
 #[test]
@@ -662,13 +629,13 @@ fn lobby_join_varies_copy_for_the_same_name_and_position() {
         let mut lobby = service();
         lobby.queue_rolls([0.0, sample]);
         let result = lobby
-            .on_lobby_join(500, Some(456), "QueueUser", 7)
+            .on_lobby_join(500, 456, "QueueUser", 7)
             .expect("forced lobby join trigger");
         let message = text(&result);
         assert!(message.starts_with("```ansi\nQUEUE JOIN\n"));
         assert!(message.contains("Client: QueueUser\nPosition: 7\n"));
         assert!(message.ends_with("\n```"));
-        assert_eq!(lobby.rolls.observed_chances(), &[0.03]);
+        assert_eq!(lobby.observed_chances(), &[0.03]);
         messages.insert(message.to_owned());
     }
     assert!(
@@ -682,34 +649,29 @@ fn lobby_join_and_gamba_spectator_use_exact_trigger_chances_and_cooldown() {
     let mut lobby = service();
     lobby.queue_rolls([0.0]);
     let joined = lobby
-        .on_lobby_join(500, Some(456), "QueueUser", 7)
+        .on_lobby_join(500, 456, "QueueUser", 7)
         .expect("forced lobby join trigger");
-    assert_eq!(joined.layer, 1);
     assert!(text(&joined).contains("QueueUser"));
     assert!(text(&joined).contains("7"));
-    assert_eq!(lobby.rolls.observed_chances(), &[0.03]);
+    assert_eq!(lobby.observed_chances(), &[0.03]);
     lobby.queue_rolls([0.0]);
     assert!(
-        lobby
-            .on_gamba_spectator(500, Some(456), "QueueUser")
-            .is_none(),
+        lobby.on_gamba_spectator(500, 456, "QueueUser").is_none(),
         "lobby Neon triggers share the user/guild cooldown"
     );
 
     let mut spectator = service();
     spectator.queue_rolls([0.0]);
     let watched = spectator
-        .on_gamba_spectator(501, Some(456), "Watcher")
+        .on_gamba_spectator(501, 456, "Watcher")
         .expect("forced spectator trigger");
-    assert_eq!(watched.layer, 1);
     assert!(text(&watched).contains("Watcher"));
-    assert_eq!(spectator.rolls.observed_chances(), &[0.05]);
+    assert_eq!(spectator.observed_chances(), &[0.05]);
 }
 
 #[test]
 fn test_terminal_crash_gif_preserves_frame_timing_and_seekability() {
     let gif = GifAsset::terminal_crash("TestUser", 5);
-    assert!(gif.upload_safe());
     assert_eq!(gif.frame_durations_ms.len(), 58);
     assert_eq!(&gif.frame_durations_ms[..10], &[120; 10]);
     assert_eq!(gif.frame_durations_ms.iter().sum::<u32>(), 68_100);
@@ -731,18 +693,6 @@ fn test_terminal_crash_gif_carries_bankruptcy_inputs_through_all_phases() {
     assert!(frames[30] != frames[49], "breakdown noise should animate");
     assert!(frames[50].iter().all(|pixel| *pixel == COLOR_BLACK));
     assert!(frames[57] != frames[50], "reboot must leave the black hold");
-}
-
-macro_rules! gif_upload_test {
-    ($name:ident, $factory:expr) => {
-        #[test]
-        fn $name() {
-            let gif = $factory;
-            assert!(gif.upload_safe());
-            assert!(gif.bytes.starts_with(b"GIF"));
-            assert!(gif.bytes.len() < DISCORD_UPLOAD_LIMIT);
-        }
-    };
 }
 
 fn decoded_neon_gif(asset: &GifAsset) -> (Vec<Vec<u8>>, Vec<u32>) {
@@ -779,8 +729,10 @@ fn native_neon_gifs_are_animated_seekable_and_parameterized() {
         create_degen_certificate_gif("Alice", 95),
         create_don_coin_flip_gif("Alice", 200),
         create_bomb_pot_gif(1_000, 10),
+        GifAsset::terminal_crash("Alice", 5),
     ];
     for asset in &assets {
+        assert!(asset.bytes.len() < UPLOAD_LIMIT, "{}", asset.kind);
         let (frames, durations) = decoded_neon_gif(asset);
         assert!(
             frames.len() >= 30,
@@ -838,20 +790,18 @@ fn native_neon_gifs_are_animated_seekable_and_parameterized() {
 fn games_milestone_uses_exact_python_set_and_gif_promotion() {
     let mut neon = service();
     neon.queue_rolls([0.0]);
-    assert_eq!(neon.on_games_milestone(1, Some(2), 9), None);
+    assert_eq!(neon.on_games_milestone(1, 2, 9), None);
     neon.queue_rolls([0.0]);
     let small = neon
-        .on_games_milestone(1, Some(2), 50)
+        .on_games_milestone(1, 2, 50)
         .expect("50-game milestone");
-    assert_eq!(small.layer, 2);
     assert!(small.gif_file.is_none());
 
     let mut neon = service();
     neon.queue_rolls([0.0]);
     let large = neon
-        .on_games_milestone(1, Some(2), 100)
+        .on_games_milestone(1, 2, 100)
         .expect("100-game milestone");
-    assert_eq!(large.layer, 3);
     assert_eq!(
         large.gif_file.as_ref().map(|gif| gif.kind),
         Some("degen_certificate")
@@ -862,114 +812,22 @@ fn games_milestone_uses_exact_python_set_and_gif_promotion() {
 fn win_streak_record_requires_new_record_and_promotes_eight_plus() {
     let mut neon = service();
     neon.queue_rolls([0.0]);
-    assert!(neon.on_win_streak_record(1, Some(2), 5, 5).is_none());
+    assert!(neon.on_win_streak_record(1, 2, 5, 5).is_none());
     neon.queue_rolls([0.0]);
     let ordinary = neon
-        .on_win_streak_record(1, Some(2), 7, 5)
+        .on_win_streak_record(1, 2, 7, 5)
         .expect("new seven-win record");
-    assert_eq!(ordinary.layer, 2);
     assert!(ordinary.gif_file.is_none());
 
     let mut neon = service();
     neon.queue_rolls([0.0]);
     let extreme = neon
-        .on_win_streak_record(1, Some(2), 8, 4)
+        .on_win_streak_record(1, 2, 8, 4)
         .expect("new eight-win record");
-    assert_eq!(extreme.layer, 3);
     assert_eq!(
         extreme.gif_file.as_ref().map(|gif| gif.kind),
         Some("streak_record")
     );
-}
-
-gif_upload_test!(
-    test_neon_gif_generates_under_4mb_void_welcome,
-    create_void_welcome_gif("TestUser")
-);
-gif_upload_test!(
-    test_neon_gif_generates_under_4mb_debt_collector,
-    create_debt_collector_gif("TestUser", 500)
-);
-gif_upload_test!(
-    test_neon_gif_generates_under_4mb_freefall,
-    create_freefall_gif("TestUser", 200, 0)
-);
-gif_upload_test!(
-    test_neon_gif_generates_under_4mb_degen_certificate,
-    create_degen_certificate_gif("TestUser", 95)
-);
-gif_upload_test!(
-    test_neon_gif_generates_under_4mb_don_coin_flip,
-    create_don_coin_flip_gif("TestUser", 200)
-);
-gif_upload_test!(
-    test_neon_gif_generates_under_4mb_bomb_pot,
-    create_bomb_pot_gif(1_000, 10)
-);
-
-#[test]
-fn test_degen_milestone_persists_across_instances() {
-    let port = Arc::new(MemoryNeonEventPort::default());
-    let mut first = NeonDegenService::with_event_port(1, port.clone());
-    assert!(first.on_degen_milestone(123, Some(456), 95).is_some());
-
-    let mut second = NeonDegenService::with_event_port(2, port);
-    assert!(second.on_degen_milestone(123, Some(456), 95).is_none());
-}
-
-#[test]
-fn test_guild_id_none_matches_zero_for_one_time_events() {
-    let port = MemoryNeonEventPort::default();
-    port.persist_one_time_event(EventKey::new(123, None, "registration"), 1)
-        .expect("persist");
-    assert!(
-        port.check_one_time_event(&EventKey::new(123, Some(0), "registration"))
-            .expect("check")
-    );
-    assert!(
-        port.check_one_time_event(&EventKey::new(123, None, "registration"))
-            .expect("check")
-    );
-}
-
-#[test]
-fn test_load_one_time_events_normalizes_guild_id_on_read() {
-    let port = MemoryNeonEventPort::default();
-    port.persist_one_time_event(EventKey::new(555, None, "legacy"), 1)
-        .expect("persist");
-    assert!(
-        port.load_one_time_events()
-            .expect("load")
-            .contains(&EventKey::new(555, Some(0), "legacy"))
-    );
-}
-
-#[test]
-fn test_persist_one_time_event_raises_on_write_failure() {
-    let port = MemoryNeonEventPort::default();
-    port.fail_writes(true);
-    let error = port
-        .persist_one_time_event(EventKey::new(123, Some(456), "registration"), 1)
-        .expect_err("write must fail");
-    assert_eq!(error.0, "database is locked");
-}
-
-#[test]
-fn test_one_time_db_fallback_without_repo() {
-    let mut first = service();
-    assert!(first.on_degen_milestone(999, Some(456), 95).is_some());
-    assert!(first.on_degen_milestone(999, Some(456), 95).is_none());
-
-    let mut second = service();
-    assert!(second.on_degen_milestone(999, Some(456), 95).is_some());
-}
-
-#[test]
-fn test_different_guilds_independent() {
-    let mut service = service();
-    assert!(service.on_degen_milestone(123, Some(456), 95).is_some());
-    assert!(service.on_degen_milestone(123, Some(789), 95).is_some());
-    assert!(service.on_degen_milestone(123, Some(456), 95).is_none());
 }
 
 #[test]
@@ -993,30 +851,29 @@ fn test_sanitized_model_output_is_fenced_and_bounded() {
     assert!(result.lines().count() <= 6);
 }
 
-#[test]
-fn test_different_triggers_independent() {
-    let mut service = service();
-    assert!(service.on_degen_milestone(123, Some(456), 95).is_some());
-    service.queue_rolls([0.0]);
-    assert!(service.on_registration(123, Some(456), "Player").is_some());
-    assert!(service.on_degen_milestone(123, Some(456), 95).is_none());
-}
-
 struct FixedNeonNames;
 
 impl NeonPlayerNames for FixedNeonNames {
-    fn cached_display_name(&self, guild_id: Option<u64>, discord_id: u64) -> Option<String> {
+    fn cached_display_name(&self, guild_id: i64, discord_id: i64) -> Option<String> {
         match (guild_id, discord_id) {
-            (Some(456), 987_654_321) => Some("Ledger Larry".to_owned()),
-            (Some(456), 987_650_000) => Some("<@987650000>".to_owned()),
+            (456, 987_654_321) => Some("Ledger Larry".to_owned()),
+            (456, 987_650_000) => Some("<@987650000>".to_owned()),
             _ => None,
         }
     }
 }
 
-const NAMED_PLAYER: u64 = 987_654_321;
-const MENTION_NAMED_PLAYER: u64 = 987_650_000;
-const UNNAMED_PLAYER: u64 = 987_651_234;
+fn named_service() -> NeonDegenService {
+    NeonDegenService::new(
+        NeonConfig::default(),
+        NeonEventRepository::new("unused.db"),
+        Arc::new(FixedNeonNames),
+    )
+}
+
+const NAMED_PLAYER: i64 = 987_654_321;
+const MENTION_NAMED_PLAYER: i64 = 987_650_000;
+const UNNAMED_PLAYER: i64 = 987_651_234;
 
 fn assert_no_id_digits(copy: &str) {
     for id in [NAMED_PLAYER, MENTION_NAMED_PLAYER, UNNAMED_PLAYER] {
@@ -1027,12 +884,11 @@ fn assert_no_id_digits(copy: &str) {
 
 #[test]
 fn test_neon_copy_names_players_by_resolved_display_name() {
-    let mut service = service();
-    service.set_player_names(Arc::new(FixedNeonNames));
+    let mut service = named_service();
     service.queue_rolls([0.0]);
     let copy = text(
         &service
-            .on_balance_check(NAMED_PLAYER, Some(456), 100)
+            .on_balance_check(NAMED_PLAYER, 456, 100)
             .expect("forced trigger"),
     )
     .to_owned();
@@ -1046,19 +902,18 @@ fn test_neon_copy_never_falls_back_to_id_digits_or_mentions() {
     unnamed.queue_rolls([0.0]);
     let copy = text(
         &unnamed
-            .on_balance_check(UNNAMED_PLAYER, Some(456), 100)
+            .on_balance_check(UNNAMED_PLAYER, 456, 100)
             .expect("forced trigger"),
     )
     .to_owned();
     assert!(copy.contains("Unknown player"), "{copy}");
     assert_no_id_digits(&copy);
 
-    let mut service = service();
-    service.set_player_names(Arc::new(FixedNeonNames));
+    let mut service = named_service();
     service.queue_rolls([0.0]);
     let rivalry = text(
         &service
-            .on_rivalry_detected(Some(456), MENTION_NAMED_PLAYER, UNNAMED_PLAYER, 10, 80.0)
+            .on_rivalry_detected(456, MENTION_NAMED_PLAYER, UNNAMED_PLAYER, 10, 80.0)
             .expect("forced rivalry hook"),
     )
     .to_owned();
@@ -1069,13 +924,12 @@ fn test_neon_copy_never_falls_back_to_id_digits_or_mentions() {
 
 #[test]
 fn test_neon_big_win_gif_is_rendered_for_the_resolved_name() {
-    let mut named = service();
-    named.set_player_names(Arc::new(FixedNeonNames));
+    let mut named = named_service();
     named.queue_rolls([0.0]);
     let named_gif = named
         .on_big_win(
             NAMED_PLAYER,
-            Some(456),
+            456,
             BigWinSource::Gamba,
             5_000,
             BigWinFlavor::BigWin,
@@ -1096,7 +950,7 @@ fn test_neon_big_win_gif_is_rendered_for_the_resolved_name() {
     let unnamed_gif = unnamed
         .on_big_win(
             UNNAMED_PLAYER,
-            Some(456),
+            456,
             BigWinSource::Gamba,
             5_000,
             BigWinFlavor::BigWin,

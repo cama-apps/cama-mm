@@ -296,9 +296,7 @@ impl GuildPlayerNameResolver for DiscordGuildPlayerNameResolver {
 pub struct GuildCacheNeonNames(pub Arc<dyn GuildPlayerNameResolver>);
 
 impl cama_app::neon_degen::NeonPlayerNames for GuildCacheNeonNames {
-    fn cached_display_name(&self, guild_id: Option<u64>, discord_id: u64) -> Option<String> {
-        let guild_id = i64::try_from(guild_id?).ok()?;
-        let discord_id = i64::try_from(discord_id).ok()?;
+    fn cached_display_name(&self, guild_id: i64, discord_id: i64) -> Option<String> {
         self.0
             .names_for_guild(guild_id, &[discord_id])
             .ok()?
@@ -418,14 +416,6 @@ impl DiscordEmoji {
 pub struct DiscordMessageSnapshot {
     pub receipt: DiscordMessageReceipt,
     pub reactions: Vec<DiscordEmoji>,
-}
-
-/// Identity needed to clean up only messages authored by this bot without
-/// disturbing pins owned by guild members or sibling applications.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DiscordPinnedMessage {
-    pub message_id: u64,
-    pub author_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -741,12 +731,6 @@ pub trait DiscordTransport: Send + Sync {
         name: &str,
     ) -> Result<u64, String>;
 
-    /// Add one user to an existing public or private thread without posting a
-    /// mention solely to subscribe them.
-    async fn add_thread_member(&self, _thread_id: u64, _member_id: u64) -> Result<(), String> {
-        Err("Discord transport does not support thread membership".to_owned())
-    }
-
     /// Create a private thread and add the requested users to it.
     ///
     /// The default is an explicit failure.  Private Mafia conversations must
@@ -868,13 +852,6 @@ pub trait DiscordTransport: Send + Sync {
     ) -> Result<(), String>;
 
     async fn unpin_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
-
-    /// List the messages currently pinned in a channel. Older transports that
-    /// do not expose pin enumeration remain source-compatible and behave like
-    /// a channel without a `pins` operation in the Python helper.
-    async fn pinned_messages(&self, _channel_id: u64) -> Result<Vec<DiscordPinnedMessage>, String> {
-        Ok(Vec::new())
-    }
 
     async fn send_direct_message(
         &self,

@@ -8,6 +8,7 @@ use cama_db::prediction_worker_repository::{
 };
 use cama_db::predictions_repository::{NewLevel, PredictionRepository};
 use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
+use cama_domain::clock::Clock;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -69,8 +70,8 @@ impl FixedClock {
     }
 }
 
-impl PredictionClock for FixedClock {
-    fn now_seconds(&self) -> i64 {
+impl Clock for FixedClock {
+    fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
 }

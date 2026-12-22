@@ -36,6 +36,7 @@ pub mod dig_provider;
 pub mod dig_weather_worker;
 pub mod dota_host;
 pub mod dota_live;
+mod dota_options;
 pub mod dota_spectator;
 pub mod dota_spectator_map;
 mod dota_spectator_recap;
@@ -48,19 +49,18 @@ pub mod first_game_pool_worker;
 pub mod gamba_guild_source;
 pub mod gateway;
 pub mod health;
-pub mod inventory;
 pub mod lobby_provider;
 pub mod mafia_provider;
 pub mod mana_auto_assign_worker;
 pub mod mana_provider;
 pub mod manashop_debt_worker;
 pub mod match_provider;
+pub mod neon;
 pub mod neon_llm;
 pub(crate) mod pet_death_delivery;
 pub(crate) mod pet_flavor_runtime;
 pub mod pet_provider;
 pub mod pet_sweep_worker;
-pub mod pin_helpers;
 mod player_context;
 pub mod player_name_archive;
 pub mod player_trivia_provider;
@@ -90,7 +90,7 @@ pub use admin_provider::{
     AdminCommandSyncResult, AdminCorrectMatchBetResult, AdminCorrectMatchError,
     AdminCorrectMatchRequest, AdminCorrectMatchResult, AdminCorrectMatchSide, AdminDiscordControl,
     AdminDiscordHealth, AdminExtendBettingRequest, AdminExtendBettingResult, AdminLobbyControl,
-    AdminLobbyEjectionRequest, AdminLobbyEjectionResult, AdminLobbyScope, AdminMatchControl,
+    AdminLobbyEjectionRequest, AdminLobbyEjectionResult, AdminMatchControl,
     AdminMatchCorrectionControl, AdminRegistrationProvider, AdminRuntimePorts,
     CorrectionWinRewardControl, CorrectionWinRewardRequest, CorrectionWinRewardResult,
 };
@@ -111,19 +111,18 @@ pub use curfew_sweep_worker::{
 };
 pub use dig_bonus_runtime::{
     BettingDigBonusWheelPort, DigBonusDiscordPort, DigBonusRewardSource, DigBonusRuntime,
-    DigBonusRuntimeConfig, DigBonusRuntimeError, DigBonusSendFailure, DigBonusWheelFailure,
-    DigBonusWheelPort, ResponderDigBonusMessagePort, SqliteDigBonusRewardSource,
+    DigBonusRuntimeConfig, DigBonusRuntimeError, DigBonusWheelFailure, DigBonusWheelPort,
+    SqliteDigBonusRewardSource,
 };
 pub use dig_provider::{
     DigChannelSnapshot, DigDiscordPort, DigProviderBuildError, DigPublicHistory,
-    DigPublicHistoryMessage, DigRegistrationProvider,
+    DigPublicHistoryMessage, DigRegistrationProvider, DigRuntimePorts,
 };
 pub use dig_weather_worker::{
     DIG_WEATHER_WAKE_INTERVAL, DIG_WEATHER_WORKER_NAME, DigWeatherWorker, dig_weather_worker_spec,
 };
 pub use draft_provider::{
-    DraftNeonObserver, DraftNeonResult, DraftProviderBuildError, DraftRegistrationProvider,
-    DraftReminderScheduler,
+    DraftProviderBuildError, DraftRegistrationProvider, DraftReminderScheduler,
 };
 pub use duel_challenges_worker::{
     DUEL_CHALLENGES_WAKE_INTERVAL, DUEL_CHALLENGES_WORKER_NAME, DuelChallengesWorker,
@@ -180,14 +179,12 @@ pub use match_provider::{
 pub use pet_provider::PetRegistrationProvider;
 pub use pet_sweep_worker::{
     PET_SWEEP_WAKE_INTERVAL, PET_SWEEP_WORKER_NAME, PetSweepDeliveryError, PetSweepDiscordPort,
-    PetSweepWorker, pet_sweep_worker_spec, pet_sweep_worker_spec_with_ai,
+    PetSweepWorker, pet_sweep_worker_spec,
 };
-pub use pin_helpers::{PinManagementPort, safe_unpin_all_bot_messages, safe_unpin_message};
 pub use player_trivia_provider::{PlayerTriviaDiscordPort, PlayerTriviaRegistrationProvider};
 pub use prediction_provider::{
-    PredictionBigWin, PredictionCommandConfig, PredictionCommandDiscordPort,
-    PredictionMarketSurface, PredictionNeonConfig, PredictionNeonPort,
-    PredictionRegistrationProvider, PredictionRuntimePorts, ProductionPredictionNeonPort,
+    PredictionCommandConfig, PredictionCommandDiscordPort, PredictionMarketSurface,
+    PredictionRegistrationProvider, PredictionRuntimePorts,
 };
 pub use prediction_workers::{
     PREDICTION_DIGEST_WAKE_INTERVAL, PREDICTION_DIGEST_WORKER_NAME, PREDICTION_REFRESH_WORKER_NAME,
@@ -215,7 +212,7 @@ pub use registration::{
 };
 pub use registration_provider::{PlayerRegistrationConfig, PlayerRegistrationProvider};
 pub use reminder_provider::{
-    ReminderDeliveryReport, ReminderHooks, ReminderRecoveryObserver, ReminderRegistrationProvider,
+    ReminderHooks, ReminderRecoveryObserver, ReminderRegistrationProvider,
 };
 pub use serenity_transport::{SerenityDiscordTransport, SerenityGateway};
 pub use shop_provider::{ShopDiscordPort, ShopProviderBuildError, ShopRegistrationProvider};

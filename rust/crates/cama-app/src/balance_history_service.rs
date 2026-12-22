@@ -6,9 +6,6 @@
 //! remains the live repository/runtime authority during parity.
 
 use std::collections::BTreeMap;
-use std::thread;
-
-use thiserror::Error;
 
 use crate::drawing::BalancePoint;
 
@@ -26,8 +23,6 @@ pub const SOURCE_DIG: &str = "dig";
 
 pub const LEGACY_WIN_REWARD: i64 = 10;
 pub const LEGACY_PARTICIPATION_REWARD: i64 = 5;
-
-type EventCollector<'a> = Box<dyn Fn(DiscordId, GuildId) -> Vec<BalanceEvent> + Send + Sync + 'a>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BetHistoryRow {
@@ -228,12 +223,6 @@ impl BalanceHistory {
     }
 }
 
-#[derive(Debug, Error, Eq, PartialEq)]
-pub enum BalanceHistoryError {
-    #[error("a balance-history source worker panicked")]
-    WorkerPanic,
-}
-
 #[derive(Clone, Debug)]
 pub struct BalanceHistoryService<P> {
     port: P,
@@ -249,61 +238,24 @@ where
     }
 
     #[must_use]
-    pub const fn port(&self) -> &P {
-        &self.port
-    }
-
-    pub fn port_mut(&mut self) -> &mut P {
-        &mut self.port
-    }
-
-    #[must_use]
     pub fn get_balance_event_series(
         &self,
         discord_id: DiscordId,
         guild_id: GuildId,
     ) -> BalanceHistory {
         merge_events(
-            self.collectors()
-                .into_iter()
-                .flat_map(|collector| collector(discord_id, guild_id))
-                .collect(),
+            [
+                self.bet_events(discord_id, guild_id),
+                self.prediction_events(discord_id, guild_id),
+                self.wheel_events(discord_id, guild_id),
+                self.double_or_nothing_events(discord_id, guild_id),
+                self.tip_events(discord_id, guild_id),
+                self.disbursement_events(discord_id, guild_id),
+                self.bonus_events(discord_id, guild_id),
+                self.dig_events(discord_id, guild_id),
+            ]
+            .concat(),
         )
-    }
-
-    /// Run all eight independent source reads in parallel. Join order matches
-    /// collector order, preserving synchronous stable ordering for equal
-    /// timestamps.
-    pub fn get_balance_event_series_concurrently(
-        &self,
-        discord_id: DiscordId,
-        guild_id: GuildId,
-    ) -> Result<BalanceHistory, BalanceHistoryError> {
-        let source_events = thread::scope(|scope| {
-            let handles = self
-                .collectors()
-                .into_iter()
-                .map(|collector| scope.spawn(move || collector(discord_id, guild_id)))
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().map_err(|_| BalanceHistoryError::WorkerPanic))
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        Ok(merge_events(source_events.into_iter().flatten().collect()))
-    }
-
-    fn collectors(&self) -> [EventCollector<'_>; 8] {
-        [
-            Box::new(|discord_id, guild_id| self.bet_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.prediction_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.wheel_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.double_or_nothing_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.tip_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.disbursement_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.bonus_events(discord_id, guild_id)),
-            Box::new(|discord_id, guild_id| self.dig_events(discord_id, guild_id)),
-        ]
     }
 
     fn bet_events(&self, discord_id: DiscordId, guild_id: GuildId) -> Vec<BalanceEvent> {
