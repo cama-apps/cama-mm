@@ -1,5 +1,6 @@
 //! Dedicated Deadlock account worker. Durable intents precede remote mutations;
 //! uncertain creates/launches remain reserved for reconciliation or manual review.
+use crate::blocking::blocking;
 use crate::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 use async_trait::async_trait;
 use cama_db::{
@@ -366,15 +367,20 @@ impl DeadlockHostWorker {
     async fn tick(&self, client: &dyn DeadlockHostTransport) -> Result<(), String> {
         let path = self.path.clone();
         let account = self.config.account_id;
-        let Some(job) = blocking(move || DeadlockHostRepository::new(path).active(account)).await?
+        let Some(job) = blocking("Deadlock host", move || {
+            DeadlockHostRepository::new(path).active(account)
+        })
+        .await?
         else {
             return Ok(());
         };
         let path = self.path.clone();
         let guild = job.guild_id;
         let id = job.match_id;
-        let Some(game) =
-            blocking(move || DeadlockRepository::new(path).match_by_id(guild, id)).await?
+        let Some(game) = blocking("Deadlock host", move || {
+            DeadlockRepository::new(path).match_by_id(guild, id)
+        })
+        .await?
         else {
             return self.review(&job, "Reserved local match is missing").await;
         };
@@ -540,7 +546,7 @@ impl DeadlockHostWorker {
                         self.close_market(job.guild_id, job.match_id).await?;
                         let path = self.path.clone();
                         let copy = job.clone();
-                        blocking(move || {
+                        blocking("Deadlock host", move || {
                             DeadlockHostRepository::new(path).running(&copy, external, unix_now())
                         })
                         .await?;
@@ -581,7 +587,7 @@ impl DeadlockHostWorker {
                     }
                     let path = self.path.clone();
                     let copy = job.clone();
-                    if blocking(move || {
+                    if blocking("Deadlock host", move || {
                         DeadlockHostRepository::new(path).claim_explicit_start(&copy, unix_now())
                     })
                     .await?
@@ -640,10 +646,11 @@ impl DeadlockHostWorker {
                 let path = self.path.clone();
                 let guild = job.guild_id;
                 let id = job.match_id;
-                let market =
-                    blocking(move || DeadlockBettingRepository::new(path).market(guild, id))
-                        .await?
-                        .ok_or("Deadlock market missing; launch blocked")?;
+                let market = blocking("Deadlock host", move || {
+                    DeadlockBettingRepository::new(path).market(guild, id)
+                })
+                .await?
+                .ok_or("Deadlock market missing; launch blocked")?;
                 if game
                     .thread_message_id
                     .map(discord_message_unix_seconds)
@@ -725,7 +732,7 @@ impl DeadlockHostWorker {
         let evidence = serde_json::json!({"source":"valve_gc_metadata","match_id":external,"winner":winner,"format":game.format.as_str(),"start_time":result.start_time,"duration_seconds":result.duration_seconds,"players":roster,"brawl_rounds":result.brawl_rounds,"verified_at":unix_now()}).to_string();
         let path = self.path.clone();
         let job = job.clone();
-        blocking(move || {
+        blocking("Deadlock host", move || {
             DeadlockHostRepository::new(&path)
                 .record_evidence(&job, &evidence, unix_now())
                 .map_err(|e| e.to_string())?;
@@ -749,8 +756,10 @@ impl DeadlockHostWorker {
     async fn transition(&self, job: &DeadlockHostJob, phase: &'static str) -> Result<bool, String> {
         let path = self.path.clone();
         let job = job.clone();
-        blocking(move || DeadlockHostRepository::new(path).transition(&job, phase, unix_now()))
-            .await
+        blocking("Deadlock host", move || {
+            DeadlockHostRepository::new(path).transition(&job, phase, unix_now())
+        })
+        .await
     }
     async fn store_party(
         &self,
@@ -760,12 +769,14 @@ impl DeadlockHostWorker {
     ) -> Result<(), String> {
         let path = self.path.clone();
         let job = job.clone();
-        blocking(move || DeadlockHostRepository::new(path).party(&job, party, code, unix_now()))
-            .await
+        blocking("Deadlock host", move || {
+            DeadlockHostRepository::new(path).party(&job, party, code, unix_now())
+        })
+        .await
     }
     async fn close_market(&self, guild: i64, id: i64) -> Result<(), String> {
         let path = self.path.clone();
-        blocking(move || {
+        blocking("Deadlock host", move || {
             DeadlockBettingRepository::new(path)
                 .close_market(guild, id, unix_now())
                 .map(|_| ())
@@ -776,7 +787,7 @@ impl DeadlockHostWorker {
         let path = self.path.clone();
         let job = job.clone();
         let reason = reason.to_owned();
-        blocking(move || {
+        blocking("Deadlock host", move || {
             let economy = DeadlockBettingRepository::new(&path);
             if economy
                 .market(job.guild_id, job.match_id)
@@ -817,11 +828,6 @@ fn expected_roster(game: &DeadlockMatch) -> Result<Vec<(u32, DeadlockTeam)>, Str
 fn discord_message_unix_seconds(message_id: i64) -> i64 {
     ((message_id >> 22) + 1_420_070_400_000) / 1000
 }
-async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
-    call: impl FnOnce() -> Result<T, E> + Send + 'static,
-) -> Result<T, String> {
-    crate::ids::blocking("Deadlock host", move || call().map_err(|e| e.to_string())).await
-}
 fn acquire_account_lock(config: &DeadlockHostConfig) -> Result<File, String> {
     let path = config.auth.session_path.with_extension("host.lock");
     if let Some(parent) = path.parent() {
@@ -844,7 +850,7 @@ pub async fn probe_steam_cache(
     config: &DeadlockHostConfig,
 ) -> Result<Vec<cama_steam::deadlock::DeadlockCacheProbe>, String> {
     let config_copy = config.clone();
-    let _guard = blocking(move || acquire_account_lock(&config_copy)).await?;
+    let _guard = blocking("Deadlock host", move || acquire_account_lock(&config_copy)).await?;
     let authenticated = cama_steam::SteamAuth::connect(&config.auth)
         .await
         .map_err(|e| e.to_string())?;
@@ -863,7 +869,8 @@ pub async fn bootstrap_steam_login(
     config: &DeadlockHostConfig,
 ) -> Result<cama_steam::SteamSession, String> {
     let config_copy = config.clone();
-    let _account_guard = blocking(move || acquire_account_lock(&config_copy)).await?;
+    let _account_guard =
+        blocking("Deadlock host", move || acquire_account_lock(&config_copy)).await?;
     let auth = config
         .auth
         .clone()
@@ -883,7 +890,8 @@ pub async fn bootstrap_steam_login(
 impl BackgroundWorker for DeadlockHostWorker {
     async fn run(&self, mut context: WorkerContext) -> Result<(), String> {
         let config = self.config.clone();
-        let _account_guard = blocking(move || acquire_account_lock(&config)).await?;
+        let _account_guard =
+            blocking("Deadlock host", move || acquire_account_lock(&config)).await?;
         let client = tokio::select! {()=context.cancelled()=>return Ok(()), result=DeadlockSteamClient::connect_for_account(&self.config.auth,self.config.cache_types,self.config.account_id)=>result.map_err(|e|e.to_string())?};
         if client.own_account_id() != self.config.account_id {
             return Err(

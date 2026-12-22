@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::economy_event_service::EconomyEventConfig;
 use cama_app::tax_commands::{
@@ -484,7 +485,7 @@ impl TaxHandler {
         let permissions = authorization.permissions;
         let admin = self.admin_user_ids.clone();
         let tax_men = self.tax_man_user_ids.clone();
-        let response = tokio::task::spawn_blocking(move || {
+        let response = offload("tax policy", move || {
             let authorization = TaxCommandAuthorization {
                 permissions,
                 admin_user_ids: &admin,
@@ -492,8 +493,7 @@ impl TaxHandler {
             };
             policy_command(guild_id, &authorization, economy.as_ref())
         })
-        .await
-        .map_err(|error| format!("tax policy task failed: {error}"))?;
+        .await?;
         followup(&responder, command_response(response)).await
     }
 
@@ -520,7 +520,7 @@ impl TaxHandler {
         defer(&responder, true).await?;
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
-        let saved = tokio::task::spawn_blocking(move || {
+        let saved = offload("tax inflation", move || {
             let guild_id = signed_id(guild_id, "guild").map_err(|error| error.to_string())?;
             economy
                 .repository
@@ -532,8 +532,7 @@ impl TaxHandler {
                 )
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("tax inflation task failed: {error}"))?;
+        .await?;
         let message = match (saved, rate) {
             (Err(_), _) => "Couldn't update the inflation target right now.".to_owned(),
             (Ok(()), Some(rate)) => format!(
@@ -557,11 +556,10 @@ impl TaxHandler {
         defer(&responder, false).await?;
         let economy = Arc::clone(&self.economy);
         let guild_id = command.guild_id;
-        let response = tokio::task::spawn_blocking(move || {
+        let response = offload("tax event", move || {
             event_command(guild_id, economy.as_ref(), &CatalogSpellIcons)
         })
-        .await
-        .map_err(|error| format!("tax event task failed: {error}"))?;
+        .await?;
         followup(&responder, command_response(response)).await
     }
 
@@ -589,7 +587,7 @@ impl TaxHandler {
         let admin = self.admin_user_ids.clone();
         let guild_id = command.guild_id;
         let actor_id = command.actor_id;
-        let response = tokio::task::spawn_blocking(move || {
+        let response = offload("tax vanity", move || {
             vanity_command(
                 &vanity,
                 &permissions,
@@ -600,8 +598,7 @@ impl TaxHandler {
                 taxable,
             )
         })
-        .await
-        .map_err(|error| format!("tax vanity task failed: {error}"))?;
+        .await?;
         if taxable.is_some() {
             followup(&responder, command_response(response)).await
         } else {
@@ -627,12 +624,11 @@ impl TaxHandler {
             LedgerSubject::PlayerAudit(target),
             PLAYER_LEDGER_DEFAULT_LIMIT,
         );
-        let (pager, page) = tokio::task::spawn_blocking(move || {
+        let (pager, page) = offload("tax player", move || {
             let page = pager.show_page(tax.as_ref(), 1);
             (pager, page)
         })
-        .await
-        .map_err(|error| format!("tax player task failed: {error}"))?;
+        .await?;
         let embed = match page {
             Ok(Some(embed)) => embed,
             Ok(None) => return followup_ephemeral(&responder, TARGET_NOT_REGISTERED).await,
@@ -676,7 +672,7 @@ impl TaxHandler {
             amount,
             reason,
         };
-        let response = tokio::task::spawn_blocking(move || {
+        let response = offload("tax fine", move || {
             let authorization = TaxCommandAuthorization {
                 permissions,
                 admin_user_ids: &admin,
@@ -684,8 +680,7 @@ impl TaxHandler {
             };
             fine_command(tax.as_ref(), &authorization, request)
         })
-        .await
-        .map_err(|error| format!("tax fine task failed: {error}"))?;
+        .await?;
         followup(&responder, command_response(response)).await
     }
 
@@ -709,7 +704,7 @@ impl TaxHandler {
             guild_id: command.guild_id,
             actor_id: command.actor_id,
         };
-        let response = tokio::task::spawn_blocking(move || {
+        let response = offload("tax reset-cooldown", move || {
             let authorization = TaxCommandAuthorization {
                 permissions,
                 admin_user_ids: &admin,
@@ -717,8 +712,7 @@ impl TaxHandler {
             };
             resetcooldown_command(tax.as_ref(), &authorization, request)
         })
-        .await
-        .map_err(|error| format!("tax reset-cooldown task failed: {error}"))?;
+        .await?;
         followup(&responder, command_response(response)).await
     }
 
@@ -755,7 +749,7 @@ impl TaxHandler {
             action,
             reason: string_option(&command.options, "reason").map(str::to_owned),
         };
-        let response = tokio::task::spawn_blocking(move || {
+        let response = offload("tax bankruptcy", move || {
             let authorization = TaxCommandAuthorization {
                 permissions,
                 admin_user_ids: &admin,
@@ -763,8 +757,7 @@ impl TaxHandler {
             };
             bankruptcy_command(tax.as_ref(), &authorization, request)
         })
-        .await
-        .map_err(|error| format!("tax bankruptcy task failed: {error}"))?;
+        .await?;
         followup(&responder, command_response(response)).await
     }
 
@@ -791,7 +784,7 @@ impl TaxHandler {
             page: usize::try_from(integer_option(&command.options, "page").unwrap_or(1))
                 .unwrap_or(1),
         };
-        let output = tokio::task::spawn_blocking(move || {
+        let output = offload("tax ledger", move || {
             let authorization = TaxCommandAuthorization {
                 permissions,
                 admin_user_ids: &admin,
@@ -799,8 +792,7 @@ impl TaxHandler {
             };
             ledger_command(tax.as_ref(), &authorization, request)
         })
-        .await
-        .map_err(|error| format!("tax ledger task failed: {error}"))?;
+        .await?;
         self.followup_with_pager(
             command.interaction_id,
             command_response(output.response),
@@ -872,13 +864,12 @@ impl TaxHandler {
         }
         defer(&responder, false).await?;
         let tax = Arc::clone(&self.tax);
-        let (stored, page) = tokio::task::spawn_blocking(move || {
+        let (stored, page) = offload("tax pagination", move || {
             let page = direction.apply(stored.pager.page);
             let page = stored.pager.show_page(tax.as_ref(), page);
             (stored, page)
         })
-        .await
-        .map_err(|error| format!("tax pagination task failed: {error}"))?;
+        .await?;
         let embed = match page {
             Ok(Some(embed)) => embed,
             Ok(None) => return followup_ephemeral(&responder, TARGET_NOT_REGISTERED).await,

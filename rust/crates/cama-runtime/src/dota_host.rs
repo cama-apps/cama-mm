@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_db::{
     core_repositories::MatchRepository,
@@ -948,7 +949,7 @@ impl DotaHostWorker {
         let members = lobby.members.clone();
         let bot = self.config.account_id;
         let guild = record.guild_id;
-        let selected = blocking(move || {
+        let selected = blocking("Dota persistence", move || {
             let links = OpenDotaPlayerRepository::new(&path);
             let ids = roster.iter().map(|p| p.discord_id).collect::<Vec<_>>();
             let linked = links
@@ -1003,7 +1004,7 @@ impl DotaHostWorker {
                     }
                 }
             }
-            Ok(selected)
+            Ok::<_, String>(selected)
         })
         .await?;
         if selected != state.roster {
@@ -1144,9 +1145,8 @@ impl DotaHostWorker {
     async fn retry_terminal_status(&self, now: i64) -> Result<(), String> {
         let repo = DotaSessionRepository::new(&self.path);
         let key = self.account_key();
-        let records = blocking(move || {
+        let records = blocking("Dota persistence", move || {
             repo.terminal_status_pending(&key)
-                .map_err(|e| e.to_string())
         })
         .await?;
         for mut record in records {
@@ -1204,10 +1204,9 @@ impl DotaHostWorker {
             }
             let repo = MatchRepository::new(&self.path);
             let guild = record.guild_id;
-            let committed =
-                blocking(move || repo.get_match(id, Some(guild)).map_err(|e| e.to_string()))
-                    .await?
-                    .ok_or("Committed Cama result disappeared")?;
+            let committed = blocking("Dota persistence", move || repo.get_match(id, Some(guild)))
+                .await?
+                .ok_or("Committed Cama result disappeared")?;
             let radiant = state
                 .roster
                 .iter()
@@ -1317,11 +1316,10 @@ impl DotaHostWorker {
                     .iter()
                     .map(|p| p.discord_id)
                     .collect::<Vec<_>>();
-                blocking(move || {
+                blocking("Dota persistence", move || {
                     cama_db::betting_service_repository::BettingServiceRepository::new(path)
                         .abort_pending_match_atomic(Some(guild), pending_id, &participants)
                         .map(|_| ())
-                        .map_err(|e| e.to_string())
                 })
                 .await?;
             }
@@ -1419,8 +1417,8 @@ impl DotaHostWorker {
     ) -> Result<(), String> {
         let repo = PendingMatchRepository::new(&self.path);
         let (guild, pending) = (record.guild_id, record.pending_match_id);
-        blocking(
-            move || match repo.release_hosted_betting(guild, pending, now) {
+        blocking("Dota persistence", move || {
+            match repo.release_hosted_betting(guild, pending, now) {
                 Ok(_)
                 | Err(
                     PendingMatchRepositoryError::PendingMatchNotFound(_)
@@ -1428,8 +1426,8 @@ impl DotaHostWorker {
                     | PendingMatchRepositoryError::BettingClosedByDotaSession(_),
                 ) => Ok(()),
                 Err(error) => Err(error.to_string()),
-            },
-        )
+            }
+        })
         .await?;
         if let Err(error) = self.recorder.betting_window_changed(guild, pending).await {
             tracing::warn!(%error, "released betting window display refresh failed");
@@ -1453,13 +1451,15 @@ impl DotaHostWorker {
                 // since launch. Nothing is left to close; record gameplay and
                 // let the tick review the removal instead of failing the
                 // worker into a reconnect loop.
-                blocking(move || match repo.close_betting_now(guild, pending) {
-                    Ok(_)
-                    | Err(
-                        PendingMatchRepositoryError::PendingMatchNotFound(_)
-                        | PendingMatchRepositoryError::MatchAlreadyRecorded(_),
-                    ) => Ok(()),
-                    Err(error) => Err(error.to_string()),
+                blocking("Dota persistence", move || {
+                    match repo.close_betting_now(guild, pending) {
+                        Ok(_)
+                        | Err(
+                            PendingMatchRepositoryError::PendingMatchNotFound(_)
+                            | PendingMatchRepositoryError::MatchAlreadyRecorded(_),
+                        ) => Ok(()),
+                        Err(error) => Err(error.to_string()),
+                    }
                 })
                 .await?;
             }
@@ -1712,7 +1712,7 @@ impl DotaHostWorker {
         record.payload = serde_json::to_value(state).map_err(|e| e.to_string())?;
         let repo = DotaSessionRepository::new(&self.path);
         let update = record.clone();
-        *record = blocking(move || {
+        *record = blocking("Dota persistence", move || {
             repo.update(&update, update.revision, now)
                 .map_err(|error| match error {
                     DotaSessionRepositoryError::StaleRevision { .. } => {
@@ -1729,7 +1729,7 @@ impl DotaHostWorker {
         let path = self.path.clone();
         let config = self.config.clone();
         let key = self.account_key();
-        let active = blocking(move || {
+        let active = blocking("Dota persistence", move || {
             let sessions = DotaSessionRepository::new(&path);
             let mut active = sessions.active_sessions().map_err(|e| e.to_string())?.into_iter().find(|s| s.account_key == key);
             if active.is_some() { return Ok(active); }
@@ -1814,9 +1814,8 @@ impl DotaHostWorker {
     ) -> Result<Option<PendingMatchRecord>, String> {
         let repo = PendingMatchRepository::new(&self.path);
         let (guild, pending) = (record.guild_id, record.pending_match_id);
-        blocking(move || {
+        blocking("Dota persistence", move || {
             repo.pending_match(guild, pending)
-                .map_err(|e| e.to_string())
         })
         .await
     }
@@ -1824,9 +1823,8 @@ impl DotaHostWorker {
     async fn recorded_id(&self, record: &DotaSessionRecord) -> Result<Option<i64>, String> {
         let repo = MatchRepository::new(&self.path);
         let (guild, pending) = (record.guild_id, record.pending_match_id);
-        blocking(move || {
+        blocking("Dota persistence", move || {
             repo.match_id_for_pending_match(guild, pending)
-                .map_err(|e| e.to_string())
         })
         .await
     }
@@ -2095,12 +2093,6 @@ fn pending_channel(pending: &PendingMatchRecord) -> Option<u64> {
         .filter(|id| *id > 0)
 }
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::ids::blocking("Dota persistence", f).await
-}
-
 /// Local operator commands only enqueue intent. The supervised host verifies
 /// the actual GC lobby before acting. Status intentionally omits credentials,
 /// the lobby password, and the serialized player mapping.
@@ -2111,7 +2103,7 @@ pub async fn operator_command(
     pending: Option<i64>,
 ) -> Result<String, String> {
     let action = action.to_owned();
-    blocking(move || {
+    blocking("Dota persistence", move || {
         let repo=DotaSessionRepository::new(path);
         if action=="status" {
             let sessions=repo.recent_sessions(100).map_err(|e|e.to_string())?;
@@ -2158,7 +2150,7 @@ pub async fn guild_operator_command(
         return Err("A server and positive match ID are required.".into());
     }
     let action = action.to_owned();
-    blocking(move || {
+    blocking("Dota persistence", move || {
         let sessions = DotaSessionRepository::new(&path);
         if action == "status" {
             let rows = sessions.recent_sessions_for_guild(guild, 100).map_err(|e| e.to_string())?;
@@ -2239,7 +2231,7 @@ pub async fn guild_operator_command(
         }
         session.payload = serde_json::to_value(state).map_err(|e| e.to_string())?;
         sessions.update(&session, session.revision, chrono::Utc::now().timestamp()).map_err(|e| e.to_string())?;
-        Ok(format!("{action} requested for match #{pending}. The host will check lobby ownership, settings, and player readiness before acting."))
+        Ok::<_, String>(format!("{action} requested for match #{pending}. The host will check lobby ownership, settings, and player readiness before acting."))
     }).await
 }
 
@@ -2265,7 +2257,7 @@ pub async fn guild_resolution_command(
     if reason.is_empty() || reason.chars().count() > 300 {
         return Err("Give an audit reason between 1 and 300 characters.".into());
     }
-    blocking(move || {
+    blocking("Dota persistence", move || {
         let repo = DotaSessionRepository::new(&path);
         let mut session = repo.session(guild, pending).map_err(|e| e.to_string())?
             .ok_or("No hosting session for that pending match in this server.")?;
@@ -2291,6 +2283,6 @@ pub async fn guild_resolution_command(
         session.last_error = Some("Resolution queued; waiting for the hosting worker to verify and release the old Dota lobby.".into());
         session.payload = serde_json::to_value(state).map_err(|e| e.to_string())?;
         repo.update(&session, session.revision, chrono::Utc::now().timestamp()).map_err(|e| e.to_string())?;
-        Ok(format!("Audited {outcome} resolution queued for pending #{pending}. The worker will verify Dota has ended, reconcile funds, and confirm the owned lobby is gone before releasing the account."))
+        Ok::<_, String>(format!("Audited {outcome} resolution queued for pending #{pending}. The worker will verify Dota has ended, reconcile funds, and confirm the owned lobby is gone before releasing the account."))
     }).await
 }

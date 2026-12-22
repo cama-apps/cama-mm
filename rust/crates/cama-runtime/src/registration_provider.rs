@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::admin_low_priority::player_visible_reason;
 use cama_app::curfew_service::{
@@ -607,12 +608,10 @@ impl PlayerRegistrationHandler {
         let target_id = signed_id(event.player_id, "lobby target")?;
         let guild_id = signed_id(event.guild_id, "guild")?;
         let cutoff = event.joined_at_ns;
-        let subscribers = tokio::task::spawn_blocking(move || {
+        let subscribers = blocking("one-shot lobby claim", move || {
             notifications.claim_lobby_target_subscribers(target_id, Some(guild_id), cutoff)
         })
-        .await
-        .map_err(|error| format!("one-shot lobby claim task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let subscribers = subscribers
             .into_iter()
             .filter_map(|subscriber| u64::try_from(subscriber).ok())
@@ -709,15 +708,13 @@ impl PlayerRegistrationHandler {
         };
         let notifications = self.notifications.clone();
         let guild_id = signed_id(event.guild_id, "guild")?;
-        let mut persistent = tokio::task::spawn_blocking(move || {
+        let mut persistent = blocking("persistent lobby subscriber", move || {
             notifications.enabled_users(Some(guild_id), ReminderKind::Lobby)
         })
-        .await
-        .map_err(|error| format!("persistent lobby subscriber task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if event.lobby_kind == LobbyKind::LowSkill && !persistent.is_empty() {
             let players = self.players.clone();
-            persistent = tokio::task::spawn_blocking(move || {
+            persistent = blocking("low-skill subscriber filter", move || {
                 let players = players.get_by_ids(&persistent, Some(guild_id))?;
                 Ok::<_, cama_db::core_repositories::CoreRepositoryError>(
                     players
@@ -727,9 +724,7 @@ impl PlayerRegistrationHandler {
                         .collect::<Vec<_>>(),
                 )
             })
-            .await
-            .map_err(|error| format!("low-skill subscriber filter task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
         }
 
         let mut excluded = event.player_ids.clone();
@@ -1048,11 +1043,10 @@ impl PlayerRegistrationHandler {
         let target_id = target.raw_id;
         let target = target.id;
         let guild = signed_id(guild_id, "guild")?;
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("referral", move || {
             repository.create_referral(referrer, target, Some(guild))
         })
-        .await
-        .map_err(|error| format!("referral task failed: {error}"))?;
+        .await?;
         if let Err(error) = result {
             return followup_ephemeral(&responder, format!("❌ {error}")).await;
         }
@@ -1163,10 +1157,10 @@ impl PlayerRegistrationHandler {
                     completed: false,
                 };
                 let repository = self.registration.clone();
-                tokio::task::spawn_blocking(move || repository.save_mmr_prompt(&state))
-                    .await
-                    .map_err(|error| format!("MMR prompt persistence task failed: {error}"))?
-                    .map_err(|error| error.to_string())?;
+                blocking("MMR prompt persistence", move || {
+                    repository.save_mmr_prompt(&state)
+                })
+                .await?;
                 responder
                     .followup(
                         InteractionResponse::message(
@@ -1390,10 +1384,10 @@ impl PlayerRegistrationHandler {
     ) -> Result<Option<MmrPromptState>, String> {
         let guild_id = signed_id(guild_id, "guild")?;
         let repository = self.registration.clone();
-        tokio::task::spawn_blocking(move || repository.mmr_prompt(guild_id, nonce))
-            .await
-            .map_err(|error| format!("MMR prompt lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("MMR prompt lookup", move || {
+            repository.mmr_prompt(guild_id, nonce)
+        })
+        .await
     }
 
     async fn record_prompt_failure(
@@ -1403,10 +1397,10 @@ impl PlayerRegistrationHandler {
     ) -> Result<Option<MmrPromptState>, String> {
         let guild_id = signed_id(guild_id, "guild")?;
         let repository = self.registration.clone();
-        tokio::task::spawn_blocking(move || repository.record_mmr_prompt_failure(guild_id, nonce))
-            .await
-            .map_err(|error| format!("MMR prompt update task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("MMR prompt update", move || {
+            repository.record_mmr_prompt_failure(guild_id, nonce)
+        })
+        .await
     }
 
     async fn link(
@@ -1429,11 +1423,10 @@ impl PlayerRegistrationHandler {
         let registration = self.registration.clone();
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
-        let exists =
-            tokio::task::spawn_blocking(move || registration.player_exists(user_id, Some(guild)))
-                .await
-                .map_err(|error| format!("player lookup task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let exists = blocking("player lookup", move || {
+            registration.player_exists(user_id, Some(guild))
+        })
+        .await?;
         if !exists {
             return followup_ephemeral(
                 &responder,
@@ -1442,19 +1435,14 @@ impl PlayerRegistrationHandler {
             .await;
         }
         let steam = self.steam.clone();
-        let ids = tokio::task::spawn_blocking(move || steam.get_steam_ids(user_id))
-            .await
-            .map_err(|error| format!("Steam account lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let ids = blocking("Steam account lookup", move || steam.get_steam_ids(user_id)).await?;
         if ids.contains(&steam_id) {
             if set_primary {
                 let steam = self.steam.clone();
-                let updated = tokio::task::spawn_blocking(move || {
+                let updated = blocking("primary Steam update", move || {
                     steam.set_primary_steam_id(user_id, steam_id)
                 })
-                .await
-                .map_err(|error| format!("primary Steam update task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+                .await?;
                 if updated {
                     return followup_ephemeral(
                         &responder,
@@ -1471,11 +1459,10 @@ impl PlayerRegistrationHandler {
         }
         let is_primary = set_primary || ids.is_empty();
         let steam = self.steam.clone();
-        let added = tokio::task::spawn_blocking(move || {
+        let added = offload("Steam account link", move || {
             steam.add_steam_id(user_id, steam_id, is_primary, unix_now())
         })
-        .await
-        .map_err(|error| format!("Steam account link task failed: {error}"))?;
+        .await?;
         if let Err(error) = added {
             return match error {
                 OpenDotaPlayerRepositoryError::SteamIdAlreadyLinked { steam_id, .. } => {
@@ -1496,10 +1483,8 @@ impl PlayerRegistrationHandler {
             };
         }
         let steam = self.steam.clone();
-        let new_ids = tokio::task::spawn_blocking(move || steam.get_steam_ids(user_id))
-            .await
-            .map_err(|error| format!("Steam account lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let new_ids =
+            blocking("Steam account lookup", move || steam.get_steam_ids(user_id)).await?;
         if new_ids.len() == 1 {
             followup_ephemeral(
                 &responder,
@@ -1563,9 +1548,10 @@ impl PlayerRegistrationHandler {
             .await?;
         }
         let steam = self.steam.clone();
-        let removed = tokio::task::spawn_blocking(move || steam.remove_steam_id(user_id, steam_id))
-            .await
-            .map_err(|error| format!("Steam unlink task failed: {error}"))?;
+        let removed = offload("Steam unlink", move || {
+            steam.remove_steam_id(user_id, steam_id)
+        })
+        .await?;
         let removed = match removed {
             Ok(removed) => removed,
             Err(error @ cama_db::opendota_player::OpenDotaPlayerRepositoryError::SteamIdUsedByDeadlock { .. }) => {
@@ -1675,12 +1661,10 @@ impl PlayerRegistrationHandler {
         let repository = self.registration.clone();
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = blocking("roles update", move || {
             repository.set_lobby_roles_atomic(user_id, Some(guild), &roles, lobby)
         })
-        .await
-        .map_err(|error| format!("roles update task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         match outcome {
             SetRolesOutcome::MissingPlayer => {
                 followup_ephemeral(&responder, "❌ Player not registered.").await
@@ -1734,7 +1718,7 @@ impl PlayerRegistrationHandler {
         let guild = signed_id(guild_id, "guild")?;
         let curfew = self.curfew.clone();
         let now = chrono::Utc::now();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("curfew add", move || {
             curfew.add_window(
                 user_id,
                 guild,
@@ -1749,8 +1733,7 @@ impl PlayerRegistrationHandler {
                 now,
             )
         })
-        .await
-        .map_err(|error| format!("curfew add task failed: {error}"))?;
+        .await?;
 
         let change = match result {
             Ok(change) => change,
@@ -1765,11 +1748,11 @@ impl PlayerRegistrationHandler {
         // general_timezone reads SQLite, so it runs on a blocking thread like
         // the window query beside it.
         let curfew = self.curfew.clone();
-        let general_timezone =
-            tokio::task::spawn_blocking(move || curfew.general_timezone(user_id, guild))
-                .await
-                .map_err(|error| format!("curfew timezone task failed: {error}"))?
-                .unwrap_or(None);
+        let general_timezone = offload("curfew timezone", move || {
+            curfew.general_timezone(user_id, guild)
+        })
+        .await?
+        .unwrap_or(None);
         let content = match change {
             CurfewWindowChange::Applied(window) => {
                 let enforcement = match window.mode {
@@ -1819,12 +1802,10 @@ impl PlayerRegistrationHandler {
         let curfew = self.curfew.clone();
         let remove_name = name.clone();
         let now = chrono::Utc::now();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = blocking("curfew remove", move || {
             curfew.remove_window(user_id, guild, &remove_name, now)
         })
-        .await
-        .map_err(|error| format!("curfew remove task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         match outcome {
             CurfewRemoveOutcome::Removed => {
                 followup_ephemeral(&responder, format!("✅ Removed **{name}**.")).await
@@ -1861,10 +1842,7 @@ impl PlayerRegistrationHandler {
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
         let curfew = self.curfew.clone();
-        let windows = tokio::task::spawn_blocking(move || curfew.list_windows(user_id, guild))
-            .await
-            .map_err(|error| format!("curfew list task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let windows = blocking("curfew list", move || curfew.list_windows(user_id, guild)).await?;
         if windows.is_empty() {
             return followup_ephemeral(
                 &responder,
@@ -1875,13 +1853,12 @@ impl PlayerRegistrationHandler {
         // general_timezone and pending both read SQLite, so they run on a
         // blocking thread like the window query beside them.
         let curfew = self.curfew.clone();
-        let (general_timezone, pending) = tokio::task::spawn_blocking(move || {
+        let (general_timezone, pending) = offload("curfew timezone", move || {
             let general_timezone = curfew.general_timezone(user_id, guild).unwrap_or(None);
             let pending = curfew.pending_changes(user_id, guild).unwrap_or_default();
             (general_timezone, pending)
         })
-        .await
-        .map_err(|error| format!("curfew timezone task failed: {error}"))?;
+        .await?;
         let lines: Vec<String> = windows
             .iter()
             .map(|window| {
@@ -1925,11 +1902,10 @@ impl PlayerRegistrationHandler {
         let guild = signed_id(guild_id, "guild")?;
         let service = TimezoneService::new(self.registration.clone());
         let now = chrono::Utc::now();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("timezone set", move || {
             service.set_timezone(user_id, Some(guild), &timezone, now)
         })
-        .await
-        .map_err(|error| format!("timezone set task failed: {error}"))?;
+        .await?;
         match result {
             Ok(held) => {
                 let mut message = "✅ Timezone set. Curfew windows will use this unless a window \
@@ -1964,10 +1940,10 @@ impl PlayerRegistrationHandler {
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
         let service = TimezoneService::new(self.registration.clone());
-        let result =
-            tokio::task::spawn_blocking(move || service.timezone_info(user_id, Some(guild)))
-                .await
-                .map_err(|error| format!("timezone status task failed: {error}"))?;
+        let result = offload("timezone status", move || {
+            service.timezone_info(user_id, Some(guild))
+        })
+        .await?;
         match result {
             Ok(Some(timezone)) => {
                 followup_ephemeral(&responder, format!("Your timezone is **{timezone}**.")).await
@@ -2012,11 +1988,10 @@ impl PlayerRegistrationHandler {
         let guild = signed_id(guild_id, "guild")?;
         let service = PlaytimeService::new(self.registration.clone());
         let saved_hours: Vec<i64> = hours.iter().map(|&hour| i64::from(hour)).collect();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("playtime set", move || {
             service.set_play_hours(user_id, Some(guild), &saved_hours)
         })
-        .await
-        .map_err(|error| format!("playtime set task failed: {error}"))?;
+        .await?;
         match result {
             Ok(()) => {
                 followup_ephemeral(
@@ -2045,10 +2020,10 @@ impl PlayerRegistrationHandler {
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
         let service = PlaytimeService::new(self.registration.clone());
-        let result =
-            tokio::task::spawn_blocking(move || service.clear_play_hours(user_id, Some(guild)))
-                .await
-                .map_err(|error| format!("playtime clear task failed: {error}"))?;
+        let result = offload("playtime clear", move || {
+            service.clear_play_hours(user_id, Some(guild))
+        })
+        .await?;
         match result {
             Ok(()) => followup_ephemeral(&responder, "✅ Play-time hours cleared.").await,
             Err(PlaytimeServiceError::PlayerNotRegistered) => {
@@ -2067,10 +2042,10 @@ impl PlayerRegistrationHandler {
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
         let service = PlaytimeService::new(self.registration.clone());
-        let result =
-            tokio::task::spawn_blocking(move || service.play_hours_info(user_id, Some(guild)))
-                .await
-                .map_err(|error| format!("playtime status task failed: {error}"))?;
+        let result = offload("playtime status", move || {
+            service.play_hours_info(user_id, Some(guild))
+        })
+        .await?;
         match result {
             Ok(Some(hours)) => {
                 let hour_set: std::collections::BTreeSet<u32> = hours
@@ -2107,11 +2082,10 @@ impl PlayerRegistrationHandler {
     ) -> Result<(), String> {
         let guild = signed_id(guild_id, "guild")?;
         let service = PlaytimeService::new(self.registration.clone());
-        let counts =
-            tokio::task::spawn_blocking(move || service.popular_play_hours(Some(guild), None))
-                .await
-                .map_err(|error| format!("playtime popular task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let counts = blocking("playtime popular", move || {
+            service.popular_play_hours(Some(guild), None)
+        })
+        .await?;
         if counts.iter().all(|&count| count == 0) {
             return followup_ephemeral(
                 &responder,
@@ -2148,12 +2122,10 @@ impl PlayerRegistrationHandler {
         let repository = self.registration.clone();
         let user_id = signed_id(context.user_id, "user")?;
         let guild = signed_id(guild_id, "guild")?;
-        let preferences = tokio::task::spawn_blocking(move || {
+        let preferences = blocking("exclusion lookup", move || {
             repository.player_preferences(user_id, Some(guild))
         })
-        .await
-        .map_err(|error| format!("exclusion lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let Some(preferences) = preferences else {
             return followup_ephemeral(
                 &responder,
@@ -2192,7 +2164,7 @@ impl PlayerRegistrationHandler {
         let Some(target) = target else {
             let enabled = enabled.unwrap_or(true);
             let notifications = self.notifications.clone();
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = offload("notification preference", move || {
                 notifications.set_preference(
                     subscriber_id,
                     Some(guild),
@@ -2201,8 +2173,7 @@ impl PlayerRegistrationHandler {
                     unix_now(),
                 )
             })
-            .await
-            .map_err(|error| format!("notification preference task failed: {error}"))?;
+            .await?;
             if let Err(error) = saved {
                 error!(%error, "failed to save lobby notification preference");
                 return followup_ephemeral(
@@ -2276,7 +2247,7 @@ impl PlayerRegistrationHandler {
             }
         };
         let notifications = self.notifications.clone();
-        let created = tokio::task::spawn_blocking(move || {
+        let created = offload("notification save", move || {
             notifications.add_lobby_target_subscription(
                 subscriber_id,
                 target,
@@ -2284,8 +2255,7 @@ impl PlayerRegistrationHandler {
                 now_nanos_i64(),
             )
         })
-        .await
-        .map_err(|error| format!("notification save task failed: {error}"))?;
+        .await?;
         let message = match created {
             Ok(true) => format!(
                 "🔔 One-time lobby alert set for **{target_name}**. I'll DM you the next time they join a lobby in this server."
@@ -2336,7 +2306,7 @@ impl PlayerRegistrationHandler {
         let now = unix_now();
         // Both lookups are for the caller's own row in their own guild, so the
         // command can never surface another player's restrictions.
-        let (suspension, low_priority) = tokio::task::spawn_blocking(move || {
+        let (suspension, low_priority) = offload("lobby status lookup", move || {
             let suspension = ModerationService::new(moderation)
                 .get_active_suspension(user, Some(guild), None, now)
                 .map_err(|error| format!("{error:?}"))?;
@@ -2346,8 +2316,7 @@ impl PlayerRegistrationHandler {
                 .filter(|state| state.active && state.wins_remaining > 0);
             Ok::<_, String>((suspension, low_priority))
         })
-        .await
-        .map_err(|error| format!("lobby status lookup task failed: {error}"))??;
+        .await??;
         let mut sections = Vec::new();
         if let Some(suspension) = suspension.as_ref() {
             sections.push(format_suspension(suspension));
@@ -2374,18 +2343,18 @@ impl PlayerRegistrationHandler {
 
     async fn player_exists(&self, user_id: i64, guild_id: i64) -> Result<bool, String> {
         let repository = self.registration.clone();
-        tokio::task::spawn_blocking(move || repository.player_exists(user_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("player lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("player lookup", move || {
+            repository.player_exists(user_id, Some(guild_id))
+        })
+        .await
     }
 
     async fn steam_ids(&self, user_id: i64) -> Result<Vec<i64>, String> {
         let repository = self.steam.clone();
-        tokio::task::spawn_blocking(move || repository.get_steam_ids(user_id))
-            .await
-            .map_err(|error| format!("Steam account lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("Steam account lookup", move || {
+            repository.get_steam_ids(user_id)
+        })
+        .await
     }
 }
 

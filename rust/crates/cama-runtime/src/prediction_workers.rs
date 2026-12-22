@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::drawing::draw_prediction_market_chart;
 use cama_app::predictions::{neutralize_discord_mentions, resolve_and_neutralize_discord_mentions};
@@ -30,7 +31,6 @@ use crate::discord_transport::{
 };
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::gamba_guild_source::{GambaDestination, GambaGuildSource};
-use crate::ids::blocking;
 use crate::registration::{InteractionAttachment, InteractionEmbed, InteractionResponse};
 use crate::{ApplicationConfig, BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 
@@ -223,9 +223,7 @@ impl PredictionRefreshWorker {
         let repository = self.repository.clone();
         let refresh_seconds = self.settings.refresh_seconds;
         blocking("prediction refresh scan blocking", move || {
-            repository
-                .due_refresh_markets(now, refresh_seconds)
-                .map_err(|error| error.to_string())
+            repository.due_refresh_markets(now, refresh_seconds)
         })
         .await
     }
@@ -235,15 +233,13 @@ impl PredictionRefreshWorker {
         let settings = self.settings.clone();
         let drift = self.drift.drift(self.drift_min, self.drift_max);
         let outcome = blocking("prediction market refresh blocking", move || {
-            repository
-                .refresh_market(
-                    market.guild_id,
-                    market.prediction_id,
-                    now,
-                    RefreshRequest::Scheduled { drift },
-                    &settings,
-                )
-                .map_err(|error| error.to_string())
+            repository.refresh_market(
+                market.guild_id,
+                market.prediction_id,
+                now,
+                RefreshRequest::Scheduled { drift },
+                &settings,
+            )
         })
         .await?;
         if let Some(outcome) = outcome {
@@ -262,9 +258,7 @@ impl PredictionRefreshWorker {
     async fn pending_publications(&self) -> Result<Vec<PredictionRefreshPublication>, String> {
         let repository = self.repository.clone();
         blocking("prediction refresh outbox read blocking", move || {
-            repository
-                .pending_refresh_publications()
-                .map_err(|error| error.to_string())
+            repository.pending_refresh_publications()
         })
         .await
     }
@@ -280,9 +274,7 @@ impl PredictionRefreshWorker {
                 let prediction_id = *prediction_id;
                 let recent_limit = self.settings.recent_trades_shown;
                 let display = blocking("prediction market display read blocking", move || {
-                    repository
-                        .market_display(prediction_id, recent_limit)
-                        .map_err(|error| error.to_string())
+                    repository.market_display(prediction_id, recent_limit)
                 })
                 .await?;
                 let Some(display) = display else {
@@ -320,7 +312,7 @@ impl PredictionRefreshWorker {
                 let contract_value = self.contract_value;
                 // Rasterizing the chart is CPU work; keep it off the async worker.
                 let message = blocking("prediction market chart render blocking", move || {
-                    Ok(prediction_market_message(
+                    Ok::<_, String>(prediction_market_message(
                         &snapshot,
                         &question,
                         &trader_names,
@@ -345,9 +337,7 @@ impl PredictionRefreshWorker {
                 let repository = self.repository.clone();
                 let prediction_id = *prediction_id;
                 let open = blocking("prediction summary open-status check blocking", move || {
-                    repository
-                        .market_is_open(prediction_id)
-                        .map_err(|error| error.to_string())
+                    repository.market_is_open(prediction_id)
                 })
                 .await?;
                 if !open {
@@ -418,7 +408,6 @@ impl PredictionRefreshWorker {
                 repository
                     .acknowledge_refresh_publication(&publication)
                     .map(drop)
-                    .map_err(|error| error.to_string())
             },
         )
         .await
@@ -571,7 +560,6 @@ impl PredictionDigestWorker {
             repository
                 .queue_digest_if_due(destination.guild_id, slot, now, refresh_seconds)
                 .map(drop)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -579,9 +567,7 @@ impl PredictionDigestWorker {
     async fn pending_publications(&self) -> Result<Vec<PredictionDigestPublication>, String> {
         let repository = self.repository.clone();
         blocking("prediction digest outbox read blocking", move || {
-            repository
-                .pending_digest_publications()
-                .map_err(|error| error.to_string())
+            repository.pending_digest_publications()
         })
         .await
     }
@@ -626,7 +612,7 @@ impl PredictionDigestWorker {
                     let history = repository
                         .digest_market_history(guild_id, market.prediction_id)
                         .map_err(|error| error.to_string())?;
-                    Ok(prediction_chart_attachment(&market, &history, now))
+                    Ok::<_, String>(prediction_chart_attachment(&market, &history, now))
                 })
                 .await?,
             )
@@ -685,7 +671,6 @@ impl PredictionDigestWorker {
                 repository
                     .acknowledge_digest_publication(&publication)
                     .map(drop)
-                    .map_err(|error| error.to_string())
             },
         )
         .await

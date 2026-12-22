@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::ntfy_http::{DEFAULT_NTFY_SERVER, NtfyBuildError, NtfyHttpClient};
 use cama_db::push_notifications::{
@@ -234,10 +235,10 @@ impl PushNotificationHandler {
         guild_id: i64,
     ) -> Result<Option<PushNotificationConfig>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || repository.get_config(discord_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("push notification config task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("push notification config", move || {
+            repository.get_config(discord_id, Some(guild_id))
+        })
+        .await
     }
 
     /// Fire-and-forget delivery: looks up enabled targets per channel on a
@@ -452,7 +453,7 @@ impl PushNotificationHandler {
         let enabled = !existing_config
             .as_ref()
             .is_some_and(|config| config.enabled(kind, channel));
-        let changed = tokio::task::spawn_blocking(move || {
+        let changed = blocking("push notification toggle", move || {
             repository.set_enabled(
                 discord_id,
                 Some(guild_id),
@@ -462,9 +463,7 @@ impl PushNotificationHandler {
                 updated_at,
             )
         })
-        .await
-        .map_err(|error| format!("push notification toggle task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if !changed {
             let kind = kind_str(kind);
             warn!(
@@ -602,10 +601,10 @@ impl PushNotificationHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || repository.delete_target(discord_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("push notification unsubscribe task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        blocking("push notification unsubscribe", move || {
+            repository.delete_target(discord_id, Some(guild_id))
+        })
+        .await?;
         responder
             .update(status_response(None))
             .await
@@ -623,12 +622,10 @@ impl PushNotificationHandler {
         let updated_at = unix_now();
         {
             let topic = topic.clone();
-            tokio::task::spawn_blocking(move || {
+            blocking("push notification set-target", move || {
                 repository.set_target(discord_id, Some(guild_id), &topic, updated_at)
             })
-            .await
-            .map_err(|error| format!("push notification set-target task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
         }
         let config = self.config(discord_id, guild_id).await?;
         responder

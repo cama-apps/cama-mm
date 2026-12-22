@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::mana_service::AssignmentBoard;
 use cama_db::mana_service_repository::ManaRepository;
@@ -165,7 +166,7 @@ impl ManaAutoAssignWorker {
         let today_for_task = today.to_owned();
         let day_start_ts = mana_day_start_at(now);
         let white_stipend = self.white_stipend;
-        tokio::task::spawn_blocking(move || {
+        offload("mana auto-assign", move || {
             let repository = ManaRepository::new(&path);
             let mut service = live_service(repository, &path, now);
             service.assign_all_daily_mana_with_board(
@@ -176,8 +177,7 @@ impl ManaAutoAssignWorker {
                 white_stipend,
             )
         })
-        .await
-        .map_err(|error| format!("mana auto-assign blocking task failed: {error}"))?
+        .await?
         .map(Some)
         .map_err(|error| error.to_string())
     }

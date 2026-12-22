@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::ai_services::{
     AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, PlayerContextPort,
@@ -506,12 +507,10 @@ impl MatchRegistrationProvider {
     ) -> Result<(), String> {
         self.cancel_betting_reminders(guild_id, pending_match_id);
         let repository = self.handler.pending.clone();
-        if let Some(pending) = tokio::task::spawn_blocking(move || {
+        if let Some(pending) = blocking("hosted betting window changed", move || {
             repository.pending_match(guild_id, pending_match_id)
         })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?
+        .await?
         {
             self.handler.schedule_betting_reminders(&pending, false);
         }
@@ -1911,27 +1910,23 @@ impl MatchHandler {
         // or attaching statistics to the manually recorded replacement.
         let sessions = DotaSessionRepository::new(&self.database_path);
         let (guild, pending_id) = (result.guild_id, result.pending_match_id);
-        let replaced = tokio::task::spawn_blocking(move || {
-            sessions
-                .session(guild, pending_id)
-                .map(|session| {
-                    session.is_some_and(|session| {
-                        session
-                            .payload
-                            .get("manual_record_override")
-                            .is_some_and(|value| !value.is_null())
-                    })
+        let replaced = blocking("hosted replacement lookup", move || {
+            sessions.session(guild, pending_id).map(|session| {
+                session.is_some_and(|session| {
+                    session
+                        .payload
+                        .get("manual_record_override")
+                        .is_some_and(|value| !value.is_null())
                 })
-                .map_err(|error| error.to_string())
+            })
         })
-        .await
-        .map_err(|error| format!("hosted replacement lookup task failed: {error}"))??;
+        .await?;
         if replaced {
             return Err("Hosted result rejected: this pending match was replaced by an admin's manual recording.".to_owned());
         }
 
         let matches = MatchRepository::new(&self.database_path);
-        let existing_match_id = tokio::task::spawn_blocking({
+        let existing_match_id = offload("hosted match id lookup", {
             let matches = matches.clone();
             let result = result.clone();
             move || {
@@ -1940,11 +1935,10 @@ impl MatchHandler {
                     .map_err(|error| error.to_string())
             }
         })
-        .await
-        .map_err(|error| format!("hosted match id lookup task failed: {error}"))??;
+        .await??;
 
         let pending_repository = self.pending.clone();
-        let pending = tokio::task::spawn_blocking({
+        let pending = offload("hosted pending-match lookup", {
             let result = result.clone();
             move || {
                 pending_repository
@@ -1952,8 +1946,7 @@ impl MatchHandler {
                     .map_err(|error| error.to_string())
             }
         })
-        .await
-        .map_err(|error| format!("hosted pending-match lookup task failed: {error}"))??;
+        .await??;
 
         let Some(pending) = pending else {
             let Some(match_id) = existing_match_id else {
@@ -1966,7 +1959,7 @@ impl MatchHandler {
             let worker = self.clone();
             let result_for_task = result.clone();
             let task_guard = guard.clone();
-            tokio::task::spawn_blocking(move || {
+            offload("hosted recorded-match verification", move || {
                 let _guard = task_guard;
                 let matches = MatchRepository::new(&path);
                 let summary = matches
@@ -1977,10 +1970,7 @@ impl MatchHandler {
                 worker.ensure_valve_match_id(match_id, result_for_task.guild_id, valve_match_id)?;
                 save_hosted_statistics(&path, match_id, &result_for_task)
             })
-            .await
-            .map_err(|error| {
-                format!("hosted recorded-match verification task failed: {error}")
-            })??;
+            .await??;
             // A missing pending row means the durable record and all of its
             // retryable post-core phases already crossed their cleanup point.
             // The idempotent retry only needs to verify the immutable result.
@@ -1991,24 +1981,20 @@ impl MatchHandler {
             let path = self.database_path.clone();
             let result = result.clone();
             let pending = pending.clone();
-            tokio::task::spawn_blocking(move || {
+            offload("hosted roster validation", move || {
                 validate_hosted_pending_match(&path, &pending, &result)
             })
-            .await
-            .map_err(|error| format!("hosted roster validation task failed: {error}"))?
+            .await?
         };
         validation?;
 
         if existing_match_id.is_none() {
             let matches = matches.clone();
             let guild_id = result.guild_id;
-            let owner = tokio::task::spawn_blocking(move || {
-                matches
-                    .match_id_for_valve_match(valve_match_id, Some(guild_id))
-                    .map_err(|error| error.to_string())
+            let owner = blocking("hosted Valve match lookup", move || {
+                matches.match_id_for_valve_match(valve_match_id, Some(guild_id))
             })
-            .await
-            .map_err(|error| format!("hosted Valve match lookup task failed: {error}"))??;
+            .await?;
             if let Some(owner) = owner {
                 return Err(format!(
                     "Valve match ID {valve_match_id} is already attached to match {owner}"
@@ -2020,7 +2006,7 @@ impl MatchHandler {
             let path = self.database_path.clone();
             let result_for_task = result.clone();
             let pending_for_task = pending.clone();
-            tokio::task::spawn_blocking(move || {
+            offload("hosted recorded-match verification", move || {
                 let matches = MatchRepository::new(&path);
                 let summary = matches
                     .get_match(match_id, Some(result_for_task.guild_id))
@@ -2037,10 +2023,7 @@ impl MatchHandler {
                 }
                 Ok::<_, String>(())
             })
-            .await
-            .map_err(|error| {
-                format!("hosted recorded-match verification task failed: {error}")
-            })??;
+            .await??;
         }
 
         let pending = self.prepare_recording_effects(&pending).await?;
@@ -2125,12 +2108,10 @@ impl MatchHandler {
         let matches = MatchRepository::new(&self.database_path);
         let guild_id = pending.guild_id;
         let pending_match_id = pending.pending_match_id;
-        let recorded = tokio::task::spawn_blocking(move || {
+        let recorded = blocking("record recovery identity", move || {
             matches.match_id_for_pending_match(guild_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("record recovery identity task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Some(match_id) = recorded {
             // A committed core row means `/record` crossed the durable point.
             // Re-enter the idempotent core/money path to finish any stranded
@@ -2138,12 +2119,10 @@ impl MatchHandler {
             // pending row after the durable result delivery succeeds.
             let path = self.database_path.clone();
             let guild = pending.guild_id;
-            let winner = tokio::task::spawn_blocking(move || {
+            let winner = blocking("recover pending match", move || {
                 MatchRepository::new(path).get_match(match_id, Some(guild))
             })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?
+            .await?
             .ok_or_else(|| format!("recorded match {match_id} disappeared"))?;
             let valve_match_id = winner.valve_match_id;
             let winner = sql_i64(&winner.winning_team).map_or("dire", |winning_team| {
@@ -2154,7 +2133,7 @@ impl MatchHandler {
             let winner = winner.to_owned();
             let winner_for_effects = winner.clone();
             let task_guard = guard.clone();
-            let (recorded, pending) = tokio::task::spawn_blocking(move || {
+            let (recorded, pending) = offload("record recovery", move || {
                 let _guard = task_guard;
                 worker.record_match_blocking_with_valve(
                     &pending_for_task,
@@ -2163,8 +2142,7 @@ impl MatchHandler {
                     valve_match_id,
                 )
             })
-            .await
-            .map_err(|error| format!("record recovery task failed: {error}"))??;
+            .await??;
             self.finish_recorded_match(&pending, &winner_for_effects, &recorded)
                 .await?;
             self.cancel_betting_tasks(pending.guild_id, Some(pending.pending_match_id));
@@ -2256,12 +2234,10 @@ impl MatchHandler {
         let pending_repository = self.pending.clone();
         let guild_id = context.guild_id;
         let user_id = context.user_id;
-        let participant_match = tokio::task::spawn_blocking(move || {
+        let participant_match = blocking("pending-match lookup", move || {
             pending_repository.pending_match_for_participant(guild_id, user_id)
         })
-        .await
-        .map_err(|error| format!("pending-match lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Some(pending) = participant_match {
             let mut message = format!(
                 "❌ You're already in a pending match (Match #{})!",
@@ -2478,10 +2454,10 @@ impl MatchHandler {
             }
             let repository = self.pending.clone();
             let (guild, id) = (context.guild_id, *id);
-            let found = tokio::task::spawn_blocking(move || repository.pending_match(guild, id))
-                .await
-                .map_err(|error| format!("pending-match selection task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+            let found = blocking("pending-match selection", move || {
+                repository.pending_match(guild, id)
+            })
+            .await?;
             if found.is_none() {
                 return followup_ephemeral(
                     &responder,
@@ -2533,11 +2509,10 @@ impl MatchHandler {
                 pending_match_id: Some(pending.pending_match_id),
             };
             let user_id = context.user_id;
-            let submission = tokio::task::spawn_blocking(move || {
+            let submission = offload("abort-vote", move || {
                 voting.add_abort_submission(key, user_id, false)
             })
-            .await
-            .map_err(|error| format!("abort-vote task failed: {error}"))?;
+            .await?;
             let submission = match submission {
                 Ok(submission) => submission,
                 Err(error) => {
@@ -2579,11 +2554,10 @@ impl MatchHandler {
         };
         let user_id = context.user_id;
         let vote_result = result.clone();
-        let submission = tokio::task::spawn_blocking(move || {
+        let submission = offload("record-vote", move || {
             voting.add_record_submission(key, user_id, &vote_result, is_admin)
         })
-        .await
-        .map_err(|error| format!("record-vote task failed: {error}"))?;
+        .await?;
         let submission = match submission {
             Ok(submission) => submission,
             Err(error) => {
@@ -2640,10 +2614,10 @@ impl MatchHandler {
     ) -> Result<Option<i64>, String> {
         let sessions = DotaSessionRepository::new(&self.database_path);
         let (guild, pending_id) = (pending.guild_id, pending.pending_match_id);
-        let session = tokio::task::spawn_blocking(move || sessions.session(guild, pending_id))
-            .await
-            .map_err(|error| format!("hosted session lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let session = blocking("hosted session lookup", move || {
+            sessions.session(guild, pending_id)
+        })
+        .await?;
         let Some(session) = session else {
             return Ok(None);
         };
@@ -2815,12 +2789,11 @@ impl MatchHandler {
                 .collect::<Vec<_>>()
         };
         let task_guard = guard.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = offload("atomic abort", move || {
             let _guard = task_guard;
             bets.abort_pending_match_atomic(Some(guild_id), pending_match_id, &participant_ids)
         })
-        .await
-        .map_err(|error| format!("atomic abort task failed: {error}"))?;
+        .await?;
         match outcome {
             Err(cama_db::betting_service_repository::BettingServiceRepositoryError::MatchAlreadyRecorded(
                 _,
@@ -2908,7 +2881,7 @@ impl MatchHandler {
             let (guild, pending_id) = (pending.guild_id, pending.pending_match_id);
             let actor = u64::try_from(context.user_id).map_err(|_| "Admin ID is invalid")?;
             let task_guard = guard.clone();
-            let detached = tokio::task::spawn_blocking(move || {
+            let detached = offload("manual replacement", move || {
                 let _guard = task_guard;
                 sessions
                     .replace_hosted_match_for_manual_record(
@@ -2920,8 +2893,7 @@ impl MatchHandler {
                     )
                     .map_err(|error| error.to_string())
             })
-            .await
-            .map_err(|error| format!("manual replacement task failed: {error}"))?;
+            .await?;
             if let Err(error) = detached {
                 return followup_ephemeral(&responder, &format!("❌ {error}")).await;
             }
@@ -2929,11 +2901,11 @@ impl MatchHandler {
         let pending = if replacement.is_some() {
             let repository = self.pending.clone();
             let (guild, id) = (pending.guild_id, pending.pending_match_id);
-            tokio::task::spawn_blocking(move || repository.pending_match(guild, id))
-                .await
-                .map_err(|error| format!("replacement pending reload failed: {error}"))?
-                .map_err(|error| error.to_string())?
-                .ok_or("Pending match disappeared during replacement recording")?
+            blocking("replacement pending reload", move || {
+                repository.pending_match(guild, id)
+            })
+            .await?
+            .ok_or("Pending match disappeared during replacement recording")?
         } else {
             pending
         };
@@ -2942,14 +2914,12 @@ impl MatchHandler {
         let pending = if pending.state.extra.contains_key(HOSTED_CHANNEL_RESULT_KEY) {
             let repository = self.pending.clone();
             let (guild, id) = (pending.guild_id, pending.pending_match_id);
-            let cleared = tokio::task::spawn_blocking(move || {
+            let cleared = blocking("hosted summary marker", move || {
                 repository.mutate_pending_match(guild, id, |state| {
                     state.extra.remove(HOSTED_CHANNEL_RESULT_KEY);
                 })
             })
-            .await
-            .map_err(|error| format!("hosted summary marker task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             match cleared {
                 Some((pending, ())) => pending,
                 None => {
@@ -3089,7 +3059,7 @@ impl MatchHandler {
             .or(pending.state.shuffle_timestamp)
             .unwrap_or_else(unix_now);
         let path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("record pet match activity", move || {
             let repository = PetEvolutionRepository::new(path);
             for id in participant_ids {
                 repository
@@ -3104,8 +3074,7 @@ impl MatchHandler {
             }
             Ok::<(), String>(())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
 
     fn spawn_moderation_completion_notifications(&self, guild_id: i64, match_id: i64) {
@@ -3528,13 +3497,11 @@ impl MatchHandler {
         let repository = self.pending.clone();
         let guild = pending.guild_id;
         let id = pending.pending_match_id;
-        let deleted = tokio::task::spawn_blocking(move || {
+        let deleted = blocking("record cleanup", move || {
             let _guard = guard;
             repository.delete_pending_match(guild, id)
         })
-        .await
-        .map_err(|error| format!("record cleanup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if deleted {
             self.spawn_recorded_match_discovery(guild, match_id, pending);
         }
@@ -3551,14 +3518,12 @@ impl MatchHandler {
         let guild = pending.guild_id;
         let id = pending.pending_match_id;
         let key = key.to_owned();
-        tokio::task::spawn_blocking(move || {
+        blocking("persist recording effect", move || {
             repository.mutate_pending_match(guild, id, move |state| {
                 state.extra.entry(key).or_insert(value);
             })
         })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?
+        .await?
         .map(|(record, ())| record)
         .ok_or_else(|| "pending match no longer exists; recording was cancelled".to_owned())
     }
@@ -3636,7 +3601,7 @@ impl MatchHandler {
                 .iter()
                 .filter_map(|id| i64::try_from(*id).ok())
                 .collect::<Vec<_>>();
-            tokio::task::spawn_blocking(move || {
+            offload("finish recorded match", move || {
                 rewards.award_generated_batch(GeneratedRewardBatch {
                     guild_id: guild,
                     player_ids: &ids,
@@ -3651,8 +3616,7 @@ impl MatchHandler {
                     event_nonce_tag: 6,
                 })
             })
-            .await
-            .map_err(|error| error.to_string())??;
+            .await??;
         }
         self.record_pet_match_activity(&pending, recorded.match_id)
             .await?;
@@ -5182,7 +5146,7 @@ impl MatchHandler {
         player_ids.dedup();
         let player_ids_for_query = player_ids.clone();
         let lobby_kind = pending.state.lobby();
-        let (players, low_priority_ids) = tokio::task::spawn_blocking(move || {
+        let (players, low_priority_ids) = blocking("shuffle embed player", move || {
             let mut players =
                 players_repository.get_by_ids(&player_ids_for_query, Some(guild_id))?;
             for player in &mut players {
@@ -5196,9 +5160,7 @@ impl MatchHandler {
                 });
             Ok::<_, cama_db::core_repositories::CoreRepositoryError>((players, badges))
         })
-        .await
-        .map_err(|error| format!("shuffle embed player task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let players_by_id = players
             .iter()
             .filter_map(|player| player.discord_id.map(|id| (id, player)))
@@ -5410,7 +5372,7 @@ impl MatchHandler {
         let matches = MatchRepository::new(&self.database_path);
         let shuffle_timestamp = pending.state.shuffle_timestamp.unwrap_or_default();
         let pending_match_id = pending.pending_match_id;
-        let (totals, recorded) = tokio::task::spawn_blocking(move || {
+        let (totals, recorded) = offload("bet totals", move || {
             let totals = bets
                 .get_pending_totals(Some(guild_id), shuffle_timestamp, Some(pending_match_id))
                 .map_err(|error| error.to_string())?;
@@ -5420,8 +5382,7 @@ impl MatchHandler {
                 .is_some();
             Ok::<_, String>((totals, recorded))
         })
-        .await
-        .map_err(|error| format!("bet totals task failed: {error}"))??;
+        .await??;
         let betting_seed = participant_excluded_betting_seed(pending);
         let (wager_name, wager_value) = format_betting_display(
             totals.radiant,
@@ -5738,12 +5699,10 @@ impl MatchHandler {
         pending_match_id: i64,
     ) -> Result<MatchWagerRefreshReport, String> {
         let repository = self.pending.clone();
-        let pending = tokio::task::spawn_blocking(move || {
+        let pending = blocking("wager refresh lookup", move || {
             repository.pending_match(guild_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("wager refresh lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?
+        .await?
         .ok_or_else(|| {
             format!(
                 "pending match {pending_match_id} not found in guild {guild_id} for wager refresh"
@@ -5823,7 +5782,7 @@ impl AdminMatchControl for MatchHandler {
             .checked_mul(60)
             .ok_or_else(|| "betting extension overflow".to_owned())?;
         let repository = self.pending.clone();
-        let extension = tokio::task::spawn_blocking(move || {
+        let extension = blocking("betting extension", move || {
             repository.extend_betting_atomic(
                 request.guild_id,
                 request.pending_match_id,
@@ -5831,9 +5790,7 @@ impl AdminMatchControl for MatchHandler {
                 extension_seconds,
             )
         })
-        .await
-        .map_err(|error| format!("betting extension task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         self.cancel_betting_tasks(request.guild_id, Some(request.pending_match_id));
         self.schedule_betting_reminders(&extension.pending_match, true);
         let (refreshed_routes, refresh_failures) = self
@@ -5855,7 +5812,7 @@ impl AdminMatchControl for MatchHandler {
         guild_id: i64,
     ) -> Result<AdminRoleBackfillResult, String> {
         let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("role backfill", move || {
             let matches = MatchRepository::new(&database_path);
             let report = matches
                 .backfill_derived_roles(Some(guild_id))
@@ -5884,8 +5841,7 @@ impl AdminMatchControl for MatchHandler {
                 player_roles_above_minimum_sample: coverage.player_roles_above_minimum_sample,
             })
         })
-        .await
-        .map_err(|error| format!("role backfill task failed: {error}"))?
+        .await?
     }
 }
 

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::duel::{
@@ -397,7 +398,7 @@ impl DuelInteractionHandler {
         let challenge_id = challenge.challenge_id;
         let guild_id = challenge.guild_id;
         let actor_id = challenge.challenger_id;
-        match tokio::task::spawn_blocking(move || {
+        match offload("duel recovery-refund", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
@@ -406,8 +407,7 @@ impl DuelInteractionHandler {
             );
             service.mark_delivery_failed(challenge_id, guild_id, actor_id)
         })
-        .await
-        .map_err(|error| format!("duel recovery-refund task failed: {error}"))?
+        .await?
         {
             Ok(_) | Err(CommandError::Invalid(_)) => Ok(()),
             Err(error) => Err(error.to_string()),
@@ -455,13 +455,10 @@ impl DuelInteractionHandler {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
         let repository = self.repository.clone();
-        let pending = tokio::task::spawn_blocking(move || {
-            repository
-                .get_challenge(challenge_id, Some(guild_id))
-                .map_err(|error| error.to_string())
+        let pending = blocking("duel component preflight", move || {
+            repository.get_challenge(challenge_id, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("duel component preflight task failed: {error}"))??;
+        .await?;
         let valid = pending.is_some_and(|challenge| {
             challenge.challenge_id == challenge_id
                 && challenge.guild_id == guild_id
@@ -504,7 +501,7 @@ impl DuelInteractionHandler {
         let repository = self.repository.clone();
         let evolution = self.evolution.clone();
         let actor_id = context.user_id;
-        let challenge = tokio::task::spawn_blocking(move || {
+        let challenge = offload("duel issue", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
@@ -520,8 +517,7 @@ impl DuelInteractionHandler {
                 recipient_is_bot,
             )
         })
-        .await
-        .map_err(|error| format!("duel issue task failed: {error}"))?;
+        .await?;
         let challenge = match challenge {
             Ok(challenge) => challenge,
             Err(CommandError::RecipientFunding { wager, .. }) => {
@@ -626,7 +622,7 @@ impl DuelInteractionHandler {
         let evolution = self.evolution.clone();
         let challenge_id = challenge.challenge_id;
         let issuance_fee = challenge.issuance_fee;
-        let refunded = tokio::task::spawn_blocking(move || {
+        let refunded = offload("duel delivery-refund", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
@@ -635,8 +631,7 @@ impl DuelInteractionHandler {
             );
             service.mark_delivery_failed(challenge_id, guild_id, actor_id)
         })
-        .await
-        .map_err(|error| format!("duel delivery-refund task failed: {error}"))?;
+        .await?;
         match refunded {
             Ok(_) => {
                 followup_silent(
@@ -682,7 +677,7 @@ impl DuelInteractionHandler {
         let evolution = self.evolution.clone();
         let recipient_id = context.user_id;
         let choice = choice.to_owned();
-        let challenge = tokio::task::spawn_blocking(move || {
+        let challenge = offload("duel response", move || {
             let now = unix_now();
             let mut service = DuelApplicationService::with_evolution(
                 repository,
@@ -691,8 +686,7 @@ impl DuelInteractionHandler {
             );
             service.respond_to(guild_id, recipient_id, &choice, challenge_id)
         })
-        .await
-        .map_err(|error| format!("duel response task failed: {error}"))?;
+        .await?;
         let challenge = match challenge {
             Ok(challenge) => challenge,
             Err(error) => return followup_silent(&responder, error.to_string(), true).await,
@@ -757,13 +751,10 @@ impl DuelInteractionHandler {
             .await
             .map_err(|error| error.to_string())?;
         let repository = self.repository.clone();
-        let challenges = tokio::task::spawn_blocking(move || {
-            repository
-                .list_outstanding(Some(guild_id))
-                .map_err(|error| error.to_string())
+        let challenges = blocking("duel list", move || {
+            repository.list_outstanding(Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("duel list task failed: {error}"))??;
+        .await?;
         if challenges.is_empty() {
             return followup_silent(
                 &responder,
@@ -852,7 +843,7 @@ impl DuelInteractionHandler {
         let evolution = self.evolution.clone();
         let actor_id = context.user_id;
         let profit_deductions = self.profit_deductions.clone();
-        let resolution = tokio::task::spawn_blocking(move || {
+        let resolution = offload("duel resolution", move || {
             let policy = profit_deductions
                 .resolve(guild_id)
                 .map_err(CommandError::Internal)?;
@@ -870,8 +861,7 @@ impl DuelInteractionHandler {
                 &policy.as_policy(),
             )
         })
-        .await
-        .map_err(|error| format!("duel resolution task failed: {error}"))?;
+        .await?;
         let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => return followup_silent(&responder, error.to_string(), true).await,

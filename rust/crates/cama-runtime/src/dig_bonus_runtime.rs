@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::dig_bonus_events::{
     DigBonus, DigTriviaSession, GuildMember, MessageUpdate, PackageBonusPresentation,
@@ -399,9 +400,8 @@ impl DigBonusRuntime {
             }
             LiveBonusSession::Trivia { mut view, .. } => {
                 let economy = self.state.economy.clone();
-                let update = tokio::task::spawn_blocking(move || view.on_timeout(&economy))
-                    .await
-                    .map_err(|error| format!("Dig trivia timeout task failed: {error}"))?
+                let update = offload("Dig trivia timeout", move || view.on_timeout(&economy))
+                    .await?
                     .ok_or_else(|| "Dig trivia timeout session was already resolved".to_owned())?;
                 Ok(message_update_response(update))
             }
@@ -482,15 +482,14 @@ impl DigBonusRuntime {
                 LiveBonusSession::Package { mut view, .. },
             ) => {
                 let packages = self.state.packages.clone();
-                tokio::task::spawn_blocking(move || view.select_partner(partner_id, &packages))
-                    .await
-                    .map_err(|error| format!("Dig package selection task failed: {error}"))?
+                offload("Dig package selection", move || {
+                    view.select_partner(partner_id, &packages)
+                })
+                .await?
             }
             (BonusComponentKind::Trivia(choice), LiveBonusSession::Trivia { mut view, .. }) => {
                 let economy = self.state.economy.clone();
-                tokio::task::spawn_blocking(move || view.answer(choice, &economy))
-                    .await
-                    .map_err(|error| format!("Dig trivia answer task failed: {error}"))?
+                offload("Dig trivia answer", move || view.answer(choice, &economy)).await?
             }
             (_, session) => {
                 return Err(DigBonusRuntimeError::InvalidInteraction(format!(
@@ -616,14 +615,12 @@ impl DigBonusRuntime {
         }
         let economy = self.state.economy.clone();
         let config = self.state.config;
-        let presentation = tokio::task::spawn_blocking(move || {
+        let presentation = blocking("Dig package preparation", move || {
             let mut entropy =
                 SeededLootEntropy::new(action_id.unsigned_abs() ^ config.entropy_secret);
             prepare_package_bonus(&economy, guild_id, user_id, &members, &mut entropy)
         })
-        .await
-        .map_err(|error| format!("Dig package preparation task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
 
         let (response, session) = match presentation {
             PackageBonusPresentation::InsufficientCandidates(update) => {
@@ -667,7 +664,7 @@ impl DigBonusRuntime {
     ) -> Result<(), String> {
         let reward_source = Arc::clone(&self.state.reward_source);
         let dispatch_timestamp = Utc::now().timestamp();
-        let reward = tokio::task::spawn_blocking(move || {
+        let reward = offload("Dig trivia reward lookup", move || {
             reward_source.event_adjusted_gross_jc_at(
                 action_id,
                 user_id,
@@ -675,16 +672,14 @@ impl DigBonusRuntime {
                 dispatch_timestamp,
             )
         })
-        .await
-        .map_err(|error| format!("Dig trivia reward lookup task failed: {error}"))??;
+        .await??;
         let catalog = Arc::clone(&self.state.catalog);
         let retries = self.state.config.trivia_generation_retries;
-        let question = tokio::task::spawn_blocking(move || {
+        let question = offload("Dig trivia question", move || {
             let mut random = SeededTriviaRandom::new(action_id.unsigned_abs());
             generate_question(&catalog, 0, &[], retries, &mut random)
         })
-        .await
-        .map_err(|error| format!("Dig trivia question task failed: {error}"))?
+        .await?
         .ok_or_else(|| "the configured trivia catalog could not produce a question".to_owned())?;
         let (embed, session) = prepare_trivia_bonus(user_id, guild_id, question, reward);
         let response =

@@ -65,7 +65,7 @@ impl EnrichmentHandler {
             let mut cursor = None;
             let final_message = loop {
                 let page_repo = drafts.clone();
-                let page = match run_blocking(move || {
+                let page = match blocking("enrichment", move || {
                     page_repo.backfill_candidates(guild_id, 10, cursor)
                 })
                 .await
@@ -93,7 +93,7 @@ impl EnrichmentHandler {
                         let steam = steam.clone();
                         let opendota = Arc::clone(&opendota);
                         let analysis = Arc::clone(&analysis);
-                        let result = run_blocking(move || {
+                        let result = blocking("enrichment", move || {
                             backfill_one(
                                 &candidate,
                                 guild_id,
@@ -223,7 +223,7 @@ impl EnrichmentHandler {
         mut route: DraftPageRoute,
     ) -> Result<InteractionResponse, InteractionHandlerError> {
         let drafts = self.drafts.clone();
-        let page = run_blocking(move || {
+        let page = blocking("enrichment", move || {
             if route.view != 0 {
                 let mut leaderboard = drafts
                     .drafter_leaderboard(

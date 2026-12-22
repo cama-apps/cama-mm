@@ -1,4 +1,5 @@
 use super::*;
+use crate::blocking::{blocking, offload};
 use crate::discord_transport::DiscordMessageReceipt;
 use cama_domain::dota_hosting::FirstPick;
 
@@ -656,14 +657,12 @@ impl MatchHandler {
             let repo = self.pending.clone();
             let guild = context.guild_id;
             let id = prepared.pending.pending_match_id;
-            prepared.pending = tokio::task::spawn_blocking(move || {
+            prepared.pending = blocking("finalize shuffle", move || {
                 repo.mutate_pending_match(guild, id, move |s| {
                     s.extra.insert("_cama_shuffle_setup".into(), journal);
                 })
             })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
+            .await?
             .ok_or("shuffle was aborted before publication")?
             .0;
         }
@@ -698,16 +697,14 @@ impl MatchHandler {
             let repo = self.pending.clone();
             let guild = context.guild_id;
             let id = prepared.pending.pending_match_id;
-            prepared.pending = tokio::task::spawn_blocking(move || {
+            prepared.pending = blocking("finalize shuffle", move || {
                 repo.mutate_pending_match(guild, id, move |s| {
                     s.extra
                         .entry("shuffle_streaming_bonus_ids".to_owned())
                         .or_insert(saved);
                 })
             })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
+            .await?
             .ok_or("shuffle aborted")?
             .0;
         }
@@ -725,7 +722,7 @@ impl MatchHandler {
             let rewards = Arc::clone(&self.rewards);
             let gross = self.config.streaming_bonus;
             let pending_match_id = prepared.pending.pending_match_id;
-            let awarded = tokio::task::spawn_blocking(move || {
+            let awarded = offload("shuffle streaming bonus", move || {
                 rewards.award_generated_batch(GeneratedRewardBatch {
                     guild_id: guild_id_i64,
                     player_ids: &player_ids,
@@ -740,8 +737,7 @@ impl MatchHandler {
                     event_nonce_tag: 5,
                 })
             })
-            .await
-            .map_err(|error| format!("shuffle streaming bonus task failed: {error}"))?;
+            .await?;
             awarded.map_err(|e| format!("shuffle streaming award: {e}"))?;
             let persisted_streamers = streaming_ids
                 .iter()
@@ -750,7 +746,7 @@ impl MatchHandler {
                 .collect::<Vec<_>>();
             let pending_repository = self.pending.clone();
             let pending_match_id = prepared.pending.pending_match_id;
-            prepared.pending = tokio::task::spawn_blocking(move || {
+            prepared.pending = blocking("streaming metadata", move || {
                 pending_repository.mutate_pending_match(
                     guild_id_i64,
                     pending_match_id,
@@ -762,9 +758,7 @@ impl MatchHandler {
                     },
                 )
             })
-            .await
-            .map_err(|error| format!("streaming metadata task failed: {error}"))?
-            .map_err(|error| error.to_string())?
+            .await?
             .map(|(pending, ())| pending)
             .ok_or("pending match disappeared before publication")?;
         }
@@ -850,7 +844,7 @@ impl MatchHandler {
         let pending_match_id = prepared.pending.pending_match_id;
         let lobby_receipt_for_state = lobby_receipt.clone();
         let command_receipt_for_state = command_receipt.clone();
-        prepared.pending = tokio::task::spawn_blocking(move || {
+        prepared.pending = blocking("publication metadata", move || {
             pending_repository.mutate_pending_match(guild_id_i64, pending_match_id, move |state| {
                 if let Some(receipt) = lobby_receipt_for_state {
                     state.shuffle_channel_id = i64::try_from(receipt.channel_id).ok();
@@ -864,9 +858,7 @@ impl MatchHandler {
                 state.origin_channel_id = origin_channel_id.and_then(|id| i64::try_from(id).ok());
             })
         })
-        .await
-        .map_err(|error| format!("publication metadata task failed: {error}"))?
-        .map_err(|error| error.to_string())?
+        .await?
         .map(|(pending, ())| pending)
         .ok_or("pending match disappeared during publication")?;
 
@@ -893,7 +885,7 @@ impl MatchHandler {
         let repo = self.pending.clone();
         let guild = context.guild_id;
         let id = prepared.pending.pending_match_id;
-        let ready = tokio::task::spawn_blocking(move || {
+        let ready = blocking("finalize shuffle", move || {
             repo.mutate_pending_match(guild, id, |state| {
                 state
                     .extra
@@ -903,9 +895,7 @@ impl MatchHandler {
                 }
             })
         })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?
+        .await?
         .ok_or("shuffle aborted during publication")?
         .0;
         self.schedule_betting_reminders(&ready, true);
@@ -959,15 +949,13 @@ impl MatchHandler {
                 let repository = self.pending.clone();
                 let guild_id = pending.guild_id;
                 let pending_match_id = pending.pending_match_id;
-                tokio::task::spawn_blocking(move || {
+                blocking("publish shuffle thread", move || {
                     repository.mutate_pending_match(guild_id, pending_match_id, move |state| {
                         state.thread_shuffle_thread_id = i64::try_from(thread_id).ok();
                         state.thread_shuffle_message_id = i64::try_from(receipt.message_id).ok();
                     })
                 })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?
+                .await?
                 .ok_or("pending match disappeared during thread publication")?;
             }
             let (real_player_ids, mentions) = match_player_mentions(pending);
@@ -989,16 +977,14 @@ impl MatchHandler {
                 let repository = self.pending.clone();
                 let guild_id = pending.guild_id;
                 let pending_match_id = pending.pending_match_id;
-                tokio::task::spawn_blocking(move || {
+                blocking("publish shuffle thread", move || {
                     repository.mutate_pending_match(guild_id, pending_match_id, |state| {
                         state
                             .extra
                             .insert("shuffle_thread_players_published".into(), json!(true));
                     })
                 })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?
+                .await?
                 .ok_or("pending match disappeared during player publication")?;
             }
             Ok::<_, String>(())
@@ -1074,12 +1060,10 @@ impl MatchHandler {
                 let bets = self.bets.clone();
                 let guild = pending.guild_id;
                 let id = pending.pending_match_id;
-                tokio::task::spawn_blocking(move || {
+                blocking("recover shuffle setup", move || {
                     bets.abort_expired_shuffle_setup_atomic(Some(guild), id, unix_now())
                 })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+                .await?;
                 Ok(true)
             }
             Some("prepared") => {
@@ -1158,9 +1142,7 @@ impl crate::BackgroundWorker for ShuffleRecoveryWorker {
     async fn run(&self, mut context: crate::WorkerContext) -> Result<(), String> {
         loop {
             let repo = self.handler.pending.clone();
-            let rows = tokio::task::spawn_blocking(move || repo.unfinished_shuffle_setups())
-                .await
-                .map_err(|e| e.to_string())?;
+            let rows = offload("run", move || repo.unfinished_shuffle_setups()).await?;
             match rows {
                 Ok(rows) => {
                     for pending in rows {

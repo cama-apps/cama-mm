@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::ai_query_sqlite::SqliteAIQueryRepository;
 use cama_app::ai_services::{AIQueryRepository, AIService, GuildAiConfigPort, SQLQueryService};
@@ -188,10 +189,10 @@ impl InteractionHandler for AskHandler {
 
         let query = Arc::clone(&self.query);
         let query_question = question.clone();
-        let result =
-            tokio::task::spawn_blocking(move || query.query(guild_id, &query_question, user_id))
-                .await
-                .map_err(|error| format!("ask query task failed: {error}"))?;
+        let result = offload("ask query", move || {
+            query.query(guild_id, &query_question, user_id)
+        })
+        .await?;
         let success = result.success;
         let answer = if success {
             format_query_result(&result, EMBED_ANSWER_LENGTH)

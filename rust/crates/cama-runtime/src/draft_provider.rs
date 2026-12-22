@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::draft::{
     DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE, DRAFT_FINANCIAL_SETUP_COMPLETE_STAGE,
@@ -211,10 +212,7 @@ impl DraftRegistrationProvider {
     /// process stopped.
     async fn recover_finalizing(&self, guild_ids: &BTreeSet<i64>) -> Result<usize, String> {
         let persistence = self.handler.persistence.clone();
-        let envelopes = spawn_blocking(move || persistence.load_all())
-            .await
-            .map_err(|error| format!("draft finalization load task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let envelopes = blocking("draft finalization load", move || persistence.load_all()).await?;
         let mut recovered = 0usize;
         let mut failures = Vec::new();
         for envelope in envelopes {
@@ -257,10 +255,7 @@ impl DraftRegistrationProvider {
     async fn hydrate(&self, guild_ids: &BTreeSet<i64>) -> Result<usize, String> {
         let persistence = self.handler.persistence.clone();
         let loader = persistence.clone();
-        let envelopes = spawn_blocking(move || loader.load_all())
-            .await
-            .map_err(|error| format!("draft state load task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let envelopes = blocking("draft state load", move || loader.load_all()).await?;
         let mut restored = 0usize;
         let mut failures = Vec::new();
         for envelope in envelopes {
@@ -331,12 +326,9 @@ impl DraftRegistrationProvider {
                 if envelope.pending_match_id.is_none() && has_retired_player {
                     let persistence = persistence.clone();
                     let revision = envelope.revision;
-                    let deleted = spawn_blocking(move || {
+                    let deleted = blocking("hydrate", move || {
                         persistence.delete_if_revision(guild_id, session_id, revision)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())?;
+                    }).await?;
                     if !deleted {
                         return Err(format!("draft {session_id} changed during retirement"));
                     }
@@ -762,10 +754,8 @@ impl DraftHandler {
         guild_id: i64,
     ) -> Result<Option<DraftStateEnvelope>, String> {
         let persistence = self.persistence.clone();
-        spawn_blocking(move || persistence.load_all())
+        blocking("draft state reload", move || persistence.load_all())
             .await
-            .map_err(|error| format!("draft state reload task failed: {error}"))?
-            .map_err(|error| error.to_string())
             .map(|envelopes| {
                 envelopes
                     .into_iter()
@@ -957,10 +947,10 @@ impl DraftHandler {
         let mut requested = snapshot.to_snapshot().envelope(1);
         requested.deadline_at = deadline_at;
         let persistence = self.persistence.clone();
-        let returned = spawn_blocking(move || persistence.create_envelope(&requested))
-            .await
-            .map_err(|error| format!("draft persistence create task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let returned = blocking("draft persistence create", move || {
+            persistence.create_envelope(&requested)
+        })
+        .await?;
         if returned.guild_id != snapshot.guild_id {
             return Err("draft persistence returned the wrong guild".to_owned());
         }
@@ -1027,11 +1017,10 @@ impl DraftHandler {
             return Ok(false);
         };
         let expected_revision = current.revision;
-        let deleted =
-            spawn_blocking(move || persistence.delete_if_revision(key.0, key.1, expected_revision))
-                .await
-                .map_err(|error| format!("draft persistence delete task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let deleted = blocking("draft persistence delete", move || {
+            persistence.delete_if_revision(key.0, key.1, expected_revision)
+        })
+        .await?;
         if deleted {
             lock_recover(&self.persisted_envelopes).remove(&key);
         }
@@ -1058,7 +1047,7 @@ impl DraftHandler {
         }
         let expected_draft_revision = current.revision;
         let now = unix_now();
-        spawn_blocking(move || {
+        blocking("draft finalization completion", move || {
             persistence.complete_finalization_job(
                 guild_id,
                 session_id,
@@ -1067,9 +1056,7 @@ impl DraftHandler {
                 now,
             )
         })
-        .await
-        .map_err(|error| format!("draft finalization completion task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         lock_recover(&self.persisted_envelopes).remove(&key);
         Ok(())
     }
@@ -1112,12 +1099,10 @@ impl DraftHandler {
         requested.finalizing = true;
         requested.pending_match_id = pending_match_id;
         let expected_revision = requested.revision;
-        let returned = spawn_blocking(move || {
+        let returned = blocking("draft finalization marker", move || {
             persistence.replace_envelope_if_revision(key.0, key.1, expected_revision, &requested)
         })
-        .await
-        .map_err(|error| format!("draft finalization marker task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         lock_recover(&self.persisted_envelopes).insert(key, returned);
         Ok(())
     }
@@ -1145,19 +1130,15 @@ impl DraftHandler {
             let pending_persistence = persistence.clone();
             let guild_id = state.guild_id;
             let session_id = state.session_id;
-            let pending_payload_json = spawn_blocking(move || {
+            let pending_payload_json = blocking("draft raw pending-load", move || {
                 pending_persistence.linked_pending_payload(guild_id, session_id, pending_match_id)
             })
-            .await
-            .map_err(|error| format!("draft raw pending-load task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             let plan_persistence = persistence.clone();
-            let plan_json = spawn_blocking(move || {
+            let plan_json = blocking("draft raw finalization-plan load", move || {
                 plan_persistence.linked_finalization_plan(guild_id, session_id, pending_match_id)
             })
-            .await
-            .map_err(|error| format!("draft raw finalization-plan load task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             let plan =
                 DraftFinalizationPlan::from_json(&plan_json).map_err(|error| error.to_string())?;
             if plan.schema_version != cama_app::draft::DRAFT_FINALIZATION_PLAN_SCHEMA_VERSION {
@@ -1166,16 +1147,14 @@ impl DraftHandler {
             let guild_id = state.guild_id;
             let session_id = state.session_id;
             let stage_loader = persistence.clone();
-            let stage = spawn_blocking(move || {
+            let stage = blocking("draft finalization stage load", move || {
                 stage_loader.finalizing_financial_setup_stage(
                     guild_id,
                     session_id,
                     pending_match_id,
                 )
             })
-            .await
-            .map_err(|error| format!("draft finalization stage load task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             if stage == DraftFinancialSetupStage::Linked {
                 // The plan hash is immutable at the link boundary.  The
                 // financial executor deliberately mutates the pending row,
@@ -1239,7 +1218,7 @@ impl DraftHandler {
         let expected_revision = current.revision;
         let guild_id = state.guild_id;
         let session_id = state.session_id;
-        let linked = spawn_blocking(move || {
+        let linked = blocking("draft pending-link", move || {
             persistence.link_finalizing_pending_match_v2(
                 guild_id,
                 session_id,
@@ -1248,9 +1227,7 @@ impl DraftHandler {
                 &plan_seed_json,
             )
         })
-        .await
-        .map_err(|error| format!("draft pending-link task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if linked.envelope.guild_id != state.guild_id
             || linked.envelope.session_id != state.session_id
             || linked.envelope.pending_match_id != Some(linked.pending_match_id)
@@ -1290,10 +1267,10 @@ impl DraftHandler {
         pending_match_id: i64,
     ) -> Result<Option<PendingMatchRecord>, String> {
         let pending = self.pending.clone();
-        spawn_blocking(move || pending.pending_match(guild_id, pending_match_id))
-            .await
-            .map_err(|error| format!("pending match load task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        blocking("pending match load", move || {
+            pending.pending_match(guild_id, pending_match_id)
+        })
+        .await
     }
 
     fn financial_setup_policy(
@@ -1343,22 +1320,18 @@ impl DraftHandler {
         let guild_id = state.guild_id;
         let session_id = state.session_id;
         let stage_loader = persistence.clone();
-        let stage = spawn_blocking(move || {
+        let stage = blocking("Draft financial stage", move || {
             stage_loader.finalizing_financial_setup_stage(guild_id, session_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("Draft financial stage task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if stage == DraftFinancialSetupStage::SetupComplete {
             return Ok(());
         }
         let now = unix_now();
-        let result = spawn_blocking(move || {
+        let result = blocking("Draft financial setup", move || {
             persistence.run_finalizing_financial_setup(guild_id, session_id, pending_match_id, now)
         })
-        .await
-        .map_err(|error| format!("Draft financial setup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if result.guild_id != guild_id
             || result.session_id != session_id
             || result.pending_match_id != pending_match_id
@@ -1384,19 +1357,15 @@ impl DraftHandler {
                 )
             })?;
         let pending_payload_loader = persistence.clone();
-        let pending_payload_json = spawn_blocking(move || {
+        let pending_payload_json = blocking("Draft recovery pending-load", move || {
             pending_payload_loader.linked_pending_payload(guild_id, session_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("Draft recovery pending-load task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let plan_loader = persistence.clone();
-        let plan_json = spawn_blocking(move || {
+        let plan_json = blocking("Draft recovery plan-load", move || {
             plan_loader.linked_finalization_plan(guild_id, session_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("Draft recovery plan-load task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let plan = DraftFinalizationPlan::from_json(&plan_json)
             .map_err(|error| format!("Draft recovery plan is invalid: {error}"))?;
         if plan.schema_version != cama_app::draft::DRAFT_FINALIZATION_PLAN_SCHEMA_VERSION {
@@ -1412,12 +1381,10 @@ impl DraftHandler {
         }
         let state = envelope.state.clone().into_state();
         let job_loader = persistence.clone();
-        let mut job = spawn_blocking(move || {
+        let mut job = blocking("Draft recovery job-load", move || {
             job_loader.finalization_job(guild_id, session_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("Draft recovery job-load task failed: {error}"))?
-        .map_err(|error| error.to_string())?
+        .await?
         .ok_or_else(|| "linked Draft finalization job is missing".to_owned())?;
         if job.stage == cama_db::draft_finalization::DRAFT_FINALIZATION_COMPLETE_STAGE {
             return Err("linked Draft envelope still exists beside a terminal job".to_owned());
@@ -1433,12 +1400,10 @@ impl DraftHandler {
             self.run_persisted_financial_setup(&state, pending_match_id)
                 .await?;
             let job_loader = persistence.clone();
-            job = spawn_blocking(move || {
+            job = blocking("Draft recovery setup reload", move || {
                 job_loader.finalization_job(guild_id, session_id, pending_match_id)
             })
-            .await
-            .map_err(|error| format!("Draft recovery setup reload task failed: {error}"))?
-            .map_err(|error| error.to_string())?
+            .await?
             .ok_or_else(|| "Draft finalization job disappeared after financial setup".to_owned())?;
         }
         if !matches!(
@@ -1462,7 +1427,7 @@ impl DraftHandler {
             let lease_until = now
                 .checked_add(DRAFT_FINALIZATION_LEASE_SECONDS)
                 .ok_or_else(|| "Draft finalization recovery lease overflowed".to_owned())?;
-            job = spawn_blocking(move || {
+            job = blocking("Draft recovery lease", move || {
                 claim_persistence.claim_finalization_job(
                     guild_id,
                     session_id,
@@ -1473,9 +1438,7 @@ impl DraftHandler {
                     lease_until,
                 )
             })
-            .await
-            .map_err(|error| format!("Draft recovery lease task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
         }
 
         let pending = self
@@ -1541,7 +1504,7 @@ impl DraftHandler {
         self.schedule_persisted_betting_reminders(&mut job, &owner, pending.clone(), true)
             .await?;
         let completion_persistence = persistence.clone();
-        let completed_job = spawn_blocking(move || {
+        let completed_job = blocking("Draft publication stage", move || {
             completion_persistence.advance_finalization_job(
                 guild_id,
                 session_id,
@@ -1554,9 +1517,7 @@ impl DraftHandler {
                 unix_now(),
             )
         })
-        .await
-        .map_err(|error| format!("Draft publication stage task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if completed_job.stage != DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE {
             return Err("Draft publication stage CAS returned the wrong stage".to_owned());
         }
@@ -1589,7 +1550,7 @@ impl DraftHandler {
         );
         requested.state = restored.to_snapshot();
         let expected_revision = envelope.revision;
-        let returned = spawn_blocking(move || {
+        let returned = blocking("Draft unlinked-fence rollback", move || {
             persistence.replace_envelope_if_revision(
                 guild_id,
                 session_id,
@@ -1597,9 +1558,7 @@ impl DraftHandler {
                 &requested,
             )
         })
-        .await
-        .map_err(|error| format!("Draft unlinked-fence rollback task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let key = (guild_id, session_id);
         if let Some(handle) = self.drafts.get_state(Some(guild_id)) {
             if lock_state(&handle).session_id == session_id {
@@ -1705,12 +1664,10 @@ impl DraftHandler {
         let session_id = state.session_id;
         let pending_match_id = pending.pending_match_id;
         let job_loader = persistence.clone();
-        let mut job = spawn_blocking(move || {
+        let mut job = blocking("Draft publication job-load", move || {
             job_loader.finalization_job(guild_id, session_id, pending_match_id)
         })
-        .await
-        .map_err(|error| format!("Draft publication job-load task failed: {error}"))?
-        .map_err(|error| error.to_string())?
+        .await?
         .ok_or_else(|| "Draft finalization publication job is missing".to_owned())?;
         if job.stage == DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE {
             return Ok(());
@@ -1731,7 +1688,7 @@ impl DraftHandler {
             let lease_until = now
                 .checked_add(DRAFT_FINALIZATION_LEASE_SECONDS)
                 .ok_or_else(|| "Draft publication lease overflowed".to_owned())?;
-            job = spawn_blocking(move || {
+            job = blocking("Draft publication lease", move || {
                 claim_persistence.claim_finalization_job(
                     guild_id,
                     session_id,
@@ -1742,9 +1699,7 @@ impl DraftHandler {
                     lease_until,
                 )
             })
-            .await
-            .map_err(|error| format!("Draft publication lease task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
         }
         let embed = self.render_completion(state, pending);
         let source_receipt = self
@@ -1792,7 +1747,7 @@ impl DraftHandler {
         self.schedule_persisted_betting_reminders(&mut job, &owner, pending.clone(), false)
             .await?;
         let completion_persistence = persistence.clone();
-        let completed_job = spawn_blocking(move || {
+        let completed_job = blocking("Draft publication stage", move || {
             completion_persistence.advance_finalization_job(
                 guild_id,
                 session_id,
@@ -1805,9 +1760,7 @@ impl DraftHandler {
                 unix_now(),
             )
         })
-        .await
-        .map_err(|error| format!("Draft publication stage task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if completed_job.stage != DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE {
             return Err("Draft publication stage CAS returned the wrong stage".to_owned());
         }
@@ -1865,7 +1818,7 @@ impl DraftHandler {
         let persistence = self.persistence.clone();
         let guild_id = state.guild_id;
         let session_id = state.session_id;
-        spawn_blocking(move || {
+        blocking("Draft recovery terminal", move || {
             persistence.complete_finalization_job(
                 guild_id,
                 session_id,
@@ -1874,9 +1827,7 @@ impl DraftHandler {
                 unix_now(),
             )
         })
-        .await
-        .map_err(|error| format!("Draft recovery terminal task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if let Some(handle) = self.drafts.get_state(Some(guild_id)) {
             let live_state = lock_state(&handle).clone();
             if live_state.session_id == session_id {
@@ -2216,7 +2167,7 @@ impl DraftHandler {
         let owner = owner.to_owned();
         let now = unix_now();
         let patch_json = patch.to_string();
-        let advanced = spawn_blocking(move || {
+        let advanced = blocking("Draft delivery progress", move || {
             persistence.advance_finalization_job(
                 guild_id,
                 session_id,
@@ -2229,9 +2180,7 @@ impl DraftHandler {
                 now,
             )
         })
-        .await
-        .map_err(|error| format!("Draft delivery progress task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         *job = advanced;
         Ok(())
     }
@@ -2516,12 +2465,10 @@ impl DraftHandler {
             .collect::<BTreeMap<_, _>>();
         let exclusion_players = self.players.clone();
         let exclusion_ids = regular_ids.clone();
-        let exclusions = spawn_blocking(move || {
+        let exclusions = blocking("draft exclusion load", move || {
             exclusion_players.get_exclusion_counts(&exclusion_ids, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("draft exclusion load task failed: {error}"))?
-        .map_err(|error| error.to_string())?
+        .await?
         .iter()
         .map(|(id, count)| (*id, *count))
         .collect::<BTreeMap<_, _>>();
@@ -3686,7 +3633,7 @@ impl DraftHandler {
         let thread_receipt = thread_receipt.cloned();
         let draft_receipt = draft_receipt.cloned();
         let repository = self.pending.clone();
-        spawn_blocking(move || {
+        blocking("draft completion message", move || {
             let draft_receipt = draft_receipt.as_ref();
             repository.mutate_pending_match(guild_id, pending_match_id, |pending| {
                 pending.shuffle_channel_id = draft_channel_id;
@@ -3736,9 +3683,7 @@ impl DraftHandler {
                 }
             })
         })
-        .await
-        .map_err(|error| format!("draft completion message task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         Ok(())
     }
 

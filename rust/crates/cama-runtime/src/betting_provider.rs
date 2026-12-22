@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::ai_services::{FlavorEvent, Value as FlavorValue};
 use cama_app::dota_bet_seed::{BetTotals, bets_overview, betting_seed_without_lobby_bonus};
@@ -68,7 +69,7 @@ use crate::discord_transport::{
     resolve_guild_player_names,
 };
 use crate::gateway_events::{GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryReport};
-use crate::ids::{blocking as sqlite, signed_id};
+use crate::ids::signed_id;
 use crate::match_provider::MatchRegistrationProvider;
 use crate::neon::NeonDesk;
 use crate::registration::{
@@ -1506,7 +1507,7 @@ impl BettingInteractionHandler {
             let player_names =
                 CachedDiscordWheelPlayerNames::new(Arc::clone(&self.discord), pending.guild_id);
             let reminders = self.wheel_reminders();
-            let result = sqlite("expired wheel interaction sweep", move || {
+            let result = blocking("expired wheel interaction sweep", move || {
                 // Low-priority eligibility is a SQLite read, so it resolves on
                 // the blocking side with the rest of the settlement.
                 let low_priority_taxable_ids = LowPriorityRepository::new(&path)
@@ -1684,10 +1685,8 @@ impl BettingInteractionHandler {
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let path = self.database_path.clone();
-        let mut choices = sqlite("betting match autocomplete", move || {
-            PendingMatchRepository::new(path)
-                .pending_matches(guild_id)
-                .map_err(|error| error.to_string())
+        let mut choices = blocking("betting match autocomplete", move || {
+            PendingMatchRepository::new(path).pending_matches(guild_id)
         })
         .await?
         .into_iter()
@@ -1781,7 +1780,7 @@ impl BettingInteractionHandler {
             }
             let _ballot = self.disbursement_lock(guild_id).lock_owned().await;
             let path = self.database_path.clone();
-            let result = sqlite("disbursement vote", move || {
+            let result = blocking("disbursement vote", move || {
                 let players = PlayerRepository::new(&path);
                 if !players
                     .exists(user_id, Some(guild_id))
@@ -1988,7 +1987,7 @@ impl BettingInteractionHandler {
                 let player_names =
                     CachedDiscordWheelPlayerNames::new(Arc::clone(&self.discord), guild_id);
                 let reminders = self.wheel_reminders();
-                let result = sqlite("expired wheel interaction resolution", move || {
+                let result = blocking("expired wheel interaction resolution", move || {
                     // Low-priority eligibility is a SQLite read, so it resolves
                     // on the blocking side with the rest of the settlement.
                     let low_priority_taxable_ids = LowPriorityRepository::new(&path)
@@ -2102,7 +2101,7 @@ impl BettingInteractionHandler {
         let member_snapshot = self.guild_member_snapshot(guild_id).await;
         let player_names = CachedDiscordWheelPlayerNames::new(Arc::clone(&self.discord), guild_id);
         let reminders = self.wheel_reminders();
-        let result = sqlite("wheel interaction resolution", move || {
+        let result = blocking("wheel interaction resolution", move || {
             // Low-priority eligibility is a SQLite read, so it resolves on the
             // blocking side with the rest of the settlement.
             let low_priority_taxable_ids = LowPriorityRepository::new(&path)
@@ -2223,7 +2222,7 @@ impl BettingInteractionHandler {
         }
         let requested_match = parse_i64(options, "match");
         let path = self.database_path.clone();
-        let selected = sqlite("betting pending match selection", move || {
+        let selected = blocking("betting pending match selection", move || {
             select_pending(&path, guild_id, user_id, requested_match)
         })
         .await?;
@@ -2236,7 +2235,7 @@ impl BettingInteractionHandler {
         };
         let effects = {
             let path = self.database_path.clone();
-            sqlite("bet mana effects", move || {
+            blocking("bet mana effects", move || {
                 active_mana_effects(&path, user_id, Some(guild_id))
             })
             .await
@@ -2254,7 +2253,7 @@ impl BettingInteractionHandler {
         let now = unix_now();
         let max_debt = self.config.max_debt;
         let path = self.database_path.clone();
-        let result = sqlite("betting place wager", move || {
+        let result = blocking("betting place wager", move || {
             let repo = BettingServiceRepository::new(path);
             let totals = repo
                 .get_pending_totals(Some(guild_id), 0, Some(pending_match_id))
@@ -2279,7 +2278,6 @@ impl BettingInteractionHandler {
                 is_blind: false,
                 odds_at_placement,
             })
-            .map_err(|error| error.to_string())
         })
         .await;
         match result {
@@ -2288,7 +2286,7 @@ impl BettingInteractionHandler {
                 let activity_path = self.database_path.clone();
                 let activity_source = format!("bet:{}", record.bet_id);
                 let activity_now = now;
-                let _ = sqlite("bet pet activity", move || {
+                let _ = blocking("bet pet activity", move || {
                     record_betting_pet_activity(
                         &activity_path,
                         user_id,
@@ -2307,20 +2305,20 @@ impl BettingInteractionHandler {
                     );
                     let event_config = self.config.economy_events.clone();
                     let event_path = self.database_path.clone();
-                    let bonus = sqlite("bet economy-event reward", move || {
-                        SqliteEconomyEventService::new(event_path, event_config)
-                            .adjust_reward_at(guild_id, base_bonus, unix_now())
-                            .map_err(|error| error.to_string())
-                    })
-                    .await
-                    .unwrap_or(base_bonus);
+                    let bonus =
+                        blocking("bet economy-event reward", move || {
+                            SqliteEconomyEventService::new(event_path, event_config)
+                                .adjust_reward_at(guild_id, base_bonus, unix_now())
+                        })
+                        .await
+                        .unwrap_or(base_bonus);
                     if bonus > 0 {
                         let path = self.database_path.clone();
                         let metadata = json!({
                             "base_reward": effects.match_bet_steady_bonus,
                             "adjusted_reward": bonus,
                         });
-                        let _ = sqlite("bet Green mana bonus", move || {
+                        let _ = blocking("bet Green mana bonus", move || {
                             ShopRuntimeRepository::new(path)
                                 .adjust_balance(
                                     user_id,
@@ -2335,7 +2333,6 @@ impl BettingInteractionHandler {
                                     .metadata(metadata.to_string()),
                                 )
                                 .map(|_| ())
-                                .map_err(|error| error.to_string())
                         })
                         .await;
                     }
@@ -2376,13 +2373,13 @@ impl BettingInteractionHandler {
                     // rare Neon candidate rather than re-reading a mutable
                     // Player value for each trigger.
                     let counter_path = self.database_path.clone();
-                    let counter = sqlite("betting counter update", move || {
-                        BettingServiceRepository::new(counter_path)
-                            .record_successful_bet_counter(user_id, Some(guild_id), leverage)
-                            .map_err(|error| error.to_string())
-                    })
-                    .await
-                    .ok();
+                    let counter =
+                        blocking("betting counter update", move || {
+                            BettingServiceRepository::new(counter_path)
+                                .record_successful_bet_counter(user_id, Some(guild_id), leverage)
+                        })
+                        .await
+                        .ok();
                     let lock_until = pending.state.lock_time.or(pending.state.bet_lock_until);
                     let seconds_remaining = lock_until
                         .map(|lock| lock.saturating_sub(now).max(0))
@@ -2442,20 +2439,21 @@ impl BettingInteractionHandler {
             .await
             .map_err(|error| error.to_string())?;
         let path = self.database_path.clone();
-        let bets = sqlite("betting active wagers", move || {
-            BettingServiceRepository::new(path)
-                .get_pending_bets(Some(guild_id), Some(user_id), 0, None)
-                .map_err(|error| error.to_string())
+        let bets = blocking("betting active wagers", move || {
+            BettingServiceRepository::new(path).get_pending_bets(
+                Some(guild_id),
+                Some(user_id),
+                0,
+                None,
+            )
         })
         .await?;
         if bets.is_empty() {
             return followup_ephemeral(responder, "You have no active bets.").await;
         }
         let path = self.database_path.clone();
-        let pending = sqlite("betting active match context", move || {
-            PendingMatchRepository::new(path)
-                .pending_matches(guild_id)
-                .map_err(|error| error.to_string())
+        let pending = blocking("betting active match context", move || {
+            PendingMatchRepository::new(path).pending_matches(guild_id)
         })
         .await?;
         let pending_by_id = pending
@@ -2474,11 +2472,10 @@ impl BettingInteractionHandler {
                 if pending_state.is_some_and(|pending| pending.state.betting_mode == "pool") {
                     let path = self.database_path.clone();
                     Some(
-                        sqlite("betting mybets pool total", move || {
+                        blocking("betting mybets pool total", move || {
                             BettingServiceRepository::new(path)
                                 .get_pending_totals(Some(guild_id), 0, pending_match_id)
                                 .map(|totals| totals.total())
-                                .map_err(|error| error.to_string())
                         })
                         .await?,
                     )
@@ -2553,10 +2550,12 @@ impl BettingInteractionHandler {
                         },
                     );
                     let path = self.database_path.clone();
-                    let totals = sqlite("betting mybets odds", move || {
-                        BettingServiceRepository::new(path)
-                            .get_pending_totals(Some(guild_id), 0, pending_match_id)
-                            .map_err(|error| error.to_string())
+                    let totals = blocking("betting mybets odds", move || {
+                        BettingServiceRepository::new(path).get_pending_totals(
+                            Some(guild_id),
+                            0,
+                            pending_match_id,
+                        )
                     })
                     .await?;
                     let my_team_total = match team {
@@ -2644,7 +2643,7 @@ impl BettingInteractionHandler {
             .map_err(|error| error.to_string())?;
         let requested_match = parse_i64(options, "match");
         let path = self.database_path.clone();
-        let pending = sqlite("betting pool selection", move || {
+        let pending = blocking("betting pool selection", move || {
             select_pending(&path, guild_id, user_id, requested_match)
         })
         .await?;
@@ -2653,17 +2652,20 @@ impl BettingInteractionHandler {
         };
         let pending_match_id = pending.pending_match_id;
         let path = self.database_path.clone();
-        let bets = sqlite("betting pool rows", move || {
-            BettingServiceRepository::new(path)
-                .get_pending_bets(Some(guild_id), None, 0, Some(pending_match_id))
-                .map_err(|error| error.to_string())
+        let bets = blocking("betting pool rows", move || {
+            BettingServiceRepository::new(path).get_pending_bets(
+                Some(guild_id),
+                None,
+                0,
+                Some(pending_match_id),
+            )
         })
         .await?;
         if bets.is_empty() {
             return followup_ephemeral(responder, "No bets placed yet.").await;
         }
         let path = self.database_path.clone();
-        let (totals, recorded) = sqlite("betting pool totals", move || {
+        let (totals, recorded) = blocking("betting pool totals", move || {
             let totals = BettingServiceRepository::new(&path)
                 .get_pending_totals(Some(guild_id), 0, Some(pending_match_id))
                 .map_err(|error| error.to_string())?;
@@ -2671,7 +2673,7 @@ impl BettingInteractionHandler {
                 .match_id_for_pending_match(guild_id, pending_match_id)
                 .map_err(|error| error.to_string())?
                 .is_some();
-            Ok((totals, recorded))
+            Ok::<_, String>((totals, recorded))
         })
         .await?;
         let lock_until = pending.state.bet_lock_until.or(pending.state.lock_time);
@@ -2817,7 +2819,7 @@ impl BettingInteractionHandler {
         let display_name = self.render_player_name(user_id, Some(guild_id)).await;
         let tax = self.tax_repository.clone();
         let path = self.database_path.clone();
-        let loaded = sqlite("betting balance portfolio read", move || {
+        let loaded = blocking("betting balance portfolio read", move || {
             let statement = load_balance_statement(&tax, user_id, guild_id, 1)?;
             let effects = active_mana_effects(&path, user_id, Some(guild_id)).unwrap_or_default();
             Ok::<_, String>((statement, effects))
@@ -2923,7 +2925,7 @@ impl BettingInteractionHandler {
         let requested_page = direction.apply(view.current_page);
         let tax = self.tax_repository.clone();
         let path = self.database_path.clone();
-        let loaded = sqlite("betting balance page read", move || {
+        let loaded = blocking("betting balance page read", move || {
             let statement = load_balance_statement(&tax, user_id, guild_id, requested_page)?;
             let effects = active_mana_effects(&path, user_id, Some(guild_id)).unwrap_or_default();
             Ok::<_, String>((statement, effects))
@@ -3059,15 +3061,17 @@ impl BettingInteractionHandler {
     /// The Degen Score milestone of the first of `players` to reach one.
     async fn degen_milestone(&self, guild_id: i64, players: Vec<i64>) -> Option<NeonResult> {
         let path = self.database_path.clone();
-        let scores = sqlite("Degen Scores", move || {
+        let scores = blocking("Degen Scores", move || {
             let stats = GamblingStatsService::new(GamblingStatsRepository::new(path));
-            Ok(players
-                .into_iter()
-                .filter_map(|player| {
-                    let score = stats.calculate_degen_score(player, Some(guild_id)).ok()?;
-                    Some((player, u8::try_from(score.total.clamp(0, 100)).ok()?))
-                })
-                .collect::<Vec<_>>())
+            Ok::<_, String>(
+                players
+                    .into_iter()
+                    .filter_map(|player| {
+                        let score = stats.calculate_degen_score(player, Some(guild_id)).ok()?;
+                        Some((player, u8::try_from(score.total.clamp(0, 100)).ok()?))
+                    })
+                    .collect::<Vec<_>>(),
+            )
         })
         .await
         .ok()?;
@@ -3105,11 +3109,10 @@ impl BettingInteractionHandler {
                 .await
         {
             let path = self.database_path.clone();
-            let _ = sqlite("bet first leverage marker", move || {
+            let _ = blocking("bet first leverage marker", move || {
                 BettingServiceRepository::new(path)
                     .mark_first_leverage_used(user_id, Some(guild_id))
                     .map(|_| ())
-                    .map_err(|error| error.to_string())
             })
             .await;
             return;
@@ -3200,7 +3203,7 @@ impl BettingInteractionHandler {
         let now = unix_now();
         if !bonus_spin {
             let path = self.database_path.clone();
-            let preflight = sqlite("gamba interaction preflight", move || {
+            let preflight = blocking("gamba interaction preflight", move || {
                 gamba_interaction_preflight(&path, guild_id, user_id, now, admin_bypass)
             })
             .await?;
@@ -3223,19 +3226,18 @@ impl BettingInteractionHandler {
         let player_names = CachedDiscordWheelPlayerNames::new(Arc::clone(&self.discord), guild_id);
         let (member_snapshot, event_multipliers) = tokio::join!(
             self.guild_member_snapshot(guild_id),
-            sqlite("gamba economy-event effects", move || {
+            blocking("gamba economy-event effects", move || {
                 let service = SqliteEconomyEventService::new(event_path, event_config);
                 service
                     .effects_at(guild_id, now)
                     .map(|effects| (effects.gamba_win_multiplier, effects.gamba_loss_multiplier))
-                    .map_err(|error| error.to_string())
             })
         );
         let (event_win_multiplier, event_loss_multiplier) = event_multipliers.unwrap_or((1.0, 1.0));
         let preparation_ms = preparation_started.elapsed().as_millis() as u64;
         let spin_started = Instant::now();
         let reminders = self.wheel_reminders();
-        let outcome = sqlite("gamba spin", move || {
+        let outcome = blocking("gamba spin", move || {
             // Low-priority eligibility is a SQLite read, so it resolves on the
             // blocking side with the rest of the spin.
             let low_priority_taxable_ids = LowPriorityRepository::new(&path)
@@ -3353,7 +3355,7 @@ impl BettingInteractionHandler {
     async fn guild_member_snapshot(&self, guild_id: i64) -> Option<BTreeSet<i64>> {
         let guild = u64::try_from(guild_id).ok()?;
         let path = self.database_path.clone();
-        let ids = sqlite("gamba member snapshot candidates", move || {
+        let ids = blocking("gamba member snapshot candidates", move || {
             PlayerRepository::new(path)
                 .get_leaderboard(Some(guild_id), i64::from(i32::MAX), 0)
                 .map(|players| {
@@ -3362,7 +3364,6 @@ impl BettingInteractionHandler {
                         .filter_map(|player| player.discord_id)
                         .collect::<Vec<_>>()
                 })
-                .map_err(|error| error.to_string())
         })
         .await
         .ok()?;
@@ -3423,7 +3424,7 @@ impl BettingInteractionHandler {
             .map_err(|error| error.to_string())?;
         let effects = {
             let path = self.database_path.clone();
-            sqlite("tip mana effects", move || {
+            blocking("tip mana effects", move || {
                 active_mana_effects(&path, user_id, Some(guild_id))
             })
             .await
@@ -3443,7 +3444,7 @@ impl BettingInteractionHandler {
             .unwrap_or_else(|| UNKNOWN_PLAYER.to_owned());
         let unregistered_target_name = target_name.clone();
         let path = self.database_path.clone();
-        let result = sqlite("economy tip", move || {
+        let result = blocking("economy tip", move || {
             let players = PlayerRepository::new(&path);
             let Some(sender) = players
                 .get_by_id(user_id, Some(guild_id))
@@ -3494,16 +3495,14 @@ impl BettingInteractionHandler {
                 // roll back a successful tip.  Preserve that boundary while
                 // using the persisted row id as the pet activity key.
                 let history_path = self.database_path.clone();
-                let tip_id = sqlite("tip history", move || {
-                    TipRepository::new(history_path)
-                        .log_tip(
-                            user_id,
-                            target,
-                            transfer.amount,
-                            transfer.fee,
-                            Some(guild_id),
-                        )
-                        .map_err(|error| error.to_string())
+                let tip_id = blocking("tip history", move || {
+                    TipRepository::new(history_path).log_tip(
+                        user_id,
+                        target,
+                        transfer.amount,
+                        transfer.fee,
+                        Some(guild_id),
+                    )
                 })
                 .await
                 .ok();
@@ -3511,7 +3510,7 @@ impl BettingInteractionHandler {
                     let activity_path = self.database_path.clone();
                     let activity_source = format!("tip:{tip_id}");
                     let activity_now = unix_now();
-                    let _ = sqlite("tip pet activity", move || {
+                    let _ = blocking("tip pet activity", move || {
                         record_betting_pet_activity(
                             &activity_path,
                             user_id,
@@ -3532,20 +3531,20 @@ impl BettingInteractionHandler {
                     );
                     let event_config = self.config.economy_events.clone();
                     let event_path = self.database_path.clone();
-                    let bonus = sqlite("tip economy-event reward", move || {
-                        SqliteEconomyEventService::new(event_path, event_config)
-                            .adjust_reward_at(guild_id, base_bonus, unix_now())
-                            .map_err(|error| error.to_string())
-                    })
-                    .await
-                    .unwrap_or(base_bonus);
+                    let bonus =
+                        blocking("tip economy-event reward", move || {
+                            SqliteEconomyEventService::new(event_path, event_config)
+                                .adjust_reward_at(guild_id, base_bonus, unix_now())
+                        })
+                        .await
+                        .unwrap_or(base_bonus);
                     if bonus > 0 {
                         let path = self.database_path.clone();
                         let metadata = json!({
                             "base_reward": effects.green_steady_bonus,
                             "adjusted_reward": bonus,
                         });
-                        if sqlite("tip Green mana bonus", move || {
+                        if blocking("tip Green mana bonus", move || {
                             ShopRuntimeRepository::new(path)
                                 .adjust_balance(
                                     target,
@@ -3560,7 +3559,6 @@ impl BettingInteractionHandler {
                                     .metadata(metadata.to_string()),
                                 )
                                 .map(|_| ())
-                                .map_err(|error| error.to_string())
                         })
                         .await
                         .is_ok()
@@ -3572,7 +3570,7 @@ impl BettingInteractionHandler {
                 if effects.swamp_self_tax > 0 {
                     let path = self.database_path.clone();
                     let tax = effects.swamp_self_tax;
-                    if sqlite("tip Swamp self tax", move || {
+                    if blocking("tip Swamp self tax", move || {
                         ShopRuntimeRepository::new(path)
                             .adjust_balance(
                                 user_id,
@@ -3583,7 +3581,6 @@ impl BettingInteractionHandler {
                                     .related("swamp_self_tax", user_id),
                             )
                             .map(|_| ())
-                            .map_err(|error| error.to_string())
                     })
                     .await
                     .is_ok()
@@ -3595,7 +3592,7 @@ impl BettingInteractionHandler {
                     let path = self.database_path.clone();
                     let event_id = format!("tip:{user_id}:{target}:{}", unix_now());
                     let scale = self.config.minigame_jc_delta_scale;
-                    if let Ok(Some(siphoned)) = sqlite("tip Swamp siphon", move || {
+                    if let Ok(Some(siphoned)) = blocking("tip Swamp siphon", move || {
                         apply_swamp_siphon(&path, guild_id, user_id, scale, &event_id)
                     })
                     .await
@@ -3687,10 +3684,8 @@ impl BettingInteractionHandler {
             .await
             .map_err(|error| error.to_string())?;
         let path = self.database_path.clone();
-        let result: Result<DebtPayment, String> = sqlite("economy debt payment", move || {
-            LoanRepository::new(path)
-                .pay_debt_atomic(user_id, target, Some(guild_id), amount)
-                .map_err(|error| error.to_string())
+        let result: Result<DebtPayment, String> = blocking("economy debt payment", move || {
+            LoanRepository::new(path).pay_debt_atomic(user_id, target, Some(guild_id), amount)
         })
         .await;
         match result {
@@ -3742,7 +3737,7 @@ impl BettingInteractionHandler {
         let user_display_name = self.render_player_name(user_id, guild_id).await;
         let path = self.database_path.clone();
         let effects_path = self.database_path.clone();
-        let effects = sqlite("bankruptcy mana effects", move || {
+        let effects = blocking("bankruptcy mana effects", move || {
             active_mana_effects(&effects_path, user_id, guild_id)
         })
         .await
@@ -3755,10 +3750,8 @@ impl BettingInteractionHandler {
             penalty_games: bankruptcy_penalty_games(self.config.bankruptcy_penalty_games, &effects),
             now: unix_now(),
         };
-        let result = sqlite("economy bankruptcy", move || {
-            BankruptcyRepository::new(path)
-                .declare_atomic(request)
-                .map_err(|error| error.to_string())
+        let result = blocking("economy bankruptcy", move || {
+            BankruptcyRepository::new(path).declare_atomic(request)
         })
         .await?;
         let mut neon_data = None;
@@ -3881,10 +3874,8 @@ impl BettingInteractionHandler {
             .await
             .map_err(|error| error.to_string())?;
         let registration_path = self.database_path.clone();
-        let registered = sqlite("loan registration", move || {
-            PlayerRepository::new(registration_path)
-                .exists(user_id, guild_id)
-                .map_err(|error| error.to_string())
+        let registered = blocking("loan registration", move || {
+            PlayerRepository::new(registration_path).exists(user_id, guild_id)
         })
         .await?;
         if !registered {
@@ -3896,7 +3887,7 @@ impl BettingInteractionHandler {
         }
         let effects = {
             let path = self.database_path.clone();
-            sqlite("loan mana effects", move || {
+            blocking("loan mana effects", move || {
                 active_mana_effects(&path, user_id, guild_id)
             })
             .await
@@ -3913,7 +3904,7 @@ impl BettingInteractionHandler {
             fee_rate: modifiers.fee_rate,
         };
         let path = self.database_path.clone();
-        let result = sqlite("economy loan", move || {
+        let result = blocking("economy loan", move || {
             issue_loan(
                 &LoanRepository::new(path),
                 user_id,
@@ -3922,7 +3913,6 @@ impl BettingInteractionHandler {
                 terms,
                 unix_now(),
             )
-            .map_err(|error| error.to_string())
         })
         .await;
         match result {
@@ -3931,7 +3921,7 @@ impl BettingInteractionHandler {
                 if effects.swamp_self_tax > 0 {
                     let tax = effects.swamp_self_tax;
                     let path = self.database_path.clone();
-                    if sqlite("loan Swamp self tax", move || {
+                    if blocking("loan Swamp self tax", move || {
                         ShopRuntimeRepository::new(path)
                             .adjust_balance(
                                 user_id,
@@ -3942,7 +3932,6 @@ impl BettingInteractionHandler {
                                     .related("swamp_self_tax", user_id),
                             )
                             .map(|_| ())
-                            .map_err(|error| error.to_string())
                     })
                     .await
                     .is_ok()
@@ -3954,7 +3943,7 @@ impl BettingInteractionHandler {
                     let path = self.database_path.clone();
                     let event_id = format!("loan:{user_id}:{}", unix_now());
                     let scale = self.config.minigame_jc_delta_scale;
-                    if let Ok(Some(siphoned)) = sqlite("loan Swamp siphon", move || {
+                    if let Ok(Some(siphoned)) = blocking("loan Swamp siphon", move || {
                         apply_swamp_siphon(
                             &path,
                             guild_id.unwrap_or_default(),
@@ -4102,7 +4091,7 @@ impl BettingInteractionHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         let path = self.database_path.clone();
-        let snapshot = sqlite("economy reserve", move || {
+        let snapshot = blocking("economy reserve", move || {
             let total = LoanRepository::new(&path)
                 .get_nonprofit_fund(guild_id)
                 .map_err(|error| error.to_string())?;
@@ -4213,10 +4202,8 @@ impl BettingInteractionHandler {
         match action.as_str() {
             "list" => {
                 let path = self.database_path.clone();
-                let positions = sqlite("economy investment list", move || {
-                    AutobetInvestmentRepository::new(path)
-                        .list(Some(guild_id), user_id)
-                        .map_err(|error| error.to_string())
+                let positions = blocking("economy investment list", move || {
+                    AutobetInvestmentRepository::new(path).list(Some(guild_id), user_id)
                 })
                 .await?;
                 if positions.is_empty() {
@@ -4267,10 +4254,8 @@ impl BettingInteractionHandler {
                 }
                 let target_id = if let Some(position) = position {
                     let path = self.database_path.clone();
-                    let positions = sqlite("economy investment positions", move || {
-                        AutobetInvestmentRepository::new(path)
-                            .list(Some(guild_id), user_id)
-                            .map_err(|error| error.to_string())
+                    let positions = blocking("economy investment positions", move || {
+                        AutobetInvestmentRepository::new(path).list(Some(guild_id), user_id)
                     })
                     .await?;
                     let Some(index) = position
@@ -4297,10 +4282,12 @@ impl BettingInteractionHandler {
                     .await;
                 };
                 let path = self.database_path.clone();
-                let removed = sqlite("economy investment removal", move || {
-                    AutobetInvestmentRepository::new(path)
-                        .remove(Some(guild_id), user_id, target_id)
-                        .map_err(|error| error.to_string())
+                let removed = blocking("economy investment removal", move || {
+                    AutobetInvestmentRepository::new(path).remove(
+                        Some(guild_id),
+                        user_id,
+                        target_id,
+                    )
                 })
                 .await?;
                 let target_name = self
@@ -4342,7 +4329,7 @@ impl BettingInteractionHandler {
                 let path = self.database_path.clone();
                 let direction_for_validation = direction.clone();
                 let direction_for_storage = direction.clone();
-                let result = sqlite("economy investment set", move || {
+                let result = blocking("economy investment set", move || {
                     let players = PlayerRepository::new(&path);
                     let investor_registered = players
                         .exists(user_id, Some(guild_id))
@@ -4387,11 +4374,10 @@ impl BettingInteractionHandler {
     async fn reserve_voting_restricted(&self, guild_id: i64) -> Result<bool, String> {
         let path = self.database_path.clone();
         let event_config = self.config.economy_events.clone();
-        sqlite("reserve voting restriction", move || {
+        blocking("reserve voting restriction", move || {
             SqliteEconomyEventService::new(path, event_config)
                 .effects_at(guild_id, unix_now())
                 .map(|effects| effects.reserve_voting_disabled)
-                .map_err(|error| error.to_string())
         })
         .await
     }
@@ -4436,7 +4422,7 @@ impl BettingInteractionHandler {
                 }
                 let path = self.database_path.clone();
                 let minimum = self.config.disburse_min_fund;
-                let result = sqlite("disbursement proposal", move || {
+                let result = blocking("disbursement proposal", move || {
                     let repository = DisbursementRepository::new(&path);
                     if let Some(proposal) = repository
                         .get_active_proposal(Some(guild_id))
@@ -4474,18 +4460,14 @@ impl BettingInteractionHandler {
             }
             "status" => {
                 let path = self.database_path.clone();
-                let proposal = sqlite("disbursement status", move || {
-                    DisbursementRepository::new(path)
-                        .get_active_proposal(Some(guild_id))
-                        .map_err(|error| error.to_string())
+                let proposal = blocking("disbursement status", move || {
+                    DisbursementRepository::new(path).get_active_proposal(Some(guild_id))
                 })
                 .await?;
                 let Some(proposal) = proposal else {
                     let path = self.database_path.clone();
-                    let reserve = sqlite("disbursement reserve", move || {
-                        LoanRepository::new(path)
-                            .get_nonprofit_fund(Some(guild_id))
-                            .map_err(|error| error.to_string())
+                    let reserve = blocking("disbursement reserve", move || {
+                        LoanRepository::new(path).get_nonprofit_fund(Some(guild_id))
                     })
                     .await?;
                     return respond_ephemeral(
@@ -4516,7 +4498,7 @@ impl BettingInteractionHandler {
             "reset" => {
                 let _ballot = self.disbursement_lock(guild_id).lock_owned().await;
                 let path = self.database_path.clone();
-                let reset = sqlite("disbursement reset", move || {
+                let reset = blocking("disbursement reset", move || {
                     let repository = DisbursementRepository::new(path);
                     let proposal = repository
                         .get_active_proposal(Some(guild_id))
@@ -4524,7 +4506,7 @@ impl BettingInteractionHandler {
                     let reset = repository
                         .reset_and_return_fund_atomic(Some(guild_id), "reset")
                         .map_err(|error| error.to_string())?;
-                    Ok(proposal.filter(|_| reset))
+                    Ok::<_, String>(proposal.filter(|_| reset))
                 })
                 .await?;
                 if let Some(proposal) = reset {
@@ -4545,10 +4527,8 @@ impl BettingInteractionHandler {
             }
             "votes" => {
                 let path = self.database_path.clone();
-                let audit = sqlite("disbursement votes", move || {
-                    DisbursementRepository::new(path)
-                        .ballot_audit(Some(guild_id))
-                        .map_err(|error| error.to_string())
+                let audit = blocking("disbursement votes", move || {
+                    DisbursementRepository::new(path).ballot_audit(Some(guild_id))
                 })
                 .await?;
                 let Some((proposal, votes)) = audit else {
@@ -4590,10 +4570,8 @@ impl BettingInteractionHandler {
                     .await;
                 }
                 let path = self.database_path.clone();
-                let proposal = sqlite("disbursement execution lookup", move || {
-                    DisbursementRepository::new(path)
-                        .get_active_proposal(Some(guild_id))
-                        .map_err(|error| error.to_string())
+                let proposal = blocking("disbursement execution lookup", move || {
+                    DisbursementRepository::new(path).get_active_proposal(Some(guild_id))
                 })
                 .await?;
                 let Some(proposal) = proposal else {
@@ -4654,11 +4632,11 @@ impl BettingInteractionHandler {
         let message_id = signed_id(receipt.message_id, "disbursement message")?;
         let channel_id = signed_id(receipt.channel_id, "disbursement channel")?;
         let path = self.database_path.clone();
-        let previous = sqlite("disbursement message persistence", move || {
+        let previous = blocking("disbursement message persistence", move || {
             let saved = DisbursementRepository::new(path)
                 .set_proposal_message(&proposal, message_id, channel_id)
                 .map_err(|error| error.to_string())?;
-            Ok(saved.then_some(proposal))
+            Ok::<_, String>(saved.then_some(proposal))
         })
         .await?;
         if let Some(previous) = previous
@@ -4708,10 +4686,8 @@ impl BettingInteractionHandler {
 
     async fn reconcile_disbursements(&self) -> Result<(), String> {
         let repository = DisbursementRepository::new(&self.database_path);
-        let proposals = sqlite("open disbursement quorums", move || {
-            repository
-                .proposals_needing_refresh()
-                .map_err(|error| error.to_string())
+        let proposals = blocking("open disbursement quorums", move || {
+            repository.proposals_needing_refresh()
         })
         .await?;
         for proposal in proposals {
@@ -4727,10 +4703,8 @@ impl BettingInteractionHandler {
         let _ballot = self.disbursement_lock(guild_id).lock_owned().await;
         // Votes or a replacement petition may have landed since the worker's guild scan.
         let repository = DisbursementRepository::new(&self.database_path);
-        let current = sqlite("refresh disbursement ballot", move || {
-            repository
-                .get_active_proposal(Some(guild_id))
-                .map_err(|error| error.to_string())
+        let current = blocking("refresh disbursement ballot", move || {
+            repository.get_active_proposal(Some(guild_id))
         })
         .await?;
         let Some(proposal) = current
@@ -4781,10 +4755,8 @@ impl BettingInteractionHandler {
         {
             let repository = DisbursementRepository::new(&self.database_path);
             let proposal = proposal.clone();
-            sqlite("publish disbursement quorum", move || {
-                repository
-                    .record_published_quorum(&proposal)
-                    .map_err(|error| error.to_string())
+            blocking("publish disbursement quorum", move || {
+                repository.record_published_quorum(&proposal)
             })
             .await?;
         }
@@ -4804,7 +4776,7 @@ impl BettingInteractionHandler {
         let path = self.database_path.clone();
         let proposal_id = proposal.proposal_id;
         let days = self.config.lottery_activity_days;
-        sqlite("disbursement execution", move || {
+        blocking("disbursement execution", move || {
             let repository = DisbursementRepository::new(&path);
             match method.as_str() {
                 "cancel" => {
@@ -6088,11 +6060,10 @@ async fn deliver_gamba_response(
 /// reserve credit.
 async fn charge_wrong_channel(path: &Path, user_id: i64, guild_id: i64) -> Result<(), String> {
     let path = path.to_path_buf();
-    sqlite("gamba wrong-channel penance", move || {
+    blocking("gamba wrong-channel penance", move || {
         LoanRepository::new(path)
             .charge_gamba_channel_penalty_atomic(user_id, Some(guild_id))
             .map(|_| ())
-            .map_err(|error| error.to_string())
     })
     .await
 }

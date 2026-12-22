@@ -388,11 +388,9 @@ fn runtime_sqlite_providers_cross_a_blocking_boundary() {
             source.contains("async fn"),
             "{file} has no async entrypoint"
         );
-        // The shared `crate::ids::blocking` helper wraps `spawn_blocking`;
-        // providers that route through it still cross the boundary.
         assert!(
-            source.contains("spawn_blocking") || source.contains("ids::blocking"),
-            "{file} has async SQLite-facing code without spawn_blocking"
+            source.contains("spawn_blocking") || source.contains("use crate::blocking::"),
+            "{file} has async SQLite-facing code that never leaves the async workers"
         );
     }
 }
@@ -574,24 +572,13 @@ fn db_repositories_use_the_existing_schema_connection() {
 }
 
 #[test]
-fn guild_normalization_is_one_zero_sentinel_convention() {
-    let repository_files = [
-        "core_repositories.rs",
-        "dig_relic_recycling.rs",
-        "loan.rs",
-        "mafia_repository.rs",
-        "match_recording.rs",
-        "soft_avoid.rs",
-    ];
-    for file in repository_files {
-        let source = production_source(&format!("rust/crates/cama-db/src/{file}"));
+fn repositories_share_one_guild_id_convention() {
+    for file in rust_source_files("rust/crates/cama-db/src") {
+        let source = fs::read_to_string(&file).expect("repository source");
         assert!(
-            source.contains("Some(guild_id) => guild_id"),
-            "{file} changes Some guild IDs"
-        );
-        assert!(
-            source.contains("None => 0"),
-            "{file} changes the None guild sentinel"
+            !source.contains("fn normalize_guild_id"),
+            "{} defines its own guild ID convention",
+            file.display()
         );
     }
 }

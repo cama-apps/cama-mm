@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::pet::SeededPetRandom;
@@ -57,7 +58,6 @@ use cama_domain::pet::{
 use cama_domain::pet_brawl::{PetBrawl, PetBrawlMove};
 use cama_domain::pet_evolution::PetActivity;
 use chrono::Utc;
-use tokio::task::JoinError;
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -66,7 +66,7 @@ use crate::discord_transport::{
     DiscordIdPlayerNameResolver, DiscordTransport, GuildPlayerNameDirectory,
     GuildPlayerNameResolver,
 };
-use crate::ids::{blocking, signed_id};
+use crate::ids::signed_id;
 use crate::option_ext::{
     boolean_option as optional_bool, integer_option as optional_integer,
     string_option as optional_string,
@@ -1749,7 +1749,6 @@ impl PetInteractionHandler {
         let repository = PetEatingRepository::new(&self.state.database_path);
         let preview = blocking("pet eating preview", move || {
             edible_pet(&repository, user_id, guild_id, Utc::now().timestamp())
-                .map_err(|error| error.to_string())
         })
         .await;
         let pet = match preview {
@@ -2762,7 +2761,7 @@ impl PetInteractionHandler {
             return Ok(true);
         };
         let worker_state = Arc::clone(&state);
-        let (challenge, recorder) = tokio::task::spawn_blocking(move || {
+        let (challenge, recorder) = offload("expire challenge once", move || {
             let mut commands = worker_state
                 .brawl
                 .lock()
@@ -2771,8 +2770,7 @@ impl PetInteractionHandler {
             commands.challenge_timeout(&mut challenge, &mut recorder);
             Ok::<_, String>((challenge, recorder))
         })
-        .await
-        .map_err(join_error)??;
+        .await??;
         let delivery = state
             .challenge_receipts
             .lock()
@@ -2830,7 +2828,7 @@ impl PetInteractionHandler {
             return Ok(false);
         }
         let worker_state = Arc::clone(&state);
-        let (outcome, mut view, recorder) = tokio::task::spawn_blocking(move || {
+        let (outcome, mut view, recorder) = offload("advance battle timeout once", move || {
             let mut commands = worker_state
                 .brawl
                 .lock()
@@ -2839,8 +2837,7 @@ impl PetInteractionHandler {
             let outcome = commands.battle_timeout(&mut view, &mut recorder);
             Ok::<_, String>((outcome, view, recorder))
         })
-        .await
-        .map_err(join_error)??;
+        .await??;
         let finished = matches!(
             outcome,
             cama_app::pet_brawl_commands::PickOutcome::BattleFinished
@@ -3025,7 +3022,7 @@ impl PetInteractionHandler {
     {
         let database_path = self.state.database_path.clone();
         let decay_per_day = self.state.decay_per_day;
-        tokio::task::spawn_blocking(move || {
+        blocking("run service", move || {
             let mut service = SqlitePetCommandService::new(
                 database_path,
                 SeededPetRandom::new(entropy_seed()),
@@ -3035,8 +3032,6 @@ impl PetInteractionHandler {
             operation(&mut service)
         })
         .await
-        .map_err(join_error)
-        .and_then(|result| result)
     }
 
     async fn run_brawl<T, F>(&self, operation: F) -> Result<T, String>
@@ -3045,7 +3040,7 @@ impl PetInteractionHandler {
         F: FnOnce(&mut ProductionBrawlCommands) -> Result<T, String> + Send + 'static,
     {
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || {
+        blocking("run brawl", move || {
             let mut commands = state
                 .brawl
                 .lock()
@@ -3053,8 +3048,6 @@ impl PetInteractionHandler {
             operation(&mut commands)
         })
         .await
-        .map_err(join_error)
-        .and_then(|result| result)
     }
 
     async fn run_evolution<T, F>(&self, operation: F) -> Result<T, String>
@@ -3063,7 +3056,7 @@ impl PetInteractionHandler {
         F: FnOnce(&mut ProductionEvolutionService) -> Result<T, String> + Send + 'static,
     {
         let database_path = self.state.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking("run evolution", move || {
             let mut service = PetEvolutionService::new(
                 PetEvolutionRepository::new(&database_path),
                 PetRepository::new(&database_path),
@@ -3072,8 +3065,6 @@ impl PetInteractionHandler {
             operation(&mut service)
         })
         .await
-        .map_err(join_error)
-        .and_then(|result| result)
     }
 
     async fn render_pet(&self, pet: &Pet) -> Result<InteractionAttachment, String> {
@@ -3084,7 +3075,7 @@ impl PetInteractionHandler {
         // for about a month, so the hungry and starving art never appeared
         // beside a status embed already reporting them.
         let decay_per_day = self.state.decay_per_day;
-        tokio::task::spawn_blocking(move || {
+        offload("render pet", move || {
             let now = Utc::now().timestamp();
             let mut assets = assets
                 .lock()
@@ -3101,13 +3092,12 @@ impl PetInteractionHandler {
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_egg(&self, pet_id: i64) -> Result<InteractionAttachment, String> {
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render egg", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
@@ -3116,14 +3106,13 @@ impl PetInteractionHandler {
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_altar(&self, name: &str, seed: i64) -> Result<InteractionAttachment, String> {
         let name = name.to_owned();
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render altar", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
@@ -3132,8 +3121,7 @@ impl PetInteractionHandler {
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_tombstone(
@@ -3143,7 +3131,7 @@ impl PetInteractionHandler {
     ) -> Result<InteractionAttachment, String> {
         let name = name.to_owned();
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render tombstone", move || {
             let mut assets = assets
                 .lock()
                 .map_err(|_| "pet asset lock poisoned".to_owned())?;
@@ -3152,8 +3140,7 @@ impl PetInteractionHandler {
             let bytes = file.bytes().to_vec();
             Ok(InteractionAttachment::bytes(filename, bytes))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_brawl_versus(&self, brawl: &PetBrawl) -> Result<InteractionAttachment, String> {
@@ -3161,7 +3148,7 @@ impl PetInteractionHandler {
         let database_path = self.state.database_path.clone();
         let decay_per_day = self.state.decay_per_day;
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render brawl versus", move || {
             let repository = PetRepository::new(&database_path);
             let left = repository
                 .get_pet_by_id(brawl.challenger_pet_id, Some(brawl.guild_id))
@@ -3199,8 +3186,7 @@ impl PetInteractionHandler {
                 file.bytes().to_vec(),
             ))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 
     async fn render_brawl_winner(
@@ -3210,7 +3196,7 @@ impl PetInteractionHandler {
     ) -> Result<Option<InteractionAttachment>, String> {
         let database_path = self.state.database_path.clone();
         let assets = Arc::clone(&self.state.assets);
-        tokio::task::spawn_blocking(move || {
+        offload("render brawl winner", move || {
             let brawl = PetBrawlRepository::new(&database_path)
                 .get_brawl(brawl_id, Some(guild_id))
                 .map_err(|error| error.to_string())?;
@@ -3239,8 +3225,7 @@ impl PetInteractionHandler {
                 file.bytes().to_vec(),
             )))
         })
-        .await
-        .map_err(join_error)?
+        .await?
     }
 }
 
@@ -3666,10 +3651,6 @@ fn eating_warning_embed(pet: &Pet) -> Embed {
         ),
         EmbedColor::Slate,
     )
-}
-
-fn join_error(error: JoinError) -> String {
-    format!("pet blocking task failed: {error}")
 }
 
 fn entropy_seed() -> u64 {

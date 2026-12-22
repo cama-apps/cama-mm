@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::blocking::offload;
 use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResolver};
 use crate::embed_colors::DISCORD_BLUE;
 use crate::option_ext::{integer_option, lobby_choice_option, selected_lobby, string_option};
@@ -136,7 +137,7 @@ impl InteractionHandler for HeroGridHandler {
         let limit = integer_option(&options, "limit");
         let repository = self.repository.clone();
         let draft_states = Arc::clone(&self.draft_states);
-        let (sources, player_ids) = tokio::task::spawn_blocking(move || {
+        let (sources, player_ids) = offload("Hero Grid source", move || {
             let persisted = if source == HeroGridSource::All {
                 PersistedHeroGridSources::default()
             } else {
@@ -159,8 +160,7 @@ impl InteractionHandler for HeroGridHandler {
             }
             Ok::<_, String>((sources, player_ids.into_iter().collect::<Vec<_>>()))
         })
-        .await
-        .map_err(|error| format!("Hero Grid source task failed: {error}"))??;
+        .await??;
         // The candidate set can span every enriched player, so names come from
         // the member cache and last-seen archive rather than per-member fetches.
         let player_names = self
@@ -177,7 +177,7 @@ impl InteractionHandler for HeroGridHandler {
             .map(|player_id| (*player_id, player_names.resolve(*player_id)))
             .collect::<BTreeMap<_, _>>();
         let service = self.service.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = offload("Hero Grid", move || {
             service
                 .execute(&HeroGridCommandRequest {
                     source,
@@ -195,8 +195,7 @@ impl InteractionHandler for HeroGridHandler {
                     }
                 })
         })
-        .await
-        .map_err(|error| format!("Hero Grid blocking task failed: {error}"))?;
+        .await?;
 
         let outcome = match outcome {
             Ok(outcome) => outcome,

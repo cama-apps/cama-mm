@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::duel::{
@@ -269,12 +270,11 @@ impl DuelChallengesWorker {
 
     async fn due_challenge_ids(&self, now: i64) -> Result<Vec<(i64, i64)>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("duel due-list", move || {
             let mut service = DuelApplicationService::new(repository, now);
             service.get_due_challenge_ids()
         })
-        .await
-        .map_err(|error| format!("duel due-list blocking task failed: {error}"))?
+        .await?
         .map_err(|error| format!("duel due-list SQLite operation failed: {error}"))
     }
 
@@ -285,12 +285,11 @@ impl DuelChallengesWorker {
         now: i64,
     ) -> Result<Option<DuelChallenge>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("duel challenge-read", move || {
             let mut service = DuelApplicationService::new(repository, now);
             service.get_challenge(challenge_id, guild_id)
         })
-        .await
-        .map_err(|error| format!("duel challenge-read blocking task failed: {error}"))?
+        .await?
         .map_err(|error| format!("duel challenge-read SQLite operation failed: {error}"))
     }
 
@@ -302,36 +301,33 @@ impl DuelChallengesWorker {
         claim_reminders: bool,
     ) -> Result<Option<DuelDueResult>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("duel claim", move || {
             let mut service = DuelApplicationService::new(repository, now);
             service.process_due(challenge_id, guild_id, claim_reminders)
         })
-        .await
-        .map_err(|error| format!("duel claim blocking task failed: {error}"))?
+        .await?
         .map_err(|error| format!("duel claim SQLite operation failed: {error}"))
     }
 
     async fn rearm_reminder(&self, result: DuelDueResult) -> Result<bool, String> {
         let repository = self.repository.clone();
         let now = self.clock.now();
-        tokio::task::spawn_blocking(move || {
+        offload("duel rearm", move || {
             let mut service = DuelApplicationService::new(repository, now);
             service.rearm_reminder(&result)
         })
-        .await
-        .map_err(|error| format!("duel rearm blocking task failed: {error}"))?
+        .await?
         .map_err(|error| format!("duel rearm SQLite operation failed: {error}"))
     }
 
     async fn confirm_expiry(&self, result: DuelDueResult) -> Result<bool, String> {
         let repository = self.repository.clone();
         let now = self.clock.now();
-        tokio::task::spawn_blocking(move || {
+        offload("duel expiry-confirm", move || {
             let mut service = DuelApplicationService::new(repository, now);
             service.confirm_expiry_announced(&result)
         })
-        .await
-        .map_err(|error| format!("duel expiry-confirm blocking task failed: {error}"))?
+        .await?
         .map_err(|error| format!("duel expiry-confirm SQLite operation failed: {error}"))
     }
 

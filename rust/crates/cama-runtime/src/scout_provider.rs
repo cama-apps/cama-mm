@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::draft::DraftStateManager;
@@ -249,12 +250,10 @@ impl ScoutHandler {
         };
         if !allowed {
             let players = self.player_repository.clone();
-            tokio::task::spawn_blocking(move || {
+            blocking("Scout channel penalty", move || {
                 players.collect_channel_penalty(invoking_user_id, guild_id, "scout")
             })
-            .await
-            .map_err(|error| format!("Scout channel penalty task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+            .await?;
             return responder
                 .followup(InteractionResponse::message(WRONG_CHANNEL_MESSAGE).ephemeral())
                 .await
@@ -304,14 +303,13 @@ impl ScoutHandler {
     ) -> Result<ContextSources, String> {
         let repository = self.context_repository.clone();
         let drafts = Arc::clone(&self.draft_states);
-        tokio::task::spawn_blocking(move || {
+        offload("Scout context", move || {
             let persisted = repository
                 .get_persisted_sources(Some(guild_id), Some(invoking_user_id))
                 .map_err(|error| error.to_string())?;
             Ok(runtime_sources(persisted, &drafts, guild_id))
         })
-        .await
-        .map_err(|error| format!("Scout context task failed: {error}"))?
+        .await?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,7 +343,7 @@ impl ScoutHandler {
         let query_ids = ids.clone();
         let repository = self.scout_repository.clone();
         let player_repository = self.player_repository.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
+        let loaded = offload("Scout report", move || {
             let scout_data = ScoutService::new(repository)
                 .get_scout_data(&query_ids, Some(guild_id), REPORT_LIMIT)
                 .map_err(|error| error.to_string())?;
@@ -354,8 +352,7 @@ impl ScoutHandler {
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>((scout_data, players))
         })
-        .await
-        .map_err(|error| format!("Scout report task failed: {error}"))?
+        .await?
         .map_err(InteractionHandlerError::from)?;
         if loaded.0.heroes.is_empty() {
             return responder
@@ -465,7 +462,7 @@ impl ScoutHandler {
             .collect::<BTreeMap<_, _>>();
         let player_repository = self.player_repository.clone();
         let steam_repository = self.steam_repository.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
+        let loaded = offload("Scout links", move || {
             let players = player_repository
                 .get_by_ids(&ids, Some(guild_id))
                 .map_err(|error| error.to_string())?;
@@ -489,8 +486,7 @@ impl ScoutHandler {
                 .collect();
             Ok::<_, String>((profiles, steam_ids))
         })
-        .await
-        .map_err(|error| format!("Scout links task failed: {error}"))?
+        .await?
         .map_err(InteractionHandlerError::from)?;
         let (mut profiles, steam_ids) = loaded;
         for profile in &mut profiles {
@@ -615,7 +611,7 @@ impl ScoutHandler {
         let hero_urls = Arc::clone(&self.hero_urls);
         let portrait_cache_root = self.portrait_cache_root.clone();
         let portrait_batch_lock = Arc::clone(&self.portrait_batch_lock);
-        tokio::task::spawn_blocking(move || {
+        offload("Scout render", move || {
             let start = state.page.saturating_mul(HEROES_PER_PAGE);
             let end = start
                 .saturating_add(HEROES_PER_PAGE)
@@ -659,8 +655,7 @@ impl ScoutHandler {
                 .attachment(InteractionAttachment::bytes("scout_report.png", png))
                 .action_row(page_buttons(view_id, state.page, pages)))
         })
-        .await
-        .map_err(|error| format!("Scout render task failed: {error}"))?
+        .await?
     }
 
     /// Delete the report `view_timeout` after the last interaction with it.

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::vanity_tax_service::VanityTaxService;
@@ -377,11 +378,6 @@ fn positive_id(value: u64) -> Result<i64, String> {
         .filter(|v| *v > 0)
         .ok_or_else(|| "Invalid Discord ID".to_owned())
 }
-async fn blocking<T: Send + 'static>(
-    action: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    crate::ids::blocking("Deadlock", action).await
-}
 fn text_option(name: &str, value: &str) -> InteractionOption {
     InteractionOption {
         name: name.into(),
@@ -427,7 +423,7 @@ impl InteractionHandler for DeadlockHandler {
                     .map_err(|e| e.to_string().into());
             };
             let repo = DeadlockRepository::new(&self.path);
-            let matches = blocking(move || repo.active_matches(guild).map_err(|e| e.to_string()))
+            let matches = blocking("Deadlock", move || repo.active_matches(guild))
                 .await
                 .map_err(InteractionHandlerError::from)?;
             let _ = options;
@@ -784,16 +780,13 @@ impl DeadlockHandler {
                 )?;
                 let lookup = repo.clone();
                 let reply = if let Some(existing) =
-                    blocking(move || lookup.enrolled(guild, user).map_err(|e| e.to_string()))
-                        .await?
+                    blocking("Deadlock", move || lookup.enrolled(guild, user)).await?
                 {
                     if existing.steam_id != i64::from(account) {
                         return Err("Your Deadlock account is already linked; ask an admin to review an account change.".into());
                     }
                     let lookup = repo.clone();
-                    let ratings =
-                        blocking(move || lookup.ratings(guild, user).map_err(|e| e.to_string()))
-                            .await?;
+                    let ratings = blocking("Deadlock", move || lookup.ratings(guild, user)).await?;
                     if ratings.iter().any(|rating| {
                         rating.games == 0
                             && rating.revision == 0
@@ -803,7 +796,7 @@ impl DeadlockHandler {
                         let source = rating_source_label(&imported.standard.source);
                         let reason = registration_import_reason(&imported);
                         let seeds = rating_seeds(imported, at);
-                        let updated = blocking(move || {
+                        let updated = blocking("Deadlock", move || {
                             repo.refresh_unplayed_provisional(
                                 guild,
                                 user,
@@ -811,15 +804,13 @@ impl DeadlockHandler {
                                 &seeds,
                                 at,
                             )
-                            .map_err(|e| e.to_string())
                         })
                         .await?;
                         if updated > 0 {
                             let refreshed = DeadlockRepository::new(&self.path);
-                            let ratings = blocking(move || {
-                                refreshed.ratings(guild, user).map_err(|e| e.to_string())
-                            })
-                            .await?;
+                            let ratings =
+                                blocking("Deadlock", move || refreshed.ratings(guild, user))
+                                    .await?;
                             format!(
                                 "Registration refreshed. {}\nInitial rating: {source}.{reason}\nUnplayed provisional ratings were updated. Join with `/deadlock join`.",
                                 local_rating_summary(&ratings)
@@ -841,9 +832,8 @@ impl DeadlockHandler {
                     let summary = registration_import_summary(&imported);
                     let seeds = rating_seeds(imported, at);
                     let name = c.display_name.clone();
-                    blocking(move || {
+                    blocking("Deadlock", move || {
                         repo.enroll(guild, user, i64::from(account), &name, &seeds, at)
-                            .map_err(|e| e.to_string())
                     })
                     .await?;
                     format!("Registered for Deadlock. {summary}\nJoin with `/deadlock join`.")
@@ -854,20 +844,15 @@ impl DeadlockHandler {
                 )
             }
             "join" => {
-                blocking(move || repo.queue_join(guild, user, at).map_err(|e| e.to_string()))
-                    .await?;
+                blocking("Deadlock", move || repo.queue_join(guild, user, at)).await?;
                 "Joined the Deadlock queue.".into()
             }
             "leave" => {
-                blocking(move || repo.queue_leave(guild, user).map_err(|e| e.to_string())).await?;
+                blocking("Deadlock", move || repo.queue_leave(guild, user)).await?;
                 "Left the Deadlock queue.".into()
             }
             "ready" => {
-                blocking(move || {
-                    repo.ready(guild, user, format, at)
-                        .map_err(|e| e.to_string())
-                })
-                .await?;
+                blocking("Deadlock", move || repo.ready(guild, user, format, at)).await?;
                 format!("Ready for {} for ten minutes.", format.label())
             }
             "lobby" => "Deadlock lobby updated.".into(),
@@ -892,16 +877,14 @@ impl DeadlockHandler {
                 let replay = repo.clone();
                 let key = format!("discord:{}", c.interaction);
                 let lookup_key = key.clone();
-                if let Some(existing) = blocking(move || {
-                    replay
-                        .match_by_request(guild, &lookup_key)
-                        .map_err(|e| e.to_string())
+                if let Some(existing) = blocking("Deadlock", move || {
+                    replay.match_by_request(guild, &lookup_key)
                 })
                 .await?
                 {
                     let host_account = self.host_account;
                     let saved = existing.economy_terms_json;
-                    let existing = blocking(move || {
+                    let existing = blocking("Deadlock", move || {
                         repo.shuffle_with_request(
                             guild,
                             format,
@@ -911,7 +894,6 @@ impl DeadlockHandler {
                             &saved,
                             host_account,
                         )
-                        .map_err(|e| e.to_string())
                     })
                     .await?;
                     self.recover_setup(guild, existing.match_id, at).await?;
@@ -923,11 +905,10 @@ impl DeadlockHandler {
                 let members = repo.clone();
                 let is_admin = self.is_admin(c);
                 if !is_admin
-                    && !blocking(move || {
+                    && !blocking("Deadlock", move || {
                         members
                             .queue(guild, format)
                             .map(|q| q.iter().any(|p| p.player.discord_id == user))
-                            .map_err(|e| e.to_string())
                     })
                     .await?
                 {
@@ -937,7 +918,7 @@ impl DeadlockHandler {
                 let vanity = self.vanity.clone();
                 let economy = self.economy.clone();
                 let path = self.path.clone();
-                terms = blocking(move || {
+                terms = blocking("Deadlock", move || {
                     terms.vanity_taxable_ids = vanity.taxable_ids(guild);
                     terms.low_priority_taxable_ids = LowPriorityRepository::new(path)
                         .active_taxable_ids(Some(guild))
@@ -946,13 +927,13 @@ impl DeadlockHandler {
                         .effects_at(guild, at)
                         .map_err(|e| e.to_string())?
                         .bet_payout_multiplier;
-                    Ok(terms)
+                    Ok::<_, String>(terms)
                 })
                 .await?;
                 let terms_json = serde_json::to_string(&terms).map_err(|e| e.to_string())?;
                 let key = format!("discord:{}", c.interaction);
                 let host_account = self.host_account;
-                let created = blocking(move || {
+                let created = blocking("Deadlock", move || {
                     repo.shuffle_with_request(
                         guild,
                         format,
@@ -962,15 +943,11 @@ impl DeadlockHandler {
                         &terms_json,
                         host_account,
                     )
-                    .map_err(|e| e.to_string())
                 })
                 .await?;
                 let id = created.match_id;
-                let setup = blocking(move || {
-                    bets.open_market(guild, id, &terms, at)
-                        .map_err(|e| e.to_string())
-                })
-                .await;
+                let setup =
+                    blocking("Deadlock", move || bets.open_market(guild, id, &terms, at)).await;
                 if let Err(error) = setup {
                     return Err(format!(
                         "Deadlock #{id} was reserved but its betting setup needs recovery: {error}. Use `/deadlock match match:{id}` to retry or `/deadlock abort`. No second shuffle is needed."
@@ -992,7 +969,7 @@ impl DeadlockHandler {
                 let path = self.path.clone();
                 let economy = self.economy.clone();
                 let scale = self.terms.minigame_jc_delta_scale;
-                let (allow_10x, green_mana_bonus) = blocking(move || {
+                let (allow_10x, green_mana_bonus) = blocking("Deadlock", move || {
                     let effects = ManaRepository::new(&path)
                         .active_effects(user, Some(guild), at)
                         .map_err(|e| e.to_string())?;
@@ -1007,7 +984,7 @@ impl DeadlockHandler {
                     } else {
                         0
                     };
-                    Ok((effects.red_10x_leverage, bonus.max(0)))
+                    Ok::<_, String>((effects.red_10x_leverage, bonus.max(0)))
                 })
                 .await?;
                 let request = DeadlockBetRequest {
@@ -1022,8 +999,7 @@ impl DeadlockHandler {
                     request_key: format!("discord:{}", c.interaction),
                     now: at,
                 };
-                let wager =
-                    blocking(move || bets.place_bet(&request).map_err(|e| e.to_string())).await?;
+                let wager = blocking("Deadlock", move || bets.place_bet(&request)).await?;
                 format!(
                     "Deadlock #{id}: bet {} JC on Team {} at {}× ({} JC debited).",
                     wager.amount, wager.side, wager.leverage, wager.effective_stake
@@ -1037,10 +1013,8 @@ impl DeadlockHandler {
                 let permissions = repo.clone();
                 let admin = self.is_admin(c);
                 if !admin
-                    && !blocking(move || {
-                        permissions
-                            .is_organizer(guild, id, user)
-                            .map_err(|e| e.to_string())
+                    && !blocking("Deadlock", move || {
+                        permissions.is_organizer(guild, id, user)
                     })
                     .await?
                 {
@@ -1048,10 +1022,7 @@ impl DeadlockHandler {
                 }
                 match c.action.as_str() {
                     "close" => {
-                        blocking(move || {
-                            bets.close_market(guild, id, at).map_err(|e| e.to_string())
-                        })
-                        .await?;
+                        blocking("Deadlock", move || bets.close_market(guild, id, at)).await?;
                         format!(
                             "Betting on Deadlock #{id} is closed. Verify both teams and the selected mode before starting."
                         )
@@ -1059,7 +1030,7 @@ impl DeadlockHandler {
                     "record" => {
                         let winner = side(string_option(&c.options, "winner"))?;
                         let external = integer_option(&c.options, "external_match");
-                        blocking(move || {
+                        blocking("Deadlock", move || {
                             repo.record_result(guild, id, winner, user, external, at)
                                 .map_err(|e| e.to_string())?;
                             bets.settle_recorded(guild, id, at)
@@ -1072,7 +1043,7 @@ impl DeadlockHandler {
                         let reason = string_option(&c.options, "reason")
                             .ok_or("An abort reason is required")?
                             .to_owned();
-                        blocking(move || {
+                        blocking("Deadlock", move || {
                             repo.abort(guild, id, user, &reason, at)
                                 .map_err(|e| e.to_string())?;
                             bets.refund_aborted(guild, id, at)
@@ -1092,9 +1063,8 @@ impl DeadlockHandler {
                 let direction = string_option(&c.options, "direction")
                     .unwrap_or("long")
                     .to_owned();
-                blocking(move || {
+                blocking("Deadlock", move || {
                     bets.set_investment(guild, user, target, &direction, percent)
-                        .map_err(|e| e.to_string())
                 })
                 .await?;
                 "Deadlock investment preference saved. Existing Dota preferences are unchanged."
@@ -1103,16 +1073,11 @@ impl DeadlockHandler {
             "liquidity" => {
                 let percent =
                     integer_option(&c.options, "percentage").ok_or("Choose a percentage")?;
-                blocking(move || {
-                    bets.set_liquidity(guild, user, percent)
-                        .map_err(|e| e.to_string())
-                })
-                .await?;
+                blocking("Deadlock", move || bets.set_liquidity(guild, user, percent)).await?;
                 "Deadlock spectator liquidity preference saved.".to_owned()
             }
             "rating" => {
-                let ratings =
-                    blocking(move || repo.ratings(guild, user).map_err(|e| e.to_string())).await?;
+                let ratings = blocking("Deadlock", move || repo.ratings(guild, user)).await?;
                 if ratings.is_empty() {
                     "Register with `/deadlock register` first.".into()
                 } else {
@@ -1133,9 +1098,7 @@ impl DeadlockHandler {
                 }
             }
             "history" => {
-                let matches =
-                    blocking(move || repo.recent_matches(guild, 10).map_err(|e| e.to_string()))
-                        .await?;
+                let matches = blocking("Deadlock", move || repo.recent_matches(guild, 10)).await?;
                 if matches.is_empty() {
                     "No Deadlock matches yet.".into()
                 } else {
@@ -1159,19 +1122,15 @@ impl DeadlockHandler {
                 let amount =
                     integer_option(&c.options, "amount").ok_or("Enter a positive contribution")?;
                 let key = format!("discord:{}", c.interaction);
-                blocking(move || {
+                blocking("Deadlock", move || {
                     bets.contribute_seed(guild, user, amount, &key, at)
-                        .map_err(|e| e.to_string())
                 })
                 .await?;
                 format!("Transferred {amount} JC from your wallet to the Deadlock seed fund.")
             }
             "mybets" => {
-                let wagers = blocking(move || {
-                    bets.user_wagers(guild, user, true)
-                        .map_err(|e| e.to_string())
-                })
-                .await?;
+                let wagers =
+                    blocking("Deadlock", move || bets.user_wagers(guild, user, true)).await?;
                 let rows = wagers
                     .iter()
                     .take(20)
@@ -1190,8 +1149,7 @@ impl DeadlockHandler {
             }
             "bets" => {
                 let id = self.select_match(guild, &c.options).await?;
-                let wagers =
-                    blocking(move || bets.wagers(guild, id).map_err(|e| e.to_string())).await?;
+                let wagers = blocking("Deadlock", move || bets.wagers(guild, id)).await?;
                 let ids = wagers.iter().map(|w| w.discord_id).collect::<Vec<_>>();
                 let names =
                     resolve_guild_player_names(self.discord.as_ref(), Some(guild as u64), &ids)
@@ -1232,8 +1190,7 @@ impl DeadlockHandler {
             return Ok(id);
         }
         let repo = DeadlockRepository::new(&self.path);
-        let matches =
-            blocking(move || repo.active_matches(guild).map_err(|e| e.to_string())).await?;
+        let matches = blocking("Deadlock", move || repo.active_matches(guild)).await?;
         if matches.len() != 1 {
             return Err("Specify a Deadlock match number; there must be exactly one active match to auto-select.".into());
         }
@@ -1242,7 +1199,7 @@ impl DeadlockHandler {
     async fn recover_setup(&self, guild: i64, id: i64, at: i64) -> Result<(), String> {
         let repo = DeadlockRepository::new(&self.path);
         let bets = DeadlockBettingRepository::new(&self.path);
-        blocking(move || {
+        blocking("Deadlock", move || {
             let game = repo
                 .match_by_id(guild, id)
                 .map_err(|e| e.to_string())?
@@ -1253,7 +1210,7 @@ impl DeadlockHandler {
                 bets.open_market(guild, id, &terms, at)
                     .map_err(|e| e.to_string())?;
             }
-            Ok(())
+            Ok::<_, String>(())
         })
         .await
     }
@@ -1263,7 +1220,7 @@ impl DeadlockHandler {
         format: DeadlockFormat,
     ) -> Result<InteractionResponse, String> {
         let repo = DeadlockRepository::new(&self.path);
-        let queue = blocking(move || repo.queue(guild, format).map_err(|e| e.to_string())).await?;
+        let queue = blocking("Deadlock", move || repo.queue(guild, format)).await?;
         let ids: Vec<_> = queue.iter().map(|p| p.player.discord_id).collect();
         let names =
             resolve_guild_player_names(self.discord.as_ref(), u64::try_from(guild).ok(), &ids)
@@ -1377,8 +1334,8 @@ impl DeadlockHandler {
         let repo = DeadlockRepository::new(&self.path);
         let bets = DeadlockBettingRepository::new(&self.path);
         let hosts = DeadlockHostRepository::new(&self.path);
-        let (game, market, host) = blocking(move || {
-            Ok((
+        let (game, market, host) = blocking("Deadlock", move || {
+            Ok::<_, String>((
                 repo.match_by_id(guild, id)
                     .map_err(|e| e.to_string())?
                     .ok_or("Deadlock match not found")?,
@@ -1432,10 +1389,10 @@ impl DeadlockHandler {
     /// with a delivery key and reconciling the thread parent handles lost replies.
     async fn publish_match(&self, guild: i64, id: i64) -> Result<u64, String> {
         let repo = DeadlockRepository::new(&self.path);
-        let game = blocking(move || {
+        let game = blocking("Deadlock", move || {
             repo.match_by_id(guild, id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Deadlock match not found".into())
+                .ok_or_else(|| "Deadlock match not found".to_owned())
         })
         .await?;
         let channel = match game.publication_channel_id {
@@ -1474,9 +1431,8 @@ impl DeadlockHandler {
             };
             let repo = DeadlockRepository::new(&self.path);
             let message = positive_id(receipt.message_id)?;
-            blocking(move || {
+            blocking("Deadlock", move || {
                 repo.set_publication(guild, id, channel as i64, message)
-                    .map_err(|e| e.to_string())
             })
             .await?;
             receipt.message_id
@@ -1534,9 +1490,8 @@ impl DeadlockHandler {
             let repo = DeadlockRepository::new(&self.path);
             let thread_id = positive_id(thread)?;
             let message = positive_id(receipt.message_id)?;
-            blocking(move || {
+            blocking("Deadlock", move || {
                 repo.set_thread(guild, id, thread_id, message)
-                    .map_err(|e| e.to_string())
             })
             .await?;
         }
@@ -1705,16 +1660,17 @@ impl BackgroundWorker for DeadlockRecovery {
         while !context.shutdown_requested() {
             let mut retained = BTreeSet::new();
             let bets = DeadlockBettingRepository::new(&self.handler.path);
-            let results =
-                blocking(move || bets.recover(unix_now()).map_err(|e| e.to_string())).await?;
+            let results = blocking("Deadlock", move || bets.recover(unix_now())).await?;
             for (guild, game, result) in results {
                 if let Err(error) = result {
                     tracing::warn!(guild,game,%error,"Deadlock settlement recovery pending");
                 }
             }
             let path = self.handler.path.clone();
-            let blood =
-                blocking(move || crate::deadlock_economy_hooks::recover_blood_pacts(&path)).await?;
+            let blood = blocking("Deadlock", move || {
+                crate::deadlock_economy_hooks::recover_blood_pacts(&path)
+            })
+            .await?;
             for (key, result) in blood {
                 if let Err(error) = result {
                     tracing::warn!(%key,%error,"Deadlock profit deduction recovery pending");
@@ -1725,11 +1681,8 @@ impl BackgroundWorker for DeadlockRecovery {
                     tracing::warn!(guild,%error,"Deadlock lobby publication will retry");
                 }
                 let repo = DeadlockRepository::new(&self.handler.path);
-                let games = blocking(move || {
-                    repo.publication_candidates(guild)
-                        .map_err(|e| e.to_string())
-                })
-                .await?;
+                let games =
+                    blocking("Deadlock", move || repo.publication_candidates(guild)).await?;
                 for game in games {
                     let id = game.match_id;
                     retained.insert((guild, id));

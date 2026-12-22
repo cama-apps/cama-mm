@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking_named;
 use async_trait::async_trait;
 use cama_app::mana_service::{
     BankruptcyState, BoardRow, DegenScore, GuardianProtection, ManaDataSource, ManaDetails,
@@ -318,7 +319,7 @@ impl ManaInteractionHandler {
         let path = self.database_path.clone();
         let data_path = path.clone();
         let today_for_read = today.clone();
-        let details = spawn_sqlite("mana current read", move || {
+        let details = blocking_named("mana current read", move || {
             let repository = ManaRepository::new(path);
             let mut service = live_service(repository, &data_path, now);
             service.get_current_mana(target_id, guild_id, &today_for_read)
@@ -353,7 +354,7 @@ impl ManaInteractionHandler {
 
     async fn read_board_rows(&self, guild_id: i64) -> Result<Vec<BoardRow>, String> {
         let path = self.database_path.clone();
-        let rows = spawn_sqlite("mana board read", move || {
+        let rows = blocking_named("mana board read", move || {
             ManaRepository::new(path)
                 .get_all_mana(Some(guild_id))
                 .map_err(|error| error.to_string())
@@ -486,11 +487,10 @@ impl ManaInteractionHandler {
             return Ok(true);
         }
         let path = self.database_path.clone();
-        spawn_sqlite("mana gamba-channel penalty", move || {
+        blocking_named("mana gamba-channel penalty", move || {
             LoanRepository::new(path)
                 .charge_gamba_channel_penalty_atomic(user_id, Some(guild_id))
                 .map(|_| ())
-                .map_err(|error| error.to_string())
         })
         .await?;
         respond_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
@@ -519,10 +519,8 @@ impl ManaInteractionHandler {
     async fn next_wheel_spin_at(&self, user_id: i64, guild_id: i64) -> Result<i64, String> {
         let now = self.clock.now();
         let path = self.database_path.clone();
-        let last = spawn_sqlite("mana wheel cooldown read", move || {
-            PlayerRepository::new(path)
-                .get_last_wheel_spin(user_id, Some(guild_id))
-                .map_err(|error| error.to_string())
+        let last = blocking_named("mana wheel cooldown read", move || {
+            PlayerRepository::new(path).get_last_wheel_spin(user_id, Some(guild_id))
         })
         .await?;
         Ok(match last {
@@ -876,18 +874,6 @@ async fn followup(
         .followup(response)
         .await
         .map_err(|error| error.to_string())
-}
-
-async fn spawn_sqlite<T, E, F>(label: &'static str, operation: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce() -> Result<T, E> + Send + 'static,
-{
-    crate::ids::blocking(label, move || {
-        operation().map_err(|error| format!("{label} failed: {error}"))
-    })
-    .await
 }
 
 #[cfg(all(test, feature = "runtime-test-core"))]

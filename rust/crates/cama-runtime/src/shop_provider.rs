@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::blocking_named;
 use async_trait::async_trait;
 use cama_app::ai_services::{
     AIService, FlavorEvent, FlavorTextService, GuildAiConfigPort, Value as AiValue,
@@ -841,7 +842,7 @@ impl ShopInteractionHandler {
         let now = unix_now();
         let user_id = context.user_id;
         let guild_id = context.guild_id;
-        let result = run_blocking("paid ping", move || {
+        let result = blocking_named("paid ping", move || {
             repository.purchase_paid_ping(kind, user_id, guild_id, cost, now, cooldown)
         })
         .await?;
@@ -901,7 +902,7 @@ impl ShopInteractionHandler {
         let repository = self.soft_avoids.clone();
         let guild_id = context.guild_id;
         let user_id = context.user_id;
-        let avoids = run_blocking("soft avoid list", move || {
+        let avoids = blocking_named("soft avoid list", move || {
             repository.get_user_avoids(Some(guild_id), user_id)
         })
         .await?;
@@ -952,7 +953,7 @@ impl ShopInteractionHandler {
         let repository = self.package_deals.clone();
         let guild_id = context.guild_id;
         let user_id = context.user_id;
-        let deals = run_blocking("package deal list", move || {
+        let deals = blocking_named("package deal list", move || {
             repository.get_user_deals(Some(guild_id), user_id)
         })
         .await?;
@@ -1018,7 +1019,7 @@ impl ShopInteractionHandler {
         let buyer_id = context.user_id;
         let partner_id = target.id;
         let now = unix_now();
-        let result = match run_blocking("package deal cancellation", move || {
+        let result = match blocking_named("package deal cancellation", move || {
             repository.cancel_deal(Some(guild_id), buyer_id, partner_id, now)
         })
         .await
@@ -1100,7 +1101,7 @@ impl ShopInteractionHandler {
         let repository = self.manashop.clone();
         let user_id = context.user_id;
         let guild_id = context.guild_id;
-        run_blocking("manashop pending recovery", move || {
+        blocking_named("manashop pending recovery", move || {
             repository.recover_stale_pending_purchases_for_player(user_id, guild_id, now)
         })
         .await?;
@@ -1115,7 +1116,7 @@ impl ShopInteractionHandler {
         let target = user_option(&context, "target")?;
         let today = mana_day_label_at(now);
         let mana = self.mana.clone();
-        let current = run_blocking("manashop mana lookup", move || {
+        let current = blocking_named("manashop mana lookup", move || {
             mana.get_mana(user_id, Some(guild_id))
         })
         .await?;
@@ -1183,7 +1184,7 @@ impl ShopInteractionHandler {
         let repository = self.manashop.clone();
         let request_id = purchase_id.clone();
         let used_date = today.clone();
-        let purchase = run_blocking("manashop purchase", move || {
+        let purchase = blocking_named("manashop purchase", move || {
             repository.try_purchase_item_atomic(PurchaseRequest {
                 purchase_id: &request_id,
                 discord_id: user_id,
@@ -1224,7 +1225,7 @@ impl ShopInteractionHandler {
 
         let ult_refund = if spec.tier == ManaTier::Ultimate {
             let repository = self.repository.clone();
-            let has_conduit = run_blocking("mana conduit lookup", move || {
+            let has_conduit = blocking_named("mana conduit lookup", move || {
                 repository.has_equipped_relic(user_id, guild_id, "mana_conduit")
             })
             .await
@@ -1281,7 +1282,7 @@ impl ShopInteractionHandler {
     async fn refund_mana_purchase(&self, purchase_id: &str, now: i64) {
         let repository = self.manashop.clone();
         let purchase_id = purchase_id.to_owned();
-        if let Err(error) = run_blocking("manashop refund", move || {
+        if let Err(error) = blocking_named("manashop refund", move || {
             repository.refund_item_purchase_atomic(&purchase_id, now)
         })
         .await
@@ -1423,7 +1424,7 @@ impl ShopInteractionHandler {
                 }
                 let repository = self.repository.clone();
                 let target_id = target.id;
-                let info = run_blocking("Insight tunnel lookup", move || {
+                let info = blocking_named("Insight tunnel lookup", move || {
                     repository.dig_tunnel_info(target_id, guild_id)
                 })
                 .await
@@ -1545,7 +1546,7 @@ impl ShopInteractionHandler {
             }
             "mana_shield" | "regrowth" => {
                 let repository = self.repository.clone();
-                let losses = run_blocking("manashop recent-loss lookup", move || {
+                let losses = blocking_named("manashop recent-loss lookup", move || {
                     repository.recent_loss_aggregates(
                         user_id,
                         guild_id,
@@ -1747,7 +1748,7 @@ impl ShopInteractionHandler {
         guild_id: i64,
     ) -> Result<Vec<ShopPlayer>, String> {
         let repository = self.repository.clone();
-        let players = run_blocking("manashop leaderboard", move || repository.players(guild_id))
+        let players = blocking_named("manashop leaderboard", move || repository.players(guild_id))
             .await
             .map_err(|error| error.to_string())?;
         Ok(players
@@ -1769,7 +1770,7 @@ impl ShopInteractionHandler {
     ) -> Result<T, String> {
         let repository = self.manashop.clone();
         let purchase_id = purchase_id.to_owned();
-        run_blocking("manashop effect settlement", move || {
+        blocking_named("manashop effect settlement", move || {
             repository.settle_item_purchase_atomic(&purchase_id, now, rebate, effect)
         })
         .await
@@ -1779,7 +1780,7 @@ impl ShopInteractionHandler {
     async fn adjust_generated_mana_reward(&self, guild_id: i64, base: i64, now: i64) -> i64 {
         let scaled = scale_minigame_jc_delta(base as f64, self.config.minigame_scale);
         let service = self.economy_events.clone();
-        run_blocking("daily economy-event reward adjustment", move || {
+        blocking_named("daily economy-event reward adjustment", move || {
             service.adjust_reward_at(guild_id, scaled, now)
         })
         .await
@@ -1793,7 +1794,7 @@ impl ShopInteractionHandler {
     ) -> Result<FlexStats, InteractionHandlerError> {
         let player = self.load_player(discord_id, guild_id).await?;
         let gambling = self.gambling.clone();
-        let (stats, bankruptcies) = run_blocking("shop flex-stat lookup", move || {
+        let (stats, bankruptcies) = blocking_named("shop flex-stat lookup", move || {
             let service = GamblingStatsService::new(gambling.clone());
             let stats = service
                 .get_player_stats(discord_id, Some(guild_id))
@@ -1985,7 +1986,7 @@ impl ShopInteractionHandler {
         let reason = product.reason();
         let user_id = context.user_id;
         let guild_id = context.guild_id;
-        let spent = run_blocking("shop purchase", move || {
+        let spent = blocking_named("shop purchase", move || {
             repository.try_spend(user_id, guild_id, cost, source, reason)
         })
         .await?;
@@ -2164,7 +2165,7 @@ impl ShopInteractionHandler {
             bypass_cooldown: is_admin(&context, &self.config),
         };
         let repository = self.repository.clone();
-        let settlement = run_blocking("double-or-nothing settlement", move || {
+        let settlement = blocking_named("double-or-nothing settlement", move || {
             repository.settle_double_or_nothing(request)
         })
         .await?;
@@ -2347,7 +2348,7 @@ impl ShopInteractionHandler {
         let user_id = context.user_id;
         let target_id = target.id;
         let guild_id = context.guild_id;
-        let active = run_blocking("soft avoid preflight", move || {
+        let active = blocking_named("soft avoid preflight", move || {
             soft_avoids.get_user_avoids(Some(guild_id), user_id)
         })
         .await?;
@@ -2365,7 +2366,7 @@ impl ShopInteractionHandler {
             .await;
         }
         let pairings = self.pairings.clone();
-        let pairing = run_blocking("soft avoid pairing lookup", move || {
+        let pairing = blocking_named("soft avoid pairing lookup", move || {
             pairings.get_pairings_for_players(&[user_id, target_id], Some(guild_id))
         })
         .await?;
@@ -2378,7 +2379,7 @@ impl ShopInteractionHandler {
             self.config.soft_avoid_cost,
         );
         let repository = self.soft_avoids.clone();
-        let result = run_blocking("soft avoid purchase", move || {
+        let result = blocking_named("soft avoid purchase", move || {
             repository.purchase_avoid(Some(guild_id), user_id, target_id, cost, SOFT_AVOID_GAMES)
         })
         .await;
@@ -2469,7 +2470,7 @@ impl ShopInteractionHandler {
         let guild_id = context.guild_id;
         let user_id = context.user_id;
         let target_id = target.id;
-        let result = run_blocking("package deal purchase", move || {
+        let result = blocking_named("package deal purchase", move || {
             repository.purchase_deal(
                 Some(guild_id),
                 user_id,
@@ -2555,7 +2556,7 @@ impl ShopInteractionHandler {
         let today = mana_day_label_at(now);
         let base_cost = self.config.recalibrate_cost;
         let recalibration = self.recalibration.clone();
-        let outcome = run_blocking("rating recalibration purchase", move || {
+        let outcome = blocking_named("rating recalibration purchase", move || {
             recalibration.purchase(user_id, guild_id, now, base_cost, &today)
         })
         .await?;
@@ -2621,10 +2622,11 @@ impl ShopInteractionHandler {
         guild_id: i64,
     ) -> Result<Option<ShopPlayer>, InteractionHandlerError> {
         let repository = self.repository.clone();
-        run_blocking("shop player lookup", move || {
+        blocking_named("shop player lookup", move || {
             repository.player(user_id, guild_id)
         })
         .await
+        .map_err(InteractionHandlerError::from)
     }
 
     async fn shop_flavor(
@@ -2893,19 +2895,6 @@ async fn followup_ephemeral(
         )
         .await
         .map_err(|error| error.to_string().into())
-}
-
-async fn run_blocking<T, E, F>(label: &'static str, work: F) -> Result<T, InteractionHandlerError>
-where
-    T: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce() -> Result<T, E> + Send + 'static,
-{
-    crate::ids::blocking(label, move || {
-        work().map_err(|error| format!("{label} failed: {error}"))
-    })
-    .await
-    .map_err(InteractionHandlerError::from)
 }
 
 fn check_rate_limit(

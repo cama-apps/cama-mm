@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::economy_event_embed::{
     EconomyEvent as DisplayEconomyEvent, build_public_economy_event_embed,
@@ -168,14 +169,13 @@ impl EconomyEventsWorker {
         now: i64,
     ) -> Result<Option<(EconomyEvent, f64)>, String> {
         let service = Arc::clone(&self.service);
-        tokio::task::spawn_blocking(move || {
+        offload("economy-event", move || {
             service
                 .ensure_daily_event_with_target_at(guild_id, now)
                 .map(|(event, _, rate)| event.map(|event| (event, rate)))
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("economy-event SQLite task failed: {error}"))?
+        .await?
     }
 
     async fn stamp_delivery(
@@ -186,7 +186,7 @@ impl EconomyEventsWorker {
         now: i64,
     ) -> Result<(), String> {
         let service = Arc::clone(&self.service);
-        tokio::task::spawn_blocking(move || {
+        offload("economy-event stamp", move || {
             let result = if slot == "initial" {
                 service.mark_event_announced_at(guild_id, event_id, now)
             } else {
@@ -194,8 +194,7 @@ impl EconomyEventsWorker {
             };
             result.map(|_| ()).map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("economy-event stamp SQLite task failed: {error}"))?
+        .await?
     }
 
     fn sleep_duration(&self, now: i64) -> Result<Duration, String> {

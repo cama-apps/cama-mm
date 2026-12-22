@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
 use cama_app::player_trivia_service::{PlayerLabels, PlayerTriviaService};
@@ -31,7 +32,7 @@ use tracing::{debug, warn};
 use crate::ApplicationConfig;
 use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResolver};
 use crate::economy_events_worker::EconomyEventsWorkerConfig;
-use crate::ids::{blocking, signed_id};
+use crate::ids::signed_id;
 use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
     CommandSpec, ComponentRoute, InteractionActionRow, InteractionButton, InteractionEmbed,
@@ -252,10 +253,7 @@ impl PlayerTriviaRuntimeState {
         + 'static,
     ) -> Result<T, String> {
         let repository = self.repository.clone();
-        blocking("player-trivia storage", move || {
-            call(&repository).map_err(|error| error.to_string())
-        })
-        .await
+        blocking("player-trivia storage", move || call(&repository)).await
     }
 
     async fn render_player_name(&self, user_id: i64, guild_id: i64) -> String {
@@ -386,9 +384,7 @@ impl PlayerTriviaRuntimeState {
         let service = Arc::clone(&self.service);
         let roster_members = member_ids.clone();
         let roster = blocking("player-trivia roster", move || {
-            service
-                .eligible_player_ids(guild_id, roster_members.as_ref())
-                .map_err(|error| error.to_string())
+            service.eligible_player_ids(guild_id, roster_members.as_ref())
         })
         .await;
         // Questions store their player names, so resolve them live (fetching
@@ -419,17 +415,15 @@ impl PlayerTriviaRuntimeState {
         let include_spicy = self.config.include_spicy;
         let recent_days = self.config.recent_days;
         let questions = match blocking("player-trivia generation", move || {
-            service
-                .generate_questions(
-                    user_id,
-                    guild_id,
-                    member_ids.as_ref(),
-                    &names,
-                    count,
-                    include_spicy,
-                    recent_days,
-                )
-                .map_err(|error| error.to_string())
+            service.generate_questions(
+                user_id,
+                guild_id,
+                member_ids.as_ref(),
+                &names,
+                count,
+                include_spicy,
+                recent_days,
+            )
         })
         .await
         {
@@ -616,17 +610,17 @@ impl PlayerTriviaRuntimeState {
         .max(0);
         // adjust_reward_at reads SQLite, so it belongs on a blocking thread.
         let events = Arc::clone(&self.economy_events);
-        let reward =
-            tokio::task::spawn_blocking(move || events.adjust_reward_at(guild_id, scaled, now))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_or_else(
-                    |error| {
-                        warn!(guild_id, %error, "failed to apply daily player-trivia reward event");
-                        scaled
-                    },
-                    |reward| reward.max(0),
-                );
+        let reward = offload("component", move || {
+            events.adjust_reward_at(guild_id, scaled, now)
+        })
+        .await?
+        .map_or_else(
+            |error| {
+                warn!(guild_id, %error, "failed to apply daily player-trivia reward event");
+                scaled
+            },
+            |reward| reward.max(0),
+        );
         let repository = self.repository.clone();
         let profit_deductions = self.profit_deductions.clone();
         // Both taxable rosters are SQLite reads, so they resolve in here too.
@@ -763,14 +757,12 @@ impl PlayerTriviaRuntimeState {
             return Ok(true);
         }
         let penalties = self.penalties.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking("player-trivia gamba penalty", move || {
             penalties
                 .charge_gamba_channel_penalty_atomic(user_id, Some(guild_id))
                 .map(|_| ())
-                .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("player-trivia gamba penalty task failed: {error}"))??;
+        .await?;
         respond_ephemeral(responder, WRONG_CHANNEL_MESSAGE).await?;
         Ok(false)
     }

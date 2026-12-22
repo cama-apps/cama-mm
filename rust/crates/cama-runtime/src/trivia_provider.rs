@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::dotabase_sqlite::{DotabaseSqliteSource, PRODUCTION_DOTABASE_PATH};
 use cama_app::economy_event_sqlite::SqliteEconomyEventService;
@@ -472,14 +473,12 @@ impl TriviaRuntimeState {
         }
 
         let trivia = self.trivia.clone();
-        let registered = tokio::task::spawn_blocking(move || {
+        let registered = blocking("trivia registration lookup", move || {
             trivia
                 .get_balance(user_id, Some(guild_id))
                 .map(|balance| balance.is_some())
-                .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("trivia registration lookup task failed: {error}"))??;
+        .await?;
         if !registered {
             return followup_ephemeral(
                 &responder,
@@ -493,22 +492,16 @@ impl TriviaRuntimeState {
         if !is_admin {
             let trivia = self.trivia.clone();
             let cooldown = self.config.cooldown_seconds;
-            let claimed = tokio::task::spawn_blocking(move || {
-                trivia
-                    .try_claim_trivia_session(user_id, Some(guild_id), now, cooldown)
-                    .map_err(|error| error.to_string())
+            let claimed = blocking("trivia cooldown claim", move || {
+                trivia.try_claim_trivia_session(user_id, Some(guild_id), now, cooldown)
             })
-            .await
-            .map_err(|error| format!("trivia cooldown claim task failed: {error}"))??;
+            .await?;
             if !claimed {
                 let trivia = self.trivia.clone();
-                let last = tokio::task::spawn_blocking(move || {
-                    trivia
-                        .get_last_trivia_session(user_id, Some(guild_id))
-                        .map_err(|error| error.to_string())
+                let last = blocking("trivia cooldown read", move || {
+                    trivia.get_last_trivia_session(user_id, Some(guild_id))
                 })
-                .await
-                .map_err(|error| format!("trivia cooldown read task failed: {error}"))??;
+                .await?;
                 let message = last.map_or_else(
                     || "Trivia is on cooldown.".to_owned(),
                     |last| {
@@ -662,13 +655,10 @@ impl TriviaRuntimeState {
             .await
             .map_err(|error| error.to_string())?;
         let trivia = self.trivia.clone();
-        let reset = tokio::task::spawn_blocking(move || {
-            trivia
-                .reset_trivia_cooldown(target_id, Some(guild_id))
-                .map_err(|error| error.to_string())
+        let reset = blocking("trivia cooldown reset", move || {
+            trivia.reset_trivia_cooldown(target_id, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("trivia cooldown reset task failed: {error}"))??;
+        .await?;
         let target_name = self.render_player_name(target_id, guild_id).await;
         let message = if reset {
             format!("Trivia cooldown reset for **{target_name}**.")
@@ -755,7 +745,7 @@ impl TriviaRuntimeState {
         let occurred_at = unix_now();
         // Pet credit is a side benefit of answering; losing it must not cost
         // the player their run.
-        if let Err(error) = tokio::task::spawn_blocking(move || {
+        if let Err(error) = blocking("trivia pet-activity", move || {
             pets.record_activity(
                 parsed.user_id,
                 Some(guild_id),
@@ -763,11 +753,8 @@ impl TriviaRuntimeState {
                 &source_key,
                 occurred_at,
             )
-            .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| format!("trivia pet-activity task failed: {error}"))
-        .and_then(|result| result)
         {
             warn!(
                 user_id = parsed.user_id,
@@ -793,11 +780,10 @@ impl TriviaRuntimeState {
         let question_number = snapshot.current.number;
         let category = snapshot.current.question.category;
         let prior_streak = snapshot.streak;
-        let award = tokio::task::spawn_blocking(move || {
+        let award = offload("trivia reward", move || {
             state.calculate_and_credit_award(user_id, guild_id, prior_streak + 1, question_number)
         })
-        .await
-        .map_err(|error| format!("trivia reward task failed: {error}"))?;
+        .await?;
         snapshot.streak += 1;
         snapshot.total_jc += award;
         snapshot.recent_categories.push(category);
@@ -984,7 +970,7 @@ impl TriviaRuntimeState {
         recent_categories: Vec<&'static str>,
     ) -> Result<Option<PreparedRuntimeQuestion>, String> {
         let state = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        offload("trivia question preparation", move || {
             let question = {
                 let mut random = state
                     .random
@@ -1012,8 +998,7 @@ impl TriviaRuntimeState {
                 PreparedRuntimeQuestion { question, image }
             }))
         })
-        .await
-        .map_err(|error| format!("trivia question preparation task failed: {error}"))?
+        .await?
     }
 
     fn arm_timeout(

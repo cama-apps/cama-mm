@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::balance_history_service::BalanceHistoryService;
 use cama_app::drawing::{
@@ -266,10 +267,10 @@ impl ProfileHandler {
             })
             .unwrap_or_default();
         let sources = self.sources.clone();
-        let registered_name =
-            tokio::task::spawn_blocking(move || sources.registered_name(target_id, guild_id))
-                .await
-                .map_err(|error| format!("profile player lookup task failed: {error}"))??;
+        let registered_name = offload("profile player lookup", move || {
+            sources.registered_name(target_id, guild_id)
+        })
+        .await??;
         if registered_name.is_none() {
             let target_name = names.resolve(target_id);
             return responder
@@ -288,11 +289,10 @@ impl ProfileHandler {
         let target_name = names.resolve(target_id);
         let sources = self.sources.clone();
         let build_name = target_name.clone();
-        let page = tokio::task::spawn_blocking(move || {
+        let page = offload("profile overview", move || {
             sources.build_page(ProfileTab::Overview, target_id, guild_id, &build_name)
         })
-        .await
-        .map_err(|error| format!("profile overview task failed: {error}"))??;
+        .await??;
 
         let state = Arc::new(tokio::sync::Mutex::new(ProfileViewState {
             target_id,
@@ -378,11 +378,10 @@ impl ProfileHandler {
             let target_id = state.target_id;
             let guild_id = state.guild_id;
             let target_name = state.target_name.clone();
-            let page = tokio::task::spawn_blocking(move || {
+            let page = offload(&format!("profile {tab:?}"), move || {
                 sources.build_page(tab, target_id, guild_id, &target_name)
             })
-            .await
-            .map_err(|error| format!("profile {tab:?} task failed: {error}"))??;
+            .await??;
             if tab.expensive() {
                 state.cache.insert(tab, page.clone());
             }

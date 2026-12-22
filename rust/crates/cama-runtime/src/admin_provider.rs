@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::admin_low_priority::{REASON_DISPLAY_LIMIT, assignment_direct_message};
 use cama_app::moderation::{
@@ -517,10 +518,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let players = self.players.clone();
-        let exists = tokio::task::spawn_blocking(move || players.exists(target_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("low-priority player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let exists = blocking("low-priority player", move || {
+            players.exists(target_id, Some(guild_id))
+        })
+        .await?;
         if !exists {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
@@ -528,7 +529,7 @@ impl AdminHandler {
         let low_priority = self.low_priority.clone();
         let actor_id = signed_id(context.actor_id, "actor")?;
         let now = unix_now();
-        let state = tokio::task::spawn_blocking(move || {
+        let state = blocking("low-priority write", move || {
             let mut input = SetLowPriorityInput::new(target_id, Some(guild_id), actor_id, reason);
             input.wins_required = PythonIntegerInput::Integer(wins);
             // The option description this admin just read says the placed player
@@ -539,10 +540,8 @@ impl AdminHandler {
             low_priority
                 .set_low_priority_with_audit(&input, now)
                 .map(|assignment| assignment.state)
-                .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("low-priority write task failed: {error}"))??;
+        .await?;
         // The join and match reservation checks enforce the restriction even
         // if a lobby refresh fails or a match is already starting.
         if let Err(error) = self
@@ -608,7 +607,7 @@ impl AdminHandler {
         let actor_id = signed_id(context.actor_id, "actor")?;
         let low_priority = self.low_priority.clone();
         let now = unix_now();
-        let removed = tokio::task::spawn_blocking(move || {
+        let removed = blocking("low-priority clear", move || {
             // The clear audits the row's own win requirement, so policy runs
             // against that row before the transaction opens; the table's CHECK
             // constraints keep the value the transaction re-reads in band.
@@ -635,8 +634,7 @@ impl AdminHandler {
                 .map(|prior| prior.is_some())
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("low-priority clear task failed: {error}"))??;
+        .await?;
         let content = if removed {
             format!("✅ Cleared matchmaking state for **{}**.", name)
         } else {
@@ -662,11 +660,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let repository = self.low_priority.clone();
-        let state =
-            tokio::task::spawn_blocking(move || repository.get_state(target_id, Some(guild_id)))
-                .await
-                .map_err(|error| format!("low-priority status task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let state = blocking("low-priority status", move || {
+            repository.get_state(target_id, Some(guild_id))
+        })
+        .await?;
         let issuer_ids = state.iter().map(|state| state.set_by).collect::<Vec<_>>();
         let names = self.render_player_names(guild_id, &issuer_ids).await;
         let content = match state.filter(|state| state.active) {
@@ -698,10 +695,10 @@ impl AdminHandler {
         }
         let repository = self.low_priority.clone();
         let guild_id = context.guild_id;
-        let states = tokio::task::spawn_blocking(move || repository.list_active(Some(guild_id)))
-            .await
-            .map_err(|error| format!("low-priority list task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let states = blocking("low-priority list", move || {
+            repository.list_active(Some(guild_id))
+        })
+        .await?;
         let player_ids = states
             .iter()
             .flat_map(|state| [state.discord_id, state.set_by])
@@ -887,9 +884,7 @@ impl AdminHandler {
         let discord = self.ports.discord_control.health().await;
         let opendota_quota = self.opendota.quota_snapshot().await;
         let monitoring = self.monitoring.clone();
-        let mut snapshot = tokio::task::spawn_blocking(move || monitoring.snapshot(discord))
-            .await
-            .map_err(|error| format!("health snapshot task failed: {error}"))?;
+        let mut snapshot = offload("health snapshot", move || monitoring.snapshot(discord)).await?;
         attach_opendota_quota(&mut snapshot, opendota_quota);
         if can_respond {
             respond_ephemeral(&responder, format_health_snapshot(&snapshot)).await
@@ -939,11 +934,10 @@ impl AdminHandler {
         };
         let rating_system = self.config.registration_rating;
         let openskill = self.config.registration_openskill.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("registration", move || {
             register_player(&mut repository, &mut api, input, &rating_system, &openskill)
         })
-        .await
-        .map_err(|task_error| format!("registration task failed: {task_error}"))?;
+        .await?;
         match result {
             Ok(result) => {
                 respond_ephemeral(
@@ -1088,20 +1082,19 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let players = self.players.clone();
-        let exists = tokio::task::spawn_blocking(move || players.exists(target_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("reset-user lookup task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let exists = blocking("reset-user lookup", move || {
+            players.exists(target_id, Some(guild_id))
+        })
+        .await?;
         if !exists {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
         }
         let players = self.players.clone();
-        let deleted =
-            tokio::task::spawn_blocking(move || players.delete(target_id, Some(guild_id)))
-                .await
-                .map_err(|error| format!("reset-user delete task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let deleted = blocking("reset-user delete", move || {
+            players.delete(target_id, Some(guild_id))
+        })
+        .await?;
         if !deleted {
             return respond_ephemeral(
                 &responder,
@@ -1156,7 +1149,7 @@ impl AdminHandler {
         let guild_id = context.guild_id;
         if nonprofit {
             let loans = self.loans.clone();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = offload("reserve adjustment", move || {
                 let old = loans.get_nonprofit_fund(Some(guild_id))?;
                 let new = if amount >= 0 {
                     loans.add_to_nonprofit_fund(Some(guild_id), amount, None)?
@@ -1171,8 +1164,7 @@ impl AdminHandler {
                 };
                 Ok::<_, LoanRepositoryError>((old, new))
             })
-            .await
-            .map_err(|error| format!("reserve adjustment task failed: {error}"))?;
+            .await?;
             return match result {
                 Ok((old, new)) if amount >= 0 => {
                     respond_ephemeral(
@@ -1213,11 +1205,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let actor_id = signed_id(context.actor_id, "actor")?;
         let admin = self.admin.clone();
-        let balances = tokio::task::spawn_blocking(move || {
+        let balances = offload("player balance", move || {
             admin.adjust_player_balance(target_id, guild_id, amount, actor_id)
         })
-        .await
-        .map_err(|error| format!("player balance task failed: {error}"))?;
+        .await?;
         let (old, new) = match balances {
             Ok(balances) => balances,
             Err(cama_db::admin::AdminRepositoryError::PlayerNotFound) => {
@@ -1258,21 +1249,19 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let loans = self.loans.clone();
-        let registered = tokio::task::spawn_blocking(move || {
+        let registered = blocking("loan player", move || {
             loans.get_player_balance(target_id, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("loan player task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if registered.is_none() {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
         }
         let loans = self.loans.clone();
-        tokio::task::spawn_blocking(move || loans.reset_cooldown(target_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("loan cooldown task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        blocking("loan cooldown", move || {
+            loans.reset_cooldown(target_id, Some(guild_id))
+        })
+        .await?;
         respond_ephemeral(
             &responder,
             format!(
@@ -1296,21 +1285,19 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let players = self.players.clone();
-        let exists = tokio::task::spawn_blocking(move || players.exists(target_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("bankruptcy player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let exists = blocking("bankruptcy player", move || {
+            players.exists(target_id, Some(guild_id))
+        })
+        .await?;
         if !exists {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
         }
         let bankruptcy = self.bankruptcy.clone();
-        let reset = tokio::task::spawn_blocking(move || {
+        let reset = blocking("bankruptcy reset", move || {
             bankruptcy.reset_cooldown_only(target_id, Some(guild_id), 0, 0)
         })
-        .await
-        .map_err(|error| format!("bankruptcy reset task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if !reset {
             return respond_ephemeral(
                 &responder,
@@ -1374,11 +1361,10 @@ impl AdminHandler {
             let admin = self.admin.clone();
             let guild_id = context.guild_id;
             let query = query.to_owned();
-            let matches =
-                tokio::task::spawn_blocking(move || admin.lookup_accounts(guild_id, &query))
-                    .await
-                    .map_err(|error| format!("account lookup task failed: {error}"))?
-                    .map_err(|error| error.to_string())?;
+            let matches = blocking("account lookup", move || {
+                admin.lookup_accounts(guild_id, &query)
+            })
+            .await?;
             if matches.is_empty() {
                 return respond_ephemeral(&responder, "No matching registrations in this server. Try a stored name, last-seen display name, exact Discord ID, or Steam32/Steam64 ID.").await;
             }
@@ -1522,7 +1508,7 @@ impl AdminHandler {
         };
         let reminders = self.ports.reminders.clone();
         let delivery_guard = reminders.pause_delivery_for_transfer().await;
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("account transfer", move || {
             // The worker owns the guard even if the interaction is cancelled.
             let _delivery_guard = delivery_guard;
             let _trivia_guard = trivia_guard;
@@ -1531,9 +1517,7 @@ impl AdminHandler {
                 error!(%error, old, new, "account transferred but reminder timers could not be rearmed");
             }
             Ok(())
-        })
-        .await
-        .map_err(|error| format!("account transfer task failed: {error}"))?;
+        }).await?;
         match result {
             Ok(()) => {
                 tracing::info!(
@@ -1586,14 +1570,13 @@ impl AdminHandler {
         }
         let target_id = signed_id(user.id, "user")?;
         let steam = self.steam.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = offload("Steam link", move || {
             let current = steam.get_steam_ids(target_id)?;
             let primary = set_primary || current.is_empty();
             steam.add_steam_id(target_id, steam_id, primary, unix_now())?;
             Ok::<_, cama_db::opendota_player::OpenDotaPlayerRepositoryError>(primary)
         })
-        .await
-        .map_err(|error| format!("Steam link task failed: {error}"))?;
+        .await?;
         match result {
             Ok(primary) => {
                 let note = if primary { " (set as primary)" } else { "" };
@@ -1627,7 +1610,7 @@ impl AdminHandler {
         }
         let target_id = signed_id(user.id, "user")?;
         let steam = self.steam.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = blocking("Steam unlink", move || {
             let current = steam.get_steam_ids(target_id)?;
             if !current.contains(&steam_id) {
                 return Ok((false, current));
@@ -1636,9 +1619,7 @@ impl AdminHandler {
             let remaining = steam.get_steam_ids(target_id)?;
             Ok::<_, cama_db::opendota_player::OpenDotaPlayerRepositoryError>((removed, remaining))
         })
-        .await
-        .map_err(|error| format!("Steam unlink task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let (removed, remaining) = result;
         if !removed {
             return respond_ephemeral(
@@ -1678,10 +1659,7 @@ impl AdminHandler {
         }
         let target_id = signed_id(user.id, "user")?;
         let steam = self.steam.clone();
-        let current = tokio::task::spawn_blocking(move || steam.get_steam_ids(target_id))
-            .await
-            .map_err(|error| format!("Steam list task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let current = blocking("Steam list", move || steam.get_steam_ids(target_id)).await?;
         if !current.contains(&steam_id) {
             let linked = if current.is_empty() {
                 "none".to_owned()
@@ -1702,11 +1680,10 @@ impl AdminHandler {
             .await;
         }
         let steam = self.steam.clone();
-        let set =
-            tokio::task::spawn_blocking(move || steam.set_primary_steam_id(target_id, steam_id))
-                .await
-                .map_err(|error| format!("Steam primary task failed: {error}"))?
-                .map_err(|error| error.to_string())?;
+        let set = blocking("Steam primary", move || {
+            steam.set_primary_steam_id(target_id, steam_id)
+        })
+        .await?;
         if set {
             respond_ephemeral(
                 &responder,
@@ -1728,10 +1705,11 @@ impl AdminHandler {
     ) -> Result<bool, InteractionHandlerError> {
         let target_id = signed_id(user_id, "user")?;
         let players = self.players.clone();
-        tokio::task::spawn_blocking(move || players.exists(target_id, Some(guild_id)))
-            .await
-            .map_err(|error| format!("player lookup task failed: {error}"))?
-            .map_err(|error| error.to_string().into())
+        offload("player lookup", move || {
+            players.exists(target_id, Some(guild_id))
+        })
+        .await?
+        .map_err(|error| error.to_string().into())
     }
 }
 
@@ -1760,10 +1738,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let repository = self.admin.clone();
         let guild_id = context.guild_id;
-        let snapshot = tokio::task::spawn_blocking(move || repository.player(target_id, guild_id))
-            .await
-            .map_err(|error| format!("admin player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let snapshot = blocking("admin player", move || {
+            repository.player(target_id, guild_id)
+        })
+        .await?;
         let Some(snapshot) = snapshot else {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
@@ -1782,7 +1760,7 @@ impl AdminHandler {
         let repository = self.admin.clone();
         let actor_id = signed_id(context.actor_id, "actor")?;
         let fingerprint = self.config.registration_openskill.algorithm_fingerprint();
-        tokio::task::spawn_blocking(move || {
+        blocking("admin rating", move || {
             repository.set_both_display_ratings(SetBothDisplayRatingsRequest {
                 discord_id: target_id,
                 guild_id,
@@ -1794,9 +1772,7 @@ impl AdminHandler {
                 openskill_algorithm_fingerprint: &fingerprint,
             })
         })
-        .await
-        .map_err(|error| format!("admin rating task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         respond_ephemeral(
             &responder,
             format!(
@@ -1828,10 +1804,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let repository = self.admin.clone();
-        let snapshot = tokio::task::spawn_blocking(move || repository.player(target_id, guild_id))
-            .await
-            .map_err(|error| format!("admin player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let snapshot = blocking("admin player", move || {
+            repository.player(target_id, guild_id)
+        })
+        .await?;
         let Some(snapshot) = snapshot else {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
@@ -1847,12 +1823,10 @@ impl AdminHandler {
             return Err("rated player has no Glicko volatility".into());
         };
         let repository = self.admin.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking("admin RD", move || {
             repository.set_glicko_uncertainty(target_id, guild_id, rating, rd, volatility)
         })
-        .await
-        .map_err(|error| format!("admin RD task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         respond_ephemeral(
             &responder,
             format!(
@@ -1887,10 +1861,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let repository = self.admin.clone();
-        let snapshot = tokio::task::spawn_blocking(move || repository.player(target_id, guild_id))
-            .await
-            .map_err(|error| format!("admin player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let snapshot = blocking("admin player", move || {
+            repository.player(target_id, guild_id)
+        })
+        .await?;
         let Some(snapshot) = snapshot else {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
@@ -1907,7 +1881,7 @@ impl AdminHandler {
         let actor_id = signed_id(context.actor_id, "actor")?;
         let repository = self.admin.clone();
         let fingerprint = self.config.registration_openskill.algorithm_fingerprint();
-        tokio::task::spawn_blocking(move || {
+        blocking("initial rating", move || {
             repository.set_both_display_ratings(SetBothDisplayRatingsRequest {
                 discord_id: target_id,
                 guild_id,
@@ -1919,9 +1893,7 @@ impl AdminHandler {
                 openskill_algorithm_fingerprint: &fingerprint,
             })
         })
-        .await
-        .map_err(|error| format!("initial rating task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         respond_ephemeral(
             &responder,
             format!(
@@ -1949,12 +1921,10 @@ impl AdminHandler {
         let actor_id = signed_id(context.actor_id, "actor")?;
         let guild_id = context.guild_id;
         let fingerprint = self.config.registration_openskill.algorithm_fingerprint();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = blocking("RD bump", move || {
             repository.bump_uncertainties(guild_id, amount as f64, actor_id, &fingerprint)
         })
-        .await
-        .map_err(|error| format!("RD bump task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let Some(result) = result else {
             return respond_ephemeral(&responder, "❌ No rated players found.").await;
         };
@@ -1985,12 +1955,10 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let recalibration = self.recalibration.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = blocking("recalibration", move || {
             recalibration.recalibrate(target_id, guild_id, unix_now())
         })
-        .await
-        .map_err(|error| format!("recalibration task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let message = match outcome {
             Ok(success) => {
                 let mut os_line = String::new();
@@ -2041,21 +2009,19 @@ impl AdminHandler {
         let target_id = signed_id(user.id, "user")?;
         let guild_id = context.guild_id;
         let repository = self.admin.clone();
-        let snapshot = tokio::task::spawn_blocking(move || repository.player(target_id, guild_id))
-            .await
-            .map_err(|error| format!("admin player task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let snapshot = blocking("admin player", move || {
+            repository.player(target_id, guild_id)
+        })
+        .await?;
         if snapshot.is_none() {
             return respond_ephemeral(&responder, format!("⚠️ **{}** is not registered.", name))
                 .await;
         }
         let repository = self.admin.clone();
-        let reset = tokio::task::spawn_blocking(move || {
+        let reset = blocking("recalibration cooldown", move || {
             repository.reset_recalibration_cooldown(target_id, guild_id)
         })
-        .await
-        .map_err(|error| format!("recalibration cooldown task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if !reset {
             return respond_ephemeral(
                 &responder,
@@ -2148,7 +2114,7 @@ impl AdminHandler {
         let guild_id = context.guild_id;
         let moderation = self.moderation.clone();
         let reason_for_write = reason.clone();
-        let persisted = tokio::task::spawn_blocking(move || {
+        let persisted = offload("moderation suspend", move || {
             let existing = if replace {
                 moderation
                     .get_active_suspension(target_id, Some(guild_id), None, now)
@@ -2188,8 +2154,7 @@ impl AdminHandler {
                 Err(error) => Err(moderation_error(error)),
             }
         })
-        .await
-        .map_err(|error| format!("moderation suspend task failed: {error}"))??;
+        .await??;
         let (state, replaced) = match persisted {
             SuspendPersistence::Saved { state, replaced } => (state, replaced),
             SuspendPersistence::ActiveExists(state) => {
@@ -2281,7 +2246,7 @@ impl AdminHandler {
         let guild_id = context.guild_id;
         let moderation = self.moderation.clone();
         let reason_for_write = reason.clone();
-        let lifted = tokio::task::spawn_blocking(move || {
+        let lifted = offload("moderation lift", move || {
             moderation
                 .lift_suspension(
                     target_id,
@@ -2292,8 +2257,7 @@ impl AdminHandler {
                 )
                 .map_err(moderation_error)
         })
-        .await
-        .map_err(|error| format!("moderation lift task failed: {error}"))??;
+        .await??;
         if lifted.is_none() {
             return respond_ephemeral(
                 &responder,
@@ -2329,13 +2293,12 @@ impl AdminHandler {
         let target_id = signed_id(player.id, "player")?;
         let guild_id = context.guild_id;
         let moderation = self.moderation.clone();
-        let state = tokio::task::spawn_blocking(move || {
+        let state = offload("moderation status", move || {
             moderation
                 .get_active_suspension(target_id, Some(guild_id), None, unix_now())
                 .map_err(moderation_error)
         })
-        .await
-        .map_err(|error| format!("moderation status task failed: {error}"))??;
+        .await??;
         let issuer_ids = state.iter().map(|state| state.actor_id).collect::<Vec<_>>();
         let names = self.render_player_names(guild_id, &issuer_ids).await;
         let content = state.map_or_else(
@@ -2365,13 +2328,12 @@ impl AdminHandler {
         }
         let guild_id = context.guild_id;
         let moderation = self.moderation.clone();
-        let states = tokio::task::spawn_blocking(move || {
+        let states = offload("moderation list", move || {
             moderation
                 .list_active_suspensions(Some(guild_id), unix_now())
                 .map_err(moderation_error)
         })
-        .await
-        .map_err(|error| format!("moderation list task failed: {error}"))??;
+        .await??;
         let player_ids = states
             .iter()
             .take(10)
@@ -2417,14 +2379,10 @@ impl AdminHandler {
             .transpose()?;
         let guild_id = context.guild_id;
         let moderation = self.moderation.clone();
-        let events = tokio::task::spawn_blocking(move || {
-            moderation
-                .port()
-                .history(Some(guild_id), player_id, 20, 0)
-                .map_err(|error| error.to_string())
+        let events = blocking("moderation history", move || {
+            moderation.port().history(Some(guild_id), player_id, 20, 0)
         })
-        .await
-        .map_err(|error| format!("moderation history task failed: {error}"))??;
+        .await?;
         let player_ids = events
             .iter()
             .flat_map(|event| std::iter::once(event.discord_id).chain(event.actor_id))

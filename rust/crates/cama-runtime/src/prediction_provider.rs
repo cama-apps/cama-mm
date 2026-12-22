@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::drawing::draw_prediction_market_chart;
 use cama_app::neon_bigwin_media::{BigWinFlavor, BigWinSource};
@@ -524,7 +525,7 @@ impl PredictionInteractionHandler {
         let repository = self.penalties.clone();
         let user_id = command.user_id;
         let guild_id = command.guild_id;
-        spawn_sqlite("gamba channel penalty", move || {
+        blocking("gamba channel penalty", move || {
             repository.charge_gamba_channel_penalty_atomic(user_id, guild_id)
         })
         .await?;
@@ -645,7 +646,7 @@ impl PredictionInteractionHandler {
         let repository = self.predictions.clone();
         let config = self.config.clone();
         let question_for_db = question.clone();
-        let prediction_id = spawn_sqlite("create prediction market", move || {
+        let prediction_id = blocking("create prediction market", move || {
             let effects = repository.active_prediction_effects(
                 Some(guild_id),
                 unix_now(),
@@ -748,7 +749,7 @@ impl PredictionInteractionHandler {
             )
             .await?;
         let repository = self.predictions.clone();
-        spawn_sqlite("persist prediction Discord identity", move || {
+        blocking("persist prediction Discord identity", move || {
             repository.update_discord_ids(
                 prediction_id,
                 Some(surface.thread_id),
@@ -771,7 +772,7 @@ impl PredictionInteractionHandler {
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<Option<Market>, String> {
         let repository = self.predictions.clone();
-        let market = spawn_sqlite("load prediction", move || {
+        let market = blocking("load prediction", move || {
             repository.get_prediction(prediction_id)
         })
         .await?;
@@ -799,7 +800,7 @@ impl PredictionInteractionHandler {
     ) -> Result<Option<(MarketSnapshot, Vec<(i64, i64)>)>, String> {
         let repository = self.predictions.clone();
         let recent_limit = self.config.recent_trades_shown;
-        spawn_sqlite("load prediction display", move || {
+        blocking("load prediction display", move || {
             let Some(snapshot) =
                 repository.get_market_snapshot(prediction_id, viewer_id, recent_limit)?
             else {
@@ -947,7 +948,7 @@ impl PredictionInteractionHandler {
             return Ok(None);
         };
         let repository = self.predictions.clone();
-        spawn_sqlite("resolve prediction component", move || {
+        blocking("resolve prediction component", move || {
             repository.get_prediction_by_thread(thread_id)
         })
         .await
@@ -1092,7 +1093,7 @@ impl PredictionInteractionHandler {
         let guild_id = trade.guild_id;
         let trade_id = trade.trade_id;
         let trade_time = trade.trade_time;
-        let result = spawn_sqlite("record prediction pet activity", move || {
+        let result = blocking("record prediction pet activity", move || {
             pets.record_activity(
                 user_id,
                 Some(guild_id),
@@ -1118,7 +1119,7 @@ impl PredictionInteractionHandler {
         let prediction_id = market.prediction_id;
         let user_id = command.user_id;
         let repository = self.predictions.clone();
-        let (position, book) = spawn_sqlite("load prediction position", move || {
+        let (position, book) = blocking("load prediction position", move || {
             Ok::<_, PredictionRepositoryError>((
                 repository.get_position(prediction_id, user_id)?,
                 repository.get_book(prediction_id)?,
@@ -1146,7 +1147,7 @@ impl PredictionInteractionHandler {
 
     async fn refresh_open_market_message(&self, prediction_id: i64) -> Result<(), String> {
         let repository = self.predictions.clone();
-        let market = spawn_sqlite("load prediction Discord identity", move || {
+        let market = blocking("load prediction Discord identity", move || {
             repository.get_prediction(prediction_id)
         })
         .await?
@@ -1171,7 +1172,7 @@ impl PredictionInteractionHandler {
         let show_all = boolean_option(options, "show_all").unwrap_or(false);
         let repository = self.predictions.clone();
         let refresh_seconds = self.config.refresh_seconds;
-        let (mut open, resolved, cancelled) = spawn_sqlite("list prediction markets", move || {
+        let (mut open, resolved, cancelled) = blocking("list prediction markets", move || {
             let open = repository.list_open_markets_with_refresh(
                 Some(guild_id),
                 unix_now(),
@@ -1318,7 +1319,7 @@ impl PredictionInteractionHandler {
         let repository = self.predictions.clone();
         let user_id = command.user_id;
         let guild_id = command.guild_id;
-        let positions = spawn_sqlite("load open prediction positions", move || {
+        let positions = blocking("load open prediction positions", move || {
             repository.get_user_open_position_summaries(user_id, guild_id)
         })
         .await?;
@@ -1375,7 +1376,7 @@ impl PredictionInteractionHandler {
         let guild_id = command.guild_id.expect("explicit guild guard");
         let repository = self.predictions.clone();
         let refresh_seconds = self.config.refresh_seconds;
-        let markets = spawn_sqlite("load prediction refresh status", move || {
+        let markets = blocking("load prediction refresh status", move || {
             repository.list_open_markets_with_refresh(Some(guild_id), unix_now(), refresh_seconds)
         })
         .await?;
@@ -1527,7 +1528,7 @@ impl PredictionInteractionHandler {
         let prediction_id = market.prediction_id;
         let guild_id = market.guild_id;
         let settings = self.config.refresh_settings(request);
-        let Some(refresh) = spawn_sqlite("refresh prediction market", move || {
+        let Some(refresh) = blocking("refresh prediction market", move || {
             repository.refresh_market(guild_id, prediction_id, unix_now(), request, &settings)
         })
         .await?
@@ -1593,7 +1594,7 @@ impl PredictionInteractionHandler {
         };
         let repository = self.predictions.clone();
         let market_guild_id = market.guild_id;
-        let cancellation = spawn_sqlite("cancel prediction market", move || {
+        let cancellation = blocking("cancel prediction market", move || {
             repository.cancel_orderbook_detailed(prediction_id, market_guild_id)
         })
         .await;
@@ -1671,7 +1672,7 @@ impl PredictionInteractionHandler {
         let config = self.config.clone();
         let guild_id = command.guild_id.unwrap_or_default();
         let actor_id = command.user_id;
-        let rollback = spawn_sqlite("rollback prediction resolution", move || {
+        let rollback = blocking("rollback prediction resolution", move || {
             let market = repository
                 .get_prediction(prediction_id)
                 .map_err(|error| error.to_string())?
@@ -1719,7 +1720,7 @@ impl PredictionInteractionHandler {
         );
         followup(&responder, admin_announcement(&announce, command.user_id)).await?;
         let repository = self.predictions.clone();
-        let market = spawn_sqlite("load rolled-back prediction", move || {
+        let market = blocking("load rolled-back prediction", move || {
             repository.get_prediction(prediction_id)
         })
         .await?;
@@ -1801,7 +1802,7 @@ impl PredictionInteractionHandler {
         let config = self.config.clone();
         let resolved_by = command.user_id;
         let market_guild_id = market.guild_id;
-        let resolution = spawn_sqlite("resolve prediction market", move || {
+        let resolution = blocking("resolve prediction market", move || {
             let effects = repository
                 .active_prediction_effects(
                     Some(market_guild_id),
@@ -1888,7 +1889,7 @@ impl PredictionInteractionHandler {
         }
 
         let repository = self.predictions.clone();
-        let settled_market = spawn_sqlite("load settled prediction", move || {
+        let settled_market = blocking("load settled prediction", move || {
             repository.get_prediction(prediction_id)
         })
         .await?
@@ -2137,18 +2138,6 @@ fn rate_to_bps(rate: f64) -> i64 {
     }
 }
 
-async fn spawn_sqlite<T, E, F>(operation: &'static str, function: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce() -> Result<T, E> + Send + 'static,
-{
-    crate::ids::blocking(operation, move || {
-        function().map_err(|error| error.to_string())
-    })
-    .await
-}
-
 /// Rasterize a market chart PNG on the blocking pool; it is CPU work that
 /// must not run on the async worker handling a trade or command.
 async fn render_market_chart(
@@ -2157,15 +2146,17 @@ async fn render_market_chart(
     history: Vec<(i64, i64)>,
     created_at: i64,
 ) -> Result<Vec<u8>, String> {
-    crate::ids::blocking("render prediction market chart", move || {
-        Ok(draw_prediction_market_chart(
-            prediction_id,
-            Some(&title),
-            &history,
-            created_at,
-            unix_now(),
+    blocking("render prediction market chart", move || {
+        Ok::<_, String>(
+            draw_prediction_market_chart(
+                prediction_id,
+                Some(&title),
+                &history,
+                created_at,
+                unix_now(),
+            )
+            .into_inner(),
         )
-        .into_inner())
     })
     .await
 }

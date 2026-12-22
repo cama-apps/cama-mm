@@ -67,7 +67,7 @@ impl EnrichmentHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let matches = self.matches.clone();
-        let image = run_blocking(move || {
+        let image = blocking("enrichment", move || {
             Ok::<_, String>(
                 load_graph(&matches, route.guild_id, route.match_id)?
                     .and_then(|values| draw_win_probability_graph(&values, route.match_id))

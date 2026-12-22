@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_db::manashop_rework_repository::{DarkBargainSettlement, ManashopRepository};
 use cama_domain::clock::{SharedClock, SystemClock};
@@ -52,12 +53,10 @@ impl ManashopDebtWorker {
             .live_guild_ids()?
             .into_iter()
             .collect::<BTreeSet<_>>();
-        tokio::task::spawn_blocking(move || {
+        blocking("manashop debt", move || {
             repository.settle_due_dark_bargains_for_guilds(now, &guild_ids)
         })
         .await
-        .map_err(|error| format!("manashop debt blocking task failed: {error}"))?
-        .map_err(|error| error.to_string())
     }
 
     #[cfg(all(test, feature = "runtime-test-dig"))]

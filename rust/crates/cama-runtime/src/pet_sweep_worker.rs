@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::pet::{SeededPetRandom, SweepOutcome};
@@ -251,25 +252,23 @@ impl PetSweepWorker {
 
     async fn sweep_brawls(&self) -> Result<(), String> {
         let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("pet brawl sweep", move || {
             PetBrawlRepository::new(database_path)
                 .sweep_stale(Utc::now().timestamp(), PET_BRAWL_ACTIVE_TTL_SECONDS)
                 .map(drop)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("pet brawl sweep task failed: {error}"))?
+        .await?
     }
 
     async fn worker_state_guild_ids(&self) -> Result<Vec<i64>, String> {
         let database_path = self.database_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("pet guild-inventory", move || {
             PetRepository::new(database_path)
                 .list_worker_guild_ids()
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("pet guild-inventory task failed: {error}"))?
+        .await?
     }
 
     async fn sweep_pets(&self) -> Result<SweepOutcome, String> {
@@ -284,7 +283,7 @@ impl PetSweepWorker {
         let database_path = self.database_path.clone();
         let decay_per_day = self.decay_per_day;
         let seed = entropy_seed();
-        tokio::task::spawn_blocking(move || {
+        offload("pet", move || {
             let mut service = SqlitePetCommandService::new(
                 database_path,
                 SeededPetRandom::new(seed),
@@ -293,15 +292,14 @@ impl PetSweepWorker {
             );
             operation(&mut service)
         })
-        .await
-        .map_err(|error| format!("pet SQLite task failed: {error}"))?
+        .await?
     }
 
     async fn render_media(&self, pet: &Pet, kind: PetMediaKind) -> Result<OwnedPetMedia, String> {
         let pet = pet.clone();
         let media = Arc::clone(&self.media);
         let decay_per_day = self.decay_per_day;
-        tokio::task::spawn_blocking(move || {
+        offload("pet media", move || {
             let mut loader = media
                 .lock()
                 .map_err(|_| "pet media cache lock poisoned".to_owned())?;
@@ -338,8 +336,7 @@ impl PetSweepWorker {
                 bytes,
             })
         })
-        .await
-        .map_err(|error| format!("pet media task failed: {error}"))?
+        .await?
     }
 
     async fn cached_channel(&self, guild_id: i64) -> Result<Option<i64>, String> {
@@ -445,13 +442,10 @@ impl PetSweepWorker {
         }
         let database_path = self.database_path.clone();
         let (pet_id, guild_id) = (pet.pet_id, pet.guild_id);
-        let current = tokio::task::spawn_blocking(move || {
-            PetRepository::new(database_path)
-                .get_pet_by_id(pet_id, Some(guild_id))
-                .map_err(|error| error.to_string())
+        let current = blocking("pet death re-check", move || {
+            PetRepository::new(database_path).get_pet_by_id(pet_id, Some(guild_id))
         })
-        .await
-        .map_err(|error| format!("pet death re-check task failed: {error}"))??;
+        .await?;
         Ok(current.is_some_and(|pet| pet.death_announced_at.is_none()))
     }
 

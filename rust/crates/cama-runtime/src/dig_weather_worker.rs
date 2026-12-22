@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_db::dig_weather::{DigWeatherBroadcast, DigWeatherEntry, DigWeatherRepository};
 use chrono::Utc;
@@ -196,13 +197,12 @@ impl DigWeatherWorker {
         now: i64,
     ) -> Result<Vec<DigWeatherEntry>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("Dig weather", move || {
             repository
                 .ensure_for_day(guild_id, &game_date, now)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("Dig weather SQLite task failed: {error}"))?
+        .await?
     }
 
     async fn ensure_weather_and_queue(
@@ -212,47 +212,43 @@ impl DigWeatherWorker {
         now: i64,
     ) -> Result<(), String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("Dig weather SQLite queue", move || {
             repository
                 .ensure_for_day_and_queue_broadcast(guild_id, &game_date, now)
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("Dig weather SQLite queue task failed: {error}"))?
+        .await?
     }
 
     async fn pending_broadcasts(&self) -> Result<Vec<DigWeatherBroadcast>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("Dig weather outbox read", move || {
             repository
                 .pending_broadcasts()
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("Dig weather outbox read task failed: {error}"))?
+        .await?
     }
 
     async fn mark_broadcast_sent(&self, guild_id: i64, game_date: String) -> Result<bool, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("Dig weather outbox stamp", move || {
             repository
                 .mark_broadcast_sent(guild_id, &game_date)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("Dig weather outbox stamp task failed: {error}"))?
+        .await?
     }
 
     async fn skip_stale_broadcasts(&self, today: String) -> Result<usize, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("Dig weather outbox retirement", move || {
             repository
                 .skip_stale_broadcasts(&today)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("Dig weather outbox retirement task failed: {error}"))?
+        .await?
     }
 
     async fn channel_for_guild(

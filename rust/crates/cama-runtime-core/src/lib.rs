@@ -5,6 +5,9 @@
 
 #[path = "../../cama-runtime/src/application_config.rs"]
 pub mod application_config;
+#[doc(hidden)]
+#[path = "../../cama-runtime/src/blocking.rs"]
+pub mod blocking;
 #[path = "../../cama-runtime/src/config.rs"]
 pub mod config;
 #[path = "../../cama-runtime/src/discord_transport.rs"]

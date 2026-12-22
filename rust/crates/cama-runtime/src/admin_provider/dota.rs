@@ -1,5 +1,6 @@
 //! Guild-scoped Dota settings and durable operator requests.
 
+use crate::blocking::offload;
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_domain::dota_hosting::{DotaHostingOptions, FirstPick, HostingMode, StartMode};
 
@@ -59,7 +60,7 @@ impl AdminHandler {
             "settings" => {
                 let patch = patch.expect("settings parsed above");
                 let updating = !context.options.is_empty();
-                tokio::task::spawn_blocking(move || {
+                offload("Dota settings", move || {
                     let repository = GuildConfigRepository::new(path, false);
                     let settings = if updating {
                         repository.update_dota_hosting_options(guild_id, &patch)
@@ -68,23 +69,19 @@ impl AdminHandler {
                     }
                     .map_err(|error| error.to_string())?;
                     Ok(format_settings(&settings, updating))
-                })
-                .await
-                .map_err(|error| format!("Dota settings task failed: {error}"))?
+                }).await?
             }
             "configure" => crate::dota_host::guild_configure_command(
                 path, guild_id, pending, context.actor_id, patch.expect("configure parsed above"),
             ).await.map(|message| format!(
                 "{message}\nChanges are queued, not yet confirmed applied. Use `/admin dota status` to check. Future-shuffle defaults are unchanged."
             )),
-            "reset" => tokio::task::spawn_blocking(move || {
+            "reset" => offload("Dota settings", move || {
                 GuildConfigRepository::new(path, false)
                     .reset_dota_hosting_options(guild_id)
                     .map_err(|error| error.to_string())?;
                 Ok("Dota settings reset to deployment defaults for future shuffles. Existing matches keep their saved settings.".to_owned())
-            })
-            .await
-            .map_err(|error| format!("Dota settings task failed: {error}"))?,
+            }).await?,
             "betting" => {
                 let action = required_string(&context.options, "action")?;
                 let reason = required_string(&context.options, "reason")?;
@@ -92,7 +89,7 @@ impl AdminHandler {
                 if !matches!(action.as_str(), "suspend" | "resume") {
                     return respond_ephemeral(&responder, "Betting action must be suspend or resume.").await;
                 }
-                tokio::task::spawn_blocking(move || {
+                offload("Betting control", move || {
                     let repo = cama_db::match_runtime::PendingMatchRepository::new(path);
                     let pending = if let Some(id) = pending { id } else {
                         let matches = repo.pending_matches(guild_id).map_err(|e| e.to_string())?;
@@ -109,7 +106,7 @@ impl AdminHandler {
                     }
                     Ok(if suspended {format!("Betting suspended for pending #{pending}, including admin extensions. Hosting continues. The operator and reason were saved.")}
                         else {format!("Betting suspension removed for pending #{pending}. Existing deadlines, gameplay closure, and observation requirements still apply. The operator and reason were saved.")})
-                }).await.map_err(|e| format!("Betting control task failed: {e}"))?
+                }).await?
             }
             "resolve" => {
                 let pending = pending.ok_or("pending_match is required")?;

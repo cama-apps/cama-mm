@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::blocking::blocking;
 use cama_app::ai_services::AIService;
 use cama_app::neon_degen::{NeonConfig, NeonDegenService, NeonResult};
 use cama_db::neon_events::NeonEventRepository;
@@ -14,7 +15,6 @@ use crate::discord_transport::{
     DiscordGuildPlayerNameResolver, DiscordMessage, DiscordTransport, GuildCacheNeonNames,
     GuildPlayerNameResolver,
 };
-use crate::ids::blocking;
 use crate::neon_llm::NeonLlm;
 use crate::registration::{InteractionAttachment, InteractionResponse};
 
@@ -67,7 +67,7 @@ impl NeonDesk {
         let service = Arc::clone(&self.service);
         blocking("Neon hook", move || {
             let mut service = service.lock().unwrap_or_else(PoisonError::into_inner);
-            Ok(hook(&mut service))
+            Ok::<_, String>(hook(&mut service))
         })
         .await
         .unwrap_or_else(|error| {
@@ -156,9 +156,7 @@ impl NeonDesk {
     ) -> Result<bool, String> {
         let events = self.events.clone();
         blocking("Neon event claim", move || {
-            events
-                .claim_one_time_event(player, guild_id, &event, layer)
-                .map_err(|error| error.to_string())
+            events.claim_one_time_event(player, guild_id, &event, layer)
         })
         .await
     }
@@ -172,9 +170,7 @@ impl NeonDesk {
     ) -> Result<bool, String> {
         let events = self.events.clone();
         blocking("Neon event lookup", move || {
-            events
-                .check_one_time_event(player, guild_id, &event)
-                .map_err(|error| error.to_string())
+            events.check_one_time_event(player, guild_id, &event)
         })
         .await
     }

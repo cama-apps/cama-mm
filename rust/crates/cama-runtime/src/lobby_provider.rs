@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
 use cama_app::curfew_service::CurfewService;
 use cama_app::draft::DraftStateManager;
@@ -428,19 +429,20 @@ impl ResetPendingMatchPort for SqlitePendingMatches {
         guild_id: AppGuildId,
     ) -> Result<Vec<ScopedPendingMatch>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || repository.all_for_guild(guild_id.0))
-            .await
-            .map_err(|error| error.to_string())?
-            .map(|pending| {
-                pending
-                    .into_iter()
-                    .map(|pending| ScopedPendingMatch {
-                        lobby_kind: pending.lobby_kind,
-                        shuffle_message_jump_url: pending.shuffle_message_jump_url,
-                    })
-                    .collect()
-            })
-            .map_err(|error| error.to_string())
+        offload("pending matches", move || {
+            repository.all_for_guild(guild_id.0)
+        })
+        .await?
+        .map(|pending| {
+            pending
+                .into_iter()
+                .map(|pending| ScopedPendingMatch {
+                    lobby_kind: pending.lobby_kind,
+                    shuffle_message_jump_url: pending.shuffle_message_jump_url,
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -849,14 +851,10 @@ impl LobbyRuntimeState {
         &self,
     ) -> Result<Vec<ReadycheckPrunedNotice>, String> {
         let persistence = Arc::clone(&self.readycheck_persistence);
-        let listing = tokio::task::spawn_blocking(move || {
-            persistence
-                .repository
-                .pending_pruned_notices()
-                .map_err(|error| error.to_string())
+        let listing = blocking("pending readycheck pruned notices", move || {
+            persistence.repository.pending_pruned_notices()
         })
-        .await
-        .map_err(|error| error.to_string())??;
+        .await?;
         for key in &listing.skipped_keys {
             warn!(%key, "skipping undecodable ready-check removal notice");
         }
@@ -953,14 +951,15 @@ impl LobbyRuntimeState {
         scope: LobbyScope,
     ) -> Result<(), String> {
         let persistence = Arc::clone(&self.readycheck_persistence);
-        let listing = tokio::task::spawn_blocking(move || {
-            persistence
-                .repository
-                .pending_pruned_notices_for(scope.lobby_id(), scope.guild_id.0)
-                .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        let listing = blocking(
+            "publish pending readycheck pruned notices for scope",
+            move || {
+                persistence
+                    .repository
+                    .pending_pruned_notices_for(scope.lobby_id(), scope.guild_id.0)
+            },
+        )
+        .await?;
         for key in &listing.skipped_keys {
             warn!(%key, ?scope, "skipping undecodable ready-check removal notice");
         }
@@ -1281,15 +1280,14 @@ impl LobbyRuntimeState {
             .player_name_overrides(scope.guild_id, &lobby.players)
             .await;
         let lobby_for_embed = lobby.clone();
-        let embed = tokio::task::spawn_blocking(move || {
+        let embed = offload("lobby display render", move || {
             interaction_embed(service.build_lobby_embed_with_name_overrides(
                 &lobby_for_embed,
                 Some(&previews),
                 Some(&name_overrides),
             ))
         })
-        .await
-        .map_err(|error| format!("lobby display render task failed: {error}"))?;
+        .await?;
         self.publish_lobby_display(
             &lobby,
             DiscordMessage::silent(lobby_display_response(scope, embed)),
@@ -1389,10 +1387,10 @@ impl LobbyRuntimeState {
         ));
         let service = Arc::clone(&self.service);
         let scope = lobby.scope;
-        let saved = tokio::task::spawn_blocking(move || service.set_lobby_message_ids(scope, ids))
-            .await
-            .map_err(|error| format!("thread lobby persistence task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let saved = blocking("thread lobby persistence", move || {
+            service.set_lobby_message_ids(scope, ids)
+        })
+        .await?;
         if !saved {
             let _ = self
                 .transport
@@ -1545,11 +1543,10 @@ impl AdminLobbyControl for LobbyAdminControl {
             let operation_lock = self.state.commands.scope_operation_lock(scope);
             let _guard = operation_lock.lock().await;
             let state = Arc::clone(&self.state);
-            let removed =
-                tokio::task::spawn_blocking(move || state.service.leave_lobby(player_id, scope))
-                    .await
-                    .map_err(|error| format!("suspension lobby task failed: {error}"))?
-                    .map_err(|error| error.to_string())?;
+            let removed = blocking("suspension lobby", move || {
+                state.service.leave_lobby(player_id, scope)
+            })
+            .await?;
             if !removed {
                 continue;
             }
@@ -1689,7 +1686,7 @@ impl MatchLobbyPort {
         let lobby = self.clone();
         let ids = player_ids.clone();
         let pending = pending.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("reserve new match players", move || {
             if !lobby.reserve_players_blocking(guild_id, lobby_kind, &ids) {
                 return Ok(NewMatchReservation::Unavailable);
             }
@@ -1708,8 +1705,7 @@ impl MatchLobbyPort {
                 })
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
 
     // Rehydrate a previously reserved draft pool without applying new-match admission.
@@ -1774,12 +1770,10 @@ impl MatchLobbyPort {
         let scope = LobbyScope::new(AppGuildId(guild_id), other_kind);
         let player_ids = matched_player_ids.iter().copied().map(AppUserId).collect();
         let state = Arc::clone(&self.state);
-        let removed = tokio::task::spawn_blocking(move || {
+        let removed = blocking("sibling lobby eviction", move || {
             state.service.remove_players_from_lobby(&player_ids, scope)
         })
-        .await
-        .map_err(|error| format!("sibling lobby eviction task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         if removed.is_empty() {
             return Ok(BTreeSet::new());
         }
@@ -1822,10 +1816,7 @@ impl MatchLobbyPort {
             warn!(%error, ?scope, "failed to retire shuffled lobby controls");
         }
         let state = Arc::clone(&self.state);
-        let reset = tokio::task::spawn_blocking(move || state.service.reset_lobby(scope))
-            .await
-            .map_err(|error| format!("lobby reset task failed: {error}"))?
-            .map_err(|error| error.to_string())?;
+        let reset = blocking("lobby reset", move || state.service.reset_lobby(scope)).await?;
         if !reset {
             return Ok(false);
         }
@@ -1900,7 +1891,7 @@ impl FirstGamePoolDisplayPort for FirstGamePoolLobbyDisplay {
                 .player_name_overrides(guild_id, &player_ids)
                 .await;
             let state = Arc::clone(&self.state);
-            let prepared = tokio::task::spawn_blocking(move || {
+            let prepared = offload("first-game lobby render", move || {
                 let Some(lobby) = state.service.get_lobby(scope) else {
                     return Ok(None);
                 };
@@ -1923,8 +1914,7 @@ impl FirstGamePoolDisplayPort for FirstGamePoolLobbyDisplay {
                     DiscordMessage::silent(lobby_display_response(scope, embed)),
                 )))
             })
-            .await
-            .map_err(|error| format!("first-game lobby render task failed: {error}"))??;
+            .await??;
             let Some((lobby, message)) = prepared else {
                 continue;
             };
@@ -2543,7 +2533,7 @@ impl LobbyInteractionHandler {
         } else {
             let state = Arc::clone(&self.state);
             let unconfirmed = sweep.unconfirmed.clone();
-            tokio::task::spawn_blocking(move || {
+            blocking("sweep due readycheck", move || {
                 state
                     .service
                     .remove_players_from_lobby_with_readycheck_notice(
@@ -2552,9 +2542,7 @@ impl LobbyInteractionHandler {
                         sweep.channel_id,
                     )
             })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?
+            .await?
         };
         if let Some(generation) = self
             .state
@@ -2891,11 +2879,10 @@ impl LobbyInteractionHandler {
             let operation_lock = self.state.commands.scope_operation_lock(scope);
             let _guard = operation_lock.lock().await;
             let state = Arc::clone(&self.state);
-            let removed =
-                tokio::task::spawn_blocking(move || state.service.leave_lobby(target_id, scope))
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())?;
+            let removed = blocking("handle kick", move || {
+                state.service.leave_lobby(target_id, scope)
+            })
+            .await?;
             if !removed {
                 continue;
             }
@@ -3128,13 +3115,12 @@ impl LobbyInteractionHandler {
             None
         };
         let state = Arc::clone(&self.state);
-        let lobby = tokio::task::spawn_blocking(move || {
+        let lobby = offload("handle lobby", move || {
             state
                 .service
                 .get_or_create_lobby(Some(command.user_id), scope)
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         let lobby = match lobby {
             Ok(lobby) => lobby,
             Err(LobbyCreationError::RatingTooHigh) => {
@@ -3188,15 +3174,14 @@ impl LobbyInteractionHandler {
         let name_overrides = state
             .player_name_overrides(scope.guild_id, &lobby.players)
             .await;
-        let embed = tokio::task::spawn_blocking(move || {
+        let embed = offload("handle lobby", move || {
             interaction_embed(state.service.build_lobby_embed_with_name_overrides(
                 &lobby_for_embed,
                 Some(&state.first_game_previews),
                 Some(&name_overrides),
             ))
         })
-        .await
-        .map_err(|error| error.to_string())?;
+        .await?;
         let configured_channel = match kind {
             LobbyKind::LowSkill => self
                 .state
@@ -3265,10 +3250,10 @@ impl LobbyInteractionHandler {
             origin_channel_id: Some(channel_id),
         };
         let state = Arc::clone(&self.state);
-        tokio::task::spawn_blocking(move || state.service.set_lobby_message_ids(scope, ids))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+        blocking("handle lobby", move || {
+            state.service.set_lobby_message_ids(scope, ids)
+        })
+        .await?;
         self.state.sync_ready_lobby(scope);
 
         for result in [
@@ -3615,9 +3600,8 @@ impl LobbyInteractionHandler {
         guild_id: AppGuildId,
     ) -> Result<Option<cama_domain::player::Player>, InteractionHandlerError> {
         let players = self.state.players.clone();
-        tokio::task::spawn_blocking(move || players.player(player_id, guild_id))
-            .await
-            .map_err(|error| error.to_string())?
+        offload("load player", move || players.player(player_id, guild_id))
+            .await?
             .map_err(InteractionHandlerError::from)
     }
 
@@ -3635,7 +3619,7 @@ impl LobbyInteractionHandler {
         let signed_user_id = player_id.0;
         // Both reads are blocking SQLite and this runs on every join surface
         // — keep the whole lookup inside the one blocking task.
-        let resolved = tokio::task::spawn_blocking(move || {
+        let resolved = blocking("curfew lookup", move || {
             let active_window =
                 curfew.active_window(signed_user_id, signed_guild_id, chrono::Utc::now())?;
             let general_timezone = match active_window {
@@ -3646,9 +3630,7 @@ impl LobbyInteractionHandler {
             };
             Ok::<_, cama_app::curfew_service::CurfewServiceError>((active_window, general_timezone))
         })
-        .await
-        .map_err(|error| format!("curfew lookup task failed: {error}"))?
-        .map_err(|error| error.to_string())?;
+        .await?;
         let (active_window, general_timezone) = resolved;
         let Some(window) = active_window else {
             return Ok(None);
@@ -4667,7 +4649,7 @@ impl RawReactionObserver for LobbyRawReactionObserver {
             // The lobby closes after shuffling, but its radio remains the
             // subscription control for the resulting match. Interest is not
             // admission: the worker excludes the finalized playing roster.
-            tokio::task::spawn_blocking(move || -> Result<(), String> {
+            offload("observe", move || -> Result<(), String> {
                 let permitted = if open_lobby {
                     true
                 } else {
@@ -4730,8 +4712,7 @@ impl RawReactionObserver for LobbyRawReactionObserver {
                 }
                 Ok(())
             })
-            .await
-            .map_err(|e| e.to_string())??;
+            .await??;
             return Ok(());
         }
 

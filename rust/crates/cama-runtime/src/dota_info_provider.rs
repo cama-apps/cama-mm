@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_app::dota_icon_lookup::DotaIconLookup;
 use cama_app::dota_info::{DotaInfoEmbed, DotaInfoService, DotaInfoSource};
@@ -79,13 +80,12 @@ impl ProductionRecentMatchesPort {
 impl RecentMatchesPort for ProductionRecentMatchesPort {
     async fn lookup_steam_id(&self, discord_id: i64) -> Result<Option<i64>, String> {
         let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("lookup steam id", move || {
             OpenDotaPlayerRepository::new(&db_path)
                 .get_steam_id(discord_id)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
 
     async fn fetch_recent_matches(

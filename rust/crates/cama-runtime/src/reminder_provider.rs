@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::blocking::blocking;
 use async_trait::async_trait;
 use cama_app::reminder_sqlite::SqliteReminderStore;
 use cama_app::reminders::{
@@ -29,7 +30,6 @@ use crate::discord_transport::{DiscordMessage, DiscordTransport};
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
-use crate::ids::blocking;
 use crate::registration::{
     CommandSpec, ComponentRoute, InteractionActionRow, InteractionButton, InteractionButtonStyle,
     InteractionHandler, InteractionHandlerError, InteractionRequest, InteractionResponder,
@@ -324,7 +324,7 @@ impl ReminderRuntimeState {
                 .toggle_preference(key)
                 .map_err(|error| error.to_string())?;
             state.sync_task_blocking(key)?;
-            Ok(enabled)
+            Ok::<_, String>(enabled)
         })
         .await
     }
@@ -435,7 +435,7 @@ impl GatewayEventObserver for ReminderRecoveryObserver {
             let failures = state.lock_service()?.reschedule_all(&guilds, unix_now());
             state.sync_all_tasks_blocking()?;
             let failed: BTreeSet<_> = failures.iter().map(|(guild_id, _)| *guild_id).collect();
-            Ok((guilds.len() - failed.len(), failures))
+            Ok::<_, String>((guilds.len() - failed.len(), failures))
         })
         .await;
         match recovered {

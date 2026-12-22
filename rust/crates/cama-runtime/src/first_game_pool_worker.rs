@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::blocking::offload;
 use async_trait::async_trait;
 use cama_db::dota_bet_seed_repository::{
     DotaBetSeedRepository, FirstGamePoolRefresh, FundingOutcome,
@@ -100,35 +101,32 @@ impl FirstGamePoolWorker {
     async fn fund_guild(&self, guild_id: i64, game_date: String) -> Result<FundingOutcome, String> {
         let repository = self.repository.clone();
         let daily_amount = self.daily_amount;
-        tokio::task::spawn_blocking(move || {
+        offload("first-game pool funding", move || {
             repository
                 .fund_first_game_pools_and_queue_refresh(Some(guild_id), &game_date, daily_amount)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("first-game pool funding task failed: {error}"))?
+        .await?
     }
 
     async fn pending_refreshes(&self) -> Result<Vec<FirstGamePoolRefresh>, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("first-game pool outbox read", move || {
             repository
                 .pending_first_game_pool_refreshes()
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("first-game pool outbox read task failed: {error}"))?
+        .await?
     }
 
     async fn acknowledge_refresh(&self, refresh: FirstGamePoolRefresh) -> Result<bool, String> {
         let repository = self.repository.clone();
-        tokio::task::spawn_blocking(move || {
+        offload("first-game pool outbox acknowledgement", move || {
             repository
                 .acknowledge_first_game_pool_refresh(&refresh)
                 .map_err(|error| error.to_string())
         })
-        .await
-        .map_err(|error| format!("first-game pool outbox acknowledgement task failed: {error}"))?
+        .await?
     }
 
     async fn wake_once(&self, context: &mut WorkerContext) -> Result<(), String> {
