@@ -103,6 +103,9 @@ fn ensure_sessions_finished(
                            WHERE recipient.value IN (?1,?2)))
          UNION ALL SELECT 'pet brawl' FROM pet_brawls WHERE status IN ('pending','active')
            AND (challenger_id IN (?1,?2) OR recipient_id IN (?1,?2))
+         UNION ALL SELECT 'lobby bait bounty' FROM lobby_baits
+           WHERE bounty_amount > 0 AND status IN ('open','claimed')
+             AND (poster_id IN (?1,?2) OR target_id IN (?1,?2) OR claimed_by IN (?1,?2))
          LIMIT 1",
         [old, new], |r| r.get(0),
     ).optional()?;

@@ -109,6 +109,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "guild_config",
     "loan_state",
     "llm_request_attempts",
+    "lobby_baits",
     "lobby_state",
     "lobby_suspensions",
     "low_priority_state",
@@ -435,6 +436,7 @@ mod tests {
                 CREATE TABLE manashop_purchases (id INTEGER PRIMARY KEY);
                 CREATE TABLE loan_state (discord_id INTEGER, guild_id INTEGER);
                 CREATE TABLE llm_request_attempts (attempt_id INTEGER PRIMARY KEY);
+                CREATE TABLE lobby_baits (bait_id INTEGER PRIMARY KEY);
                 CREATE TABLE package_deals (id INTEGER PRIMARY KEY);
                 CREATE TABLE package_deal_purchases (id INTEGER PRIMARY KEY);
                 CREATE TABLE player_pairings (id INTEGER PRIMARY KEY);

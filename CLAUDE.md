@@ -6,3 +6,5 @@ database rules, tests and required checks before pushing. See the
 
 Preserve existing edits. Split independent work across files when useful,
 avoid concurrent edits to one file and check the combined changes.
+
+Write high-signal tests only: cover invariants, permissions, money/state transitions, and edge cases; skip copy assertions, trivial fallback checks, and duplicate coverage across layers.

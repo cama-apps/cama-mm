@@ -786,7 +786,15 @@ fn registration_exposes_the_complete_lobby_command_surface() {
 
     assert_eq!(
         commands,
-        BTreeSet::from(["join", "kick", "leave", "lobby", "readycheck", "resetlobby"])
+        BTreeSet::from([
+            "bait",
+            "join",
+            "kick",
+            "leave",
+            "lobby",
+            "readycheck",
+            "resetlobby",
+        ])
     );
 }
 
@@ -6468,5 +6476,483 @@ async fn manual_ready_survives_expiry_and_is_shown_in_the_next_check_without_a_p
             })
             .count(),
         1
+    );
+}
+
+fn bait_user_option(player_id: u64, display_name: &str, is_bot: bool) -> InteractionOption {
+    InteractionOption {
+        name: "user".to_owned(),
+        value: InteractionValue::User {
+            id: player_id,
+            display_name: Some(display_name.to_owned()),
+            is_bot: Some(is_bot),
+        },
+    }
+}
+
+fn bait_bounty_option(amount: i64) -> InteractionOption {
+    InteractionOption {
+        name: "bounty".to_owned(),
+        value: InteractionValue::Integer(amount),
+    }
+}
+
+fn scripted_ai_service(reply: &str) -> (Arc<AIService>, Arc<Mutex<Vec<String>>>) {
+    use cama_app::ai_services::{
+        AiProvider, ProviderConfig, ProviderCredential, ProviderError, ProviderLoader,
+        ProviderRequest, ProviderResponse,
+    };
+
+    struct Scripted {
+        reply: String,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+    impl AiProvider for Scripted {
+        fn complete(&self, request: ProviderRequest) -> Result<ProviderResponse, ProviderError> {
+            let prompt = request
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n---\n");
+            self.prompts.lock().expect("prompts").push(prompt);
+            Ok(ProviderResponse {
+                content: Some(self.reply.clone()),
+                ..ProviderResponse::default()
+            })
+        }
+    }
+    struct Loader(Arc<Scripted>);
+    impl ProviderLoader for Loader {
+        fn load(&self) -> Result<Arc<dyn AiProvider>, ProviderError> {
+            Ok(self.0.clone())
+        }
+    }
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(Scripted {
+        reply: reply.to_owned(),
+        prompts: Arc::clone(&prompts),
+    });
+    let config = ProviderConfig::new(
+        "test/lobby-bait",
+        ProviderCredential::new("test-key").expect("credential"),
+        Duration::from_secs(5),
+        400,
+    )
+    .expect("config");
+    (
+        Arc::new(AIService::new(config, Arc::new(Loader(provider)))),
+        prompts,
+    )
+}
+
+fn set_player_balance(database: &NamedTempFile, player_id: i64, balance: i64) {
+    let connection = cama_db::open_runtime_connection(database.path()).expect("open db");
+    connection
+        .execute(
+            "UPDATE players SET jopacoin_balance = ?1 WHERE discord_id = ?2 AND guild_id = 42",
+            rusqlite::params![balance, player_id],
+        )
+        .expect("update balance");
+}
+
+fn read_player_balance(database: &NamedTempFile, player_id: i64) -> i64 {
+    let connection = cama_db::open_runtime_connection(database.path()).expect("open db");
+    connection
+        .query_row(
+            "SELECT jopacoin_balance FROM players WHERE discord_id = ?1 AND guild_id = 42",
+            rusqlite::params![player_id],
+            |row| row.get(0),
+        )
+        .expect("read balance")
+}
+
+fn bait_button_ids(sent: &SentMessage) -> Vec<(String, String)> {
+    sent.message
+        .response
+        .components
+        .iter()
+        .flat_map(|row| {
+            row.buttons
+                .iter()
+                .map(|button| (button.custom_id.clone(), button.label.clone()))
+        })
+        .collect()
+}
+
+fn first_followup_text(responder: &CapturingResponder) -> String {
+    responder
+        .captured
+        .lock()
+        .expect("captured")
+        .followups
+        .first()
+        .expect("expected followup")
+        .content
+        .clone()
+}
+
+#[tokio::test]
+async fn bait_trap_and_callout_modes_seat_clickers_and_enforce_duck_rules() {
+    let database = database_with_players(&[(10, "Creator"), (20, "Debtor"), (30, "Bystander")]);
+    set_player_balance(&database, 20, -250);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+    let (ai, prompts) = scripted_ai_service(
+        "HEADLINE: SUBPOENA FOR DEBTOR\n\
+         BODY: Debtor owes 250 jopacoin and is ducking Open Lobby. Queue up!\n\
+         BUTTON: Claim Free MMR\n\
+         DUCK: File Cowardice Form",
+    );
+    provider.attach_bait_ai(Some(ai)).expect("attach ai");
+
+    dispatch_command(
+        &provider,
+        "lobby",
+        10,
+        "Creator",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+
+    // Trap mode: ephemeral ack, no ping, no disclaimer footer, single join button seats clicker.
+    let before_trap = transport.sent_messages().len();
+    let trap_resp = dispatch_command(&provider, "bait", 10, "Creator", vec![]).await;
+    assert_eq!(
+        trap_resp.captured.lock().expect("captured").deferred,
+        vec![true]
+    );
+    let trap_msg = &transport.sent_messages()[before_trap];
+    assert!(trap_msg.message.response.content.is_empty());
+    assert_eq!(trap_msg.message.response.embeds[0].footer, None);
+    let trap_buttons = bait_button_ids(trap_msg);
+    assert_eq!(trap_buttons.len(), 1);
+
+    let click_resp = dispatch_component(&provider, &trap_buttons[0].0, 30, "Bystander").await;
+    assert!(
+        click_resp
+            .captured
+            .lock()
+            .expect("captured")
+            .followups
+            .is_empty()
+    );
+    assert!(
+        lobby_snapshot(&provider, LobbyKind::Open)
+            .players
+            .contains(&AppUserId(30))
+    );
+
+    // Callout mode: passes real debt receipt to LLM, pings only target, target-only idempotent duck, join still works.
+    *provider.handler.state.bait_rate_limiter.lock().unwrap() = RateLimiter::new();
+    let before_callout = transport.sent_messages().len();
+    dispatch_command(
+        &provider,
+        "bait",
+        10,
+        "Creator",
+        vec![bait_user_option(20, "Debtor", false)],
+    )
+    .await;
+    {
+        let captured = prompts.lock().unwrap();
+        assert!(captured.last().unwrap().contains("debt_amount: 250"));
+    }
+    let callout_msg = &transport.sent_messages()[before_callout];
+    assert_eq!(callout_msg.message.response.content, "<@20>");
+    let callout_buttons = bait_button_ids(callout_msg);
+    assert_eq!(callout_buttons.len(), 2);
+
+    let non_target_duck =
+        dispatch_component(&provider, &callout_buttons[1].0, 30, "Bystander").await;
+    assert!(
+        !non_target_duck
+            .captured
+            .lock()
+            .expect("captured")
+            .followups
+            .is_empty()
+    );
+
+    let sent_before_duck = transport.sent_messages().len();
+    dispatch_component(&provider, &callout_buttons[1].0, 20, "Debtor").await;
+    assert!(transport.sent_messages().len() > sent_before_duck);
+
+    let repeat_duck = dispatch_component(&provider, &callout_buttons[1].0, 20, "Debtor").await;
+    assert!(
+        !repeat_duck
+            .captured
+            .lock()
+            .expect("captured")
+            .followups
+            .is_empty()
+    );
+
+    dispatch_component(&provider, &callout_buttons[0].0, 20, "Debtor").await;
+    assert!(
+        lobby_snapshot(&provider, LobbyKind::Open)
+            .players
+            .contains(&AppUserId(20))
+    );
+}
+
+#[tokio::test]
+async fn bait_bounty_escrows_pays_on_shuffle_and_refunds_on_reset() {
+    let database = database_with_players(&[
+        (10, "Rich"),
+        (20, "Mercenary"),
+        (30, "Other"),
+        (40, "Sniper"),
+    ]);
+    set_player_balance(&database, 10, 300);
+    set_player_balance(&database, 20, 10);
+    set_player_balance(&database, 30, 10);
+    set_player_balance(&database, 40, 10);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+
+    dispatch_command(
+        &provider,
+        "lobby",
+        10,
+        "Rich",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+    dispatch_command(
+        &provider,
+        "join",
+        40,
+        "Sniper",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+    let before = transport.sent_messages().len();
+
+    dispatch_command(&provider, "bait", 10, "Rich", vec![bait_bounty_option(80)]).await;
+    assert_eq!(read_player_balance(&database, 10), 220, "bounty escrowed");
+
+    let buttons = bait_button_ids(&transport.sent_messages()[before]);
+    // Sniper was already in the lobby when the bounty was posted; leaving and clicking cannot steal it.
+    dispatch_command(&provider, "leave", 40, "Sniper", vec![]).await;
+    dispatch_component(&provider, &buttons[0].0, 40, "Sniper").await;
+
+    dispatch_component(&provider, &buttons[0].0, 20, "Mercenary").await;
+    assert_eq!(
+        read_player_balance(&database, 20),
+        10,
+        "bounty does not pay out before shuffle"
+    );
+
+    provider
+        .match_lobby_port()
+        .reset_after_shuffle(42, LobbyKind::Open)
+        .await
+        .expect("shuffle reset");
+    assert_eq!(read_player_balance(&database, 10), 220);
+    assert_eq!(
+        read_player_balance(&database, 40),
+        10,
+        "already-queued player cannot snipe bounty by leaving and clicking"
+    );
+    assert_eq!(
+        read_player_balance(&database, 20),
+        90,
+        "claimed bounty pays out on shuffle"
+    );
+
+    // Reopen lobby, post a targeted bounty, let bystander click (cannot steal), then reset -> refund.
+    *provider.handler.state.bait_rate_limiter.lock().unwrap() = RateLimiter::new();
+    dispatch_command(
+        &provider,
+        "lobby",
+        10,
+        "Rich",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+    let before_targeted = transport.sent_messages().len();
+    dispatch_command(
+        &provider,
+        "bait",
+        10,
+        "Rich",
+        vec![
+            bait_user_option(20, "Mercenary", false),
+            bait_bounty_option(50),
+        ],
+    )
+    .await;
+    assert_eq!(read_player_balance(&database, 10), 170);
+    let targeted_buttons = bait_button_ids(&transport.sent_messages()[before_targeted]);
+    // Bystander joins via button, but bounty stays reserved for target 20.
+    dispatch_component(&provider, &targeted_buttons[0].0, 30, "Other").await;
+    assert!(
+        lobby_snapshot(&provider, LobbyKind::Open)
+            .players
+            .contains(&AppUserId(30))
+    );
+
+    // Resetting the lobby refunds the escrowed 50 JC to Rich.
+    dispatch_command(
+        &provider,
+        "resetlobby",
+        10,
+        "Rich",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+    assert_eq!(
+        read_player_balance(&database, 10),
+        220,
+        "resetlobby refunds escrowed bounty"
+    );
+    assert_eq!(read_player_balance(&database, 30), 10);
+
+    // Clicking the old bait button after reset is rejected cleanly.
+    let stale_click = dispatch_component(&provider, &targeted_buttons[0].0, 20, "Mercenary").await;
+    assert!(first_followup_text(&stale_click).contains("older lobby"));
+}
+
+#[tokio::test]
+async fn bait_abuse_prevention_blocks_self_bot_curfew_loans_and_cooldowns() {
+    let database = database_with_players(&[(10, "Poster"), (20, "Target"), (30, "Helper")]);
+    set_player_balance(&database, 10, 200);
+    set_player_balance(&database, 30, 200);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+
+    // No open lobby yet.
+    let no_lobby = dispatch_command(&provider, "bait", 10, "Poster", vec![]).await;
+    assert!(first_followup_text(&no_lobby).contains("No active lobby"));
+
+    dispatch_command(
+        &provider,
+        "lobby",
+        10,
+        "Poster",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+
+    // Self-target and bot-target are rejected without consuming cooldown.
+    let self_bait = dispatch_command(
+        &provider,
+        "bait",
+        10,
+        "Poster",
+        vec![bait_user_option(10, "Poster", false)],
+    )
+    .await;
+    assert!(first_followup_text(&self_bait).contains("bait yourself"));
+
+    let bot_bait = dispatch_command(
+        &provider,
+        "bait",
+        10,
+        "Poster",
+        vec![bait_user_option(999, "Bot", true)],
+    )
+    .await;
+    assert!(first_followup_text(&bot_bait).contains("Bots"));
+
+    // Outstanding loan blocks bounty posting and refunds cooldown.
+    {
+        let connection = cama_db::open_runtime_connection(database.path()).expect("open db");
+        connection
+            .execute(
+                "INSERT INTO loan_state (discord_id, guild_id, outstanding_principal, outstanding_fee)
+                 VALUES (10, 42, 50, 10)",
+                [],
+            )
+            .expect("insert loan");
+    }
+    let loan_bait = dispatch_command(
+        &provider,
+        "bait",
+        10,
+        "Poster",
+        vec![bait_bounty_option(25)],
+    )
+    .await;
+    assert!(first_followup_text(&loan_bait).contains("outstanding loan"));
+
+    // Active curfew blocks targeting that user.
+    provider
+        .curfew_service()
+        .add_window(
+            20,
+            42,
+            "sleep",
+            0,
+            0,
+            23,
+            59,
+            Some("UTC"),
+            None,
+            None,
+            chrono::Utc::now(),
+        )
+        .expect("add curfew");
+    let curfew_bait = dispatch_command(
+        &provider,
+        "bait",
+        10,
+        "Poster",
+        vec![bait_user_option(20, "Target", false)],
+    )
+    .await;
+    assert!(first_followup_text(&curfew_bait).contains("curfew"));
+
+    // Valid trap succeeds, then immediate repeat by same user or another user hits cooldown.
+    let sent_before = transport.sent_messages().len();
+    let ok_bait = dispatch_command(&provider, "bait", 10, "Poster", vec![]).await;
+    assert!(first_followup_text(&ok_bait).contains("Bait cast"));
+    assert_eq!(transport.sent_messages().len(), sent_before + 1);
+
+    let user_cd = dispatch_command(&provider, "bait", 10, "Poster", vec![]).await;
+    assert!(first_followup_text(&user_cd).contains("try again in"));
+
+    let lobby_cd = dispatch_command(&provider, "bait", 30, "Helper", vec![]).await;
+    assert!(first_followup_text(&lobby_cd).contains("just baited"));
+}
+
+#[tokio::test]
+async fn ready_recovery_refunds_orphaned_bait_bounties_when_lobby_is_gone() {
+    let database = database_with_players(&[(10, "Poster")]);
+    set_player_balance(&database, 10, 200);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+
+    // Create an orphaned open bounty directly in SQLite (no open lobby exists).
+    let repo = cama_db::lobby_bait_repository::LobbyBaitRepository::new(database.path());
+    repo.create_bait(&cama_db::lobby_bait_repository::CreateLobbyBaitRequest {
+        guild_id: Some(42),
+        lobby_kind: LobbyKind::Open,
+        lobby_message_id: Some(1234),
+        channel_id: 9,
+        poster_id: 10,
+        target_id: None,
+        bounty_amount: 60,
+        headline: "ORPHAN".to_owned(),
+        body: "Orphaned bounty".to_owned(),
+        button_label: "Click".to_owned(),
+        duck_label: None,
+        embed_color: 0xf1_c4_0f,
+        max_active_bounties_per_poster: 1,
+        max_active_bounties_per_lobby: 3,
+        created_at: 1_786_100_000,
+    })
+    .expect("create orphaned bounty");
+    assert_eq!(read_player_balance(&database, 10), 140);
+
+    provider
+        .gateway_observer()
+        .ready_recovery(ReadyRecoveryContext::new(vec![42], Arc::new(NoMembers)))
+        .await;
+    assert_eq!(
+        read_player_balance(&database, 10),
+        200,
+        "startup recovery refunds orphaned bounty"
     );
 }

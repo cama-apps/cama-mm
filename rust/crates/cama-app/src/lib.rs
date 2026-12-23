@@ -68,6 +68,7 @@ pub mod hero_lookup;
 pub mod herogrid;
 pub mod jopat_match_routing;
 pub mod jopat_post_match;
+pub mod lobby_bait;
 pub mod lobby_runtime;
 pub mod lobby_service;
 pub mod mafia_flavor;
