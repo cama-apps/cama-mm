@@ -102,6 +102,7 @@ pub struct CreateLobbyBaitRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BaitCatchOutcome {
     pub bait: LobbyBaitRecord,
+    pub is_new_catch: bool,
     pub claimed_bounty: bool,
     pub already_claimed_by: Option<i64>,
 }
@@ -339,14 +340,16 @@ impl LobbyBaitRepository {
         Ok(Some(settled))
     }
 
-    /// Record a successful join clicked from this bait card and, when eligible,
-    /// claim an active bounty (reclaiming if a prior claimant left the lobby).
+    /// Record a successful join clicked from this bait card at most once per
+    /// `(bait_id, clicker_id)` and, on a new catch when eligible, claim an
+    /// active bounty (reclaiming if a prior claimant left the lobby).
     pub fn record_catch(
         &self,
         bait_id: i64,
         clicker_id: i64,
         current_lobby_players: &BTreeSet<i64>,
         allow_bounty_claim: bool,
+        now: i64,
     ) -> Result<BaitCatchOutcome, LobbyBaitRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -355,13 +358,28 @@ impl LobbyBaitRepository {
             return Err(LobbyBaitRepositoryError::NotActive);
         }
 
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO lobby_bait_catches (bait_id, user_id, caught_at)
+             VALUES (?1, ?2, ?3)",
+            params![bait_id, clicker_id, now],
+        )?;
+        let active_existing_claimer = bait
+            .claimed_by
+            .filter(|claimer| current_lobby_players.contains(claimer));
+        if inserted == 0 {
+            transaction.commit()?;
+            return Ok(BaitCatchOutcome {
+                bait,
+                is_new_catch: false,
+                claimed_bounty: false,
+                already_claimed_by: active_existing_claimer,
+            });
+        }
+
         let eligible_claimer = allow_bounty_claim
             && bait.bounty_amount > 0
             && clicker_id != bait.poster_id
             && bait.target_id.is_none_or(|target| target == clicker_id);
-        let active_existing_claimer = bait
-            .claimed_by
-            .filter(|claimer| current_lobby_players.contains(claimer));
         let claim_now = eligible_claimer && active_existing_claimer.is_none();
 
         if claim_now {
@@ -387,6 +405,7 @@ impl LobbyBaitRepository {
         transaction.commit()?;
         Ok(BaitCatchOutcome {
             bait: updated,
+            is_new_catch: true,
             claimed_bounty: claim_now,
             already_claimed_by: (!claim_now).then_some(active_existing_claimer).flatten(),
         })

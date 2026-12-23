@@ -109,6 +109,7 @@ fn bounty_escrows_claims_and_pays_out_on_shuffle_with_ledger_attribution() {
     let fixture = Fixture::new();
     fixture.add_player(1, GUILD, 200);
     fixture.add_player(2, GUILD, 50);
+    fixture.add_player(3, GUILD, 50);
 
     let created = fixture
         .repo
@@ -120,8 +121,9 @@ fn bounty_escrows_claims_and_pays_out_on_shuffle_with_ledger_attribution() {
     // Poster clicking their own bait cannot claim their own bounty.
     let self_click = fixture
         .repo
-        .record_catch(created.bait_id, 1, &BTreeSet::from([1]), true)
+        .record_catch(created.bait_id, 1, &BTreeSet::from([1]), true, NOW + 5)
         .expect("poster catch");
+    assert!(self_click.is_new_catch);
     assert!(!self_click.claimed_bounty);
     assert_eq!(self_click.bait.claimed_by, None);
     assert_eq!(self_click.bait.caught_count, 1);
@@ -129,27 +131,51 @@ fn bounty_escrows_claims_and_pays_out_on_shuffle_with_ledger_attribution() {
     // An already-queued player who left and clicked cannot snipe the bounty.
     let snipe = fixture
         .repo
-        .record_catch(created.bait_id, 2, &BTreeSet::from([1, 2]), false)
+        .record_catch(created.bait_id, 3, &BTreeSet::from([1, 3]), false, NOW + 10)
         .expect("snipe catch blocked from claiming");
+    assert!(snipe.is_new_catch);
     assert!(!snipe.claimed_bounty);
     assert_eq!(snipe.bait.claimed_by, None);
+    assert_eq!(snipe.bait.caught_count, 2);
 
-    // Another player clicking claims the bounty.
+    // Another player clicking claims the bounty once; leaving and clicking again cannot retrigger or increment.
     let catch = fixture
         .repo
-        .record_catch(created.bait_id, 2, &BTreeSet::from([1, 2]), true)
+        .record_catch(
+            created.bait_id,
+            2,
+            &BTreeSet::from([1, 2, 3]),
+            true,
+            NOW + 15,
+        )
         .expect("player 2 catch");
+    assert!(catch.is_new_catch);
     assert!(catch.claimed_bounty);
     assert_eq!(catch.bait.status, LobbyBaitStatus::Claimed);
     assert_eq!(catch.bait.claimed_by, Some(2));
+    assert_eq!(catch.bait.caught_count, 3);
     assert_eq!(fixture.balance(2, GUILD), 50, "payout waits until shuffle");
+
+    let repeat = fixture
+        .repo
+        .record_catch(
+            created.bait_id,
+            2,
+            &BTreeSet::from([1, 2, 3]),
+            true,
+            NOW + 20,
+        )
+        .expect("repeat player 2 catch is a no-op");
+    assert!(!repeat.is_new_catch);
+    assert!(!repeat.claimed_bounty);
+    assert_eq!(repeat.bait.caught_count, 3);
 
     let settled = fixture
         .repo
         .settle_for_shuffle(
             Some(GUILD),
             LobbyKind::Open,
-            &BTreeSet::from([1, 2]),
+            &BTreeSet::from([1, 2, 3]),
             NOW + 60,
         )
         .expect("settle on shuffle");
@@ -174,6 +200,7 @@ fn bounty_reclaims_if_claimer_leaves_and_refunds_if_unclaimed_or_reset() {
     fixture.add_player(1, GUILD, 300);
     fixture.add_player(2, GUILD, 10);
     fixture.add_player(3, GUILD, 10);
+    fixture.add_player(4, GUILD, 10);
 
     let bait = fixture
         .repo
@@ -181,28 +208,39 @@ fn bounty_reclaims_if_claimer_leaves_and_refunds_if_unclaimed_or_reset() {
         .expect("create bounty");
     let first = fixture
         .repo
-        .record_catch(bait.bait_id, 2, &BTreeSet::from([1, 2]), true)
+        .record_catch(bait.bait_id, 2, &BTreeSet::from([1, 2]), true, NOW + 10)
         .expect("player 2 claims");
+    assert!(first.is_new_catch);
     assert!(first.claimed_bounty);
 
     // While player 2 is still in the lobby, player 3 cannot steal the claim.
     let blocked = fixture
         .repo
-        .record_catch(bait.bait_id, 3, &BTreeSet::from([1, 2, 3]), true)
+        .record_catch(bait.bait_id, 3, &BTreeSet::from([1, 2, 3]), true, NOW + 15)
         .expect("player 3 catches without stealing");
+    assert!(blocked.is_new_catch);
     assert!(!blocked.claimed_bounty);
     assert_eq!(blocked.already_claimed_by, Some(2));
     assert_eq!(blocked.bait.claimed_by, Some(2));
 
-    // Once player 2 leaves the lobby, player 3 can reclaim it.
+    // Once player 2 leaves the lobby, a fresh clicker (player 4) can reclaim it,
+    // while repeat clickers (player 3) cannot retrigger.
+    let repeat_blocked = fixture
+        .repo
+        .record_catch(bait.bait_id, 3, &BTreeSet::from([1, 3]), true, NOW + 20)
+        .expect("repeat player 3 cannot retrigger");
+    assert!(!repeat_blocked.is_new_catch);
+    assert!(!repeat_blocked.claimed_bounty);
+
     let reclaimed = fixture
         .repo
-        .record_catch(bait.bait_id, 3, &BTreeSet::from([1, 3]), true)
-        .expect("player 3 reclaims after player 2 left");
+        .record_catch(bait.bait_id, 4, &BTreeSet::from([1, 4]), true, NOW + 25)
+        .expect("player 4 reclaims after player 2 left");
+    assert!(reclaimed.is_new_catch);
     assert!(reclaimed.claimed_bounty);
-    assert_eq!(reclaimed.bait.claimed_by, Some(3));
+    assert_eq!(reclaimed.bait.claimed_by, Some(4));
 
-    // If player 3 also left before shuffle, shuffle refunds poster.
+    // If player 4 also left before shuffle, shuffle refunds poster.
     let settled = fixture
         .repo
         .settle_for_shuffle(Some(GUILD), LobbyKind::Open, &BTreeSet::from([1]), NOW + 90)
@@ -210,7 +248,7 @@ fn bounty_reclaims_if_claimer_leaves_and_refunds_if_unclaimed_or_reset() {
     assert_eq!(settled[0].bait.status, LobbyBaitStatus::Refunded);
     assert_eq!(settled[0].recipient_id, Some(1));
     assert_eq!(fixture.balance(1, GUILD), 300);
-    assert_eq!(fixture.balance(3, GUILD), 10);
+    assert_eq!(fixture.balance(4, GUILD), 10);
 
     // Reset without shuffle also refunds claimed bounties.
     let second = fixture
@@ -219,7 +257,7 @@ fn bounty_reclaims_if_claimer_leaves_and_refunds_if_unclaimed_or_reset() {
         .expect("create second bounty");
     fixture
         .repo
-        .record_catch(second.bait_id, 2, &BTreeSet::from([1, 2]), true)
+        .record_catch(second.bait_id, 2, &BTreeSet::from([1, 2]), true, NOW + 100)
         .expect("claim second");
     let refunded = fixture
         .repo
@@ -308,8 +346,9 @@ fn targeted_bounty_and_duck_are_restricted_to_target_and_isolated_by_guild() {
     );
     let bystander = fixture
         .repo
-        .record_catch(bait.bait_id, 3, &BTreeSet::from([1, 3]), true)
+        .record_catch(bait.bait_id, 3, &BTreeSet::from([1, 3]), true, NOW + 12)
         .expect("bystander catch");
+    assert!(bystander.is_new_catch);
     assert!(!bystander.claimed_bounty);
     assert_eq!(bystander.bait.claimed_by, None);
 
@@ -332,8 +371,9 @@ fn targeted_bounty_and_duck_are_restricted_to_target_and_isolated_by_guild() {
     // Target can still cave and claim the bounty.
     let claimed = fixture
         .repo
-        .record_catch(bait.bait_id, 2, &BTreeSet::from([1, 2, 3]), true)
+        .record_catch(bait.bait_id, 2, &BTreeSet::from([1, 2, 3]), true, NOW + 25)
         .expect("target claim");
+    assert!(claimed.is_new_catch);
     assert!(claimed.claimed_bounty);
     assert_eq!(claimed.bait.claimed_by, Some(2));
 
