@@ -587,6 +587,15 @@ CREATE TABLE "loan_state" (
                 PRIMARY KEY (discord_id, guild_id)
             );
 
+-- table: lobby_bait_catches
+CREATE TABLE lobby_bait_catches (
+                bait_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                caught_at INTEGER NOT NULL,
+                PRIMARY KEY (bait_id, user_id),
+                FOREIGN KEY (bait_id) REFERENCES lobby_baits(bait_id) ON DELETE CASCADE
+            );
+
 -- table: lobby_baits
 CREATE TABLE lobby_baits (
                 bait_id INTEGER PRIMARY KEY AUTOINCREMENT,

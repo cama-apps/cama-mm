@@ -6956,3 +6956,103 @@ async fn ready_recovery_refunds_orphaned_bait_bounties_when_lobby_is_gone() {
         "startup recovery refunds orphaned bounty"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn bait_catch_announcement_expires_and_fires_once_per_user() {
+    let database = database_with_players(&[(10, "Creator"), (20, "Second"), (30, "Repeater")]);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+
+    dispatch_command(
+        &provider,
+        "lobby",
+        10,
+        "Creator",
+        vec![lobby_option(LobbyKind::Open)],
+    )
+    .await;
+    let before_bait = transport.sent_messages().len();
+    dispatch_command(&provider, "bait", 10, "Creator", vec![]).await;
+    let bait_msg = transport.sent_messages()[before_bait].clone();
+    let join_button = bait_button_ids(&bait_msg)[0].0.clone();
+
+    // First click by Repeater posts a catch announcement and edits the bait card to Caught: 1.
+    let sent_before_first = transport.sent_messages().len();
+    dispatch_component(&provider, &join_button, 30, "Repeater").await;
+    let first_catch = transport.sent_messages()[sent_before_first..]
+        .iter()
+        .find(|m| m.channel_id == 9)
+        .expect("first catch announcement posted")
+        .clone();
+    let bait_edits_after_first = transport
+        .state
+        .lock()
+        .unwrap()
+        .edits
+        .iter()
+        .filter(|(ch, msg, _)| *ch == bait_msg.channel_id && *msg == bait_msg.message_id)
+        .count();
+    assert_eq!(bait_edits_after_first, 1);
+
+    // Leave lobby and click the same bait button again: re-seats silently without
+    // posting another catch message or incrementing the bait embed.
+    dispatch_command(&provider, "leave", 30, "Repeater", vec![]).await;
+    let sent_before_repeat = transport.sent_messages().len();
+    dispatch_component(&provider, &join_button, 30, "Repeater").await;
+    assert!(
+        lobby_snapshot(&provider, LobbyKind::Open)
+            .players
+            .contains(&AppUserId(30))
+    );
+    assert!(
+        !transport.sent_messages()[sent_before_repeat..]
+            .iter()
+            .any(|m| m.channel_id == 9),
+        "repeat click by same user must not post another catch message"
+    );
+    let bait_edits_after_repeat = transport
+        .state
+        .lock()
+        .unwrap()
+        .edits
+        .iter()
+        .filter(|(ch, msg, _)| *ch == bait_msg.channel_id && *msg == bait_msg.message_id)
+        .count();
+    assert_eq!(
+        bait_edits_after_repeat, 1,
+        "repeat click by same user must not increment bait embed"
+    );
+
+    // A different user still increments the bait embed once and posts their own expiring catch notice.
+    let sent_before_second = transport.sent_messages().len();
+    dispatch_component(&provider, &join_button, 20, "Second").await;
+    let second_catch = transport.sent_messages()[sent_before_second..]
+        .iter()
+        .find(|m| m.channel_id == 9)
+        .expect("different user still triggers one catch announcement")
+        .clone();
+    let last_bait_footer = transport
+        .state
+        .lock()
+        .unwrap()
+        .edits
+        .iter()
+        .rev()
+        .find(|(ch, msg, _)| *ch == bait_msg.channel_id && *msg == bait_msg.message_id)
+        .and_then(|(_, _, msg)| msg.response.embeds.first())
+        .and_then(|embed| embed.footer.clone());
+    assert_eq!(last_bait_footer.as_deref(), Some("🪝 Caught: 2"));
+
+    // Both catch announcements stay up until the TTL elapses, then auto-delete.
+    tokio::time::sleep(bait::BAIT_CATCH_MESSAGE_LIFETIME - Duration::from_millis(1)).await;
+    {
+        let deleted = &transport.state.lock().unwrap().deleted;
+        assert!(!deleted.contains(&(first_catch.channel_id, first_catch.message_id)));
+        assert!(!deleted.contains(&(second_catch.channel_id, second_catch.message_id)));
+    }
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    tokio::task::yield_now().await;
+    let deleted = transport.state.lock().unwrap().deleted.clone();
+    assert!(deleted.contains(&(first_catch.channel_id, first_catch.message_id)));
+    assert!(deleted.contains(&(second_catch.channel_id, second_catch.message_id)));
+}
