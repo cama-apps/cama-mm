@@ -1071,3 +1071,74 @@ async fn test_multiple_concurrent_calls_only_one_creates() {
         4
     );
 }
+
+fn queued_lobby(created_at: &str, joined_at: &[&str]) -> LobbySnapshot {
+    let instant = |value: &str| value.parse::<DateTime<Utc>>().expect("RFC 3339 instant");
+    let players = users(1..=i64::try_from(joined_at.len()).expect("small roster"));
+    #[allow(clippy::cast_precision_loss)]
+    let player_join_times = players
+        .iter()
+        .copied()
+        .zip(
+            joined_at
+                .iter()
+                .map(|value| instant(value).timestamp() as f64),
+        )
+        .collect();
+    LobbySnapshot {
+        scope: scope(LobbyKind::Open),
+        created_by: Some(UserId(1)),
+        created_at_ns: instant(created_at)
+            .timestamp_nanos_opt()
+            .expect("representable instant"),
+        players,
+        player_join_times,
+        message_ids: LobbyMessageIds::default(),
+    }
+}
+
+#[test]
+fn lobby_is_left_over_from_six_am_eastern_in_winter_and_summer() {
+    for (created, before, at_reset) in [
+        (
+            "2026-01-15T03:00:00Z",
+            "2026-01-15T10:59:59Z",
+            "2026-01-15T11:00:00Z",
+        ),
+        (
+            "2026-07-15T03:00:00Z",
+            "2026-07-15T09:59:59Z",
+            "2026-07-15T10:00:00Z",
+        ),
+    ] {
+        let lobby = queued_lobby(created, &[created]);
+        assert!(!is_left_over_from_last_night(
+            &lobby,
+            before.parse().unwrap()
+        ));
+        assert!(is_left_over_from_last_night(
+            &lobby,
+            at_reset.parse().unwrap()
+        ));
+    }
+}
+
+#[test]
+fn late_reset_keeps_lobbies_with_a_join_or_creation_after_the_reset() {
+    let now = "2026-01-15T20:00:00Z".parse().unwrap();
+    let night = "2026-01-15T03:00:00Z";
+    let morning = "2026-01-15T15:00:00Z";
+    assert!(is_left_over_from_last_night(
+        &queued_lobby(night, &[night, night]),
+        now
+    ));
+    assert!(is_left_over_from_last_night(&queued_lobby(night, &[]), now));
+    assert!(!is_left_over_from_last_night(
+        &queued_lobby(night, &[night, morning]),
+        now
+    ));
+    assert!(!is_left_over_from_last_night(
+        &queued_lobby(morning, &[]),
+        now
+    ));
+}
