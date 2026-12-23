@@ -9,7 +9,8 @@ ratings, and tracks league stats. It also supports [Deadlock](DEADLOCK_HOSTING.m
 1. Register with `/player register`. Your Steam32 ID is the number in your
    Dotabuff player URL. Set your preferred positions with `/player roles`.
 2. Open a queue with `/lobby` or enter one with `/join`. The thread buttons
-   let you join or leave that queue. `/leave` leaves all open queues.
+   let you join or leave that queue. `/leave` leaves all open queues, and
+   `/bait` casts an AI callout, clickbait trap, or jopacoin bounty into chat.
    Queues left over from the night close at 6 AM Eastern.
 3. With ten or more players, run `/readycheck`. Players have seven minutes
    to confirm before they lose their spot. If they confirmed manually in

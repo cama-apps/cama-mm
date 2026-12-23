@@ -503,13 +503,17 @@ impl EconomyEventRepository {
                  ),0)),0) AS escrow
                  FROM deadlock_betting_markets m
                  WHERE m.guild_id=:gid AND m.status IN ('open','closed')
+             ), bait_totals AS (
+                 SELECT COALESCE(SUM(bounty_amount),0) AS bait_escrow
+                 FROM lobby_baits
+                 WHERE guild_id=:gid AND bounty_amount>0 AND status IN ('open','claimed')
              )
              SELECT p.player_count, p.player_wallets, p.positive_wallets,
                     p.visible_debt, COALESCE(r.reserve_available,0),
                     l.reserve_locked+COALESCE(r.reserve_first_game_pools,0)
                       +ds.daily+COALESCE(df.balance,0),
                     COALESCE(r.reserve_next_match_pot,0), pr.prediction_open_cash,
-                    d.duel_escrow+pb.brawl_escrow+m.mafia_escrow+b.bet_escrow+ds.escrow+de.escrow
+                    d.duel_escrow+pb.brawl_escrow+m.mafia_escrow+b.bet_escrow+ds.escrow+de.escrow+lb.bait_escrow
              FROM player_totals p
              CROSS JOIN locked_totals l
              CROSS JOIN prediction_totals pr
@@ -519,6 +523,7 @@ impl EconomyEventRepository {
              CROSS JOIN dota_seed ds
              CROSS JOIN bet_totals b
              CROSS JOIN deadlock_escrow de
+             CROSS JOIN bait_totals lb
              LEFT JOIN deadlock_betting_funds df ON df.guild_id=:gid
              LEFT JOIN reserve_totals r ON 1=1",
             rusqlite::named_params! {":gid": guild_id},
@@ -1735,6 +1740,45 @@ mod tests {
     }
 
     #[test]
+    fn lobby_bait_bounty_escrow_preserves_monetary_stock() {
+        let file = fixture();
+        seed_economy(file.path());
+        let connection = Connection::open(file.path()).unwrap();
+        let repository = EconomyEventRepository::new(file.path());
+        let sheet = || repository.capture_balance_sheet(Some(GUILD)).unwrap();
+        let starting = sheet();
+
+        connection
+            .execute_batch(&format!(
+                "UPDATE players SET jopacoin_balance=jopacoin_balance-80 WHERE guild_id={GUILD} AND discord_id=1;
+                 INSERT INTO lobby_baits VALUES ({GUILD},'open',80),(2,'open',80);"
+            ))
+            .unwrap();
+        let escrowed = sheet();
+        assert_eq!(escrowed.wager_escrow, 80);
+        assert_eq!(escrowed.monetary_stock, starting.monetary_stock);
+
+        connection
+            .execute_batch(&format!(
+                "UPDATE lobby_baits SET status='claimed' WHERE guild_id={GUILD};"
+            ))
+            .unwrap();
+        let claimed = sheet();
+        assert_eq!(claimed.wager_escrow, 80);
+        assert_eq!(claimed.monetary_stock, starting.monetary_stock);
+
+        connection
+            .execute_batch(&format!(
+                "UPDATE players SET jopacoin_balance=jopacoin_balance+80 WHERE guild_id={GUILD} AND discord_id=2;
+                 UPDATE lobby_baits SET status='paid' WHERE guild_id={GUILD};"
+            ))
+            .unwrap();
+        let paid = sheet();
+        assert_eq!(paid.wager_escrow, 0);
+        assert_eq!(paid.monetary_stock, starting.monetary_stock);
+    }
+
+    #[test]
     fn deadlock_funding_betting_and_refunds_preserve_monetary_stock() {
         let file = fixture();
         seed_economy(file.path());
@@ -2687,6 +2731,7 @@ mod tests {
         CREATE TABLE predictions (guild_id INTEGER,status TEXT,lp_pnl INTEGER);
         CREATE TABLE duel_challenges (guild_id INTEGER,status TEXT,wager INTEGER,issuance_fee INTEGER);
         CREATE TABLE pet_brawls (guild_id INTEGER,status TEXT,wager INTEGER,fee INTEGER);
+        CREATE TABLE lobby_baits (guild_id INTEGER,status TEXT,bounty_amount INTEGER);
         CREATE TABLE mafia_games (
             guild_id INTEGER,status TEXT,phase TEXT,entry_fee INTEGER,roster_size INTEGER
         );

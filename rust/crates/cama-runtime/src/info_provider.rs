@@ -941,6 +941,7 @@ fn help_embed(
         .field(
             "🎮 Lobby Management",
             "`/lobby` - Create or view the matchmaking lobby\n\
+             `/bait` - Bait players into an open lobby (optional target user or jopacoin bounty)\n\
              `/kick` - Kick a player (Admin or lobby creator only)\n\
              `/resetlobby` - Reset the current lobby (Admin or lobby creator only)\n\
              Use buttons in the thread to join/leave",

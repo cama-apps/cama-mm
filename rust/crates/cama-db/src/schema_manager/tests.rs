@@ -3681,3 +3681,53 @@ fn pet_brawls_reject_self_challenges_unknown_statuses_and_outside_winners() {
         .expect("brawl defaults");
     assert_eq!(defaults, (0, 0, 0, 0, None));
 }
+
+#[test]
+fn lobby_baits_schema_supports_fresh_upgrade_and_idempotent_retry() {
+    let file = NamedTempFile::new().expect("lobby baits fixture");
+    let fresh = initialize_or_migrate(file.path()).expect("fresh migration");
+    assert!(
+        fresh
+            .newly_applied
+            .contains(&"create_lobby_baits".to_owned())
+    );
+
+    let connection = Connection::open(file.path()).expect("open fixture");
+    // Check constraints reject invalid lobby_kind, negative bounty, and invalid status.
+    for (label, sql) in [
+        (
+            "invalid lobby_kind",
+            "INSERT INTO lobby_baits (guild_id, lobby_kind, channel_id, poster_id, headline, body, button_label, created_at)
+             VALUES (1, 'ranked', 2, 3, 'H', 'B', 'Btn', 100)",
+        ),
+        (
+            "negative bounty",
+            "INSERT INTO lobby_baits (guild_id, lobby_kind, channel_id, poster_id, bounty_amount, headline, body, button_label, created_at)
+             VALUES (1, 'open', 2, 3, -5, 'H', 'B', 'Btn', 100)",
+        ),
+        (
+            "invalid status",
+            "INSERT INTO lobby_baits (guild_id, lobby_kind, channel_id, poster_id, headline, body, button_label, status, created_at)
+             VALUES (1, 'open', 2, 3, 'H', 'B', 'Btn', 'bogus', 100)",
+        ),
+    ] {
+        assert!(connection.execute(sql, []).is_err(), "{label}");
+    }
+
+    // Simulate an older database before create_lobby_baits and verify upgrade + idempotent retry.
+    connection
+        .execute_batch(
+            "DROP TABLE lobby_baits;
+             DELETE FROM schema_migrations WHERE name = 'create_lobby_baits';",
+        )
+        .expect("simulate pre-lobby_baits database");
+    drop(connection);
+
+    let upgraded = initialize_or_migrate(file.path()).expect("upgrade migration");
+    assert_eq!(
+        upgraded.newly_applied,
+        vec!["create_lobby_baits".to_owned()]
+    );
+    let retry = initialize_or_migrate(file.path()).expect("idempotent retry");
+    assert!(retry.newly_applied.is_empty());
+}

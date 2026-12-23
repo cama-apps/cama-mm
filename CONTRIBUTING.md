@@ -81,6 +81,12 @@ Cover every behavior change and regression. If Git history explains an old
 requirement, capture it in a Rust test. Use fixed clocks, seeded randomness and
 fixtures. Avoid skipped tests and timing assumptions.
 
+Test invariants, state transitions, boundaries, and regressions — not copy or implementation trivia.
+
+- **Skip low-signal tests.** Do not write tests that only assert static strings, flavor/fallback text, prompt wording, trivial getters, enum/branch mirrors of the code you just wrote, or behavior already covered end-to-end by a higher-level test.
+- **Assert behavior, not phrasing.** Prefer checking state changes, balances, permissions, sanitization/security boundaries, and error paths over exact wording in embeds, replies, or templates.
+- **Consolidate redundant layers.** Keep unit tests for non-trivial logic (math, parsing, sanitization, state machines) and let integration tests cover wiring instead of duplicating the same scenario across domain, app, and runtime tests.
+
 - Test rules and services beside their modules. Replace external calls with
   fakes, including Discord, OpenDota and AI. Local HTTP tests need permission
   to listen on loopback.

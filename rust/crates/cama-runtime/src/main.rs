@@ -772,6 +772,7 @@ async fn run_serve() -> ExitCode {
     if let Err(error) = match_provider
         .attach_queue_hype(Arc::clone(&queue_hype))
         .and_then(|()| registration_provider.attach_queue_hype(queue_hype))
+        .and_then(|()| lobby_provider.attach_bait_ai(production_ai_service.clone()))
     {
         error!(%error, "queue hype composition refused startup");
         return ExitCode::from(1);

@@ -13,9 +13,11 @@ use std::time::Duration;
 use crate::blocking::{blocking, offload};
 use crate::replies::{followup, followup_ephemeral};
 use async_trait::async_trait;
+use cama_app::ai_services::AIService;
 use cama_app::curfew_service::CurfewService;
 use cama_app::draft::DraftStateManager;
 use cama_app::embeds::LobbyPlayer;
+use cama_app::lobby_bait::LobbyBaitGenerator;
 use cama_app::lobby_runtime::{
     LobbyCommandRuntime, LobbyRuntimeTransport, ResetLobbyOutcome, ResetLobbyRequest,
     ResetPendingMatchPort, ScopedPendingMatch, format_lobby_labels, is_left_over_from_last_night,
@@ -37,6 +39,7 @@ use cama_app::readycheck::{
 use cama_db::core_repositories::PlayerRepository;
 use cama_db::curfew::CurfewRepository;
 use cama_db::dota_bet_seed_repository::DotaBetSeedRepository;
+use cama_db::lobby_bait_repository::LobbyBaitRepository;
 use cama_db::low_priority_repository::LowPriorityRepository;
 use cama_db::moderation::{ModerationRepository, ModerationSource};
 use cama_db::pending_lobby::PendingLobbyRepository;
@@ -62,7 +65,8 @@ use tracing::{debug, warn};
 use crate::application_config::ApplicationConfig;
 use crate::curfew_sweep_worker::CurfewLobbyDisplayPort;
 use crate::discord_transport::{
-    DiscordEmoji, DiscordMessage, DiscordPresence, DiscordTransport, GuildPlayerNameDirectory,
+    DiscordEmoji, DiscordGuildPlayerNameResolver, DiscordMessage, DiscordPresence,
+    DiscordTransport, GuildPlayerNameDirectory, GuildPlayerNameResolver,
     resolve_guild_player_names,
 };
 use crate::first_game_pool_worker::FirstGamePoolDisplayPort;
@@ -71,6 +75,7 @@ use crate::gateway_events::{
 };
 use crate::lobby_daily_reset_worker::LobbyDailyResetPort;
 use crate::option_ext::{lobby_choice_option, selected_lobby};
+use crate::player_context::ProductionPlayerContext;
 use crate::push_notification_provider::PushNotificationHooks;
 use crate::raw_reactions::{RawReactionEvent, RawReactionKind, RawReactionObserver};
 use crate::readycheck_sweep_worker::ReadycheckSweepPort;
@@ -87,6 +92,8 @@ use crate::runtime_ports::{
 pub use crate::runtime_ports::{
     ConfirmedLobbyJoin, LobbyGambaSpectator, LobbyJoinObserver, MatchLobbySnapshot,
 };
+
+mod bait;
 
 const LEGACY_FROGLING_EMOJI_ID: u64 = 1_463_270_458_848_842_003;
 const LEGACY_SWORD_EMOJI: &str = "⚔️";
@@ -566,6 +573,12 @@ struct LobbyRuntimeState {
     join_observer: RwLock<Option<Arc<dyn LobbyJoinObserver>>>,
     push_notifications: RwLock<Option<PushNotificationHooks>>,
     membership_rate_limiter: StdMutex<RateLimiter>,
+    bait_rate_limiter: StdMutex<RateLimiter>,
+    bait_initial_players: StdMutex<BTreeMap<i64, BTreeSet<i64>>>,
+    baits: LobbyBaitRepository,
+    bait_generator: RwLock<Arc<LobbyBaitGenerator>>,
+    player_context: Arc<ProductionPlayerContext>,
+    bait_moderation: Arc<SqliteLobbyModeration>,
     display_locks: StdMutex<BTreeMap<LobbyScope, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -1809,7 +1822,16 @@ impl MatchLobbyPort {
         lobby_kind: LobbyKind,
     ) -> Result<bool, String> {
         let scope = LobbyScope::new(AppGuildId(guild_id), lobby_kind);
-        if let Some(lobby) = self.state.service.get_lobby(scope)
+        let pre_shuffle = self.state.service.get_lobby(scope);
+        let shuffled_players: BTreeSet<i64> = pre_shuffle
+            .as_ref()
+            .map(|lobby| lobby.players.iter().map(|id| id.0).collect())
+            .unwrap_or_default();
+        let notice_channel = pre_shuffle
+            .as_ref()
+            .and_then(|lobby| lobby.message_ids.thread_id.or(lobby.message_ids.channel_id))
+            .and_then(|id| to_u64(id.0).ok());
+        if let Some(lobby) = pre_shuffle
             && let Err(error) = self
                 .state
                 .close_lobby_display(scope, &lobby.message_ids, "Shuffled")
@@ -1822,6 +1844,9 @@ impl MatchLobbyPort {
         if !reset {
             return Ok(false);
         }
+        self.state
+            .settle_baits_after_shuffle(scope, &shuffled_players, notice_channel)
+            .await;
         let shuffled_readycheck = self.state.readychecks.readycheck_generation(scope);
         self.state.readychecks.reset_lobby(scope);
         if let Some(generation) = shuffled_readycheck {
@@ -2036,6 +2061,9 @@ impl LobbyRegistrationProvider {
             repository: DotaBetSeedRepository::new(database_path),
             daily_amount: config.first_game_pool_daily_amount,
         };
+        let player_names: Arc<dyn GuildPlayerNameResolver> =
+            Arc::new(DiscordGuildPlayerNameResolver::new(Arc::clone(&transport)));
+        let player_context = Arc::new(ProductionPlayerContext::new(database_path, player_names));
         let state = Arc::new(LobbyRuntimeState {
             players,
             pending_matches,
@@ -2056,6 +2084,12 @@ impl LobbyRegistrationProvider {
             join_observer: RwLock::new(None),
             push_notifications: RwLock::new(None),
             membership_rate_limiter: StdMutex::new(RateLimiter::new()),
+            bait_rate_limiter: StdMutex::new(RateLimiter::new()),
+            bait_initial_players: StdMutex::default(),
+            baits: LobbyBaitRepository::new(database_path),
+            bait_generator: RwLock::new(Arc::new(LobbyBaitGenerator::new(None))),
+            player_context,
+            bait_moderation: bait::bait_moderation(database_path),
             display_locks: StdMutex::default(),
         });
         Ok(Self {
@@ -2171,6 +2205,18 @@ impl LobbyRegistrationProvider {
             Some(hooks);
         Ok(())
     }
+
+    /// Attach the configured LLM service for `/bait` call-to-action generation.
+    pub fn attach_bait_ai(&self, ai: Option<Arc<AIService>>) -> Result<(), String> {
+        *self
+            .handler
+            .state
+            .bait_generator
+            .write()
+            .map_err(|_| "lobby bait generator lock was poisoned".to_owned())? =
+            Arc::new(LobbyBaitGenerator::new(ai));
+        Ok(())
+    }
 }
 
 impl RegistrationProvider for LobbyRegistrationProvider {
@@ -2226,10 +2272,15 @@ impl RegistrationProvider for LobbyRegistrationProvider {
             options: vec![lobby_option()],
             handler: self.handler.clone(),
         })?;
+        registry.command(bait::bait_command_spec(self.handler.clone()))?;
         // The Join/Leave buttons on every lobby message. Same handler, same
         // join and leave paths as the slash commands.
         registry.component(ComponentRoute {
             custom_id_prefix: LOBBY_BUTTON_PREFIX.to_owned(),
+            handler: self.handler.clone(),
+        })?;
+        registry.component(ComponentRoute {
+            custom_id_prefix: bait::LOBBY_BAIT_BUTTON_PREFIX.to_owned(),
             handler: self.handler.clone(),
         })
     }
@@ -2307,6 +2358,11 @@ impl InteractionHandler for LobbyInteractionHandler {
             ..
         } = request
         {
+            if custom_id.starts_with(bait::LOBBY_BAIT_BUTTON_PREFIX) {
+                return self
+                    .handle_bait_button(&custom_id, user_id, &user_display_name, responder)
+                    .await;
+            }
             return self
                 .handle_lobby_button(&custom_id, user_id, &user_display_name, responder)
                 .await;
@@ -2319,6 +2375,7 @@ impl InteractionHandler for LobbyInteractionHandler {
             "leave" => self.handle_leave(command, responder).await,
             "resetlobby" => self.handle_reset(command, responder).await,
             "readycheck" => self.handle_readycheck(command, responder).await,
+            "bait" => self.handle_bait(command, responder).await,
             name => Err(format!("unexpected lobby command {name}").into()),
         }
     }
@@ -3072,6 +3129,7 @@ impl LobbyInteractionHandler {
             .await;
         if let ResetLobbyOutcome::Reset { scope, .. } = outcome {
             self.state.readychecks.reset_lobby(scope);
+            self.state.refund_baits_after_reset(scope, None).await;
             let observer = self
                 .state
                 .join_observer
@@ -4465,10 +4523,20 @@ impl GatewayEventObserver for LobbyGatewayObserver {
                 message: format!("ready-check removal notice recovery: {error}"),
             }),
         }
-        let mut pending = self
-            .state
-            .service
-            .open_lobbies()
+        let open_lobbies = self.state.service.open_lobbies();
+        for &guild_id in &guilds {
+            if let Ok(signed_guild) = i64::try_from(guild_id) {
+                let open_kinds: BTreeSet<LobbyKind> = open_lobbies
+                    .iter()
+                    .filter(|lobby| lobby.scope.guild_id == AppGuildId(signed_guild))
+                    .map(|lobby| lobby.scope.kind)
+                    .collect();
+                self.state
+                    .refund_orphaned_baits_for_guild(AppGuildId(signed_guild), &open_kinds)
+                    .await;
+            }
+        }
+        let mut pending = open_lobbies
             .into_iter()
             .filter(|lobby| {
                 u64::try_from(lobby.scope.guild_id.0)

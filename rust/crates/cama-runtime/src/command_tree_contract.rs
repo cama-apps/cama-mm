@@ -270,7 +270,7 @@ pub fn validate_production_registry(
         }
     }
     let expected_top_level_count =
-        44 + usize::from(ask_present) + usize::from(pet_expected) + usize::from(deadlock_present);
+        45 + usize::from(ask_present) + usize::from(pet_expected) + usize::from(deadlock_present);
     if snapshot.top_level_commands.len() != expected_top_level_count {
         return Err(CommandTreeContractError::UnexpectedTopLevelCount {
             expected: expected_top_level_count,
@@ -584,6 +584,7 @@ mod tests {
             "leave",
             "readycheck",
             "resetlobby",
+            "bait",
             "setreminder",
             "mybets",
             "bets",
@@ -625,7 +626,7 @@ mod tests {
         let registry = fixture_registry(true, true);
         let snapshot =
             validate_production_registry(&registry, true).expect("valid command contract");
-        assert_eq!(snapshot.top_level_commands.len(), 46);
+        assert_eq!(snapshot.top_level_commands.len(), 47);
         assert!(
             snapshot
                 .direct_option_counts
@@ -651,7 +652,7 @@ mod tests {
             );
         }
         assert!(snapshot.top_level_commands.contains("ask"));
-        assert_eq!(snapshot.top_level_commands.len(), 46);
+        assert_eq!(snapshot.top_level_commands.len(), 47);
     }
 
     #[test]
@@ -666,7 +667,7 @@ mod tests {
                 .iter()
                 .all(|path| !path.starts_with("/pet "))
         );
-        assert_eq!(snapshot.top_level_commands.len(), 44);
+        assert_eq!(snapshot.top_level_commands.len(), 45);
     }
 
     #[test]

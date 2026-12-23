@@ -587,6 +587,31 @@ CREATE TABLE "loan_state" (
                 PRIMARY KEY (discord_id, guild_id)
             );
 
+-- table: lobby_baits
+CREATE TABLE lobby_baits (
+                bait_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL DEFAULT 0,
+                lobby_kind TEXT NOT NULL CHECK(lobby_kind IN ('open', 'lowskill')),
+                lobby_message_id INTEGER,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER,
+                poster_id INTEGER NOT NULL,
+                target_id INTEGER,
+                bounty_amount INTEGER NOT NULL DEFAULT 0 CHECK(bounty_amount >= 0),
+                headline TEXT NOT NULL,
+                body TEXT NOT NULL,
+                button_label TEXT NOT NULL,
+                duck_label TEXT,
+                embed_color INTEGER NOT NULL DEFAULT 15105570,
+                status TEXT NOT NULL DEFAULT 'open'
+                    CHECK(status IN ('open', 'claimed', 'paid', 'refunded', 'closed')),
+                claimed_by INTEGER,
+                caught_count INTEGER NOT NULL DEFAULT 0 CHECK(caught_count >= 0),
+                ducked_at INTEGER,
+                created_at INTEGER NOT NULL,
+                settled_at INTEGER
+            );
+
 -- table: lobby_state
 CREATE TABLE lobby_state (
                 lobby_id INTEGER NOT NULL,
@@ -2021,6 +2046,11 @@ CREATE INDEX idx_llm_attempts_workload
 
 -- index: idx_loan_state_guild
 CREATE INDEX idx_loan_state_guild ON loan_state(guild_id);
+
+-- index: idx_lobby_baits_guild_lobby_status
+CREATE INDEX idx_lobby_baits_guild_lobby_status
+            ON lobby_baits(guild_id, lobby_kind, status)
+            ;
 
 -- index: idx_lobby_suspensions_active_guild
 CREATE INDEX idx_lobby_suspensions_active_guild

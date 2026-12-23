@@ -10,6 +10,8 @@ pub mod core_repositories;
 pub mod dota_session_repository;
 #[path = "../../cama-db/src/dota_spectator.rs"]
 pub mod dota_spectator_repository;
+#[path = "../../cama-db/src/lobby_bait.rs"]
+pub mod lobby_bait_repository;
 #[path = "../../cama-db/src/match_correction.rs"]
 pub mod match_correction_repository;
 #[path = "../../cama-db/src/match_discovery.rs"]
