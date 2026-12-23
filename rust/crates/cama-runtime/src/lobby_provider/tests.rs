@@ -1993,6 +1993,57 @@ async fn inferred_creator_reset_runs_cleanup_and_clears_the_existing_schema_row(
 }
 
 #[tokio::test]
+async fn daily_reset_closes_left_over_lobbies_like_a_manual_reset() {
+    let database = database_with_players(&[(10, "Creator"), (20, "Second")]);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+    let observer = Arc::new(RecordingJoinObserver::default());
+    provider
+        .set_join_observer(observer.clone())
+        .expect("attach reset observer");
+    create_lobby_and_join_player(&provider, LobbyKind::Open, 10, "Creator", 20, "Second").await;
+    let now = chrono::Utc::now();
+
+    assert_eq!(provider.handler.reset_left_over_lobbies(now).await, 0);
+    assert_eq!(lobby_snapshot(&provider, LobbyKind::Open).players.len(), 2);
+
+    let next_day = now + chrono::Duration::days(1);
+    assert_eq!(provider.handler.reset_left_over_lobbies(next_day).await, 1);
+    assert_eq!(provider.handler.reset_left_over_lobbies(next_day).await, 0);
+
+    assert!(provider.handler.state.service.open_lobbies().is_empty());
+    let restarted = provider_for(&database, transport.clone());
+    assert!(restarted.handler.state.service.open_lobbies().is_empty());
+    let state = transport.state.lock().expect("transport state");
+    assert_eq!(state.archived.len(), 1);
+    assert_eq!(state.unpinned.len(), 1);
+    assert!(state.direct_messages.is_empty());
+    drop(state);
+    assert_eq!(
+        *observer.resets.lock().expect("reset observer"),
+        vec![(42, LobbyKind::Open)]
+    );
+}
+
+#[tokio::test]
+async fn daily_reset_waits_for_a_pending_match() {
+    let database = database_with_players(&[(10, "Creator"), (20, "Second")]);
+    let transport = Arc::new(RecordingTransport::default());
+    let provider = provider_for(&database, transport.clone());
+    create_lobby_and_join_player(&provider, LobbyKind::Open, 10, "Creator", 20, "Second").await;
+    let pending = pending_radio_match(&database, 1, None);
+    let next_day = chrono::Utc::now() + chrono::Duration::days(1);
+
+    assert_eq!(provider.handler.reset_left_over_lobbies(next_day).await, 0);
+    assert_eq!(lobby_snapshot(&provider, LobbyKind::Open).players.len(), 2);
+
+    cama_db::match_runtime::PendingMatchRepository::new(database.path())
+        .delete_pending_match(42, pending.pending_match_id)
+        .expect("delete pending match");
+    assert_eq!(provider.handler.reset_left_over_lobbies(next_day).await, 1);
+}
+
+#[tokio::test]
 async fn kind_scoped_reset_survives_restart_and_keeps_the_sibling_lobby() {
     let database = database_with_players(&[(10, "Creator")]);
     let transport = Arc::new(RecordingTransport::default());

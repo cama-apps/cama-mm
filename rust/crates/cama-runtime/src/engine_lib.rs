@@ -49,6 +49,7 @@ pub mod first_game_pool_worker;
 pub mod gamba_guild_source;
 pub mod gateway;
 pub mod health;
+pub mod lobby_daily_reset_worker;
 pub mod lobby_provider;
 pub mod mafia_provider;
 pub mod mana_auto_assign_worker;
@@ -155,6 +156,10 @@ pub use global_hooks::{GlobalInteractionHooks, UsageMonitor, UsageSnapshot};
 pub use health::{
     DEFAULT_MAX_HEARTBEAT_AGE, HealthCheckReport, HealthError, HealthReporter, HealthSnapshot,
     HealthStatus, check_health, health_path,
+};
+pub use lobby_daily_reset_worker::{
+    LOBBY_DAILY_RESET_WAKE_INTERVAL, LOBBY_DAILY_RESET_WORKER_NAME, LobbyDailyResetPort,
+    LobbyDailyResetWorker, lobby_daily_reset_worker_spec,
 };
 pub use lobby_provider::{
     ConfirmedLobbyJoin, LiveLobbyService, LobbyJoinObserver, LobbyProviderBuildError,

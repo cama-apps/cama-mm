@@ -12,16 +12,58 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Days, TimeZone, Utc};
+use chrono_tz::America::New_York;
 
 use crate::draft::DraftStateManager;
 use crate::lobby_service::{
-    LobbyClock, LobbyMessageIds, LobbyPlayerPort, LobbyScope, LobbyService, PendingMatchPort,
+    LobbyClock, LobbyMessageIds, LobbyPlayerPort, LobbyScope, LobbyService, LobbySnapshot,
+    PendingMatchPort,
 };
 use cama_domain::guild::{ChannelId, GuildId, MessageId, UserId};
 
 pub const RESET_NO_LOBBY_MESSAGE: &str =
     "❌ Join a lobby, or pass the `lobby` option to pick which lobby to reset.";
 pub const READYCHECK_NO_LOBBY_MESSAGE: &str = "❌ Join a lobby before running a ready check.";
+
+/// Eastern wall-clock hour at which lobbies left over from the night close.
+pub const LOBBY_DAILY_RESET_HOUR: u32 = 6;
+
+/// The most recent daily lobby reset at or before `now`.
+fn last_daily_reset(now: DateTime<Utc>) -> DateTime<Utc> {
+    let today = now.with_timezone(&New_York).date_naive();
+    let reset_on = |date: chrono::NaiveDate| {
+        let local = date
+            .and_hms_opt(LOBBY_DAILY_RESET_HOUR, 0, 0)
+            .expect("the reset hour is a valid time of day");
+        New_York
+            .from_local_datetime(&local)
+            .single()
+            .expect("daylight-saving changes in New York never touch 6 AM")
+            .to_utc()
+    };
+    let reset = reset_on(today);
+    if reset <= now {
+        reset
+    } else {
+        reset_on(today - Days::new(1))
+    }
+}
+
+/// Whether the lobby and everyone in it predate the last daily reset. A join
+/// after the reset keeps the lobby, so a late sweep (after downtime or a
+/// pending match) never removes someone who queued today.
+#[must_use]
+pub fn is_left_over_from_last_night(lobby: &LobbySnapshot, now: DateTime<Utc>) -> bool {
+    let reset = last_daily_reset(now);
+    #[allow(clippy::cast_precision_loss)]
+    let reset_seconds = reset.timestamp() as f64;
+    DateTime::from_timestamp_nanos(lobby.created_at_ns) < reset
+        && lobby
+            .player_join_times
+            .values()
+            .all(|joined_at| *joined_at < reset_seconds)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LobbySelectionError {

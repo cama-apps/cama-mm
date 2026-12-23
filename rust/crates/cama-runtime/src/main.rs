@@ -45,9 +45,9 @@ use cama_runtime::{
     TriviaRegistrationProvider, UsageMonitor, VanityTaxGatewayObserver,
     WrappedRegistrationProvider, check_health, curfew_sweep_worker_spec, dig_weather_worker_spec,
     duel_challenges_worker_spec, economy_events_worker_spec, first_game_pool_worker_spec,
-    mana_auto_assign_worker_spec, manashop_debt_worker_spec, pet_sweep_worker_spec,
-    prediction_digest_worker_spec, prediction_refresh_worker_spec, readycheck_sweep_worker_spec,
-    validate_production_registry,
+    lobby_daily_reset_worker_spec, mana_auto_assign_worker_spec, manashop_debt_worker_spec,
+    pet_sweep_worker_spec, prediction_digest_worker_spec, prediction_refresh_worker_spec,
+    readycheck_sweep_worker_spec, validate_production_registry,
 };
 use cama_runtime::{
     BettingRegistrationProvider, match_post_match_debrief_port, match_wager_refresh_port,
@@ -1167,6 +1167,8 @@ async fn run_serve() -> ExitCode {
         discord_transport.clone(),
     );
     let readycheck_sweep_worker = readycheck_sweep_worker_spec(lobby_provider.readycheck_sweep());
+    let lobby_daily_reset_worker =
+        lobby_daily_reset_worker_spec(lobby_provider.lobby_daily_reset());
     let parsed_refresh_worker = enrichment_provider.parsed_refresh_worker();
     let match_setup_recovery_worker = match_provider.setup_recovery_worker();
     let survey_recovery_worker = survey_provider.recovery_worker_spec();
@@ -1236,6 +1238,7 @@ async fn run_serve() -> ExitCode {
     .with_worker(match_setup_recovery_worker)
     .with_worker(curfew_sweep_worker)
     .with_worker(readycheck_sweep_worker)
+    .with_worker(lobby_daily_reset_worker)
     .with_worker(parsed_refresh_worker);
     if let Some(first_game_pool_worker) = first_game_pool_worker {
         runtime = runtime.with_worker(first_game_pool_worker);

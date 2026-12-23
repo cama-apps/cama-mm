@@ -18,7 +18,7 @@ use cama_app::draft::DraftStateManager;
 use cama_app::embeds::LobbyPlayer;
 use cama_app::lobby_runtime::{
     LobbyCommandRuntime, LobbyRuntimeTransport, ResetLobbyOutcome, ResetLobbyRequest,
-    ResetPendingMatchPort, ScopedPendingMatch, format_lobby_labels,
+    ResetPendingMatchPort, ScopedPendingMatch, format_lobby_labels, is_left_over_from_last_night,
 };
 use cama_app::lobby_service::{
     FirstGamePoolPreviewPort, FirstGamePoolPreviews, JoinContext, JoinFailure, LobbyCreationError,
@@ -69,6 +69,7 @@ use crate::first_game_pool_worker::FirstGamePoolDisplayPort;
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
 };
+use crate::lobby_daily_reset_worker::LobbyDailyResetPort;
 use crate::option_ext::{lobby_choice_option, selected_lobby};
 use crate::push_notification_provider::PushNotificationHooks;
 use crate::raw_reactions::{RawReactionEvent, RawReactionKind, RawReactionObserver};
@@ -1987,6 +1988,20 @@ impl ReadycheckSweepPort for ReadycheckSweep {
     }
 }
 
+#[derive(Clone)]
+struct LobbyDailyReset {
+    handler: Arc<LobbyInteractionHandler>,
+}
+
+#[async_trait]
+impl LobbyDailyResetPort for LobbyDailyReset {
+    async fn reset_left_over_lobbies(&self) -> usize {
+        self.handler
+            .reset_left_over_lobbies(chrono::Utc::now())
+            .await
+    }
+}
+
 impl LobbyRegistrationProvider {
     pub fn new(
         database_path: impl AsRef<Path>,
@@ -2105,6 +2120,14 @@ impl LobbyRegistrationProvider {
     #[must_use]
     pub fn readycheck_sweep(&self) -> Arc<dyn ReadycheckSweepPort> {
         Arc::new(ReadycheckSweep {
+            handler: Arc::clone(&self.handler),
+        })
+    }
+
+    /// Let the daily reset worker close lobbies left over from the night.
+    #[must_use]
+    pub fn lobby_daily_reset(&self) -> Arc<dyn LobbyDailyResetPort> {
+        Arc::new(LobbyDailyReset {
             handler: Arc::clone(&self.handler),
         })
     }
@@ -2988,16 +3011,63 @@ impl LobbyInteractionHandler {
         };
         let transport = InteractionLobbyTransport {
             state: Arc::clone(&self.state),
-            responder: Arc::clone(&responder),
+            responder: Some(responder),
         };
+        self.reset_lobby(&request, &transport).await;
+        Ok(())
+    }
+
+    /// Close every open lobby whose members all queued before the last daily
+    /// reset. A lobby that cannot be reset yet (pending match, draft, shuffle
+    /// in progress) is retried on the next wake.
+    async fn reset_left_over_lobbies(&self, now: chrono::DateTime<chrono::Utc>) -> usize {
+        let transport = InteractionLobbyTransport {
+            state: Arc::clone(&self.state),
+            responder: None,
+        };
+        let mut closed = 0;
+        for lobby in self.state.service.open_lobbies() {
+            if !is_left_over_from_last_night(&lobby, now) {
+                continue;
+            }
+            let request = ResetLobbyRequest {
+                guild_id: lobby.scope.guild_id,
+                user_id: AppUserId(0),
+                is_admin: true,
+                explicit_kind: Some(lobby.scope.kind),
+                interaction_channel_id: lobby.message_ids.channel_id.unwrap_or(AppChannelId(0)),
+            };
+            match self.reset_lobby(&request, &transport).await {
+                ResetLobbyOutcome::Reset {
+                    publication_failures,
+                    ..
+                } => {
+                    closed += 1;
+                    if !publication_failures.is_empty() {
+                        warn!(?publication_failures, "daily lobby reset cleanup failed");
+                    }
+                }
+                ResetLobbyOutcome::Refused { reason, .. } => {
+                    debug!(?reason, scope = ?lobby.scope, "daily lobby reset postponed");
+                }
+            }
+        }
+        closed
+    }
+
+    async fn reset_lobby(
+        &self,
+        request: &ResetLobbyRequest,
+        transport: &InteractionLobbyTransport,
+    ) -> ResetLobbyOutcome {
         let outcome = self
             .state
             .commands
             .reset_lobby(
-                &request,
+                request,
                 &self.state.pending_matches,
                 self.state.drafts.as_ref(),
-                &transport,
+                transport,
             )
             .await;
         if let ResetLobbyOutcome::Reset { scope, .. } = outcome {
@@ -3019,7 +3089,7 @@ impl LobbyInteractionHandler {
                 }
             }
         }
-        Ok(())
+        outcome
     }
 
     fn is_admin(&self, command: &CommandContext) -> bool {
@@ -4281,7 +4351,8 @@ fn selected_user(
 
 struct InteractionLobbyTransport {
     state: Arc<LobbyRuntimeState>,
-    responder: Arc<dyn InteractionResponder>,
+    /// `None` when the bot resets a lobby itself and nobody awaits a reply.
+    responder: Option<Arc<dyn InteractionResponder>>,
 }
 
 #[async_trait]
@@ -4333,7 +4404,10 @@ impl LobbyRuntimeTransport for InteractionLobbyTransport {
     }
 
     async fn respond_ephemerally(&self, content: &str) -> Result<(), String> {
-        followup_ephemeral(&self.responder, content).await
+        match &self.responder {
+            Some(responder) => followup_ephemeral(responder, content).await,
+            None => Ok(()),
+        }
     }
 }
 
