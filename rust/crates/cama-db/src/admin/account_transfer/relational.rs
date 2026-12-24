@@ -50,6 +50,7 @@ const PLAYER_REFERENCES: &[(&str, &[&str])] = &[
     ("economy_ledger_entries", &["actor_id"]),
     ("hostile_loss_events", &["victim_id", "actor_id"]),
     ("loan_state", &["discord_id"]),
+    ("lobby_bait_catches", &["user_id"]),
     ("lobby_baits", &["poster_id", "target_id", "claimed_by"]),
     ("lobby_state", &["created_by"]),
     ("lobby_suspensions", &["discord_id", "actor_id"]),

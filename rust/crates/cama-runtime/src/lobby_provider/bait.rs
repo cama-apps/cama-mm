@@ -21,7 +21,7 @@ use cama_domain::clock::{unix_now, unix_now_precise};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind, is_lowskill_eligible};
 use cama_domain::formatting::{escape_discord_text, format_duration_short};
 use cama_domain::guild::{GuildId as AppGuildId, UserId as AppUserId};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::blocking::{blocking, offload};
 use crate::discord_transport::{DiscordMessage, resolve_guild_player_names};
@@ -39,6 +39,8 @@ use super::{
 };
 
 pub(super) const LOBBY_BAIT_BUTTON_PREFIX: &str = "lobby_bait:";
+/// How long a bait catch announcement stays in the channel before auto-deleting.
+pub(super) const BAIT_CATCH_MESSAGE_LIFETIME: Duration = Duration::from_secs(60);
 
 const BAIT_USER_COOLDOWN_SCOPE: &str = "lobby-bait:user";
 const BAIT_TARGET_COOLDOWN_SCOPE: &str = "lobby-bait:target";
@@ -731,21 +733,27 @@ impl LobbyInteractionHandler {
                         });
                 let baits = self.state.baits.clone();
                 let catch = blocking("record lobby bait catch", move || {
-                    baits.record_catch(bait_id, player_id.0, &current_players, !was_initial_player)
+                    baits.record_catch(
+                        bait_id,
+                        player_id.0,
+                        &current_players,
+                        !was_initial_player,
+                        unix_now(),
+                    )
                 })
                 .await;
 
-                let clicker_name = self
-                    .state
-                    .render_player_name(scope.guild_id, player_id, Some(user_display_name))
-                    .await;
-                let count = updated_lobby
-                    .as_ref()
-                    .map_or(0, |lobby| lobby.players.len());
-                let ready = self.state.config.ready_threshold;
-
                 match catch {
-                    Ok(catch) => {
+                    Ok(catch) if catch.is_new_catch => {
+                        let clicker_name = self
+                            .state
+                            .render_player_name(scope.guild_id, player_id, Some(user_display_name))
+                            .await;
+                        let count = updated_lobby
+                            .as_ref()
+                            .map_or(0, |lobby| lobby.players.len());
+                        let ready = self.state.config.ready_threshold;
+
                         let footer = if catch.claimed_bounty {
                             format!(
                                 "💰 {} JC claimed by {} • Pays out on shuffle",
@@ -808,8 +816,8 @@ impl LobbyInteractionHandler {
                                 scope.kind.label()
                             )
                         };
-                        if let Ok(channel_id) = to_u64(catch.bait.channel_id)
-                            && let Err(error) = self
+                        if let Ok(channel_id) = to_u64(catch.bait.channel_id) {
+                            match self
                                 .state
                                 .transport
                                 .send_message(
@@ -819,10 +827,34 @@ impl LobbyInteractionHandler {
                                     )),
                                 )
                                 .await
-                        {
-                            warn!(%error, bait_id, "could not send bait catch announcement");
+                            {
+                                Ok(receipt) => {
+                                    let transport = Arc::clone(&self.state.transport);
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(BAIT_CATCH_MESSAGE_LIFETIME).await;
+                                        if let Err(error) = transport
+                                            .delete_message(receipt.channel_id, receipt.message_id)
+                                            .await
+                                        {
+                                            debug!(
+                                                %error,
+                                                bait_id,
+                                                "could not delete expired bait catch announcement"
+                                            );
+                                        }
+                                    });
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        %error,
+                                        bait_id,
+                                        "could not send bait catch announcement"
+                                    );
+                                }
+                            }
                         }
                     }
+                    Ok(_) => {}
                     Err(error) => {
                         warn!(%error, bait_id, "could not record lobby bait catch");
                     }

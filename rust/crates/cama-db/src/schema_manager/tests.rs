@@ -3691,6 +3691,11 @@ fn lobby_baits_schema_supports_fresh_upgrade_and_idempotent_retry() {
             .newly_applied
             .contains(&"create_lobby_baits".to_owned())
     );
+    assert!(
+        fresh
+            .newly_applied
+            .contains(&"create_lobby_bait_catches".to_owned())
+    );
 
     let connection = Connection::open(file.path()).expect("open fixture");
     // Check constraints reject invalid lobby_kind, negative bounty, and invalid status.
@@ -3714,11 +3719,12 @@ fn lobby_baits_schema_supports_fresh_upgrade_and_idempotent_retry() {
         assert!(connection.execute(sql, []).is_err(), "{label}");
     }
 
-    // Simulate an older database before create_lobby_baits and verify upgrade + idempotent retry.
+    // Simulate an older database before create_lobby_baits / create_lobby_bait_catches and verify upgrade + idempotent retry.
     connection
         .execute_batch(
-            "DROP TABLE lobby_baits;
-             DELETE FROM schema_migrations WHERE name = 'create_lobby_baits';",
+            "DROP TABLE lobby_bait_catches;
+             DROP TABLE lobby_baits;
+             DELETE FROM schema_migrations WHERE name IN ('create_lobby_baits', 'create_lobby_bait_catches');",
         )
         .expect("simulate pre-lobby_baits database");
     drop(connection);
@@ -3726,7 +3732,10 @@ fn lobby_baits_schema_supports_fresh_upgrade_and_idempotent_retry() {
     let upgraded = initialize_or_migrate(file.path()).expect("upgrade migration");
     assert_eq!(
         upgraded.newly_applied,
-        vec!["create_lobby_baits".to_owned()]
+        vec![
+            "create_lobby_baits".to_owned(),
+            "create_lobby_bait_catches".to_owned()
+        ]
     );
     let retry = initialize_or_migrate(file.path()).expect("idempotent retry");
     assert!(retry.newly_applied.is_empty());
