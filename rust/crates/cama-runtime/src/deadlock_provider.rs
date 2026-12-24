@@ -33,7 +33,7 @@ use crate::option_ext::{integer_option, string_option, user_option};
 use crate::registration::*;
 use crate::worker::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-draft"))]
 #[path = "deadlock_provider_tests.rs"]
 mod tests;
 

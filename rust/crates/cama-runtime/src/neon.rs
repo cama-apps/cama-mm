@@ -54,13 +54,13 @@ impl NeonDesk {
     }
 
     /// The model behind reworded lines and roasts, when there is one.
-    pub(crate) fn llm(&self) -> Option<&NeonLlm> {
+    pub fn llm(&self) -> Option<&NeonLlm> {
         self.llm.as_ref()
     }
 
     /// Ask the service for a line. Hooks read and write SQLite and can render
     /// an animation, so they run on the blocking pool.
-    pub(crate) async fn roll<T: Send + 'static>(
+    pub async fn roll<T: Send + 'static>(
         &self,
         hook: impl FnOnce(&mut NeonDegenService) -> Option<T> + Send + 'static,
     ) -> Option<T> {
@@ -78,7 +78,7 @@ impl NeonDesk {
 
     /// Roll for a line about `player` and post it. Returns whether there was
     /// one; without a channel there never is.
-    pub(crate) async fn fire(
+    pub async fn fire(
         &self,
         channel_id: Option<u64>,
         guild_id: i64,
@@ -97,7 +97,7 @@ impl NeonDesk {
 
     /// Post a line about `player` for a minute. A model rewords it off the
     /// caller's path, so no interaction or match recording waits for one.
-    pub(crate) async fn post(
+    pub async fn post(
         &self,
         channel_id: u64,
         guild_id: i64,
@@ -109,7 +109,7 @@ impl NeonDesk {
     }
 
     /// Like [`Self::post`], but the line stays in the channel.
-    pub(crate) async fn post_to_stay(
+    pub async fn post_to_stay(
         &self,
         channel_id: u64,
         guild_id: i64,
@@ -121,7 +121,7 @@ impl NeonDesk {
     }
 
     /// Post a line with its rendered text for a minute.
-    pub(crate) async fn post_as_written(&self, channel_id: u64, line: NeonResult) {
+    pub async fn post_as_written(&self, channel_id: u64, line: NeonResult) {
         send(&self.discord, channel_id, line, true).await;
     }
 
@@ -147,7 +147,7 @@ impl NeonDesk {
 
     /// Claim an event that may happen once per player and guild; false when it
     /// already did. Events about nobody in particular use player 0.
-    pub(crate) async fn claim(
+    pub async fn claim(
         &self,
         player: i64,
         guild_id: i64,
@@ -162,7 +162,7 @@ impl NeonDesk {
     }
 
     /// Whether an event was claimed before.
-    pub(crate) async fn is_claimed(
+    pub async fn is_claimed(
         &self,
         player: i64,
         guild_id: i64,
@@ -177,7 +177,7 @@ impl NeonDesk {
 }
 
 /// The Discord message for a line.
-pub(crate) fn neon_response(line: NeonResult) -> InteractionResponse {
+pub fn neon_response(line: NeonResult) -> InteractionResponse {
     let response =
         InteractionResponse::message(line.text_block.unwrap_or_default()).without_mentions();
     match line.gif_file {
@@ -228,16 +228,19 @@ async fn send(
     }
 }
 
-#[cfg(all(
-    test,
-    any(
-        feature = "runtime-test-dig",
-        feature = "runtime-test-draft",
-        feature = "runtime-test-match"
+#[cfg(any(
+    feature = "test-support",
+    all(
+        test,
+        any(
+            feature = "runtime-test-dig",
+            feature = "runtime-test-draft",
+            feature = "runtime-test-match"
+        )
     )
 ))]
 #[path = "neon/test_desk.rs"]
-pub(crate) mod test_desk;
+pub mod test_desk;
 #[cfg(all(test, feature = "runtime-test-match"))]
 #[path = "neon/tests.rs"]
 mod tests;

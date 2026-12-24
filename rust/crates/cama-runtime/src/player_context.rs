@@ -10,7 +10,8 @@ use cama_db::shop_runtime::ShopRuntimeRepository;
 
 use crate::discord_transport::GuildPlayerNameResolver;
 
-pub(crate) struct ProductionPlayerContext {
+#[doc(hidden)]
+pub struct ProductionPlayerContext {
     shop: ShopRuntimeRepository,
     gambling: GamblingStatsRepository,
     loans: LoanRepository,
@@ -18,10 +19,7 @@ pub(crate) struct ProductionPlayerContext {
 }
 
 impl ProductionPlayerContext {
-    pub(crate) fn new(
-        path: impl AsRef<Path>,
-        player_names: Arc<dyn GuildPlayerNameResolver>,
-    ) -> Self {
+    pub fn new(path: impl AsRef<Path>, player_names: Arc<dyn GuildPlayerNameResolver>) -> Self {
         Self {
             shop: ShopRuntimeRepository::new(path.as_ref()),
             gambling: GamblingStatsRepository::new(path.as_ref()),

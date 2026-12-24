@@ -349,7 +349,7 @@ fn lobby(settings: &LobbySettings) -> HostLobby {
 }
 
 struct Fixture {
-    _db: tempfile::NamedTempFile,
+    _db: crate::test_support::FastTestDatabase,
     worker: DotaHostWorker,
     port: FakePort,
     recorder: Arc<Recorder>,
@@ -361,8 +361,7 @@ impl Fixture {
     }
 
     fn new_at(lose_create_reply: bool, created_at: i64) -> Self {
-        let db = tempfile::NamedTempFile::new().unwrap();
-        crate::test_support::initialize_test_database(db.path()).unwrap();
+        let db = crate::test_support::fast_database();
         let config = DotaHostConfig::from_lookup(|key| {
             match key {
                 "DOTA_HOST_ENABLED" => Some("true"),
@@ -465,7 +464,7 @@ impl Fixture {
             db.path(),
             config,
             recorder.clone(),
-            Arc::new(crate::SerenityDiscordTransport::default()),
+            Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
             live,
         );
         let port = FakePort {
@@ -1595,7 +1594,7 @@ async fn restart_restores_live_match_from_saved_ids_without_a_lobby() {
         &f.worker.path,
         config,
         f.recorder.clone(),
-        Arc::new(crate::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
         live.clone(),
     );
     restarted.tick(&f.port, 1000).await.unwrap();

@@ -5,7 +5,7 @@
 mod recap_encoder;
 
 use cama_app::pet_assets::{RasterImage, decode_png_raster};
-use cama_runtime_engine::{
+use cama_runtime_spectator::{
     dota_live::{LiveMapFrame, normalize_live_league_games, normalize_realtime_stats},
     dota_spectator_map::render_map,
 };

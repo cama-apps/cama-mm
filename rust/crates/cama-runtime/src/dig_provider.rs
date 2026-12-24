@@ -198,154 +198,10 @@ struct DigBossNeonVictory {
     trophy_relic_drop: bool,
 }
 
-/// Whether a nonce-addressed Discord send was definitely rejected or may
-/// have been accepted before the transport failed. Only a definite rejection
-/// is safe to redirect to the interaction channel.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DigPublicSendFailureKind {
-    Rejected,
-    Ambiguous,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DigPublicSendFailure {
-    pub kind: DigPublicSendFailureKind,
-    pub message: String,
-}
-
-impl DigPublicSendFailure {
-    #[must_use]
-    pub fn rejected(message: impl Into<String>) -> Self {
-        Self {
-            kind: DigPublicSendFailureKind::Rejected,
-            message: message.into(),
-        }
-    }
-
-    #[must_use]
-    pub fn ambiguous(message: impl Into<String>) -> Self {
-        Self {
-            kind: DigPublicSendFailureKind::Ambiguous,
-            message: message.into(),
-        }
-    }
-}
-
-/// A narrow Discord seam for `/dig`'s channel and media policy.
-///
-/// The provider intentionally does not retain Serenity objects.  The live
-/// adapter resolves channels from the cache/HTTP boundary and tests can model
-/// the Python `require_dig_channel` fallback without a Discord client.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DigChannelSnapshot {
-    pub id: i64,
-    pub guild_id: Option<i64>,
-    pub parent_id: Option<i64>,
-    pub can_send: bool,
-    pub is_text: bool,
-}
-
-/// One public message returned by Discord's bounded channel-history lookup.
-/// Discord preserves a message nonce in the HTTP message model, so receipt
-/// recovery does not need to leak an internal marker into user-visible copy.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DigPublicHistoryMessage {
-    pub message_id: u64,
-    pub author_id: u64,
-    pub nonce: Option<String>,
-    /// Present for interaction responses/followups, whose webhook transport
-    /// cannot set a Discord nonce. Together with the immutable response body
-    /// this is the equivalent stable identity for the canonical fallback.
-    pub interaction_id: Option<u64>,
-    pub content: String,
-    pub embed_titles: Vec<Option<String>>,
-    pub embed_descriptions: Vec<Option<String>>,
-}
-
-/// Bounded history used to reconcile an accepted Discord send whose SQLite
-/// delivery CAS was interrupted before it could be persisted.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DigPublicHistory {
-    pub bot_user_id: u64,
-    pub messages: Vec<DigPublicHistoryMessage>,
-}
-
-#[async_trait]
-pub trait DigDiscordPort: Send + Sync {
-    async fn dig_channel(&self, channel_id: i64) -> Result<Option<DigChannelSnapshot>, String>;
-
-    async fn dig_channel_is_gamba(&self, guild_id: i64, channel_id: i64) -> Result<bool, String>;
-
-    async fn dig_user_avatar_url(
-        &self,
-        guild_id: i64,
-        user_id: i64,
-    ) -> Result<Option<String>, String>;
-
-    /// Send a public Dig result into the selected channel.  The interaction
-    /// responder remains responsible for the initial acknowledgement and
-    /// private replies.
-    async fn dig_send_public(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-    ) -> Result<(), String>;
-
-    /// Send with Discord's nonce de-duplication enabled and return the
-    /// accepted message identity. `nonce` is stable for one committed Dig
-    /// action part across retry and process restart.
-    async fn dig_send_public_once(
-        &self,
-        channel_id: i64,
-        response: InteractionResponse,
-        nonce: &str,
-    ) -> Result<InteractionMessageReceipt, DigPublicSendFailure>;
-
-    /// Ask Discord whether `channel_id` is permanently gone for this bot.
-    /// Consulted only after a delivery failed, so the success path never
-    /// pays for it. The default proves nothing, which keeps every alternate
-    /// transport on the retry contract.
-    async fn dig_destination_status(&self, _channel_id: i64) -> DiscordDestinationStatus {
-        DiscordDestinationStatus::Unknown
-    }
-
-    /// Tell a player privately why a committed result was closed without a
-    /// post. Transports without direct messages report an error so the
-    /// caller logs the dropped notice instead of assuming it was seen.
-    async fn dig_send_direct(
-        &self,
-        _user_id: i64,
-        _response: InteractionResponse,
-    ) -> Result<(), String> {
-        Err("Dig transport does not support direct messages".to_owned())
-    }
-
-    /// Add one of the authored result reactions to a committed Dig message.
-    ///
-    /// This is deliberately best-effort at the provider boundary: the Dig
-    /// transaction and its public message are already durable by the time a
-    /// reaction is attempted.  The default keeps isolated transports source
-    /// compatible; the Serenity adapter delegates to the existing
-    /// [`DiscordTransport`] reaction operation.
-    async fn dig_add_reaction(
-        &self,
-        _channel_id: i64,
-        _message_id: u64,
-        _emoji: &str,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Read at most `limit` recent messages at or after the supplied time.
-    /// Implementations must retain the Discord nonce and author identity.
-    async fn dig_public_history(
-        &self,
-        channel_id: i64,
-        after_unix_seconds: i64,
-        limit: usize,
-    ) -> Result<DigPublicHistory, String>;
-}
-
+pub use crate::discord_ports::{
+    DigChannelSnapshot, DigDiscordPort, DigPublicHistory, DigPublicHistoryMessage,
+    DigPublicSendFailure, DigPublicSendFailureKind,
+};
 pub use crate::runtime_ports::DigBonusDispatchPort;
 
 #[derive(Debug, thiserror::Error)]
@@ -582,7 +438,7 @@ impl DigRegistrationProvider {
     }
 
     /// Run one outbox recovery pass inline and return its report.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-test-dig"))]
     pub(crate) async fn recover_pending_deliveries(
         &self,
         guild_ids: &[u64],
@@ -592,7 +448,7 @@ impl DigRegistrationProvider {
 
     /// Await the background drain started by the last READY, if any, and
     /// return its final pass report.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-test-dig"))]
     pub(crate) async fn wait_for_pending_recovery(&self) -> Option<ReadyRecoveryReport> {
         let task = self
             .handler
@@ -605,7 +461,7 @@ impl DigRegistrationProvider {
     }
 
     /// Shorten the pause between retry passes of the background drain.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-test-dig"))]
     pub(crate) fn set_pending_recovery_retry(&self, interval: Duration) {
         if let Ok(mut slot) = self.handler.state.pending_recovery_retry.lock() {
             *slot = interval;
@@ -6096,7 +5952,7 @@ impl DigInteractionHandler {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-test-dig"))]
     async fn deliver_to_channel(
         &self,
         delivery: &DigRuntimeDeliverySnapshot,

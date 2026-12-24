@@ -1,3 +1,5 @@
+use crate::discord_transport::GuildPlayerNameDirectory;
+use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};

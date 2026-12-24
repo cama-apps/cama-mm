@@ -135,14 +135,7 @@ const DOUBLE_OR_NOTHING_LOSE_MESSAGES: &[&str] = &[
     "Remember when you had money? That was nice.",
 ];
 
-#[async_trait]
-pub trait ShopDiscordPort: Send + Sync {
-    async fn shop_user_avatar_url(
-        &self,
-        guild_id: i64,
-        user_id: i64,
-    ) -> Result<Option<String>, String>;
-}
+pub use crate::discord_ports::ShopDiscordPort;
 
 #[derive(Debug, Error)]
 pub enum ShopProviderBuildError {

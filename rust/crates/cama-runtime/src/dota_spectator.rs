@@ -1661,5 +1661,5 @@ fn apply_map_display_names(map: &mut LiveMapFrame, frame: &LiveAnnouncementFrame
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 mod tests;

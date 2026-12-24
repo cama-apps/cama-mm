@@ -37,20 +37,21 @@ use serenity::http::{CacheHttp, Http};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
-use crate::admin_provider::{AdminCommandSyncResult, AdminDiscordControl, AdminDiscordHealth};
-use crate::dig_bonus_runtime::DigBonusDiscordPort;
-use crate::dig_provider::{
+use crate::discord_ports::{
+    AdminCommandSyncResult, AdminDiscordControl, AdminDiscordHealth, DigBonusDiscordPort,
     DigChannelSnapshot, DigDiscordPort, DigPublicHistory, DigPublicHistoryMessage,
-    DigPublicSendFailure, DigPublicSendFailureKind,
+    DigPublicSendFailure, DigPublicSendFailureKind, DuelChannelKind, DuelChannelSnapshot,
+    DuelDiscordPort, DuelGuildSnapshot, ManaDiscordPort, ManaGuildMember, PetSweepDeliveryError,
+    PetSweepDiscordPort, PlayerTriviaDiscordPort, PredictionCommandDiscordPort,
+    PredictionDiscordPort, PredictionMarketSurface, ShopDiscordPort, SurveyDiscordPort,
+    SurveyDmError, SurveyDmErrorKind, SurveyDmHistory, SurveyEditError, SurveyEditErrorKind,
+    TriviaDiscordPort, WrappedDiscordPort, WrappedDiscordProfile,
 };
 use crate::discord_transport::{
     DiscordChannelName, DiscordDeliveryError, DiscordDestinationStatus, DiscordDirectMessageError,
     DiscordDirectMessageErrorKind, DiscordEmoji, DiscordGuildMemberRenderNames,
     DiscordGuildMemberSnapshot, DiscordMessage, DiscordMessageReceipt, DiscordMessageSnapshot,
     DiscordPresence, DiscordTransport, DiscordUserSnapshot, ScoutChannelPort,
-};
-use crate::duel_challenges_worker::{
-    DuelChannelKind, DuelChannelSnapshot, DuelDiscordPort, DuelGuildSnapshot,
 };
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::gamba_guild_source::{GambaDestination, GambaGuildSource};
@@ -62,12 +63,7 @@ use crate::gateway_events::{
 };
 use crate::global_hooks::GlobalInteractionHooks;
 use crate::ids::{signed_id, unsigned_id};
-use crate::mana_provider::{ManaDiscordPort, ManaGuildMember};
-use crate::pet_sweep_worker::{PetSweepDeliveryError, PetSweepDiscordPort};
 use crate::player_name_archive::PlayerNameArchive;
-use crate::player_trivia_provider::PlayerTriviaDiscordPort;
-use crate::prediction_provider::{PredictionCommandDiscordPort, PredictionMarketSurface};
-use crate::prediction_workers::PredictionDiscordPort;
 use crate::raw_reactions::{
     RawReactionEmoji, RawReactionEvent, RawReactionKind, RawReactionObservers,
 };
@@ -80,13 +76,6 @@ use crate::registration::{
     InteractionResponder, InteractionResponse, InteractionResponseError, InteractionTextInputStyle,
     InteractionValue, Registry,
 };
-use crate::shop_provider::ShopDiscordPort;
-use crate::survey_provider::{
-    SurveyDiscordPort, SurveyDmError, SurveyDmErrorKind, SurveyDmHistory, SurveyEditError,
-    SurveyEditErrorKind,
-};
-use crate::trivia_provider::TriviaDiscordPort;
-use crate::wrapped_provider::{WrappedDiscordPort, WrappedDiscordProfile};
 
 mod spectator;
 
@@ -3094,7 +3083,7 @@ impl PredictionDiscordPort for SerenityDiscordTransport {
     async fn prediction_market_text(&self, guild_id: i64, text: &str) -> String {
         PredictionCommandDiscordPort::prediction_display_text(self, guild_id, text)
             .await
-            .unwrap_or_else(|_| crate::prediction_workers::unresolved_prediction_text(text))
+            .unwrap_or_else(|_| crate::discord_ports::unresolved_prediction_text(text))
     }
 
     async fn prediction_player_names(
@@ -3205,7 +3194,7 @@ impl PredictionCommandDiscordPort for SerenityDiscordTransport {
         let context = self.context()?;
         let discord_guild: GuildId = typed_id(guild_id)?;
         Ok(
-            crate::prediction_workers::resolve_prediction_text(self, guild_id, text, |role_id| {
+            crate::discord_ports::resolve_prediction_text(self, guild_id, text, |role_id| {
                 let role_id: RoleId = typed_id(role_id).ok()?;
                 context
                     .cache

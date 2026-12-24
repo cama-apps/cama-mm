@@ -5,7 +5,7 @@ use cama_domain::dota_hosting::{DotaHostingOptions, FirstPick, HostingMode, Star
 
 use crate::registration::{InteractionOption, InteractionValue};
 
-pub(crate) const GAME_MODES: [(&str, i64); 11] = [
+pub const GAME_MODES: [(&str, i64); 11] = [
     ("All Pick", 1),
     ("Captains Mode", 2),
     ("Random Draft", 3),
@@ -18,12 +18,12 @@ pub(crate) const GAME_MODES: [(&str, i64); 11] = [
     ("Ranked All Pick", 22),
     ("Turbo", 23),
 ];
-pub(crate) const FIRST_PICKS: [(&str, &str); 3] = [
+pub const FIRST_PICKS: [(&str, &str); 3] = [
     ("Radiant", "radiant"),
     ("Dire", "dire"),
     ("Random", "random"),
 ];
-pub(crate) const VISIBILITIES: [(&str, i64); 2] = [("Public", 0), ("Unlisted", 2)];
+pub const VISIBILITIES: [(&str, i64); 2] = [("Public", 0), ("Unlisted", 2)];
 
 const SETTINGS: [&str; 8] = [
     "hosting",
@@ -36,14 +36,14 @@ const SETTINGS: [&str; 8] = [
     "visibility",
 ];
 
-pub(crate) fn has_settings(options: &[InteractionOption]) -> bool {
+pub fn has_settings(options: &[InteractionOption]) -> bool {
     options
         .iter()
         .any(|option| SETTINGS.contains(&option.name.as_str()))
 }
 
 /// Read the Dota lobby settings among `options`; other options are ignored.
-pub(crate) fn parse_settings(options: &[InteractionOption]) -> Result<DotaHostingOptions, String> {
+pub fn parse_settings(options: &[InteractionOption]) -> Result<DotaHostingOptions, String> {
     let mut settings = DotaHostingOptions::default();
     for option in options {
         let name = option.name.as_str();

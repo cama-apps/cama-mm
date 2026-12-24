@@ -123,7 +123,7 @@ impl DeadlockConfig {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-draft"))]
 mod tests {
     use super::*;
     #[test]

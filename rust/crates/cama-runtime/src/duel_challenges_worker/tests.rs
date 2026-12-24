@@ -1,3 +1,4 @@
+use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -825,7 +826,7 @@ fn production_spec_exposes_exact_worker_name_and_interval() {
     let spec = duel_challenges_worker_spec(
         &fixture.path,
         Some(MAIN_CHANNEL),
-        Arc::new(SerenityDiscordTransport::default()),
+        Arc::new(MockDiscord::default()),
         None,
         false,
     );

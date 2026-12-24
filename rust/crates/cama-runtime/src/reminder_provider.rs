@@ -23,7 +23,10 @@ use cama_domain::guild::{GuildId, UserId};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-#[cfg(all(test, any(feature = "runtime-test-dig", feature = "runtime-test-core")))]
+#[cfg(any(
+    feature = "test-support",
+    all(test, any(feature = "runtime-test-dig", feature = "runtime-test-core"))
+))]
 use cama_app::reminders::ScheduledReminder;
 
 use crate::application_config::ApplicationConfig;
@@ -181,7 +184,10 @@ impl ReminderRuntimeState {
             .map_err(|_| "reminder timer lock was poisoned".to_owned())
     }
 
-    #[cfg(all(test, any(feature = "runtime-test-dig", feature = "runtime-test-core")))]
+    #[cfg(any(
+        feature = "test-support",
+        all(test, any(feature = "runtime-test-dig", feature = "runtime-test-core"))
+    ))]
     fn task_snapshot(&self, key: ReminderTaskKey) -> Result<Option<ScheduledReminder>, String> {
         Ok(self.lock_service()?.task(key).cloned())
     }
@@ -472,15 +478,13 @@ pub struct ReminderHooks {
 }
 
 impl ReminderHooks {
-    pub(crate) async fn pause_delivery_for_transfer(
-        &self,
-    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    pub async fn pause_delivery_for_transfer(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         Arc::clone(&self.state.delivery_gate).write_owned().await
     }
 
     /// Caller holds the exclusive delivery guard through the database commit
     /// and this timer update. Must run on a blocking worker.
-    pub(crate) fn transfer_pending_blocking(&self, old: i64, new: i64) -> Result<(), String> {
+    pub fn transfer_pending_blocking(&self, old: i64, new: i64) -> Result<(), String> {
         let changed = self
             .state
             .lock_service()?
@@ -491,8 +495,11 @@ impl ReminderHooks {
         Ok(())
     }
 
-    #[cfg(all(test, any(feature = "runtime-test-dig", feature = "runtime-test-core")))]
-    pub(crate) fn test_task_snapshot(
+    #[cfg(any(
+        feature = "test-support",
+        all(test, any(feature = "runtime-test-dig", feature = "runtime-test-core"))
+    ))]
+    pub fn test_task_snapshot(
         &self,
         key: ReminderTaskKey,
     ) -> Result<Option<ScheduledReminder>, String> {

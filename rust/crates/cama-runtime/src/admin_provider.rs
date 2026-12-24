@@ -139,31 +139,14 @@ pub trait AdminMatchCorrectionControl: Send + Sync {
     ) -> Result<AdminCorrectMatchResult, AdminCorrectMatchError>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AdminDiscordHealth {
-    pub guild_count: usize,
-    pub latency_ms: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AdminCommandSyncResult {
-    pub command_count: usize,
-    pub guild_count: usize,
-}
-
-/// READY-attached Serenity cache/registry operations used by health and sync.
-#[async_trait]
-pub trait AdminDiscordControl: Send + Sync {
-    async fn health(&self) -> AdminDiscordHealth;
-    async fn sync_commands(&self) -> Result<AdminCommandSyncResult, String>;
-}
+pub use crate::discord_ports::{AdminCommandSyncResult, AdminDiscordControl, AdminDiscordHealth};
 
 #[derive(Clone)]
 pub struct AdminRuntimePorts {
     pub discord: Arc<dyn DiscordTransport>,
     pub discord_control: Arc<dyn AdminDiscordControl>,
     pub reminders: crate::reminder_provider::ReminderHooks,
-    pub classic_trivia: crate::trivia_provider::ClassicTriviaTransferGuard,
+    pub classic_trivia: crate::discord_ports::ClassicTriviaTransferGuard,
     pub lobby: Arc<dyn AdminLobbyControl>,
     pub matches: Arc<dyn AdminMatchControl>,
     pub match_corrections: Arc<dyn AdminMatchCorrectionControl>,

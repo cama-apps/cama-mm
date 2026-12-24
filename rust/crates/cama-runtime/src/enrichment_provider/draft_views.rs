@@ -726,7 +726,7 @@ fn draft_line(entry: &DraftMatchEntry, names: &GuildPlayerNameDirectory) -> Stri
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-match"))]
 mod tests {
     use super::*;
     use cama_db::match_draft::DrafterLeaderboardEntry;

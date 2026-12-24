@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blocking::{blocking, offload};
@@ -34,7 +34,7 @@ use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize};
 use cama_domain::mana::ManaEffects;
 use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -47,8 +47,8 @@ use crate::registration::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
     InteractionAttachment, InteractionButton, InteractionEmbed, InteractionHandler,
     InteractionHandlerError, InteractionMessageReceipt, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionResponseError, RegistrationError,
-    RegistrationProvider, RegistryBuilder,
+    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 use crate::{ApplicationConfig, ReminderHooks};
 
@@ -58,64 +58,7 @@ const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering...
 const QUESTION_GENERATION_RETRIES: usize = 15;
 const COMMAND_RATE_LIMIT: Duration = Duration::from_secs(5);
 
-#[async_trait]
-pub trait TriviaDiscordPort: Send + Sync {
-    /// True when this channel, or its thread parent, contains `gamba`.
-    async fn trivia_channel_is_gamba(&self, guild_id: i64, channel_id: i64)
-    -> Result<bool, String>;
-
-    /// Equivalent to discord.py's `display_avatar.url` for embed authors.
-    async fn trivia_user_avatar_url(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<String>, String>;
-
-    async fn edit_trivia_message(
-        &self,
-        channel_id: u64,
-        message_id: u64,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError>;
-
-    async fn delete_trivia_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
-}
-
-type TriviaPlayerLocks = BTreeMap<i64, Weak<RwLock<()>>>;
-
-/// A question in any guild holds its player's read guard from admission through
-/// the final leaderboard write. Recovery needs both players exclusively.
-#[derive(Clone, Default)]
-pub struct ClassicTriviaTransferGuard {
-    players: Arc<Mutex<TriviaPlayerLocks>>,
-}
-
-impl ClassicTriviaTransferGuard {
-    fn player(&self, user_id: i64) -> Arc<RwLock<()>> {
-        let mut players = self
-            .players
-            .lock()
-            .expect("trivia player lock map poisoned");
-        players.retain(|_, lock| lock.strong_count() != 0);
-        if let Some(lock) = players.get(&user_id).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(RwLock::new(()));
-        players.insert(user_id, Arc::downgrade(&lock));
-        lock
-    }
-
-    pub(crate) fn reserve_transfer(
-        &self,
-        old: i64,
-        new: i64,
-    ) -> Option<[OwnedRwLockWriteGuard<()>; 2]> {
-        Some([
-            self.player(old).try_write_owned().ok()?,
-            self.player(new).try_write_owned().ok()?,
-        ])
-    }
-}
+pub use crate::discord_ports::{ClassicTriviaTransferGuard, TriviaDiscordPort};
 
 #[derive(Clone)]
 pub struct TriviaRegistrationProvider {

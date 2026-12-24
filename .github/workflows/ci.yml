@@ -15,117 +15,138 @@ jobs:
   dependency-policy:
     name: Dependency policy
     runs-on: ubuntu-latest
+    outputs:
+      rust_changed: ${{ steps.changes.outputs.rust_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
+
+      - name: Detect Rust and CI changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          changed_files="$(git diff --name-only "$BASE_SHA" HEAD || true)"
+          if [[ -z "$changed_files" ]]; then
+            echo "rust_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          rust_changed=false
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            case "$file" in
+              docs/*) ;;
+              */*)
+                rust_changed=true
+                break
+                ;;
+              *.md) ;;
+              *)
+                rust_changed=true
+                break
+                ;;
+            esac
+          done <<< "$changed_files"
+          echo "rust_changed=$rust_changed" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
+        if: steps.changes.outputs.rust_changed == 'true'
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: 1.94.0
 
       - name: Install checksum-verified cargo-vet
+        if: steps.changes.outputs.rust_changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install-cargo-vet
 
       - name: Forbid new unaudited exemptions
+        if: steps.changes.outputs.rust_changed == 'true'
         run: .github/scripts/check-cargo-vet-exemptions "${{ github.event.pull_request.base.sha }}"
 
       # Fetching reads package manifests but does not compile build scripts.
       # Vetting must succeed before any job is allowed to build third-party code.
       - name: Fetch the locked dependency graph
+        if: steps.changes.outputs.rust_changed == 'true'
         run: cargo fetch --locked --manifest-path rust/Cargo.toml
 
       - name: Verify reviewed sources and dependency usage
+        if: steps.changes.outputs.rust_changed == 'true'
         run: .github/scripts/check-reviewed-dependencies
 
       - name: Require an approved dependency graph
+        if: steps.changes.outputs.rust_changed == 'true'
         run: cargo vet check --locked --manifest-path rust/Cargo.toml
 
   rust-tests:
     name: Rust tests (${{ matrix.name }})
     needs: dependency-policy
+    if: needs.dependency-policy.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        # Keep total concurrent jobs (13 test shards + rust-lint = 14) well
+        # below the 20-runner concurrency limit so heavy shards never queue.
+        # Every workspace crate in rust/Cargo.toml is listed explicitly.
         include:
-          - name: cama-domain
-            package: cama-domain
+          - name: core-and-steam
+            packages: -p cama-domain -p cama-steam
             arguments: --all-targets --all-features
-          - name: cama-steam
-            package: cama-steam
+            reviewed_deps: true
+          - name: db-slices
+            packages: >-
+              -p cama-db -p cama-db-dig -p cama-db-economy
+              -p cama-db-gameplay -p cama-db-platform
             arguments: --all-targets --all-features
-          - name: cama-db
-            package: cama-db
+          - name: db-core-match
+            packages: -p cama-db-core -p cama-db-match
             arguments: --all-targets --all-features
-          - name: cama-db-core
-            package: cama-db-core
-            arguments: --all-targets --all-features
-          - name: cama-db-dig
-            package: cama-db-dig
-            arguments: --all-targets --all-features
-          - name: cama-db-economy
-            package: cama-db-economy
-            arguments: --all-targets --all-features
-          - name: cama-db-gameplay
-            package: cama-db-gameplay
-            arguments: --all-targets --all-features
-          - name: cama-db-match
-            package: cama-db-match
-            arguments: --all-targets --all-features
-          - name: cama-db-platform
-            package: cama-db-platform
+          - name: app-slices
+            packages: >-
+              -p cama-app-dig -p cama-app-gameplay
+              -p cama-app-match -p cama-app-platform
             arguments: --all-targets --all-features
           - name: cama-app
-            package: cama-app
+            packages: -p cama-app
             arguments: --all-targets --all-features
-          - name: cama-app-dig
-            package: cama-app-dig
+            test_opt_level: "1"
+          - name: runtime-core-and-engine
+            packages: >-
+              -p cama-runtime-core -p cama-runtime-shared
+              -p cama-runtime-commands -p cama-runtime-engine
             arguments: --all-targets --all-features
-          - name: cama-app-gameplay
-            package: cama-app-gameplay
+          - name: runtime-dig
+            packages: -p cama-runtime-dig
             arguments: --all-targets --all-features
-          - name: cama-app-match
-            package: cama-app-match
+          - name: runtime-social
+            packages: -p cama-runtime-social
             arguments: --all-targets --all-features
-          - name: cama-app-platform
-            package: cama-app-platform
+          - name: runtime-economy
+            packages: -p cama-runtime-economy
             arguments: --all-targets --all-features
-          - name: cama-runtime-core
-            package: cama-runtime-core
+          - name: runtime-spectator
+            packages: -p cama-runtime-spectator
             arguments: --all-targets --all-features
-          - name: cama-runtime-commands
-            package: cama-runtime-commands
+          - name: runtime-lobby
+            packages: -p cama-runtime-lobby
             arguments: --all-targets --all-features
-          - name: cama-runtime
-            package: cama-runtime
+          - name: runtime-match
+            packages: -p cama-runtime-match
             arguments: --all-targets --all-features
-          - name: cama-runtime-shard-core
-            package: cama-runtime-engine
-            arguments: >-
-              --lib --no-default-features
-              --features runtime-test-core
-          - name: cama-runtime-shard-dig
-            package: cama-runtime-engine
-            arguments: >-
-              --lib --no-default-features
-              --features runtime-test-dig
-          - name: cama-runtime-shard-draft
-            package: cama-runtime-engine
-            arguments: >-
-              --lib --no-default-features
-              --features runtime-test-draft
-          - name: cama-runtime-shard-match
-            package: cama-runtime-engine
-            arguments: >-
-              --lib --no-default-features
-              --features runtime-test-match
+          - name: runtime-steam-and-bin
+            packages: -p cama-runtime-steam -p cama-runtime
+            arguments: --all-targets --all-features
     env:
       CARGO_TARGET_DIR: rust/target
       # CI failures already report assertion locations, while debug line tables
       # materially increase cold compile time and artifact size.
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.test_opt_level || '0' }}
       # The pinned compiler contains the experimental parallel frontend. Match
       # the four cores on public Linux runners without changing tool versions.
       RUSTC_BOOTSTRAP: "1"
@@ -138,32 +159,38 @@ jobs:
         with:
           toolchain: 1.94.0
 
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Restore Rust test cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          workspaces: "./rust -> target"
-          # Pull requests can restore trusted default-branch caches, while
-          # caches they create are isolated to this PR's merge ref. Restore the
-          # shared dependency cache warmed on main and avoid disposable uploads.
-          shared-key: rust-ci-tests
-          cache-workspace-crates: false
-          cache-on-failure: false
-          save-if: "false"
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          restore-keys: |
+            rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+            rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-
+
+      - name: Restore unchanged source timestamps
+        run: .github/scripts/cache-source-mtimes restore rust/target
 
       - name: Test ${{ matrix.name }}
         run: >-
           cargo test --locked --manifest-path rust/Cargo.toml
-          --package ${{ matrix.package }} ${{ matrix.arguments }}
+          ${{ matrix.packages }} ${{ matrix.arguments }}
 
       - name: Test reviewed dependency security patches
-        if: matrix.package == 'cama-steam'
+        if: matrix.reviewed_deps == true
         run: .github/scripts/test-reviewed-dependencies
 
   rust-lint:
     needs: dependency-policy
+    if: needs.dependency-policy.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: rust/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
       RUSTC_BOOTSTRAP: "1"
       RUSTFLAGS: "-Zthreads=4"
     steps:
@@ -175,14 +202,21 @@ jobs:
           toolchain: 1.94.0
           components: rustfmt, clippy
 
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Restore Rust lint cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          workspaces: "./rust -> target"
-          shared-key: rust-ci-lint
-          cache-workspace-crates: false
-          cache-on-failure: false
-          save-if: "false"
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          restore-keys: |
+            rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+            rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-
+
+      - name: Restore unchanged source timestamps
+        run: .github/scripts/cache-source-mtimes restore rust/target
 
       - name: Check Rust formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -193,17 +227,25 @@ jobs:
           --workspace --all-targets --all-features -- -D warnings
 
   # Preserve the existing required status while the full workspace suite runs
-  # package-by-package in parallel. Every workspace member is listed explicitly
+  # across balanced parallel shards. Every workspace member is listed explicitly
   # so adding a crate requires a deliberate CI update.
   rust:
     if: ${{ always() }}
-    needs: rust-tests
+    needs: [dependency-policy, rust-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Require every Rust test shard
         env:
+          DEP_POLICY_RESULT: ${{ needs.dependency-policy.result }}
+          RUST_CHANGED: ${{ needs.dependency-policy.outputs.rust_changed }}
           RUST_TEST_RESULT: ${{ needs.rust-tests.result }}
-        run: test "$RUST_TEST_RESULT" = success
+        run: |
+          test "$DEP_POLICY_RESULT" = success
+          if [ "$RUST_CHANGED" = false ]; then
+            echo "No Rust or CI inputs changed; skipping Rust test shards."
+            exit 0
+          fi
+          test "$RUST_TEST_RESULT" = success
 
   # Retain the existing required status context without rebuilding the release
   # artifact on every PR. The main-only Release workflow owns compilation,

@@ -10,7 +10,7 @@ use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 use crate::push_notification_provider::{PushNotificationRegistrationProvider, PushPublisher};
 use crate::raw_reactions::RawReactionEmoji;
 use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 use cama_app::moderation::{CreateSuspension, ModerationService};
 use cama_db::core_repositories::NewPlayer;
 use cama_db::low_priority_repository::{LowPriorityRepository, SetLowPriorityInput};
@@ -22,7 +22,6 @@ use cama_db::push_notifications::{
 };
 use cama_domain::curfew::CurfewWindow;
 use chrono::Timelike;
-use tempfile::NamedTempFile;
 
 #[derive(Default)]
 struct CapturedResponses {
@@ -757,8 +756,7 @@ fn registration_exposes_the_complete_lobby_command_surface() {
         }
     }
 
-    let database = tempfile::NamedTempFile::new().expect("temporary lobby database");
-    initialize_or_migrate(database.path()).expect("initialize Python-compatible schema");
+    let database = fast_database();
     let provider = LobbyRegistrationProvider::new(
         database.path(),
         LobbyRuntimeConfig {
@@ -810,9 +808,8 @@ fn runtime_config() -> LobbyRuntimeConfig {
     }
 }
 
-fn database_with_players(players: &[(i64, &str)]) -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary lobby database");
-    initialize_or_migrate(database.path()).expect("initialize Python-compatible schema");
+fn database_with_players(players: &[(i64, &str)]) -> FastTestDatabase {
+    let database = fast_database();
     let repository = PlayerRepository::new(database.path());
     for (player_id, name) in players {
         let mut player = NewPlayer::new(*player_id, *name, Some(42));
@@ -824,7 +821,7 @@ fn database_with_players(players: &[(i64, &str)]) -> NamedTempFile {
 }
 
 fn provider_for(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     transport: Arc<RecordingTransport>,
 ) -> LobbyRegistrationProvider {
     LobbyRegistrationProvider::new(
@@ -837,7 +834,7 @@ fn provider_for(
 }
 
 fn provider_for_admin(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     transport: Arc<RecordingTransport>,
     admin_user_id: u64,
 ) -> LobbyRegistrationProvider {
@@ -3172,7 +3169,7 @@ fn seed_readycheck(
 }
 
 async fn unconfirmed_readycheck_fixture(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     transport: Arc<RecordingTransport>,
 ) -> LobbyRegistrationProvider {
     let provider = provider_for(database, transport.clone());
@@ -3800,7 +3797,7 @@ async fn readycheck_push_notification_is_suppressed_for_a_partial_lobby() {
 /// provider is rebuilt after aging because the live in-memory lobby state
 /// does not observe a direct repository write.
 async fn full_lobby_readycheck_fixture(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     transport: &Arc<RecordingTransport>,
     push_publisher: Arc<RecordingPushPublisher>,
 ) -> LobbyRegistrationProvider {
@@ -3843,7 +3840,7 @@ async fn full_lobby_readycheck_fixture(
 /// member: only resolvable members land in the `mentionable` set that the
 /// readycheck's push notification is filtered against.
 fn attach_push_hooks_for_player_20(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     transport: &Arc<RecordingTransport>,
     push_publisher: Arc<RecordingPushPublisher>,
     provider: &LobbyRegistrationProvider,
@@ -4928,7 +4925,7 @@ async fn radio_on_foreign_or_non_lobby_messages_does_not_subscribe() {
 }
 
 fn pending_radio_match(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     message: i64,
     hosting: Option<&str>,
 ) -> cama_db::match_runtime::PendingMatchRecord {
@@ -6546,7 +6543,7 @@ fn scripted_ai_service(reply: &str) -> (Arc<AIService>, Arc<Mutex<Vec<String>>>)
     )
 }
 
-fn set_player_balance(database: &NamedTempFile, player_id: i64, balance: i64) {
+fn set_player_balance(database: &FastTestDatabase, player_id: i64, balance: i64) {
     let connection = cama_db::open_runtime_connection(database.path()).expect("open db");
     connection
         .execute(
@@ -6556,7 +6553,7 @@ fn set_player_balance(database: &NamedTempFile, player_id: i64, balance: i64) {
         .expect("update balance");
 }
 
-fn read_player_balance(database: &NamedTempFile, player_id: i64) -> i64 {
+fn read_player_balance(database: &FastTestDatabase, player_id: i64) -> i64 {
     let connection = cama_db::open_runtime_connection(database.path()).expect("open db");
     connection
         .query_row(

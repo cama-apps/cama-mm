@@ -365,7 +365,7 @@ async fn trivia_start_schedules_the_opted_in_players_claimed_cooldown() {
         let hooks = crate::ReminderRegistrationProvider::new(
             &fixture.path,
             &config,
-            Arc::new(crate::SerenityDiscordTransport::default()),
+            Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
         )
         .hooks();
         let cache = tempfile::tempdir().unwrap();

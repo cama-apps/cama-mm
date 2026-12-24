@@ -18,7 +18,7 @@ use crate::discord_transport::GuildPlayerNameResolver;
 use crate::player_context::ProductionPlayerContext;
 
 /// Longest a caller waits for model text before using its fallback.
-pub(crate) const NEON_LLM_BUDGET: Duration = Duration::from_secs(8);
+pub const NEON_LLM_BUDGET: Duration = Duration::from_secs(8);
 const NEON_FEATURE: &str = "neon.event";
 const NEON_MAX_TOKENS: u32 = 2_000;
 const NEON_TEXT_MAX_CHARS: usize = 1_800;
@@ -47,7 +47,7 @@ impl NeonLlm {
         ))
     }
 
-    pub(crate) fn new(ai: Arc<AIService>, players: Arc<dyn PlayerContextPort>) -> Self {
+    pub fn new(ai: Arc<AIService>, players: Arc<dyn PlayerContextPort>) -> Self {
         Self { ai, players }
     }
 

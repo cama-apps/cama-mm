@@ -115,7 +115,7 @@ const DIRE: [(f64, f64); 17] = [
     (84.0, 24.0),
 ];
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 mod tests {
     use super::*;
 

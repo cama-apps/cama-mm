@@ -872,7 +872,7 @@ fn font() -> Option<&'static Font> {
     dejavu_font(DejaVuFace::Sans)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 mod tests {
     use super::*;
     use crate::dota_live::LiveMapBuilding;

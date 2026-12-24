@@ -13,6 +13,7 @@ default = ["runtime-test-all"]
 runtime-test-all = [
     "runtime-test-core",
     "runtime-test-dig",
+    "runtime-test-dota",
     "runtime-test-draft",
     "runtime-test-match",
 ]
@@ -23,6 +24,10 @@ runtime-test-core = [
 runtime-test-dig = [
     "cama-runtime-commands/runtime-test-dig",
     "cama-runtime-engine/runtime-test-dig",
+]
+runtime-test-dota = [
+    "cama-runtime-commands/runtime-test-dota",
+    "cama-runtime-engine/runtime-test-dota",
 ]
 runtime-test-draft = [
     "cama-runtime-commands/runtime-test-draft",
@@ -50,7 +55,14 @@ cama-app = { path = "../cama-app" }
 cama-db = { path = "../cama-db" }
 cama-domain = { path = "../cama-domain" }
 cama-runtime-commands = { path = "../cama-runtime-commands", default-features = false }
+cama-runtime-dig = { path = "../cama-runtime-dig", default-features = false }
+cama-runtime-economy = { path = "../cama-runtime-economy", default-features = false }
 cama-runtime-engine = { path = "../cama-runtime-engine", default-features = false }
+cama-runtime-lobby = { path = "../cama-runtime-lobby", default-features = false }
+cama-runtime-match = { path = "../cama-runtime-match", default-features = false }
+cama-runtime-social = { path = "../cama-runtime-social", default-features = false }
+cama-runtime-spectator = { path = "../cama-runtime-spectator", default-features = false }
+cama-runtime-steam = { path = "../cama-runtime-steam", default-features = false }
 async-trait.workspace = true
 chrono.workspace = true
 fastrand.workspace = true

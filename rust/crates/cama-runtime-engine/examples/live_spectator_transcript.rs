@@ -3,7 +3,7 @@
 use cama_domain::live_announcements::{
     AnnouncementMemory, LiveAnnouncementFrame, announcement_message_with_memory,
 };
-use cama_runtime_engine::dota_live::{
+use cama_runtime_spectator::dota_live::{
     DOTA_LIVE_MAX_BODY_BYTES, LiveMatchSnapshot, normalize_live_league_games,
     normalize_realtime_stats,
 };
@@ -157,7 +157,7 @@ fn replay(out: &Path) -> Result<(), String> {
             .ok_or("raw match identity mismatch")?;
         let frame = snapshot.announcement_frame.ok_or("raw frame incomplete")?;
         if let Some(map) = &snapshot.map_frame {
-            let bytes = cama_runtime_engine::dota_spectator_map::render_map(map)?;
+            let bytes = cama_runtime_spectator::dota_spectator_map::render_map(map)?;
             fs::write(out.join(format!("map-{}.png", map.game_time)), bytes)
                 .map_err(|_| "cannot write map preview")?;
         }

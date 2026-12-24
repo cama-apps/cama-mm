@@ -311,7 +311,7 @@ impl DotaHostPort for SimulatedHost {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 mod tests {
     use super::*;
 

@@ -1265,9 +1265,10 @@ async fn schedule_dig_reminder_is_a_noop_without_a_reminder_service() {
 async fn failed_reminder_reconciliation_does_not_interrupt_a_committed_dig() {
     let (database, base, _discord) = fixture();
     let invalid_store = tempdir().expect("invalid reminder store directory");
-    let reminder = crate::reminder_provider::tests::test_provider(
+    let reminder = crate::reminder_provider::ReminderRegistrationProvider::new(
         invalid_store.path(),
-        Arc::new(crate::reminder_provider::tests::MockDiscord::default()),
+        &config(),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let provider = DigRegistrationProvider::with_media(
         database.path(),
@@ -1322,9 +1323,10 @@ async fn resolved_boss_reconciles_the_dig_reminder_callback() {
             rusqlite::params![USER as i64, GUILD as i64, now],
         )
         .expect("enable boss callback reminder");
-    let reminder = crate::reminder_provider::tests::test_provider(
+    let reminder = crate::reminder_provider::ReminderRegistrationProvider::new(
         database.path(),
-        Arc::new(crate::reminder_provider::tests::MockDiscord::default()),
+        &config(),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let provider = DigRegistrationProvider::with_media(
         database.path(),

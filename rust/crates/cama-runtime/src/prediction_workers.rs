@@ -21,15 +21,12 @@ use cama_db::prediction_worker_repository::{
 };
 use cama_db::predictions_repository::{Book, MarketSnapshot};
 use cama_domain::clock::{SharedClock, SystemClock};
-use cama_domain::discord_content::UNKNOWN_PLAYER;
 use chrono::{DateTime, TimeZone, Utc};
 use tracing::{info, warn};
 
 use crate::discord_transport::{
-    DiscordDestinationStatus, DiscordMessage, DiscordTransport, GuildPlayerNameDirectory,
-    resolve_guild_player_names,
+    DiscordDestinationStatus, DiscordMessage, DiscordTransport, resolve_guild_player_names,
 };
-use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::gamba_guild_source::{GambaDestination, GambaGuildSource};
 use crate::registration::{InteractionAttachment, InteractionEmbed, InteractionResponse};
 use crate::{ApplicationConfig, BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
@@ -81,72 +78,10 @@ fn configured_duration(seconds: i64) -> Duration {
     Duration::from_secs(u64::try_from(seconds.max(1)).unwrap_or(u64::MAX))
 }
 
-#[async_trait]
-pub trait PredictionDiscordPort: FirstGamePoolGuildSource + Send + Sync {
-    /// Fetch the persisted message before reviving its thread, then render the
-    /// live market embed/chart while retaining the existing persistent view.
-    async fn edit_prediction_market_message(
-        &self,
-        thread_id: i64,
-        message_id: i64,
-        message: DiscordMessage,
-    ) -> Result<(), String>;
-
-    /// Revive an archived market thread with the one-week archive window and
-    /// send its activity summary.
-    async fn send_prediction_thread_message(
-        &self,
-        thread_id: i64,
-        message: DiscordMessage,
-    ) -> Result<(), String>;
-
-    /// Market text with mentions rendered as readable player and role
-    /// names, never as IDs or mention markup.
-    async fn prediction_market_text(&self, guild_id: i64, text: &str) -> String;
-
-    /// Readable names for the traders listed on a market message.
-    async fn prediction_player_names(
-        &self,
-        guild_id: i64,
-        player_ids: &[i64],
-    ) -> GuildPlayerNameDirectory;
-
-    /// Whether Discord reports a market thread deleted or inaccessible.
-    /// Asked only after a delivery failed; only that proof lets a
-    /// publication be acknowledged without being delivered.
-    async fn prediction_thread_status(&self, thread_id: i64) -> DiscordDestinationStatus;
-}
-
-/// Render prediction text for display: user mentions become player names
-/// resolved like rosters (cache, member fetch, last-seen name, then
-/// `Unknown player`) and role mentions use `role_name`.
-pub(crate) async fn resolve_prediction_text<R>(
-    transport: &dyn DiscordTransport,
-    guild_id: i64,
-    text: &str,
-    role_name: R,
-) -> String
-where
-    R: Fn(i64) -> Option<String>,
-{
-    let player_ids = summary_mention_users(text)
-        .into_iter()
-        .filter_map(|id| i64::try_from(id).ok())
-        .collect::<Vec<_>>();
-    let names =
-        resolve_guild_player_names(transport, u64::try_from(guild_id).ok(), &player_ids).await;
-    resolve_and_neutralize_discord_mentions(text, |id| Some(names.resolve(id)), role_name)
-}
-
-/// Display text for when Discord cannot be asked for names at all: mentions
-/// become placeholders rather than IDs or mention markup.
-pub(crate) fn unresolved_prediction_text(text: &str) -> String {
-    resolve_and_neutralize_discord_mentions(
-        text,
-        |_| Some(UNKNOWN_PLAYER.to_owned()),
-        |_| Some("unknown-role".to_owned()),
-    )
-}
+pub use crate::discord_ports::{
+    PredictionDiscordPort, resolve_prediction_text, summary_mention_users,
+    unresolved_prediction_text,
+};
 
 trait PredictionDriftSource: Send + Sync {
     fn drift(&self, minimum: i64, maximum: i64) -> i64;
@@ -1009,23 +944,6 @@ fn digest_market_field(market: &PredictionDigestMarket) -> (String, String) {
         value.push_str(&format!("\n[Trade →]({link})"));
     }
     (name, value)
-}
-
-pub(crate) fn summary_mention_users(content: &str) -> Vec<u64> {
-    let mut users = Vec::new();
-    let mut remaining = content;
-    while let Some(start) = remaining.find("<@") {
-        remaining = &remaining[start + 2..];
-        let raw = remaining.strip_prefix('!').unwrap_or(remaining);
-        let Some(end) = raw.find('>') else {
-            break;
-        };
-        if let Ok(user_id) = raw[..end].parse() {
-            users.push(user_id);
-        }
-        remaining = &raw[end + 1..];
-    }
-    users
 }
 
 #[cfg(all(test, feature = "runtime-test-draft"))]

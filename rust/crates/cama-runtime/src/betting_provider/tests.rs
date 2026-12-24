@@ -195,7 +195,7 @@ async fn economy_invest_command_sets_lists_and_removes_positions() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -311,7 +311,7 @@ async fn economy_invest_position_removal_survives_departed_target() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -355,7 +355,7 @@ fn economy_invest_rate_limit_is_five_calls_per_ten_seconds() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     for _ in 0..5 {
         assert!(
@@ -390,7 +390,7 @@ async fn economy_invest_rate_limit_returns_ephemeral_retry_copy() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -449,7 +449,7 @@ async fn economy_loan_defers_before_the_registration_lookup() {
     let provider = betting_provider(
         unmigrated.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -467,7 +467,7 @@ async fn economy_loan_defers_before_the_registration_lookup() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -709,7 +709,7 @@ async fn replaying_a_match_never_rolls_its_neon_lines_again() {
     // Nothing is connected, so a line that fires cannot be delivered.
     let (port, neon) = match_neon(
         &database,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
 
     for (match_id, roll, fires) in [(100, 1.0, false), (101, 0.0, true)] {
@@ -1076,7 +1076,7 @@ async fn provider_composes_live_surface_and_dispatches_a_command() {
     let provider = betting_provider(
         "/tmp/cama-mm-betting-provider-test.sqlite",
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let mut builder = RegistryBuilder::default();
     builder
@@ -1164,7 +1164,7 @@ async fn bankruptcy_announcement_reports_the_fresh_start_balance() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -1240,7 +1240,7 @@ async fn balance_is_a_private_paginated_portfolio_with_tax_ledger_exposure() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     provider
@@ -1370,7 +1370,7 @@ async fn gateway_ready_recovery_preserves_process_local_betting_views() {
     let provider = betting_provider(
         "/tmp/cama-mm-betting-provider-recovery-test.sqlite",
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let observer = provider.gateway_observer();
     assert_eq!(observer.name(), "betting-view-recovery");
@@ -1395,7 +1395,7 @@ async fn timeout_worker_is_supervised_and_stops_on_runtime_shutdown() {
     let provider = betting_provider(
         "/tmp/cama-mm-betting-provider-timeout-worker.sqlite",
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let _spec = provider.timeout_worker();
     let (_sender, receiver) = tokio::sync::watch::channel(true);
@@ -1423,7 +1423,7 @@ async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     provider
         .handler
@@ -1557,7 +1557,7 @@ async fn retry_wheel_after_failed_history_write(
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     provider
         .handler
@@ -1827,7 +1827,7 @@ async fn wheel_click_and_timeout_race_settles_exactly_once() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     provider
         .handler
@@ -1934,7 +1934,7 @@ async fn bet_command_uses_existing_schema_and_red_green_policy() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let wager_refresh = WagerRefreshProbe::default();
     provider.set_wager_refresh_port(Arc::new(wager_refresh.clone()));
@@ -2051,7 +2051,7 @@ async fn lobby_bonus_does_not_inflate_bettor_previews() {
         let provider = betting_provider(
             database.path(),
             &config,
-            Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+            Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
         );
         for command in ["mybets", "bets"] {
             let responder = RecordingResponder::default();
@@ -2173,7 +2173,7 @@ async fn bets_command_returns_more_than_fifteen_bets_without_omission() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let responder = RecordingResponder::default();
 
@@ -3275,7 +3275,7 @@ async fn disbursement_worker_settles_a_legacy_ballot_without_another_vote() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let repository = DisbursementRepository::new(database.path());
     // Starting the worker between daily checks must leave the existing ballot open.
@@ -3568,7 +3568,7 @@ async fn disbursement_status_links_to_the_original_ballot() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let recording = RecordingResponder::default();
     let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
@@ -3613,7 +3613,7 @@ async fn disbursement_old_buttons_cannot_vote_on_a_replacement() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     for custom_id in [
         "disburse:cancel",
@@ -3978,7 +3978,7 @@ async fn wheel_component_after_restart_returns_expiry_copy() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let responder = RecordingResponder::default();
     provider
@@ -4016,7 +4016,7 @@ async fn wheel_choice_rejects_non_owner_but_town_vote_is_public() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let pending = PendingWheelInteraction {
         kind: WheelInteractionKind::Discover,
@@ -4088,7 +4088,7 @@ async fn wheel_component_edits_public_prompt_after_resolution() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let responder = RecordingResponder::default();
     let initial_attachment = InteractionAttachment::bytes("wheel.gif", vec![1, 2, 3, 4]);
@@ -4221,7 +4221,7 @@ async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     provider
         .handler
@@ -4337,7 +4337,7 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
     let provider = betting_provider(
         database.path(),
         &config,
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     provider
         .handler

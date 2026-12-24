@@ -10,7 +10,7 @@ use super::*;
 use crate::registration::{
     InteractionMessageDelivery, InteractionResponseError, Registry, RegistryBuilder,
 };
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 const GUILD: u64 = 42;
 const OWNER: u64 = 100;
@@ -37,17 +37,16 @@ fn build_slides(
 }
 
 struct Fixture {
-    _directory: TempDir,
+    _database: FastTestDatabase,
     path: std::path::PathBuf,
 }
 
 impl Fixture {
     fn empty() -> Self {
-        let directory = tempfile::tempdir().expect("temporary Wrapped directory");
-        let path = directory.path().join("cama.sqlite3");
-        initialize_or_migrate(&path).expect("migrate Wrapped database");
+        let database = fast_database();
+        let path = database.path().to_path_buf();
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }
@@ -1347,9 +1346,8 @@ async fn guild_guard_cooldown_and_no_data_paths_preserve_privacy_contracts() {
         "❌ An error occurred while processing your command. Please try again."
     );
 
-    let empty_directory = tempfile::tempdir().unwrap();
-    let empty_path = empty_directory.path().join("empty.sqlite3");
-    initialize_or_migrate(&empty_path).unwrap();
+    let empty_database = fast_database();
+    let empty_path = empty_database.path().to_path_buf();
     let empty_provider = WrappedRegistrationProvider::with_timeout_and_year(
         &empty_path,
         &config(),
@@ -2147,9 +2145,8 @@ impl Fixture {
     /// A fifteen-player 2026 league of twelve games. The player is in the
     /// first `games` of them, and won twelve 2025 games with `OLD_DUO`.
     fn league(games: i64) -> Self {
-        let directory = tempfile::tempdir().expect("temporary Wrapped directory");
-        let path = directory.path().join("league.sqlite3");
-        initialize_or_migrate(&path).expect("migrate Wrapped database");
+        let database = fast_database();
+        let path = database.path().to_path_buf();
         let connection = Connection::open(&path).expect("open league fixture");
         connection
             .pragma_update(None, "foreign_keys", false)
@@ -2277,7 +2274,7 @@ impl Fixture {
             seat(match_id, ROTATING_FIRST, false, false);
         }
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }

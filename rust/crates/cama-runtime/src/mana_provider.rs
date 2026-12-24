@@ -52,48 +52,7 @@ const COMMAND_RATE: usize = 3;
 const COMMAND_PERIOD: Duration = Duration::from_secs(10);
 const VIEW_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManaGuildMember {
-    pub user_id: i64,
-    pub display_name: String,
-    pub avatar_url: Option<String>,
-    pub role_names: Vec<String>,
-}
-
-impl ManaGuildMember {
-    #[must_use]
-    pub fn is_ash_fan(&self) -> bool {
-        self.role_names
-            .iter()
-            .any(|role| role.to_ascii_lowercase().contains("ash"))
-    }
-}
-
-/// Live Discord cache/HTTP operations that are specific to `/mana`.
-#[async_trait]
-pub trait ManaDiscordPort: Send + Sync {
-    /// True when the channel itself, or a thread's parent, contains `gamba`.
-    async fn mana_channel_is_gamba(&self, guild_id: i64, channel_id: i64) -> Result<bool, String>;
-
-    /// Return the guild member cache used by Python for Ash roles and names.
-    fn mana_guild_members(&self, guild_id: i64) -> Result<Vec<ManaGuildMember>, String>;
-
-    /// Like [`Self::mana_guild_members`], but `None` unless the cache holds
-    /// every member of the guild. A partially chunked large guild is missing
-    /// its offline members, so callers that lock in a day's Ash-role weighting
-    /// must wait for the complete list.
-    fn mana_complete_guild_members(
-        &self,
-        guild_id: i64,
-    ) -> Result<Option<Vec<ManaGuildMember>>, String>;
-
-    /// Resolve a selected target through the guild cache or Discord HTTP.
-    async fn mana_guild_member(
-        &self,
-        guild_id: i64,
-        user_id: i64,
-    ) -> Result<Option<ManaGuildMember>, String>;
-}
+pub use crate::discord_ports::{ManaDiscordPort, ManaGuildMember};
 
 #[derive(Clone)]
 pub struct ManaRegistrationProvider {

@@ -1,3 +1,4 @@
+use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::registration::InteractionAllowedMentions;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1235,15 +1236,16 @@ fn production_spec_is_channel_gated_and_uses_exact_public_identity() {
     assert_eq!(enabled.values.pet_hunger_decay_per_day, 23);
     assert_eq!(PET_SWEEP_WORKER_NAME, "pet_sweep");
 
-    let discord = Arc::new(SerenityDiscordTransport::default());
-    let reminder_discord: Arc<dyn crate::discord_transport::DiscordTransport> = discord.clone();
+    let discord = Arc::new(FakeDiscord::new(Some(CHANNEL)));
+    let reminder_discord: Arc<dyn crate::discord_transport::DiscordTransport> =
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport);
     let reminders =
         crate::ReminderRegistrationProvider::new(database.path(), &enabled, reminder_discord);
     assert!(
         pet_sweep_worker_spec(
             database.path(),
             &disabled,
-            Arc::clone(&discord),
+            Arc::clone(&discord) as Arc<dyn PetSweepDiscordPort>,
             reminders.hooks(),
             None,
         )

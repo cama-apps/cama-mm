@@ -268,7 +268,7 @@ fn delta_frame(current: &[u8], previous: Option<&[u8]>, width: u16, height: u16)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-match"))]
 mod tests {
     use super::*;
     use cama_app::pet_assets::Rgba;

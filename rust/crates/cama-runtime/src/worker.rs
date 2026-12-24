@@ -12,7 +12,7 @@ pub struct WorkerContext {
 }
 
 impl WorkerContext {
-    pub(crate) const fn new(shutdown: watch::Receiver<bool>) -> Self {
+    pub const fn new(shutdown: watch::Receiver<bool>) -> Self {
         Self { shutdown }
     }
 
@@ -53,9 +53,9 @@ pub trait BackgroundWorker: Send + Sync {
 
 #[derive(Clone)]
 pub struct BackgroundWorkerSpec {
-    pub(crate) name: String,
-    pub(crate) worker: Arc<dyn BackgroundWorker>,
-    pub(crate) restart: ReconnectPolicy,
+    pub name: String,
+    pub worker: Arc<dyn BackgroundWorker>,
+    pub restart: ReconnectPolicy,
 }
 
 impl BackgroundWorkerSpec {

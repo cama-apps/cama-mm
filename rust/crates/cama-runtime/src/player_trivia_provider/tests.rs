@@ -10,7 +10,9 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::registration::{InteractionMessageDelivery, Registry, RegistryBuilder};
+use crate::registration::{
+    InteractionMessageDelivery, InteractionResponseError, Registry, RegistryBuilder,
+};
 use crate::test_support::initialize_test_database as initialize_or_migrate;
 
 const GUILD: i64 = 9_001;

@@ -231,13 +231,97 @@ fn crate_dependency_dag_has_only_inward_edges() {
             ]),
         ),
         (
+            "rust/crates/cama-runtime-shared/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-dig/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-shared".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-social/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-shared".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-economy/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-shared".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-spectator/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-shared".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-lobby/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-shared".to_owned(),
+                "cama-runtime-spectator".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-match/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-lobby".to_owned(),
+                "cama-runtime-shared".to_owned(),
+            ]),
+        ),
+        (
+            "rust/crates/cama-runtime-steam/Cargo.toml",
+            BTreeSet::from([
+                "cama-app".to_owned(),
+                "cama-db".to_owned(),
+                "cama-domain".to_owned(),
+                "cama-runtime-core".to_owned(),
+                "cama-runtime-lobby".to_owned(),
+                "cama-runtime-shared".to_owned(),
+                "cama-runtime-spectator".to_owned(),
+                "cama-steam".to_owned(),
+            ]),
+        ),
+        (
             "rust/crates/cama-runtime-engine/Cargo.toml",
             BTreeSet::from([
                 "cama-app".to_owned(),
                 "cama-db".to_owned(),
                 "cama-domain".to_owned(),
                 "cama-runtime-core".to_owned(),
-                "cama-steam".to_owned(),
+                "cama-runtime-shared".to_owned(),
             ]),
         ),
         ("rust/crates/cama-steam/Cargo.toml", BTreeSet::new()),
@@ -248,7 +332,14 @@ fn crate_dependency_dag_has_only_inward_edges() {
                 "cama-db".to_owned(),
                 "cama-domain".to_owned(),
                 "cama-runtime-commands".to_owned(),
+                "cama-runtime-dig".to_owned(),
+                "cama-runtime-economy".to_owned(),
                 "cama-runtime-engine".to_owned(),
+                "cama-runtime-lobby".to_owned(),
+                "cama-runtime-match".to_owned(),
+                "cama-runtime-social".to_owned(),
+                "cama-runtime-spectator".to_owned(),
+                "cama-runtime-steam".to_owned(),
             ]),
         ),
     ];
@@ -295,6 +386,38 @@ fn crate_roots_resolve_every_public_module_export() {
         (
             "cama-runtime-commands",
             "rust/crates/cama-runtime-commands/src/lib.rs",
+        ),
+        (
+            "cama-runtime-shared",
+            "rust/crates/cama-runtime/src/shared_lib.rs",
+        ),
+        (
+            "cama-runtime-dig",
+            "rust/crates/cama-runtime/src/dig_lib.rs",
+        ),
+        (
+            "cama-runtime-social",
+            "rust/crates/cama-runtime/src/social_lib.rs",
+        ),
+        (
+            "cama-runtime-economy",
+            "rust/crates/cama-runtime/src/economy_lib.rs",
+        ),
+        (
+            "cama-runtime-spectator",
+            "rust/crates/cama-runtime/src/spectator_lib.rs",
+        ),
+        (
+            "cama-runtime-lobby",
+            "rust/crates/cama-runtime/src/lobby_lib.rs",
+        ),
+        (
+            "cama-runtime-match",
+            "rust/crates/cama-runtime/src/match_lib.rs",
+        ),
+        (
+            "cama-runtime-steam",
+            "rust/crates/cama-runtime/src/steam_lib.rs",
         ),
         (
             "cama-runtime-engine",
@@ -730,4 +853,135 @@ fn migrated_schema_and_atomic_write_policy_are_explicit() {
         "failed atomic write leaked a partial position"
     );
     assert_eq!(rows[0].guild_id, 0);
+}
+
+#[test]
+fn runtime_modules_have_single_crate_ownership_and_isolated_heavy_deps() {
+    let runtime_roots = [
+        (
+            "cama-runtime-core",
+            "rust/crates/cama-runtime-core/src/lib.rs",
+        ),
+        (
+            "cama-runtime-commands",
+            "rust/crates/cama-runtime-commands/src/lib.rs",
+        ),
+        (
+            "cama-runtime-shared",
+            "rust/crates/cama-runtime/src/shared_lib.rs",
+        ),
+        (
+            "cama-runtime-dig",
+            "rust/crates/cama-runtime/src/dig_lib.rs",
+        ),
+        (
+            "cama-runtime-social",
+            "rust/crates/cama-runtime/src/social_lib.rs",
+        ),
+        (
+            "cama-runtime-economy",
+            "rust/crates/cama-runtime/src/economy_lib.rs",
+        ),
+        (
+            "cama-runtime-spectator",
+            "rust/crates/cama-runtime/src/spectator_lib.rs",
+        ),
+        (
+            "cama-runtime-lobby",
+            "rust/crates/cama-runtime/src/lobby_lib.rs",
+        ),
+        (
+            "cama-runtime-match",
+            "rust/crates/cama-runtime/src/match_lib.rs",
+        ),
+        (
+            "cama-runtime-steam",
+            "rust/crates/cama-runtime/src/steam_lib.rs",
+        ),
+        (
+            "cama-runtime-engine",
+            "rust/crates/cama-runtime/src/engine_lib.rs",
+        ),
+    ];
+
+    let mut owners: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (crate_name, root_file) in runtime_roots {
+        for module in root_module_paths(root_file).into_keys() {
+            owners.entry(module).or_default().push(crate_name);
+        }
+    }
+    let duplicates: Vec<_> = owners
+        .into_iter()
+        .filter(|(_, crates)| crates.len() > 1)
+        .collect();
+    assert!(
+        duplicates.is_empty(),
+        "runtime modules must belong to a single crate to avoid duplicate compilation: {duplicates:?}"
+    );
+
+    // Keep Serenity isolated to cama-runtime-engine and Steam/protobuf isolated
+    // to cama-runtime-steam so provider crates compile and test in parallel.
+    for crate_name in [
+        "cama-runtime-core",
+        "cama-runtime-commands",
+        "cama-runtime-shared",
+        "cama-runtime-dig",
+        "cama-runtime-social",
+        "cama-runtime-economy",
+        "cama-runtime-spectator",
+        "cama-runtime-lobby",
+        "cama-runtime-match",
+    ] {
+        let manifest = read(&format!("rust/crates/{crate_name}/Cargo.toml"));
+        assert!(
+            !manifest.contains("serenity"),
+            "{crate_name} must not depend on serenity"
+        );
+        assert!(
+            !manifest.contains("cama-steam"),
+            "{crate_name} must not depend on cama-steam"
+        );
+    }
+}
+
+#[test]
+fn workspace_members_are_covered_by_ci_workflows() {
+    let manifest = read("rust/Cargo.toml");
+    let mut in_members = false;
+    let mut members = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("members = [") {
+            in_members = true;
+            continue;
+        }
+        if in_members {
+            if trimmed == "]" {
+                break;
+            }
+            if let Some(path) = trimmed
+                .trim_end_matches(',')
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                && let Some(crate_name) = path.strip_prefix("crates/")
+            {
+                members.push(crate_name.to_owned());
+            }
+        }
+    }
+    assert!(!members.is_empty());
+
+    for workflow in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/rust-cache-warm.yml",
+    ] {
+        let contents = read(workflow);
+        for member in &members {
+            let needle = format!("-p {member}");
+            assert!(
+                contents.contains(&needle),
+                "{workflow} does not explicitly test/warm workspace member `{member}`"
+            );
+        }
+    }
 }

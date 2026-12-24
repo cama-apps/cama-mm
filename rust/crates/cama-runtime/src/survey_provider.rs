@@ -21,7 +21,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tracing::{error, warn};
 
-use crate::discord_transport::{DiscordMessage, DiscordMessageReceipt};
+use crate::discord_transport::DiscordMessage;
 use crate::gateway::ReconnectPolicy;
 use crate::gateway_events::{
     GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryFailure, ReadyRecoveryReport,
@@ -49,71 +49,10 @@ pub const SURVEY_RESULTS_TIMEOUT: Duration =
 const SURVEY_COMPONENT_PREFIX: &str = "survey:";
 const TEXT_MODAL_FIELD: &str = "answer";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SurveyDmHistory {
-    pub channel_id: i64,
-    pub bot_user_id: i64,
-    pub messages: Vec<policy::HistoryMessage>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SurveyDmErrorKind {
-    Forbidden,
-    Unavailable,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SurveyDmError {
-    pub kind: SurveyDmErrorKind,
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SurveyEditErrorKind {
-    Forbidden,
-    NotFound,
-    Unavailable,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SurveyEditError {
-    pub kind: SurveyEditErrorKind,
-    pub message: String,
-}
-
-/// Survey-specific live Discord operations. The concrete Serenity adapter
-/// supplies the send nonce/history behavior unavailable on the generic port.
-#[async_trait]
-pub trait SurveyDiscordPort: Send + Sync {
-    async fn survey_guild_snapshot(&self, guild_id: i64) -> Result<policy::GuildSnapshot, String>;
-
-    async fn survey_role_snapshot(
-        &self,
-        guild_id: i64,
-        role_id: i64,
-    ) -> Result<Option<policy::RoleSnapshot>, String>;
-
-    async fn survey_send_dm(
-        &self,
-        discord_id: i64,
-        message: DiscordMessage,
-        nonce: &str,
-    ) -> Result<DiscordMessageReceipt, SurveyDmError>;
-
-    async fn survey_dm_history(
-        &self,
-        discord_id: i64,
-        after_unix_seconds: i64,
-        limit: usize,
-    ) -> Result<SurveyDmHistory, String>;
-
-    async fn survey_edit_dm(
-        &self,
-        channel_id: i64,
-        message_id: i64,
-        message: DiscordMessage,
-    ) -> Result<(), SurveyEditError>;
-}
+pub use crate::discord_ports::{
+    SurveyDiscordPort, SurveyDmError, SurveyDmErrorKind, SurveyDmHistory, SurveyEditError,
+    SurveyEditErrorKind,
+};
 
 #[derive(Debug, Error)]
 pub enum SurveyProviderBuildError {

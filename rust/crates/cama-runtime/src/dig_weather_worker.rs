@@ -20,8 +20,8 @@ use chrono::Utc;
 use tracing::{debug, info, warn};
 
 use crate::application_config::ApplicationConfig;
+use crate::discord_ports::{DuelChannelKind, DuelDiscordPort};
 use crate::discord_transport::{DiscordMessage, DiscordTransport};
-use crate::duel_challenges_worker::{DuelChannelKind, DuelDiscordPort};
 use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::gamba_guild_source::GambaGuildSource;
 use crate::registration::{InteractionEmbed, InteractionResponse};

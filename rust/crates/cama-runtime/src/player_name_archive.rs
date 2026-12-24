@@ -111,6 +111,6 @@ impl PlayerNameArchive {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-core"))]
 #[path = "player_name_archive/tests.rs"]
 mod tests;
