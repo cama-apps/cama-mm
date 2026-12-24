@@ -889,6 +889,7 @@ fn test_finalized_disbursement_history_can_ask_about_burn() {
     let mut finalized_at = 1;
     for _ in 0..3 {
         rows.push(DisbursementVoteRow {
+            proposal_id: finalized_at,
             discord_id: 1,
             vote_method: "burn".to_owned(),
             proposal_outcome: "burn".to_owned(),
@@ -903,6 +904,7 @@ fn test_finalized_disbursement_history_can_ask_about_burn() {
         (5, "stimulus"),
     ] {
         rows.push(DisbursementVoteRow {
+            proposal_id: finalized_at,
             discord_id: player_id,
             vote_method: method.to_owned(),
             proposal_outcome: method.to_owned(),
@@ -1436,6 +1438,7 @@ fn every_live_python_candidate_family_is_representable_from_typed_snapshot() {
     for player_id in 1_i64..=8 {
         for index in 0_i64..player_id + 4 {
             snapshot.disbursement_votes.push(DisbursementVoteRow {
+                proposal_id: player_id * 100 + index,
                 discord_id: player_id,
                 vote_method: if index < player_id + 1 {
                     "burn".to_owned()
@@ -1672,4 +1675,46 @@ fn seeded_trivia_random_is_not_patterned_in_its_low_bits() {
         counts.iter().all(|count| *count > 700),
         "all four positions must be reachable, got {counts:?}"
     );
+}
+
+#[test]
+fn disbursement_outcome_counts_proposals_not_ballots() {
+    let mut rows = Vec::new();
+    for discord_id in 1..=3 {
+        rows.push(DisbursementVoteRow {
+            proposal_id: 100,
+            discord_id,
+            vote_method: "burn".to_owned(),
+            proposal_outcome: "burn".to_owned(),
+            finalized_at: Some(10),
+        });
+    }
+    for (proposal_id, outcome) in [
+        (201, "even"),
+        (202, "even"),
+        (203, "proportional"),
+        (204, "neediest"),
+    ] {
+        rows.push(DisbursementVoteRow {
+            proposal_id,
+            discord_id: 1,
+            vote_method: outcome.to_owned(),
+            proposal_outcome: outcome.to_owned(),
+            finalized_at: Some(proposal_id),
+        });
+    }
+    let (questions, _) = generate(
+        PlayerTriviaSnapshot {
+            players: players(4),
+            disbursement_votes: rows,
+            ..PlayerTriviaSnapshot::default()
+        },
+        ["disburse:most_common_final_outcome"],
+        50,
+        false,
+        None,
+    );
+    let question = by_key(&questions)["disburse:most_common_final_outcome"];
+    assert_eq!(correct_answer(question), "Even");
+    assert!(question.explanation.contains("2 times"));
 }

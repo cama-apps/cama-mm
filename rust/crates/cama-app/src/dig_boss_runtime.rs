@@ -2832,6 +2832,15 @@ impl DigBossRuntimeService {
         wager: i64,
         entropy: E,
     ) -> Result<DigBossRuntimeResult<StartBossDuelOutcome>, DigBossRuntimeError> {
+        if wager < 0 {
+            return Err(BossServiceError::NegativeWager.into());
+        }
+        if wager > MAX_NEW_BOSS_WAGER {
+            return Err(DigBossRuntimeError::WagerTooLarge {
+                requested: wager,
+                maximum: MAX_NEW_BOSS_WAGER,
+            });
+        }
         let boundary = self.regular_boundary(request)?;
         let abandoned = self.claim_abandoned_duel(request, boundary)?;
         self.validate_start_wager(request, boundary, wager)?;
@@ -3069,6 +3078,20 @@ impl DigBossRuntimeService {
         mut entropy: E,
     ) -> Result<DigBossRuntimeResult<DigPinnacleStartOutcome>, DigBossRuntimeError> {
         self.pinnacle_snapshot(request)?;
+        if !(0..=MAX_NEW_BOSS_WAGER).contains(&wager)
+            && DigBossRuntimeRepository::new(&self.config.database_path)
+                .active_duel(database_key(request.player_key()))
+                .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
+                .is_some()
+        {
+            if wager < 0 {
+                return Err(BossServiceError::NegativeWager.into());
+            }
+            return Err(DigBossRuntimeError::WagerTooLarge {
+                requested: wager,
+                maximum: MAX_NEW_BOSS_WAGER,
+            });
+        }
         let abandoned = self.claim_abandoned_duel(request, PINNACLE_DEPTH)?;
         let (risk_tier, wager, escrow) =
             self.validate_and_resolve_pinnacle_wager(request, risk_tier, wager)?;
@@ -3158,7 +3181,6 @@ impl DigBossRuntimeService {
                     }
                 });
         let narrative = if warding_salts_blocked {
-            self.mark_pinnacle_preparation_used(request)?;
             "The warding salts flare and swallow the boss mechanic.".to_owned()
         } else {
             let outcome = apply_option_outcome(
@@ -3206,13 +3228,8 @@ impl DigBossRuntimeService {
         }
         let won = won.unwrap_or(false);
         let phase = self.claimed_pinnacle_phase(request)?;
-        let gear_wear = self.tick_pinnacle_gear(
-            request,
-            &paused.gear_snapshot,
-            won,
-            paused.combat.effects.boss_preparation.as_ref(),
-        )?;
-        self.settle_pinnacle(
+        let boss_preparation = paused.combat.effects.boss_preparation.clone();
+        let mut settled = self.settle_pinnacle(
             request,
             PinnacleSettlementInput {
                 boss_id: paused.boss_id,
@@ -3227,12 +3244,29 @@ impl DigBossRuntimeService {
                 win_chance: paused.initial_win_chance,
                 attempts: paused.attempts_this_fight,
                 round_log: paused.round_log,
-                gear_wear,
-                boss_preparation: paused.combat.effects.boss_preparation,
+                gear_wear: GearWearResult::default(),
+                boss_preparation: boss_preparation.clone(),
                 warding_salts_blocked,
             },
             &mut entropy,
-        )
+        )?;
+        if warding_salts_blocked && let Err(error) = self.mark_pinnacle_preparation_used(request) {
+            settled
+                .warnings
+                .push(format!("failed to mark warding salts used: {error}"));
+        }
+        match self.tick_pinnacle_gear(
+            request,
+            &paused.gear_snapshot,
+            won,
+            boss_preparation.as_ref(),
+        ) {
+            Ok(gear_wear) => settled.outcome.gear_wear = gear_wear,
+            Err(error) => settled
+                .warnings
+                .push(format!("failed to update gear durability: {error}")),
+        }
+        Ok(settled)
     }
 
     pub fn scout_pinnacle<E: EntropyPort>(
@@ -3563,7 +3597,7 @@ impl DigBossRuntimeService {
             * preparation.player_damage_multiplier) as i32)
             .max(1)
             .saturating_add(phase_event.map_or(0, |event| event.player_damage_delta))
-            .max(0);
+            .max(1);
         if preparation.damage_variance_modifier != 0.0 && entropy.next_unit() < 0.5 {
             let multiplier = 1.0 + preparation.damage_variance_modifier;
             player_damage = ((f64::from(player_damage) * multiplier) as i32).max(1);
@@ -3819,13 +3853,8 @@ impl DigBossRuntimeService {
             }
         }
         let won = won.unwrap_or(false);
-        let gear_wear = self.tick_pinnacle_gear(
-            request,
-            &attempt.gear_snapshot,
-            won,
-            attempt.combat.effects.boss_preparation.as_ref(),
-        )?;
-        let settled = self.settle_pinnacle(
+        let boss_preparation = attempt.combat.effects.boss_preparation.clone();
+        let mut settled = self.settle_pinnacle(
             request,
             PinnacleSettlementInput {
                 boss_id: attempt.boss_id,
@@ -3840,12 +3869,23 @@ impl DigBossRuntimeService {
                 win_chance: attempt.win_chance,
                 attempts: attempt.attempts,
                 round_log,
-                gear_wear,
-                boss_preparation: attempt.combat.effects.boss_preparation,
+                gear_wear: GearWearResult::default(),
+                boss_preparation: boss_preparation.clone(),
                 warding_salts_blocked: false,
             },
             entropy,
         )?;
+        match self.tick_pinnacle_gear(
+            request,
+            &attempt.gear_snapshot,
+            won,
+            boss_preparation.as_ref(),
+        ) {
+            Ok(gear_wear) => settled.outcome.gear_wear = gear_wear,
+            Err(error) => settled
+                .warnings
+                .push(format!("failed to update gear durability: {error}")),
+        }
         Ok(DigBossRuntimeResult {
             outcome: DigPinnacleStartOutcome::Resolved(Box::new(settled.outcome)),
             action_id: settled.action_id,
@@ -4388,7 +4428,7 @@ impl DigBossRuntimeService {
                 * preparation.player_damage_multiplier) as i32)
                 .max(1)
                 .saturating_add(pending_event.map_or(0, |event| event.player_damage_delta))
-                .max(0)
+                .max(1)
                 .saturating_add(preparation.player_damage_after_phase_delta);
             combat.player_hp = player_hp;
             let pet_bonus = preparation

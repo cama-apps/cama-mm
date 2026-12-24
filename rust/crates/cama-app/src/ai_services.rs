@@ -2204,6 +2204,35 @@ fn blocked_projection_columns(masked: &str) -> BTreeSet<String> {
     blocked
 }
 
+fn bare_json_table_function(masked_lower: &str) -> Option<&'static str> {
+    let chars: Vec<char> = masked_lower.chars().collect();
+    for start in 0..chars.len() {
+        if chars[start] != 'j' {
+            continue;
+        }
+        let Some(name) = ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]
+            .into_iter()
+            .find(|name| word_at(&chars, start, name))
+        else {
+            continue;
+        };
+        let after = start + name.len();
+        let Some(open) = chars[after..]
+            .iter()
+            .position(|c| !c.is_whitespace())
+            .map(|offset| after + offset)
+            .filter(|&index| chars[index] == '(')
+        else {
+            return Some(name);
+        };
+        let first_arg = chars[open + 1..].iter().find(|c| !c.is_whitespace());
+        if !matches!(first_arg, Some(ch) if *ch != ')') {
+            return Some(name);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SqlValidationError(pub String);
 
@@ -2464,6 +2493,11 @@ impl SQLQueryService {
             {
                 return Err(SqlValidationError(format!("Table not allowed: {table}")));
             }
+        }
+        if let Some(name) = bare_json_table_function(&lower) {
+            return Err(SqlValidationError(format!(
+                "JSON table function {name} requires an explicit argument"
+            )));
         }
         let blocked = blocked_projection_columns(&lower);
         if !blocked.is_empty() {

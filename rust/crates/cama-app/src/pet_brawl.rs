@@ -362,12 +362,21 @@ where
             Ok(None) => return failure("That brawl no longer exists.", NOT_FOUND),
             Err(error) => return Err(error.into()),
         };
+        if brawl.status != "pending" {
+            return failure("That challenge is no longer pending.", NOT_FOUND);
+        }
+        if brawl.recipient_id != recipient_id {
+            return failure(
+                "Only the challenged player can accept this brawl.",
+                crate::pet::VALIDATION_ERROR,
+            );
+        }
         if self
             .pet_port
             .living_pet_by_id(brawl.challenger_pet_id, guild_id, now)
             .is_none()
         {
-            let _ignored = self.brawl_port.void_atomic(brawl_id, guild_id, now);
+            self.brawl_port.void_atomic(brawl_id, guild_id, now)?;
             return failure(
                 "The challenger's pet is no longer with us. Challenge voided.",
                 PET_DEAD,
@@ -389,7 +398,7 @@ where
             .recipient_pet_id
             .and_then(|pet_id| self.pet_port.living_pet_by_id(pet_id, guild_id, now));
         let (Some(challenger_pet), Some(recipient_pet)) = (challenger_pet, recipient_pet) else {
-            let _ignored = self.brawl_port.void_atomic(brawl_id, guild_id, now);
+            self.brawl_port.void_atomic(brawl_id, guild_id, now)?;
             return failure(
                 "One of those pets is no longer ready. Brawl voided.",
                 PET_DEAD,
@@ -2121,7 +2130,7 @@ mod tests {
         insert_pet(&fixture, RECIPIENT, PetSpec::default());
         let brawl_id = challenge(&mut fixture).brawl.brawl_id;
         let petless = fixture.service.accept(brawl_id, Some(GUILD), 999);
-        assert_eq!(petless.unwrap_err().code, NO_PET);
+        assert_eq!(petless.unwrap_err().code, VALIDATION_ERROR);
         insert_pet(&fixture, 999, PetSpec::default());
         let wrong = fixture.service.accept(brawl_id, Some(GUILD), 999);
         assert_eq!(wrong.unwrap_err().code, VALIDATION_ERROR);
@@ -2433,5 +2442,26 @@ mod tests {
                 build: Some("Bruiser".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn test_wrong_recipient_cannot_void_pending_brawl_with_dead_challenger_pet() {
+        let mut fixture = Fixture::new();
+        let challenger_pet = insert_pet(&fixture, CHALLENGER, PetSpec::default());
+        insert_pet(&fixture, RECIPIENT, PetSpec::default());
+        let brawl_id = challenge(&mut fixture).brawl.brawl_id;
+        fixture
+            .world
+            .borrow_mut()
+            .pets
+            .get_mut(&challenger_pet)
+            .expect("challenger pet")
+            .died_at = Some(T0);
+        let error = fixture
+            .service
+            .accept(brawl_id, Some(GUILD), 999)
+            .expect_err("unauthorized caller must fail");
+        assert_eq!(error.code, VALIDATION_ERROR);
+        assert_eq!(fixture.brawl(brawl_id).status, "pending");
     }
 }

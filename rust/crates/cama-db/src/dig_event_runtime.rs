@@ -2285,7 +2285,16 @@ fn insert_reward(
             durability,
             source,
         } => {
-            if request.expected.owned_gear.contains(item_id) {
+            let already_owned = transaction
+                .query_row(
+                    "SELECT 1 FROM dig_gear
+                      WHERE discord_id=?1 AND guild_id=?2 AND item_id=?3 LIMIT 1",
+                    params![discord_id, guild_id, item_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if already_owned {
                 return Err(DigEventRuntimeRepositoryError::InvalidReward);
             }
             transaction.execute(
@@ -2306,7 +2315,12 @@ fn insert_reward(
             )?;
         }
         DigEventReward::Consumable { item_type } => {
-            if request.expected.inventory_count >= request.inventory_capacity {
+            let live_count: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM dig_inventory WHERE discord_id=?1 AND guild_id=?2",
+                params![discord_id, guild_id],
+                |row| row.get(0),
+            )?;
+            if usize::try_from(live_count).unwrap_or(usize::MAX) >= request.inventory_capacity {
                 return Err(DigEventRuntimeRepositoryError::InvalidReward);
             }
             transaction.execute(
@@ -2320,7 +2334,16 @@ fn insert_reward(
             artifact_id,
             is_relic,
         } => {
-            if request.expected.owned_artifacts.contains(artifact_id) {
+            let already_owned = transaction
+                .query_row(
+                    "SELECT 1 FROM dig_artifacts
+                      WHERE discord_id=?1 AND guild_id=?2 AND artifact_id=?3 LIMIT 1",
+                    params![discord_id, guild_id, artifact_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if already_owned {
                 return Err(DigEventRuntimeRepositoryError::InvalidReward);
             }
             transaction.execute(

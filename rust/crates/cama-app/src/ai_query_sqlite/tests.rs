@@ -263,3 +263,20 @@ fn a_runaway_generated_query_is_aborted_instead_of_pinning_the_thread() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn json_table_functions_cannot_exfiltrate_hidden_columns() {
+    let (_directory, path) = fixture();
+    let service = SQLQueryService::new(Arc::new(SqliteAIQueryRepository::new(path)));
+    for sql in [
+        "SELECT j.value FROM players p, json_each j WHERE j.json = json_array(p.discord_id)",
+        "SELECT j.value FROM json_each() j",
+        "SELECT j.value FROM players p, json_each('[]') j WHERE j.json = json_array(p.discord_id)",
+    ] {
+        let result = service.query(&FixedSql { sql }, None, Some(11), "fixture", None);
+        assert!(
+            !result.success || result.results.is_empty(),
+            "expected rejection or empty result for {sql}, got {result:?}"
+        );
+    }
+}

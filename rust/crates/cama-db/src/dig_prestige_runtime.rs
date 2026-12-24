@@ -169,7 +169,7 @@ impl DigPrestigeRuntimeRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = transaction
             .query_row(
-                "SELECT t.prestige_level, p.jopacoin_balance
+                "SELECT t.prestige_level, t.depth, t.boss_progress, p.jopacoin_balance
                    FROM tunnels t
                    LEFT JOIN players p
                      ON p.discord_id=t.discord_id AND p.guild_id=t.guild_id
@@ -178,26 +178,48 @@ impl DigPrestigeRuntimeRepository {
                     request.expected.key.discord_id,
                     request.expected.key.guild_id
                 ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((current_prestige, balance)) = current else {
+        let Some((current_prestige, current_depth, current_boss_progress, balance)) = current
+        else {
             return Ok(DigPrestigeSettlementOutcome::MissingTunnel);
         };
         let Some(balance_before) = balance else {
             return Ok(DigPrestigeSettlementOutcome::MissingPlayer);
         };
-        if current_prestige != request.expected.prestige_level {
+        let has_active_duel = transaction
+            .query_row(
+                "SELECT 1 FROM dig_active_duels WHERE discord_id=?1 AND guild_id=?2 LIMIT 1",
+                params![
+                    request.expected.key.discord_id,
+                    request.expected.key.guild_id
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if has_active_duel
+            || current_prestige != request.expected.prestige_level
+            || current_depth != request.expected.depth
+            || current_boss_progress.as_deref().unwrap_or("{}")
+                != request.expected.boss_progress_json
+        {
             return Ok(DigPrestigeSettlementOutcome::Conflict);
         }
 
         if request.balance_delta != 0 {
             let reason = if request.balance_delta > 0 {
                 "dig payout"
-            } else if request.balance_delta < 0 {
-                "dig cost or penalty"
             } else {
-                "dig balance change"
+                "dig cost or penalty"
             };
             LedgerContext::new("dig", reason)
                 .actor(request.expected.key.discord_id)
@@ -205,7 +227,7 @@ impl DigPrestigeRuntimeRepository {
                 .set(&transaction)?;
             let update = transaction.execute(
                 "UPDATE players
-                    SET jopacoin_balance=jopacoin_balance+?1,
+                    SET jopacoin_balance=COALESCE(jopacoin_balance, 0)+?1,
                         updated_at=CURRENT_TIMESTAMP
                   WHERE discord_id=?2 AND guild_id=?3",
                 params![
@@ -240,7 +262,9 @@ impl DigPrestigeRuntimeRepository {
                     pinnacle_hp_remaining=NULL,
                     pinnacle_last_engaged_at=NULL,
                     route_state=NULL
-              WHERE discord_id=?8 AND guild_id=?9 AND prestige_level=?10",
+              WHERE discord_id=?8 AND guild_id=?9
+                AND prestige_level=?10 AND depth=?11
+                AND COALESCE(boss_progress, '{}')=?12",
             params![
                 request.boss_progress_json,
                 request.next_prestige_level,
@@ -252,6 +276,8 @@ impl DigPrestigeRuntimeRepository {
                 request.expected.key.discord_id,
                 request.expected.key.guild_id,
                 request.expected.prestige_level,
+                request.expected.depth,
+                request.expected.boss_progress_json,
             ],
         )?;
         if updated == 0 {

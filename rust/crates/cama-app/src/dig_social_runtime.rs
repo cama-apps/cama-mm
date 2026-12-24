@@ -438,6 +438,13 @@ impl DigSocialRuntimeService {
             return Err(DigSocialRuntimeError::InsufficientSabotageFunds { cost, balance });
         }
 
+        if snapshot.recent_sabotages.iter().any(|action| {
+            action.target_id == target_id
+                && action.created_at >= now.saturating_sub(SABOTAGE_COOLDOWN_SECONDS)
+        }) {
+            return Err(DigSocialRuntimeError::SabotageCooldown);
+        }
+
         let economy = SqliteEconomyEventService::new(&self.path, self.config.economy_event.clone());
         let victim_tip_gross = (cost / 2).max(25);
         let victim_tip =
@@ -454,18 +461,17 @@ impl DigSocialRuntimeService {
             now,
         ) && protection.blocked
         {
+            if protection.duplicate {
+                return Err(DigSocialRuntimeError::SabotageCooldown);
+            }
             let source = protection.source.unwrap_or_else(|| "shield".to_owned());
             // The tip comes out of the saboteur's cost, so protection never
-            // mints currency; a replayed block tips nothing.
-            let awarded_tip = if protection.duplicate {
-                0
-            } else {
-                victim_tip.clamp(0, cost)
-            };
+            // mints currency.
+            let awarded_tip = victim_tip.clamp(0, cost);
             let detail = serde_json::json!({
                 "target_id": target_id,
                 "absorbed": true,
-                "duplicate_block": protection.duplicate,
+                "duplicate_block": false,
                 "cost": cost,
                 "victim_tip": awarded_tip,
                 "gross_jc": victim_tip_gross,
@@ -514,23 +520,22 @@ impl DigSocialRuntimeService {
             });
         }
 
-        if snapshot.recent_sabotages.iter().any(|action| {
-            action.target_id == target_id
-                && action.created_at >= now.saturating_sub(SABOTAGE_COOLDOWN_SECONDS)
-        }) {
-            return Err(DigSocialRuntimeError::SabotageCooldown);
-        }
-
         if target.trap_active {
             let actor_loss = entropy.inclusive_i64(3, 5);
             let trap_cost = cost.saturating_mul(2);
-            let target_credit = cost.saturating_add(victim_tip);
+            if balance < trap_cost {
+                return Err(DigSocialRuntimeError::InsufficientSabotageFunds {
+                    cost: trap_cost,
+                    balance,
+                });
+            }
+            let target_credit = cost.saturating_add(victim_tip).clamp(0, trap_cost);
             let detail = serde_json::json!({
                 "target_id": target_id,
                 "trap_triggered": true,
                 "jc_lost": trap_cost,
                 "blocks_lost": actor_loss,
-                "victim_tip": victim_tip,
+                "victim_tip": target_credit.saturating_sub(cost),
             })
             .to_string();
             let receipt = settle_sabotage(
@@ -573,7 +578,7 @@ impl DigSocialRuntimeService {
                 damage_reduced: false,
                 absorbed_by_aegis: false,
                 protection_source: None,
-                victim_tip,
+                victim_tip: target_credit.saturating_sub(cost),
                 target_deductions: receipt.target_deductions,
                 mana_steal_jc: 0,
                 attacker_block_reward: 0,
@@ -647,7 +652,20 @@ impl DigSocialRuntimeService {
         let is_reveal = same_target_count >= 2;
         const REVENGE_TYPES: [&str; 3] = ["discount", "free", "damage"];
         let revenge_type = REVENGE_TYPES[entropy.index(REVENGE_TYPES.len())];
-        let attacker_block_reward = sabotage_attacker_reward(target.depth);
+        let mut attacker_block_reward = sabotage_attacker_reward(target.depth);
+        if let Some(actor_tunnel) = snapshot.actor_tunnel.as_ref() {
+            let cap = crate::dig_bosses::PRESTIGE_HARD_CAP as i64;
+            let remaining_to_cap = (cap - actor_tunnel.depth).max(0);
+            attacker_block_reward = attacker_block_reward.min(remaining_to_cap);
+            if let Some(boundary) =
+                next_unfinished_boss_boundary(actor_tunnel.boss_progress_json.as_deref())
+                && actor_tunnel.depth.saturating_add(attacker_block_reward) >= boundary
+            {
+                attacker_block_reward = (boundary - 1 - actor_tunnel.depth).max(0);
+            }
+        } else {
+            attacker_block_reward = 0;
+        }
         let detail = serde_json::json!({
             "target_id": target_id,
             "damage": damage,

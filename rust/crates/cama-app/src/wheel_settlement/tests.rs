@@ -527,3 +527,53 @@ fn interactive_spin_history_records_the_insurance_flag_like_a_direct_spin() {
     assert_eq!(metadata["mana_insurance_activated"], json!(false));
     assert_eq!(metadata["interactive"], json!(true));
 }
+
+#[test]
+fn non_explosion_positive_spin_records_tax_and_garnish_metadata() {
+    let database = wheel_database(&[(7, -100)]);
+    rusqlite::Connection::open(database.path())
+        .expect("seed bankruptcy")
+        .execute(
+            "INSERT INTO bankruptcy_state
+                 (discord_id, guild_id, last_bankruptcy_at, penalty_games_remaining, bankruptcy_count)
+             VALUES (7, 42, 0, 2, 1)",
+            [],
+        )
+        .expect("bankruptcy row");
+    let mut config = default_config();
+    config.garnishment_rate = 0.5;
+    let effects = ManaEffects::default();
+    let option = WheelOption {
+        label: "100".to_owned(),
+        value: WheelValue::Numeric(100),
+        color: "#00aa00",
+    };
+    let names = BTreeMap::new();
+    let taxable = BTreeSet::from([7]);
+    let mut request = pending_request(
+        database.path(),
+        &config,
+        &effects,
+        &option,
+        None,
+        &names,
+        &NoWheelReminders,
+        &taxable,
+    );
+    request.balance_before = -100;
+    request.event_id = "taxed-spin";
+    resolve_pending_wheel(&request, &Mutex::default()).expect("taxed spin");
+    let metadata: String = rusqlite::Connection::open(database.path())
+        .expect("open history")
+        .query_row(
+            "SELECT outcome_metadata FROM wheel_spins WHERE event_id='taxed-spin'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("spin metadata");
+    let metadata: serde_json::Value = serde_json::from_str(&metadata).expect("metadata JSON");
+    assert_eq!(metadata["garnished_amount"], json!(50));
+    assert_eq!(metadata["bankruptcy_penalty"], json!(5));
+    assert_eq!(metadata["vanity_tax"], json!(10));
+    assert_eq!(metadata["low_priority_tax"], json!(5));
+}

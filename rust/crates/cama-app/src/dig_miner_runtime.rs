@@ -274,7 +274,7 @@ impl DigMinerRuntimeService {
         now: i64,
         entropy: &mut impl TunnelNameEntropy,
     ) -> Result<DigMinerProfile, DigMinerRuntimeError> {
-        if update.torch.is_none() && update.hard_hat.is_none() {
+        if update.torch.is_none() && update.hard_hat.is_none() && update.grappling_hook.is_none() {
             return Err(DigMinerRuntimeError::MissingAutoBuySetting);
         }
         self.ensure_profile(discord_id, guild_id, now, entropy)?;

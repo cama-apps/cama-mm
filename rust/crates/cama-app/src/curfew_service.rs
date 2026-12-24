@@ -337,10 +337,10 @@ impl CurfewService {
 
         let mut due: BTreeMap<i64, String> = BTreeMap::new();
         for (discord_id, windows) in &windows_by_player {
-            let general_timezone = self
-                .repository
-                .general_timezone(*discord_id, guild_id)
-                .unwrap_or(None);
+            let Ok(general_timezone) = self.repository.general_timezone(*discord_id, guild_id)
+            else {
+                continue;
+            };
             if let Some(window) = find_active_window(windows, general_timezone.as_deref(), now) {
                 due.insert(*discord_id, window.name.clone());
             }

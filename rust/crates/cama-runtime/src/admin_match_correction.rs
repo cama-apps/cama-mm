@@ -405,7 +405,7 @@ impl ProductionAdminMatchCorrectionControl {
     ) -> Result<Option<AdminCorrectMatchBetResult>, AdminCorrectMatchError> {
         let bets = self
             .repository
-            .get_settled_bets_for_match(context.match_id)
+            .get_settled_bets_for_match(context.match_id, Some(guild_id))
             .map_err(unexpected_repository_error)?;
         if bets.is_empty() {
             return Ok(None);

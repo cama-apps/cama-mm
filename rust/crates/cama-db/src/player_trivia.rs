@@ -120,6 +120,7 @@ pub struct BankruptcyRow {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DisbursementVoteRow {
+    pub proposal_id: i64,
     pub discord_id: i64,
     pub vote_method: String,
     pub proposal_outcome: String,
@@ -1109,16 +1110,17 @@ fn load_snapshot_from_connection(
     )?;
     let disbursement_votes = query_rows(
         connection,
-        "SELECT discord_id, COALESCE(vote_method,''),
+        "SELECT proposal_id, discord_id, COALESCE(vote_method,''),
                 COALESCE(proposal_outcome,''), finalized_at FROM disburse_vote_history
          WHERE guild_id=?1 ORDER BY voted_at, proposal_id, discord_id",
         guild_id,
         |row| {
             Ok(DisbursementVoteRow {
-                discord_id: row.get(0)?,
-                vote_method: row.get(1)?,
-                proposal_outcome: row.get(2)?,
-                finalized_at: row.get(3)?,
+                proposal_id: row.get(0)?,
+                discord_id: row.get(1)?,
+                vote_method: row.get(2)?,
+                proposal_outcome: row.get(3)?,
+                finalized_at: row.get(4)?,
             })
         },
     )?;

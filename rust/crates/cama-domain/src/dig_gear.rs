@@ -1512,6 +1512,9 @@ impl GearService {
         let Ok(index) = usize::try_from(tier) else {
             return ActionResult::error("Invalid gear tier.");
         };
+        if index == 0 {
+            return ActionResult::error("Invalid gear tier.");
+        }
         let Some(definition) = table.get(index) else {
             return ActionResult::error("Invalid gear tier.");
         };

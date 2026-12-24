@@ -772,3 +772,20 @@ fn test_cumulative_series_starts_at_zero_and_sums_correctly() {
     .into_inner();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
 }
+
+#[test]
+fn test_wheel_history_subtracts_bankruptcy_and_skim_but_not_garnishment() {
+    let history = service(FakeHistoryPort {
+        wheel: vec![WheelHistoryRow {
+            spin_time: 1_000,
+            result: 100,
+            outcome_metadata: Some(
+                r#"{"bankruptcy_penalty":10,"blood_pact_skim":5,"garnished_amount":20}"#.to_owned(),
+            ),
+        }],
+        ..FakeHistoryPort::default()
+    })
+    .get_balance_event_series(USER, GUILD);
+    assert_eq!(deltas(&history), [85]);
+    assert_eq!(history.source_totals, BTreeMap::from([(SOURCE_WHEEL, 85)]));
+}

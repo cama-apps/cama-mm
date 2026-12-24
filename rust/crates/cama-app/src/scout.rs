@@ -87,6 +87,12 @@ impl<P: ScoutDataPort> ScoutService<P> {
             }
         }
 
+        for (&hero_id, &ban_count) in &bans {
+            if ban_count > 0 {
+                aggregate.entry(hero_id).or_default();
+            }
+        }
+
         let mut heroes = aggregate
             .into_iter()
             .map(|(hero_id, aggregate)| ScoutHero {
@@ -716,6 +722,21 @@ mod tests {
             .expect("scout data with bans");
         assert_eq!(result.heroes[0].hero_id, 1);
         assert_eq!(result.heroes[0].bans, 1);
+
+        let ban_only_port = MemoryScoutPort {
+            stats: BTreeMap::from([(100, vec![hero(1, 1, 1, 1)])]),
+            bans: BTreeMap::from([(99, 3)]),
+            match_count: 1,
+        };
+        let ban_only = ScoutService::new(ban_only_port)
+            .get_scout_data(&[100], Some(42), 10)
+            .expect("scout data with ban-only hero");
+        let entry = ban_only
+            .heroes
+            .iter()
+            .find(|row| row.hero_id == 99)
+            .expect("ban-only hero included");
+        assert_eq!((entry.games, entry.bans), (0, 3));
     }
 
     #[test]

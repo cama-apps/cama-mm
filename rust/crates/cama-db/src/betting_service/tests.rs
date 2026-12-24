@@ -23,6 +23,7 @@ fn fixture() -> FastTestDatabase {
                  discord_id INTEGER NOT NULL,
                  guild_id INTEGER NOT NULL DEFAULT 0,
                  jopacoin_balance INTEGER DEFAULT 3,
+                 lowest_balance_ever INTEGER,
                  updated_at TEXT,
                  PRIMARY KEY (discord_id, guild_id)
              );

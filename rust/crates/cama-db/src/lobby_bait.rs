@@ -144,6 +144,8 @@ pub enum LobbyBaitRepositoryError {
     NotActive,
     #[error("corrupt lobby_baits row: {0}")]
     CorruptRow(&'static str),
+    #[error("bait settlement recipient row was not found")]
+    SettlementPlayerNotFound,
     #[error("lobby bait SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -271,7 +273,7 @@ impl LobbyBaitRepository {
                 .during(&transaction, || {
                     transaction.execute(
                         "UPDATE players
-                         SET jopacoin_balance = jopacoin_balance - ?1,
+                         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
                              updated_at = CURRENT_TIMESTAMP
                          WHERE discord_id = ?2 AND guild_id = ?3",
                         params![request.bounty_amount, request.poster_id, guild_id],
@@ -327,7 +329,7 @@ impl LobbyBaitRepository {
         let Some(bait) = load_bait(&transaction, bait_id)? else {
             return Ok(None);
         };
-        if !bait.status.is_active() {
+        if !bait.status.is_active() || bait.message_id.is_some() {
             return Ok(None);
         }
         let settled = settle_row(
@@ -538,19 +540,22 @@ fn settle_row(
                 bait.bounty_amount,
                 bait.poster_id
             );
-            LedgerContext::new("lobby_bait", "bait bounty payout")
+            let changed = LedgerContext::new("lobby_bait", "bait bounty payout")
                 .actor(bait.poster_id)
                 .related("lobby_bait", bait.bait_id)
                 .metadata(&metadata)
                 .during(transaction, || {
                     transaction.execute(
                         "UPDATE players
-                         SET jopacoin_balance = jopacoin_balance + ?1,
+                         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
                              updated_at = CURRENT_TIMESTAMP
                          WHERE discord_id = ?2 AND guild_id = ?3",
                         params![bait.bounty_amount, claimer, bait.guild_id],
                     )
                 })?;
+            if changed != 1 {
+                return Err(LobbyBaitRepositoryError::SettlementPlayerNotFound);
+            }
             (LobbyBaitStatus::Paid, Some(claimer))
         }
         SettlementMode::Refund(reason) if bait.bounty_amount > 0 => {
@@ -559,19 +564,22 @@ fn settle_row(
                 bait.lobby_kind.as_str(),
                 bait.bounty_amount
             );
-            LedgerContext::new("lobby_bait", reason)
+            let changed = LedgerContext::new("lobby_bait", reason)
                 .actor(bait.poster_id)
                 .related("lobby_bait", bait.bait_id)
                 .metadata(&metadata)
                 .during(transaction, || {
                     transaction.execute(
                         "UPDATE players
-                         SET jopacoin_balance = jopacoin_balance + ?1,
+                         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
                              updated_at = CURRENT_TIMESTAMP
                          WHERE discord_id = ?2 AND guild_id = ?3",
                         params![bait.bounty_amount, bait.poster_id, bait.guild_id],
                     )
                 })?;
+            if changed != 1 {
+                return Err(LobbyBaitRepositoryError::SettlementPlayerNotFound);
+            }
             (LobbyBaitStatus::Refunded, Some(bait.poster_id))
         }
         SettlementMode::Pay(_) | SettlementMode::Refund(_) | SettlementMode::Close => {

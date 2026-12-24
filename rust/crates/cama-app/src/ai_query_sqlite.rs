@@ -138,6 +138,16 @@ impl SqliteAIQueryRepository {
                 {
                     Authorization::Ignore
                 }
+                AuthAction::Read {
+                    table_name,
+                    column_name,
+                    ..
+                } if ctx.database_name == Some("main")
+                    && json_functions.contains(table_name)
+                    && matches!(column_name, "json" | "root") =>
+                {
+                    Authorization::Deny
+                }
                 AuthAction::Read { table_name, .. }
                     if ctx.database_name == Some("main")
                         && ((ctx.accessor == Some(GUILD_VIEW_SOURCE)

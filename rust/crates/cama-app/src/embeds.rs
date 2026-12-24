@@ -233,7 +233,7 @@ pub fn create_lobby_embed(
         format_player_list(players, player_ids, bankruptcy_source, request.guild_id);
     // A full roster with badges can span multiple fields. Reserve room for
     // the rest of the embed even when the lobby cap is configured unusually high.
-    let roster = if players.is_empty() {
+    let roster = if player_ids.is_empty() {
         "No players yet".to_owned()
     } else {
         truncate_field(&player_list, 4 * FIELD_VALUE_LIMIT)

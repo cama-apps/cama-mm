@@ -399,6 +399,22 @@ pub fn fill(template: &str, slots: &[(&str, &str)]) -> String {
         })
 }
 
+fn template_placeholders_covered(template: &str, slots: &[(&str, &str)]) -> bool {
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return false;
+        };
+        let key = &after_open[..close];
+        if !slots.iter().any(|(slot, _)| *slot == key) {
+            return false;
+        }
+        rest = &after_open[close + 1..];
+    }
+    true
+}
+
 /// Pick a line from `pool` and fill it, skipping lines that need a slot not in `slots`.
 #[must_use]
 pub fn pick_line(pool: &[&str], seed: u64, slots: &[(&str, &str)]) -> Option<String> {
@@ -407,8 +423,9 @@ pub fn pick_line(pool: &[&str], seed: u64, slots: &[(&str, &str)]) -> Option<Str
     }
     let start = (mix(seed) % pool.len() as u64) as usize;
     (0..pool.len())
-        .map(|offset| fill(pool[(start + offset) % pool.len()], slots))
-        .find(|line| !line.contains('{'))
+        .map(|offset| pool[(start + offset) % pool.len()])
+        .find(|template| template_placeholders_covered(template, slots))
+        .map(|template| fill(template, slots))
 }
 
 /// A prewritten roast for a bankruptcy or loan, or `None` for other events.

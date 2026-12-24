@@ -244,8 +244,11 @@ pub fn question_embed(session: &Session, question: &Question) -> Embed {
         ""
     };
     Embed {
-        title: format!("Survey — {}", escape_discord_text(&session.survey.title)),
-        description: escape_discord_text(&question.prompt),
+        title: truncate(
+            &format!("Survey — {}", escape_discord_text(&session.survey.title)),
+            256,
+        ),
+        description: truncate(&escape_discord_text(&question.prompt), 4_096),
         fields: vec![
             EmbedField {
                 name: "How to answer".to_owned(),
@@ -275,6 +278,7 @@ pub fn review_embed(session: &Session) -> Embed {
     let fields = session
         .questions
         .iter()
+        .take(25)
         .map(|question| {
             let rendered = match answers.get(&question.question_id) {
                 None => "Not answered".to_owned(),
@@ -301,7 +305,10 @@ pub fn review_embed(session: &Session) -> Embed {
         })
         .collect();
     Embed {
-        title: format!("Review — {}", escape_discord_text(&session.survey.title)),
+        title: truncate(
+            &format!("Review — {}", escape_discord_text(&session.survey.title)),
+            256,
+        ),
         description: "Review your answers, edit any question you want, then submit. Nothing appears in admin results until you submit.".to_owned(),
         fields,
         footer: Some("Your response has not been submitted yet.".to_owned()),
@@ -343,10 +350,13 @@ pub fn closed_embed(session: &Session) -> Embed {
 pub fn preview_pages(survey: &Survey, questions: &[Question]) -> Vec<Embed> {
     if questions.is_empty() {
         return vec![Embed {
-            title: format!(
-                "#{} — {}",
-                survey.survey_id,
-                escape_discord_text(&survey.title)
+            title: truncate(
+                &format!(
+                    "#{} — {}",
+                    survey.survey_id,
+                    escape_discord_text(&survey.title)
+                ),
+                256,
             ),
             description: format!("Status: **{}**", survey.status.label()),
             fields: vec![EmbedField {
@@ -357,6 +367,7 @@ pub fn preview_pages(survey: &Survey, questions: &[Question]) -> Vec<Embed> {
             footer: None,
         }];
     }
+    let footer_reserve = "Page 999/999".len();
     let mut pages: Vec<Embed> = Vec::new();
     let mut current: Option<Embed> = None;
     let mut questions_on_page = 0;
@@ -366,16 +377,21 @@ pub fn preview_pages(survey: &Survey, questions: &[Question]) -> Vec<Embed> {
         } else {
             "optional"
         };
-        let field_name = format!(
-            "{}. {:?} ({requirement}) • ID {}",
-            question.position, question.question_type, question.question_id
-        )
-        .to_uppercase();
+        let field_name = truncate(
+            &format!(
+                "{}. {:?} ({requirement}) • ID {}",
+                question.position, question.question_type, question.question_id
+            )
+            .to_uppercase(),
+            256,
+        );
         let chunks = escaped_field_chunks(&question.prompt, 1_024);
-        let field_size = field_name.len() + chunks.iter().map(String::len).sum::<usize>();
+        let continuation_len = chunks.len().saturating_sub(1) * "\u{200b}".len();
+        let field_size =
+            field_name.len() + continuation_len + chunks.iter().map(String::len).sum::<usize>();
         let should_split = current.as_ref().is_none_or(|page| {
             questions_on_page >= PREVIEW_QUESTIONS_PER_PAGE
-                || page.content_len() + field_size > EMBED_CONTENT_BUDGET
+                || page.content_len() + footer_reserve + field_size > EMBED_CONTENT_BUDGET
                 || page.fields.len() + chunks.len() > 25
         });
         if should_split {
@@ -383,10 +399,13 @@ pub fn preview_pages(survey: &Survey, questions: &[Question]) -> Vec<Embed> {
                 pages.push(page);
             }
             current = Some(Embed {
-                title: format!(
-                    "#{} — {}",
-                    survey.survey_id,
-                    escape_discord_text(&survey.title)
+                title: truncate(
+                    &format!(
+                        "#{} — {}",
+                        survey.survey_id,
+                        escape_discord_text(&survey.title)
+                    ),
+                    256,
                 ),
                 description: format!("Status: **{}**", survey.status.label()),
                 fields: Vec::new(),
@@ -428,7 +447,10 @@ fn percent(value: f64) -> String {
 #[must_use]
 pub fn results_pages(results: &SurveyResults) -> Vec<Embed> {
     let mut pages = vec![Embed {
-        title: format!("Survey results — {}", escape_discord_text(&results.title)),
+        title: truncate(
+            &format!("Survey results — {}", escape_discord_text(&results.title)),
+            256,
+        ),
         description: String::new(),
         fields: vec![
             EmbedField {
@@ -475,7 +497,8 @@ pub fn results_pages(results: &SurveyResults) -> Vec<Embed> {
         footer: Some("Only submitted responses are included below.".to_owned()),
     }];
     for question in &results.questions {
-        let prompt = escape_discord_text(&question.prompt);
+        let prompt = truncate(&escape_discord_text(&question.prompt), 4_096);
+        let text_prompt = truncate(&escape_discord_text(&question.prompt), 2_000);
         match question.question_type {
             QuestionType::Nps => pages.push(Embed {
                 title: format!("Question {} — NPS", question.position),
@@ -545,7 +568,7 @@ pub fn results_pages(results: &SurveyResults) -> Vec<Embed> {
                 if question.text_responses.is_empty() {
                     pages.push(Embed {
                         title: format!("Question {} — Written responses", question.position),
-                        description: prompt,
+                        description: text_prompt,
                         fields: vec![EmbedField {
                             name: "Responses".to_owned(),
                             value: format!(
@@ -573,7 +596,7 @@ pub fn results_pages(results: &SurveyResults) -> Vec<Embed> {
                         }
                         Some(Embed {
                             title: title.clone(),
-                            description: prompt.clone(),
+                            description: text_prompt.clone(),
                             fields: std::mem::take(fields),
                             footer: Some(footer.clone()),
                         })
@@ -595,7 +618,7 @@ pub fn results_pages(results: &SurveyResults) -> Vec<Embed> {
                         let size = names.iter().map(String::len).sum::<usize>()
                             + chunks.iter().map(String::len).sum::<usize>();
                         let used = title.len()
-                            + prompt.len()
+                            + text_prompt.len()
                             + footer.len()
                             + fields
                                 .iter()
@@ -826,6 +849,7 @@ pub fn review_view(session: &Session) -> ResponseView {
                 options: session
                     .questions
                     .iter()
+                    .take(25)
                     .map(|question| ReviewOption {
                         value: question.question_id,
                         description: truncate(

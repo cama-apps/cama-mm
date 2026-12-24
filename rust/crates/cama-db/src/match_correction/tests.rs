@@ -450,9 +450,17 @@ impl Fixture {
         connection
             .execute(
                 "INSERT INTO bets (
-                     discord_id,match_id,team_bet_on,amount,leverage,payout,bet_time
-                 ) VALUES (?1,?2,?3,?4,1,?5,?6)",
-                params![discord_id, match_id, team.label(), amount, payout, NOW],
+                     guild_id,discord_id,match_id,team_bet_on,amount,leverage,payout,bet_time
+                 ) VALUES (?1,?2,?3,?4,?5,1,?6,?7)",
+                params![
+                    GUILD,
+                    discord_id,
+                    match_id,
+                    team.label(),
+                    amount,
+                    payout,
+                    NOW
+                ],
             )
             .expect("insert bet");
         connection.last_insert_rowid()
@@ -1176,7 +1184,7 @@ fn test_correction_reverses_bet_payouts() {
         .unwrap();
     let house_rows = house
         .repository
-        .get_settled_bets_for_match(match_.match_id)
+        .get_settled_bets_for_match(match_.match_id, Some(GUILD))
         .unwrap()
         .into_iter()
         .filter(|bet| bet.discord_id == new_bettor)

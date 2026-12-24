@@ -1731,7 +1731,24 @@ impl DraftService {
         specified_captain1: Option<i64>,
         specified_captain2: Option<i64>,
     ) -> Result<CaptainPair, DraftError> {
+        if let Some(captain_id) = specified_captain1
+            && !player_pool_ids.contains(&captain_id)
+        {
+            return Err(DraftError::new(
+                "Specified captains must be present in the draft pool.",
+            ));
+        }
+        if let Some(captain_id) = specified_captain2
+            && !player_pool_ids.contains(&captain_id)
+        {
+            return Err(DraftError::new(
+                "Specified captains must be present in the draft pool.",
+            ));
+        }
         if let (Some(captain1_id), Some(captain2_id)) = (specified_captain1, specified_captain2) {
+            if captain1_id == captain2_id {
+                return Err(DraftError::new("Captains must be two different players."));
+            }
             return Ok(CaptainPair {
                 captain1_id,
                 captain1_rating: player_ratings.get(&captain1_id).copied().unwrap_or(0.0),
@@ -1827,13 +1844,13 @@ impl DraftService {
                 "Specified captains must be present in the lobby.",
             ));
         }
-        let forced_set = forced.iter().copied().collect::<BTreeSet<_>>();
+        let mut selected_set = forced.iter().copied().collect::<BTreeSet<_>>();
         let mut selected = forced;
         for group in [regular_player_ids, conditional_player_ids] {
             let mut ranked = unique_ids(group.iter().copied())
                 .into_iter()
                 .enumerate()
-                .filter(|(_, player_id)| !forced_set.contains(player_id))
+                .filter(|(_, player_id)| !selected_set.contains(player_id))
                 .collect::<Vec<_>>();
             ranked.sort_by(|(left_index, left_id), (right_index, right_id)| {
                 exclusion_counts
@@ -1855,10 +1872,11 @@ impl DraftService {
                 if selected.len() >= pool_size {
                     break;
                 }
-                selected.push(player_id);
+                if selected_set.insert(player_id) {
+                    selected.push(player_id);
+                }
             }
         }
-        let selected_set = selected.iter().copied().collect::<BTreeSet<_>>();
         let excluded_ids = all_player_ids
             .into_iter()
             .filter(|player_id| !selected_set.contains(player_id))

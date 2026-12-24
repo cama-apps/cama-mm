@@ -3971,10 +3971,12 @@ impl MatchHandler {
             Some(_) => Ok(()),
             None => {
                 if !matches
-                    .set_valve_match_id(match_id, valve_match_id)
+                    .set_valve_match_id(match_id, valve_match_id, Some(guild_id))
                     .map_err(|error| error.to_string())?
                 {
-                    return Err(format!("recorded match {match_id} disappeared"));
+                    return Err(format!(
+                        "recorded match {match_id} disappeared or already has a Valve match ID"
+                    ));
                 }
                 let updated = matches
                     .get_match(match_id, Some(guild_id))

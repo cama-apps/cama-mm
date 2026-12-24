@@ -921,7 +921,10 @@ pub fn resolve_wheel_value(
             .with_income(receipt))
         }
         WheelMechanic::CompoundInterest => {
-            let reward = minted_reward(100);
+            let reward = minted_reward(cama_domain::economy_scaling::scale_minigame_jc_delta(
+                100.0,
+                config.minigame_jc_delta_scale,
+            ));
             let receipt = credit_wheel_income(
                 path,
                 guild_id,
@@ -947,7 +950,11 @@ pub fn resolve_wheel_value(
                     .get_total_positive_balance(Some(guild_id))
                     .map_err(|error| error.to_string())?,
             );
-            let reward = minted_reward(((total as f64 * 0.005) as i64).max(10));
+            let base = ((total as f64 * 0.005) as i64).max(10) as f64;
+            let reward = minted_reward(cama_domain::economy_scaling::scale_minigame_jc_delta(
+                base,
+                config.minigame_jc_delta_scale,
+            ));
             let receipt = credit_wheel_income(
                 path,
                 guild_id,
@@ -1339,9 +1346,13 @@ fn resolve_hostile_mechanic(
     let mut plan = Vec::new();
     match mechanic {
         WheelMechanic::RedShell => {
-            if let Some(victim) = players
-                .get_player_above(user_id, Some(guild_id), Some(50))
-                .map_err(|error| error.to_string())?
+            if let Some(pos) = leaderboard
+                .iter()
+                .position(|row| row.discord_id == Some(user_id))
+                && let Some(victim) = leaderboard[..pos]
+                    .iter()
+                    .rev()
+                    .find(|row| row.jopacoin_balance >= crate::wheel::HOSTILE_LOSS_MIN_BALANCE)
                 && let Some(victim_id) = victim.discord_id
             {
                 let roll = LossRoll {
@@ -1385,9 +1396,10 @@ fn resolve_hostile_mechanic(
             }
         }
         WheelMechanic::BananaPeel => {
-            if let Some(victim) = players
-                .get_player_below(user_id, Some(guild_id))
-                .map_err(|error| error.to_string())?
+            if let Some(pos) = leaderboard
+                .iter()
+                .position(|row| row.discord_id == Some(user_id))
+                && let Some(victim) = leaderboard.get(pos + 1)
                 && let Some(victim_id) = victim.discord_id
             {
                 // Python: min(scale_minigame_jc_delta(randint(...)), balance).
@@ -2211,6 +2223,12 @@ fn settle_landed_wedge(
                 "event_win_multiplier": settlement.event_win_multiplier,
                 "event_loss_multiplier": settlement.event_loss_multiplier,
             });
+            if let Some(receipt) = &income {
+                metadata["garnished_amount"] = json!(receipt.garnished);
+                metadata["bankruptcy_penalty"] = json!(receipt.bankruptcy_penalty);
+                metadata["vanity_tax"] = json!(receipt.vanity_tax);
+                metadata["low_priority_tax"] = json!(receipt.low_priority_tax);
+            }
             if settlement.interactive {
                 metadata["interactive"] = json!(true);
             }
@@ -2404,18 +2422,21 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
             .get(crate::wheel::WHEEL_GOLDEN_TOP_N)
             .filter(|row| row.jopacoin_balance > 0)
             .map(|row| row.jopacoin_balance);
-        let total_positive = GoldenWheelRepository::new(path)
-            .get_total_positive_balance(Some(guild_id))
-            .map_err(|error| error.to_string())?;
-        let bottom = GoldenWheelRepository::new(path)
-            .get_leaderboard_bottom(Some(guild_id), 30, 1)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|row| row.discord_id != user_id)
+        let total_positive = visible_positive_balance.unwrap_or_else(|| {
+            leaderboard
+                .iter()
+                .filter_map(|row| (row.jopacoin_balance > 0).then_some(row.jopacoin_balance))
+                .sum()
+        });
+        let bottom = leaderboard
+            .iter()
+            .rev()
             .filter(|row| {
-                visible_member_ids.is_none_or(|member_ids| member_ids.contains(&row.discord_id))
+                row.discord_id != Some(user_id)
+                    && row.jopacoin_balance >= crate::wheel::HOSTILE_LOSS_MIN_BALANCE
             })
-            .map(|row| row.balance)
+            .take(30)
+            .map(|row| row.jopacoin_balance)
             .collect::<Vec<_>>();
         compute_live_golden_wedges(
             LiveGoldenEconomy {

@@ -682,6 +682,13 @@ impl LoanRepository {
             )?;
             Ok(())
         })?;
+        transaction.execute(
+            "UPDATE players
+             SET lowest_balance_ever = ?1
+             WHERE discord_id = ?2 AND guild_id = ?3
+               AND (lowest_balance_ever IS NULL OR ?1 < lowest_balance_ever)",
+            params![new_balance, discord_id, guild_id],
+        )?;
 
         repayment("loan repayment fee reserve credit").during(&transaction, || {
             balances::set_nonprofit_total(&transaction, guild_id, nonprofit_total)

@@ -586,6 +586,15 @@ pub fn gen_item_cost_compare(
         return None;
     }
     let winner = selected.iter().max_by_key(|item| item.cost)?.to_owned();
+    let max_cost = winner.cost?;
+    if selected
+        .iter()
+        .filter(|item| item.cost == Some(max_cost))
+        .count()
+        != 1
+    {
+        return None;
+    }
     let distractors = selected
         .iter()
         .filter(|item| item.localized_name != winner.localized_name)

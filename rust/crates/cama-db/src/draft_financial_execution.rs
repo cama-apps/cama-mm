@@ -971,15 +971,15 @@ fn apply_wager(
     let before = integer(&intended, "expected_balance_before")?;
     let after = integer(&intended, "expected_balance_after")?;
     let current = balances::player_balance(transaction, discord_id, identity.guild_id)?;
-    if current != Some(before) {
-        return conflict(
-            identity.completion_key,
-            format!("wallet {discord_id} changed after financial planning"),
-        );
-    }
     if typed.intended_status == DraftFinancialIntentStatus::Skipped {
         if after != before {
             return Err(invalid("skipped wager changes its frozen wallet"));
+        }
+        if !(current.is_none() && before == 0) && current != Some(before) {
+            return conflict(
+                identity.completion_key,
+                format!("wallet {discord_id} changed after financial planning"),
+            );
         }
         return json_string(json!({
             "effect_key": raw.effect_key,
@@ -988,6 +988,12 @@ fn apply_wager(
             "balance_before": before,
             "balance_after": after,
         }));
+    }
+    if current != Some(before) {
+        return conflict(
+            identity.completion_key,
+            format!("wallet {discord_id} changed after financial planning"),
+        );
     }
 
     let amount = integer(&intended, "amount")?;
@@ -1031,6 +1037,12 @@ fn apply_wager(
     if changed != 1 {
         return conflict(identity.completion_key, "wallet debit CAS failed");
     }
+    transaction.execute(
+        "UPDATE players SET lowest_balance_ever=?1
+          WHERE guild_id=?2 AND discord_id=?3
+            AND (lowest_balance_ever IS NULL OR ?1 < lowest_balance_ever)",
+        params![after, identity.guild_id, discord_id],
+    )?;
     let odds = odds_bits.map(parse_f64_bits).transpose()?;
     let attribution = if typed.effect_kind == DraftFinancialEffectKind::Investment {
         Some((

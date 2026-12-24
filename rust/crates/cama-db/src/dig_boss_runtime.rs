@@ -1012,7 +1012,7 @@ fn validate_state(
 ) -> Result<(), DigBossRuntimeRepositoryError> {
     if proposed.depth < 0
         || proposed.max_depth < proposed.depth
-        || (proposed.balance < 0 && proposed.balance != expected.balance)
+        || (proposed.balance < 0 && proposed.balance < expected.balance)
         || proposed.boss_attempts < 0
         || !(0..=100).contains(&proposed.luminosity)
         || proposed.stat_points < 0

@@ -254,6 +254,33 @@ where
             return Self::wait_for_snapshot(&load);
         }
 
+        struct LoadGuard<'a> {
+            cache: &'a Mutex<CacheState>,
+            guild_id: GuildId,
+            load: Option<Arc<SnapshotLoad>>,
+        }
+        impl Drop for LoadGuard<'_> {
+            fn drop(&mut self) {
+                let Some(load) = self.load.take() else {
+                    return;
+                };
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.loads.remove(&self.guild_id);
+                }
+                if let Ok(mut result) = load.result.lock()
+                    && result.is_none()
+                {
+                    *result = Some(Err("snapshot load aborted".to_owned()));
+                    load.complete.notify_all();
+                }
+            }
+        }
+
+        let mut load_guard = LoadGuard {
+            cache: &self.cache,
+            guild_id,
+            load: Some(Arc::clone(&load)),
+        };
         let loaded = self.repository.load_snapshot(guild_id).map(Arc::new);
         let expires_at = self.clock.now() + self.snapshot_cache_ttl_seconds;
         {
@@ -272,6 +299,7 @@ where
             }
             cache.loads.remove(&guild_id);
         }
+        load_guard.load.take();
         {
             let mut result = load
                 .result
@@ -3070,6 +3098,7 @@ fn build_disbursement_questions(
     let mut methods = BTreeMap::<DiscordId, BTreeMap<String, i64>>::new();
     let mut all_methods = BTreeSet::new();
     let mut outcomes = BTreeMap::<String, i64>::new();
+    let mut seen_proposals = BTreeSet::new();
     for row in rows {
         *ballot_counts.entry(row.discord_id).or_default() += 1;
         let method = humanize_code(&row.vote_method);
@@ -3082,7 +3111,7 @@ fn build_disbursement_questions(
                 .or_default() += 1;
         }
         let outcome = humanize_code(&row.proposal_outcome);
-        if !outcome.is_empty() {
+        if !outcome.is_empty() && seen_proposals.insert(row.proposal_id) {
             *outcomes.entry(outcome).or_default() += 1;
         }
     }

@@ -30,12 +30,13 @@ const SHOP_ICON_SIZE: usize = 80;
 const SHOP_ICON_GAP: usize = 6;
 const SHOP_COLUMNS: usize = 3;
 
-pub const PICKAXE_SLUGS: [&str; 7] = [
+pub const PICKAXE_SLUGS: [&str; 8] = [
     "wooden",
     "stone",
     "iron",
     "diamond",
     "obsidian",
+    "stormrend",
     "frostforged",
     "void_touched",
 ];
@@ -141,6 +142,11 @@ impl DigMediaRuntime {
             .ok()
             .and_then(|index| PICKAXE_SLUGS.get(index))?;
         self.static_attachment(Path::new("pickaxes"), slug, &format!("pickaxe_{slug}"))
+            .or_else(|| {
+                (*slug == "stormrend").then(|| {
+                    self.static_attachment(Path::new("pickaxes"), "obsidian", "pickaxe_obsidian")
+                })?
+            })
     }
 
     #[must_use]

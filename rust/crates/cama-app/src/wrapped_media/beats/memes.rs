@@ -299,7 +299,12 @@ pub(super) fn gold_graph(stage: &mut Stage<'_>, beat: &WrappedBeat, look: Look) 
         let grouped = cama_domain::formatting::format_grouped(points[peak].round() as i64);
         let label = format!("+{grouped}");
         let width = text_width(&label, 44.0, Face::Display);
-        let x = (x - width / 2.0).clamp(left, right - width);
+        let max_left = right - width;
+        let x = if max_left <= left {
+            left
+        } else {
+            (x - width / 2.0).clamp(left, max_left)
+        };
         let rect = (x as i32, (y - 76.0) as i32, width.ceil() as i32 + 4, 54);
         stage.block(
             &label,

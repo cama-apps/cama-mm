@@ -218,10 +218,6 @@ impl TriviaImageCache {
         path: &Path,
         client: &Client,
     ) -> Result<Vec<u8>, TriviaImageCacheError> {
-        let _write = self
-            .writes
-            .lock()
-            .map_err(|_| TriviaImageCacheError::Lock)?;
         if let Some(bytes) = read_cached_image(path) {
             return Ok(bytes);
         }
@@ -230,6 +226,13 @@ impl TriviaImageCache {
                 url: url.to_owned(),
             });
         };
+        let _write = self
+            .writes
+            .lock()
+            .map_err(|_| TriviaImageCacheError::Lock)?;
+        if let Some(existing) = read_cached_image(path) {
+            return Ok(existing);
+        }
         let io_error = |path: &Path| {
             let path = path.to_path_buf();
             move |source| TriviaImageCacheError::Io { path, source }
@@ -272,7 +275,8 @@ fn cacheable(url: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
     let scaled = |side: usize| ((side * MAX_RENDER_SIDE + longest / 2) / longest).max(1);
     let (width, height) = (scaled(image.width), scaled(image.height));
     let shrunk = image.resized_lanczos(width, height);
-    Some(encode_rgba_png(width, height, &shrunk.pixels))
+    let encoded = encode_rgba_png(width, height, &shrunk.pixels);
+    (encoded.len() <= MAX_CACHED_IMAGE_BYTES).then_some(encoded)
 }
 
 /// The body at `url`, refused once it passes `MAX_CACHED_IMAGE_BYTES`, so
@@ -311,9 +315,14 @@ fn download_capped(client: &Client, url: &str) -> Result<Vec<u8>, TriviaImageCac
 }
 
 /// The cached bytes at `path`, or `None` when the file is missing,
-/// unreadable, or not a complete image.
+/// unreadable, larger than `MAX_CACHED_IMAGE_BYTES`, or not a complete image.
 fn read_cached_image(path: &Path) -> Option<Vec<u8>> {
-    fs::read(path).ok().filter(|bytes| is_complete_image(bytes))
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > MAX_CACHED_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    (bytes.len() <= MAX_CACHED_IMAGE_BYTES && is_complete_image(&bytes)).then_some(bytes)
 }
 
 /// Whether `bytes` holds a whole PNG (signature through the `IEND` chunk) or

@@ -91,6 +91,8 @@ pub enum TipRepositoryError {
     NegativeFee,
     #[error("Tithe cannot be negative.")]
     NegativeTithe,
+    #[error("You cannot tip yourself.")]
+    SelfTipNotAllowed,
     #[error("Sender not found.")]
     SenderNotFound,
     #[error("Recipient not found.")]
@@ -379,6 +381,9 @@ impl TipRepository {
         if tithe < 0 {
             return Err(TipRepositoryError::NegativeTithe);
         }
+        if from_discord_id == to_discord_id {
+            return Err(TipRepositoryError::SelfTipNotAllowed);
+        }
         let nonprofit_credit = fee
             .checked_add(tithe)
             .ok_or(TipRepositoryError::AmountOverflow)?;
@@ -402,6 +407,9 @@ impl TipRepository {
         }
         let to_balance = balances::player_balance(&transaction, to_discord_id, guild_id)?
             .ok_or(TipRepositoryError::RecipientNotFound)?;
+        let to_new_balance = to_balance
+            .checked_add(amount)
+            .ok_or(TipRepositoryError::AmountOverflow)?;
         // Checked under the same write lock as the debit so a loan taken
         // concurrently cannot slip past the check.
         let outstanding_loan = transaction
@@ -431,7 +439,7 @@ impl TipRepository {
             .during(&transaction, || {
                 transaction.execute(
                     "UPDATE players
-             SET jopacoin_balance = jopacoin_balance - ?1,
+             SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
                     params![total_cost, from_discord_id, guild_id],
@@ -448,7 +456,7 @@ impl TipRepository {
             .during(&transaction, || {
                 transaction.execute(
                     "UPDATE players
-             SET jopacoin_balance = jopacoin_balance + ?1,
+             SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
                  updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3",
                     params![amount, to_discord_id, guild_id],
@@ -485,7 +493,7 @@ impl TipRepository {
             tithe,
             nonprofit_credit,
             from_new_balance: new_from_balance,
-            to_new_balance: to_balance + amount,
+            to_new_balance,
         })
     }
 }
@@ -1533,5 +1541,18 @@ mod tests {
         );
         assert_eq!((fixture.balance(1), fixture.balance(2)), (39, 60));
         assert_eq!(fixture.nonprofit_fund(), 1);
+    }
+
+    #[test]
+    fn self_tip_is_rejected_without_mutating_balance() {
+        let fixture = Fixture::new();
+        fixture.seed_player(1, 100);
+        let error = fixture
+            .repository
+            .tip_atomic(Some(TEST_GUILD_ID), 1, 1, 10, 1, 0)
+            .expect_err("self tip must fail");
+        assert!(matches!(error, TipRepositoryError::SelfTipNotAllowed));
+        assert_eq!(fixture.balance(1), 100);
+        assert_eq!(fixture.nonprofit_fund(), 0);
     }
 }

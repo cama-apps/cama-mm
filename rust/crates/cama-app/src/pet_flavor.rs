@@ -370,12 +370,39 @@ impl PetFlavorService {
                 Request::Build(flight)
             }
         };
+        struct BundleFlightGuard<'a> {
+            state: &'a Mutex<ServiceState>,
+            key: &'a EverydayCacheKey,
+            flight: Option<Arc<Flight<CachedBundle>>>,
+            now: i64,
+        }
+        impl Drop for BundleFlightGuard<'_> {
+            fn drop(&mut self) {
+                let Some(flight) = self.flight.take() else {
+                    return;
+                };
+                if let Ok(mut state) = self.state.lock() {
+                    state.bundle_requests.remove(self.key);
+                }
+                flight.complete(CachedBundle {
+                    expires_at: self.now,
+                    lines: fallback_bundle(),
+                    last_line: BTreeMap::new(),
+                });
+            }
+        }
         match request {
             Request::Cached => {}
             Request::Wait(flight) => {
                 let _completed = flight.wait();
             }
             Request::Build(flight) => {
+                let mut guard = BundleFlightGuard {
+                    state: &self.state,
+                    key,
+                    flight: Some(flight),
+                    now,
+                };
                 let lines = self
                     .generate_everyday_bundle(pet, status)
                     .unwrap_or_else(fallback_bundle);
@@ -392,7 +419,9 @@ impl PetFlavorService {
                     state.bundle_cache.insert(key.clone(), bundle.clone());
                     state.bundle_requests.remove(key);
                 }
-                flight.complete(bundle);
+                if let Some(flight) = guard.flight.take() {
+                    flight.complete(bundle);
+                }
             }
         }
     }
@@ -430,11 +459,39 @@ impl PetFlavorService {
                 Request::Build(flight)
             }
         };
+        struct LifecycleFlightGuard<'a> {
+            state: &'a Mutex<ServiceState>,
+            key: LifecycleCacheKey,
+            flight: Option<Arc<Flight<CachedLine>>>,
+            fallback: String,
+            now: i64,
+        }
+        impl Drop for LifecycleFlightGuard<'_> {
+            fn drop(&mut self) {
+                let Some(flight) = self.flight.take() else {
+                    return;
+                };
+                if let Ok(mut state) = self.state.lock() {
+                    state.lifecycle_requests.remove(&self.key);
+                }
+                flight.complete(CachedLine {
+                    expires_at: self.now,
+                    line: std::mem::take(&mut self.fallback),
+                });
+            }
+        }
         match request {
             Request::Cached(line) => line,
             Request::Wait(flight) => flight.wait().line,
             Request::Build(flight) => {
                 let fallback = sanitize_output(&self.choose(fallbacks(event)));
+                let mut guard = LifecycleFlightGuard {
+                    state: &self.state,
+                    key,
+                    flight: Some(flight),
+                    fallback: fallback.clone(),
+                    now,
+                };
                 let line = self.generate_lifecycle_line(event, pet).unwrap_or(fallback);
                 let cached = CachedLine {
                     expires_at: now + CACHE_SECONDS,
@@ -448,7 +505,9 @@ impl PetFlavorService {
                     state.lifecycle_cache.insert(key, cached.clone());
                     state.lifecycle_requests.remove(&key);
                 }
-                flight.complete(cached.clone());
+                if let Some(flight) = guard.flight.take() {
+                    flight.complete(cached.clone());
+                }
                 cached.line
             }
         }

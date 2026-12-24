@@ -398,7 +398,15 @@ fn hype_fallback(facts: &HypeFacts, seed: u64) -> String {
         .iter()
         .map(|(key, value)| (*key, value.as_str()))
         .collect::<Vec<_>>();
-    pick_line(pool, seed.wrapping_add(1), &slots).unwrap_or_default()
+    pick_line(pool, seed.wrapping_add(1), &slots)
+        .or_else(|| {
+            pick_line(
+                BAIT_GENERIC,
+                seed.wrapping_add(1),
+                &[("side", side.as_str())],
+            )
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

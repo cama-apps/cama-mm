@@ -912,7 +912,7 @@ fn active_dark_bargains(
     discord_id: Option<i64>,
     now: i64,
 ) -> Result<(i64, i64), rusqlite::Error> {
-    let mut data = Vec::new();
+    let mut data: Vec<Option<String>> = Vec::new();
     if let Some(discord_id) = discord_id {
         let mut statement = connection.prepare(
             "SELECT data FROM manashop_buffs
@@ -934,9 +934,10 @@ fn active_dark_bargains(
             data.push(row?);
         }
     }
-    let due = data.iter().fold(0_i64, |total, raw: &String| {
-        let amount = serde_json::from_str::<Value>(raw)
-            .ok()
+    let due = data.iter().fold(0_i64, |total, raw| {
+        let amount = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|value| value.get("amount_due").and_then(Value::as_i64))
             .unwrap_or(0);
         total.saturating_add(amount)

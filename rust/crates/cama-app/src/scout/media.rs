@@ -65,16 +65,15 @@ fn render_report(
         raster.bitmap_text(20, 40, "No hero data available", GREY, 1);
         return Ok(raster.encode_png());
     }
-    let height = usize::try_from(PADDING * 2 + HEADER_HEIGHT)
-        .ok()
-        .and_then(|fixed| {
-            report
-                .scout_data
-                .heroes
-                .len()
-                .checked_mul(ROW_HEIGHT as usize)
-                .and_then(|rows| fixed.checked_add(rows))
-        })
+    const MAX_RENDER_HEIGHT: usize = 16_384;
+    let fixed = usize::try_from(PADDING * 2 + HEADER_HEIGHT)
+        .map_err(|_| ScoutMediaError::DimensionOverflow)?;
+    let max_rows = MAX_RENDER_HEIGHT.saturating_sub(fixed) / (ROW_HEIGHT as usize);
+    let shown_heroes = report.scout_data.heroes.len().min(max_rows);
+    let height = shown_heroes
+        .checked_mul(ROW_HEIGHT as usize)
+        .and_then(|rows| fixed.checked_add(rows))
+        .filter(|&h| h <= MAX_RENDER_HEIGHT)
         .ok_or(ScoutMediaError::DimensionOverflow)?;
     let mut raster = Raster::new(WIDTH, height, BG);
     let title = truncate(&report.title, 38);
@@ -121,7 +120,13 @@ fn render_report(
 
     let total_matches = report.scout_data.total_matches.unwrap_or_default();
     let mut y = PADDING + HEADER_HEIGHT;
-    for (index, hero) in report.scout_data.heroes.iter().enumerate() {
+    for (index, hero) in report
+        .scout_data
+        .heroes
+        .iter()
+        .take(shown_heroes)
+        .enumerate()
+    {
         if index % 2 == 1 {
             raster.fill_rect(PADDING, y, WIDTH as i32 - PADDING, y + ROW_HEIGHT, DARKER);
         }

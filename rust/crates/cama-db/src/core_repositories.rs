@@ -2957,22 +2957,27 @@ impl MatchRepository {
                            ORDER BY history.match_id DESC, history.id DESC
                        ) AS outcome_rank
                 FROM rating_history AS history
-                JOIN target_rows AS target
+                LEFT JOIN target_rows AS target
                   ON target.discord_id = history.discord_id
-                WHERE history.guild_id = ? AND history.won IS NOT NULL
+                WHERE history.guild_id = ? AND history.discord_id IN ({})
+                  AND history.won IS NOT NULL
                   AND (history.match_id < ? OR (
-                      history.match_id IS NULL AND history.id < target.cutoff_id
+                      history.match_id IS NULL
+                      AND target.cutoff_id IS NOT NULL
+                      AND history.id < target.cutoff_id
                   ))
              )
              SELECT discord_id, won FROM ranked_outcomes
              WHERE outcome_rank <= ? ORDER BY discord_id, outcome_rank",
+            placeholders(unique_ids.len()),
             placeholders(unique_ids.len())
         );
-        let mut parameters = Vec::with_capacity(unique_ids.len() + 5);
+        let mut parameters = Vec::with_capacity(unique_ids.len() * 2 + 5);
         parameters.push(Value::Integer(match_id));
         parameters.push(Value::Integer(guild_id));
         parameters.extend(unique_ids.iter().copied().map(Value::Integer));
         parameters.push(Value::Integer(guild_id));
+        parameters.extend(unique_ids.iter().copied().map(Value::Integer));
         parameters.push(Value::Integer(match_id));
         parameters.push(Value::Integer(limit));
         let connection = self.connection()?;
@@ -3138,11 +3143,22 @@ impl MatchRepository {
         &self,
         match_id: i64,
         valve_match_id: i64,
+        guild_id: Option<i64>,
     ) -> Result<bool, CoreRepositoryError> {
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         Ok(connection.execute(
-            "UPDATE matches SET valve_match_id = ?1 WHERE match_id = ?2",
-            params![valve_match_id, match_id],
+            "UPDATE matches
+             SET valve_match_id = ?1
+             WHERE match_id = ?2
+               AND guild_id = ?3
+               AND valve_match_id IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM match_gc_statistics AS gc
+                   WHERE gc.match_id = matches.match_id
+                     AND gc.valve_match_id != ?1
+               )",
+            params![valve_match_id, match_id, guild_id],
         )? != 0)
     }
 
@@ -3282,7 +3298,8 @@ impl MatchRepository {
              WHERE rh.discord_id = ?2 AND rh.guild_id = ?3
                AND ((rh.rating_before IS NOT NULL AND rh.rating IS NOT NULL)
                  OR (rh.os_mu_before IS NOT NULL AND rh.os_mu_after IS NOT NULL))
-             GROUP BY m.lobby_type",
+             GROUP BY COALESCE(m.lobby_type, 'shuffle')
+             ORDER BY COALESCE(m.lobby_type, 'shuffle')",
         )?;
         statement
             .query_map(
@@ -6525,7 +6542,7 @@ mod tests {
         assert!(
             fixture
                 .matches
-                .set_valve_match_id(match_id, 8_181_518_332)
+                .set_valve_match_id(match_id, 8_181_518_332, Some(TEST_GUILD_ID))
                 .unwrap()
         );
         assert!(
@@ -6548,7 +6565,7 @@ mod tests {
         );
         fixture
             .matches
-            .set_valve_match_id(other_match_id, 8_181_518_332)
+            .set_valve_match_id(other_match_id, 8_181_518_332, Some(TEST_GUILD_ID_SECONDARY))
             .unwrap();
 
         assert!(
@@ -6769,7 +6786,7 @@ mod tests {
         };
         assert_eq!(before(newest), [false, true]);
         assert!(before(oldest).is_empty());
-        assert!(before(unrated).is_empty());
+        assert_eq!(before(unrated), [false, false, true]);
     }
 
     #[test]

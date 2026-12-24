@@ -185,8 +185,9 @@ fn compute_layout(
     raw_hero_ids: &[i64],
 ) -> Result<HeroGridLayout, HeroGridRenderError> {
     let num_players = player_ids.len();
-    let raw_extra_columns = if raw_hero_ids.len() > GRID_LABEL_REPEAT_INTERVAL {
-        (raw_hero_ids.len() - 1) / GRID_LABEL_REPEAT_INTERVAL
+    let capped_hero_count = raw_hero_ids.len().min(GRID_MAX_HEROES);
+    let raw_extra_columns = if capped_hero_count > GRID_LABEL_REPEAT_INTERVAL {
+        (capped_hero_count - 1) / GRID_LABEL_REPEAT_INTERVAL
     } else {
         0
     };
@@ -473,7 +474,7 @@ pub fn draw_hero_grid(
         let x = if hero_index < layout.num_heroes {
             layout.hero_column_x(hero_index)
         } else {
-            layout.hero_column_x(layout.num_heroes - 1) + GRID_CELL_SIZE
+            grid_right
         };
         raster.vertical_line(
             i32::try_from(x).unwrap_or(i32::MAX),
@@ -1350,5 +1351,14 @@ mod tests {
             panic!("expected signed-id attachment");
         };
         decode_png(&attachment.png);
+    }
+
+    #[test]
+    fn heroes_beyond_max_cap_render_without_underflow() {
+        let (capped_data, capped_names) = dense_grid(1, GRID_MAX_HEROES as i64);
+        let (over_data, over_names) = dense_grid(1, 315);
+        let capped = decode_png(render(&capped_data, &capped_names, 1).get_ref());
+        let over = decode_png(render(&over_data, &over_names, 1).get_ref());
+        assert_eq!((over.width, over.height), (capped.width, capped.height));
     }
 }

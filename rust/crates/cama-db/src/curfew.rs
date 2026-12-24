@@ -56,7 +56,15 @@ impl CurfewRepository {
 
     /// Create a named window, or overwrite it if that name already exists for this player.
     pub fn add_or_replace(&self, window: &CurfewWindow) -> Result<(), rusqlite::Error> {
-        upsert_window(&*self.connection()?, window)
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_window(&transaction, window)?;
+        transaction.execute(
+            "DELETE FROM player_curfew_pending_changes
+             WHERE discord_id = ?1 AND guild_id = ?2 AND name = ?3",
+            params![window.discord_id, window.guild_id, window.name],
+        )?;
+        transaction.commit()
     }
 
     /// Delete a named window. Returns `true` if a row was actually removed.
@@ -66,11 +74,18 @@ impl CurfewRepository {
         guild_id: i64,
         name: &str,
     ) -> Result<bool, rusqlite::Error> {
-        let connection = self.connection()?;
-        let removed = connection.execute(
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = transaction.execute(
             "DELETE FROM player_curfew_windows WHERE discord_id = ?1 AND guild_id = ?2 AND name = ?3",
             params![discord_id, guild_id, name],
         )?;
+        transaction.execute(
+            "DELETE FROM player_curfew_pending_changes
+             WHERE discord_id = ?1 AND guild_id = ?2 AND name = ?3",
+            params![discord_id, guild_id, name],
+        )?;
+        transaction.commit()?;
         Ok(removed > 0)
     }
 

@@ -1167,6 +1167,14 @@ fn wallet_delta(
         .set(tx)?;
     tx.execute("UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP WHERE guild_id=?2 AND discord_id=?3",params![next,guild,id])?;
     ledger::clear(tx)?;
+    if delta < 0 {
+        tx.execute(
+            "UPDATE players SET lowest_balance_ever=?1
+              WHERE guild_id=?2 AND discord_id=?3
+                AND (lowest_balance_ever IS NULL OR ?1 < lowest_balance_ever)",
+            params![next, guild, id],
+        )?;
+    }
     Ok(())
 }
 fn fund_credit(tx: &Transaction<'_>, guild: i64, amount: i64) -> Result<()> {

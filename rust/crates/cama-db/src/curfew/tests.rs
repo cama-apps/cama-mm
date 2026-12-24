@@ -374,3 +374,36 @@ fn test_apply_due_pending_changes_commits_delete() {
     assert!(applied[0].window.is_none());
     assert!(repository.get_window(1, GUILD, "work").unwrap().is_none());
 }
+
+#[test]
+fn test_add_or_replace_and_remove_clear_pending_changes() {
+    let (_dir, repository) = fixture();
+    let mut strict = window(1, GUILD, "work", 9, 17);
+    strict.mode = CurfewMode::Strict;
+    repository.add_or_replace(&strict).unwrap();
+    let future = chrono::Utc::now() + chrono::Duration::hours(6);
+
+    repository
+        .stage_pending_delete(1, GUILD, "work", future)
+        .unwrap();
+    let mut extended = window(1, GUILD, "work", 8, 18);
+    extended.mode = CurfewMode::Strict;
+    repository.add_or_replace(&extended).unwrap();
+    assert!(
+        repository
+            .pending_changes_for_player(1, GUILD)
+            .unwrap()
+            .is_empty()
+    );
+
+    repository
+        .stage_pending_upsert(&window(1, GUILD, "work", 10, 16), future)
+        .unwrap();
+    assert!(repository.remove(1, GUILD, "work").unwrap());
+    assert!(
+        repository
+            .pending_changes_for_player(1, GUILD)
+            .unwrap()
+            .is_empty()
+    );
+}

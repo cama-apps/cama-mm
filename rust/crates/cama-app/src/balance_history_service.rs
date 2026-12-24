@@ -310,13 +310,17 @@ where
                     .unwrap_or_default();
                 let withheld = |key: &str| outcome[key].as_i64().unwrap_or_default().max(0);
                 let vanity_tax = withheld("vanity_tax");
-                // A low-priority spinner is withheld a second, separately
-                // recorded tax out of the same spin. Both must come off the
-                // charted result or the wheel line over-reports the win.
-                let net_result = row
-                    .result
-                    .saturating_sub(vanity_tax)
-                    .saturating_sub(withheld("low_priority_tax"));
+                // `garnished_amount` is a bookkeeping split (already inside net),
+                // not a balance deduction. Subtract actual profit deductions only.
+                let net_result = if row.result > 0 {
+                    row.result
+                        .saturating_sub(vanity_tax)
+                        .saturating_sub(withheld("low_priority_tax"))
+                        .saturating_sub(withheld("bankruptcy_penalty"))
+                        .saturating_sub(withheld("blood_pact_skim"))
+                } else {
+                    row.result
+                };
                 Some(BalanceEvent {
                     time: row.spin_time,
                     delta: net_result,

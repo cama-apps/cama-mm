@@ -963,7 +963,11 @@ impl EconomyEventRepository {
         let event_id = transaction.last_insert_rowid();
         let available = balances::nonprofit_total(&transaction, guild_id)?;
 
-        let wallet_burn_rate = effects.wallet_burn_rate.max(0.0);
+        let wallet_burn_rate = if effects.wallet_burn_rate.is_finite() {
+            effects.wallet_burn_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let mut collected = 0_i64;
         if wallet_burn_rate > 0.0 {
             let players = player_balances(&transaction, guild_id)?;
@@ -984,7 +988,7 @@ impl EconomyEventRepository {
                         }
                         transaction.execute(
                             "UPDATE players
-                             SET jopacoin_balance=jopacoin_balance-?1,
+                             SET jopacoin_balance=COALESCE(jopacoin_balance, 0)-?1,
                                  updated_at=CURRENT_TIMESTAMP
                              WHERE guild_id=?2 AND discord_id=?3",
                             params![debit, guild_id, player_id],
@@ -1027,7 +1031,7 @@ impl EconomyEventRepository {
                             }
                             transaction.execute(
                                 "UPDATE players
-                                 SET jopacoin_balance=jopacoin_balance+?1,
+                                 SET jopacoin_balance=COALESCE(jopacoin_balance, 0)+?1,
                                      updated_at=CURRENT_TIMESTAMP
                                  WHERE guild_id=?2 AND discord_id=?3",
                                 params![credit, guild_id, player_id],
