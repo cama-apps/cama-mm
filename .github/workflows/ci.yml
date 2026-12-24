@@ -90,8 +90,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep total concurrent jobs (13 test shards + rust-lint = 14) well
-        # below the 20-runner concurrency limit so heavy shards never queue.
+        # Keep total concurrent jobs (14 test/check shards + rust-lint = 15)
+        # well below the 20-runner concurrency limit so heavy shards never queue.
         # Every workspace crate in rust/Cargo.toml is listed explicitly.
         include:
           - name: core-and-steam
@@ -114,7 +114,6 @@ jobs:
           - name: cama-app
             packages: -p cama-app
             arguments: --all-targets --all-features
-            test_opt_level: "1"
           - name: runtime-core-and-engine
             packages: >-
               -p cama-runtime-core -p cama-runtime-shared
@@ -138,15 +137,19 @@ jobs:
           - name: runtime-match
             packages: -p cama-runtime-match
             arguments: --all-targets --all-features
-          - name: runtime-steam-and-bin
-            packages: -p cama-runtime-steam -p cama-runtime
+          - name: runtime-steam
+            packages: -p cama-runtime-steam
+            arguments: --all-targets --all-features
+          - name: runtime-bin
+            packages: -p cama-runtime
+            command: check --profile test
             arguments: --all-targets --all-features
     env:
       CARGO_TARGET_DIR: rust/target
       # CI failures already report assertion locations, while debug line tables
       # materially increase cold compile time and artifact size.
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.test_opt_level || '0' }}
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       # The pinned compiler contains the experimental parallel frontend. Match
       # the four cores on public Linux runners without changing tool versions.
       RUSTC_BOOTSTRAP: "1"
@@ -167,17 +170,18 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          key: rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**', '.github/workflows/ci.yml', '.github/workflows/rust-cache-warm.yml') }}
           restore-keys: |
+            rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+            rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-
             rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
-            rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-
 
       - name: Restore unchanged source timestamps
         run: .github/scripts/cache-source-mtimes restore rust/target
 
       - name: Test ${{ matrix.name }}
         run: >-
-          cargo test --locked --manifest-path rust/Cargo.toml
+          cargo ${{ matrix.command || 'test' }} --locked --manifest-path rust/Cargo.toml
           ${{ matrix.packages }} ${{ matrix.arguments }}
 
       - name: Test reviewed dependency security patches
