@@ -31,7 +31,7 @@ use crate::registration::{
     InteractionButtonStyle, InteractionEmbed, InteractionHandlerError, InteractionResponder,
     InteractionResponse,
 };
-use crate::replies::followup_ephemeral;
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 
 use super::{
     CommandContext, LobbyInteractionHandler, LobbyJoiner, LobbyRuntimeState, SeatOutcome,
@@ -453,10 +453,40 @@ impl LobbyInteractionHandler {
             _ => LobbyBaitGenerator::new(None).generate(&mode, &facts, seed),
         };
 
+        let scope_lock = self.state.commands.scope_operation_lock(scope);
+        let scope_guard = scope_lock.lock().await;
+        let Some(live_lobby) = self.state.service.get_lobby(scope) else {
+            return followup_ephemeral(
+                &responder,
+                &format!(
+                    "❌ No active {} lobby right now. Use `/lobby` to open one first.",
+                    kind.label()
+                ),
+            )
+            .await;
+        };
+        if live_lobby.players.len() >= self.state.config.max_players {
+            return followup_ephemeral(
+                &responder,
+                &format!("⚠️ {} is already completely full!", kind.label()),
+            )
+            .await;
+        }
+        if live_lobby.message_ids.message_id != lobby.message_ids.message_id {
+            return followup_ephemeral(
+                &responder,
+                &format!(
+                    "❌ The {} lobby changed while casting bait. Please try again.",
+                    kind.label()
+                ),
+            )
+            .await;
+        }
+
         let create_request = CreateLobbyBaitRequest {
             guild_id: Some(guild_id.0),
             lobby_kind: kind,
-            lobby_message_id: lobby.message_ids.message_id.map(|id| id.0),
+            lobby_message_id: live_lobby.message_ids.message_id.map(|id| id.0),
             channel_id: channel_id.0,
             poster_id: command.user_id.0,
             target_id: validated_target.as_ref().map(|(id, _, _)| id.0),
@@ -471,11 +501,12 @@ impl LobbyInteractionHandler {
             created_at: now,
         };
         let baits = self.state.baits.clone();
-        let created = match offload("create lobby bait", move || {
+        let created_result = offload("create lobby bait", move || {
             baits.create_bait(&create_request)
         })
-        .await?
-        {
+        .await?;
+        drop(scope_guard);
+        let created = match created_result {
             Ok(record) => record,
             Err(error) => {
                 let message = match error {
@@ -543,7 +574,7 @@ impl LobbyInteractionHandler {
         {
             initial.insert(
                 created.bait_id,
-                lobby.players.iter().map(|id| id.0).collect(),
+                live_lobby.players.iter().map(|id| id.0).collect(),
             );
         }
 
@@ -575,12 +606,17 @@ impl LobbyInteractionHandler {
     pub(super) async fn handle_bait_button(
         &self,
         custom_id: &str,
+        guild_id: Option<u64>,
         user_id: u64,
         user_display_name: &str,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
         let Some((action, bait_id)) = parse_bait_button_id(custom_id) else {
             return Err(format!("unexpected lobby bait component {custom_id}").into());
+        };
+        let Some(request_guild_id) = guild_id.and_then(|id| i64::try_from(id).ok()) else {
+            return respond_ephemeral(&responder, "This button can only be used in a server.")
+                .await;
         };
         let player_id = AppUserId(i64::try_from(user_id).map_err(|_| {
             InteractionHandlerError::Transformer {
@@ -593,6 +629,9 @@ impl LobbyInteractionHandler {
         let Some(bait) = blocking("load lobby bait", move || baits.get_bait(bait_id)).await? else {
             return followup_ephemeral(&responder, "This bait is no longer active.").await;
         };
+        if bait.guild_id != request_guild_id {
+            return followup_ephemeral(&responder, "This bait belongs to another server.").await;
+        }
         let scope = LobbyScope::new(AppGuildId(bait.guild_id), bait.lobby_kind);
 
         match action {

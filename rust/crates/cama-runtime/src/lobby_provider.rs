@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use crate::blocking::{blocking, offload};
-use crate::replies::{followup, followup_ephemeral};
+use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::ai_services::AIService;
 use cama_app::curfew_service::CurfewService;
@@ -2353,6 +2353,7 @@ impl InteractionHandler for LobbyInteractionHandler {
     ) -> Result<(), InteractionHandlerError> {
         if let InteractionRequest::Component {
             custom_id,
+            guild_id,
             user_id,
             user_display_name,
             ..
@@ -2360,11 +2361,17 @@ impl InteractionHandler for LobbyInteractionHandler {
         {
             if custom_id.starts_with(bait::LOBBY_BAIT_BUTTON_PREFIX) {
                 return self
-                    .handle_bait_button(&custom_id, user_id, &user_display_name, responder)
+                    .handle_bait_button(
+                        &custom_id,
+                        guild_id,
+                        user_id,
+                        &user_display_name,
+                        responder,
+                    )
                     .await;
             }
             return self
-                .handle_lobby_button(&custom_id, user_id, &user_display_name, responder)
+                .handle_lobby_button(&custom_id, guild_id, user_id, &user_display_name, responder)
                 .await;
         }
         let command = CommandContext::try_from(request)?;
@@ -3315,13 +3322,49 @@ impl LobbyInteractionHandler {
             Ok(receipt) => receipt,
             Err(primary_error) if primary_channel != to_u64(channel_id.0)? => {
                 warn!(%primary_error, primary_channel, "configured lobby channel unavailable; using interaction channel");
-                self.state
+                match self
+                    .state
                     .transport
                     .send_message(to_u64(channel_id.0)?, message)
                     .await
-                    .map_err(InteractionHandlerError::from)?
+                {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        if lobby_was_missing
+                            && self.state.service.get_lobby(scope).is_some_and(|live| {
+                                live.players.is_empty() && live.message_ids.message_id.is_none()
+                            })
+                        {
+                            let state = Arc::clone(&self.state);
+                            if let Err(reset_error) = offload("rollback empty lobby", move || {
+                                state.service.reset_lobby(scope)
+                            })
+                            .await
+                            {
+                                warn!(%reset_error, ?scope, "could not roll back empty lobby after Discord setup failure");
+                            }
+                        }
+                        return Err(error.into());
+                    }
+                }
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if lobby_was_missing
+                    && self.state.service.get_lobby(scope).is_some_and(|live| {
+                        live.players.is_empty() && live.message_ids.message_id.is_none()
+                    })
+                {
+                    let state = Arc::clone(&self.state);
+                    if let Err(reset_error) = offload("rollback empty lobby", move || {
+                        state.service.reset_lobby(scope)
+                    })
+                    .await
+                    {
+                        warn!(%reset_error, ?scope, "could not roll back empty lobby after Discord setup failure");
+                    }
+                }
+                return Err(error.into());
+            }
         };
         let thread_id = match self
             .state
@@ -3336,6 +3379,20 @@ impl LobbyInteractionHandler {
                     .transport
                     .delete_message(receipt.channel_id, receipt.message_id)
                     .await;
+                if lobby_was_missing
+                    && self.state.service.get_lobby(scope).is_some_and(|live| {
+                        live.players.is_empty() && live.message_ids.message_id.is_none()
+                    })
+                {
+                    let state = Arc::clone(&self.state);
+                    if let Err(reset_error) = offload("rollback empty lobby", move || {
+                        state.service.reset_lobby(scope)
+                    })
+                    .await
+                    {
+                        warn!(%reset_error, ?scope, "could not roll back empty lobby after Discord setup failure");
+                    }
+                }
                 warn!(%error, ?scope, "could not create required lobby thread");
                 return followup_ephemeral(
                     &responder,
@@ -3521,6 +3578,7 @@ impl LobbyInteractionHandler {
     async fn handle_lobby_button(
         &self,
         custom_id: &str,
+        guild_id: Option<u64>,
         user_id: u64,
         user_display_name: &str,
         responder: Arc<dyn InteractionResponder>,
@@ -3528,6 +3586,13 @@ impl LobbyInteractionHandler {
         let Some((action, scope)) = parse_lobby_button_id(custom_id) else {
             return Err(format!("unexpected lobby component {custom_id}").into());
         };
+        let Some(request_guild_id) = guild_id.and_then(|id| i64::try_from(id).ok()) else {
+            return respond_ephemeral(&responder, "This button can only be used in a server.")
+                .await;
+        };
+        if AppGuildId(request_guild_id) != scope.guild_id {
+            return respond_ephemeral(&responder, "This lobby belongs to another server.").await;
+        }
         let player_id = AppUserId(i64::try_from(user_id).map_err(|_| {
             InteractionHandlerError::Transformer {
                 value: user_id.to_string(),

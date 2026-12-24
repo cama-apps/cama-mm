@@ -483,7 +483,9 @@ impl CalibrationDataSources {
                 "SELECT mp.expected_radiant_win_prob,m.winning_team
                    FROM match_predictions AS mp
                    JOIN matches AS m ON m.match_id=mp.match_id
-                  WHERE m.guild_id=?1 ORDER BY m.match_date DESC LIMIT ?2",
+                   WHERE m.guild_id=?1
+                     AND mp.expected_radiant_win_prob IS NOT NULL
+                   ORDER BY m.match_date DESC LIMIT ?2",
             )
             .map_err(|error| error.to_string())?;
         statement
@@ -2074,5 +2076,38 @@ mod configured_model_tests {
         );
         assert!(!text.contains(&NAMED.to_string()));
         assert!(!text.contains(&NAMELESS.to_string()));
+    }
+
+    #[test]
+    fn recent_predictions_ignores_openskill_only_rows() {
+        let database = tempfile::NamedTempFile::new().expect("temp db");
+        cama_db::schema_manager::initialize_or_migrate(database.path()).expect("schema");
+        let connection = Connection::open(database.path()).expect("open db");
+        connection
+            .execute(
+                "INSERT INTO matches (match_id, team1_players, team2_players, winning_team, match_date, guild_id)
+                 VALUES (1, '[]', '[]', 1, '2026-01-02', 42),
+                        (2, '[]', '[]', 2, '2026-01-03', 42)",
+                [],
+            )
+            .expect("insert matches");
+        connection
+            .execute(
+                "INSERT INTO match_predictions (match_id, expected_radiant_win_prob)
+                 VALUES (1, 0.72), (2, NULL)",
+                [],
+            )
+            .expect("insert predictions");
+        let config = ApplicationConfig::from_lookup(|name| {
+            (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
+        })
+        .expect("config");
+        let sources = CalibrationDataSources::new(database.path(), &config);
+        let rows = sources
+            .recent_predictions(Some(42), 10)
+            .expect("recent_predictions");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].winning_team, Some(1));
+        assert!((rows[0].expected_radiant_win_prob.expect("non-null prob") - 0.72).abs() < 1e-9);
     }
 }

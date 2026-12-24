@@ -421,14 +421,16 @@ impl InfoHandler {
                 return Err(error.into());
             }
         };
+        let mut generation = 0;
         if let Ok(views) = self.views.lock()
             && let Some(session) = views.get(&view_id)
             && let Ok(mut expiry) = session.expiry.lock()
         {
             expiry.receipt = receipt;
             expiry.owner = Some(Arc::clone(&responder));
+            generation = expiry.generation;
         }
-        self.schedule_expiry(view_id, 0, responder);
+        self.schedule_expiry(view_id, generation, responder);
         Ok(())
     }
 

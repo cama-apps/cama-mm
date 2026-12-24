@@ -1527,12 +1527,18 @@ impl InteractionHandler for MatchHandler {
         else {
             return Err("match extension has no component, modal, or autocomplete routes".into());
         };
+        let Some(guild_id) = guild_id else {
+            responder
+                .respond(
+                    InteractionResponse::message("This command can only be used in a server.")
+                        .ephemeral(),
+                )
+                .await?;
+            return Ok(());
+        };
         let context = MatchCommandContext {
             user_id: signed_id(user_id, "user")?,
-            guild_id: guild_id
-                .map(|id| signed_id(id, "guild"))
-                .transpose()?
-                .unwrap_or_default(),
+            guild_id: signed_id(guild_id, "guild")?,
             channel_id,
             member_permissions,
             options,

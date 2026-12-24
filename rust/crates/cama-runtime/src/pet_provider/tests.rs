@@ -148,6 +148,22 @@ impl InteractionResponder for TestResponder {
         Ok(())
     }
 
+    async fn edit_original(
+        &self,
+        response: InteractionResponse,
+    ) -> Result<(), InteractionResponseError> {
+        self.record("edit_original");
+        self.edits.lock().expect("edits").push((
+            InteractionMessageReceipt {
+                message_id: 0,
+                channel_id: CHANNEL,
+                delivery: InteractionMessageDelivery::InteractionFollowup,
+            },
+            response,
+        ));
+        Ok(())
+    }
+
     async fn edit_message(
         &self,
         receipt: InteractionMessageReceipt,
@@ -1895,6 +1911,89 @@ async fn eat_confirmation_timeout_uses_the_hunger_passes_embed() {
         Some("The hunger passes")
     );
     assert!(edits[0].1.components.is_empty());
+}
+
+#[tokio::test]
+async fn eat_preview_and_confirm_resolve_starvation_before_eating() {
+    let (database, provider, pet_id) = fixture(true);
+    let starved_at = unix_now() - 10 * 86_400;
+    rusqlite::Connection::open(database.path())
+        .expect("open starved fixture")
+        .execute(
+            "UPDATE pets SET last_fed_at=?1,hunger_at_last_fed=50,dig_work_at=?1 WHERE pet_id=?2",
+            rusqlite::params![starved_at, pet_id],
+        )
+        .expect("starve fixture pet");
+
+    let responder = Arc::new(TestResponder::new(false));
+    provider
+        .handler
+        .handle(eat_command(), responder.clone())
+        .await
+        .expect("eat preview handles starved pet");
+
+    {
+        let edits = responder.edits.lock().expect("edits");
+        assert_eq!(edits.len(), 1);
+        assert!(
+            edits[0].1.content.starts_with('❌'),
+            "expected starvation rejection, got {:?}",
+            edits[0].1.content
+        );
+    }
+    assert!(responder.followups.lock().expect("followups").is_empty());
+    let died_at: Option<i64> = rusqlite::Connection::open(database.path())
+        .expect("reopen starved fixture")
+        .query_row(
+            "SELECT died_at FROM pets WHERE pet_id=?1",
+            [pet_id],
+            |row| row.get(0),
+        )
+        .expect("query died_at");
+    assert!(
+        died_at.is_some(),
+        "starved pet must be resolved dead before eating"
+    );
+
+    // Confirm path also resolves starvation if the pet starved after the preview opened.
+    let (database2, provider2, pet_id2) = fixture(true);
+    let preview_responder = Arc::new(TestResponder::new(false));
+    provider2
+        .handler
+        .handle(eat_command(), preview_responder.clone())
+        .await
+        .expect("fresh eat preview");
+    let confirm_id = preview_responder.first_button_id();
+    rusqlite::Connection::open(database2.path())
+        .expect("open second starved fixture")
+        .execute(
+            "UPDATE pets SET last_fed_at=?1,hunger_at_last_fed=50,dig_work_at=?1 WHERE pet_id=?2",
+            rusqlite::params![starved_at, pet_id2],
+        )
+        .expect("starve second fixture pet");
+    let confirm_responder = Arc::new(TestResponder::new(false));
+    provider2
+        .handler
+        .handle(component(confirm_id), confirm_responder.clone())
+        .await
+        .expect("eat confirm handles starved pet");
+    assert!(
+        confirm_responder
+            .followups
+            .lock()
+            .expect("confirm followups")
+            .iter()
+            .any(|msg| msg.ephemeral)
+    );
+    let died_at2: Option<i64> = rusqlite::Connection::open(database2.path())
+        .expect("reopen second starved fixture")
+        .query_row(
+            "SELECT died_at FROM pets WHERE pet_id=?1",
+            [pet_id2],
+            |row| row.get(0),
+        )
+        .expect("query died_at2");
+    assert!(died_at2.is_some());
 }
 
 #[tokio::test]

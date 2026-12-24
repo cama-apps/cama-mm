@@ -399,12 +399,14 @@ impl ScoutHandler {
             .lock()
             .ok()
             .and_then(|views| views.get(&view_id).cloned());
+        let mut generation = 0;
         if let Some(view) = view {
             let mut state = view.lock().await;
             state.receipt = receipt;
             state.owner = Some(Arc::clone(&responder));
+            generation = state.expiry_generation;
         }
-        self.schedule_expiry(view_id, 0, responder);
+        self.schedule_expiry(view_id, generation, responder);
         Ok(())
     }
 

@@ -994,9 +994,13 @@ impl MatchHandler {
             debug!(%error, thread_id, "shuffle thread rename failed");
         }
         publish_result?;
-        self.discord
+        if let Err(error) = self
+            .discord
             .edit_thread(thread_id, &name, false, true)
-            .await?;
+            .await
+        {
+            warn!(%error, thread_id, "shuffle thread lock failed");
+        }
         Ok(())
     }
 }

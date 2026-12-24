@@ -166,14 +166,17 @@ struct CommandRateLimit {
 impl CommandRateLimit {
     fn retry_after_seconds(&mut self, guild_id: Option<u64>, user_id: u64) -> Option<u64> {
         let now = Instant::now();
+        self.hits.retain(|_, queue| {
+            while queue
+                .front()
+                .is_some_and(|started| now.duration_since(*started) >= PROFILE_COMMAND_WINDOW)
+            {
+                queue.pop_front();
+            }
+            !queue.is_empty()
+        });
         let key = (guild_id.unwrap_or_default(), user_id);
         let hits = self.hits.entry(key).or_default();
-        while hits
-            .front()
-            .is_some_and(|started| now.duration_since(*started) >= PROFILE_COMMAND_WINDOW)
-        {
-            hits.pop_front();
-        }
         if hits.len() < PROFILE_COMMAND_LIMIT {
             hits.push_back(now);
             return None;
@@ -299,7 +302,15 @@ impl ProfileHandler {
             .map_err(|_| "profile view registry lock was poisoned".to_owned())?
             .insert(view_id, state);
         let response = profile_response(page, view_id, ProfileTab::Overview);
-        let receipt = responder.followup_with_receipt(response).await?;
+        let receipt = match responder.followup_with_receipt(response).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if let Ok(mut views) = self.views.lock() {
+                    views.remove(&view_id);
+                }
+                return Err(error.into());
+            }
+        };
         self.schedule_expiry(view_id, receipt, responder);
         Ok(())
     }
@@ -319,58 +330,67 @@ impl ProfileHandler {
             return Err("profile component handler received a command".to_owned());
         };
         let (view_id, tab) = parse_component_id(&custom_id)?;
-        let state = self
+        let state_arc = self
             .views
             .lock()
             .map_err(|_| "profile view registry lock was poisoned".to_owned())?
             .get(&view_id)
             .cloned();
         let guild_id = signed_optional_discord_id(guild_id, "guild")?;
-        let state = match state {
-            Some(state) => Some(state.lock_owned().await),
-            None => None,
-        };
-        let Some(mut state) = state.filter(|state| state.guild_id == guild_id) else {
+        let Some(state_arc) = state_arc else {
             return respond_ephemeral(
                 &responder,
                 "This profile view has expired. Run `/profile` again.",
             )
             .await;
         };
-
-        let now = Instant::now();
-        if state
-            .last_click
-            .get(&user_id)
-            .is_some_and(|last| now.duration_since(*last) < PROFILE_CLICK_WINDOW)
-        {
-            return responder.defer(false).await.map_err(Into::into);
-        }
-        state.last_click.insert(user_id, now);
-        let cached = state.cache.get(&tab).cloned();
+        let (cached, target_id, state_guild_id, target_name) = {
+            let mut state = state_arc.lock().await;
+            if state.guild_id != guild_id {
+                return respond_ephemeral(
+                    &responder,
+                    "This profile view has expired. Run `/profile` again.",
+                )
+                .await;
+            }
+            let now = Instant::now();
+            if state
+                .last_click
+                .get(&user_id)
+                .is_some_and(|last| now.duration_since(*last) < PROFILE_CLICK_WINDOW)
+            {
+                drop(state);
+                return responder.defer(false).await.map_err(Into::into);
+            }
+            state.last_click.insert(user_id, now);
+            (
+                state.cache.get(&tab).cloned(),
+                state.target_id,
+                state.guild_id,
+                state.target_name.clone(),
+            )
+        };
         let deferred = tab.expensive() && cached.is_none();
         if deferred && let Err(error) = responder.defer(false).await {
             warn!(%error, "unable to defer profile component interaction");
             return Ok(());
         }
         let page = if let Some(cached) = cached {
+            state_arc.lock().await.current_tab = tab;
             cached
         } else {
             let sources = self.sources.clone();
-            let target_id = state.target_id;
-            let guild_id = state.guild_id;
-            let target_name = state.target_name.clone();
             let page = offload(&format!("profile {tab:?}"), move || {
-                sources.build_page(tab, target_id, guild_id, &target_name)
+                sources.build_page(tab, target_id, state_guild_id, &target_name)
             })
             .await??;
+            let mut state = state_arc.lock().await;
             if tab.expensive() {
                 state.cache.insert(tab, page.clone());
             }
+            state.current_tab = tab;
             page
         };
-        state.current_tab = tab;
-        drop(state);
 
         let response = profile_response(page, view_id, tab);
         if deferred {

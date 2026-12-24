@@ -1129,15 +1129,17 @@ impl EnrichmentHandler {
         if !self.require_admin(&context, &responder).await? {
             return Ok(());
         }
+        let Some(guild_id) = self.require_guild(&context, &responder).await? else {
+            return Ok(());
+        };
         let match_id = integer_option(options, "match_id")
             .ok_or_else(|| InteractionHandlerError::from("missing match_id"))?;
         if !defer(&responder, true).await {
             return Ok(());
         }
         let repository = self.administrative.clone();
-        let guild_id = context.guild_id;
         let wiped = blocking("enrichment", move || {
-            repository.wipe_match_enrichment(match_id, guild_id)
+            repository.wipe_match_enrichment(match_id, Some(guild_id))
         })
         .await
         .map_err(InteractionHandlerError::from)?;
@@ -1157,13 +1159,15 @@ impl EnrichmentHandler {
         if !self.require_admin(&context, &responder).await? {
             return Ok(());
         }
+        let Some(guild_id) = self.require_guild(&context, &responder).await? else {
+            return Ok(());
+        };
         if !defer(&responder, true).await {
             return Ok(());
         }
         let pairings = self.pairings.clone();
-        let guild_id = context.guild_id;
         match blocking("enrichment", move || {
-            pairings.rebuild_all_pairings(guild_id)
+            pairings.rebuild_all_pairings(Some(guild_id))
         })
         .await
         {
@@ -1991,10 +1995,10 @@ impl EnrichmentHandler {
             };
             let matches = api
                 .projected_matches(SteamId(steam_id), limit)
-                .unwrap_or_default();
+                .map_err(|error| format!("Could not load recent matches from OpenDota: {error}"))?;
             if matches.is_empty() {
                 return Ok(InteractionResponse::message(format!(
-                    "{target_name} hasn't linked their Steam account. Use `/player link` first."
+                    "No recent OpenDota matches found for {target_name}."
                 )));
             }
             let rows = matches

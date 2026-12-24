@@ -1397,17 +1397,10 @@ impl SpectatorWorker {
         }
         let guild = u64::try_from(record.guild_id).map_err(|_| "invalid spectator guild")?;
         let channel = record.channel_id.ok_or("spectator channel unavailable")? as u64;
-        if let Err(error) = self
-            .discord
-            .audit_spectator_channel(
-                guild,
-                &record.marker,
-                &state.participants,
-                &state.viewers,
-                channel,
-            )
-            .await
-        {
+        let thread = state
+            .commentary_thread_id
+            .ok_or("spectator commentary unavailable")?;
+        if let Err(error) = self.audit_thread(record, state).await {
             // No fallback destination: competitors can read the normal thread.
             self.discord
                 .delete_spectator_channel(guild, channel, &record.marker)
@@ -1419,13 +1412,6 @@ impl SpectatorWorker {
             state.queued = None;
             state.previous = None;
             self.save(record, state, now).await?;
-            return Err(error);
-        }
-        let thread = state
-            .commentary_thread_id
-            .ok_or("spectator commentary unavailable")?;
-        if let Err(error) = self.audit_thread(record, state).await {
-            self.remove_surface(record, state, now).await?;
             return Err(error);
         }
         if let Some(queued) = &state.queued {

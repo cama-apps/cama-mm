@@ -2430,3 +2430,101 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
             .is_some_and(|text| text.contains("/mafia optout"))
     );
 }
+
+#[test]
+fn mafia_bookie_self_wager_blood_moon_runner_up_and_town_mvp_filter() {
+    let database = NamedTempFile::new().expect("mafia db");
+    cama_db::schema_manager::initialize_or_migrate(database.path()).expect("schema");
+    let repository = MafiaRepository::new(database.path());
+    let game_id = repository
+        .create_game(
+            Some(77),
+            "2026-12-24",
+            MafiaPhase::Night,
+            1,
+            7,
+            Some(MafiaTwist::BloodMoon),
+        )
+        .expect("create game");
+    let make_player = |discord_id: i64, role: MafiaRole| MafiaPlayer {
+        game_id,
+        discord_id,
+        guild_id: 77,
+        role,
+        is_godfather: false,
+        hero_name: None,
+        is_alive: true,
+        eliminated_phase: None,
+        eliminated_at: None,
+        acted: false,
+    };
+    let roster = [
+        make_player(1, MafiaRole::Bookie),
+        make_player(2, MafiaRole::Mafia),
+        make_player(3, MafiaRole::Mafia),
+        make_player(4, MafiaRole::Townie),
+        make_player(5, MafiaRole::Townie),
+        make_player(6, MafiaRole::Townie),
+        make_player(7, MafiaRole::Mafia),
+    ];
+    repository
+        .add_players(game_id, &roster)
+        .expect("add players");
+    // Bookie self-wager must be rejected.
+    let self_wager = submit_night_action(&repository, 77, 1, 1).expect("submit self wager");
+    assert!(!self_wager.ok);
+    assert_eq!(
+        self_wager.error.as_deref(),
+        Some("You can't wager on yourself.")
+    );
+    assert!(
+        repository
+            .get_action_for_actor(game_id, 1, MafiaActionType::Wager, Some(1))
+            .expect("query wager")
+            .is_none()
+    );
+
+    // Blood Moon picks 2nd kill from remaining counts (player 5, excluding leader 4).
+    submit_night_action(&repository, 77, 2, 4).expect("mafia kill 4");
+    submit_night_action(&repository, 77, 3, 5).expect("mafia kill 5");
+    submit_night_action(&repository, 77, 7, 4).expect("mafia 7 kill 4");
+    let night = resolve_night(&repository, 77).expect("resolve blood moon night");
+    assert_eq!(
+        night
+            .killed
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([4, 5])
+    );
+
+    // Town MVP excludes non-Town voters (Mafia/Bookie) even when they voted the lynch.
+    let players = repository.get_players(game_id).expect("players");
+    let updated_game = repository
+        .get_game_by_id(game_id)
+        .expect("get game")
+        .expect("game exists");
+    let make_vote = |actor_id: i64| MafiaAction {
+        game_id,
+        guild_id: 77,
+        actor_id,
+        target_id: Some(2),
+        action_type: MafiaActionType::Vote,
+        phase: MafiaPhase::Day,
+        day_number: 1,
+        result: None,
+    };
+    let votes = vec![make_vote(1), make_vote(3), make_vote(6)];
+    let mut rng = fastrand::Rng::with_seed(99);
+    let mvp = compute_mvp(MvpContext {
+        repository: &repository,
+        game: &updated_game,
+        players: &players,
+        winner: MafiaWinner::Town,
+        lynched_id: Some(2),
+        votes: &votes,
+        winning_ids: &[4, 5, 6],
+        rng: &mut rng,
+    });
+    assert_eq!(mvp, Some(6));
+}

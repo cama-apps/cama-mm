@@ -293,6 +293,7 @@ impl DeadlockRegistrationProvider {
                 rate_limiter: Mutex::new(RateLimiter::new()),
                 rate_clock: Instant::now(),
                 lobby_locks: Mutex::new(BTreeMap::new()),
+                match_locks: Mutex::new(BTreeMap::new()),
                 lobby_rendered: Mutex::new(BTreeMap::new()),
                 admin_ids: application.identities.admin_user_ids.clone(),
                 economy: Arc::new(SqliteEconomyEventService::new(
@@ -348,8 +349,11 @@ struct DeadlockHandler {
     rate_clock: Instant,
     /// One queue-panel publisher per guild; guilds never share panel state.
     lobby_locks: Mutex<BTreeMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serialize match publication between `/deadlock shuffle` and recovery.
+    match_locks: MatchLockMap,
     lobby_rendered: Mutex<BTreeMap<i64, (u64, InteractionResponse)>>,
 }
+type MatchLockMap = Mutex<BTreeMap<(i64, i64), Arc<tokio::sync::Mutex<()>>>>;
 struct Context {
     guild: i64,
     user: i64,
@@ -1346,9 +1350,20 @@ impl DeadlockHandler {
         Ok(response)
     }
 
+    fn match_lock(&self, guild: i64, id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        self.match_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((guild, id))
+            .or_default()
+            .clone()
+    }
+
     /// The channel starter and attached thread have stable identities. Sending
     /// with a delivery key and reconciling the thread parent handles lost replies.
     async fn publish_match(&self, guild: i64, id: i64) -> Result<u64, String> {
+        let match_lock = self.match_lock(guild, id);
+        let _guard = match_lock.lock().await;
         let repo = DeadlockRepository::new(&self.path);
         let game = blocking("Deadlock", move || {
             repo.match_by_id(guild, id)
@@ -1448,6 +1463,33 @@ impl DeadlockHandler {
                         .await?
                 }
             };
+            // Silent mentions subscribe participants without Discord's noisy member-add event.
+            // Send before persisting thread_message_id so retries can skip the history scan
+            // once thread_message_id is recorded.
+            let participants_key = format!("deadlock:{guild}:{id}:participants");
+            if self
+                .discord
+                .find_message_by_delivery_key(thread, &participants_key, game.created_at, 100)
+                .await?
+                .is_none()
+            {
+                let mentions = game
+                    .team1
+                    .iter()
+                    .chain(&game.team2)
+                    .map(|p| format!("<@{}>", p.discord_id))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.discord
+                    .send_message_with_delivery_key(
+                        thread,
+                        &participants_key,
+                        DiscordMessage::silent(InteractionResponse::message(format!(
+                            "Match participants: {mentions}"
+                        ))),
+                    )
+                    .await?;
+            }
             let repo = DeadlockRepository::new(&self.path);
             let thread_id = positive_id(thread)?;
             let message = positive_id(receipt.message_id)?;
@@ -1455,31 +1497,6 @@ impl DeadlockHandler {
                 repo.set_thread(guild, id, thread_id, message)
             })
             .await?;
-        }
-        // Silent mentions subscribe participants without Discord's noisy member-add event.
-        let key = format!("deadlock:{guild}:{id}:participants");
-        if self
-            .discord
-            .find_message_by_delivery_key(thread, &key, game.created_at, 100)
-            .await?
-            .is_none()
-        {
-            let mentions = game
-                .team1
-                .iter()
-                .chain(&game.team2)
-                .map(|p| format!("<@{}>", p.discord_id))
-                .collect::<Vec<_>>()
-                .join(" ");
-            self.discord
-                .send_message_with_delivery_key(
-                    thread,
-                    &key,
-                    DiscordMessage::silent(InteractionResponse::message(format!(
-                        "Match participants: {mentions}"
-                    ))),
-                )
-                .await?;
         }
         Ok(thread)
     }

@@ -194,6 +194,8 @@ pub enum DeadlockSteamError {
 }
 struct ClientState {
     ready: bool,
+    welcome_seen: bool,
+    own_steam_id: u64,
     snapshot: DeadlockSnapshot,
 }
 struct Watcher(JoinHandle<()>);
@@ -263,6 +265,8 @@ impl DeadlockSteamClient {
         apply_welcome(&mut initial, &welcome, cache_types)?;
         let state = Arc::new(RwLock::new(ClientState {
             ready: true,
+            welcome_seen: false,
+            own_steam_id: u64::from(auth.connection.steam_id()),
             snapshot: initial,
         }));
         let (events, _) = broadcast::channel(128);
@@ -651,7 +655,13 @@ fn spawn_watcher(
                 None => break "coordinator message stream closed".to_owned(),
             };
             let mut guard = state.write().await;
-            match apply_envelope(&mut guard.snapshot, &message, cache_types) {
+            let ClientState {
+                snapshot,
+                welcome_seen,
+                own_steam_id,
+                ..
+            } = &mut *guard;
+            match apply_envelope(snapshot, &message, cache_types, welcome_seen, *own_steam_id) {
                 Ok(true) => {
                     let _ = events.send(DeadlockSteamEvent::Updated(guard.snapshot.clone()));
                 }
@@ -664,10 +674,15 @@ fn spawn_watcher(
         let _ = events.send(DeadlockSteamEvent::Disconnected);
     }))
 }
+const SO_OWNER_ACCOUNT: u32 = 1;
+const SO_OWNER_PARTY: u32 = 2;
+const SO_OWNER_LOBBY: u32 = 3;
 fn apply_envelope(
     snapshot: &mut DeadlockSnapshot,
     message: &CMsgGCClient,
     types: DeadlockCacheTypes,
+    welcome_seen: &mut bool,
+    own_steam_id: u64,
 ) -> Result<bool, DeadlockSteamError> {
     if message.appid() != DEADLOCK_APP_ID {
         return Ok(false);
@@ -690,10 +705,16 @@ fn apply_envelope(
         .ok_or(NetworkError::InvalidHeader)?;
     let previous = snapshot.clone();
     match kind {
-        4004 => apply_welcome(snapshot, &CMsgClientWelcome::parse_from_bytes(body)?, types)?,
+        4004 => {
+            *welcome_seen = true;
+            apply_welcome(snapshot, &CMsgClientWelcome::parse_from_bytes(body)?, types)?;
+        }
         4009 => {
             let status = CMsgConnectionStatus::parse_from_bytes(body)?;
             if status.status.map(|v| v.value()) != Some(0) {
+                if !*welcome_seen {
+                    return Ok(false);
+                }
                 return Err(DeadlockSteamError::NotReady);
             }
         }
@@ -713,7 +734,29 @@ fn apply_envelope(
             )?;
         }
         25 => {
-            *snapshot = DeadlockSnapshot::default();
+            let message = CMsgSOCacheUnsubscribed::parse_from_bytes(body)?;
+            let Some(owner) = message.owner_soid.as_ref() else {
+                return Ok(false);
+            };
+            match owner.type_ {
+                Some(SO_OWNER_ACCOUNT) if owner.id == Some(own_steam_id) => {
+                    *snapshot = DeadlockSnapshot::default();
+                    return Err(DeadlockSteamError::NotReady);
+                }
+                Some(SO_OWNER_LOBBY)
+                    if owner.id.is_some()
+                        && owner.id == snapshot.lobby.as_ref().map(|l| l.lobby_id) =>
+                {
+                    snapshot.lobby = None;
+                }
+                Some(SO_OWNER_PARTY)
+                    if owner.id.is_some()
+                        && owner.id == snapshot.party.as_ref().map(|p| p.party_id) =>
+                {
+                    snapshot.party = None;
+                }
+                _ => return Ok(false),
+            }
         }
         26 => {
             let update = CMsgSOMultipleObjects::parse_from_bytes(body)?;
@@ -862,7 +905,15 @@ mod tests {
             object_data: Some(object.write_to_bytes().unwrap()),
             ..Default::default()
         };
-        apply_envelope(&mut snapshot, &envelope(21, single.clone()), TYPES).unwrap();
+        let mut welcome_seen = true;
+        apply_envelope(
+            &mut snapshot,
+            &envelope(21, single.clone()),
+            TYPES,
+            &mut welcome_seen,
+            1,
+        )
+        .unwrap();
         assert_eq!(snapshot.party.as_ref().unwrap().join_code, Some(555));
         let mut unrelated = single.clone();
         unrelated.object_data = Some(
@@ -873,12 +924,33 @@ mod tests {
             .write_to_bytes()
             .unwrap(),
         );
-        apply_envelope(&mut snapshot, &envelope(23, unrelated), TYPES).unwrap();
+        apply_envelope(
+            &mut snapshot,
+            &envelope(23, unrelated),
+            TYPES,
+            &mut welcome_seen,
+            1,
+        )
+        .unwrap();
         assert!(snapshot.party.is_some());
-        apply_envelope(&mut snapshot, &envelope(23, single), TYPES).unwrap();
+        apply_envelope(
+            &mut snapshot,
+            &envelope(23, single),
+            TYPES,
+            &mut welcome_seen,
+            1,
+        )
+        .unwrap();
         assert!(snapshot.party.is_none());
         let multiple=CMsgSOMultipleObjects {objects_added:vec![steam_vent_proto_deadlock::gcsdk_gcmessages::cmsg_somultiple_objects::SingleObject {type_id:Some(TYPES.party),object_data:Some(object.write_to_bytes().unwrap()),..Default::default()}],..Default::default()};
-        apply_envelope(&mut snapshot, &envelope(26, multiple), TYPES).unwrap();
+        apply_envelope(
+            &mut snapshot,
+            &envelope(26, multiple),
+            TYPES,
+            &mut welcome_seen,
+            1,
+        )
+        .unwrap();
         assert_eq!(snapshot.party.unwrap().party_id, 42);
     }
     /// Mirror steam-vent's per-kind subscription: a 16-slot broadcast whose
@@ -934,6 +1006,8 @@ mod tests {
         let state = Arc::new(RwLock::new(ClientState {
             ready: true,
             snapshot: DeadlockSnapshot::default(),
+            welcome_seen: true,
+            own_steam_id: 1,
         }));
         let (events, _) = broadcast::channel(128);
         let _watcher = spawn_watcher(messages, &state, &events, TYPES);
@@ -948,6 +1022,8 @@ mod tests {
         let state = Arc::new(RwLock::new(ClientState {
             ready: true,
             snapshot: DeadlockSnapshot::default(),
+            welcome_seen: true,
+            own_steam_id: 1,
         }));
         let (events, mut receiver) = broadcast::channel(128);
         let messages = futures_util::stream::iter([Err(NetworkError::EOF)])
@@ -962,19 +1038,145 @@ mod tests {
     #[test]
     fn disconnect_and_bad_headers_fail_closed_and_other_games_are_ignored() {
         let mut snapshot = DeadlockSnapshot::default();
+        let mut welcome_seen = true;
         let status = CMsgConnectionStatus {
             status: Some(protobuf::EnumOrUnknown::from_i32(2)),
             ..Default::default()
         };
         assert!(matches!(
-            apply_envelope(&mut snapshot, &envelope(4009, status), TYPES),
+            apply_envelope(
+                &mut snapshot,
+                &envelope(4009, status),
+                TYPES,
+                &mut welcome_seen,
+                1
+            ),
             Err(DeadlockSteamError::NotReady)
         ));
         let mut message = envelope(21, CMsgSOSingleObject::default());
         message.payload.as_mut().unwrap()[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(apply_envelope(&mut snapshot, &message, TYPES).is_err());
+        assert!(apply_envelope(&mut snapshot, &message, TYPES, &mut welcome_seen, 1).is_err());
         message.appid = Some(570);
-        assert!(!apply_envelope(&mut snapshot, &message, TYPES).unwrap());
+        assert!(!apply_envelope(&mut snapshot, &message, TYPES, &mut welcome_seen, 1).unwrap());
+    }
+    #[test]
+    fn pre_welcome_disconnect_ignored_and_cache_unsubscribe_scoped_by_owner() {
+        let own_steam_id = 12345;
+        let mut snapshot = DeadlockSnapshot::default();
+        let mut welcome_seen = false;
+        let status = CMsgConnectionStatus {
+            status: Some(protobuf::EnumOrUnknown::from_i32(2)),
+            ..Default::default()
+        };
+        assert!(
+            !apply_envelope(
+                &mut snapshot,
+                &envelope(4009, status.clone()),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            )
+            .unwrap()
+        );
+        assert!(!welcome_seen);
+        apply_envelope(
+            &mut snapshot,
+            &envelope(4004, CMsgClientWelcome::default()),
+            TYPES,
+            &mut welcome_seen,
+            own_steam_id,
+        )
+        .unwrap();
+        assert!(welcome_seen);
+        assert!(matches!(
+            apply_envelope(
+                &mut snapshot,
+                &envelope(4009, status),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            ),
+            Err(DeadlockSteamError::NotReady)
+        ));
+        let seed_party = party();
+        let seed_lobby = DeadlockLobbySnapshot {
+            lobby_id: 77,
+            match_id: Some(88),
+            mode: 4,
+            server_state: Some(1),
+        };
+        snapshot.party = Some(seed_party.clone());
+        snapshot.lobby = Some(seed_lobby.clone());
+        let unsub = |owner_type: u32, id: u64| {
+            let owner = steam_vent_proto_deadlock::gcsdk_gcmessages::CMsgSOIDOwner {
+                type_: Some(owner_type),
+                id: Some(id),
+                ..Default::default()
+            };
+            envelope(
+                25,
+                CMsgSOCacheUnsubscribed {
+                    owner_soid: MessageField::some(owner),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(
+            !apply_envelope(
+                &mut snapshot,
+                &unsub(SO_OWNER_ACCOUNT, 999),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            )
+            .unwrap()
+        );
+        assert!(
+            !apply_envelope(
+                &mut snapshot,
+                &unsub(SO_OWNER_PARTY, 999),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            )
+            .unwrap()
+        );
+        assert!(snapshot.party.is_some() && snapshot.lobby.is_some());
+        assert!(
+            apply_envelope(
+                &mut snapshot,
+                &unsub(SO_OWNER_PARTY, seed_party.party_id),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            )
+            .unwrap()
+        );
+        assert!(snapshot.party.is_none() && snapshot.lobby.is_some());
+        assert!(
+            apply_envelope(
+                &mut snapshot,
+                &unsub(SO_OWNER_LOBBY, seed_lobby.lobby_id),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            )
+            .unwrap()
+        );
+        assert!(snapshot.lobby.is_none());
+        snapshot.party = Some(seed_party);
+        snapshot.lobby = Some(seed_lobby);
+        assert!(matches!(
+            apply_envelope(
+                &mut snapshot,
+                &unsub(SO_OWNER_ACCOUNT, own_steam_id),
+                TYPES,
+                &mut welcome_seen,
+                own_steam_id
+            ),
+            Err(DeadlockSteamError::NotReady)
+        ));
+        assert!(snapshot.party.is_none() && snapshot.lobby.is_none());
     }
     #[test]
     fn unknown_coordinator_results_never_imply_success_or_winner() {

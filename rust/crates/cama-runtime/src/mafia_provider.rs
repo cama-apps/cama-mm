@@ -3266,6 +3266,9 @@ fn submit_night_action(
     if action_type == MafiaActionType::Investigate && actor_id == target_id {
         return Ok(reject("You can't investigate yourself."));
     }
+    if action_type == MafiaActionType::Wager && actor_id == target_id {
+        return Ok(reject("You can't wager on yourself."));
+    }
     if action_type == MafiaActionType::VigilanteKill
         && repository
             .get_action_for_actor(game.game_id, actor_id, MafiaActionType::VigilanteKill, None)
@@ -3685,38 +3688,38 @@ fn resolve_night(repository: &MafiaRepository, guild_id: i64) -> Result<NightSum
             *counts.entry(target).or_default() += 1;
         }
         let maximum = counts.values().copied().max().unwrap_or_default();
-        let mut leaders = counts
+        let leaders = counts
             .iter()
             .filter_map(|(&target, &count)| (count == maximum).then_some(target))
             .collect::<Vec<_>>();
         let first = rng.choice(&leaders).copied();
         let mut targets = first.into_iter().collect::<Vec<_>>();
-        if let Some(first) = first {
-            leaders.retain(|target| *target != first);
-            if targets.len() < target_count {
-                let next_maximum = leaders
+        if let Some(first) = first
+            && targets.len() < target_count
+        {
+            let next_maximum = counts
+                .iter()
+                .filter(|&(&target, _)| target != first)
+                .map(|(_, &count)| count)
+                .max()
+                .unwrap_or_default();
+            let runners = counts
+                .iter()
+                .filter_map(|(&target, &count)| {
+                    (target != first && next_maximum > 0 && count == next_maximum).then_some(target)
+                })
+                .collect::<Vec<_>>();
+            if let Some(second) = rng.choice(&runners).copied() {
+                targets.push(second);
+            } else {
+                let mut pool = alive
                     .iter()
-                    .filter_map(|target| counts.get(target).copied())
-                    .max()
-                    .unwrap_or_default();
-                let runners = leaders
-                    .iter()
-                    .filter_map(|target| {
-                        (counts.get(target).copied() == Some(next_maximum)).then_some(*target)
-                    })
+                    .filter(|id| !mafia.contains(id) && **id != first)
+                    .copied()
                     .collect::<Vec<_>>();
-                if let Some(second) = rng.choice(&runners).copied() {
+                rng.shuffle(&mut pool);
+                if let Some(second) = pool.into_iter().next() {
                     targets.push(second);
-                } else {
-                    let mut pool = alive
-                        .iter()
-                        .filter(|id| !mafia.contains(id) && **id != first)
-                        .copied()
-                        .collect::<Vec<_>>();
-                    rng.shuffle(&mut pool);
-                    if let Some(second) = pool.into_iter().next() {
-                        targets.push(second);
-                    }
                 }
             }
         }
@@ -4252,10 +4255,9 @@ fn bookie_hit_over_game(
     players: &[MafiaPlayer],
     lynched_id: Option<i64>,
 ) -> Result<Option<i64>, String> {
-    let Some(bookie) = players
-        .iter()
-        .find(|player| player.role == MafiaRole::Bookie && player.is_alive)
-    else {
+    let Some(bookie) = players.iter().find(|player| {
+        player.role == MafiaRole::Bookie && player.is_alive && Some(player.discord_id) != lynched_id
+    }) else {
         return Ok(None);
     };
     let wagers = repository
@@ -4316,7 +4318,7 @@ fn compute_mvp(context: MvpContext<'_>) -> Option<i64> {
                 players
                     .iter()
                     .find(|player| player.discord_id == vote.actor_id)
-                    .filter(|player| player.role != MafiaRole::Mafia)
+                    .filter(|player| is_winning_role(Some(MafiaWinner::Town), player.role))
                     .map(|player| player.discord_id)
             })
             .collect::<Vec<_>>();

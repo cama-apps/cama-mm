@@ -123,7 +123,7 @@ async fn policy(
         .map_err(|e| e.to_string())?
         .id
         .get();
-    let (participants, viewers) = roster(bot, participants, viewers)?;
+    let (participants, mut viewers) = roster(bot, participants, viewers)?;
     let app = http
         .get_current_application_info()
         .await
@@ -152,7 +152,16 @@ async fn policy(
     }
     while let Some(result) = requests.join_next().await {
         let (id, member) = result.map_err(|e| e.to_string())?;
-        let member = member.map_err(|e| format!("Unable to verify spectator member {id}: {e}"))?;
+        let is_viewer_only = viewers.contains(&id) && !participants.contains(&id) && id != bot;
+        let member = match member {
+            Ok(member) => member,
+            Err(e) if is_viewer_only => {
+                tracing::warn!(guild, viewer = id, error = %e, "dropping unverifiable spectator viewer");
+                viewers.remove(&id);
+                continue;
+            }
+            Err(e) => return Err(format!("Unable to verify spectator member {id}: {e}")),
+        };
         if member.user.id.get() != id
             || member.guild_id.get() != guild
             || !data.roles.contains_key(&RoleId::new(guild))
@@ -161,6 +170,15 @@ async fn policy(
                 .iter()
                 .any(|role| !data.roles.contains_key(role))
         {
+            if is_viewer_only {
+                tracing::warn!(
+                    guild,
+                    viewer = id,
+                    "dropping spectator viewer with unverifiable roles"
+                );
+                viewers.remove(&id);
+                continue;
+            }
             return Err("Spectator member roles could not be verified.".into());
         }
         let permissions = data.user_permissions_in(parent, &member);
@@ -174,8 +192,11 @@ async fn policy(
                 required_permissions() & !permissions
             ));
         }
-        if viewers.contains(&id) {
-            check_viewer_permissions(permissions, id, parent.id.get())?;
+        if viewers.contains(&id)
+            && let Err(error) = check_viewer_permissions(permissions, id, parent.id.get())
+        {
+            tracing::warn!(guild, viewer = id, %error, "dropping spectator viewer lacking parent read permissions");
+            viewers.remove(&id);
         }
     }
     Ok((bot, viewers))
@@ -339,10 +360,20 @@ pub(super) async fn audit(
             .get(),
     )
     .await?;
-    let (bot, viewers) = policy(http, guild, &parent, participants, viewers).await?;
+    let (bot, allowed_viewers) = policy(http, guild, &parent, participants, viewers).await?;
     owned(&thread, guild, marker, bot)?;
     active(&thread)?;
-    check_members(&members(http, thread.id).await?, bot, &viewers)
+    let mut actual_members = members(http, thread.id).await?;
+    for id in viewers {
+        if *id != bot && !allowed_viewers.contains(id) && actual_members.remove(id) {
+            thread
+                .id
+                .remove_thread_member(http.as_ref(), UserId::new(*id))
+                .await
+                .map_err(|e| format!("Unable to remove dropped spectator viewer {id}: {e}"))?;
+        }
+    }
+    check_members(&actual_members, bot, &allowed_viewers)
 }
 
 pub(super) async fn delete_by_marker(
