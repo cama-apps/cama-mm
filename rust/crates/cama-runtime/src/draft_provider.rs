@@ -250,7 +250,27 @@ impl DraftRegistrationProvider {
     }
 
     /// Restore the saved drafts of `guild_ids`.
+    #[cfg(all(test, feature = "runtime-test-draft"))]
     async fn hydrate(&self, guild_ids: &BTreeSet<i64>) -> Result<usize, String> {
+        let (restored, failures) = self.hydrate_with_failures(guild_ids).await?;
+        if !failures.is_empty() {
+            let formatted = failures
+                .iter()
+                .map(|(guild_id, error)| format!("guild {guild_id}: {error}"))
+                .collect::<Vec<_>>();
+            return Err(format!(
+                "Draft hydration failed for {} row(s): {}",
+                formatted.len(),
+                formatted.join("; ")
+            ));
+        }
+        Ok(restored)
+    }
+
+    async fn hydrate_with_failures(
+        &self,
+        guild_ids: &BTreeSet<i64>,
+    ) -> Result<(usize, Vec<(i64, String)>), String> {
         let persistence = self.handler.persistence.clone();
         let loader = persistence.clone();
         let envelopes = blocking("draft state load", move || loader.load_all()).await?;
@@ -471,17 +491,10 @@ impl DraftRegistrationProvider {
             match hydrated {
                 Ok(true) => restored += 1,
                 Ok(false) => {}
-                Err(error) => failures.push(format!("guild {}: {error}", envelope_guild_id)),
+                Err(error) => failures.push((envelope_guild_id, error)),
             }
         }
-        if !failures.is_empty() {
-            return Err(format!(
-                "Draft hydration failed for {} row(s): {}",
-                failures.len(),
-                failures.join("; ")
-            ));
-        }
-        Ok(restored)
+        Ok((restored, failures))
     }
 }
 
@@ -592,25 +605,24 @@ impl GatewayEventObserver for DraftGatewayObserver {
             .iter()
             .filter_map(|guild_id| i64::try_from(*guild_id).ok())
             .collect::<BTreeSet<_>>();
-        match self.provider.hydrate(&guild_ids).await {
-            Ok(_restored) => {
-                if let Err(error) = self.provider.recover_finalizing(&guild_ids).await {
-                    for guild_id in context.guild_ids() {
+        let mut failed_guilds = BTreeSet::new();
+        match self.provider.hydrate_with_failures(&guild_ids).await {
+            Ok((_restored, failures)) => {
+                for (guild_id, message) in failures {
+                    failed_guilds.insert(guild_id);
+                    if let Ok(raw_guild_id) = u64::try_from(guild_id) {
                         report.failures.push(ReadyRecoveryFailure {
-                            guild_id: *guild_id,
-                            message: error.clone(),
+                            guild_id: raw_guild_id,
+                            message,
                         });
                     }
-                    return report;
                 }
-                // Hydration loads the single canonical database and filters
-                // rows by their guild IDs internally.  A successful pass is
-                // therefore a successful recovery attempt for every guild in
-                // this gateway snapshot, even when a guild has no draft row.
-                report.guilds_refreshed = context.guild_ids().len();
             }
             Err(error) => {
                 for guild_id in context.guild_ids() {
+                    if let Ok(signed) = i64::try_from(*guild_id) {
+                        failed_guilds.insert(signed);
+                    }
                     report.failures.push(ReadyRecoveryFailure {
                         guild_id: *guild_id,
                         message: error.clone(),
@@ -618,6 +630,29 @@ impl GatewayEventObserver for DraftGatewayObserver {
                 }
             }
         }
+        // Always attempt durable finalization recovery even if some or all
+        // guild hydrations failed so interrupted completions can finish.
+        if let Err(error) = self.provider.recover_finalizing(&guild_ids).await {
+            for guild_id in context.guild_ids() {
+                if let Ok(signed) = i64::try_from(*guild_id) {
+                    failed_guilds.insert(signed);
+                }
+                report.failures.push(ReadyRecoveryFailure {
+                    guild_id: *guild_id,
+                    message: error.clone(),
+                });
+            }
+            return report;
+        }
+        report.guilds_refreshed = context
+            .guild_ids()
+            .iter()
+            .filter(|guild_id| {
+                i64::try_from(**guild_id)
+                    .ok()
+                    .is_none_or(|signed| !failed_guilds.contains(&signed))
+            })
+            .count();
         report
     }
 }
@@ -1451,7 +1486,7 @@ impl DraftHandler {
 
         let embed = self.render_completion(&state, &pending);
         let source_receipt = self
-            .reconcile_source_delivery(&mut job, &owner, &plan, &state, &embed)
+            .reconcile_source_delivery(&mut job, &owner, &plan, &state, &embed, false)
             .await?;
         let lobby_receipt = self
             .reconcile_delivery(
@@ -1653,6 +1688,7 @@ impl DraftHandler {
         state: &DraftState,
         pending: &PendingMatchRecord,
         plan: &DraftFinalizationPlan,
+        source_edited_ok: bool,
     ) -> Result<(), String> {
         let persistence = self.persistence.clone();
         let guild_id = state.guild_id;
@@ -1698,7 +1734,7 @@ impl DraftHandler {
         }
         let embed = self.render_completion(state, pending);
         let source_receipt = self
-            .reconcile_source_delivery(&mut job, &owner, plan, state, &embed)
+            .reconcile_source_delivery(&mut job, &owner, plan, state, &embed, source_edited_ok)
             .await?;
         let lobby_receipt = self
             .reconcile_delivery(
@@ -1843,6 +1879,7 @@ impl DraftHandler {
         plan: &DraftFinalizationPlan,
         state: &DraftState,
         embed: &InteractionEmbed,
+        source_edited_ok: bool,
     ) -> Result<Option<DiscordMessageReceipt>, String> {
         if let Some(delivery) = persisted_delivery(&job.progress_json, "source") {
             return Ok(delivery);
@@ -1851,6 +1888,13 @@ impl DraftHandler {
             plan.source.channel_id.and_then(|id| u64::try_from(id).ok()),
             plan.source.message_id.and_then(|id| u64::try_from(id).ok()),
         ) {
+            (Some(channel_id), Some(message_id)) if source_edited_ok => {
+                Some(DiscordMessageReceipt {
+                    channel_id,
+                    message_id,
+                    jump_url: discord_jump_url(state.guild_id, channel_id, message_id),
+                })
+            }
             (Some(channel_id), Some(message_id)) => {
                 let edited = async {
                     if self
@@ -3551,7 +3595,7 @@ impl DraftHandler {
             let _ = self.lobbies.refresh_first_game_pool_lobbies(guild_id).await;
             return completion_response(&responder, pending.pending_match_id, deferred).await;
         }
-        self.publish_persisted_completion(&state, &pending, &plan)
+        self.publish_persisted_completion(&state, &pending, &plan, true)
             .await?;
         // The refresh helper acquires both lobby operation locks itself. Do
         // not hold the source-scope guard while calling it or a successful

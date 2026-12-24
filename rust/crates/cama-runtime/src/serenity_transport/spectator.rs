@@ -119,7 +119,7 @@ async fn current_policy(
         .map_err(|e| e.to_string())?
         .id
         .get();
-    let (participants, viewers) = roster(bot, participants, viewers)?;
+    let (participants, mut viewers) = roster(bot, participants, viewers)?;
     let guild_data = http
         .get_guild(GuildId::new(guild))
         .await
@@ -150,18 +150,48 @@ async fn current_policy(
     }
     while let Some(result) = requests.join_next().await {
         let (id, member) = result.map_err(|e| e.to_string())?;
-        let member =
-            member.map_err(|e| format!("Unable to verify spectator membership {id}: {e}"))?;
+        let is_viewer_only = viewers.contains(&id) && !participants.contains(&id) && id != bot;
+        let member = match member {
+            Ok(member) => member,
+            Err(e) if is_viewer_only => {
+                tracing::warn!(guild, viewer = id, error = %e, "dropping unverifiable spectator viewer");
+                viewers.remove(&id);
+                continue;
+            }
+            Err(e) => return Err(format!("Unable to verify spectator membership {id}: {e}")),
+        };
         if member.user.id.get() != id || member.guild_id.get() != guild {
+            if is_viewer_only {
+                tracing::warn!(
+                    guild,
+                    viewer = id,
+                    "dropping mismatched spectator viewer member"
+                );
+                viewers.remove(&id);
+                continue;
+            }
             return Err("Discord returned a different guild member.".into());
         }
         let mut permissions = everyone;
+        let mut role_error = false;
         for role in &member.roles {
-            permissions |= guild_data
-                .roles
-                .get(role)
-                .ok_or("Guild member role could not be verified.")?
-                .permissions;
+            let Some(guild_role) = guild_data.roles.get(role) else {
+                role_error = true;
+                break;
+            };
+            permissions |= guild_role.permissions;
+        }
+        if role_error {
+            if is_viewer_only {
+                tracing::warn!(
+                    guild,
+                    viewer = id,
+                    "dropping spectator viewer with unverifiable role"
+                );
+                viewers.remove(&id);
+                continue;
+            }
+            return Err("Guild member role could not be verified.".into());
         }
         if participants.contains(&id)
             && bypasses_overwrites(guild_data.owner_id.get(), id, permissions)
@@ -541,5 +571,104 @@ mod tests {
         assert_eq!(value["topic"], "owned-random-marker");
         assert_eq!(value["permission_overwrites"].as_array().unwrap().len(), 4);
         assert!(value.get("parent_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn current_policy_drops_departed_viewer_without_failing_audit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let count = stream.read(&mut chunk).unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let first = text.lines().next().unwrap_or_default();
+                let member_json = |id: u64, roles: Vec<RoleId>| {
+                    let mut member = Member::default();
+                    member.guild_id = GuildId::new(100);
+                    member.user.id = UserId::new(id);
+                    member.user.name = format!("u{id}");
+                    member.roles = roles;
+                    serde_json::to_string(&member).unwrap()
+                };
+                let (status, body) = if first.contains("/users/@me") {
+                    (
+                        "200 OK",
+                        r#"{"id":"3","username":"bot","discriminator":"0000","bot":true}"#
+                            .to_owned(),
+                    )
+                } else if first.contains("/guilds/100/members/3 ") {
+                    ("200 OK", member_json(3, vec![RoleId::new(10)]))
+                } else if first.contains("/guilds/100/members/1 ") {
+                    ("200 OK", member_json(1, Vec::new()))
+                } else if first.contains("/guilds/100/members/20 ") {
+                    ("200 OK", member_json(20, Vec::new()))
+                } else if first.contains("/guilds/100/members/21 ") {
+                    (
+                        "404 Not Found",
+                        r#"{"message":"Unknown Member","code":10007}"#.to_owned(),
+                    )
+                } else if first.contains("/guilds/100 ") {
+                    let mut everyone = Role::default();
+                    everyone.id = RoleId::new(100);
+                    everyone.name = "@everyone".to_owned();
+                    everyone.permissions = Permissions::empty();
+                    let mut admin = Role::default();
+                    admin.id = RoleId::new(10);
+                    admin.name = "admin".to_owned();
+                    admin.permissions = Permissions::ADMINISTRATOR;
+                    admin.position = 1;
+                    let mut guild = Guild::default();
+                    guild.id = GuildId::new(100);
+                    guild.name = "g".to_owned();
+                    guild.owner_id = UserId::new(999);
+                    let mut guild_value = serde_json::to_value(&guild).unwrap();
+                    guild_value["roles"] = serde_json::json!([everyone, admin]);
+                    ("200 OK", guild_value.to_string())
+                } else {
+                    panic!("unexpected Discord request: {first}");
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let http = Arc::new(
+            serenity::http::HttpBuilder::new("test-token")
+                .proxy(proxy)
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        let policy = current_policy(&http, 100, &[1], &[20, 21])
+            .await
+            .expect("departed viewer is dropped instead of failing policy");
+        server.join().unwrap();
+        let member_ids: BTreeSet<u64> = policy
+            .iter()
+            .filter_map(|o| match o.kind {
+                PermissionOverwriteType::Member(id) => Some(id.get()),
+                _ => None,
+            })
+            .collect();
+        assert!(member_ids.contains(&20));
+        assert!(!member_ids.contains(&21));
+        assert!(member_ids.contains(&1));
     }
 }

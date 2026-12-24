@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocking::{blocking, offload};
-use crate::replies::followup_ephemeral;
+use crate::replies::respond_ephemeral;
 use async_trait::async_trait;
 use cama_app::dig_bonus_events::{
     DigBonus, DigTriviaSession, MessageUpdate, PackageBonusPresentation, PackageDealSession,
@@ -28,6 +28,7 @@ use cama_db::dig_bonus_events_repository::DigBonusRepository;
 use cama_db::package_deal_repository::PackageDealRepository;
 use chrono::Utc;
 use thiserror::Error;
+use tracing::warn;
 
 use crate::application_config::ApplicationConfig;
 use crate::betting_provider::BettingRegistrationProvider;
@@ -415,6 +416,10 @@ impl DigBonusRuntime {
         let Some(session) = session else {
             return Ok(());
         };
+        self.expire_session(session).await
+    }
+
+    async fn expire_session(&self, session: LiveBonusSession) -> Result<(), String> {
         let receipt = session.receipt();
         let response = self.timeout_response(session).await?;
         self.state
@@ -449,10 +454,16 @@ impl DigBonusRuntime {
         let session = match self.take_session(&parsed.key, actor_id, guild_id)? {
             SessionLookup::Ready(session) => *session,
             SessionLookup::WrongOwner => {
-                return followup_ephemeral(&responder, "This isn't your Dig bonus session.").await;
+                return respond_ephemeral(&responder, "This isn't your Dig bonus session.").await;
             }
-            SessionLookup::Missing | SessionLookup::WrongGuild | SessionLookup::Expired => {
-                return followup_ephemeral(&responder, "This bonus is no longer active.").await;
+            SessionLookup::Expired(session) => {
+                if let Err(error) = self.expire_session(*session).await {
+                    warn!(%error, key = %parsed.key, "failed to settle expired Dig bonus on click");
+                }
+                return respond_ephemeral(&responder, "This bonus is no longer active.").await;
+            }
+            SessionLookup::Missing | SessionLookup::WrongGuild => {
+                return respond_ephemeral(&responder, "This bonus is no longer active.").await;
             }
         };
         let update = match (parsed.kind, session) {
@@ -508,8 +519,8 @@ impl DigBonusRuntime {
             return Ok(SessionLookup::WrongGuild);
         }
         if session.expired(Instant::now()) {
-            sessions.remove(key);
-            return Ok(SessionLookup::Expired);
+            let session = sessions.remove(key).expect("session existed above");
+            return Ok(SessionLookup::Expired(Box::new(session)));
         }
         let session = sessions.remove(key).expect("session existed above");
         Ok(SessionLookup::Ready(Box::new(session)))
@@ -521,7 +532,7 @@ enum SessionLookup {
     Missing,
     WrongOwner,
     WrongGuild,
-    Expired,
+    Expired(Box<LiveBonusSession>),
 }
 
 #[async_trait]

@@ -369,7 +369,11 @@ impl TriviaRuntimeState {
             return Err("invalid trivia command payload".to_owned());
         };
         let user_id = signed_id(user_id, "user")?;
-        let guild_id = guild_id.map_or(Ok(0), |value| signed_id(value, "guild"))?;
+        let Some(guild_id) = guild_id else {
+            return respond_ephemeral(&responder, "This command can only be used in a server.")
+                .await;
+        };
+        let guild_id = signed_id(guild_id, "guild")?;
         let channel_id = channel_id
             .map(|value| signed_id(value, "channel"))
             .transpose()?;
@@ -580,7 +584,11 @@ impl TriviaRuntimeState {
             .await;
         }
         let (target_id, _target_name) = user_option(&options)?;
-        let guild_id = guild_id.map_or(Ok(0), |value| signed_id(value, "guild"))?;
+        let Some(guild_id) = guild_id else {
+            return respond_ephemeral(&responder, "This command can only be used in a server.")
+                .await;
+        };
+        let guild_id = signed_id(guild_id, "guild")?;
         responder.defer(true).await?;
         let trivia = self.trivia.clone();
         let reset = blocking("trivia cooldown reset", move || {

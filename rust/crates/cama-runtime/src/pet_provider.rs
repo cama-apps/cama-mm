@@ -1620,9 +1620,21 @@ impl PetInteractionHandler {
         // interaction is acknowledged first -- the same order command_altar
         // uses for its preview.
         responder.defer(false).await?;
-        let repository = PetEatingRepository::new(&self.state.database_path);
+        let database_path = self.state.database_path.clone();
+        let decay_per_day = self.state.decay_per_day;
         let preview = blocking("pet eating preview", move || {
-            edible_pet(&repository, user_id, guild_id, Utc::now().timestamp())
+            let now = Utc::now().timestamp();
+            let mut service = PetService::new(
+                database_path.clone(),
+                SeededPetRandom::new(entropy_seed()),
+                SystemClock,
+                decay_per_day,
+            );
+            service
+                .living_pet(user_id, Some(guild_id), now)
+                .map_err(|error| error.to_string())?;
+            let repository = PetEatingRepository::new(&database_path);
+            edible_pet(&repository, user_id, guild_id, now).map_err(|error| error.to_string())
         })
         .await;
         let pet = match preview {
@@ -1968,8 +1980,19 @@ impl PetInteractionHandler {
             .lock()
             .map_err(|_| "pet confirmation lock poisoned".to_owned())?
             .remove(&token);
+        let expected_pet_id = preview.pet.pet_id;
+        let _direct_delivery_guard =
+            DirectDeathDeliveryGuard::new(&self.state.database_path, expected_pet_id);
         let result = self
             .run_service(move |service| {
+                let live =
+                    service.living_pet(owner_id, Some(expected_guild), Utc::now().timestamp())?;
+                if live.as_ref().is_none_or(|pet| pet.pet_id != expected_pet_id) {
+                    return Err(
+                        "Your active cama changed since this altar ritual opened. Run `/pet altar` again."
+                            .to_owned(),
+                    );
+                }
                 Ok(service.sacrifice(owner_id, Some(expected_guild), &name)?)
             })
             .await;
@@ -2111,17 +2134,39 @@ impl PetInteractionHandler {
             .lock()
             .map_err(|_| "pet confirmation lock poisoned".to_owned())?
             .remove(&token);
+        let expected_pet_id = pet.pet_id;
         let _direct_delivery_guard =
-            DirectDeathDeliveryGuard::new(&self.state.database_path, pet.pet_id);
-        let repository = PetEatingRepository::new(&self.state.database_path);
+            DirectDeathDeliveryGuard::new(&self.state.database_path, expected_pet_id);
+        let database_path = self.state.database_path.clone();
+        let decay_per_day = self.state.decay_per_day;
         let profit_deductions = self.state.profit_deductions.clone();
         let result = blocking("pet eating", move || {
+            let now = Utc::now().timestamp();
+            let mut service = PetService::new(
+                database_path.clone(),
+                SeededPetRandom::new(entropy_seed()),
+                SystemClock,
+                decay_per_day,
+            );
+            let Some(live) = service
+                .living_pet(owner_id, Some(expected_guild), now)
+                .map_err(|error| error.to_string())?
+            else {
+                return Err("You don't have an active cama to eat.".to_owned());
+            };
+            if live.pet_id != expected_pet_id {
+                return Err(
+                    "Your active cama changed since this confirmation opened. Run `/pet eat` again."
+                        .to_owned(),
+                );
+            }
+            let repository = PetEatingRepository::new(&database_path);
             let deductions = profit_deductions.resolve(expected_guild)?;
             eat_pet(
                 &repository,
                 owner_id,
                 expected_guild,
-                Utc::now().timestamp(),
+                now,
                 &deductions.as_policy(),
                 |minimum, maximum| fastrand::i64(minimum..=maximum),
             )
@@ -2208,20 +2253,49 @@ impl PetInteractionHandler {
             .parse::<i64>()
             .map_err(|_| "invalid brawl id".to_owned())?;
         let verb = parts.next().unwrap_or_default().to_owned();
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
-        let interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
-        let mut challenge = self
-            .state
-            .challenges
-            .lock()
-            .map_err(|_| "pet challenge lock poisoned".to_owned())?
-            .remove(&brawl_id);
-        let Some(mut challenge) = challenge.take() else {
+        if !matches!(verb.as_str(), "accept" | "decline" | "withdraw") {
             return respond(
                 &responder,
-                InteractionResponse::message("This brawl challenge expired.").ephemeral(),
+                InteractionResponse::message("Unknown brawl action.").ephemeral(),
             )
             .await;
+        }
+        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
+        let claimed = {
+            let mut challenges = self
+                .state
+                .challenges
+                .lock()
+                .map_err(|_| "pet challenge lock poisoned".to_owned())?;
+            match challenges.get(&brawl_id) {
+                None => Err("This brawl challenge expired."),
+                Some(entry) if entry.brawl.guild_id != guild_id => {
+                    Err("This brawl challenge expired.")
+                }
+                Some(entry)
+                    if matches!(verb.as_str(), "accept" | "decline")
+                        && user_id != entry.brawl.recipient_id =>
+                {
+                    Err("This challenge isn't yours to answer.")
+                }
+                Some(entry) if verb == "withdraw" && user_id != entry.brawl.challenger_id => {
+                    Err("Only the challenger can withdraw.")
+                }
+                Some(_) => Ok(challenges
+                    .remove(&brawl_id)
+                    .expect("checked challenge exists under lock")),
+            }
+        };
+        let mut challenge = match claimed {
+            Ok(challenge) => challenge,
+            Err(message) => {
+                return respond(
+                    &responder,
+                    InteractionResponse::message(message).ephemeral(),
+                )
+                .await;
+            }
         };
         let challenge_message_id = challenge.message_id;
         let challenge_channel_id = challenge.brawl.channel_id;
@@ -2231,27 +2305,9 @@ impl PetInteractionHandler {
             .lock()
             .map_err(|_| "pet challenge receipt lock poisoned".to_owned())?
             .remove(&brawl_id);
-        if !matches!(verb.as_str(), "accept" | "decline" | "withdraw") {
-            self.state
-                .challenges
-                .lock()
-                .map_err(|_| "pet challenge lock poisoned".to_owned())?
-                .insert(brawl_id, challenge);
-            if let Some(delivery) = challenge_delivery.clone() {
-                self.state
-                    .challenge_receipts
-                    .lock()
-                    .map_err(|_| "pet challenge receipt lock poisoned".to_owned())?
-                    .insert(brawl_id, delivery);
-            }
-            return respond(
-                &responder,
-                InteractionResponse::message("Unknown brawl action.").ephemeral(),
-            )
-            .await;
-        }
+        let backup_challenge = challenge.clone();
         let operation_verb = verb.clone();
-        let (outcome, recorder, challenge) = self
+        let brawl_result = self
             .run_brawl(move |commands| {
                 let mut recorder = InMemoryDiscord::default();
                 let outcome = match operation_verb.as_str() {
@@ -2268,7 +2324,25 @@ impl PetInteractionHandler {
                 };
                 Ok((outcome, recorder, challenge))
             })
-            .await?;
+            .await;
+        let (outcome, recorder, challenge) = match brawl_result {
+            Ok(result) => result,
+            Err(error) => {
+                self.state
+                    .challenges
+                    .lock()
+                    .map_err(|_| "pet challenge lock poisoned".to_owned())?
+                    .insert(brawl_id, backup_challenge);
+                if let Some(delivery) = challenge_delivery {
+                    self.state
+                        .challenge_receipts
+                        .lock()
+                        .map_err(|_| "pet challenge receipt lock poisoned".to_owned())?
+                        .insert(brawl_id, delivery);
+                }
+                return Err(error);
+            }
+        };
         // Hold the new battle's lock until this accept edit lands, so the
         // board shows round one before the timer or any move can touch it.
         let _battle_guard = if verb == "accept" && outcome.is_some() {

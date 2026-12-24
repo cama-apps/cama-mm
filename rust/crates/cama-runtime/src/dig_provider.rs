@@ -3914,6 +3914,11 @@ impl DigInteractionHandler {
                             Arc::clone(&responder),
                         )
                         .await;
+                        let _ = followup_ephemeral::<String>(
+                            &responder,
+                            format!("Dig result posted in <#{delivery_channel}>."),
+                        )
+                        .await;
                         return Ok(());
                     }
                     Err(DigDeliveryFailure::SafeFallback { part, error }) => {
@@ -3950,6 +3955,11 @@ impl DigInteractionHandler {
                             guild_id,
                             interaction_channel,
                             Arc::clone(&responder),
+                        )
+                        .await;
+                        let _ = followup_ephemeral::<String>(
+                            &responder,
+                            format!("Dig result posted in <#{interaction_channel}>."),
                         )
                         .await;
                         return Ok(());
@@ -4084,14 +4094,18 @@ impl DigInteractionHandler {
             route_choice_response(&choice, &self.state.view_nonce, owner_id, guild_id, &token);
         let target = self.public_channel(guild_id, current_channel_id).await?;
         if let Some(target) = target.filter(|target| Some(*target) != current_channel_id)
-            && self
+            && let Ok(receipt) = self
                 .state
                 .discord
-                .dig_send_public(target, response.clone())
+                .dig_send_public_once(target, response.clone(), &format!("dig_route:{token}"))
                 .await
-                .is_ok()
         {
-            self.schedule_route_view_timeout(token, Arc::clone(responder), None);
+            self.schedule_route_view_timeout(token, Arc::clone(responder), Some(receipt));
+            let _ = followup_ephemeral::<String>(
+                responder,
+                format!("Dig prompt posted in <#{target}>."),
+            )
+            .await;
             return Ok(());
         }
         let receipt = responder.followup_with_receipt(response).await?;

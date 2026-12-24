@@ -1007,7 +1007,7 @@ async fn slow_gamba_work_is_deferred_before_editing_the_original_response() {
     // Model a render that runs beyond Discord's initial-response window.
     // The interaction is already acknowledged before this work begins.
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(
+    assert_eq!(
         deliver_gamba_response(
             &responder,
             InteractionResponse::message("")
@@ -1016,7 +1016,8 @@ async fn slow_gamba_work_is_deferred_before_editing_the_original_response() {
             route,
         )
         .await
-        .expect("deferred wheel delivery")
+        .expect("deferred wheel delivery"),
+        (true, None)
     );
     assert_eq!(
         recording.events.lock().expect("gamba events").as_slice(),
@@ -1032,7 +1033,7 @@ async fn deferred_gamba_media_fallback_never_reuses_initial_response() {
     let route = begin_gamba_response(&responder, false)
         .await
         .expect("public gamba defer");
-    let delivered_attachment = deliver_gamba_response(
+    let (delivered_attachment, receipt) = deliver_gamba_response(
         &responder,
         InteractionResponse::message("")
             .attachment(InteractionAttachment::bytes("wheel.gif", vec![1, 2, 3])),
@@ -1042,6 +1043,7 @@ async fn deferred_gamba_media_fallback_never_reuses_initial_response() {
     .await
     .expect("text-only gamba fallback");
     assert!(!delivered_attachment);
+    assert!(receipt.is_none());
     assert_eq!(
         recording.events.lock().unwrap().as_slice(),
         &["defer", "edit_original", "edit_original"]
@@ -1457,6 +1459,7 @@ async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
                 bonus_spin: false,
                 last_regular_spin: None,
                 original_responder: None,
+                original_receipt: None,
                 attempt: Arc::default(),
             },
         );
@@ -1587,6 +1590,7 @@ async fn retry_wheel_after_failed_history_write(
                 bonus_spin: false,
                 last_regular_spin: None,
                 original_responder: None,
+                original_receipt: None,
                 attempt: Arc::default(),
             },
         );
@@ -1795,6 +1799,7 @@ fn a_retried_selection_keeps_the_first_attempts_option_and_reroll() {
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: None,
+        original_receipt: None,
         attempt: Arc::default(),
     };
     let (pinned, reroll) = pin_wheel_selection(&pending.attempt, first.clone(), true);
@@ -1861,6 +1866,7 @@ async fn wheel_click_and_timeout_race_settles_exactly_once() {
                 bonus_spin: false,
                 last_regular_spin: None,
                 original_responder: None,
+                original_receipt: None,
                 attempt: Arc::default(),
             },
         );
@@ -2962,6 +2968,7 @@ fn wheel_interaction_timeout_policy_matches_python_views() {
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: None,
+        original_receipt: None,
         attempt: Arc::default(),
     };
     assert_eq!(timeout_wheel_option(&base()).label, "BAD");
@@ -3016,6 +3023,7 @@ fn wheel_choice_and_blue_preview_embeds_match_python_presentation() {
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: None,
+        original_receipt: None,
         attempt: Arc::default(),
     };
 
@@ -4043,6 +4051,7 @@ async fn wheel_choice_rejects_non_owner_but_town_vote_is_public() {
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: None,
+        original_receipt: None,
         attempt: Arc::default(),
     };
     provider
@@ -4117,6 +4126,7 @@ async fn wheel_component_edits_public_prompt_after_resolution() {
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: Some(Arc::new(responder.clone())),
+        original_receipt: None,
         attempt: Arc::default(),
     };
     provider
@@ -4216,6 +4226,7 @@ async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: Some(Arc::new(responder.clone())),
+        original_receipt: None,
         attempt: Arc::default(),
     };
     let provider = betting_provider(
@@ -4332,6 +4343,7 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
         bonus_spin: false,
         last_regular_spin: None,
         original_responder: Some(Arc::new(responder.clone())),
+        original_receipt: None,
         attempt: Arc::default(),
     };
     let provider = betting_provider(
@@ -4922,5 +4934,127 @@ async fn loan_roast_is_appended_to_the_embed_description() {
         ai.requests()[0].messages[1]
             .content
             .starts_with("Event: loan_taken\nEvent details: amount=50,")
+    );
+}
+
+#[tokio::test]
+async fn bonus_spin_delivers_via_followup_receipt_and_edits_via_edit_message() {
+    let recording = ReceiptResponder::default();
+    let responder: Arc<dyn InteractionResponder> = Arc::new(recording.clone());
+    let route = begin_gamba_response(&responder, true)
+        .await
+        .expect("bonus spin route");
+    assert_eq!(route, GambaResponseRoute::Followup);
+
+    let (attached, receipt) = deliver_gamba_response(
+        &responder,
+        InteractionResponse::message("Spinning!"),
+        None,
+        route,
+    )
+    .await
+    .expect("deliver bonus spin");
+    assert!(!attached);
+    let receipt = receipt.expect("followup receipt returned");
+    assert_eq!(receipt.message_id, 900);
+
+    edit_wheel_target(
+        &responder,
+        Some(&receipt),
+        InteractionResponse::message("Settled!"),
+    )
+    .await
+    .expect("edit bonus followup");
+
+    let events = recording.events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0, "followup");
+    assert_eq!(events[1].0, "edit");
+    assert_eq!(events[1].1.content, "Settled!");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_keyed_wheel_button_does_not_hit_other_active_wheel() {
+    let database = NamedTempFile::new().expect("temporary database");
+    initialize_or_migrate(database.path()).expect("schema");
+    let config = ApplicationConfig::from_lookup(|name| {
+        (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
+    })
+    .expect("configuration");
+    let provider = betting_provider(
+        database.path(),
+        &config,
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
+    );
+    let pending = PendingWheelInteraction {
+        kind: WheelInteractionKind::Discover,
+        user_id: 7,
+        guild_id: 42,
+        created_at: Instant::now(),
+        options: vec![WheelOption {
+            label: "KEEP".to_owned(),
+            value: WheelValue::Numeric(0),
+            color: "#000000",
+        }],
+        wheel_wedges: Vec::new(),
+        golden: false,
+        display_name: Some("player".to_owned()),
+        initial_attachment: None,
+        votes: BTreeMap::new(),
+        spin_kind: WheelKind::Regular,
+        balance_before: 0,
+        effects: ManaEffects::default(),
+        event_id: "active-wheel".to_owned(),
+        config: BettingRuntimeConfig::from_application_config(&config),
+        event_win_multiplier: 1.0,
+        event_loss_multiplier: 1.0,
+        bonus_spin: false,
+        last_regular_spin: None,
+        original_responder: None,
+        original_receipt: None,
+        attempt: Arc::default(),
+    };
+    provider
+        .handler
+        .wheel_interactions
+        .lock()
+        .expect("wheel state lock")
+        .insert("disc_active".to_owned(), pending);
+
+    let responder = Arc::new(RecordingResponder::default());
+    provider
+        .handler
+        .handle(
+            InteractionRequest::Component {
+                interaction_id: 99,
+                custom_id: "disc_expired:0".to_owned(),
+                user_id: 7,
+                user_display_name: "player".to_owned(),
+                guild_id: Some(42),
+                channel_id: Some(99),
+                member_permissions: None,
+                values: Vec::new(),
+            },
+            responder.clone(),
+        )
+        .await
+        .expect("expired keyed button");
+
+    let responses = responder.responses.lock().expect("responses lock");
+    assert_eq!(responses.len(), 1);
+    assert!(responses[0].ephemeral);
+    assert!(
+        responses[0].content.contains("expired"),
+        "unexpected reply: {}",
+        responses[0].content
+    );
+    assert!(
+        provider
+            .handler
+            .wheel_interactions
+            .lock()
+            .expect("wheel state lock")
+            .contains_key("disc_active"),
+        "another player's active wheel must remain untouched"
     );
 }

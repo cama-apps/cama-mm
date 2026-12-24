@@ -79,9 +79,9 @@ use crate::neon::NeonDesk;
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionActionRow, InteractionAttachment, InteractionButton, InteractionButtonStyle,
-    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionOption,
-    InteractionRequest, InteractionResponder, InteractionResponse, InteractionValue,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionMessageReceipt,
+    InteractionOption, InteractionRequest, InteractionResponder, InteractionResponse,
+    InteractionValue, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 use crate::reminder_provider::ReminderHooks;
 use crate::runtime_ports::{
@@ -1054,6 +1054,9 @@ struct PendingWheelInteraction {
     /// public wheel prompt with the settled result.  This is intentionally
     /// process-local, matching Python's in-memory Discord view lifetime.
     original_responder: Option<Arc<dyn InteractionResponder>>,
+    /// Message receipt returned when a bonus spin is sent as a followup so
+    /// later edits target the bonus wheel message instead of the original spin.
+    original_receipt: Option<InteractionMessageReceipt>,
     /// Settlement progress shared by every clone of this interaction, so a
     /// retried click or timeout sweep resumes the first attempt.
     attempt: Arc<Mutex<WheelAttemptMemo>>,
@@ -1197,8 +1200,8 @@ struct SpinResult {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GambaResponseRoute {
-    Initial,
     DeferredOriginal,
+    Followup,
 }
 
 /// The durable settlement result returned by an interactive wheel choice.
@@ -1500,6 +1503,7 @@ impl BettingInteractionHandler {
             let event_id = pending.event_id.clone();
             let effects = pending.effects.clone();
             let original_responder = pending.original_responder.clone();
+            let original_receipt = pending.original_receipt;
             let vanity_taxable_ids = self.vanity_tax.taxable_ids(pending.guild_id);
             let (option, use_reroll) =
                 pin_wheel_selection(&pending.attempt, timeout_wheel_option(&pending), false);
@@ -1552,11 +1556,12 @@ impl BettingInteractionHandler {
                         let attachment = wheel_attachment_for_option(&pending, &option)
                             .await
                             .or_else(|| pending.initial_attachment.clone());
-                        let _ = original_responder
-                            .edit_original(wheel_timeout_response(
-                                &pending, &option, &result, attachment,
-                            ))
-                            .await;
+                        let _ = edit_wheel_target(
+                            &original_responder,
+                            original_receipt.as_ref(),
+                            wheel_timeout_response(&pending, &option, &result, attachment),
+                        )
+                        .await;
                     }
                     settled += 1;
                 }
@@ -1854,13 +1859,12 @@ impl BettingInteractionHandler {
                 .wheel_in_flight
                 .lock()
                 .map_err(|_| "wheel interaction claim state is poisoned".to_owned())?;
-            let key = action.key().and_then(|candidate| {
+            let key = if let Some(candidate) = action.key() {
                 interactions
                     .get(candidate)
                     .filter(|pending| pending.guild_id == guild_id)
                     .map(|_| candidate.to_owned())
-            });
-            let key = key.or_else(|| {
+            } else {
                 interactions
                     .iter()
                     .find(|(_, pending)| {
@@ -1871,7 +1875,7 @@ impl BettingInteractionHandler {
                                 .is_some_and(|index| index < pending.options.len())
                     })
                     .map(|(key, _)| key.clone())
-            });
+            };
             let Some(key) = key else {
                 break 'lookup Ok(WheelComponentDecision::Reply(
                     "This Wheel interaction expired. Run /gamba again to start a new spin."
@@ -1957,6 +1961,7 @@ impl BettingInteractionHandler {
                 // media work and render outside the async executor.
                 responder.defer(false).await?;
                 let original_responder = pending.original_responder.clone();
+                let original_receipt = pending.original_receipt;
                 let final_attachment = wheel_attachment_for_option(&pending, &option)
                     .await
                     .or_else(|| pending.initial_attachment.clone());
@@ -2022,10 +2027,13 @@ impl BettingInteractionHandler {
                 }
                 if let Some(original_responder) = original_responder {
                     let animation_delivered = if let Some(attachment) = final_attachment.clone() {
-                        original_responder
-                            .edit_original(wheel_completion_response("", None, Some(attachment)))
-                            .await
-                            .is_ok()
+                        edit_wheel_target(
+                            &original_responder,
+                            original_receipt.as_ref(),
+                            wheel_completion_response("", None, Some(attachment)),
+                        )
+                        .await
+                        .is_ok()
                     } else {
                         false
                     };
@@ -2038,7 +2046,8 @@ impl BettingInteractionHandler {
                     } else {
                         wheel_timeout_response(&pending, &option, &result, final_attachment)
                     };
-                    original_responder.edit_original(timeout).await?;
+                    edit_wheel_target(&original_responder, original_receipt.as_ref(), timeout)
+                        .await?;
                 }
                 self.emit_spin_neon(channel_id, user_id, guild_id, result.neon)
                     .await;
@@ -2070,6 +2079,7 @@ impl BettingInteractionHandler {
         // interaction token window.
         responder.defer(false).await?;
         let original_responder = pending.original_responder.clone();
+        let original_receipt = pending.original_receipt;
         let final_attachment = wheel_attachment_for_option(&pending, &option)
             .await
             .or_else(|| pending.initial_attachment.clone());
@@ -2130,10 +2140,13 @@ impl BettingInteractionHandler {
         }
         if let Some(original_responder) = original_responder {
             let animation_delivered = if let Some(attachment) = final_attachment.clone() {
-                original_responder
-                    .edit_original(wheel_completion_response("", None, Some(attachment)))
-                    .await
-                    .is_ok()
+                edit_wheel_target(
+                    &original_responder,
+                    original_receipt.as_ref(),
+                    wheel_completion_response("", None, Some(attachment)),
+                )
+                .await
+                .is_ok()
             } else {
                 false
             };
@@ -2150,7 +2163,7 @@ impl BettingInteractionHandler {
                     final_attachment,
                 )
             };
-            original_responder.edit_original(completion).await?;
+            edit_wheel_target(&original_responder, original_receipt.as_ref(), completion).await?;
         }
         self.emit_spin_neon(channel_id, user_id, guild_id, result.neon)
             .await;
@@ -3252,7 +3265,10 @@ impl BettingInteractionHandler {
             response_route,
         )
         .await;
-        let attachment_delivered = delivery.as_ref().copied().unwrap_or(false);
+        let (attachment_delivered, delivery_receipt) = match &delivery {
+            Ok((attached, receipt)) => (*attached, *receipt),
+            Err(_) => (false, None),
+        };
         tracing::info!(
             user_id,
             guild_id,
@@ -3272,6 +3288,7 @@ impl BettingInteractionHandler {
             && let Some(pending) = interactions.get_mut(&pending_key)
         {
             pending.original_responder = Some(Arc::clone(responder));
+            pending.original_receipt = delivery_receipt;
             if response_has_attachment && !attachment_delivered {
                 pending.initial_attachment = None;
             }
@@ -3286,7 +3303,7 @@ impl BettingInteractionHandler {
             tokio::time::sleep(completion_delay).await;
             let completion = wheel_completion_response(completion_message, completion_embed, None)
                 .preserve_attachments();
-            let _ = responder.edit_original(completion).await;
+            let _ = edit_wheel_target(responder, delivery_receipt.as_ref(), completion).await;
         }
         if delivery.is_ok() {
             self.emit_spin_neon(channel_id, user_id, guild_id, neon)
@@ -3653,9 +3670,13 @@ impl BettingInteractionHandler {
         channel_id: Option<u64>,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
+        let Some(guild_id_raw) = guild_id else {
+            return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
+        };
+        let guild_id = Some(guild_id_raw);
         if !self.take_rate(
             "bankruptcy",
-            guild_id.unwrap_or_default(),
+            guild_id_raw,
             user_id,
             2,
             Duration::from_secs(30),
@@ -3773,7 +3794,7 @@ impl BettingInteractionHandler {
         if response.is_ok()
             && let Some((debt_cleared, filing_number)) = neon_data
         {
-            let guild_id = guild_id.unwrap_or_default();
+            let guild_id = guild_id_raw;
             let filing_number = u32::try_from(filing_number).unwrap_or(u32::MAX);
             self.neon
                 .fire(channel_id, guild_id, Some(user_id), move |neon| {
@@ -3801,6 +3822,10 @@ impl BettingInteractionHandler {
         options: &[InteractionOption],
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
+        let Some(guild_id_raw) = guild_id else {
+            return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
+        };
+        let guild_id = Some(guild_id_raw);
         let amount = parse_nested_i64(options, "amount")
             .ok_or_else(|| "Amount must be positive.".to_owned())?;
         // Defer before the registration lookup: slash commands get no
@@ -3858,7 +3883,7 @@ impl BettingInteractionHandler {
                         ShopRuntimeRepository::new(path)
                             .adjust_balance(
                                 user_id,
-                                guild_id.unwrap_or_default(),
+                                guild_id_raw,
                                 -tax,
                                 &LedgerContext::new("mana", "Swamp mana loan tax")
                                     .actor(user_id)
@@ -3877,13 +3902,7 @@ impl BettingInteractionHandler {
                     let event_id = format!("loan:{user_id}:{}", unix_now());
                     let scale = self.config.minigame_jc_delta_scale;
                     if let Ok(Some(siphoned)) = blocking("loan Swamp siphon", move || {
-                        apply_swamp_siphon(
-                            &path,
-                            guild_id.unwrap_or_default(),
-                            user_id,
-                            scale,
-                            &event_id,
-                        )
+                        apply_swamp_siphon(&path, guild_id_raw, user_id, scale, &event_id)
                     })
                     .await
                     {
@@ -3992,7 +4011,7 @@ impl BettingInteractionHandler {
                     )
                     .await;
                 if response.is_ok() {
-                    let guild_id = guild_id.unwrap_or_default();
+                    let guild_id = guild_id_raw;
                     self.neon
                         .fire(channel_id, guild_id, Some(user_id), move |neon| {
                             neon.on_loan(
@@ -4023,6 +4042,10 @@ impl BettingInteractionHandler {
         guild_id: Option<i64>,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
+        let Some(guild_id_raw) = guild_id else {
+            return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
+        };
+        let guild_id = Some(guild_id_raw);
         let path = self.database_path.clone();
         let snapshot = blocking("economy reserve", move || {
             let total = LoanRepository::new(&path)
@@ -4074,7 +4097,7 @@ impl BettingInteractionHandler {
                 "No recipients".to_owned()
             } else {
                 let names = self.cached_player_names(
-                    guild_id.unwrap_or_default(),
+                    guild_id_raw,
                     last.recipients
                         .iter()
                         .take(3)
@@ -5880,7 +5903,7 @@ async fn begin_gamba_response(
     bonus_spin: bool,
 ) -> Result<GambaResponseRoute, String> {
     if bonus_spin {
-        return Ok(GambaResponseRoute::Initial);
+        return Ok(GambaResponseRoute::Followup);
     }
     responder
         .defer(false)
@@ -5893,12 +5916,35 @@ async fn send_gamba_response(
     responder: &Arc<dyn InteractionResponder>,
     response: InteractionResponse,
     route: GambaResponseRoute,
-) -> Result<(), String> {
+) -> Result<Option<InteractionMessageReceipt>, String> {
     match route {
-        GambaResponseRoute::Initial => responder.respond(response).await,
-        GambaResponseRoute::DeferredOriginal => responder.edit_original(response).await,
+        GambaResponseRoute::DeferredOriginal => responder
+            .edit_original(response)
+            .await
+            .map(|()| None)
+            .map_err(|error| error.to_string()),
+        GambaResponseRoute::Followup => responder
+            .followup_with_receipt(response)
+            .await
+            .map_err(|error| error.to_string()),
     }
-    .map_err(|error| error.to_string())
+}
+
+async fn edit_wheel_target(
+    responder: &Arc<dyn InteractionResponder>,
+    receipt: Option<&InteractionMessageReceipt>,
+    response: InteractionResponse,
+) -> Result<(), String> {
+    match receipt {
+        Some(receipt) => responder
+            .edit_message(*receipt, response)
+            .await
+            .map_err(|error| error.to_string()),
+        None => responder
+            .edit_original(response)
+            .await
+            .map_err(|error| error.to_string()),
+    }
 }
 
 async fn deliver_gamba_response(
@@ -5906,10 +5952,10 @@ async fn deliver_gamba_response(
     response: InteractionResponse,
     completion_embed: Option<InteractionEmbed>,
     route: GambaResponseRoute,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<InteractionMessageReceipt>), String> {
     let response_has_attachment = !response.attachments.is_empty();
     match send_gamba_response(responder, response.clone(), route).await {
-        Ok(()) => Ok(response_has_attachment),
+        Ok(receipt) => Ok((response_has_attachment, receipt)),
         Err(error) if response_has_attachment => {
             // A media rejection happens after the wheel transaction commits.
             // Retry through the same acknowledged delivery route; calling the
@@ -5926,7 +5972,7 @@ async fn deliver_gamba_response(
             }
             send_gamba_response(responder, text_only, route)
                 .await
-                .map(|()| false)
+                .map(|receipt| (false, receipt))
                 .map_err(|retry_error| {
                     format!("gamba response failed ({error}); text fallback failed ({retry_error})")
                 })
@@ -6814,6 +6860,7 @@ fn pending_wheel_interaction(
             bonus_spin: plan.bonus_spin,
             last_regular_spin: plan.last_regular_spin,
             original_responder: None,
+            original_receipt: None,
             attempt: Arc::default(),
         },
     )

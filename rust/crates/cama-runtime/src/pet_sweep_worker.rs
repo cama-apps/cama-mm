@@ -484,16 +484,17 @@ impl PetSweepWorker {
                 "pet death reminder rearm failed"
             );
         }
+        let pet_for_dm = pet.clone();
+        self.run_service(move |service| service.mark_death_announced(&pet))
+            .await?;
         if dm_enabled {
             let mut cancellation = context.clone();
             let message = pet_message(embed, media);
             tokio::select! {
                 () = cancellation.cancelled() => return Err(NoticeFailure::Cancelled),
-                _ = self.discord.send_dm(pet.discord_id, message) => {}
+                _ = self.discord.send_dm(pet_for_dm.discord_id, message) => {}
             }
         }
-        self.run_service(move |service| service.mark_death_announced(&pet))
-            .await?;
         Ok(())
     }
 

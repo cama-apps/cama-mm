@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::blocking::blocking;
-use crate::replies::followup;
+use crate::replies::{followup, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::reminder_sqlite::SqliteReminderStore;
 use cama_app::reminders::{
@@ -371,6 +371,13 @@ impl InteractionHandler for ReminderHandler {
                 if name != "setreminder" {
                     return Err(format!("reminder handler received command {name:?}").into());
                 }
+                let Some(guild_id) = guild_id else {
+                    return respond_ephemeral(
+                        &responder,
+                        "Reminders can only be configured in a server.",
+                    )
+                    .await;
+                };
                 let (user_id, guild_id) = signed_ids(user_id, guild_id)?;
                 // Slash commands have no automatic acknowledgement, and the
                 // preferences read can wait out SQLite's five-second busy
@@ -387,6 +394,13 @@ impl InteractionHandler for ReminderHandler {
                 ..
             } => {
                 let kind = component_kind(&custom_id)?;
+                let Some(guild_id) = guild_id else {
+                    return respond_ephemeral(
+                        &responder,
+                        "Reminders can only be configured in a server.",
+                    )
+                    .await;
+                };
                 let (user_id, guild_id) = signed_ids(user_id, guild_id)?;
                 let key = ReminderTaskKey::new(user_id, guild_id, kind);
                 let enabled = self.state.toggle(key).await?;
@@ -572,12 +586,9 @@ impl cama_app::wheel_settlement::WheelReminderPort for ReminderHooks {
     }
 }
 
-fn signed_ids(user_id: u64, guild_id: Option<u64>) -> Result<(UserId, GuildId), String> {
+fn signed_ids(user_id: u64, guild_id: u64) -> Result<(UserId, GuildId), String> {
     let user_id = crate::ids::signed_id(user_id, "user")?;
-    let guild_id = guild_id
-        .map(|guild_id| crate::ids::signed_id(guild_id, "guild"))
-        .transpose()?
-        .unwrap_or_default();
+    let guild_id = crate::ids::signed_id(guild_id, "guild")?;
     Ok((UserId(user_id), GuildId(guild_id)))
 }
 

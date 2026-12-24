@@ -439,7 +439,9 @@ impl DeadlockHostWorker {
             self.transition(&job, "released").await?;
             return Ok(());
         }
-        if game.status == "economic_setup" || job.phase == "manual_review" {
+        if matches!(game.status.as_str(), "economic_setup" | "recorded")
+            || job.phase == "manual_review"
+        {
             return Ok(());
         }
         if matches!(game.status.as_str(), "gathering" | "running")
