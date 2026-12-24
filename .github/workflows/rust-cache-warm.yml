@@ -91,9 +91,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          key: rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**', '.github/workflows/ci.yml', '.github/workflows/rust-cache-warm.yml') }}
           restore-keys: |
-            rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+            rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
 
       - name: Restore unchanged source timestamps
         if: steps.rust-cache.outputs.cache-hit != 'true'
@@ -117,7 +117,7 @@ jobs:
             -p cama-app-dig -p cama-app-gameplay \
             -p cama-app-match -p cama-app-platform \
             --all-targets --all-features --no-run
-          CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test --locked --manifest-path rust/Cargo.toml \
+          cargo test --locked --manifest-path rust/Cargo.toml \
             -p cama-app --all-targets --all-features --no-run
           cargo test --locked --manifest-path rust/Cargo.toml \
             -p cama-runtime-core -p cama-runtime-shared \
@@ -136,8 +136,9 @@ jobs:
           cargo test --locked --manifest-path rust/Cargo.toml \
             -p cama-runtime-match --all-targets --all-features --no-run
           cargo test --locked --manifest-path rust/Cargo.toml \
-            -p cama-runtime-steam -p cama-runtime \
-            --all-targets --all-features --no-run
+            -p cama-runtime-steam --all-targets --all-features --no-run
+          cargo check --profile test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime --all-targets --all-features
           cargo test --locked --manifest-path rust/Cargo.toml \
             -p steam-vent -p steam-vent-crypto -p steamid-ng \
             -p protobuf -p tungstenite@0.29.0 -p const-oid@0.9.6 \
