@@ -70,6 +70,6 @@ impl BackgroundWorker for ReadycheckSweepWorker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-core"))]
 #[path = "readycheck_sweep_worker/tests.rs"]
 mod tests;

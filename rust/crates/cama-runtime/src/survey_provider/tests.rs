@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use crate::discord_transport::DiscordMessageReceipt;
 use crate::test_support::initialize_test_database as initialize_or_migrate;
 
 use super::*;

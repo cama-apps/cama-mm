@@ -9,7 +9,7 @@ mod recorded_cleanup;
 mod simulated;
 mod steam;
 mod test_mode;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 mod tests;
 
 use std::{

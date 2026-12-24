@@ -34,10 +34,8 @@ use cama_domain::pet::{
 use chrono::Utc;
 use tracing::{debug, warn};
 
-use crate::SerenityDiscordTransport;
 use crate::application_config::ApplicationConfig;
 use crate::discord_transport::DiscordMessage;
-use crate::first_game_pool_worker::FirstGamePoolGuildSource;
 use crate::pet_death_delivery::is_active as direct_death_delivery_active;
 use crate::pet_flavor_runtime::{evolution_visual, production_pet_flavor_service};
 use crate::registration::{InteractionAttachment, InteractionEmbed, InteractionResponse};
@@ -86,36 +84,7 @@ impl PetSweepFlavorPort for ProductionPetFlavorRuntime {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PetSweepDeliveryError {
-    Forbidden,
-    Transient(String),
-}
-
-/// Cache/HTTP boundary used by the worker. Channel discovery is deliberately
-/// cache-only and guild-scoped, matching `bot.get_guild().get_channel()`.
-#[async_trait]
-pub trait PetSweepDiscordPort: FirstGamePoolGuildSource + Send + Sync {
-    async fn cached_text_channel(
-        &self,
-        guild_id: i64,
-        configured_channel_id: i64,
-    ) -> Result<Option<i64>, String>;
-
-    async fn send_channel(
-        &self,
-        channel_id: i64,
-        message: DiscordMessage,
-    ) -> Result<(), PetSweepDeliveryError>;
-
-    async fn send_dm(&self, user_id: i64, message: DiscordMessage) -> Result<(), String>;
-
-    /// Readable owner display text for announcements, or `Unknown player`;
-    /// never an ID or mention.
-    async fn player_name(&self, _guild_id: i64, _user_id: i64) -> String {
-        UNKNOWN_PLAYER.to_owned()
-    }
-}
+pub use crate::discord_ports::{PetSweepDeliveryError, PetSweepDiscordPort};
 
 #[async_trait]
 trait PetSweepReminderPort: Send + Sync {
@@ -178,7 +147,7 @@ impl PetSweepWorker {
         database_path: impl AsRef<Path>,
         configured_channel_id: i64,
         decay_per_day: i64,
-        discord: Arc<SerenityDiscordTransport>,
+        discord: Arc<dyn PetSweepDiscordPort>,
         reminders: ReminderHooks,
         ai_service: Option<Arc<AIService>>,
         ai_features_default: bool,
@@ -667,7 +636,7 @@ impl BackgroundWorker for PetSweepWorker {
 pub fn pet_sweep_worker_spec(
     database_path: impl AsRef<Path>,
     config: &ApplicationConfig,
-    discord: Arc<SerenityDiscordTransport>,
+    discord: Arc<dyn PetSweepDiscordPort>,
     reminders: ReminderHooks,
     ai_service: Option<Arc<AIService>>,
 ) -> Option<BackgroundWorkerSpec> {

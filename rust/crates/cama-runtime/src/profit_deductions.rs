@@ -19,7 +19,7 @@ use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use crate::application_config::{ApplicationConfig, Values};
 
 /// The configured bankruptcy penalty (`BANKRUPTCY_PENALTY_RATE_PER_GAME`).
-pub(crate) const fn bankruptcy_penalty_policy(values: &Values) -> BankruptcyPenaltyPolicy {
+pub const fn bankruptcy_penalty_policy(values: &Values) -> BankruptcyPenaltyPolicy {
     BankruptcyPenaltyPolicy {
         rate_per_game: values.bankruptcy_penalty_rate_per_game,
     }
@@ -28,18 +28,18 @@ pub(crate) const fn bankruptcy_penalty_policy(values: &Values) -> BankruptcyPena
 /// Configured rates plus the per-guild vanity and low-priority rosters that
 /// decide what is withheld from one profit payout.
 #[derive(Clone, Debug)]
-pub(crate) struct ProfitDeductionSource {
-    pub(crate) database_path: PathBuf,
-    pub(crate) bankruptcy: BankruptcyPenaltyPolicy,
-    pub(crate) vanity_tax_rate: f64,
-    pub(crate) low_priority_tax_rate: f64,
+pub struct ProfitDeductionSource {
+    pub database_path: PathBuf,
+    pub bankruptcy: BankruptcyPenaltyPolicy,
+    pub vanity_tax_rate: f64,
+    pub low_priority_tax_rate: f64,
     /// Production passes the shared service; test constructors may pass
     /// `None`, which withholds no vanity tax.
-    pub(crate) vanity: Option<Arc<VanityTaxService>>,
+    pub vanity: Option<Arc<VanityTaxService>>,
 }
 
 impl ProfitDeductionSource {
-    pub(crate) fn from_config(
+    pub fn from_config(
         config: &ApplicationConfig,
         database_path: PathBuf,
         vanity: Option<Arc<VanityTaxService>>,
@@ -56,7 +56,7 @@ impl ProfitDeductionSource {
     /// Resolve both rosters for `guild_id`. Blocking SQLite read; call it
     /// from inside a blocking closure. Fails closed when the low-priority
     /// roster cannot be read.
-    pub(crate) fn resolve(&self, guild_id: i64) -> Result<OwnedProfitDeductionPolicy, String> {
+    pub fn resolve(&self, guild_id: i64) -> Result<OwnedProfitDeductionPolicy, String> {
         let vanity_taxable_ids = self
             .vanity
             .as_ref()
@@ -75,7 +75,7 @@ impl ProfitDeductionSource {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-core"))]
 mod tests {
     use std::collections::BTreeSet;
 

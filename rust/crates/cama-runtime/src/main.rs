@@ -1127,7 +1127,7 @@ async fn run_serve() -> ExitCode {
     let duel_challenges_worker = duel_challenges_worker_spec(
         &config.db_path,
         application_config.channels.duel,
-        Arc::clone(&discord_transport),
+        discord_transport.clone(),
         production_ai_service.clone(),
         application_config.values.ai_features_enabled,
     );

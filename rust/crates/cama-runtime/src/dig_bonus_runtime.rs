@@ -17,8 +17,8 @@ use crate::blocking::{blocking, offload};
 use crate::replies::followup_ephemeral;
 use async_trait::async_trait;
 use cama_app::dig_bonus_events::{
-    DigBonus, DigTriviaSession, GuildMember, MessageUpdate, PackageBonusPresentation,
-    PackageDealSession, TRIVIA_CORRECT_GROSS_JC, prepare_package_bonus, prepare_trivia_bonus,
+    DigBonus, DigTriviaSession, MessageUpdate, PackageBonusPresentation, PackageDealSession,
+    TRIVIA_CORRECT_GROSS_JC, prepare_package_bonus, prepare_trivia_bonus,
 };
 use cama_app::dig_loot::{LootEntropy, SeededLootEntropy};
 use cama_app::economy_event_service::EconomyEventConfig;
@@ -90,29 +90,7 @@ impl DigBonusRuntimeConfig {
     }
 }
 
-/// Discord operations required by a bonus view.  Keeping this separate from
-/// `DigDiscordPort` lets the eventual Serenity composition expose only member
-/// snapshots and message edits, while tests can model the exact interaction
-/// receipt/owner boundary without a Discord client.
-#[async_trait]
-pub trait DigBonusDiscordPort: Send + Sync {
-    async fn guild_members(&self, guild_id: i64) -> Result<Vec<GuildMember>, String>;
-
-    /// Send a bonus follow-up. A failure is always treated as ambiguous:
-    /// Discord may have accepted the message, so the durable wheel, deal or
-    /// trivia claim behind it must not be released for a retry.
-    async fn send_bonus(
-        &self,
-        responder: Arc<dyn InteractionResponder>,
-        response: InteractionResponse,
-    ) -> Result<InteractionMessageReceipt, String>;
-
-    async fn edit_bonus_message(
-        &self,
-        receipt: InteractionMessageReceipt,
-        response: InteractionResponse,
-    ) -> Result<(), String>;
-}
+pub use crate::discord_ports::DigBonusDiscordPort;
 
 /// Narrow wheel boundary.  The blanket production adapter below calls the
 /// existing `BettingRegistrationProvider::trigger_bonus_spin` method, so the
@@ -1007,6 +985,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use crate::test_support::initialize_test_database as initialize_or_migrate;
+    use cama_app::dig_bonus_events::GuildMember;
     use cama_app::trivia_questions::{AbilityData, Difficulty, HeroData, ItemData, TriviaQuestion};
     use rusqlite::Connection;
     use tempfile::NamedTempFile;

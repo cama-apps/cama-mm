@@ -117,7 +117,7 @@ impl DeadlockRatingClient {
         ratings
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-test-draft"))]
     pub(crate) fn seed_cache(&self, account: u32, ratings: ImportedRatings) {
         self.cache
             .lock()
@@ -217,7 +217,7 @@ fn valve_rating(body: &Value, account: u32, now: i64) -> Option<ImportedRating> 
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-draft"))]
 mod tests {
     use super::*;
     #[test]

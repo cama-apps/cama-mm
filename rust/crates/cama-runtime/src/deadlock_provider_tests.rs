@@ -3,12 +3,12 @@ use crate::discord_transport::{
     DiscordChannelName, DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessageReceipt,
     DiscordMessageSnapshot,
 };
+use crate::test_support::{FastTestDatabase, fast_database};
 use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tempfile::NamedTempFile;
 
 type Events = Arc<Mutex<Vec<String>>>;
 struct NoMemberPages;
@@ -303,14 +303,13 @@ fn receipt(channel: u64, id: u64) -> DiscordMessageReceipt {
     }
 }
 struct Fixture {
-    file: NamedTempFile,
+    file: FastTestDatabase,
     provider: DeadlockRegistrationProvider,
     transport: Arc<Transport>,
 }
 impl Fixture {
     fn new() -> Self {
-        let file = NamedTempFile::new().unwrap();
-        crate::test_support::initialize_test_database(file.path()).unwrap();
+        let file = fast_database();
         let app = ApplicationConfig::from_lookup(|key| match key {
             "DISCORD_BOT_TOKEN" => Some("test-token".into()),
             "ADMIN_USER_IDS" => Some("99".into()),

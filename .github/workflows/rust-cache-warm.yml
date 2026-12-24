@@ -6,11 +6,14 @@ on:
     paths:
       - .cargo/config.toml
       - rust-toolchain.toml
-      - rust/Cargo.lock
-      - rust/Cargo.toml
-      - rust/crates/**/Cargo.toml
+      - rust/**
+      - assets/**
+      - .github/scripts/cache-source-mtimes
       - .github/workflows/ci.yml
       - .github/workflows/rust-cache-warm.yml
+  schedule:
+    # Touch caches every 3 days so GitHub's 7-day cache TTL never evicts them.
+    - cron: "0 6 */3 * *"
   workflow_dispatch:
 
 concurrency:
@@ -27,7 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
+
+      - name: Fetch previous main commit for exemption diff
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE_SHA"
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -35,6 +46,8 @@ jobs:
           toolchain: 1.94.0
 
       - name: Install checksum-verified cargo-vet
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: .github/scripts/install-cargo-vet
 
       - name: Forbid new unaudited exemptions
@@ -58,6 +71,7 @@ jobs:
     env:
       CARGO_TARGET_DIR: rust/target
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       RUSTC_BOOTSTRAP: "1"
       RUSTFLAGS: "-Zthreads=4"
     steps:
@@ -68,18 +82,70 @@ jobs:
         with:
           toolchain: 1.94.0
 
-      - name: Restore and update Rust test dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Restore and save Rust test cache
+        id: rust-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          workspaces: "./rust -> target"
-          shared-key: rust-ci-tests
-          cache-workspace-crates: false
-          cache-on-failure: false
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          restore-keys: |
+            rust-ci-tests-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+
+      - name: Restore unchanged source timestamps
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: .github/scripts/cache-source-mtimes restore rust/target
 
       - name: Compile the complete Rust test surface
-        run: >-
-          cargo test --locked --manifest-path rust/Cargo.toml
-          --workspace --all-targets --all-features --no-run
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Mirror every CI shard's exact package/feature selection so Cargo
+          # produces identical feature-unification hashes with zero rebuilds.
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-domain -p cama-steam --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-db -p cama-db-dig -p cama-db-economy \
+            -p cama-db-gameplay -p cama-db-platform \
+            --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-db-core -p cama-db-match --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-app-dig -p cama-app-gameplay \
+            -p cama-app-match -p cama-app-platform \
+            --all-targets --all-features --no-run
+          CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-app --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-core -p cama-runtime-shared \
+            -p cama-runtime-commands -p cama-runtime-engine \
+            --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-dig --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-social --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-economy --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-spectator --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-lobby --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-match --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p cama-runtime-steam -p cama-runtime \
+            --all-targets --all-features --no-run
+          cargo test --locked --manifest-path rust/Cargo.toml \
+            -p steam-vent -p steam-vent-crypto -p steamid-ng \
+            -p protobuf -p tungstenite@0.29.0 -p const-oid@0.9.6 \
+            -p libbz2-rs-sys -p zstd-safe --lib --no-run
+
+      - name: Record source manifest for cached test artifacts
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: .github/scripts/cache-source-mtimes record rust/target
 
   lint-cache:
     name: Warm Rust lint cache
@@ -87,6 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_DIR: rust/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
       RUSTC_BOOTSTRAP: "1"
       RUSTFLAGS: "-Zthreads=4"
     steps:
@@ -98,15 +165,29 @@ jobs:
           toolchain: 1.94.0
           components: clippy
 
-      - name: Restore and update Rust lint dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Restore and save Rust lint cache
+        id: rust-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          workspaces: "./rust -> target"
-          shared-key: rust-ci-lint
-          cache-workspace-crates: false
-          cache-on-failure: false
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/target
+          key: rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          restore-keys: |
+            rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+
+      - name: Restore unchanged source timestamps
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: .github/scripts/cache-source-mtimes restore rust/target
 
       - name: Compile the complete Rust lint surface
+        if: steps.rust-cache.outputs.cache-hit != 'true'
         run: >-
           cargo clippy --locked --manifest-path rust/Cargo.toml
           --workspace --all-targets --all-features -- -D warnings
+
+      - name: Record source manifest for cached lint artifacts
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: .github/scripts/cache-source-mtimes record rust/target

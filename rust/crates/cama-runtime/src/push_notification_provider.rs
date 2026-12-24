@@ -93,8 +93,9 @@ impl PushNotificationRegistrationProvider {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_test_publisher(
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn with_test_publisher(
         database_path: impl AsRef<Path>,
         discord: Arc<dyn DiscordTransport>,
         publisher: Arc<dyn PushPublisher>,
@@ -193,7 +194,7 @@ struct PushNotificationHandler {
 }
 
 #[async_trait]
-pub(crate) trait PushPublisher: Send + Sync {
+pub trait PushPublisher: Send + Sync {
     /// `click` is the URL the notification opens when tapped, if any.
     async fn publish(
         &self,

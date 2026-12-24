@@ -31,10 +31,9 @@ use cama_domain::clock::{SharedClock, SystemClock};
 use cama_domain::guild_config::GuildConfigStore;
 use tracing::{debug, error, warn};
 
-use crate::discord_transport::{DiscordMessage, GuildPlayerNameDirectory};
-use crate::first_game_pool_worker::FirstGamePoolGuildSource;
+use crate::discord_transport::DiscordMessage;
 use crate::registration::InteractionResponse;
-use crate::{BackgroundWorker, BackgroundWorkerSpec, SerenityDiscordTransport, WorkerContext};
+use crate::{BackgroundWorker, BackgroundWorkerSpec, WorkerContext};
 
 pub const DUEL_CHALLENGES_WORKER_NAME: &str = "duel_challenges";
 pub const DUEL_CHALLENGES_WAKE_INTERVAL: Duration = Duration::from_secs(60);
@@ -167,53 +166,9 @@ impl DuelFlavorRuntimePort for ProductionDuelFlavorRuntime {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DuelChannelKind {
-    Text,
-    Thread,
-    Other,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DuelChannelSnapshot {
-    pub id: i64,
-    pub guild_id: Option<i64>,
-    pub name: String,
-    pub kind: DuelChannelKind,
-    pub can_send: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DuelGuildSnapshot {
-    pub id: i64,
-    pub text_channels: Vec<DuelChannelSnapshot>,
-}
-
-/// Narrow async Discord boundary used by the background worker.
-///
-/// Keeping discovery here lets tests model cache misses and HTTP fetches while
-/// the production implementation continues to use the context already held by
-/// [`SerenityDiscordTransport`].
-#[async_trait]
-pub(crate) trait DuelDiscordPort: FirstGamePoolGuildSource + Send + Sync {
-    async fn guild_snapshot(&self, guild_id: i64) -> Result<Option<DuelGuildSnapshot>, String>;
-
-    async fn cached_channel(&self, channel_id: i64) -> Result<Option<DuelChannelSnapshot>, String>;
-
-    async fn fetch_channel(&self, channel_id: i64) -> Result<Option<DuelChannelSnapshot>, String>;
-
-    async fn send_message(&self, channel_id: i64, message: DiscordMessage) -> Result<(), String>;
-
-    async fn edit_message(
-        &self,
-        channel_id: i64,
-        message_id: i64,
-        message: DiscordMessage,
-    ) -> Result<(), String>;
-
-    /// Readable duelist names for lifecycle embeds; never IDs or mentions.
-    async fn player_names(&self, guild_id: i64, discord_ids: &[i64]) -> GuildPlayerNameDirectory;
-}
+pub use crate::discord_ports::{
+    DuelChannelKind, DuelChannelSnapshot, DuelDiscordPort, DuelGuildSnapshot,
+};
 
 /// Supervised 60-second adapter for Python-compatible duel lifecycle work.
 pub struct DuelChallengesWorker {
@@ -230,7 +185,7 @@ impl DuelChallengesWorker {
     pub fn new(
         database_path: impl AsRef<Path>,
         configured_channel_id: Option<i64>,
-        discord: Arc<SerenityDiscordTransport>,
+        discord: Arc<dyn DuelDiscordPort>,
         ai_service: Option<Arc<AIService>>,
         ai_features_default: bool,
     ) -> Self {
@@ -683,7 +638,7 @@ enum DeliveryOutcome {
 pub fn duel_challenges_worker_spec(
     database_path: impl AsRef<Path>,
     configured_channel_id: Option<i64>,
-    discord: Arc<SerenityDiscordTransport>,
+    discord: Arc<dyn DuelDiscordPort>,
     ai_service: Option<Arc<AIService>>,
     ai_features_default: bool,
 ) -> BackgroundWorkerSpec {

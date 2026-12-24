@@ -83,20 +83,7 @@ const COMMAND_COOLDOWN: Duration = Duration::from_secs(60);
 const PROFILE_CONCURRENCY: usize = 5;
 const MAX_CACHED_MEDIA_BYTES: usize = 12 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WrappedDiscordProfile {
-    pub display_name: String,
-}
-
-/// Narrow live Discord seam used for Wrapped's bounded name prefetch.
-#[async_trait]
-pub trait WrappedDiscordPort: Send + Sync {
-    async fn wrapped_profile(
-        &self,
-        guild_id: u64,
-        user_id: u64,
-    ) -> Result<Option<WrappedDiscordProfile>, String>;
-}
+pub use crate::discord_ports::{WrappedDiscordPort, WrappedDiscordProfile};
 
 #[derive(Clone)]
 pub struct WrappedRegistrationProvider {

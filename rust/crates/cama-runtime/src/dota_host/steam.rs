@@ -375,7 +375,7 @@ fn statistics_have_roster(payload: &serde_json::Value, roster: &[HostedMatchPlay
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 mod tests {
     use super::*;
 

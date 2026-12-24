@@ -75,47 +75,7 @@ const FIELD_CAP: usize = 25;
 /// 2000-character message limit and every embed's 4096-character description.
 const MAX_QUESTION_CHARS: usize = 300;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PredictionMarketSurface {
-    pub channel_message_id: i64,
-    pub thread_id: i64,
-    pub embed_message_id: i64,
-}
-
-#[async_trait]
-pub trait PredictionCommandDiscordPort: Send + Sync {
-    /// True when the channel itself or a thread's parent contains `gamba`.
-    async fn prediction_channel_is_gamba(
-        &self,
-        guild_id: i64,
-        channel_id: i64,
-    ) -> Result<bool, String>;
-
-    /// Resolve cached/HTTP Discord mentions into non-notifying display names.
-    async fn prediction_display_text(&self, guild_id: i64, text: &str) -> Result<String, String>;
-
-    /// Ordered announcement -> one-week public thread -> market message -> pin.
-    async fn create_prediction_market_surface(
-        &self,
-        channel_id: i64,
-        announcement: DiscordMessage,
-        thread_name: &str,
-        market_message: DiscordMessage,
-    ) -> Result<PredictionMarketSurface, String>;
-
-    /// Fetch-before-unarchive and replace the full message, including buttons.
-    async fn edit_prediction_command_message(
-        &self,
-        thread_id: i64,
-        message_id: i64,
-        message: DiscordMessage,
-    ) -> Result<(), String>;
-
-    async fn reopen_prediction_thread(&self, thread_id: i64) -> Result<(), String>;
-
-    /// Lock+archive, with Python's forbidden fallback to archive-only.
-    async fn archive_prediction_thread(&self, thread_id: i64) -> Result<(), String>;
-}
+pub use crate::discord_ports::{PredictionCommandDiscordPort, PredictionMarketSurface};
 
 #[derive(Clone, Debug)]
 pub struct PredictionCommandConfig {

@@ -259,7 +259,7 @@ pub struct DotaLiveFeed {
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
-pub(crate) enum LiveIngestError {
+pub enum LiveIngestError {
     #[error("GSI authentication failed")]
     Unauthorized,
     #[error("GSI payload is invalid")]
@@ -520,11 +520,7 @@ impl DotaLiveFeed {
 
     /// Authenticate, validate, and store one decoded GSI document. The HTTP
     /// handler decodes the body and maps the error to a status code.
-    pub(crate) fn ingest_gsi(
-        &self,
-        payload: Value,
-        observed_at: i64,
-    ) -> Result<(), LiveIngestError> {
+    pub fn ingest_gsi(&self, payload: Value, observed_at: i64) -> Result<(), LiveIngestError> {
         let snapshot = self.ingest_gsi_inner(payload, observed_at)?;
         self.store_snapshot((snapshot.guild_id, snapshot.pending_match_id), snapshot);
         Ok(())
@@ -1991,6 +1987,6 @@ fn trim_match_cache(matches: &mut BTreeMap<MatchKey, MatchRegistration>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-dota"))]
 #[path = "dota_live/tests.rs"]
 mod tests;

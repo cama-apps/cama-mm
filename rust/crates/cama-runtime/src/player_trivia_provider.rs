@@ -39,8 +39,8 @@ use crate::profit_deductions::ProfitDeductionSource;
 use crate::registration::{
     CommandSpec, ComponentRoute, InteractionActionRow, InteractionButton, InteractionEmbed,
     InteractionHandler, InteractionHandlerError, InteractionMessageReceipt, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionResponseError, RegistrationError,
-    RegistrationProvider, RegistryBuilder,
+    InteractionResponder, InteractionResponse, RegistrationError, RegistrationProvider,
+    RegistryBuilder,
 };
 
 const COMPONENT_PREFIX: &str = "player_trivia:";
@@ -49,35 +49,7 @@ const WRONG_CHANNEL_MESSAGE: &str = "The ancient spirits reject your offering...
 const COMMAND_RATE_LIMIT: Duration = Duration::from_secs(5);
 const OPTION_LABELS: [&str; 4] = ["A", "B", "C", "D"];
 
-#[async_trait]
-pub trait PlayerTriviaDiscordPort: Send + Sync {
-    /// True when the channel itself, or its thread parent, contains `gamba`.
-    async fn player_trivia_channel_is_gamba(
-        &self,
-        guild_id: i64,
-        channel_id: i64,
-    ) -> Result<bool, String>;
-
-    /// The current cached non-bot membership, or `None` when unavailable.
-    fn player_trivia_non_bot_member_ids(
-        &self,
-        guild_id: i64,
-    ) -> Result<Option<BTreeSet<i64>>, String>;
-
-    /// Equivalent to discord.py's guild-aware `display_avatar.url`.
-    async fn player_trivia_user_avatar_url(
-        &self,
-        user_id: i64,
-        guild_id: i64,
-    ) -> Result<Option<String>, String>;
-
-    /// Edit a follow-up/channel-fallback receipt after its answer timer fires.
-    async fn edit_player_trivia_message(
-        &self,
-        receipt: InteractionMessageReceipt,
-        response: InteractionResponse,
-    ) -> Result<(), InteractionResponseError>;
-}
+pub use crate::discord_ports::PlayerTriviaDiscordPort;
 
 #[derive(Clone)]
 pub struct PlayerTriviaRegistrationProvider {

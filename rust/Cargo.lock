@@ -497,7 +497,14 @@ dependencies = [
  "cama-db",
  "cama-domain",
  "cama-runtime-commands",
+ "cama-runtime-dig",
+ "cama-runtime-economy",
  "cama-runtime-engine",
+ "cama-runtime-lobby",
+ "cama-runtime-match",
+ "cama-runtime-social",
+ "cama-runtime-spectator",
+ "cama-runtime-steam",
  "chrono",
  "fastrand",
  "gif",
@@ -548,7 +555,171 @@ dependencies = [
 ]
 
 [[package]]
+name = "cama-runtime-dig"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-shared",
+ "fastrand",
+ "gif",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-economy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-shared",
+ "chrono",
+ "fastrand",
+ "gif",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cama-runtime-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-shared",
+ "cama-runtime-spectator",
+ "chrono",
+ "gif",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serenity",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-lobby"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-shared",
+ "cama-runtime-spectator",
+ "chrono",
+ "fastrand",
+ "gif",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-match"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-lobby",
+ "cama-runtime-shared",
+ "chrono",
+ "fastrand",
+ "gif",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-shared"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "fastrand",
+ "fs2",
+ "getrandom 0.4.3",
+ "gif",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-social"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-shared",
+ "chrono",
+ "fastrand",
+ "getrandom 0.4.3",
+ "gif",
+ "rusqlite",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-spectator"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -558,18 +729,42 @@ dependencies = [
  "cama-db",
  "cama-domain",
  "cama-runtime-core",
- "cama-steam",
+ "cama-runtime-shared",
  "chrono",
  "fastrand",
  "fontdue",
- "fs2",
- "getrandom 0.4.3",
  "gif",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "serenity",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cama-runtime-steam"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cama-app",
+ "cama-app-dig",
+ "cama-db",
+ "cama-domain",
+ "cama-runtime-core",
+ "cama-runtime-lobby",
+ "cama-runtime-shared",
+ "cama-runtime-spectator",
+ "cama-steam",
+ "chrono",
+ "fs2",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.20",

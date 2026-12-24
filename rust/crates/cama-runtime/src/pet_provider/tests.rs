@@ -1,22 +1,21 @@
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 use cama_app::pet::{PetService, SeededPetRandom};
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use cama_db::pet_repository::PetRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::pet::{ADULT_AGE_SECONDS, EGG_HATCH_SECONDS, UNHATCHED_SPECIES};
-use tempfile::NamedTempFile;
 
 use super::*;
+use crate::discord_transport::DisconnectedDiscordTransport;
 use crate::discord_transport::{
     DiscordEmoji, DiscordGuildMemberSnapshot, DiscordMessage, DiscordMessageReceipt,
     DiscordMessageSnapshot, DiscordTransport,
 };
 use crate::registration::{InteractionMessageDelivery, InteractionResponseError};
 use crate::reminder_provider::ReminderRegistrationProvider;
-use crate::serenity_transport::SerenityDiscordTransport;
 
 const OWNER: u64 = 77_001;
 const RECIPIENT: u64 = 77_004;
@@ -324,8 +323,7 @@ fn the_eating_warning_hints_at_the_cost_without_the_numbers() {
 
 #[tokio::test]
 async fn brawl_channel_gate_accepts_channel_and_parent_thread_only() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("canonical schema");
+    let database = fast_database();
     let discord = Arc::new(ParentTransport::new(Some(CHANNEL)));
     let reminders = ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new(
@@ -389,8 +387,7 @@ impl InteractionResponder for ParentLookupOrderResponder {
 
 #[tokio::test]
 async fn brawl_defers_before_the_thread_parent_lookup() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("canonical schema");
+    let database = fast_database();
     let discord = Arc::new(ParentTransport::new(Some(88_888)));
     let reminders = ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new(
@@ -1026,9 +1023,8 @@ async fn move_click_waits_for_the_in_flight_board_edit_before_picking() {
     assert_eq!(click.call_log(), vec!["update", "followup"]);
 }
 
-fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("canonical schema");
+fn fixture(adult: bool) -> (FastTestDatabase, PetRegistrationProvider, i64) {
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(
@@ -1083,7 +1079,7 @@ fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
         )
         .expect("refresh fixture hunger");
 
-    let discord = Arc::new(SerenityDiscordTransport::default());
+    let discord = Arc::new(DisconnectedDiscordTransport);
     let reminder_provider =
         ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new_without_ai(
@@ -1095,9 +1091,8 @@ fn fixture(adult: bool) -> (NamedTempFile, PetRegistrationProvider, i64) {
     (database, provider, adopted.pet_id)
 }
 
-fn empty_fixture() -> (NamedTempFile, PetRegistrationProvider) {
-    let database = NamedTempFile::new().expect("temporary empty database");
-    initialize_or_migrate(database.path()).expect("canonical schema");
+fn empty_fixture() -> (FastTestDatabase, PetRegistrationProvider) {
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(
@@ -1113,7 +1108,7 @@ fn empty_fixture() -> (NamedTempFile, PetRegistrationProvider) {
             10_000,
         )
         .expect("fund empty fixture owner");
-    let discord = Arc::new(SerenityDiscordTransport::default());
+    let discord = Arc::new(DisconnectedDiscordTransport);
     let reminder_provider =
         ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new_without_ai(
@@ -1125,9 +1120,8 @@ fn empty_fixture() -> (NamedTempFile, PetRegistrationProvider) {
     (database, provider)
 }
 
-fn brawl_fixture() -> (NamedTempFile, PetRegistrationProvider, i64, i64) {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("canonical schema");
+fn brawl_fixture() -> (FastTestDatabase, PetRegistrationProvider, i64, i64) {
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     for (user_id, name) in [
         (OWNER, "Provider Test Challenger"),
@@ -1188,7 +1182,7 @@ fn brawl_fixture() -> (NamedTempFile, PetRegistrationProvider, i64, i64) {
                 .expect("refresh brawl fixture hunger");
         pet_ids.push(adopted.pet_id);
     }
-    let discord = Arc::new(SerenityDiscordTransport::default());
+    let discord = Arc::new(DisconnectedDiscordTransport);
     let reminder_provider =
         ReminderRegistrationProvider::new(database.path(), &config(), discord.clone());
     let provider = PetRegistrationProvider::new_without_ai(

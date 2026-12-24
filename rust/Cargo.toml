@@ -16,7 +16,15 @@ members = [
     "crates/cama-runtime",
     "crates/cama-runtime-commands",
     "crates/cama-runtime-core",
+    "crates/cama-runtime-dig",
+    "crates/cama-runtime-economy",
     "crates/cama-runtime-engine",
+    "crates/cama-runtime-lobby",
+    "crates/cama-runtime-match",
+    "crates/cama-runtime-shared",
+    "crates/cama-runtime-social",
+    "crates/cama-runtime-spectator",
+    "crates/cama-runtime-steam",
     "crates/cama-steam",
 ]
 resolver = "3"
@@ -96,3 +104,83 @@ incremental = false
 [profile.test]
 debug = false
 incremental = false
+
+# Optimize heavy image, compression, font, SQLite, and hash dependencies during
+# tests so media rendering and database suites run near release speed without
+# adding optimization cost to unrelated workspace crates.
+[profile.test.package.color_quant]
+opt-level = 2
+
+[profile.test.package.crc32fast]
+opt-level = 2
+
+[profile.test.package.flate2]
+opt-level = 2
+
+[profile.test.package.fontdue]
+opt-level = 2
+
+[profile.test.package.gif]
+opt-level = 2
+
+[profile.test.package.libm]
+opt-level = 2
+
+[profile.test.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.test.package.miniz_oxide]
+opt-level = 2
+
+[profile.test.package.rusqlite]
+opt-level = 2
+
+[profile.test.package.sha2]
+opt-level = 2
+
+[profile.test.package.weezl]
+opt-level = 2
+
+# `cama-app` owns the Wrapped/Dig/chart pixel renderers used by runtime tests.
+[profile.test.package.cama-app]
+opt-level = 1
+
+[profile.release]
+# Disable ThinLocal LTO across CGUs (saves ~35% of release LLVM time and peak
+# memory) and keep 4-core CI runners saturated during rebuilds while preserving
+# opt-level 3 for domain math, rendering, database, and third-party crates.
+lto = false
+codegen-units = 64
+
+[profile.release.package.cama-runtime]
+opt-level = 2
+
+[profile.release.package.cama-runtime-commands]
+opt-level = 2
+
+[profile.release.package.cama-runtime-dig]
+opt-level = 2
+
+[profile.release.package.cama-runtime-economy]
+opt-level = 2
+
+[profile.release.package.cama-runtime-engine]
+opt-level = 2
+
+[profile.release.package.cama-runtime-lobby]
+opt-level = 2
+
+[profile.release.package.cama-runtime-match]
+opt-level = 2
+
+[profile.release.package.cama-runtime-shared]
+opt-level = 2
+
+[profile.release.package.cama-runtime-social]
+opt-level = 2
+
+[profile.release.package.cama-runtime-spectator]
+opt-level = 2
+
+[profile.release.package.cama-runtime-steam]
+opt-level = 2

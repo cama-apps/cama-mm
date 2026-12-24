@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Preserve Cargo mtime freshness across fresh CI checkouts without relying on
+# unstable checksum-freshness (which hits an empty-hash include_bytes! bug in
+# rustc 1.94.0).
+#
+# Usage:
+#   .github/scripts/cache-source-mtimes record  <target-dir>
+#   .github/scripts/cache-source-mtimes restore <target-dir>
+set -euo pipefail
+
+readonly mode="${1:?usage: cache-source-mtimes <record|restore> <target-dir>}"
+readonly target_dir="${2:?usage: cache-source-mtimes <record|restore> <target-dir>}"
+readonly manifest_path="${target_dir}/.cama-cache-tree-blobs"
+
+case "$mode" in
+  record)
+    mkdir -p "$target_dir"
+    tmp_manifest="${manifest_path}.tmp.$$"
+    {
+      printf 'built_at=%s\0' "$(date +%s)"
+      git ls-files -z -s
+    } > "$tmp_manifest"
+    mv "$tmp_manifest" "$manifest_path"
+    ;;
+  restore)
+    if [[ ! -f "$manifest_path" ]]; then
+      echo "No cached source manifest in ${target_dir}; leaving checkout mtimes intact."
+      exit 0
+    fi
+    git ls-files -z -s | perl -e '
+      use strict;
+      use warnings;
+
+      my ($manifest_path) = @ARGV;
+      my $unchanged_mtime = 1_577_836_800; # 2020-01-01T00:00:00Z
+
+      open my $mf, "<", $manifest_path or die "open($manifest_path): $!\n";
+      local $/ = "\0";
+      my $header = <$mf>;
+      defined $header && $header =~ /^built_at=(\d+)\0$/
+        or die "invalid cache manifest header in $manifest_path\n";
+      my $built_at = $1;
+
+      my %cached;
+      while (my $entry = <$mf>) {
+        chomp $entry;
+        if ($entry =~ /^100\d+\s+([0-9a-f]{40})\s+\d+\t(.+)$/s) {
+          $cached{$2} = $1;
+        }
+      }
+      close $mf;
+
+      my $now = time();
+      my $changed_mtime = $now > ($built_at + 2) ? $now : ($built_at + 2);
+      my ($unchanged_count, $changed_count) = (0, 0);
+
+      while (my $entry = <STDIN>) {
+        chomp $entry;
+        if ($entry =~ /^100\d+\s+([0-9a-f]{40})\s+\d+\t(.+)$/s) {
+          my ($sha, $path) = ($1, $2);
+          next if -l $path || !-f $path;
+          if (exists $cached{$path} && $cached{$path} eq $sha) {
+            utime($unchanged_mtime, $unchanged_mtime, $path)
+              or die "utime($path): $!\n";
+            $unchanged_count++;
+          } else {
+            utime($changed_mtime, $changed_mtime, $path)
+              or die "utime($path): $!\n";
+            $changed_count++;
+          }
+        }
+      }
+
+      printf "Restored source mtimes: %d unchanged (cacheable), %d changed/new (dirty)\n",
+        $unchanged_count, $changed_count;
+    ' "$manifest_path"
+    ;;
+  *)
+    echo "unknown mode: $mode (expected record or restore)" >&2
+    exit 64
+    ;;
+esac

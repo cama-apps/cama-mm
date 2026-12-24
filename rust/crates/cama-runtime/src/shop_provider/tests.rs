@@ -1,15 +1,13 @@
 use super::*;
+use crate::discord_transport::GuildPlayerNameDirectory;
+use crate::neon::test_desk::quiet_neon;
+use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
+use crate::test_support::{FastTestDatabase, fast_database};
 use cama_app::ai_services::{
     FlavorAiPort, FlavorPromptInput, PlayerContextPort, build_flavor_prompt,
 };
 use cama_app::shop_commands::MANA_ITEMS;
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
-
-use crate::discord_transport::GuildPlayerNameDirectory;
-use crate::neon::test_desk::quiet_neon;
-use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
-use crate::test_support::initialize_test_database as initialize_or_migrate;
 
 const GUILD: u64 = 9_001;
 const BUYER: u64 = 101;
@@ -18,19 +16,18 @@ const PAYLOAD_ONLY: u64 = 303;
 const UNNAMED: u64 = 404;
 
 struct Fixture {
-    _directory: TempDir,
+    _database: FastTestDatabase,
     path: std::path::PathBuf,
     provider: ShopRegistrationProvider,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary Shop provider directory");
-        let path = directory.path().join("cama.db");
-        initialize_or_migrate(&path).expect("migrate Shop provider database");
+        let database = fast_database();
+        let path = database.path().to_path_buf();
         let provider = shop_provider(&path);
         Self {
-            _directory: directory,
+            _database: database,
             path,
             provider,
         }

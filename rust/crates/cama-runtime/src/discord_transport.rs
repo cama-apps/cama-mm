@@ -974,6 +974,116 @@ pub trait DiscordTransport: Send + Sync {
     }
 }
 
+/// Test-only disconnected `DiscordTransport` matching an unattached
+/// `SerenityDiscordTransport::default()` without pulling Serenity into
+/// provider crate test builds.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct DisconnectedDiscordTransport;
+
+#[cfg(any(test, feature = "test-support"))]
+#[async_trait]
+impl DiscordTransport for DisconnectedDiscordTransport {
+    async fn fetch_message(
+        &self,
+        _channel_id: u64,
+        _message_id: u64,
+    ) -> Result<Option<DiscordMessageSnapshot>, String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn send_message(
+        &self,
+        _channel_id: u64,
+        _message: DiscordMessage,
+    ) -> Result<DiscordMessageReceipt, String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn edit_message(
+        &self,
+        _channel_id: u64,
+        _message_id: u64,
+        _message: DiscordMessage,
+    ) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn delete_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn create_public_thread(
+        &self,
+        _channel_id: u64,
+        _message_id: u64,
+        _name: &str,
+    ) -> Result<u64, String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn pin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn archive_thread(
+        &self,
+        _thread_id: u64,
+        _name: &str,
+        _locked: bool,
+    ) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn add_reaction(
+        &self,
+        _channel_id: u64,
+        _message_id: u64,
+        _emoji: &DiscordEmoji,
+    ) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn remove_reaction(
+        &self,
+        _channel_id: u64,
+        _message_id: u64,
+        _emoji: &DiscordEmoji,
+        _user_id: u64,
+    ) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn clear_reaction(
+        &self,
+        _channel_id: u64,
+        _message_id: u64,
+        _emoji: &DiscordEmoji,
+    ) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn unpin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn send_direct_message(
+        &self,
+        _user_id: u64,
+        _message: DiscordMessage,
+    ) -> Result<(), String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+
+    async fn guild_member(
+        &self,
+        _guild_id: u64,
+        _user_id: u64,
+    ) -> Result<Option<DiscordGuildMemberSnapshot>, String> {
+        Err("Discord gateway context is not ready".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod player_render_name_tests {
     use std::collections::BTreeMap;

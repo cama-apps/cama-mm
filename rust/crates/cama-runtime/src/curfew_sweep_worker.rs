@@ -267,6 +267,6 @@ impl BackgroundWorker for CurfewSweepWorker {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-test-core"))]
 #[path = "curfew_sweep_worker/tests.rs"]
 mod tests;

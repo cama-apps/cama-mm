@@ -2342,7 +2342,7 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
         database.path(),
         DEFAULT_VANITY_TAX_RATE,
     ));
-    let discord = Arc::new(crate::serenity_transport::SerenityDiscordTransport::default());
+    let discord = Arc::new(crate::discord_transport::DisconnectedDiscordTransport);
     let mafia_port = Arc::new(CompositionMafiaPort::default());
     let provider = MafiaRegistrationProvider::new_with_mafia_port(
         database.path(),
@@ -2359,7 +2359,7 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
         database.path(),
         &composition_config(),
         Arc::clone(&provider.handler.vanity_tax),
-        Arc::new(crate::serenity_transport::SerenityDiscordTransport::default()),
+        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
     );
     let mut default_builder = RegistryBuilder::default();
     default_builder

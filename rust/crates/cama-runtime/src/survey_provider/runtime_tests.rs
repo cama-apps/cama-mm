@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
 use super::*;
+use crate::discord_transport::DiscordMessageReceipt;
 use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 use crate::registration::{InteractionResponseError, Registry};
 
