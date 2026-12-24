@@ -264,16 +264,18 @@ impl DotaInfoSource for DotabaseSqliteSource {
             .map_err(dota_source_error)?;
         let hero_id = match exact {
             Some(hero_id) => Some(hero_id),
-            None => connection
+            None if !name.is_empty() && !name.contains('|') => connection
                 .query_row(
                     "SELECT id FROM heroes
-                     WHERE aliases IS NOT NULL AND instr(lower(aliases),lower(?1))>0
+                     WHERE aliases IS NOT NULL
+                       AND instr('|' || lower(aliases) || '|', '|' || lower(?1) || '|') > 0
                      ORDER BY id LIMIT 1",
                     [name],
                     |row| row.get::<_, i64>(0),
                 )
                 .optional()
                 .map_err(dota_source_error)?,
+            None => None,
         };
         hero_id
             .map(|hero_id| load_dota_hero(&connection, hero_id))

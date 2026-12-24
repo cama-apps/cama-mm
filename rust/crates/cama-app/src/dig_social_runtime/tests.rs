@@ -467,7 +467,9 @@ fn sabotage_fixture(target_depth: i64) -> FastTestDatabase {
     Connection::open(database.path())
         .unwrap()
         .execute(
-            "UPDATE tunnels SET depth=40,max_depth=40,pickaxe_tier=2
+            "UPDATE tunnels
+             SET depth=40,max_depth=40,pickaxe_tier=2,
+                 boss_progress='{\"25\":{\"status\":\"defeated\"}}'
              WHERE discord_id=?1 AND guild_id=?2",
             params![HELPER, GUILD],
         )
@@ -644,10 +646,10 @@ fn sabotage_trap_backfire_charges_double_credits_tip_and_clears_trap() {
     .unwrap();
     assert!(result.trap_triggered);
     assert_eq!(result.cost, 12);
-    assert_eq!(result.victim_tip, 16);
+    assert_eq!(result.victim_tip, 6);
     assert_eq!(result.trap_detail.unwrap().blocks_lost, 4);
     assert_eq!(balance(&database, HELPER), 88);
-    assert_eq!(balance(&database, TARGET), 222);
+    assert_eq!(balance(&database, TARGET), 212);
     let connection = Connection::open(database.path()).unwrap();
     assert_eq!(
         connection
@@ -698,10 +700,11 @@ fn aegis_block_is_durable_funded_and_duplicate_does_not_retip_or_reconsume() {
     assert_eq!(balance(&database, HELPER), 80);
     assert_eq!(balance(&database, TARGET), 216);
 
-    let duplicate = sabotage_with(&service, [], [], []).unwrap();
-    assert_eq!(duplicate.damage, 0);
-    assert_eq!(duplicate.victim_tip, 0);
-    assert_eq!(balance(&database, HELPER), 60);
+    assert!(matches!(
+        sabotage_with(&service, [], [], []),
+        Err(DigSocialRuntimeError::SabotageCooldown)
+    ));
+    assert_eq!(balance(&database, HELPER), 80);
     assert_eq!(balance(&database, TARGET), 216);
     let connection = Connection::open(database.path()).unwrap();
     assert_eq!(
@@ -1061,17 +1064,17 @@ fn sabotage_trap_credit_withholds_the_targets_vanity_share() {
     )
     .unwrap();
     assert!(result.trap_triggered);
-    assert_eq!(result.victim_tip, 16);
+    assert_eq!(result.victim_tip, 6);
     assert_eq!(
         result.target_deductions,
         ProfitDeductions {
-            profit: 22,
-            vanity_tax: 2,
+            profit: 12,
+            vanity_tax: 1,
             ..ProfitDeductions::default()
         }
     );
     assert_eq!(balance(&database, HELPER), 88);
-    assert_eq!(balance(&database, TARGET), 220);
+    assert_eq!(balance(&database, TARGET), 211);
 }
 
 #[test]
@@ -1100,4 +1103,55 @@ fn dig_reads_mana_on_the_same_day_the_mana_service_assigned_it() {
             .expect("active mana");
         assert_eq!(effects.land, Some(Land::Forest), "{instant}");
     }
+}
+
+#[test]
+fn sabotage_attacker_block_reward_clamps_at_boss_boundary_and_prestige_cap() {
+    let boss_db = sabotage_fixture(150);
+    Connection::open(boss_db.path())
+        .unwrap()
+        .execute(
+            "UPDATE tunnels SET depth=48,max_depth=48
+             WHERE discord_id=?1 AND guild_id=?2",
+            params![HELPER, GUILD],
+        )
+        .unwrap();
+    let boss_result = sabotage_with(
+        &DigSocialRuntimeService::sqlite(boss_db.path()),
+        [3],
+        [0.49, 0.99],
+        [0, 0],
+    )
+    .unwrap();
+    assert_eq!(boss_result.attacker_block_reward, 1);
+
+    let cap_db = sabotage_fixture(150);
+    let all_defeated = serde_json::json!({
+        "25": {"status": "defeated"},
+        "50": {"status": "defeated"},
+        "75": {"status": "defeated"},
+        "100": {"status": "defeated"},
+        "150": {"status": "defeated"},
+        "200": {"status": "defeated"},
+        "275": {"status": "defeated"},
+        "300": {"status": "defeated"},
+        "350": {"status": "defeated"}
+    })
+    .to_string();
+    Connection::open(cap_db.path())
+        .unwrap()
+        .execute(
+            "UPDATE tunnels SET depth=498,max_depth=498,boss_progress=?3
+             WHERE discord_id=?1 AND guild_id=?2",
+            params![HELPER, GUILD, all_defeated],
+        )
+        .unwrap();
+    let cap_result = sabotage_with(
+        &DigSocialRuntimeService::sqlite(cap_db.path()),
+        [3],
+        [0.49, 0.99],
+        [0, 0],
+    )
+    .unwrap();
+    assert_eq!(cap_result.attacker_block_reward, 2);
 }

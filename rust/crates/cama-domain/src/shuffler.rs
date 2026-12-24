@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::player::{OPENSKILL_DISPLAY_SCALE, Player};
 use crate::team::{
-    ROLES, Team, TeamError, calculate_off_role_value, compute_optimal_role_assignments,
+    ROLES, Team, TeamError, calculate_off_role_value, calculate_signed_off_role_value,
+    compute_optimal_role_assignments,
 };
 use crate::team_balancing::{
     ADJUSTED_VALUE_DIFF_WEIGHT, ROLE_MATCHUP_DELTA_WEIGHT, role_matchup_delta_from_values,
@@ -702,11 +703,19 @@ impl BalancedShuffler {
                 base_value
             } else {
                 off_role_count += 1;
-                calculate_off_role_value(
-                    base_value,
-                    self.off_role_multiplier,
-                    self.off_role_flat_value_penalty,
-                )
+                if self.use_jopacoin {
+                    calculate_signed_off_role_value(
+                        base_value,
+                        self.off_role_multiplier,
+                        self.off_role_flat_value_penalty,
+                    )
+                } else {
+                    calculate_off_role_value(
+                        base_value,
+                        self.off_role_multiplier,
+                        self.off_role_flat_value_penalty,
+                    )
+                }
             };
             team_value += effective_value;
             if let Ok(index) = assigned_role.parse::<usize>()
@@ -2123,6 +2132,12 @@ mod tests {
                 let value = apply_role_factor(base, player.role_factor_for(role));
                 if on_role {
                     value
+                } else if shuffler.use_jopacoin {
+                    calculate_signed_off_role_value(
+                        value,
+                        shuffler.off_role_multiplier,
+                        shuffler.off_role_flat_value_penalty,
+                    )
                 } else {
                     calculate_off_role_value(
                         value,

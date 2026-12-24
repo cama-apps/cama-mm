@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use cama_domain::clock::Clock;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
-use cama_domain::formatting::JOPACOIN_EMOTE;
+use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
 use cama_domain::pet::{PET_BRAWL_TURN_SECONDS, Pet, SpeciesTier, get_species};
 use cama_domain::pet_brawl::{
     BrawlRng, Duelist, MAX_ROUNDS, PetBrawl, PetBrawlMove, PetBrawlState, SHELL_BLURB, move_name,
@@ -918,7 +918,7 @@ where
             };
             notes.push(format!(
                 "⏰ **{}** never picked — {} thrown automatically.",
-                duelist.name,
+                escape_discord_text(&duelist.name),
                 move_name(&duelist.species_id, SAFE_MOVE)
             ));
         }
@@ -937,10 +937,13 @@ where
         };
         let move_a = session.picks["a"];
         let move_b = session.picks["b"];
+        let saved_picks = session.picks.clone();
         session.picks.clear();
         let Ok((state, round_log)) =
             resolve_round(&session.state, move_a, move_b, &mut session.rng)
         else {
+            session.picks = saved_picks;
+            self.sessions.insert(brawl_id, session);
             return PickOutcome::Rejected;
         };
         let mut log = prefix_log;
@@ -1032,10 +1035,10 @@ pub fn build_challenge_embed(
             "{}'s {}**{}** challenges {}'s {}**{}** to single combat!\n\nExpires <t:{}:R>.",
             readable_player_name(challenger_name).unwrap_or(UNKNOWN_PLAYER),
             tier_badge(challenger_species.tier),
-            challenger_pet.name,
+            escape_discord_text(&challenger_pet.name),
             readable_player_name(recipient_name).unwrap_or(UNKNOWN_PLAYER),
             tier_badge(recipient_species.tier),
-            recipient_pet.name,
+            escape_discord_text(&recipient_pet.name),
             brawl.expires_at
         ),
         footer: Some(if brawl.wager != 0 {

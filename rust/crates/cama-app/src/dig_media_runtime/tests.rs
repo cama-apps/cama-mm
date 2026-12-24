@@ -92,7 +92,7 @@ fn authored_item_pickaxe_strip_and_shop_grid_match_python_geometry() {
         "pickaxe_wooden.png"
     );
     assert!(runtime.pickaxe_art(-1).is_none());
-    assert!(runtime.pickaxe_art(7).is_none());
+    assert!(runtime.pickaxe_art(8).is_none());
 
     let strip = runtime
         .compose_items_used(&["torch".to_owned(), "dynamite".to_owned()])

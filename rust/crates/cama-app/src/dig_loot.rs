@@ -838,7 +838,7 @@ pub fn resolve_canonical_event_with_policy(
     if policy.chained && jc > 0 && policy.expedition_reward_bonus > 0.0 {
         jc = (jc as f64 * (1.0 + policy.expedition_reward_bonus)) as i64;
     }
-    let economy_gross_jc = jc;
+    let mut economy_gross_jc = jc;
     jc = if jc > 0 {
         // Python first applies the central generated-JC scale, then today's
         // optional economy adjustment, and finally the Dig positive-yield
@@ -861,6 +861,7 @@ pub fn resolve_canonical_event_with_policy(
     if cruel_echoes {
         advance = -1;
         jc = -1;
+        economy_gross_jc = -1;
     }
 
     // Chain selection is a follow-up application action.  The pure resolver

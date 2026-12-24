@@ -19,6 +19,20 @@ pub fn calculate_off_role_value(base_value: f64, multiplier: f64, flat_value_pen
     (base_value * multiplier - flat_value_penalty).max(0.0)
 }
 
+/// Apply off-role penalties without clamping negative values up to zero.
+///
+/// Used in jopacoin mode where player values are signed balances: clamping a
+/// debtor (`base_value < 0`) up to `0.0` would make them look stronger off-role,
+/// and multiplying below zero by a multiplier `< 1.0` would shrink their debt.
+#[must_use]
+pub fn calculate_signed_off_role_value(
+    base_value: f64,
+    multiplier: f64,
+    flat_value_penalty: f64,
+) -> f64 {
+    crate::player::apply_role_factor(base_value, multiplier) - flat_value_penalty
+}
+
 /// Errors raised while constructing or scoring a team.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TeamError {

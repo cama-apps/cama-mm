@@ -355,7 +355,7 @@ fn contains_discord_markup(value: &str) -> bool {
         {
             return true;
         }
-        rest = &candidate[end + 1..];
+        rest = candidate;
     }
     false
 }

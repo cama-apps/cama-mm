@@ -1625,6 +1625,9 @@ impl DigRuntimeService {
             if lantern_stub_date.is_some() {
                 next_tunnel.lantern_stub_date = lantern_stub_date;
             }
+            if thick_skin {
+                next_tunnel.thick_skin_date = Some(today.clone());
+            }
         }
         let helltide_tax = self.store.helltide_tax(request.guild_id, now)?.max(0);
         let economy_multiplier = self.store.daily_reward_multiplier(

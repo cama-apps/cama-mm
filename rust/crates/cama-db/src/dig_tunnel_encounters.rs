@@ -111,7 +111,10 @@ fn candidate_ids_on(
                FROM players
               WHERE guild_id = ?1 AND discord_id > 0 AND discord_id != ?2
                 AND last_match_date IS NOT NULL
-                AND CAST(strftime('%s', last_match_date) AS INTEGER) >= ?3
+                AND CASE
+                    WHEN typeof(last_match_date) IN ('integer', 'real') THEN CAST(last_match_date AS INTEGER)
+                    ELSE CAST(strftime('%s', last_match_date) AS INTEGER)
+                END >= ?3
               ORDER BY discord_id
               LIMIT ?4"
         }

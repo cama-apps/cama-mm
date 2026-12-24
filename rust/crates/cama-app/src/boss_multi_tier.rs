@@ -2124,7 +2124,7 @@ where
         }
         player_damage = player_damage
             .saturating_add(phase_event.map_or(0, |event| event.player_damage_delta))
-            .max(0)
+            .max(1)
             .saturating_add(preparation.player_damage_after_phase_delta);
         let mut player_hp = base
             .player_hp
@@ -2155,6 +2155,12 @@ where
         }
         let consumed_phase_event = consume_phase_event && phase_event.is_some();
         if consumed_phase_event {
+            if let Some(event) = phase_event {
+                tunnel.luminosity = tunnel
+                    .luminosity
+                    .saturating_add(event.luminosity_delta)
+                    .clamp(0, 100);
+            }
             let entry = progress_entry_mut(&mut tunnel.boss_progress, boundary);
             entry.pending_phase_event_id = None;
         }
@@ -2755,8 +2761,11 @@ where
         // staked wager) goes back for a retry instead of being dropped.
         let claimed = paused.clone();
         let resolved = self.resume_claimed_duel(key, paused, mechanic, requested_option_index);
-        if resolved.is_err() {
-            let _ = self.repository.restore_claimed_duel(key, claimed);
+        if let Err(error) = &resolved
+            && !matches!(error, BossServiceError::FightResolvedElsewhere)
+            && self.repository.restore_claimed_duel(key, claimed).is_err()
+        {
+            return Err(BossServiceError::Repository(RepositoryError::Storage));
         }
         resolved
     }
@@ -2788,21 +2797,6 @@ where
                     }
                 });
         let narrative = if warding_salts_blocked {
-            let tunnel = self
-                .repository
-                .load_tunnel(key)
-                .ok_or(BossServiceError::MissingTunnel)?;
-            self.repository.commit(
-                key,
-                tunnel.revision,
-                RepositoryCommit {
-                    next_tunnel: tunnel,
-                    preparation_mutation: BossPreparationMutation::MarkUsed {
-                        boundary: paused.boundary,
-                    },
-                    ..RepositoryCommit::default()
-                },
-            )?;
             "The warding salts flare and swallow the boss mechanic.".to_owned()
         } else {
             let outcome = apply_option_outcome(

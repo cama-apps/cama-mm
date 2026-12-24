@@ -500,7 +500,9 @@ where
     /// The durable-mutation lock. Every method that reaches `persistence`
     /// takes this first and holds it across the write, so the read its
     /// candidate was built from cannot be superseded before the commit. Never
-    /// taken while `state` is held, and never held across a moderation read.
+    /// taken while `state` is held; `join_lobby` holds it across its final
+    /// pre-commit suspension recheck so no unpersisted seat is ever published,
+    /// while `state` is never held during moderation or persistence I/O.
     fn lock_writes(&self) -> MutexGuard<'_, ()> {
         self.writes
             .lock()
@@ -539,35 +541,6 @@ where
                 self.clock.now_ns().saturating_div(1_000_000_000),
             )
         })
-    }
-
-    /// Undo a provisional join. Callers must hold [`Self::lock_writes`]; the
-    /// state lock is taken only around the in-memory read and the publish, so
-    /// the durable cleanup never blocks readers.
-    fn rollback_provisional_join(&self, scope: LobbyScope, player_id: UserId, created_shell: bool) {
-        let Some(mut candidate) = ({
-            let state = self.lock_state();
-            state.lobbies.get(&scope).cloned()
-        }) else {
-            return;
-        };
-        candidate.players.remove(&player_id);
-        candidate.player_join_times.remove(&player_id);
-        if created_shell && candidate.players.is_empty() {
-            let cleared = self
-                .persistence
-                .as_ref()
-                .map_or(Ok(false), |persistence| persistence.clear_lobby(scope));
-            if cleared.is_ok() {
-                self.lock_state().lobbies.remove(&scope);
-                return;
-            }
-        }
-        // Preserve the in-memory rollback even if cleanup persistence is
-        // temporarily unavailable. A later mutation/reconciliation can retry.
-        let _ = self.persist_record(&candidate);
-        let mut state = self.lock_state();
-        self.publish_record(&mut state, candidate);
     }
 
     pub fn get_or_create_lobby(
@@ -683,88 +656,52 @@ where
             Err(_) => return JoinOutcome::failed(JoinFailure::ModerationGuard),
         }
 
+        let _writes = self.lock_writes();
         let joined_at_ns = self.clock.now_ns();
-        let created_shell;
-        {
-            let mut state = self.lock_state();
-            // Re-verify cheap invariants after the unlocked moderation lookup.
-            if state
+        let (reserved_elsewhere, mut candidate) = {
+            let state = self.lock_state();
+            let reserved_elsewhere = state
                 .in_flight
                 .get(&(scope.guild_id, player_id))
-                .is_some_and(|reserved_kind| *reserved_kind != scope.kind)
-            {
-                return JoinOutcome::failed(JoinFailure::InFlight);
-            }
-            created_shell = !state.lobbies.contains_key(&scope);
+                .is_some_and(|reserved_kind| *reserved_kind != scope.kind);
             let candidate = state
                 .lobbies
-                .entry(scope)
-                .or_insert_with(|| LobbyRecord::new(scope, None, self.clock.now_ns()));
-            if candidate.players.len() >= self.max_players {
-                return JoinOutcome::failed(JoinFailure::LobbyFull);
-            }
-            if !candidate.players.insert(player_id) {
-                return JoinOutcome::failed(JoinFailure::AlreadyJoined);
-            }
-            #[allow(clippy::cast_precision_loss)]
-            candidate
-                .player_join_times
-                .insert(player_id, joined_at_ns as f64 / 1_000_000_000.0);
+                .get(&scope)
+                .cloned()
+                .unwrap_or_else(|| LobbyRecord::new(scope, None, joined_at_ns));
+            (reserved_elsewhere, candidate)
+        };
+        if reserved_elsewhere {
+            return JoinOutcome::failed(JoinFailure::InFlight);
+        }
+        if candidate.players.contains(&player_id) {
+            return JoinOutcome::failed(JoinFailure::AlreadyJoined);
+        }
+        if candidate.players.len() >= self.max_players {
+            return JoinOutcome::failed(JoinFailure::LobbyFull);
         }
 
-        // Close the unlocked moderation TOCTOU window after the provisional
-        // in-memory add but before its first durable write. Retry one locked-DB
-        // blip, then fail open exactly like Python so the caller never sees a
-        // failed command while the provisional member remains seated.
-        let post_add_suspension = match self.active_suspension(player_id, scope) {
+        // Recheck suspension under `writes` before persisting, retrying one
+        // transient DB error and otherwise failing open to match Python.
+        let post_check_suspension = match self.active_suspension(player_id, scope) {
             Ok(suspension) => suspension,
             Err(_) => self.active_suspension(player_id, scope).unwrap_or(None),
         };
-        let _writes = self.lock_writes();
-        if let Some(suspension) = post_add_suspension {
+        if let Some(suspension) = post_check_suspension {
             let reserved_by_target = {
                 let state = self.lock_state();
                 state.in_flight.get(&(scope.guild_id, player_id)) == Some(&scope.kind)
             };
             if !reserved_by_target {
-                self.rollback_provisional_join(scope, player_id, created_shell);
                 return JoinOutcome::suspended(suspension);
             }
         }
-        // Another writer may have published a record it cloned before the
-        // provisional add, erasing this seat. Re-seat the joiner in the clone
-        // under the writer lock so the durable row and the published record
-        // both keep the join that is about to be reported.
-        let (reserved_elsewhere, live) = {
-            let state = self.lock_state();
-            (
-                state
-                    .in_flight
-                    .get(&(scope.guild_id, player_id))
-                    .is_some_and(|reserved_kind| *reserved_kind != scope.kind),
-                state.lobbies.get(&scope).cloned(),
-            )
-        };
-        if reserved_elsewhere {
-            self.rollback_provisional_join(scope, player_id, created_shell);
-            return JoinOutcome::failed(JoinFailure::InFlight);
-        }
-        let Some(mut candidate) = live else {
-            return JoinOutcome::failed(JoinFailure::Persistence);
-        };
-        if !candidate.players.contains(&player_id) {
-            if candidate.players.len() >= self.max_players {
-                self.rollback_provisional_join(scope, player_id, created_shell);
-                return JoinOutcome::failed(JoinFailure::LobbyFull);
-            }
-            candidate.players.insert(player_id);
-            #[allow(clippy::cast_precision_loss)]
-            candidate
-                .player_join_times
-                .insert(player_id, joined_at_ns as f64 / 1_000_000_000.0);
-        }
+        candidate.players.insert(player_id);
+        #[allow(clippy::cast_precision_loss)]
+        candidate
+            .player_join_times
+            .insert(player_id, joined_at_ns as f64 / 1_000_000_000.0);
         if self.persist_record(&candidate).is_err() {
-            self.rollback_provisional_join(scope, player_id, created_shell);
             return JoinOutcome::failed(JoinFailure::Persistence);
         }
         let mut state = self.lock_state();

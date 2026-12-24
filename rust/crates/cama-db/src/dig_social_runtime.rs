@@ -114,6 +114,7 @@ pub struct DigSabotageTunnelSnapshot {
     pub pickaxe_tier: i64,
     pub equipped_weapon_tier: Option<i64>,
     pub equipped_weapon_durability: Option<i64>,
+    pub boss_progress_json: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,7 +341,7 @@ impl DigSocialRuntimeRepository {
 
         if expected.helper_tunnel.is_none() {
             let Some(name) = settlement.create_helper_tunnel_name else {
-                transaction.commit()?;
+                transaction.rollback()?;
                 return Ok(DigHelpSettlementOutcome::Conflict);
             };
             let inserted = transaction.execute(
@@ -1091,7 +1092,8 @@ fn sabotage_tunnel(
                     (SELECT g.durability FROM dig_gear g
                      WHERE g.discord_id=t.discord_id AND g.guild_id=t.guild_id
                        AND g.slot='weapon' AND g.equipped=1
-                     ORDER BY g.id LIMIT 1)
+                     ORDER BY g.id LIMIT 1),
+                    t.boss_progress
              FROM tunnels t WHERE t.discord_id=?1 AND t.guild_id=?2",
             params![key.discord_id, key.guild_id],
             |row| {
@@ -1108,6 +1110,7 @@ fn sabotage_tunnel(
                     pickaxe_tier: row.get(8)?,
                     equipped_weapon_tier: row.get(9)?,
                     equipped_weapon_durability: row.get(10)?,
+                    boss_progress_json: row.get(11)?,
                 })
             },
         )
@@ -1131,6 +1134,7 @@ fn same_sabotage_tunnel_revision(
                 && current.pickaxe_tier == expected.pickaxe_tier
                 && current.equipped_weapon_tier == expected.equipped_weapon_tier
                 && current.equipped_weapon_durability == expected.equipped_weapon_durability
+                && current.boss_progress_json == expected.boss_progress_json
         }
         _ => false,
     }

@@ -52,8 +52,8 @@ where
             raw_id.strip_prefix('!').unwrap_or(raw_id)
         };
         let Ok(discord_id) = raw_id.parse::<i64>() else {
-            resolved.push_str(&suffix[..=close_offset]);
-            cursor += close_offset + 1;
+            resolved.push_str(&suffix[..prefix_len]);
+            cursor += prefix_len;
             continue;
         };
         let name = if role {

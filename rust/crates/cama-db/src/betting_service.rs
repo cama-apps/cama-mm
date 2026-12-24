@@ -1477,12 +1477,27 @@ impl BettingServiceRepository {
         amount: i64,
         match_id: i64,
     ) -> Result<bool, BettingServiceRepositoryError> {
+        if amount <= 0 {
+            return Ok(false);
+        }
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_balance = balances::player_balance(&transaction, discord_id, guild_id)?.ok_or(
+            BettingServiceRepositoryError::MissingPlayer {
+                discord_id,
+                guild_id,
+            },
+        )?;
+        current_balance
+            .checked_add(amount)
+            .ok_or(BettingServiceRepositoryError::WagerOverflow)?;
         let claimed = transaction.execute(
-            "UPDATE manashop_buffs SET triggered=1 WHERE id=?1 AND triggered=0",
-            [buff_id],
+            "UPDATE manashop_buffs
+             SET triggered=1
+             WHERE id=?1 AND guild_id=?2 AND discord_id=?3
+               AND buff_type='communion_blessing' AND triggered=0",
+            params![buff_id, guild_id, discord_id],
         )?;
         if claimed == 0 {
             transaction.commit()?;
@@ -2099,6 +2114,12 @@ fn insert_bet_in_transaction_with_attribution(
         params![next_balance, request.discord_id, guild_id],
     )?;
     ledger::clear(transaction)?;
+    transaction.execute(
+        "UPDATE players SET lowest_balance_ever = ?1
+         WHERE discord_id = ?2 AND guild_id = ?3
+           AND (lowest_balance_ever IS NULL OR ?1 < lowest_balance_ever)",
+        params![next_balance, request.discord_id, guild_id],
+    )?;
     if let Some((target_id, direction)) = attribution {
         transaction.execute(
             "INSERT INTO bets (

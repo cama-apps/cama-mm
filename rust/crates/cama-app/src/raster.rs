@@ -63,10 +63,13 @@ pub(crate) struct Raster {
 
 impl Raster {
     pub(crate) fn new(width: usize, height: usize, color: Rgba) -> Self {
+        let count = width
+            .checked_mul(height)
+            .expect("raster pixel dimensions overflow usize");
         Self {
             width,
             height,
-            pixels: color.0.repeat(width * height),
+            pixels: color.0.repeat(count),
         }
     }
 
@@ -129,31 +132,50 @@ impl Raster {
     }
 
     pub(crate) fn line(&mut self, start: (i32, i32), end: (i32, i32), color: Rgba, width: i32) {
-        let (mut x0, mut y0) = start;
-        let (x1, y1) = end;
-        let dx = (x1 - x0).abs();
+        let radius = width.saturating_sub(1) / 2;
+        let max_x = i64::try_from(self.width).unwrap_or(i64::MAX);
+        let max_y = i64::try_from(self.height).unwrap_or(i64::MAX);
+        let margin = i64::from(radius).saturating_add(1);
+        let (x0_raw, y0_raw) = (i64::from(start.0), i64::from(start.1));
+        let (x1_raw, y1_raw) = (i64::from(end.0), i64::from(end.1));
+        if (x0_raw < -margin && x1_raw < -margin)
+            || (x0_raw >= max_x + margin && x1_raw >= max_x + margin)
+            || (y0_raw < -margin && y1_raw < -margin)
+            || (y0_raw >= max_y + margin && y1_raw >= max_y + margin)
+        {
+            return;
+        }
+        let clamp_coord = |v: i64, limit: i64| {
+            let bound = limit.saturating_add(margin);
+            i32::try_from(v.clamp(-bound, bound)).unwrap_or(0)
+        };
+        let (mut x0, mut y0) = (clamp_coord(x0_raw, max_x), clamp_coord(y0_raw, max_y));
+        let (x1, y1) = (clamp_coord(x1_raw, max_x), clamp_coord(y1_raw, max_y));
+        let dx = i64::from(x1).saturating_sub(i64::from(x0)).abs();
         let step_x = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
+        let dy = -i64::from(y1).saturating_sub(i64::from(y0)).abs();
         let step_y = if y0 < y1 { 1 } else { -1 };
         let mut error = dx + dy;
-        let radius = width.saturating_sub(1) / 2;
+        let max_steps = dx.saturating_sub(dy).saturating_add(1);
+        let mut steps = 0_i64;
         loop {
             for offset_y in -radius..=radius {
                 for offset_x in -radius..=radius {
                     self.set_pixel(x0 + offset_x, y0 + offset_y, color);
                 }
             }
-            if x0 == x1 && y0 == y1 {
+            if (x0 == x1 && y0 == y1) || steps >= max_steps {
                 break;
             }
-            let twice_error = error * 2;
+            steps += 1;
+            let twice_error = error.saturating_mul(2);
             if twice_error >= dy {
                 error += dy;
-                x0 += step_x;
+                x0 = x0.saturating_add(step_x);
             }
             if twice_error <= dx {
                 error += dx;
-                y0 += step_y;
+                y0 = y0.saturating_add(step_y);
             }
         }
     }

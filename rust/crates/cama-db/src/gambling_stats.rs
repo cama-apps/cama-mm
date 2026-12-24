@@ -429,14 +429,14 @@ impl GamblingStatsRepository {
             let sql = format!(
                 "SELECT b.discord_id, b.team_bet_on, b.winning_team FROM (
                  SELECT b.discord_id,b.guild_id,b.team_bet_on,m.winning_team,b.bet_time,b.bet_id
-                 FROM bets b JOIN matches m ON m.match_id=b.match_id
-                 WHERE b.match_id IS NOT NULL
+                 FROM bets b JOIN matches m ON m.match_id=b.match_id AND m.guild_id=b.guild_id
+                 WHERE b.match_id IS NOT NULL AND m.winning_team IS NOT NULL
                  UNION ALL
                  SELECT b.discord_id,b.guild_id,CASE WHEN b.side=1 THEN 'radiant' ELSE 'dire' END,
                         m.winner,b.created_at,b.wager_id
                  FROM deadlock_wagers b JOIN deadlock_matches m
                    ON b.market_id='deadlock:' || m.match_id AND b.guild_id=m.guild_id
-                 WHERE m.status='settled') b
+                 WHERE m.status='settled' AND m.winner IS NOT NULL) b
                  WHERE b.guild_id = ?
                    AND b.discord_id IN ({placeholders})
                  ORDER BY b.discord_id, b.bet_time DESC, b.bet_id DESC"
@@ -485,11 +485,12 @@ impl GamblingStatsPort for GamblingStatsRepository {
                     COALESCE(bst.low_priority_tax, 0),
                     COALESCE(bst.bankruptcy_penalty, 0), m.winning_team, 'dota' AS game
              FROM bets b
-             JOIN matches m ON m.match_id = b.match_id
+             JOIN matches m ON m.match_id = b.match_id AND m.guild_id = b.guild_id
              LEFT JOIN bet_settlement_taxes bst
                ON bst.match_id = b.match_id AND bst.guild_id = b.guild_id
               AND bst.discord_id = b.discord_id
              WHERE b.discord_id = ?1 AND b.guild_id = ?2 AND b.match_id IS NOT NULL
+               AND m.winning_team IS NOT NULL
              UNION ALL
              SELECT b.wager_id,b.amount,b.leverage,b.effective_stake,
                     CASE WHEN b.side=1 THEN 'team_one' ELSE 'team_two' END,

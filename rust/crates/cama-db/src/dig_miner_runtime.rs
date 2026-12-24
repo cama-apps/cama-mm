@@ -259,7 +259,7 @@ impl DigMinerRuntimeRepository {
         guild_id: i64,
         update: DigMinerAutoBuyUpdate,
     ) -> Result<DigMinerMutationOutcome, DigMinerRuntimeRepositoryError> {
-        if update.torch.is_none() && update.hard_hat.is_none() {
+        if update.torch.is_none() && update.hard_hat.is_none() && update.grappling_hook.is_none() {
             return Err(DigMinerRuntimeRepositoryError::InvalidMutation);
         }
         let mut connection = self.connection()?;

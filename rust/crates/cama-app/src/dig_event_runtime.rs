@@ -1491,12 +1491,13 @@ impl DigEventRuntimeService {
         let mut modified = amount;
         if effects.plains_tithe_rate > 0.0 {
             let tithe = ((modified as f64 * effects.plains_tithe_rate) as i64).max(1);
+            let tithe_key = format!("{}:quest-finale-tithe:{quest_id}", request.event_key);
             let context = LedgerContext::new("dig", "dig plains tithe reserve credit")
                 .actor(request.discord_id)
-                .related("plains_tithe", quest_id)
+                .related("plains_tithe", &tithe_key)
                 .metadata(json!({"total_jc": amount, "tithe": tithe}).to_string());
             if LoanRepository::new(&self.path)
-                .add_to_nonprofit_fund(Some(request.guild_id), tithe, Some(&context))
+                .add_to_nonprofit_fund_once(Some(request.guild_id), tithe, &context)
                 .is_ok()
             {
                 modified = modified.saturating_sub(tithe);

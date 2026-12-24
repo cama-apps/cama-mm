@@ -936,9 +936,11 @@ impl MatchCorrectionRepository {
                          ON target.match_id=?6 AND target.guild_id=players.guild_id
                        WHERE rh.discord_id=players.discord_id
                          AND rh.guild_id=players.guild_id
-                         AND (later.match_date>target.match_date OR
-                              (later.match_date=target.match_date
-                               AND later.match_id>target.match_id))
+                         AND (COALESCE(julianday(later.match_date), 0.0)
+                                  > COALESCE(julianday(target.match_date), 0.0)
+                              OR (COALESCE(julianday(later.match_date), 0.0)
+                                  = COALESCE(julianday(target.match_date), 0.0)
+                                  AND later.match_id>target.match_id))
                    )",
                 params![
                     update.rating,
@@ -967,9 +969,11 @@ impl MatchCorrectionRepository {
                              ON target.match_id=?7 AND target.guild_id=players.guild_id
                            WHERE rh.discord_id=players.discord_id
                              AND rh.guild_id=players.guild_id
-                             AND (later.match_date>target.match_date OR
-                                  (later.match_date=target.match_date
-                                   AND later.match_id>target.match_id))
+                             AND (COALESCE(julianday(later.match_date), 0.0)
+                                      > COALESCE(julianday(target.match_date), 0.0)
+                                  OR (COALESCE(julianday(later.match_date), 0.0)
+                                      = COALESCE(julianday(target.match_date), 0.0)
+                                      AND later.match_id>target.match_id))
                        )",
                     params![
                         mu,
@@ -1077,9 +1081,11 @@ impl MatchCorrectionRepository {
     pub fn get_settled_bets_for_match(
         &self,
         match_id: i64,
+        guild_id: Option<i64>,
     ) -> Result<Vec<SettledBetRecord>, MatchCorrectionError> {
+        let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
-        load_bets(&connection, match_id).map(|bets| {
+        load_bets(&connection, match_id, guild_id).map(|bets| {
             bets.into_iter()
                 .map(|bet| SettledBetRecord {
                     bet_id: bet.bet_id,
@@ -1102,7 +1108,7 @@ impl MatchCorrectionRepository {
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let bets = load_bets(&transaction, match_id)?;
+        let bets = load_bets(&transaction, match_id, guild_id)?;
         let payout_pattern_complete = bets
             .iter()
             .all(|bet| bet.payout.is_some() == (bet.team == new_winning_team));
@@ -1245,11 +1251,14 @@ impl MatchCorrectionRepository {
                 ],
             )?;
         }
-        transaction.execute("UPDATE bets SET payout=NULL WHERE match_id=?1", [match_id])?;
+        transaction.execute(
+            "UPDATE bets SET payout=NULL WHERE match_id=?1 AND guild_id=?2",
+            params![match_id, guild_id],
+        )?;
         for (&bet_id, &payout) in &payout_updates {
             transaction.execute(
-                "UPDATE bets SET payout=?1 WHERE bet_id=?2 AND match_id=?3",
-                params![payout, bet_id, match_id],
+                "UPDATE bets SET payout=?1 WHERE bet_id=?2 AND match_id=?3 AND guild_id=?4",
+                params![payout, bet_id, match_id, guild_id],
             )?;
         }
         transaction.commit()?;
@@ -2544,7 +2553,8 @@ fn persist_openskill_replay_window(
                     rh.os_sigma_before,rh.os_sigma_after,rh.fantasy_weight,
                     rh.os_algorithm_version,rh.os_algorithm_fingerprint,
                     rh.team_number,rh.won
-               FROM rating_history rh {window} WHERE rh.guild_id=:guild"
+               FROM rating_history rh {window} WHERE rh.guild_id=:guild
+              ORDER BY rh.id ASC"
         ))?;
         statement
             .query_map(parameters.as_slice(), |row| {
@@ -2601,14 +2611,14 @@ fn persist_openskill_replay_window(
             || existing.algorithm_version != Some(OPENSKILL_REPLAY_ALGORITHM_VERSION)
             || existing.algorithm_fingerprint.as_deref() != Some(fingerprint)
             || (existing.team_number.is_none() && history.team_number != 0)
-            || existing.won.is_none();
+            || existing.won != Some(history.won);
         if changed {
             transaction.execute(
                 "UPDATE rating_history
                  SET os_mu_before=?1,os_mu_after=?2,os_sigma_before=?3,
                      os_sigma_after=?4,fantasy_weight=?5,
                      os_algorithm_version=?6,os_algorithm_fingerprint=?7,
-                     team_number=COALESCE(team_number,?8),won=COALESCE(won,?9)
+                     team_number=COALESCE(team_number,?8),won=?9
                  WHERE guild_id=?10 AND match_id=?11 AND discord_id=?12",
                 params![
                     history.before.mu,
@@ -2923,19 +2933,29 @@ struct Bet {
     payout: Option<i64>,
 }
 
-fn load_bets(connection: &Connection, match_id: i64) -> Result<Vec<Bet>, MatchCorrectionError> {
+fn load_bets(
+    connection: &Connection,
+    match_id: i64,
+    guild_id: i64,
+) -> Result<Vec<Bet>, MatchCorrectionError> {
     let mut statement = connection.prepare(
         "SELECT bet_id,discord_id,team_bet_on,
                 amount*COALESCE(leverage,1),payout
-         FROM bets WHERE match_id=?1 ORDER BY bet_time,bet_id",
+         FROM bets WHERE match_id=?1 AND guild_id=?2 ORDER BY bet_time,bet_id",
     )?;
     statement
-        .query_map([match_id], |row| {
+        .query_map(params![match_id, guild_id], |row| {
             let team = row.get::<_, String>(2)?;
-            let team = if team == "radiant" {
-                MatchSide::Radiant
-            } else {
-                MatchSide::Dire
+            let team = match team.as_str() {
+                "radiant" => MatchSide::Radiant,
+                "dire" => MatchSide::Dire,
+                other => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        format!("unknown team_bet_on value: {other}").into(),
+                    ));
+                }
             };
             Ok(Bet {
                 bet_id: row.get(0)?,

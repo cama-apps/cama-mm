@@ -1009,7 +1009,7 @@ pub fn create_degen_certificate_gif(name: &str, score: i64) -> GifAsset {
                 canvas.text_centered(&format!("SUBJECT: {name}"), 45, COLOR_DIM_CYAN, 1);
                 canvas.text_centered(&shown.to_string(), 100, score_color(shown), 5);
                 canvas.text_centered("/ 100", 160, COLOR_DIM_GREEN, 1);
-                canvas.rect(60, 205, 340 - 60, 220, COLOR_DIM_GREEN);
+                canvas.rect(60, 205, 340, 220, COLOR_DIM_GREEN);
                 canvas.fill_rect(
                     61,
                     206,

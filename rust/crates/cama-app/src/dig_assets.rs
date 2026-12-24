@@ -833,6 +833,28 @@ impl DigAssetService {
                 .wait(state)
                 .expect("pinnacle phase state mutex is not poisoned while waiting");
         }
+        struct InflightGuard<'a> {
+            phase_state: &'a Mutex<PhaseState>,
+            phase_ready: &'a Condvar,
+            key: Option<PhaseKey>,
+        }
+        impl Drop for InflightGuard<'_> {
+            fn drop(&mut self) {
+                let Some(key) = self.key.take() else {
+                    return;
+                };
+                if let Ok(mut state) = self.phase_state.lock() {
+                    state.inflight.remove(&key);
+                    self.phase_ready.notify_all();
+                }
+            }
+        }
+
+        let inflight_guard = InflightGuard {
+            phase_state: &self.phase_state,
+            phase_ready: &self.phase_ready,
+            key: Some(key.clone()),
+        };
         drop(state);
 
         let source = boss_slug(boss_id).and_then(|slug| {
@@ -871,6 +893,8 @@ impl DigAssetService {
             .phase_state
             .lock()
             .expect("pinnacle phase state mutex is not poisoned");
+        let mut inflight_guard = inflight_guard;
+        inflight_guard.key.take();
         state.inflight.remove(&key);
         match rendered {
             Ok(media) => {

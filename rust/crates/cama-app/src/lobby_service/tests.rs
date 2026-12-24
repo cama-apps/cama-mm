@@ -396,15 +396,6 @@ impl LobbyModerationPort for HookModeration {
     }
 }
 
-fn persisted_record(service: &TestService, lobby_scope: LobbyScope) -> PersistedLobbyState {
-    service
-        .lock_state()
-        .lobbies
-        .get(&lobby_scope)
-        .expect("provisional lobby record")
-        .to_persisted()
-}
-
 #[derive(Debug, Default)]
 struct FakePreviews {
     calls: Mutex<Vec<GuildId>>,
@@ -1084,7 +1075,7 @@ fn test_join_rolls_back_when_suspension_lands_during_the_join() {
 }
 
 #[test]
-fn test_join_rollback_deletes_a_row_a_racing_persist_already_wrote() {
+fn test_join_never_exposes_or_persists_seat_when_suspension_lands_during_join() {
     let persistence = Arc::new(RecordingPersistence::default());
     let moderation = Arc::new(HookModeration::default());
     let service = Arc::new(
@@ -1094,21 +1085,17 @@ fn test_join_rollback_deletes_a_row_a_racing_persist_already_wrote() {
             .with_moderation(moderation.clone()),
     );
     let weak_service: Weak<TestService> = Arc::downgrade(&service);
-    let observed_rows = Arc::new(Mutex::new(Vec::new()));
-    let observed_rows_for_hook = observed_rows.clone();
-    let persistence_for_hook = persistence.clone();
+    let observed_in_memory = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_for_hook = Arc::clone(&observed_in_memory);
     let moderation_for_hook = moderation.clone();
     moderation.set_hook(move |call, _, lobby_scope| {
         if call == 1 {
             moderation_for_hook.suspend(suspension(SuspensionScope::All));
         } else if call == 2 {
             let service = weak_service.upgrade().expect("service remains alive");
-            persistence_for_hook
-                .save_lobby(&persisted_record(&service, lobby_scope))
-                .expect("racing persist");
-            *observed_rows_for_hook
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = persistence_for_hook.rows();
+            if service.get_lobby(lobby_scope).is_some() {
+                observed_for_hook.store(true, Ordering::SeqCst);
+            }
         }
     });
 
@@ -1118,13 +1105,7 @@ fn test_join_rollback_deletes_a_row_a_racing_persist_already_wrote() {
             .failure,
         Some(JoinFailure::Suspended)
     );
-    assert!(
-        observed_rows
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .any(|row| row.players.contains(&10))
-    );
+    assert!(!observed_in_memory.load(Ordering::SeqCst));
     assert!(persistence.rows().is_empty());
     assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
 }
@@ -1289,7 +1270,7 @@ fn test_durable_writes_never_hold_the_reader_lock() {
 }
 
 #[test]
-fn test_a_join_survives_a_concurrent_removal_that_cloned_before_it() {
+fn test_concurrent_join_and_removal_serialize_cleanly() {
     let persistence = Arc::new(HookPersistence::default());
     let service = Arc::new(
         service(FakePlayers::default(), 12)
@@ -1299,9 +1280,6 @@ fn test_a_join_survives_a_concurrent_removal_that_cloned_before_it() {
     assert_joined(&service.join_lobby(UserId(10), scope(LobbyKind::Open)));
     assert_joined(&service.join_lobby(UserId(11), scope(LobbyKind::Open)));
 
-    // The removal cloned {10, 11} under the writer lock and is now inside its
-    // save. A join seats player 12 provisionally, then waits for the writer
-    // lock while the removal publishes its stale clone.
     let join = Arc::new(Mutex::new(None));
     let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let weak_service = Arc::downgrade(&service);
@@ -1317,16 +1295,15 @@ fn test_a_join_survives_a_concurrent_removal_that_cloned_before_it() {
                 Some(std::thread::spawn(move || {
                     joiner.join_lobby(UserId(12), scope(LobbyKind::Open))
                 }));
-            for _ in 0..1_000 {
-                if service
+            // Give the joiner a moment to contend on the writer lock. It must
+            // not publish a provisional seat while removal holds `writes`.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                service
                     .get_lobby(scope(LobbyKind::Open))
-                    .is_some_and(|lobby| lobby.players.contains(&UserId(12)))
-                {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            panic!("the join never seated its provisional member");
+                    .is_some_and(|lobby| !lobby.players.contains(&UserId(12))),
+                "join must not expose an unpersisted seat while removal holds writes"
+            );
         }
     });
 
@@ -1367,16 +1344,18 @@ fn test_moderation_queries_run_outside_manager_state_lock() {
     let moderation = Arc::new(HookModeration::default());
     let service = Arc::new(service(FakePlayers::default(), 12).with_moderation(moderation.clone()));
     let weak_service = Arc::downgrade(&service);
-    moderation.set_hook(move |_, _, _| {
+    moderation.set_hook(move |call, _, _| {
         let service = weak_service.upgrade().expect("service remains alive");
         assert!(
             service.state.try_lock().is_ok(),
             "moderation I/O ran while the lobby-state lock was held"
         );
-        assert!(
-            service.writes.try_lock().is_ok(),
-            "moderation I/O ran while the durable-write lock was held"
-        );
+        if call != 2 {
+            assert!(
+                service.writes.try_lock().is_ok(),
+                "moderation I/O ran while the durable-write lock was held"
+            );
+        }
     });
 
     assert_joined(&service.join_lobby(UserId(10), scope(LobbyKind::Open)));

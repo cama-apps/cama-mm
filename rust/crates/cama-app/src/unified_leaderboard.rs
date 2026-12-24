@@ -878,7 +878,11 @@ where
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            embed.add_field("Wall of Shame", shame, false);
+            embed.add_field(
+                "Wall of Shame",
+                truncate_field(&shame, FIELD_VALUE_LIMIT),
+                false,
+            );
         }
         embed.footer = Some(page_footer(
             state,

@@ -1172,6 +1172,9 @@ impl PetRepository {
         &self,
         request: &BuySuppliesRequest<'_>,
     ) -> Result<i64, PetRepositoryError> {
+        if request.qty <= 0 {
+            return Err(PetRepositoryError::ArithmeticOutOfRange);
+        }
         let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1227,8 +1230,8 @@ impl PetRepository {
             .query_row(
                 "SELECT died_at, is_active, last_fed_at, hunger_at_last_fed, feeds_today,
                         feed_date, dig_work_units, dig_work_at
-                 FROM pets WHERE pet_id = ?1 AND guild_id = ?2",
-                params![request.pet_id, guild_id],
+                 FROM pets WHERE pet_id = ?1 AND discord_id = ?2 AND guild_id = ?3",
+                params![request.pet_id, request.discord_id, guild_id],
                 |row| {
                     Ok(FeedState {
                         died_at: row.get(0)?,
@@ -1332,7 +1335,7 @@ impl PetRepository {
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_living_pet(&transaction, pet_id, guild_id)?;
+        require_living_pet(&transaction, pet_id, discord_id, guild_id)?;
         debit_player(
             &transaction,
             discord_id,
@@ -1342,8 +1345,8 @@ impl PetRepository {
                 .related("pet_rename", discord_id),
         )?;
         transaction.execute(
-            "UPDATE pets SET name = ?1 WHERE pet_id = ?2 AND guild_id = ?3",
-            params![new_name, pet_id, guild_id],
+            "UPDATE pets SET name = ?1 WHERE pet_id = ?2 AND discord_id = ?3 AND guild_id = ?4",
+            params![new_name, pet_id, discord_id, guild_id],
         )?;
         transaction.commit()?;
         Ok(())
@@ -1353,11 +1356,12 @@ impl PetRepository {
         let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_living_pet(&transaction, request.pet_id, guild_id)?;
+        require_living_pet(&transaction, request.pet_id, request.discord_id, guild_id)?;
         let state = transaction
             .query_row(
-                "SELECT died_at, pampered_until FROM pets WHERE pet_id = ?1 AND guild_id = ?2",
-                params![request.pet_id, guild_id],
+                "SELECT died_at, pampered_until FROM pets
+                 WHERE pet_id = ?1 AND discord_id = ?2 AND guild_id = ?3",
+                params![request.pet_id, request.discord_id, guild_id],
                 |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
             )
             .optional()?
@@ -1389,7 +1393,7 @@ impl PetRepository {
                  week_consumed_jc = CASE
                      WHEN week_key = ?4 THEN week_consumed_jc + ?5 ELSE ?5 END,
                  week_key = ?4
-             WHERE pet_id = ?6 AND guild_id = ?7 AND is_active=1
+             WHERE pet_id = ?6 AND discord_id = ?12 AND guild_id = ?7 AND is_active=1
                AND (?8 IS NULL OR last_fed_at = ?8)
                AND (?9 IS NULL OR hunger_at_last_fed = ?9)
                AND (?10 IS NULL OR dig_work_units = ?10)
@@ -1406,6 +1410,7 @@ impl PetRepository {
                 anchor.map(|value| value.expected_hunger),
                 anchor.and_then(|value| value.expected_dig_work_units),
                 anchor.and_then(|value| value.expected_dig_work_at),
+                request.discord_id,
             ],
         )?;
         if changed == 0 {
@@ -1427,7 +1432,7 @@ impl PetRepository {
         let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_living_pet(&transaction, request.pet_id, guild_id)?;
+        require_living_pet(&transaction, request.pet_id, request.discord_id, guild_id)?;
         let duplicate = transaction
             .query_row(
                 "SELECT 1 FROM pet_accessories
@@ -1467,9 +1472,14 @@ impl PetRepository {
             )?;
             transaction.execute(
                 "UPDATE pets SET accessory = ?1
-                 WHERE pet_id = ?2 AND guild_id = ?3
+                 WHERE pet_id = ?2 AND discord_id = ?4 AND guild_id = ?3
                    AND died_at IS NULL AND is_active=1",
-                params![request.accessory_id, request.pet_id, guild_id],
+                params![
+                    request.accessory_id,
+                    request.pet_id,
+                    guild_id,
+                    request.discord_id
+                ],
             )?;
         }
         let owned_count = transaction.query_row(
@@ -1556,7 +1566,7 @@ impl PetRepository {
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_living_pet(&transaction, pet_id, guild_id)?;
+        require_living_pet(&transaction, pet_id, discord_id, guild_id)?;
         if let Some(accessory_id) = accessory_id {
             let owned = transaction
                 .query_row(
@@ -1572,8 +1582,9 @@ impl PetRepository {
             }
         }
         transaction.execute(
-            "UPDATE pets SET accessory = ?1 WHERE pet_id = ?2 AND guild_id = ?3",
-            params![accessory_id, pet_id, guild_id],
+            "UPDATE pets SET accessory = ?1
+             WHERE pet_id = ?2 AND discord_id = ?3 AND guild_id = ?4",
+            params![accessory_id, pet_id, discord_id, guild_id],
         )?;
         transaction.commit()?;
         Ok(())
@@ -1918,6 +1929,9 @@ impl PetRepository {
     ) -> Result<bool, PetRepositoryError> {
         let guild_id = normalize_guild_id(guild_id);
         let total = payouts.iter().try_fold(0_i64, |total, (_, amount)| {
+            if *amount < 0 {
+                return Err(PetRepositoryError::ArithmeticOutOfRange);
+            }
             total
                 .checked_add(*amount)
                 .ok_or(PetRepositoryError::ArithmeticOutOfRange)
@@ -2195,12 +2209,14 @@ fn anchor_matches(
 fn require_living_pet(
     transaction: &Transaction<'_>,
     pet_id: i64,
+    discord_id: i64,
     guild_id: i64,
 ) -> Result<(), PetRepositoryError> {
     let state = transaction
         .query_row(
-            "SELECT died_at, is_active FROM pets WHERE pet_id = ?1 AND guild_id = ?2",
-            params![pet_id, guild_id],
+            "SELECT died_at, is_active FROM pets
+             WHERE pet_id = ?1 AND discord_id = ?2 AND guild_id = ?3",
+            params![pet_id, discord_id, guild_id],
             |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)? != 0)),
         )
         .optional()?
@@ -2221,13 +2237,16 @@ fn debit_player(
     amount: i64,
     context: LedgerContext<'_>,
 ) -> Result<(), PetRepositoryError> {
-    if amount <= 0 {
+    if amount < 0 {
+        return Err(PetRepositoryError::ArithmeticOutOfRange);
+    }
+    if amount == 0 {
         return Ok(());
     }
     context.actor(discord_id).set(transaction)?;
     let result = transaction.execute(
         "UPDATE players
-         SET jopacoin_balance = jopacoin_balance - ?1,
+         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) - ?1,
              updated_at = CURRENT_TIMESTAMP
          WHERE discord_id = ?2 AND guild_id = ?3
            AND COALESCE(jopacoin_balance, 0) >= ?1",

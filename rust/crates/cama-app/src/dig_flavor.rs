@@ -122,12 +122,13 @@ pub fn roster_lines() -> Vec<String> {
         .collect()
 }
 
-pub const PICKAXE_TIER_NAMES: [&str; 7] = [
+pub const PICKAXE_TIER_NAMES: [&str; 8] = [
     "Wooden",
     "Stone",
     "Iron",
     "Diamond",
     "Obsidian",
+    "Stormrend",
     "Frostforged",
     "Void-Touched",
 ];

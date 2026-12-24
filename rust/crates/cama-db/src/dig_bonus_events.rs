@@ -69,7 +69,10 @@ impl DigBonusRepository {
                FROM players
               WHERE guild_id = ?1
                 AND last_match_date IS NOT NULL
-                AND last_match_date >= ?2",
+                AND CASE
+                    WHEN typeof(last_match_date) IN ('integer', 'real') THEN last_match_date
+                    ELSE CAST(strftime('%s', last_match_date) AS REAL)
+                END >= CAST(strftime('%s', ?2) AS REAL)",
         )?;
         statement
             .query_map(params![normalize_guild_id(guild_id), cutoff_iso], |row| {

@@ -382,18 +382,18 @@ pub fn insert_tunnel(
           sonar_skip_pending,temp_buffs,temp_curses,stat_strength,stat_smarts,
           stat_stamina,stat_points,paid_digs_today,paid_dig_date,pickaxe_tier,
           current_run_jc,current_run_artifacts,current_run_events,streak_days,
-          auto_buy_torch,auto_buy_hard_hat,last_dig_at,best_run_score,
-          total_prestige_score,streak_last_date,trap_active,trap_free_today,
-          trap_date,insured_until,revenge_target,revenge_type,revenge_until,
-          cheer_data,grappling_hook_charges,lantern_stub_date,thick_skin_date,
-          mutations,engine_mode,miner_origin,miner_about,stat_boss_awards,
-          stinger_curse,last_lum_update_at,pinnacle_boss_id,pinnacle_phase,
-          pinnacle_hp_remaining,pinnacle_last_engaged_at,retreat_cooldown_until,
-          last_cheer_at,cavein_free_streak,stat_survival)
+          auto_buy_torch,auto_buy_hard_hat,auto_buy_grappling_hook,last_dig_at,
+          best_run_score,total_prestige_score,streak_last_date,trap_active,
+          trap_free_today,trap_date,insured_until,revenge_target,revenge_type,
+          revenge_until,cheer_data,grappling_hook_charges,lantern_stub_date,
+          thick_skin_date,mutations,engine_mode,miner_origin,miner_about,
+          stat_boss_awards,stinger_curse,last_lum_update_at,pinnacle_boss_id,
+          pinnacle_phase,pinnacle_hp_remaining,pinnacle_last_engaged_at,
+          retreat_cooldown_until,last_cheer_at,cavein_free_streak,stat_survival)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
                  ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,
                  ?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,
-                 ?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63)",
+                 ?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63,?64)",
         params![
             tunnel.discord_id,
             tunnel.guild_id,
@@ -428,6 +428,7 @@ pub fn insert_tunnel(
             tunnel.streak_days,
             i64::from(tunnel.auto_buy_torch),
             i64::from(tunnel.auto_buy_hard_hat),
+            i64::from(tunnel.auto_buy_grappling_hook),
             tunnel.last_dig_at,
             tunnel.best_run_score,
             tunnel.total_prestige_score,
@@ -488,7 +489,8 @@ pub fn update_tunnel_cas(
             stat_boss_awards=?56,stinger_curse=?57,last_lum_update_at=?58,
             pinnacle_boss_id=?59,pinnacle_phase=?60,pinnacle_hp_remaining=?61,
             pinnacle_last_engaged_at=?62,retreat_cooldown_until=?63,
-            last_cheer_at=?64,cavein_free_streak=?65,stat_survival=?66
+            last_cheer_at=?64,cavein_free_streak=?65,stat_survival=?66,
+            auto_buy_grappling_hook=?67
          WHERE discord_id=?33 AND guild_id=?34
            AND depth=?35 AND total_digs=?36 AND last_dig_at IS ?37",
         params![
@@ -558,6 +560,7 @@ pub fn update_tunnel_cas(
             tunnel.last_cheer_at,
             tunnel.cavein_free_streak,
             tunnel.stat_survival,
+            i64::from(tunnel.auto_buy_grappling_hook),
         ],
     )
 }

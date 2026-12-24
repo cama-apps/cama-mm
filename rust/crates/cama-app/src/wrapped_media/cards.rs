@@ -473,6 +473,7 @@ fn bars(stage: &mut Stage<'_>) {
         (0.42, 0.62),
     ) + 12;
     let rows = card_rows(slide);
+    let rows = &rows[..rows.len().min(40)];
     if rows.is_empty() {
         return;
     }

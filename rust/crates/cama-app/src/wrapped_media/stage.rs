@@ -562,7 +562,11 @@ impl<'a> Stage<'a> {
     }
 
     pub(super) fn paint(&mut self, t: f32) -> &Canvas {
-        self.t = t.clamp(0.0, 1.0);
+        self.t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.canvas.clear(self.palette.bg);
         motifs::paint(self);
         cards::paint(self);
@@ -787,7 +791,7 @@ impl<'a> Stage<'a> {
         align: Align,
         rise: (f32, f32),
     ) -> i32 {
-        if final_value.trim().is_empty() {
+        if final_value.trim().is_empty() || rect.2 <= 0 || rect.3 <= 0 {
             return rect.1;
         }
         let width = text_width(final_value, maximum, face);
@@ -797,6 +801,9 @@ impl<'a> Stage<'a> {
             maximum
         };
         let size = fitted.min(rect.3 as f32 / (FIRST_BASELINE + DESCENT));
+        if !size.is_finite() || size <= 0.0 {
+            return rect.1;
+        }
         let baseline = rect.1 as f32 + size * FIRST_BASELINE;
         let x = match align {
             Align::Left => rect.0 as f32,
@@ -833,14 +840,14 @@ impl<'a> Stage<'a> {
         ink: Rgba,
         start: f32,
     ) -> i32 {
-        if value.trim().is_empty() {
+        if value.trim().is_empty() || maximum_width <= 0 || !size.is_finite() || size <= 0.0 {
             return y;
         }
         let (width, height) = pill_extent(value, maximum_width, size);
         let padding = size * PILL_PADDING;
         let size = pill_size(value, maximum_width, size);
         let scale = self.pop(start, start + 0.2);
-        if self.t >= start && scale > 0.01 {
+        if self.t >= start && scale > 0.01 && width > 0.0 && height > 0.0 {
             let (cx, cy) = (x as f32 + width / 2.0, y as f32 + height / 2.0);
             let (half_width, half_height) = (width / 2.0 * scale, height / 2.0 * scale);
             self.canvas.rounded_rect(
@@ -853,7 +860,7 @@ impl<'a> Stage<'a> {
                 half_height,
                 fill,
             );
-            if scale > 0.75 {
+            if scale > 0.75 && size > 0.0 {
                 self.line(
                     value,
                     x as f32 + padding,
@@ -877,10 +884,13 @@ pub(super) const FOOTER_NAME: (i32, i32, f32) = (HEIGHT - 50, 36, 23.0);
 
 /// Shrink a pill's type until it fits, keeping its padding.
 pub(super) fn pill_size(value: &str, maximum_width: i32, size: f32) -> f32 {
-    let available = maximum_width as f32 - size * PILL_PADDING * 2.0;
+    if !size.is_finite() || size <= 0.0 {
+        return 0.0;
+    }
+    let available = (maximum_width as f32 - size * PILL_PADDING * 2.0).max(0.0);
     let width = text_width(value, size, Face::Bold);
-    if width > available {
-        size * available / width
+    if width > available && width > 0.0 {
+        (size * available / width).max(0.0)
     } else {
         size
     }

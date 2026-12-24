@@ -28,6 +28,8 @@ pub enum ManashopRepositoryError {
     NegativeCost,
     #[error("Dark Bargain settlement exceeds the wallet balance range")]
     DarkBargainBalanceOverflow,
+    #[error("manashop buff data JSON is corrupt")]
+    CorruptBuffData,
     #[error("manashop state changed during atomic operation: {0}")]
     StateChanged(&'static str),
     #[error("manashop SQLite operation failed: {0}")]
@@ -141,6 +143,13 @@ impl BuffData {
     fn from_stored(raw: Option<&str>) -> Self {
         raw.and_then(|raw| serde_json::from_str(raw).ok())
             .unwrap_or_default()
+    }
+
+    fn try_from_stored(raw: Option<&str>) -> Result<Self, ManashopRepositoryError> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        serde_json::from_str(raw).map_err(|_| ManashopRepositoryError::CorruptBuffData)
     }
 
     fn to_json(&self) -> String {
@@ -464,11 +473,12 @@ impl ManashopRepository {
                     "UPDATE player_mana
                      SET consumed_today = 0, updated_at = CURRENT_TIMESTAMP
                      WHERE discord_id = ?1 AND guild_id = ?2
+                       AND assigned_date = ?3
                        AND NOT EXISTS (
                            SELECT 1 FROM manashop_purchases
                            WHERE discord_id = ?1 AND guild_id = ?2
                              AND used_date = ?3 AND tap_mana = 1
-                             AND status IN ('applying', 'completed')
+                             AND status IN ('pending', 'applying', 'completed')
                        )",
                     params![request.discord_id, guild_id, request.used_date],
                 )?;
@@ -479,8 +489,8 @@ impl ManashopRepository {
             let available = transaction
                 .query_row(
                     "SELECT consumed_today FROM player_mana
-                     WHERE discord_id = ?1 AND guild_id = ?2",
-                    params![request.discord_id, guild_id],
+                     WHERE discord_id = ?1 AND guild_id = ?2 AND assigned_date = ?3",
+                    params![request.discord_id, guild_id, request.used_date],
                     |row| row.get::<_, i64>(0),
                 )
                 .optional()?
@@ -533,8 +543,9 @@ impl ManashopRepository {
             && transaction.execute(
                 "UPDATE player_mana
                  SET consumed_today = 1, updated_at = CURRENT_TIMESTAMP
-                 WHERE discord_id = ?1 AND guild_id = ?2 AND consumed_today = 0",
-                params![request.discord_id, guild_id],
+                 WHERE discord_id = ?1 AND guild_id = ?2 AND assigned_date = ?3
+                   AND consumed_today = 0",
+                params![request.discord_id, guild_id, request.used_date],
             )? != 1
         {
             return Err(ManashopRepositoryError::StateChanged("mana tap"));
@@ -827,9 +838,17 @@ impl ManashopRepository {
         let Some((buff_id, skimmer_id, raw_data)) = row else {
             return Ok(None);
         };
-        let mut data = BuffData::from_stored(raw_data.as_deref());
+        let data = BuffData::try_from_stored(raw_data.as_deref()).ok();
+        let Some(mut data) = data else {
+            return Ok(None);
+        };
         let current = data.skimmed_total.unwrap_or(0);
-        let rate = data.skim_rate.unwrap_or(0.0);
+        let Some(rate) = data
+            .skim_rate
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+        else {
+            return Ok(None);
+        };
         let skim_amount = ((earning as f64 * rate) as i64).max(1);
         let amount = match data.cap {
             Some(cap) => {
@@ -1007,10 +1026,10 @@ impl ManashopRepository {
             if !guild_ids.contains(&guild_id) {
                 continue;
             }
-            let data = BuffData::from_stored(raw.as_deref());
+            let data = BuffData::try_from_stored(raw.as_deref())?;
             let amount_due = data.amount_due.unwrap_or(0).max(0);
             let default_penalty = data.default_penalty.unwrap_or(1_600).max(0);
-            let penalty_games = data.default_penalty_games.unwrap_or(5);
+            let penalty_games = data.default_penalty_games.unwrap_or(5).max(0);
             let balance = balances::player_balance(&transaction, discord_id, guild_id)?;
             let Some(balance) = balance else {
                 settlements.push(DarkBargainSettlement {
@@ -1063,7 +1082,7 @@ impl ManashopRepository {
                      ) VALUES (?1, ?2, ?3, ?4, 1, CURRENT_TIMESTAMP)
                      ON CONFLICT(discord_id, guild_id) DO UPDATE SET
                          last_bankruptcy_at = excluded.last_bankruptcy_at,
-                         penalty_games_remaining = bankruptcy_state.penalty_games_remaining
+                         penalty_games_remaining = COALESCE(bankruptcy_state.penalty_games_remaining, 0)
                              + excluded.penalty_games_remaining,
                          bankruptcy_count = COALESCE(bankruptcy_state.bankruptcy_count, 0) + 1,
                          updated_at = CURRENT_TIMESTAMP",

@@ -240,9 +240,15 @@ pub fn draw_matches_table(
     let padding = 10_i32;
     let header_height = 32_i32;
     let row_height = 36_i32;
+    let shown_matches = matches.len().min(400);
     let width = columns.iter().map(|(_, width)| width).sum::<i32>() + padding * 2;
-    let height =
-        header_height + i32::try_from(matches.len()).unwrap_or(0) * row_height + padding * 2;
+    let height = header_height
+        .saturating_add(
+            i32::try_from(shown_matches)
+                .unwrap_or(0)
+                .saturating_mul(row_height),
+        )
+        .saturating_add(padding * 2);
     let mut raster = Raster::new(
         usize::try_from(width).unwrap_or(370),
         usize::try_from(height).unwrap_or(52),
@@ -642,7 +648,8 @@ where
 /// Render the insertion-ordered horizontal lane bar chart.
 #[must_use]
 pub fn draw_lane_distribution(lanes: &[(String, f64)]) -> Cursor<Vec<u8>> {
-    let height = lanes.len() * 40 + 60;
+    let lanes = &lanes[..lanes.len().min(100)];
+    let height = lanes.len().saturating_mul(40).saturating_add(60);
     let mut raster = Raster::new(350, height, DISCORD_BG);
     raster.text(15, 15, "Lane Distribution", DISCORD_WHITE, 2);
     for (index, (lane, value)) in lanes.iter().enumerate() {
@@ -790,16 +797,29 @@ pub fn draw_rating_history_chart(
     }
 
     let data = most_recent_first.iter().rev().copied().collect::<Vec<_>>();
-    let glicko = data.iter().map(|entry| entry.rating).collect::<Vec<_>>();
+    let glicko = data
+        .iter()
+        .map(|entry| entry.rating.filter(|value| value.is_finite()))
+        .collect::<Vec<_>>();
     let openskill = data
         .iter()
-        .map(|entry| entry.openskill_mu.map(mu_to_display))
+        .map(|entry| {
+            entry
+                .openskill_mu
+                .filter(|value| value.is_finite())
+                .map(mu_to_display)
+        })
         .collect::<Vec<_>>();
     let combined = glicko
         .iter()
         .chain(&openskill)
         .filter_map(|value| *value)
+        .filter(|value| value.is_finite())
         .collect::<Vec<_>>();
+    if combined.is_empty() {
+        raster.text(230, 190, "No rating data", DISCORD_GREY, 2);
+        return render(raster);
+    }
     let minimum = combined.iter().copied().fold(f64::INFINITY, f64::min);
     let maximum = combined.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let raw_range = (maximum - minimum).max(1.0);
@@ -1080,17 +1100,21 @@ fn draw_advantage_series(
     width: i32,
     dashed: bool,
 ) {
-    let points = values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| projection.point(index, values.len(), *value))
-        .collect::<Vec<_>>();
-    for pair in points.windows(2) {
-        if dashed {
-            draw_dashed_line(raster, pair[0], pair[1], color, width);
-        } else {
-            raster.line(pair[0], pair[1], color, width);
+    let mut previous = None;
+    for (index, value) in values.iter().enumerate() {
+        if !value.is_finite() {
+            previous = None;
+            continue;
         }
+        let current = projection.point(index, values.len(), *value);
+        if let Some(before) = previous {
+            if dashed {
+                draw_dashed_line(raster, before, current, color, width);
+            } else {
+                raster.line(before, current, color, width);
+            }
+        }
+        previous = Some(current);
     }
 }
 
@@ -1184,19 +1208,28 @@ fn draw_dashed_line(
     color: Rgba,
     width: i32,
 ) {
-    let dx = f64::from(end.0 - start.0);
-    let dy = f64::from(end.1 - start.1);
-    let length = dx.hypot(dy).max(1.0);
+    let dx = f64::from(end.0) - f64::from(start.0);
+    let dy = f64::from(end.1) - f64::from(start.1);
+    let max_len = (raster.width.saturating_add(raster.height) as f64).max(1.0) * 2.0;
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length <= 0.0 {
+        return;
+    }
+    let capped_length = length.min(max_len);
     let mut offset = 0.0;
-    while offset < length {
-        let next = (offset + 5.0).min(length);
+    while offset < capped_length {
+        let next = (offset + 5.0).min(capped_length);
         let first = (
-            start.0 + (dx * offset / length).round() as i32,
-            start.1 + (dy * offset / length).round() as i32,
+            start
+                .0
+                .saturating_add((dx * offset / length).round() as i32),
+            start
+                .1
+                .saturating_add((dy * offset / length).round() as i32),
         );
         let second = (
-            start.0 + (dx * next / length).round() as i32,
-            start.1 + (dy * next / length).round() as i32,
+            start.0.saturating_add((dx * next / length).round() as i32),
+            start.1.saturating_add((dy * next / length).round() as i32),
         );
         raster.line(first, second, color, width);
         offset += 8.0;
@@ -2536,12 +2569,18 @@ pub fn draw_rating_distribution_with_median(
     const SPINE: Rgba = Rgba::rgb(0x4f, 0x54, 0x5c);
     const MEDIAN: Rgba = Rgba::rgb(0xf4, 0x7b, 0x67);
 
-    if ratings.is_empty() {
+    let finite_ratings: Vec<f64> = ratings
+        .iter()
+        .copied()
+        .filter(|rating| rating.is_finite())
+        .collect();
+    if finite_ratings.is_empty() {
         let mut raster = Raster::new(640, 390, DISCORD_BG);
         raster.fill_rect(84, TOP, RIGHT, BOTTOM, DISCORD_DARKER);
         raster.text(240, 190, "No rating data", DISCORD_WHITE, 2);
         return render(raster);
     }
+    let ratings = &finite_ratings;
     let mean = ratings.iter().sum::<f64>() / ratings.len() as f64;
     let variance = ratings
         .iter()
@@ -2550,20 +2589,31 @@ pub fn draw_rating_distribution_with_median(
         / ratings.len() as f64;
     let deviation = variance.sqrt();
     let has_spread = deviation > f64::EPSILON * mean.abs().max(1.0);
-    let mut sorted = ratings.to_vec();
+    let mut sorted = ratings.clone();
     sorted.sort_by(f64::total_cmp);
     let minimum = ratings.iter().copied().fold(f64::INFINITY, f64::min);
     let maximum = ratings.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let histogram_start = (minimum / BIN_WIDTH).floor().max(0.0) * BIN_WIDTH;
-    let histogram_end = (maximum / BIN_WIDTH).ceil() * BIN_WIDTH + BIN_WIDTH;
-    let histogram_span = histogram_end - histogram_start;
+    let raw_start = (minimum / BIN_WIDTH).floor() * BIN_WIDTH;
+    let histogram_start = if minimum >= 0.0 {
+        raw_start.max(0.0)
+    } else {
+        raw_start
+    };
+    let histogram_end =
+        ((maximum / BIN_WIDTH).ceil() * BIN_WIDTH + BIN_WIDTH).max(histogram_start + BIN_WIDTH);
+    let histogram_span = (histogram_end - histogram_start).max(BIN_WIDTH);
     let axis_padding = histogram_span * 0.05;
-    let axis_start = (histogram_start - axis_padding).max(0.0);
+    let axis_start = if histogram_start >= 0.0 {
+        (histogram_start - axis_padding).max(0.0)
+    } else {
+        histogram_start - axis_padding
+    };
     let axis_end = histogram_end + axis_padding;
-    let bin_count = ((histogram_span / BIN_WIDTH) as usize).max(1);
+    let bin_count = (histogram_span / BIN_WIDTH).round().clamp(1.0, 200.0) as usize;
+    let bin_step = histogram_span / bin_count as f64;
     let mut bins = vec![0_usize; bin_count];
     for rating in ratings {
-        let index = (((rating - histogram_start) / BIN_WIDTH) as usize).min(bin_count - 1);
+        let index = (((rating - histogram_start) / bin_step) as usize).min(bin_count - 1);
         bins[index] += 1;
     }
 
@@ -2601,7 +2651,7 @@ pub fn draw_rating_distribution_with_median(
     };
     let histogram_peak = bins
         .iter()
-        .map(|count| *count as f64 / (ratings.len() as f64 * BIN_WIDTH))
+        .map(|count| *count as f64 / (ratings.len() as f64 * bin_step))
         .fold(0.0_f64, f64::max);
     let curve_peak = (0..200)
         .map(|index| histogram_start + f64::from(index) / 199.0 * histogram_span)
@@ -2621,14 +2671,14 @@ pub fn draw_rating_distribution_with_median(
         raster.line((LEFT, y), (RIGHT, y), DISCORD_GRID, 1);
     }
     for (index, count) in bins.iter().enumerate() {
-        let left = rating_x(histogram_start + index as f64 * BIN_WIDTH);
-        let right = rating_x(histogram_start + (index + 1) as f64 * BIN_WIDTH);
-        let density = *count as f64 / (ratings.len() as f64 * BIN_WIDTH);
+        let left = rating_x(histogram_start + index as f64 * bin_step);
+        let right = rating_x(histogram_start + (index + 1) as f64 * bin_step);
+        let density = *count as f64 / (ratings.len() as f64 * bin_step);
         let top = BOTTOM - (density / density_peak * PLOT_HEIGHT) as i32;
         raster.fill_rect(left, top, right - 1, BOTTOM, DISCORD_ACCENT.with_alpha(180));
     }
 
-    if has_spread {
+    if has_spread && curve_right > curve_left {
         let mut previous = None;
         for pixel_x in curve_left..=curve_right {
             let x = histogram_start
@@ -2643,7 +2693,7 @@ pub fn draw_rating_distribution_with_median(
         }
     }
 
-    if kde_bandwidth.is_some() {
+    if kde_bandwidth.is_some() && curve_right > curve_left {
         let mut previous = None;
         for pixel_x in curve_left..=curve_right {
             let x = histogram_start
