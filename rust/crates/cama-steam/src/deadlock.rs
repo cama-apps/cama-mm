@@ -8,16 +8,11 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
 use steam_vent::{ConnectionTrait, GameCoordinator, NetMessage, NetworkError};
-use steam_vent_proto_common::{
-    RpcMessage, RpcMessageWithKind,
-    protobuf::{self, Message, MessageField},
-};
+use steam_vent_proto_common::protobuf::{self, Message, MessageField};
 use steam_vent_proto_deadlock::{
     citadel_gcmessages_client::*, citadel_gcmessages_common::*, gcsdk_gcmessages::*,
 };
-use steam_vent_proto_steam::{
-    enums_clientserver::EMsg, steammessages_clientserver_2::CMsgGCClient,
-};
+use steam_vent_proto_steam::steammessages_clientserver_2::CMsgGCClient;
 use tokio::{
     sync::{Mutex, RwLock, broadcast},
     task::JoinHandle,
@@ -783,23 +778,7 @@ fn apply_envelope(
     }
     Ok(*snapshot != previous)
 }
-#[derive(Debug)]
-struct FromGc(CMsgGCClient);
-impl RpcMessageWithKind for FromGc {
-    type KindEnum = EMsg;
-    const KIND: EMsg = EMsg::k_EMsgClientFromGC;
-}
-impl RpcMessage for FromGc {
-    fn parse(reader: &mut dyn std::io::Read) -> protobuf::Result<Self> {
-        CMsgGCClient::parse_from_reader(reader).map(Self)
-    }
-    fn write(&self, writer: &mut dyn std::io::Write) -> protobuf::Result<()> {
-        self.0.write_to_writer(writer)
-    }
-    fn encode_size(&self) -> usize {
-        self.0.compute_size() as usize
-    }
-}
+use crate::handshake::FromGc;
 
 #[cfg(test)]
 mod tests {

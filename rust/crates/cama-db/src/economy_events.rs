@@ -8,7 +8,6 @@
 //! trigger-backed economy-ledger context.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use cama_db_core::balances;
@@ -1365,24 +1364,7 @@ fn float_json(value: f64) -> String {
 }
 
 fn json_string(value: &str) -> String {
-    let mut output = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '\"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            character if character <= '\u{1f}' => {
-                write!(output, "\\u{:04x}", u32::from(character)).expect("write to String");
-            }
-            character => output.push(character),
-        }
-    }
-    output.push('\"');
-    output
+    serde_json::to_string(value).expect("string JSON serialization cannot fail")
 }
 
 #[cfg(test)]

@@ -22,6 +22,16 @@ use serde::{Deserialize, Serialize};
 /// Highest vanity or low-priority share a deployment may configure.
 const MAX_TAX_RATE: f64 = 0.5;
 
+/// Clamp a finite rate to `0.0..=maximum`, defaulting non-finite values to `0.0`.
+#[must_use]
+pub fn normalized_rate(rate: f64, maximum: f64) -> f64 {
+    if rate.is_finite() {
+        rate.clamp(0.0, maximum)
+    } else {
+        0.0
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 static EMPTY_ROSTER: BTreeSet<i64> = BTreeSet::new();
 

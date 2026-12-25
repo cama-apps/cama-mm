@@ -208,7 +208,9 @@ impl DotaHostWorker {
             {
                 return Ok(());
             }
-            let intent = state.lobby_recreation.as_mut().unwrap();
+            let Some(intent) = state.lobby_recreation.as_mut() else {
+                return Ok(());
+            };
             intent.destroy_attempts += 1;
             intent.last_destroy_at = Some(now);
             self.save(record, state, now).await?;

@@ -32,7 +32,6 @@ use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
 use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize, escape_discord_text};
 use cama_domain::mana::ManaEffects;
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::OwnedRwLockReadGuard;
 use tokio::task::JoinHandle;
@@ -1102,10 +1101,13 @@ impl TriviaRuntimeState {
             return Ok(true);
         }
         let players = self.players.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) = blocking("trivia channel penalty", move || {
             players.collect_channel_penalty(user_id, guild_id, "trivia")
         })
-        .await;
+        .await
+        {
+            warn!(user_id, guild_id, %error, "failed to collect trivia wrong-channel penalty");
+        }
         responder
             .followup(
                 InteractionResponse::message(WRONG_CHANNEL_MESSAGE)
@@ -1117,7 +1119,7 @@ impl TriviaRuntimeState {
     }
 
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
+        cama_domain::permissions::is_admin(&self.config.admin_user_ids, user_id, permissions)
     }
 
     fn session_is_active(&self, user_id: i64, guild_id: i64) -> Result<bool, String> {

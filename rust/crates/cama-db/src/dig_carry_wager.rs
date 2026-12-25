@@ -421,14 +421,7 @@ fn tunnel_exists(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<bool, rusqlite::Error> {
-    transaction
-        .query_row(
-            "SELECT 1 FROM tunnels WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|row| row.is_some())
+    cama_db_core::sql::tunnel_exists(transaction, discord_id, guild_id)
 }
 
 #[cfg(test)]

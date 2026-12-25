@@ -397,7 +397,9 @@ impl DigBonusRuntime {
         tokio::spawn(async move {
             tokio::time::sleep(duration).await;
             let runtime = Self { state };
-            let _ = runtime.expire_session_key(&key, Instant::now()).await;
+            if let Err(error) = runtime.expire_session_key(&key, Instant::now()).await {
+                tracing::warn!(%error, "failed to expire dig bonus session");
+            }
         });
     }
 

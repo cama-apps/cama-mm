@@ -1200,11 +1200,7 @@ fn player_exists(
     transaction: &Transaction<'_>,
     key: DigSocialKey,
 ) -> Result<bool, rusqlite::Error> {
-    transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-        params![key.discord_id, key.guild_id],
-        |row| row.get(0),
-    )
+    cama_db_core::sql::player_exists(transaction, key.discord_id, key.guild_id)
 }
 
 fn player_balance(

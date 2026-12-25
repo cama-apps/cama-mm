@@ -9,7 +9,7 @@
 use crate::timezone::resolve_timezone;
 use chrono::{DateTime, Datelike, LocalResult, TimeZone, Timelike, Utc, Weekday};
 
-pub const DEFAULT_TIMEZONE: &str = "America/New_York";
+pub use crate::timezone::DEFAULT_TIMEZONE;
 
 /// Local hour at which a staged strict-mode edit or delete takes effect on
 /// the following day — see [`next_local_morning`].

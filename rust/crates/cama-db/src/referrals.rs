@@ -13,8 +13,7 @@ use cama_db_core::sql;
 use cama_domain::guild::normalize_guild_id;
 use rusqlite::types::Value;
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
-    params_from_iter,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
 };
 use thiserror::Error;
 
@@ -106,14 +105,7 @@ fn player_exists(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<bool, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![discord_id, guild_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|row| row.is_some())
+    cama_db_core::sql::player_exists(connection, discord_id, guild_id)
 }
 
 fn player_games_played(
@@ -147,11 +139,7 @@ fn referral_exists(
 }
 
 fn is_constraint_violation(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(sqlite_error, _)
-            if sqlite_error.code == ErrorCode::ConstraintViolation
-    )
+    cama_db_core::sql::is_constraint_violation(error)
 }
 
 /// Reward both accounts of every referral whose referred player is in their first

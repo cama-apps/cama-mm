@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use cama_db_core::balances;
 use cama_db_core::ledger::{self, LedgerContext};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -566,14 +566,7 @@ fn player_exists(
     user_id: i64,
     guild_id: i64,
 ) -> Result<bool, rusqlite::Error> {
-    Ok(transaction
-        .query_row(
-            "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-            params![user_id, guild_id],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
+    cama_db_core::sql::player_exists(transaction, user_id, guild_id)
 }
 
 #[cfg(test)]

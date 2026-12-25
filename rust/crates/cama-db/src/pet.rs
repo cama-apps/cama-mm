@@ -23,8 +23,7 @@ use cama_domain::pet::{
 };
 use rusqlite::types::{Type, Value, ValueRef};
 use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
-    params_from_iter,
+    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
 };
 use thiserror::Error;
 
@@ -2478,31 +2477,11 @@ fn parse_refund_notice(
 }
 
 fn is_constraint_violation(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::SqliteFailure(inner, _) if inner.code == ErrorCode::ConstraintViolation
-    )
+    cama_db_core::sql::is_constraint_violation(error)
 }
 
 fn json_string(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            character if character.is_control() => {
-                use fmt::Write;
-                let _ = write!(result, "\\u{:04x}", u32::from(character));
-            }
-            character => result.push(character),
-        }
-    }
-    result.push('"');
-    result
+    serde_json::to_string(value).expect("string JSON serialization cannot fail")
 }
 
 #[cfg(test)]

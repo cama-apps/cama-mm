@@ -263,11 +263,7 @@ fn join_names(names: &[String]) -> String {
         [] => String::new(),
         [one] => one.clone(),
         [one, two] => format!("{one} and {two}"),
-        _ => format!(
-            "{} and {}",
-            names[..names.len() - 1].join(", "),
-            names.last().unwrap()
-        ),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
     }
 }
 

@@ -143,13 +143,15 @@ impl DuelEvolutionPort for RepositoryDuelEvolution {
     ) {
         // Python treats upbringing scoring as a fail-open post-settlement
         // side effect. The durable duel result is never rolled back here.
-        let _ = self.0.record_activity(
+        if let Err(error) = self.0.record_activity(
             discord_id,
             Some(guild_id),
             activity,
             source_key,
             occurred_at,
-        );
+        ) {
+            tracing::warn!(discord_id, guild_id, source_key, %error, "failed to record duel pet activity");
+        }
     }
 }
 
@@ -365,13 +367,16 @@ impl DuelInteractionHandler {
             .await
         {
             Ok(_) => {
-                let _ = self
+                if let Err(error) = self
                     .restore_bound_controls(
                         challenge,
                         i64::try_from(receipt.message_id)
                             .map_err(|_| "Discord replacement message ID exceeds SQLite range")?,
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%error, "failed to restore bound duel controls");
+                }
                 Ok(())
             }
             Err(CommandError::Invalid(_)) => {

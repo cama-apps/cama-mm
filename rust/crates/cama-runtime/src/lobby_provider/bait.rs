@@ -561,10 +561,17 @@ impl LobbyInteractionHandler {
             Err(error) => {
                 let baits = self.state.baits.clone();
                 let bait_id = created.bait_id;
-                let _ = blocking("refund unsent lobby bait", move || {
+                if let Err(refund_error) = blocking("refund unsent lobby bait", move || {
                     baits.cancel_unsent_bait(bait_id, unix_now())
                 })
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        bait_id,
+                        error = %refund_error,
+                        "failed to refund unsent lobby bait after send error"
+                    );
+                }
                 return Err(error.into());
             }
         };

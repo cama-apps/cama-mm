@@ -1424,19 +1424,11 @@ fn tick_one_gear(
 }
 
 fn player_exists(connection: &Connection, key: DigBossRuntimeKey) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-        params![key.discord_id, key.guild_id],
-        |row| row.get(0),
-    )
+    cama_db_core::sql::player_exists(connection, key.discord_id, key.guild_id)
 }
 
 fn tunnel_exists(connection: &Connection, key: DigBossRuntimeKey) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tunnels WHERE discord_id=?1 AND guild_id=?2)",
-        params![key.discord_id, key.guild_id],
-        |row| row.get(0),
-    )
+    cama_db_core::sql::tunnel_exists(connection, key.discord_id, key.guild_id)
 }
 
 #[cfg(test)]

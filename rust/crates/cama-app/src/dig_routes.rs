@@ -676,25 +676,7 @@ pub fn route_artifact_multiplier(route: Option<&DigRoute>) -> f64 {
 }
 
 fn json_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            character if character.is_control() => {
-                use std::fmt::Write as _;
-                write!(escaped, "\\u{:04x}", character as u32)
-                    .expect("writing to String cannot fail");
-            }
-            character => escaped.push(character),
-        }
-    }
-    escaped.push('"');
-    escaped
+    serde_json::to_string(value).expect("string JSON serialization cannot fail")
 }
 
 fn field_value_start(raw: &str, key: &str) -> Option<usize> {

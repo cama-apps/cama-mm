@@ -70,7 +70,6 @@ use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_grouped};
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
@@ -5024,13 +5023,15 @@ impl DigInteractionHandler {
                 // repository owns eligibility, daily caps, and duplicate
                 // source-key suppression, so a retry after a provider crash
                 // cannot award the activity twice.
-                let _ = PetEvolutionRepository::new(pet_path).record_activity(
+                if let Err(error) = PetEvolutionRepository::new(pet_path).record_activity(
                     user_id,
                     Some(guild_id),
                     PetActivity::DigCompleted,
                     &source_key,
                     now,
-                );
+                ) {
+                    tracing::warn!(user_id, guild_id, source_key, %error, "failed to record dig pet activity");
+                }
             }
             Ok::<_, String>(outcome)
         })
@@ -8361,7 +8362,7 @@ fn bool_option(options: &[InteractionOption], name: &str) -> Result<Option<bool>
 }
 
 fn is_admin(user_id: i64, permissions: Option<u64>, admin_ids: &BTreeSet<i64>) -> bool {
-    admin_ids.contains(&user_id) || manages_guild(permissions)
+    cama_domain::permissions::is_admin(admin_ids, user_id, permissions)
 }
 
 #[derive(Clone, Copy)]

@@ -52,7 +52,6 @@ use cama_domain::economy_scaling::scale_minigame_jc_delta;
 use cama_domain::formatting::JOPACOIN_EMOTE;
 use cama_domain::mana::Land;
 use cama_domain::mana::mana_day_label_at;
-use cama_domain::permissions::manages_guild;
 use serde_json::json;
 use thiserror::Error;
 use tracing::{error, warn};
@@ -2803,7 +2802,11 @@ fn user_option(context: &CommandContext, name: &str) -> Result<Option<UserOption
 }
 
 fn is_admin(context: &CommandContext, config: &ShopRuntimeConfig) -> bool {
-    config.admin_user_ids.contains(&context.user_id) || manages_guild(context.member_permissions)
+    cama_domain::permissions::is_admin(
+        &config.admin_user_ids,
+        context.user_id,
+        context.member_permissions,
+    )
 }
 fn shop_seed() -> u64 {
     SystemTime::now()

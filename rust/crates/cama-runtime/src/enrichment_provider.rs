@@ -2831,16 +2831,7 @@ fn compact_number(value: Option<i64>) -> String {
     }
 }
 
-fn capitalize(value: &str) -> String {
-    let mut characters = value.chars();
-    let Some(first) = characters.next() else {
-        return String::new();
-    };
-    first
-        .to_uppercase()
-        .chain(characters.flat_map(char::to_lowercase))
-        .collect()
-}
+use cama_domain::formatting::capitalize;
 
 fn history_lane_label(match_row: &PlayerMatch, target_id: i64) -> String {
     let Some(lane_role) = value_i64(&match_row.lane_role) else {

@@ -754,28 +754,7 @@ fn sanitize_terminal_label(value: &str) -> String {
         .collect()
 }
 
-fn skip_control_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    for character in characters.by_ref() {
-        if ('@'..='~').contains(&character) {
-            break;
-        }
-    }
-}
-
-fn skip_osc_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    while let Some(character) = characters.next() {
-        if character == '\u{7}' {
-            break;
-        }
-        if character == '\u{1b}' && characters.peek() == Some(&'\\') {
-            characters.next();
-            break;
-        }
-        if character == '\u{9c}' {
-            break;
-        }
-    }
-}
+use crate::neon_degen::{skip_control_sequence, skip_osc_sequence};
 
 fn render_template(template: &str, facts: &BTreeMap<&str, String>) -> String {
     facts

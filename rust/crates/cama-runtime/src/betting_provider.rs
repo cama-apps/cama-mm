@@ -2322,7 +2322,7 @@ impl BettingInteractionHandler {
                             "base_reward": effects.match_bet_steady_bonus,
                             "adjusted_reward": bonus,
                         });
-                        let _ = blocking("bet Green mana bonus", move || {
+                        if let Err(error) = blocking("bet Green mana bonus", move || {
                             ShopRuntimeRepository::new(path)
                                 .adjust_balance(
                                     user_id,
@@ -2338,7 +2338,17 @@ impl BettingInteractionHandler {
                                 )
                                 .map(|_| ())
                         })
-                        .await;
+                        .await
+                        {
+                            tracing::warn!(
+                                user_id,
+                                guild_id,
+                                pending_match_id,
+                                bonus,
+                                %error,
+                                "failed to credit Green mana bet-placement bonus"
+                            );
+                        }
                     }
                 }
                 let badge = format_mana_badge(&effects);
@@ -3090,12 +3100,15 @@ impl BettingInteractionHandler {
                 .await
         {
             let path = self.database_path.clone();
-            let _ = blocking("bet first leverage marker", move || {
+            if let Err(error) = blocking("bet first leverage marker", move || {
                 BettingServiceRepository::new(path)
                     .mark_first_leverage_used(user_id, Some(guild_id))
                     .map(|_| ())
             })
-            .await;
+            .await
+            {
+                tracing::warn!(user_id, guild_id, %error, "failed to record first leverage marker");
+            }
             return;
         }
         self.neon
@@ -3147,7 +3160,11 @@ impl BettingInteractionHandler {
         };
         if !bonus_spin {
             let Some(channel_id) = channel_id else {
-                let _ = charge_wrong_channel(&self.database_path, user_id, guild_id).await;
+                if let Err(error) =
+                    charge_wrong_channel(&self.database_path, user_id, guild_id).await
+                {
+                    tracing::warn!(user_id, guild_id, %error, "failed to charge gamba wrong-channel penalty");
+                }
                 return respond_ephemeral(
                     responder,
                     "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.",
@@ -3157,7 +3174,11 @@ impl BettingInteractionHandler {
             let guild_raw =
                 u64::try_from(guild_id).map_err(|_| "guild id is negative".to_owned())?;
             if !self.discord.channel_is_gamba(guild_raw, channel_id).await? {
-                let _ = charge_wrong_channel(&self.database_path, user_id, guild_id).await;
+                if let Err(error) =
+                    charge_wrong_channel(&self.database_path, user_id, guild_id).await
+                {
+                    tracing::warn!(user_id, guild_id, channel_id, %error, "failed to charge gamba wrong-channel penalty");
+                }
                 return respond_ephemeral(
                     responder,
                     "The ancient spirits reject your offering... this ground is not consecrated. The reserve collects a single jopacoin as penance.",
@@ -3443,12 +3464,6 @@ impl BettingInteractionHandler {
                     "Insufficient balance. You need {total_cost} {JOPACOIN_EMOTE} ({breakdown}). You have {} {JOPACOIN_EMOTE}.",
                     sender.jopacoin_balance
                 ));
-            }
-            if !players
-                .exists(user_id, Some(guild_id))
-                .map_err(|error| error.to_string())?
-            {
-                return Err("You need to /player register before you can tip.".to_owned());
             }
             if !players
                 .exists(target, Some(guild_id))
