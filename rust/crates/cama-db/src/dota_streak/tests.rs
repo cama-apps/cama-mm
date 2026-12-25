@@ -674,3 +674,45 @@ fn match_streak_recovery_reports_the_originally_debited_withholding() {
     );
     assert_eq!(streak_ledger(&fixture.connection(), 701).len(), 3);
 }
+
+#[test]
+fn credit_match_awards_rejects_zero_bonus_and_duplicate_player() {
+    let fixture = Fixture::new();
+    fixture.player(702, GUILD);
+    let empty = BTreeSet::new();
+    let policy = deduction_policy(&empty, &empty);
+    assert!(matches!(
+        fixture.repository.credit_match_awards_ordered_atomic(
+            &[DotaStreakCredit {
+                discord_id: 702,
+                streak_days: 3,
+                bonus: 0,
+            }],
+            Some(GUILD),
+            9_102,
+            &policy,
+        ),
+        Err(DotaStreakRepositoryError::ZeroBonus)
+    ));
+    assert!(matches!(
+        fixture.repository.credit_match_awards_ordered_atomic(
+            &[
+                DotaStreakCredit {
+                    discord_id: 702,
+                    streak_days: 3,
+                    bonus: 5,
+                },
+                DotaStreakCredit {
+                    discord_id: 702,
+                    streak_days: 3,
+                    bonus: 5,
+                },
+            ],
+            Some(GUILD),
+            9_103,
+            &policy,
+        ),
+        Err(DotaStreakRepositoryError::DuplicatePlayer(702))
+    ));
+    assert!(streak_ledger(&fixture.connection(), 702).is_empty());
+}

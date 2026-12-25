@@ -96,12 +96,12 @@ impl TriviaCommandsRepository {
             "UPDATE players
              SET last_trivia_session = ?1, updated_at = CURRENT_TIMESTAMP
              WHERE discord_id = ?2 AND guild_id = ?3
-               AND (last_trivia_session IS NULL OR last_trivia_session < ?4)",
+               AND (last_trivia_session IS NULL OR last_trivia_session <= ?4)",
             params![
                 now,
                 discord_id,
                 normalize_guild_id(guild_id),
-                now - cooldown_seconds
+                now.saturating_sub(cooldown_seconds)
             ],
         )?;
         transaction.commit()?;
@@ -188,7 +188,7 @@ impl TriviaCommandsRepository {
         )?
         .ok_or_else(missing)?;
         let kept = deductions.net();
-        let tithe = if tithe_rate > 0.0 && kept > 1 {
+        let tithe = if tithe_rate.is_finite() && tithe_rate > 0.0 && kept > 1 {
             let tithe = ((kept as f64 * tithe_rate) as i64).max(1);
             if tithe < kept { tithe } else { 0 }
         } else {

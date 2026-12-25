@@ -89,7 +89,7 @@ impl ScoutRepository {
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, Option<i64>>(2)?,
-                row.get::<_, i64>(3)? != 0,
+                row.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
             ))
         })?;
 

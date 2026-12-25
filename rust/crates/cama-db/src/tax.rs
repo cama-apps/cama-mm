@@ -267,21 +267,7 @@ impl TaxRepository {
         user_id: Option<i64>,
     ) -> Result<usize, TaxRepositoryError> {
         let connection = self.connection()?;
-        let count = if let Some(user_id) = user_id {
-            connection.query_row(
-                "SELECT COUNT(*) FROM economy_ledger_entries
-                 WHERE guild_id=?1 AND account_type='player' AND account_id=?2",
-                params![guild_id, user_id],
-                |row| row.get::<_, i64>(0),
-            )?
-        } else {
-            connection.query_row(
-                "SELECT COUNT(*) FROM economy_ledger_entries WHERE guild_id=?1",
-                [guild_id],
-                |row| row.get::<_, i64>(0),
-            )?
-        };
-        Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+        count_ledger_entries_with(&connection, guild_id, user_id)
     }
 
     pub fn recent_ledger(
@@ -292,37 +278,7 @@ impl TaxRepository {
         user_id: Option<i64>,
     ) -> Result<Vec<TaxLedgerEntry>, TaxRepositoryError> {
         let connection = self.connection()?;
-        let limit = i64::try_from(limit.clamp(1, 100)).unwrap_or(100);
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        let mut entries = Vec::new();
-        if let Some(user_id) = user_id {
-            let mut statement = connection.prepare(
-                "SELECT ledger_id,guild_id,account_type,account_id,delta,
-                        balance_before,balance_after,source,actor_id,
-                        related_type,related_id,reason,metadata,created_at
-                 FROM economy_ledger_entries
-                 WHERE guild_id=?1 AND account_type='player' AND account_id=?2
-                 ORDER BY created_at DESC,ledger_id DESC LIMIT ?3 OFFSET ?4",
-            )?;
-            let rows =
-                statement.query_map(params![guild_id, user_id, limit, offset], ledger_row)?;
-            for row in rows {
-                entries.push(row?);
-            }
-        } else {
-            let mut statement = connection.prepare(
-                "SELECT ledger_id,guild_id,account_type,account_id,delta,
-                        balance_before,balance_after,source,actor_id,
-                        related_type,related_id,reason,metadata,created_at
-                 FROM economy_ledger_entries WHERE guild_id=?1
-                 ORDER BY created_at DESC,ledger_id DESC LIMIT ?2 OFFSET ?3",
-            )?;
-            let rows = statement.query_map(params![guild_id, limit, offset], ledger_row)?;
-            for row in rows {
-                entries.push(row?);
-            }
-        }
-        Ok(entries)
+        recent_ledger_with(&connection, guild_id, limit, offset, user_id)
     }
 
     pub fn source_totals(
@@ -358,8 +314,9 @@ impl TaxRepository {
         guild_id: i64,
         now: i64,
     ) -> Result<TaxGuildSnapshot, TaxRepositoryError> {
-        let connection = self.connection()?;
-        let players = connection.query_row(
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let players = transaction.query_row(
             "SELECT COUNT(*),COALESCE(SUM(jopacoin_balance),0),
                     COALESCE(SUM(CASE WHEN jopacoin_balance>0 THEN jopacoin_balance ELSE 0 END),0),
                     COALESCE(SUM(CASE WHEN jopacoin_balance<0 THEN -jopacoin_balance ELSE 0 END),0),
@@ -376,8 +333,8 @@ impl TaxRepository {
                 ))
             },
         )?;
-        let nonprofit_available = balances::nonprofit_total(&connection, guild_id)?;
-        let loans = connection.query_row(
+        let nonprofit_available = balances::nonprofit_total(&transaction, guild_id)?;
+        let loans = transaction.query_row(
             "SELECT COALESCE(SUM(outstanding_principal),0),
                     COALESCE(SUM(outstanding_fee),0),
                     COUNT(CASE WHEN outstanding_principal>0 THEN 1 END)
@@ -385,13 +342,13 @@ impl TaxRepository {
             [guild_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        let nonprofit_reserved = connection.query_row(
+        let nonprofit_reserved = transaction.query_row(
             "SELECT COALESCE(SUM(fund_amount),0) FROM disburse_proposals
              WHERE guild_id=?1 AND status='active'",
             [guild_id],
             |row| row.get(0),
         )?;
-        let pending_bets = connection.query_row(
+        let pending_bets = transaction.query_row(
             "SELECT COALESCE(SUM(stake),0),COUNT(*) FROM (
              SELECT amount*COALESCE(leverage,1) AS stake FROM bets WHERE guild_id=?1 AND match_id IS NULL
              UNION ALL
@@ -400,8 +357,9 @@ impl TaxRepository {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (dark_bargain_count, dark_bargain_due) =
-            active_dark_bargains(&connection, guild_id, None, now)?;
-        let prediction_exposure = self.prediction_market_exposure_with(&connection, guild_id, 5)?;
+            active_dark_bargains(&transaction, guild_id, None, now)?;
+        let prediction_exposure =
+            self.prediction_market_exposure_with(&transaction, guild_id, 5)?;
         Ok(TaxGuildSnapshot {
             guild_id,
             players: players.0,
@@ -431,8 +389,9 @@ impl TaxRepository {
         ledger_offset: usize,
         now: i64,
     ) -> Result<Option<TaxPlayerSnapshot>, TaxRepositoryError> {
-        let connection = self.connection()?;
-        let player = connection
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let player = transaction
             .query_row(
                 "SELECT discord_username,COALESCE(jopacoin_balance,0)
                  FROM players WHERE discord_id=?1 AND guild_id=?2",
@@ -443,7 +402,7 @@ impl TaxRepository {
         let Some((name, balance)) = player else {
             return Ok(None);
         };
-        let loan = connection
+        let loan = transaction
             .query_row(
                 "SELECT COALESCE(outstanding_principal,0),COALESCE(outstanding_fee,0),
                         COALESCE(total_loans_taken,0),COALESCE(total_fees_paid,0)
@@ -453,7 +412,7 @@ impl TaxRepository {
             )
             .optional()?
             .unwrap_or((0_i64, 0_i64, 0_i64, 0_i64));
-        let bankruptcy = connection
+        let bankruptcy = transaction
             .query_row(
                 "SELECT COALESCE(bankruptcy_count,0),COALESCE(penalty_games_remaining,0)
                  FROM bankruptcy_state WHERE discord_id=?1 AND guild_id=?2",
@@ -463,11 +422,11 @@ impl TaxRepository {
             .optional()?
             .unwrap_or((0_i64, 0_i64));
         let (dark_bargain_count, dark_bargain_due) =
-            active_dark_bargains(&connection, guild_id, Some(discord_id), now)?;
+            active_dark_bargains(&transaction, guild_id, Some(discord_id), now)?;
         let prediction_exposure =
-            self.player_prediction_exposure_with(&connection, discord_id, guild_id)?;
+            self.player_prediction_exposure_with(&transaction, discord_id, guild_id)?;
         let prediction_cost_basis = prediction_exposure.summary.cost_basis;
-        let (pending_dota_stake,pending_deadlock_stake,pending_match_bet_count)=connection.query_row(
+        let (pending_dota_stake,pending_deadlock_stake,pending_match_bet_count)=transaction.query_row(
             "SELECT COALESCE(SUM(CASE WHEN game='dota' THEN stake ELSE 0 END),0),COALESCE(SUM(CASE WHEN game='deadlock' THEN stake ELSE 0 END),0),COUNT(*) FROM (
              SELECT 'dota' AS game,amount*COALESCE(leverage,1) AS stake FROM bets WHERE guild_id=?1 AND discord_id=?2 AND match_id IS NULL
              UNION ALL
@@ -478,9 +437,15 @@ impl TaxRepository {
             .saturating_add(loan_total)
             .saturating_add(dark_bargain_due)
             .saturating_add(prediction_cost_basis);
-        let recent_ledger_total = self.count_ledger_entries(guild_id, Some(discord_id))?;
-        let recent_ledger =
-            self.recent_ledger(guild_id, ledger_limit, ledger_offset, Some(discord_id))?;
+        let recent_ledger_total =
+            count_ledger_entries_with(&transaction, guild_id, Some(discord_id))?;
+        let recent_ledger = recent_ledger_with(
+            &transaction,
+            guild_id,
+            ledger_limit,
+            ledger_offset,
+            Some(discord_id),
+        )?;
         Ok(Some(TaxPlayerSnapshot {
             discord_id,
             guild_id,
@@ -708,7 +673,9 @@ impl TaxRepository {
                         COALESCE(SUM(no_contracts),0) AS no_contracts,
                         COALESCE(SUM(yes_cost_basis_total),0) AS yes_cost_basis,
                         COALESCE(SUM(no_cost_basis_total),0) AS no_cost_basis
-                 FROM prediction_positions GROUP BY prediction_id
+                 FROM prediction_positions
+                 WHERE yes_contracts > 0 OR no_contracts > 0
+                 GROUP BY prediction_id
              ), lvl AS (
                  SELECT prediction_id,
                         MIN(CASE WHEN side='yes_ask' THEN price END) AS top_yes_ask,
@@ -862,7 +829,7 @@ impl TaxRepository {
                     ev: expected.saturating_sub(cost_basis),
                     yes_max_payout: yes_max,
                     no_max_payout: no_max,
-                    max_payout: yes_max.saturating_add(no_max),
+                    max_payout: yes_max.max(no_max),
                 }
             })
             .collect::<Vec<_>>();
@@ -885,6 +852,67 @@ impl TaxRepository {
         );
         Ok(TaxPlayerPredictionExposure { summary, positions })
     }
+}
+
+fn count_ledger_entries_with(
+    connection: &Connection,
+    guild_id: i64,
+    user_id: Option<i64>,
+) -> Result<usize, TaxRepositoryError> {
+    let count: i64 = if let Some(user_id) = user_id {
+        connection.query_row(
+            "SELECT COUNT(*) FROM economy_ledger_entries
+             WHERE guild_id=?1 AND account_type='player' AND account_id=?2",
+            params![guild_id, user_id],
+            |row| row.get(0),
+        )?
+    } else {
+        connection.query_row(
+            "SELECT COUNT(*) FROM economy_ledger_entries WHERE guild_id=?1",
+            [guild_id],
+            |row| row.get(0),
+        )?
+    };
+    Ok(usize::try_from(count.max(0)).unwrap_or(usize::MAX))
+}
+
+fn recent_ledger_with(
+    connection: &Connection,
+    guild_id: i64,
+    limit: usize,
+    offset: usize,
+    user_id: Option<i64>,
+) -> Result<Vec<TaxLedgerEntry>, TaxRepositoryError> {
+    let limit = i64::try_from(limit.clamp(1, 100)).unwrap_or(100);
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let mut entries = Vec::new();
+    if let Some(user_id) = user_id {
+        let mut statement = connection.prepare(
+            "SELECT ledger_id,guild_id,account_type,account_id,delta,
+                    balance_before,balance_after,source,actor_id,
+                    related_type,related_id,reason,metadata,created_at
+             FROM economy_ledger_entries
+             WHERE guild_id=?1 AND account_type='player' AND account_id=?2
+             ORDER BY created_at DESC,ledger_id DESC LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = statement.query_map(params![guild_id, user_id, limit, offset], ledger_row)?;
+        for row in rows {
+            entries.push(row?);
+        }
+    } else {
+        let mut statement = connection.prepare(
+            "SELECT ledger_id,guild_id,account_type,account_id,delta,
+                    balance_before,balance_after,source,actor_id,
+                    related_type,related_id,reason,metadata,created_at
+             FROM economy_ledger_entries WHERE guild_id=?1
+             ORDER BY created_at DESC,ledger_id DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = statement.query_map(params![guild_id, limit, offset], ledger_row)?;
+        for row in rows {
+            entries.push(row?);
+        }
+    }
+    Ok(entries)
 }
 
 fn ledger_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaxLedgerEntry> {

@@ -188,7 +188,9 @@ impl LobbyBaitRepository {
                 params![guild_id, request.lobby_kind.as_str(), request.poster_id],
                 |row| row.get(0),
             )?;
-            if active_for_poster >= request.max_active_bounties_per_poster as i64 {
+            if active_for_poster
+                >= i64::try_from(request.max_active_bounties_per_poster).unwrap_or(i64::MAX)
+            {
                 return Err(LobbyBaitRepositoryError::PosterBountyCapReached {
                     limit: request.max_active_bounties_per_poster,
                 });
@@ -201,7 +203,9 @@ impl LobbyBaitRepository {
                 params![guild_id, request.lobby_kind.as_str()],
                 |row| row.get(0),
             )?;
-            if active_for_lobby >= request.max_active_bounties_per_lobby as i64 {
+            if active_for_lobby
+                >= i64::try_from(request.max_active_bounties_per_lobby).unwrap_or(i64::MAX)
+            {
                 return Err(LobbyBaitRepositoryError::LobbyBountyCapReached {
                     limit: request.max_active_bounties_per_lobby,
                 });

@@ -971,6 +971,19 @@ pub fn sync_gear(
     guild_id: i64,
     now: i64,
 ) -> Result<(), rusqlite::Error> {
+    let mut slots_to_clear = std::collections::BTreeSet::new();
+    for piece in gear {
+        if piece.equipped {
+            slots_to_clear.insert(piece.slot.as_str());
+        }
+    }
+    for slot in slots_to_clear {
+        connection.execute(
+            "UPDATE dig_gear SET equipped=0
+              WHERE discord_id=?1 AND guild_id=?2 AND slot=?3 AND equipped!=0",
+            params![discord_id, guild_id, slot],
+        )?;
+    }
     for piece in gear {
         let changed = connection.execute(
             "UPDATE dig_gear SET slot=?1,tier=?2,durability=?3,equipped=?4,

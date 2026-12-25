@@ -31,8 +31,11 @@ pub fn steam_id_owner(
     }
     connection
         .query_row(
-            "SELECT discord_id FROM players WHERE steam_id=?1
-             UNION SELECT discord_id FROM deadlock_players WHERE steam_id=?1 LIMIT 1",
+            "SELECT discord_id FROM (
+                 SELECT discord_id FROM players WHERE steam_id=?1
+                 UNION
+                 SELECT discord_id FROM deadlock_players WHERE steam_id=?1
+             ) ORDER BY discord_id ASC LIMIT 1",
             [steam_id],
             |row| row.get(0),
         )

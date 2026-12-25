@@ -429,6 +429,7 @@ impl DigBossRuntimeRepository {
                     "paused duel belongs to another tunnel",
                 ));
             }
+            validate_duel(duel)?;
             if !insert_active_duel(&transaction, duel)? {
                 return Err(DigBossRuntimeRepositoryError::DuelAlreadyActive);
             }
@@ -665,6 +666,7 @@ impl DigBossRuntimeRepository {
                 "paused duel owner has no tunnel",
             ));
         }
+        validate_duel(duel)?;
         let written = insert_active_duel(&transaction, duel)?;
         transaction.commit()?;
         Ok(written)
@@ -1069,7 +1071,7 @@ fn apply_tunnel(
             proposed.luminosity,
             proposed.last_lum_update_at,
             proposed.stat_points,
-            proposed.stat_boss_awards_json,
+            proposed.stat_boss_awards_json.as_deref().unwrap_or("[]"),
             proposed.pinnacle_boss_id,
             proposed.pinnacle_phase,
             proposed.pinnacle_hp_remaining,
@@ -1091,17 +1093,37 @@ fn apply_balance(
     transaction: &Transaction<'_>,
     request: DigBossRuntimeCommit<'_>,
 ) -> Result<(), DigBossRuntimeRepositoryError> {
-    let bankruptcy_penalty = request.bankruptcy_penalty.max(0);
-    let vanity_tax = request.vanity_tax.max(0);
-    let low_priority_tax = request.low_priority_tax.max(0);
+    if request.bankruptcy_penalty < 0
+        || request.vanity_tax < 0
+        || request.low_priority_tax < 0
+        || request.audit.is_some_and(|audit| audit.loss_to_reserve < 0)
+    {
+        return Err(DigBossRuntimeRepositoryError::InvalidState(
+            "negative boss tax, penalty, or reserve loss",
+        ));
+    }
+    let bankruptcy_penalty = request.bankruptcy_penalty;
+    let vanity_tax = request.vanity_tax;
+    let low_priority_tax = request.low_priority_tax;
     let withheld = bankruptcy_penalty
-        .saturating_add(vanity_tax)
-        .saturating_add(low_priority_tax);
+        .checked_add(vanity_tax)
+        .and_then(|sum| sum.checked_add(low_priority_tax))
+        .ok_or(DigBossRuntimeRepositoryError::InvalidState(
+            "boss balance arithmetic overflow",
+        ))?;
     let net_delta = request
         .proposed
         .balance
-        .saturating_sub(request.expected.balance);
-    let gross_delta = net_delta.saturating_add(withheld);
+        .checked_sub(request.expected.balance)
+        .ok_or(DigBossRuntimeRepositoryError::InvalidState(
+            "boss balance arithmetic overflow",
+        ))?;
+    let gross_delta =
+        net_delta
+            .checked_add(withheld)
+            .ok_or(DigBossRuntimeRepositoryError::InvalidState(
+                "boss balance arithmetic overflow",
+            ))?;
     if gross_delta == 0
         && withheld == 0
         && request.audit.is_none_or(|audit| audit.loss_to_reserve == 0)
@@ -1154,7 +1176,12 @@ fn apply_balance(
             .related("boss", audit.action_type)
             .metadata(audit.detail_json)
             .set(transaction)?;
-        let next_balance = balance.saturating_add(delta);
+        let next_balance =
+            balance
+                .checked_add(delta)
+                .ok_or(DigBossRuntimeRepositoryError::InvalidState(
+                    "boss balance arithmetic overflow",
+                ))?;
         let changed = transaction.execute(
             "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
               WHERE discord_id=?2 AND guild_id=?3 AND COALESCE(jopacoin_balance,0)=?4",
@@ -1168,11 +1195,14 @@ fn apply_balance(
         if changed != 1 {
             return Err(DigBossRuntimeRepositoryError::InvalidState(conflict));
         }
-        let collected = if index == 0 {
-            audit.loss_to_reserve
-        } else {
-            balance - next_balance
-        };
+        let collected =
+            if index == 0 {
+                audit.loss_to_reserve
+            } else {
+                balance.checked_sub(next_balance).ok_or(
+                    DigBossRuntimeRepositoryError::InvalidState("boss balance arithmetic overflow"),
+                )?
+            };
         balances::credit_nonprofit(transaction, request.expected.key.guild_id, collected)?;
         ledger::clear(transaction)?;
         balance = next_balance;
@@ -1259,6 +1289,18 @@ fn upsert_echo(
             echo.weakened_until,
         ],
     )?;
+    Ok(())
+}
+
+fn validate_duel(duel: &DigBossPausedDuelRow) -> Result<(), DigBossRuntimeRepositoryError> {
+    if !duel.player_hit.is_finite()
+        || !duel.boss_hit.is_finite()
+        || !duel.critical_chance.is_finite()
+    {
+        return Err(DigBossRuntimeRepositoryError::InvalidState(
+            "non-finite duel probability",
+        ));
+    }
     Ok(())
 }
 

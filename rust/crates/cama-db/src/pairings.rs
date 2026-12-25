@@ -196,7 +196,7 @@ impl PairingsRepository {
     pub fn rebuild_all_pairings(&self, guild_id: Option<i64>) -> Result<usize, rusqlite::Error> {
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "DELETE FROM player_pairings WHERE guild_id = ?1",
             params![guild_id],
@@ -207,14 +207,14 @@ impl PairingsRepository {
                 "SELECT m.match_id, m.winning_team, mp.discord_id, mp.team_number
                  FROM matches AS m
                  JOIN match_participants AS mp ON m.match_id = mp.match_id
-                 WHERE m.guild_id = ?1 AND m.winning_team IS NOT NULL
+                 WHERE m.guild_id = ?1 AND m.winning_team IN (1, 2)
                  ORDER BY m.match_id",
             )?;
             statement
                 .query_map(params![guild_id], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
-                .collect::<Result<Vec<(i64, i64, i64, i64)>, _>>()?
+                .collect::<Result<Vec<(i64, i64, i64, Option<i64>)>, _>>()?
         };
 
         let mut matches = BTreeMap::<i64, (i64, Vec<i64>, Vec<i64>)>::new();
@@ -222,10 +222,10 @@ impl PairingsRepository {
             let entry = matches
                 .entry(match_id)
                 .or_insert_with(|| (winning_team, Vec::new(), Vec::new()));
-            if team_number == 1 {
-                entry.1.push(discord_id);
-            } else {
-                entry.2.push(discord_id);
+            match team_number {
+                Some(1) => entry.1.push(discord_id),
+                Some(2) => entry.2.push(discord_id),
+                _ => continue,
             }
         }
 
@@ -279,6 +279,9 @@ pub(crate) fn update_match_pairings(
     team2_ids: &[i64],
     winning_team: i64,
 ) -> Result<(), rusqlite::Error> {
+    if !matches!(winning_team, 1 | 2) {
+        return Ok(());
+    }
     let team1_won = winning_team == 1;
     for (index, player1_id) in team1_ids.iter().enumerate() {
         for player2_id in &team1_ids[index + 1..] {
@@ -440,6 +443,7 @@ fn build_summary(
     min_games: i64,
     limit: usize,
 ) -> PlayerPairingSummary {
+    let min_games = min_games.max(1);
     let mut teammates = Vec::new();
     let mut opponents = Vec::new();
     for pairing in pairings {

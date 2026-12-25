@@ -109,7 +109,7 @@ impl DigAbandonRuntimeRepository {
         let connection = open_runtime_connection(&self.path)?;
         connection
             .query_row(
-                "SELECT t.depth, COALESCE(t.prestige_level, 0), p.jopacoin_balance
+                "SELECT t.depth, COALESCE(t.prestige_level, 0), COALESCE(p.jopacoin_balance, 0)
                    FROM tunnels t
                    JOIN players p
                      ON p.discord_id=t.discord_id AND p.guild_id=t.guild_id
@@ -136,7 +136,8 @@ impl DigAbandonRuntimeRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = transaction
             .query_row(
-                "SELECT t.depth, COALESCE(t.prestige_level, 0), p.jopacoin_balance
+                "SELECT t.depth, COALESCE(t.prestige_level, 0),
+                        p.discord_id IS NOT NULL, COALESCE(p.jopacoin_balance, 0)
                    FROM tunnels t
                    LEFT JOIN players p
                      ON p.discord_id=t.discord_id AND p.guild_id=t.guild_id
@@ -149,18 +150,19 @@ impl DigAbandonRuntimeRepository {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((depth, prestige_level, balance)) = current else {
+        let Some((depth, prestige_level, has_player, balance_before)) = current else {
             return Ok(DigAbandonSettlementOutcome::MissingTunnel);
         };
-        let Some(balance_before) = balance else {
+        if !has_player {
             return Ok(DigAbandonSettlementOutcome::MissingPlayer);
-        };
-        if depth != request.expected.depth {
+        }
+        if depth != request.expected.depth || prestige_level != request.expected.prestige_level {
             return Ok(DigAbandonSettlementOutcome::Conflict);
         }
         if depth < 10 {
@@ -212,19 +214,21 @@ impl DigAbandonRuntimeRepository {
         if paused_duel != expected_duel {
             return Ok(DigAbandonSettlementOutcome::Conflict);
         }
+        let progress: String = transaction.query_row(
+            "SELECT COALESCE(boss_progress,'{}') FROM tunnels
+              WHERE discord_id=?1 AND guild_id=?2",
+            params![
+                request.expected.key.discord_id,
+                request.expected.key.guild_id
+            ],
+            |row| row.get(0),
+        )?;
         if let Some(expected_progress) = request.boss_stake.expected_boss_progress {
-            let progress: String = transaction.query_row(
-                "SELECT COALESCE(boss_progress,'{}') FROM tunnels
-                  WHERE discord_id=?1 AND guild_id=?2",
-                params![
-                    request.expected.key.discord_id,
-                    request.expected.key.guild_id
-                ],
-                |row| row.get(0),
-            )?;
             if progress != expected_progress {
                 return Ok(DigAbandonSettlementOutcome::Conflict);
             }
+        } else if progress.contains("carried_wager") || progress.contains("carried_risk_tier") {
+            return Ok(DigAbandonSettlementOutcome::Conflict);
         }
         if paused_duel.is_some() {
             transaction.execute(
@@ -240,6 +244,13 @@ impl DigAbandonRuntimeRepository {
         } else {
             request.boss_stake.balance_delta
         };
+        let total_delta = request
+            .refund
+            .checked_add(boss_stake_delta)
+            .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, request.refund))?;
+        let balance_after = balance_before
+            .checked_add(total_delta)
+            .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, balance_before))?;
 
         if request.refund != 0 {
             LedgerContext::new("dig", "dig abandon credit")
@@ -249,7 +260,7 @@ impl DigAbandonRuntimeRepository {
                 .set(&transaction)?;
             let update = transaction.execute(
                 "UPDATE players
-                    SET jopacoin_balance=jopacoin_balance+?1,
+                    SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
                         updated_at=CURRENT_TIMESTAMP
                   WHERE discord_id=?2 AND guild_id=?3",
                 params![
@@ -272,7 +283,7 @@ impl DigAbandonRuntimeRepository {
                 .set(&transaction)?;
             let update = transaction.execute(
                 "UPDATE players
-                    SET jopacoin_balance=jopacoin_balance+?1,
+                    SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
                         updated_at=CURRENT_TIMESTAMP
                   WHERE discord_id=?2 AND guild_id=?3",
                 params![
@@ -306,12 +317,14 @@ impl DigAbandonRuntimeRepository {
                     pinnacle_hp_remaining=NULL,
                     pinnacle_last_engaged_at=NULL,
                     route_state=NULL
-              WHERE discord_id=?2 AND guild_id=?3 AND depth=?4",
+              WHERE discord_id=?2 AND guild_id=?3 AND depth=?4
+                AND COALESCE(prestige_level, 0)=?5",
             params![
                 request.boss_progress_json,
                 request.expected.key.discord_id,
                 request.expected.key.guild_id,
                 request.expected.depth,
+                request.expected.prestige_level,
             ],
         )?;
         if updated == 0 {
@@ -325,7 +338,7 @@ impl DigAbandonRuntimeRepository {
             params![
                 request.expected.key.guild_id,
                 request.expected.key.discord_id,
-                request.refund.saturating_add(boss_stake_delta),
+                total_delta,
                 request.detail_json,
                 request.created_at,
             ],
@@ -337,9 +350,7 @@ impl DigAbandonRuntimeRepository {
                 depth_lost: depth,
                 prestige_level,
                 balance_before,
-                balance_after: balance_before
-                    .saturating_add(request.refund)
-                    .saturating_add(boss_stake_delta),
+                balance_after,
                 audit_action_id,
             },
         ))

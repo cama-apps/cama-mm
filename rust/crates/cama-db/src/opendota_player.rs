@@ -198,11 +198,40 @@ impl OpenDotaPlayerRepository {
              DO UPDATE SET is_primary=excluded.is_primary",
             params![discord_id, steam_id, i64::from(is_primary), added_at],
         )?;
-        if is_primary {
+        let effective_primary = if is_primary {
+            Some(steam_id)
+        } else {
+            let has_primary: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM player_steam_ids WHERE discord_id=?1 AND is_primary=1)",
+                [discord_id],
+                |row| row.get(0),
+            )?;
+            if !has_primary {
+                let fallback: Option<i64> = transaction
+                    .query_row(
+                        "SELECT steam_id FROM player_steam_ids
+                         WHERE discord_id=?1 ORDER BY added_at ASC, id ASC LIMIT 1",
+                        [discord_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(promoted) = fallback {
+                    transaction.execute(
+                        "UPDATE player_steam_ids SET is_primary=1
+                         WHERE discord_id=?1 AND steam_id=?2",
+                        params![discord_id, promoted],
+                    )?;
+                }
+                fallback
+            } else {
+                None
+            }
+        };
+        if let Some(primary_steam_id) = effective_primary {
             transaction.execute(
                 "UPDATE players SET steam_id=?1,updated_at=CURRENT_TIMESTAMP
                  WHERE discord_id=?2",
-                params![steam_id, discord_id],
+                params![primary_steam_id, discord_id],
             )?;
         }
         if membership_added {
@@ -444,6 +473,14 @@ impl OpenDotaPlayerRepository {
             return Ok(linked);
         }
         let connection = self.connection()?;
+        let junction_claimed: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM player_steam_ids WHERE steam_id=?1)",
+            [steam_id],
+            |row| row.get(0),
+        )?;
+        if junction_claimed {
+            return Ok(None);
+        }
         connection
             .query_row(
                 "SELECT discord_id,guild_id,discord_username,steam_id,dotabuff_url
@@ -582,9 +619,7 @@ fn refresh_wrapped_enrichment_facts(
                 guild_id,
                 match_id,
                 discord_id,
-                player
-                    .and_then(|fields| fields.get("actions_per_min"))
-                    .and_then(JsonValue::as_i64),
+                number_f64(player.and_then(|fields| fields.get("actions_per_min"))),
                 player
                     .and_then(|fields| fields.get("courier_kills"))
                     .and_then(JsonValue::as_i64),
@@ -647,8 +682,11 @@ fn other_owner(
     }
     connection
         .query_row(
-            "SELECT discord_id FROM players WHERE steam_id=?1 AND discord_id!=?2
-             UNION SELECT discord_id FROM deadlock_players WHERE steam_id=?1 AND discord_id!=?2 LIMIT 1",
+            "SELECT discord_id FROM (
+                 SELECT discord_id FROM players WHERE steam_id=?1 AND discord_id!=?2
+                 UNION
+                 SELECT discord_id FROM deadlock_players WHERE steam_id=?1 AND discord_id!=?2
+             ) ORDER BY discord_id ASC LIMIT 1",
             params![steam_id, discord_id],
             |row| row.get(0),
         )

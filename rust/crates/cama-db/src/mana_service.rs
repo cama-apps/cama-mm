@@ -124,10 +124,12 @@ impl ManaRepository {
         let connection = self.connection()?;
         connection
             .query_row(
-                "SELECT current_land, assigned_date, consumed_today,
-                        white_shield_remaining
+                "SELECT current_land, assigned_date,
+                        COALESCE(consumed_today, 0),
+                        COALESCE(white_shield_remaining, 0)
                  FROM player_mana
-                 WHERE discord_id = ?1 AND guild_id = ?2",
+                 WHERE discord_id = ?1 AND guild_id = ?2
+                   AND current_land IS NOT NULL AND assigned_date IS NOT NULL",
                 params![discord_id, guild_id],
                 |row| {
                     Ok(ManaRow {
@@ -185,10 +187,12 @@ impl ManaRepository {
         let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT discord_id, current_land, assigned_date, consumed_today,
-                    white_shield_remaining
+            "SELECT discord_id, current_land, assigned_date,
+                    COALESCE(consumed_today, 0),
+                    COALESCE(white_shield_remaining, 0)
              FROM player_mana
              WHERE guild_id = ?1 AND discord_id > 0
+               AND current_land IS NOT NULL AND assigned_date IS NOT NULL
              ORDER BY discord_id",
         )?;
         let rows = statement.query_map([guild_id], |row| {
@@ -279,7 +283,7 @@ impl ManaRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let statement = format!(
             "UPDATE player_mana SET {} = 1, updated_at = CURRENT_TIMESTAMP
-             WHERE discord_id = ?1 AND guild_id = ?2 AND {} = 0",
+             WHERE discord_id = ?1 AND guild_id = ?2 AND COALESCE({}, 0) = 0",
             buff.column(),
             buff.column()
         );
@@ -297,13 +301,15 @@ impl ManaRepository {
         let guild_id = normalize_guild_id(guild_id);
         let connection = self.connection()?;
         let statement = format!(
-            "SELECT {} FROM player_mana WHERE discord_id = ?1 AND guild_id = ?2",
+            "SELECT COALESCE({}, 0) FROM player_mana WHERE discord_id = ?1 AND guild_id = ?2",
             buff.column()
         );
         connection
-            .query_row(&statement, params![discord_id, guild_id], |row| row.get(0))
+            .query_row(&statement, params![discord_id, guild_id], |row| {
+                row.get::<_, i64>(0)
+            })
             .optional()
-            .map(|value| value.unwrap_or(false))
+            .map(|value| value.unwrap_or(0) != 0)
             .map_err(Into::into)
     }
 }

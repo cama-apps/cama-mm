@@ -39,7 +39,7 @@ impl Fixture {
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL DEFAULT 0,
                      depth INTEGER DEFAULT 0,
-                     pinnacle_phase INTEGER DEFAULT 1,
+                     pinnacle_phase INTEGER DEFAULT 0,
                      boss_progress TEXT,
                      PRIMARY KEY (discord_id, guild_id)
                  );
@@ -233,4 +233,46 @@ fn missing_tunnel_is_distinct_from_missing_player() {
         .expect("read")
         .expect("tunnel");
     assert_eq!(snapshot.balance, None, "the tunnel has no player row");
+}
+
+#[test]
+fn fractional_float_wager_is_invalid_and_missing_clear_is_noop() {
+    let fixture = Fixture::new();
+    fixture.seed(
+        GUILD,
+        350,
+        2,
+        r#"{"350":{"boss_id":"forgotten_king","carried_wager":12.5}}"#,
+        100,
+    );
+    let snapshot = fixture
+        .repository
+        .snapshot(key(GUILD))
+        .expect("read")
+        .expect("tunnel");
+    assert_eq!(
+        snapshot.entry(350).expect("350 entry").wager,
+        PersistedWager::Invalid
+    );
+
+    let cleared = fixture
+        .repository
+        .clear_carry_markers(&snapshot, 25)
+        .expect("clear missing boundary");
+    assert_eq!(
+        cleared,
+        ClearCarryOutcome::Cleared {
+            boss_progress: snapshot.boss_progress,
+        }
+    );
+    let raw: String = fixture
+        .connection()
+        .query_row(
+            "SELECT boss_progress FROM tunnels WHERE discord_id=?1 AND guild_id=?2",
+            params![ACTOR, GUILD],
+            |row| row.get(0),
+        )
+        .expect("raw progress");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
+    assert!(parsed.get("25").is_none());
 }

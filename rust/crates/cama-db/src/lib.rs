@@ -78,23 +78,45 @@ pub const EXPECTED_MIGRATIONS_TEXT: &str = include_str!("../../../schema/expecte
 
 const REQUIRED_TABLES: &[&str] = &[
     "app_kv",
+    "autobet_investments",
     "bankruptcy_state",
     "bet_settlement_taxes",
     "bets",
-    "deadlock_players",
-    "deadlock_ratings",
-    "deadlock_queue",
-    "deadlock_matches",
+    "deadlock_audit_events",
+    "deadlock_betting_funds",
+    "deadlock_betting_investments",
+    "deadlock_betting_liquidity",
     "deadlock_betting_markets",
-    "deadlock_wagers",
+    "deadlock_economic_receipts",
     "deadlock_host_jobs",
-    "dig_active_duels",
-    "dig_artifacts",
+    "deadlock_lobby_publications",
+    "deadlock_matches",
+    "deadlock_participants",
+    "deadlock_players",
+    "deadlock_queue",
+    "deadlock_rating_events",
+    "deadlock_ratings",
+    "deadlock_wagers",
+    "dig_achievements",
     "dig_actions",
+    "dig_active_duels",
+    "dig_artifact_registry",
+    "dig_artifacts",
     "dig_boss_echoes",
+    "dig_dm_memory",
     "dig_gear",
+    "dig_guild_modifiers",
     "dig_inventory",
+    "dig_personality",
+    "dig_quests",
+    "dig_weather",
+    "disburse_history",
+    "disburse_proposals",
+    "disburse_vote_history",
+    "disburse_votes",
     "dota_sessions",
+    "dota_spectator_subscriptions",
+    "dota_spectators",
     "double_or_nothing_spins",
     "draft_financial_effects",
     "draft_finalization_jobs",
@@ -107,20 +129,24 @@ const REQUIRED_TABLES: &[&str] = &[
     "first_game_pool_claims",
     "first_game_pool_funding_days",
     "guild_config",
-    "loan_state",
+    "hostile_loss_events",
     "llm_request_attempts",
+    "loan_state",
     "lobby_bait_catches",
     "lobby_baits",
     "lobby_state",
     "lobby_suspensions",
+    "lobby_target_subscriptions",
     "low_priority_state",
     "mafia_actions",
     "mafia_bounties",
     "mafia_games",
+    "mafia_meta",
     "mafia_optout",
     "mafia_phase_reminders",
     "mafia_players",
     "mafia_signups",
+    "mana_protection_events",
     "manashop_buffs",
     "manashop_daily_uses",
     "manashop_purchases",
@@ -129,10 +155,12 @@ const REQUIRED_TABLES: &[&str] = &[
     "match_corrections",
     "match_discovery_attempts",
     "match_draft_analysis",
+    "match_gc_statistics",
     "match_participants",
     "match_predictions",
     "matches",
     "moderation_events",
+    "neon_events",
     "nonprofit_fund",
     "openskill_rating_events",
     "openskill_rating_revisions",
@@ -140,36 +168,54 @@ const REQUIRED_TABLES: &[&str] = &[
     "package_deal_purchases",
     "package_deals",
     "pending_matches",
-    "player_mana",
-    "player_pairings",
-    "player_steam_ids",
-    "players",
     "pet_accessories",
     "pet_brawls",
     "pet_diary_hatches",
     "pet_evolution_daily",
     "pet_keepsakes",
     "pet_refund_windows",
+    "pet_stable_state",
     "pet_supplies",
     "pets",
-    "reminder_preferences",
+    "player_curfew_pending_changes",
+    "player_curfew_windows",
+    "player_display_names",
+    "player_mana",
+    "player_pairings",
+    "player_pool_bets",
+    "player_stakes",
+    "player_steam_ids",
+    "player_trivia_questions",
+    "player_trivia_sessions",
+    "players",
     "prediction_fair_snapshots",
     "prediction_levels",
     "prediction_positions",
     "prediction_trades",
     "predictions",
+    "push_notification_targets",
     "rating_history",
+    "recalibration_state",
     "referrals",
+    "reminder_preferences",
     "schema_migrations",
     "slow_drip_claims",
     "soft_avoids",
+    "spectator_bets",
+    "survey_answers",
+    "survey_questions",
+    "survey_recipients",
+    "surveys",
+    "tax_fine_cooldowns",
     "tip_transactions",
     "trivia_sessions",
     "tunnels",
     "vanity_tax_enforcements",
+    "vanity_tax_exemptions",
     "wednesday_pool_claims",
-    "wrapped_enrichment_facts",
     "wheel_spins",
+    "wrapped_enrichment_facts",
+    "wrapped_generation",
 ];
 
 /// A non-mutating report of database integrity and the required Rust schema.
@@ -364,114 +410,20 @@ mod tests {
         let mut connection = Connection::open(file.path()).expect("open temporary SQLite database");
         connection
             .execute_batch(
-                "
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE dig_actions (id INTEGER PRIMARY KEY);
-                CREATE TABLE dig_boss_echoes (id INTEGER PRIMARY KEY);
-                CREATE TABLE dig_gear (id INTEGER PRIMARY KEY);
-                CREATE TABLE dig_inventory (id INTEGER PRIMARY KEY);
-                CREATE TABLE dota_sessions (id INTEGER PRIMARY KEY);
-                CREATE TABLE double_or_nothing_spins (id INTEGER PRIMARY KEY);
-                CREATE TABLE draft_financial_effects (effect_key TEXT PRIMARY KEY);
-                CREATE TABLE draft_finalization_jobs (completion_key TEXT PRIMARY KEY);
-                CREATE TABLE duel_challenges (id INTEGER PRIMARY KEY);
-                CREATE TABLE app_kv (id INTEGER PRIMARY KEY);
-                CREATE TABLE bankruptcy_state (id INTEGER PRIMARY KEY);
-                CREATE TABLE bet_settlement_taxes (id INTEGER PRIMARY KEY);
-                CREATE TABLE bets (bet_id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_players (id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_ratings (id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_queue (id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_matches (id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_betting_markets (id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_wagers (id INTEGER PRIMARY KEY);
-                CREATE TABLE deadlock_host_jobs (id INTEGER PRIMARY KEY);
-                CREATE TABLE dig_active_duels (id INTEGER PRIMARY KEY);
-                CREATE TABLE dig_artifacts (id INTEGER PRIMARY KEY);
-                CREATE TABLE schema_migrations (
-                    name TEXT PRIMARY KEY,
-                    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                );
-                CREATE TABLE players (discord_id INTEGER PRIMARY KEY);
-                CREATE TABLE matches (match_id INTEGER PRIMARY KEY);
-                CREATE TABLE match_bans (id INTEGER PRIMARY KEY);
-                CREATE TABLE match_correction_claims (id INTEGER PRIMARY KEY);
-                CREATE TABLE match_corrections (id INTEGER PRIMARY KEY);
-                CREATE TABLE match_discovery_attempts (attempt_id INTEGER PRIMARY KEY);
-                CREATE TABLE match_draft_analysis (match_id INTEGER PRIMARY KEY);
-                CREATE TABLE match_participants (match_id INTEGER, discord_id INTEGER);
-                CREATE TABLE match_predictions (id INTEGER PRIMARY KEY);
-                CREATE TABLE rating_history (id INTEGER PRIMARY KEY);
-                CREATE TABLE referrals (id INTEGER PRIMARY KEY);
-                CREATE TABLE lobby_state (id INTEGER PRIMARY KEY);
-                CREATE TABLE lobby_suspensions (id INTEGER PRIMARY KEY);
-                CREATE TABLE moderation_events (id INTEGER PRIMARY KEY);
-                CREATE TABLE openskill_rating_events (id INTEGER PRIMARY KEY);
-                CREATE TABLE openskill_rating_revisions (id INTEGER PRIMARY KEY);
-                CREATE TABLE openskill_replay_jobs (id INTEGER PRIMARY KEY);
-                CREATE TABLE pending_matches (id INTEGER PRIMARY KEY);
-                CREATE TABLE nonprofit_fund (guild_id INTEGER PRIMARY KEY);
-                CREATE TABLE economy_daily_events (event_id INTEGER PRIMARY KEY);
-                CREATE TABLE economy_daily_snapshots (guild_id INTEGER PRIMARY KEY);
-                CREATE TABLE economy_ledger_context (singleton INTEGER PRIMARY KEY);
-                CREATE TABLE economy_ledger_entries (entry_id INTEGER PRIMARY KEY);
-                CREATE TABLE economy_policy_state (guild_id INTEGER PRIMARY KEY);
-                CREATE TABLE first_game_pool_claims (id INTEGER PRIMARY KEY);
-                CREATE TABLE first_game_pool_funding_days (id INTEGER PRIMARY KEY);
-                CREATE TABLE wednesday_pool_claims (id INTEGER PRIMARY KEY);
-                CREATE TABLE guild_config (guild_id INTEGER PRIMARY KEY);
-                CREATE TABLE low_priority_state (
-                    discord_id INTEGER,
-                    guild_id INTEGER,
-                    PRIMARY KEY (discord_id, guild_id)
-                );
-                CREATE TABLE mafia_actions (id INTEGER PRIMARY KEY);
-                CREATE TABLE mafia_bounties (id INTEGER PRIMARY KEY);
-                CREATE TABLE mafia_games (game_id INTEGER PRIMARY KEY);
-                CREATE TABLE mafia_optout (id INTEGER PRIMARY KEY);
-                CREATE TABLE mafia_phase_reminders (id INTEGER PRIMARY KEY);
-                CREATE TABLE mafia_players (id INTEGER PRIMARY KEY);
-                CREATE TABLE mafia_signups (id INTEGER PRIMARY KEY);
-                CREATE TABLE manashop_buffs (id INTEGER PRIMARY KEY);
-                CREATE TABLE manashop_daily_uses (id INTEGER PRIMARY KEY);
-                CREATE TABLE manashop_purchases (id INTEGER PRIMARY KEY);
-                CREATE TABLE loan_state (discord_id INTEGER, guild_id INTEGER);
-                CREATE TABLE llm_request_attempts (attempt_id INTEGER PRIMARY KEY);
-                CREATE TABLE lobby_bait_catches (bait_id INTEGER, user_id INTEGER, PRIMARY KEY (bait_id, user_id));
-                CREATE TABLE lobby_baits (bait_id INTEGER PRIMARY KEY);
-                CREATE TABLE package_deals (id INTEGER PRIMARY KEY);
-                CREATE TABLE package_deal_purchases (id INTEGER PRIMARY KEY);
-                CREATE TABLE player_pairings (id INTEGER PRIMARY KEY);
-                CREATE TABLE player_mana (id INTEGER PRIMARY KEY);
-                CREATE TABLE player_steam_ids (id INTEGER PRIMARY KEY);
-                CREATE TABLE pet_accessories (id INTEGER PRIMARY KEY);
-                CREATE TABLE pet_brawls (brawl_id INTEGER PRIMARY KEY);
-                CREATE TABLE pet_diary_hatches (pet_id INTEGER PRIMARY KEY);
-                CREATE TABLE pet_keepsakes (
-                    discord_id INTEGER, guild_id INTEGER, game_day INTEGER,
-                    PRIMARY KEY (discord_id, guild_id, game_day)
-                );
-                CREATE TABLE pet_evolution_daily (id INTEGER PRIMARY KEY);
-                CREATE TABLE pet_refund_windows (id INTEGER PRIMARY KEY);
-                CREATE TABLE pet_supplies (id INTEGER PRIMARY KEY);
-                CREATE TABLE pets (pet_id INTEGER PRIMARY KEY);
-                CREATE TABLE reminder_preferences (discord_id INTEGER PRIMARY KEY);
-                CREATE TABLE prediction_fair_snapshots (id INTEGER PRIMARY KEY);
-                CREATE TABLE prediction_levels (id INTEGER PRIMARY KEY);
-                CREATE TABLE prediction_positions (id INTEGER PRIMARY KEY);
-                CREATE TABLE prediction_trades (id INTEGER PRIMARY KEY);
-                CREATE TABLE predictions (id INTEGER PRIMARY KEY);
-                CREATE TABLE slow_drip_claims (id INTEGER PRIMARY KEY);
-                CREATE TABLE soft_avoids (id INTEGER PRIMARY KEY);
-                CREATE TABLE tip_transactions (id INTEGER PRIMARY KEY);
-                CREATE TABLE trivia_sessions (id INTEGER PRIMARY KEY);
-                CREATE TABLE tunnels (id INTEGER PRIMARY KEY);
-                CREATE TABLE vanity_tax_enforcements (id INTEGER PRIMARY KEY);
-                CREATE TABLE wrapped_enrichment_facts (match_id INTEGER PRIMARY KEY);
-                CREATE TABLE wheel_spins (spin_id INTEGER PRIMARY KEY);
-                ",
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE schema_migrations (
+                     name TEXT PRIMARY KEY,
+                     applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                 );",
             )
-            .expect("create compatibility schema");
+            .expect("create compatibility migration table");
+        for table in REQUIRED_TABLES {
+            if *table != "schema_migrations" {
+                connection
+                    .execute_batch(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY);"))
+                    .expect("create required compatibility table");
+            }
+        }
         let transaction = connection
             .transaction()
             .expect("seed compatibility migration ledger");

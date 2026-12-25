@@ -408,8 +408,9 @@ impl WrappedActivityRepository {
                       JOIN mafia_players target ON target.game_id = s.game_id AND target.discord_id = s.target_id
                       JOIN mafia_games g ON g.game_id = s.game_id
                      WHERE s.actor_id = ?2 AND s.action_type = 'SAVE'
-                       AND target.eliminated_phase IS NULL AND EXISTS (
+                       AND EXISTS (
                            SELECT 1 FROM mafia_actions k WHERE k.game_id = s.game_id
+                              AND k.day_number = s.day_number
                               AND k.action_type = 'KILL' AND k.target_id = s.target_id)
                        AND {settled}),
                    (SELECT COUNT(*) FROM mafia_actions i
@@ -546,9 +547,12 @@ impl WrappedActivityRepository {
         let rank = ServerRank::among(
             &totals(
                 &connection,
-                "SELECT discord_id, SUM(amount * COALESCE(leverage, 1)) FROM bets
-                  WHERE guild_id = ?1 AND bet_time >= ?2 AND bet_time < ?3
-               GROUP BY discord_id",
+                "SELECT b.discord_id, SUM(b.amount * COALESCE(b.leverage, 1))
+                   FROM bets b
+                   JOIN matches m ON m.match_id = b.match_id AND m.guild_id = b.guild_id
+                  WHERE b.guild_id = ?1 AND m.winning_team IS NOT NULL
+                    AND b.bet_time >= ?2 AND b.bet_time < ?3
+               GROUP BY b.discord_id",
                 guild_id,
                 window,
             )?,

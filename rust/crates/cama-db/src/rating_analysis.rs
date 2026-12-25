@@ -185,7 +185,8 @@ impl RatingAnalysisRepository {
                     mp.openskill_radiant_win_prob,
                     mp.openskill_raw_radiant_win_prob
              FROM matches m JOIN match_predictions mp ON m.match_id=mp.match_id
-             WHERE m.guild_id=?1 ORDER BY m.match_date ASC",
+             WHERE m.guild_id=?1 AND m.winning_team IS NOT NULL
+             ORDER BY m.match_date ASC",
         )?;
         let rows = statement
             .query_map([guild_id], |row| {

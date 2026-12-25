@@ -58,8 +58,12 @@ pub enum DotaStreakRepositoryError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Dota streak arithmetic exceeded SQLite's signed 64-bit range")]
     AmountOverflow,
-    #[error("Dota streak bonus must be non-negative")]
+    #[error("Dota streak bonus must be positive")]
     NegativeBonus,
+    #[error("Dota streak bonus must be greater than zero")]
+    ZeroBonus,
+    #[error("duplicate player {0} in Dota streak awards")]
+    DuplicatePlayer(i64),
     #[error("player {discord_id} does not exist in guild {guild_id}")]
     MissingPlayer { discord_id: i64, guild_id: i64 },
 }
@@ -160,8 +164,19 @@ impl DotaStreakRepository {
         if credits.is_empty() {
             return Ok(Vec::new());
         }
-        if credits.iter().any(|credit| credit.bonus < 0) {
-            return Err(DotaStreakRepositoryError::NegativeBonus);
+        let mut seen = BTreeSet::new();
+        for credit in credits {
+            if credit.bonus < 0 {
+                return Err(DotaStreakRepositoryError::NegativeBonus);
+            }
+            if credit.bonus == 0 {
+                return Err(DotaStreakRepositoryError::ZeroBonus);
+            }
+            if !seen.insert(credit.discord_id) {
+                return Err(DotaStreakRepositoryError::DuplicatePlayer(
+                    credit.discord_id,
+                ));
+            }
         }
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;

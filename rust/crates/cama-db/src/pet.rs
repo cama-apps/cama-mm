@@ -433,7 +433,7 @@ impl PetRepository {
             .query_row(
                 &format!(
                     "SELECT {PET_COLUMNS} FROM pets
-                     WHERE pet_id=?1 AND guild_id=?2 AND died_at IS NULL AND is_active=1"
+                     WHERE pet_id=?1 AND guild_id=?2 AND is_active=1"
                 ),
                 params![pet_id, guild_id],
                 pet_row,
@@ -455,9 +455,10 @@ impl PetRepository {
         let in_brawl = transaction
             .query_row(
                 "SELECT 1 FROM pet_brawls
-                 WHERE guild_id = ?1 AND status = 'active'
+                 WHERE guild_id = ?1
+                   AND (status = 'active' OR (status = 'pending' AND expires_at > ?3))
                    AND (challenger_id = ?2 OR recipient_id = ?2) LIMIT 1",
-                params![guild_id, pet.discord_id],
+                params![guild_id, pet.discord_id, now],
                 |_| Ok(()),
             )
             .optional()
@@ -883,9 +884,9 @@ impl PetRepository {
             .query_row(
                 "SELECT 1 FROM pet_brawls
                  WHERE guild_id=?1
-                   AND status IN ('pending', 'active')
+                   AND (status = 'active' OR (status = 'pending' AND expires_at > ?3))
                    AND (challenger_id=?2 OR recipient_id=?2) LIMIT 1",
-                params![guild_id, request.discord_id],
+                params![guild_id, request.discord_id, request.now],
                 |_| Ok(()),
             )
             .optional()?
@@ -1013,10 +1014,10 @@ impl PetRepository {
             .query_row(
                 "SELECT 1 FROM pet_brawls
                   WHERE guild_id = ?1
-                    AND status IN ('pending', 'active')
+                    AND (status = 'active' OR (status = 'pending' AND expires_at > ?3))
                     AND (challenger_id = ?2 OR recipient_id = ?2)
                   LIMIT 1",
-                params![guild_id, request.discord_id],
+                params![guild_id, request.discord_id, request.now],
                 |_| Ok(()),
             )
             .optional()?
@@ -1107,6 +1108,13 @@ impl PetRepository {
             return Err(error.into());
         }
         let new_pet_id = transaction.last_insert_rowid();
+        if request.species != UNHATCHED_SPECIES {
+            transaction.execute(
+                "INSERT OR IGNORE INTO pet_diary_hatches(pet_id,guild_id,discord_id,pet_name,hatched_at)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![new_pet_id, guild_id, request.discord_id, request.name, hatched_at],
+            )?;
+        }
         let dead_pet = required_pet(
             &transaction,
             &format!("SELECT {PET_COLUMNS} FROM pets WHERE pet_id = ?1"),
@@ -1522,11 +1530,17 @@ impl PetRepository {
         let mut statement = connection.prepare(
             "SELECT DISTINCT species FROM pets
              WHERE discord_id=?1 AND guild_id=?2 AND hatched_at<=?3
+               AND species != ?4
              ORDER BY species",
         )?;
         Ok(statement
             .query_map(
-                params![discord_id, normalize_guild_id(guild_id), now],
+                params![
+                    discord_id,
+                    normalize_guild_id(guild_id),
+                    now,
+                    UNHATCHED_SPECIES
+                ],
                 |row| row.get(0),
             )?
             .collect::<Result<_, _>>()?)
@@ -3407,7 +3421,7 @@ mod tests {
                     "INSERT INTO pet_brawls
                          (guild_id,challenger_id,recipient_id,status,expires_at)
                      VALUES (?1,100,200,'pending',?2)",
-                    params![TEST_GUILD_ID, pet.hatched_at + 100],
+                    params![TEST_GUILD_ID, pet.hatched_at + 3_700],
                 )
                 .expect("seed pending brawl");
             assert_failure(
@@ -3923,7 +3937,7 @@ mod tests {
                     "INSERT INTO pet_brawls
                          (guild_id,challenger_id,recipient_id,status,expires_at)
                      VALUES (?1,100,200,'pending',?2)",
-                    params![TEST_GUILD_ID, NOW - 1],
+                    params![TEST_GUILD_ID, NOW + 60],
                 )
                 .expect("seed pending brawl");
 

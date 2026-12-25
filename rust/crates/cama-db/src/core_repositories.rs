@@ -1247,15 +1247,22 @@ fn add_player_balance(
 }
 
 fn python_optional_i64(value: ValueRef<'_>) -> Option<i64> {
+    fn finite_i64(value: f64) -> Option<i64> {
+        (value.is_finite()
+            && value != 0.0
+            && value >= (i64::MIN as f64)
+            && value < 9_223_372_036_854_775_808.0)
+            .then_some(value as i64)
+            .filter(|converted| *converted != 0)
+    }
     match value {
         ValueRef::Null => None,
         ValueRef::Integer(value) if value != 0 => Some(value),
-        ValueRef::Real(value) if value != 0.0 => Some(value as i64),
+        ValueRef::Real(value) => finite_i64(value),
         ValueRef::Text(value) => std::str::from_utf8(value)
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| *value != 0.0)
-            .map(|value| value as i64),
+            .and_then(finite_i64),
         _ => None,
     }
 }
@@ -1624,7 +1631,7 @@ fn backfill_one_match(
     let last_hits_by_hero = last_hits_at_ten_by_hero(&value);
 
     // (discord_id, team_number, hero_id, lane_role, obs_placed, sen_placed)
-    type BackfillParticipantRow = (i64, i64, i64, Option<i64>, Option<i64>, Option<i64>);
+    type BackfillParticipantRow = (i64, Option<i64>, i64, Option<i64>, Option<i64>, Option<i64>);
     let participants: Vec<BackfillParticipantRow> = transaction
         .prepare(
             "SELECT discord_id, team_number, hero_id, lane_role, obs_placed, sen_placed
@@ -1665,7 +1672,7 @@ fn backfill_one_match(
     for team_number in [1_i64, 2] {
         let team: Vec<&BackfillParticipantRow> = participants
             .iter()
-            .filter(|(_, number, ..)| *number == team_number)
+            .filter(|(_, number, ..)| *number == Some(team_number))
             .collect();
         if team.len() != 5 {
             report.incomplete_teams += 1;
@@ -2373,9 +2380,13 @@ impl MatchRepository {
               LIMIT ?2",
         )?;
         let rows = statement
-            .query_map(params![normalize_guild_id(guild_id), limit as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
+            .query_map(
+                params![
+                    normalize_guild_id(guild_id),
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2415,7 +2426,7 @@ impl MatchRepository {
                 params![
                     max_attempts,
                     format!("-{} seconds", max_age.as_secs()),
-                    limit as i64
+                    i64::try_from(limit).unwrap_or(i64::MAX)
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
@@ -3117,15 +3128,21 @@ impl MatchRepository {
               LIMIT ?2",
         )?;
         statement
-            .query_map(params![normalize_guild_id(guild_id), limit as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Value>(3)?,
-                    row.get::<_, Value>(4)?,
-                ))
-            })?
+            .query_map(
+                params![
+                    normalize_guild_id(guild_id),
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Value>(3)?,
+                        row.get::<_, Value>(4)?,
+                    ))
+                },
+            )?
             .map(|row| {
                 let row = row?;
                 Ok(UnenrichedMatch {
@@ -3179,13 +3196,19 @@ impl MatchRepository {
               LIMIT ?2",
         )?;
         statement
-            .query_map(params![normalize_guild_id(guild_id), limit as i64], |row| {
-                Ok(MatchWithoutFantasyData {
-                    match_id: row.get(0)?,
-                    valve_match_id: row.get(1)?,
-                    match_date: row.get(2)?,
-                })
-            })?
+            .query_map(
+                params![
+                    normalize_guild_id(guild_id),
+                    i64::try_from(limit).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok(MatchWithoutFantasyData {
+                        match_id: row.get(0)?,
+                        valve_match_id: row.get(1)?,
+                        match_date: row.get(2)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
     }
@@ -3518,14 +3541,14 @@ impl MatchRepository {
         }
         for discord_id in &core.winning_ids {
             transaction.execute(
-                "UPDATE players SET wins = wins + 1, updated_at = CURRENT_TIMESTAMP
+                "UPDATE players SET wins = COALESCE(wins, 0) + 1, updated_at = CURRENT_TIMESTAMP
                  WHERE discord_id = ?1 AND guild_id = ?2",
                 params![discord_id, guild_id],
             )?;
         }
         for discord_id in &core.losing_ids {
             transaction.execute(
-                "UPDATE players SET losses = losses + 1, updated_at = CURRENT_TIMESTAMP
+                "UPDATE players SET losses = COALESCE(losses, 0) + 1, updated_at = CURRENT_TIMESTAMP
                  WHERE discord_id = ?1 AND guild_id = ?2",
                 params![discord_id, guild_id],
             )?;

@@ -436,9 +436,11 @@ impl PendingMatchRepository {
         let mut statement = connection.prepare(
             "SELECT pending_match_id,guild_id,payload,created_at,updated_at
              FROM pending_matches
-             WHERE (json_valid(payload) AND json_extract(payload,'$.shuffle_setup_complete')=0)
+             WHERE json_valid(payload) AND (
+                json_extract(payload,'$.shuffle_setup_complete')=0
                 OR EXISTS(SELECT 1 FROM matches WHERE matches.guild_id=pending_matches.guild_id
                     AND matches.pending_match_id=pending_matches.pending_match_id)
+             )
              ORDER BY updated_at,pending_match_id LIMIT 500",
         )?;
         let rows = statement
@@ -710,10 +712,12 @@ impl PendingMatchRepository {
                 message: "root value is not an object".to_owned(),
             }
         })?;
-        if object.get("draft_setup_complete").and_then(Value::as_bool) == Some(false) {
-            return Err(PendingMatchRepositoryError::SetupIncomplete(
-                pending_match_id,
-            ));
+        for flag in ["shuffle_setup_complete", "draft_setup_complete"] {
+            if object.get(flag).and_then(Value::as_bool) == Some(false) {
+                return Err(PendingMatchRepositoryError::SetupIncomplete(
+                    pending_match_id,
+                ));
+            }
         }
         let old_lock_until = object
             .get("bet_lock_until")
@@ -789,16 +793,12 @@ impl PendingMatchRepository {
             ));
         }
         let mut pending = decode_raw(raw)?;
-        if pending
-            .state
-            .extra
-            .get("draft_setup_complete")
-            .and_then(Value::as_bool)
-            == Some(false)
-        {
-            return Err(PendingMatchRepositoryError::SetupIncomplete(
-                pending_match_id,
-            ));
+        for flag in ["shuffle_setup_complete", "draft_setup_complete"] {
+            if pending.state.extra.get(flag).and_then(Value::as_bool) == Some(false) {
+                return Err(PendingMatchRepositoryError::SetupIncomplete(
+                    pending_match_id,
+                ));
+            }
         }
         pending
             .state

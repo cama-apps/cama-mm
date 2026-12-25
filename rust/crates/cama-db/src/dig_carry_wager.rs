@@ -173,7 +173,7 @@ impl DigCarryWagerRepository {
             "UPDATE tunnels SET boss_progress = ?1
              WHERE discord_id = ?2 AND guild_id = ?3
                AND COALESCE(depth, 0) = ?4
-               AND COALESCE(pinnacle_phase, 1) = ?5
+               AND COALESCE(pinnacle_phase, 0) = ?5
                AND COALESCE(boss_progress, '{}') = ?6",
             params![
                 progress_after,
@@ -208,6 +208,17 @@ fn validate_boundary(boundary: i64) -> Result<(), DigCarryWagerRepositoryError> 
     }
 }
 
+fn invalid_progress_json() -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid boss_progress JSON",
+        )),
+    )
+}
+
 fn query_snapshot(
     connection: &Connection,
     key: CarryTunnelKey,
@@ -215,7 +226,7 @@ fn query_snapshot(
     let guild_id = normalize_guild_id(key.guild_id);
     let row = connection
         .query_row(
-            "SELECT COALESCE(depth, 0), COALESCE(pinnacle_phase, 1),
+            "SELECT COALESCE(depth, 0), COALESCE(pinnacle_phase, 0),
                     COALESCE(boss_progress, '{}')
              FROM tunnels WHERE discord_id = ?1 AND guild_id = ?2",
             params![key.discord_id, guild_id],
@@ -233,23 +244,22 @@ fn query_snapshot(
     };
     let balance = connection
         .query_row(
-            "SELECT jopacoin_balance FROM players
+            "SELECT COALESCE(jopacoin_balance, 0) FROM players
              WHERE discord_id = ?1 AND guild_id = ?2",
             params![key.discord_id, guild_id],
             |row| row.get(0),
         )
         .optional()?;
-    let valid_progress =
-        if connection.query_row("SELECT json_valid(?1)", params![boss_progress], |row| {
+    let is_valid_json =
+        connection.query_row("SELECT json_valid(?1)", params![boss_progress], |row| {
             row.get::<_, bool>(0)
-        })? {
-            boss_progress.as_str()
-        } else {
-            "{}"
-        };
+        })?;
+    if !is_valid_json {
+        return Err(invalid_progress_json());
+    }
     let entries = CARRY_BOUNDARIES
         .into_iter()
-        .map(|boundary| query_progress_entry(connection, valid_progress, boundary))
+        .map(|boundary| query_progress_entry(connection, &boss_progress, boundary))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(CarryTunnelSnapshot {
         key,
@@ -315,7 +325,14 @@ fn query_progress_entry(
 fn persisted_wager(value: Value) -> PersistedWager {
     match value {
         Value::Integer(value) => PersistedWager::Integer(value),
-        Value::Real(value) if value.is_finite() => PersistedWager::Integer(value as i64),
+        Value::Real(value)
+            if value.is_finite()
+                && value.fract() == 0.0
+                && value >= (i64::MIN as f64)
+                && value < 9_223_372_036_854_775_808.0 =>
+        {
+            PersistedWager::Integer(value as i64)
+        }
         Value::Text(value) => value
             .parse::<i64>()
             .map_or(PersistedWager::Invalid, PersistedWager::Integer),
@@ -343,18 +360,29 @@ fn mutate_progress(
     let wager_path = format!(r#"{entry_path}.carried_wager"#);
     let risk_path = format!(r#"{entry_path}.carried_risk_tier"#);
     let escrow_path = format!(r#"{entry_path}.{CARRIED_WAGER_ESCROWED_KEY}"#);
-    let base = if transaction.query_row("SELECT json_valid(?1)", params![raw_progress], |row| {
-        row.get::<_, bool>(0)
-    })? {
-        raw_progress.to_owned()
-    } else {
-        "{}".to_owned()
-    };
+    let is_valid_json =
+        transaction.query_row("SELECT json_valid(?1)", params![raw_progress], |row| {
+            row.get::<_, bool>(0)
+        })?;
+    if !is_valid_json {
+        return Err(invalid_progress_json());
+    }
+    let base = raw_progress.to_owned();
     let entry_type = transaction.query_row(
         "SELECT json_type(?1, ?2)",
         params![base, entry_path],
         |row| row.get::<_, Option<String>>(0),
     )?;
+    if matches!(
+        mutation,
+        CarryProgressMutation::Clear {
+            status_after: None,
+            ..
+        }
+    ) && entry_type.is_none()
+    {
+        return Ok(base);
+    }
     let normalized = match entry_type.as_deref() {
         Some("object") => base,
         Some("text") => transaction.query_row(

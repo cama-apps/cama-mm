@@ -228,6 +228,7 @@ pub enum OpenSkillError {
     InvalidProbabilityTemperature(f64),
     InvalidRatingSwing(f64),
     InvalidDisplayScale(f64),
+    InvalidConfigValue(&'static str, f64),
     InvalidWinningTeam(u8),
     EmptyTeam,
     DuplicatePlayerId(u64),
@@ -263,6 +264,9 @@ impl fmt::Display for OpenSkillError {
                     formatter,
                     "display scale must be finite and positive, got {value}"
                 )
+            }
+            Self::InvalidConfigValue(name, value) => {
+                write!(formatter, "OpenSkill {name} must be finite, got {value}")
             }
             Self::InvalidWinningTeam(value) => {
                 write!(formatter, "winning team must be 1 or 2, got {value}")
@@ -329,13 +333,38 @@ impl CamaOpenSkillSystem {
                 config.sigma_decay_per_week,
             ));
         }
-        if let Some(cap) = config.max_rating_swing_per_game {
-            if !cap.is_finite() || cap < 0.0 {
-                return Err(OpenSkillError::InvalidRatingSwing(cap));
-            }
-            if !config.display_scale.is_finite() || config.display_scale <= 0.0 {
-                return Err(OpenSkillError::InvalidDisplayScale(config.display_scale));
-            }
+        if !config.win_probability_temperature.is_finite()
+            || config.win_probability_temperature <= 0.0
+        {
+            return Err(OpenSkillError::InvalidProbabilityTemperature(
+                config.win_probability_temperature,
+            ));
+        }
+        if !config.display_scale.is_finite() || config.display_scale <= 0.0 {
+            return Err(OpenSkillError::InvalidDisplayScale(config.display_scale));
+        }
+        if !config.display_origin.is_finite() {
+            return Err(OpenSkillError::InvalidConfigValue(
+                "display origin",
+                config.display_origin,
+            ));
+        }
+        if !config.low_priority_gain_multiplier.is_finite() {
+            return Err(OpenSkillError::InvalidConfigValue(
+                "low priority gain multiplier",
+                config.low_priority_gain_multiplier,
+            ));
+        }
+        if !config.streak_multiplier_per_game.is_finite() {
+            return Err(OpenSkillError::InvalidConfigValue(
+                "streak multiplier per game",
+                config.streak_multiplier_per_game,
+            ));
+        }
+        if let Some(cap) = config.max_rating_swing_per_game
+            && (!cap.is_finite() || cap < 0.0)
+        {
+            return Err(OpenSkillError::InvalidRatingSwing(cap));
         }
         Ok(Self { config })
     }
@@ -1558,5 +1587,55 @@ mod tests {
                 "cdf({value}) = {observed}, expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn with_config_rejects_invalid_values() {
+        let base = OpenSkillConfig {
+            max_rating_swing_per_game: None,
+            ..OpenSkillConfig::default()
+        };
+        assert!(matches!(
+            CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                win_probability_temperature: 0.0,
+                ..base
+            }),
+            Err(OpenSkillError::InvalidProbabilityTemperature(0.0))
+        ));
+        assert!(matches!(
+            CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                display_scale: f64::NAN,
+                ..base
+            }),
+            Err(OpenSkillError::InvalidDisplayScale(v)) if v.is_nan()
+        ));
+        assert!(matches!(
+            CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                display_origin: f64::INFINITY,
+                ..base
+            }),
+            Err(OpenSkillError::InvalidConfigValue("display origin", v)) if v.is_infinite()
+        ));
+        assert!(matches!(
+            CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                low_priority_gain_multiplier: f64::NAN,
+                ..base
+            }),
+            Err(OpenSkillError::InvalidConfigValue("low priority gain multiplier", v)) if v.is_nan()
+        ));
+        assert!(matches!(
+            CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                streak_multiplier_per_game: f64::NEG_INFINITY,
+                ..base
+            }),
+            Err(OpenSkillError::InvalidConfigValue("streak multiplier per game", v)) if v.is_infinite()
+        ));
+        assert!(matches!(
+            CamaOpenSkillSystem::with_config(OpenSkillConfig {
+                max_rating_swing_per_game: Some(-1.0),
+                ..base
+            }),
+            Err(OpenSkillError::InvalidRatingSwing(-1.0))
+        ));
     }
 }

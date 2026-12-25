@@ -118,7 +118,12 @@ fn resolve_local(tz: Tz, naive: chrono::NaiveDateTime) -> chrono::DateTime<Tz> {
     match tz.from_local_datetime(&naive) {
         chrono::LocalResult::Single(dt) => dt,
         chrono::LocalResult::Ambiguous(earliest, _latest) => earliest,
-        chrono::LocalResult::None => tz.from_utc_datetime(&naive),
+        chrono::LocalResult::None => (1..=180)
+            .find_map(|minutes| {
+                let candidate = naive + chrono::Duration::minutes(minutes);
+                tz.from_local_datetime(&candidate).earliest()
+            })
+            .unwrap_or_else(|| tz.from_utc_datetime(&naive)),
     }
 }
 

@@ -177,7 +177,7 @@ impl PushNotificationRepository {
             PushNotificationChannel::Ntfy => {
                 let sql = format!(
                     "UPDATE push_notification_targets SET {column}=?1,updated_at=?2
-                     WHERE discord_id=?3 AND guild_id=?4"
+                     WHERE discord_id=?3 AND guild_id=?4 AND ntfy_topic IS NOT NULL"
                 );
                 let changed = connection.execute(
                     &sql,

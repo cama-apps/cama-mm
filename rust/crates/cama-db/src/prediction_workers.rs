@@ -275,7 +275,12 @@ impl PredictionWorkerRepository {
         let generation = transaction.last_insert_rowid().to_string();
 
         let trade_count = if scheduled {
-            let trades = trades_since(&transaction, prediction_id, previous_refresh)?;
+            let trades = trades_since(
+                &transaction,
+                prediction_id,
+                previous_refresh,
+                market.last_refresh_at.is_some(),
+            )?;
             if market.thread_id.is_some() && market.embed_message_id.is_some() {
                 transaction.execute(
                     "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)
@@ -305,11 +310,14 @@ impl PredictionWorkerRepository {
             }
             i64::try_from(trades.len()).expect("a materialized trade count fits in SQLite INTEGER")
         } else if matches!(request, RefreshRequest::Forced { .. }) {
-            transaction.query_row(
-                "SELECT COUNT(*) FROM prediction_trades WHERE prediction_id=?1 AND trade_time>=?2",
-                params![prediction_id, previous_refresh],
-                |row| row.get(0),
-            )?
+            let sql = if market.last_refresh_at.is_some() {
+                "SELECT COUNT(*) FROM prediction_trades WHERE prediction_id=?1 AND trade_time>?2"
+            } else {
+                "SELECT COUNT(*) FROM prediction_trades WHERE prediction_id=?1 AND trade_time>=?2"
+            };
+            transaction.query_row(sql, params![prediction_id, previous_refresh], |row| {
+                row.get(0)
+            })?
         } else {
             0
         };
@@ -369,12 +377,28 @@ impl PredictionWorkerRepository {
             });
         }
         publications.sort_by_key(|publication| match &publication.kind {
-            PredictionRefreshPublicationKind::ThreadSummary { .. } => {
-                (publication.guild_id, 0, publication.key.clone())
+            PredictionRefreshPublicationKind::ThreadSummary { prediction_id, .. } => {
+                let generation = publication
+                    .key
+                    .rsplit(':')
+                    .next()
+                    .and_then(|part| part.parse::<i64>().ok())
+                    .unwrap_or(0);
+                (
+                    publication.guild_id,
+                    0,
+                    *prediction_id,
+                    generation,
+                    publication.key.clone(),
+                )
             }
-            PredictionRefreshPublicationKind::MarketEmbed { .. } => {
-                (publication.guild_id, 1, publication.key.clone())
-            }
+            PredictionRefreshPublicationKind::MarketEmbed { prediction_id } => (
+                publication.guild_id,
+                1,
+                *prediction_id,
+                0,
+                publication.key.clone(),
+            ),
         });
         Ok(publications)
     }
@@ -417,9 +441,15 @@ impl PredictionWorkerRepository {
         };
         let book = read_book(&transaction, prediction_id)?;
         let recent_trades = read_recent_trades(&transaction, prediction_id, recent_limit.max(0))?;
-        let volume_since_refresh = transaction.query_row(
+        let volume_sql = if market.last_refresh_at.is_some() {
             "SELECT COALESCE(SUM(contracts),0) FROM prediction_trades
-             WHERE prediction_id=?1 AND trade_time>=?2",
+             WHERE prediction_id=?1 AND trade_time>?2"
+        } else {
+            "SELECT COALESCE(SUM(contracts),0) FROM prediction_trades
+             WHERE prediction_id=?1 AND trade_time>=?2"
+        };
+        let volume_since_refresh = transaction.query_row(
+            volume_sql,
             params![prediction_id, market.last_refresh_at.unwrap_or(0)],
             |row| row.get(0),
         )?;
@@ -629,12 +659,14 @@ fn observed_mid(
     fallback: i64,
 ) -> Result<f64, rusqlite::Error> {
     let since = market.last_refresh_at.unwrap_or(0);
+    let strict = market.last_refresh_at.is_some();
     match (book.yes_asks.first(), book.yes_bids.first()) {
         (Some(ask), Some(bid)) => Ok((ask.0 + bid.0) as f64 / 2.0),
         (None, Some(bid)) => Ok(last_fill_price_since(
             connection,
             market.prediction_id,
             since,
+            strict,
             "buy_yes",
             "sell_no",
         )?
@@ -644,6 +676,7 @@ fn observed_mid(
             connection,
             market.prediction_id,
             since,
+            strict,
             "buy_no",
             "sell_yes",
         )?
@@ -654,6 +687,7 @@ fn observed_mid(
                 connection,
                 market.prediction_id,
                 since,
+                strict,
                 "buy_yes",
                 "sell_no",
             )?;
@@ -661,6 +695,7 @@ fn observed_mid(
                 connection,
                 market.prediction_id,
                 since,
+                strict,
                 "buy_no",
                 "sell_yes",
             )?;
@@ -678,15 +713,24 @@ fn last_fill_price_since(
     connection: &Connection,
     prediction_id: i64,
     since: i64,
+    strict: bool,
     first_action: &str,
     second_action: &str,
 ) -> Result<Option<i64>, rusqlite::Error> {
+    let sql = if strict {
+        "SELECT last_fill_price FROM prediction_trades
+         WHERE prediction_id=?1 AND trade_time>?2
+           AND action IN (?3,?4) AND last_fill_price IS NOT NULL
+         ORDER BY trade_id DESC LIMIT 1"
+    } else {
+        "SELECT last_fill_price FROM prediction_trades
+         WHERE prediction_id=?1 AND trade_time>=?2
+           AND action IN (?3,?4) AND last_fill_price IS NOT NULL
+         ORDER BY trade_id DESC LIMIT 1"
+    };
     connection
         .query_row(
-            "SELECT last_fill_price FROM prediction_trades
-             WHERE prediction_id=?1 AND trade_time>=?2
-               AND action IN (?3,?4) AND last_fill_price IS NOT NULL
-             ORDER BY trade_id DESC LIMIT 1",
+            sql,
             params![prediction_id, since, first_action, second_action],
             |row| row.get(0),
         )
@@ -717,13 +761,20 @@ fn trades_since(
     connection: &Connection,
     prediction_id: i64,
     since: i64,
+    strict: bool,
 ) -> Result<Vec<Trade>, rusqlite::Error> {
-    let mut statement = connection.prepare(
+    let sql = if strict {
+        "SELECT trade_id,discord_id,action,contracts,jopacoins,vwap_x100,
+                last_fill_price,trade_time
+         FROM prediction_trades WHERE prediction_id=?1 AND trade_time>?2
+         ORDER BY trade_id ASC"
+    } else {
         "SELECT trade_id,discord_id,action,contracts,jopacoins,vwap_x100,
                 last_fill_price,trade_time
          FROM prediction_trades WHERE prediction_id=?1 AND trade_time>=?2
-         ORDER BY trade_id ASC",
-    )?;
+         ORDER BY trade_id ASC"
+    };
+    let mut statement = connection.prepare(sql)?;
     let rows = statement.query_map(params![prediction_id, since], trade_from_row)?;
     rows.collect()
 }

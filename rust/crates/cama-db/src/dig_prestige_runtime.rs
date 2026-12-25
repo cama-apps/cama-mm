@@ -101,7 +101,7 @@ impl DigPrestigeRuntimeRepository {
                         COALESCE(t.current_run_events, 0),
                         COALESCE(t.best_run_score, 0),
                         COALESCE(t.total_prestige_score, 0),
-                        p.jopacoin_balance
+                        COALESCE(p.jopacoin_balance, 0)
                    FROM tunnels t
                    JOIN players p
                      ON p.discord_id=t.discord_id AND p.guild_id=t.guild_id
@@ -169,7 +169,8 @@ impl DigPrestigeRuntimeRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = transaction
             .query_row(
-                "SELECT t.prestige_level, t.depth, t.boss_progress, p.jopacoin_balance
+                "SELECT t.prestige_level, t.depth, t.boss_progress,
+                        p.discord_id IS NOT NULL, COALESCE(p.jopacoin_balance, 0)
                    FROM tunnels t
                    LEFT JOIN players p
                      ON p.discord_id=t.discord_id AND p.guild_id=t.guild_id
@@ -183,18 +184,28 @@ impl DigPrestigeRuntimeRepository {
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((current_prestige, current_depth, current_boss_progress, balance)) = current
+        let Some((
+            current_prestige,
+            current_depth,
+            current_boss_progress,
+            has_player,
+            balance_before,
+        )) = current
         else {
             return Ok(DigPrestigeSettlementOutcome::MissingTunnel);
         };
-        let Some(balance_before) = balance else {
+        if !has_player {
             return Ok(DigPrestigeSettlementOutcome::MissingPlayer);
-        };
+        }
+        let balance_after = balance_before
+            .checked_add(request.balance_delta)
+            .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, balance_before))?;
         let has_active_duel = transaction
             .query_row(
                 "SELECT 1 FROM dig_active_duels WHERE discord_id=?1 AND guild_id=?2 LIMIT 1",
@@ -300,7 +311,6 @@ impl DigPrestigeRuntimeRepository {
         } else {
             None
         };
-        let balance_after = balance_before.saturating_add(request.balance_delta);
         transaction.commit()?;
         Ok(DigPrestigeSettlementOutcome::Applied(
             DigPrestigeSettlementReceipt {

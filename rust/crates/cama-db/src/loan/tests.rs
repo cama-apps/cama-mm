@@ -1240,3 +1240,17 @@ fn absent_nonprofit_row_reads_as_zero() {
         0
     );
 }
+
+#[test]
+fn pay_debt_checks_balance_against_clamped_amount() {
+    let fixture = Fixture::new();
+    fixture.add_player(6_009, 15);
+    fixture.add_player(6_010, -10);
+    let payment = fixture
+        .repository
+        .pay_debt_atomic(6_009, 6_010, Some(TEST_GUILD_ID), 50)
+        .expect("clamped payment should fit sender balance");
+    assert_eq!(payment.amount_paid, 10);
+    assert_eq!(payment.from_new_balance, 5);
+    assert_eq!(payment.to_new_balance, 0);
+}

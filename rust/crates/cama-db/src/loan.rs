@@ -254,6 +254,9 @@ impl LoanRepository {
         amount: i64,
         context: Option<&LedgerContext<'_>>,
     ) -> Result<i64, LoanRepositoryError> {
+        if amount <= 0 {
+            return Err(LoanRepositoryError::InvalidFundAmount);
+        }
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -278,6 +281,9 @@ impl LoanRepository {
         amount: i64,
         context: &LedgerContext<'_>,
     ) -> Result<NonprofitCreditReceipt, LoanRepositoryError> {
+        if amount <= 0 {
+            return Err(LoanRepositoryError::InvalidFundAmount);
+        }
         let (Some(related_type), Some(related_id)) =
             (context.related_type, context.related_id.as_deref())
         else {
@@ -425,17 +431,17 @@ impl LoanRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let from_balance = balances::player_balance(&transaction, from_discord_id, guild_id)?
             .ok_or(LoanRepositoryError::PlayerNotFound)?;
-        if from_balance < amount {
-            return Err(LoanRepositoryError::InsufficientDebtPaymentBalance(
-                from_balance,
-            ));
-        }
         let to_balance = balances::player_balance(&transaction, to_discord_id, guild_id)?
             .ok_or(LoanRepositoryError::PlayerNotFound)?;
         if to_balance >= 0 {
             return Err(LoanRepositoryError::RecipientHasNoDebt);
         }
         let amount_paid = amount.min(to_balance.saturating_abs());
+        if from_balance < amount_paid {
+            return Err(LoanRepositoryError::InsufficientDebtPaymentBalance(
+                from_balance,
+            ));
+        }
         let from_new_balance = from_balance
             .checked_sub(amount_paid)
             .ok_or(LoanRepositoryError::AmountOverflow)?;

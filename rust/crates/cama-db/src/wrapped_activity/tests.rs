@@ -446,8 +446,11 @@ fn gamba_side_year_reads_wheel_tips_and_bettor_rank() {
              VALUES ({ME},{FRIEND},30,1,{GUILD},{MARCH}),({ME},{FRIEND},20,1,{GUILD},{MARCH}),
                     ({ME},{RIVAL},40,1,{GUILD},{MARCH}),({RIVAL},{ME},5,1,{GUILD},{MARCH}),
                     ({ME},{FRIEND},500,1,{GUILD},{LAST_YEAR});
+             INSERT INTO matches(match_id,guild_id,winning_team,match_date,team1_players,team2_players)
+             VALUES (1,{GUILD},1,'2026-03-01','[]','[]');
              INSERT INTO bets(guild_id,match_id,discord_id,team_bet_on,amount,bet_time,leverage)
              VALUES ({GUILD},1,{ME},'radiant',10,{MARCH},5),({GUILD},1,{FRIEND},'dire',40,{MARCH},1),
+                    ({GUILD},NULL,{FRIEND},'dire',500,{MARCH},1),
                     ({GUILD},1,{RIVAL},'dire',500,{LAST_YEAR},1);"
         ))
         .unwrap();

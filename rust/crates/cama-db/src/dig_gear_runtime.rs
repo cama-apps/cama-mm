@@ -149,7 +149,14 @@ impl DigGearRuntimeRepository {
                 DigGearRuntimeCommitOutcome::Conflict
             });
         };
-        if !same_persisted_snapshot(&current, request.expected) {
+        let creates_new_gear = request
+            .proposed
+            .gear
+            .iter()
+            .any(|piece| piece.id >= request.expected.next_gear_id);
+        if !same_persisted_snapshot(&current, request.expected)
+            || (creates_new_gear && current.next_gear_id != request.expected.next_gear_id)
+        {
             transaction.rollback()?;
             return Ok(DigGearRuntimeCommitOutcome::Conflict);
         }
@@ -331,8 +338,6 @@ fn same_persisted_snapshot(left: &DigGearRuntimeSnapshot, right: &DigGearRuntime
         && left.balance == right.balance
         && left.gear == right.gear
         && left.artifacts == right.artifacts
-        && left.next_gear_id == right.next_gear_id
-        && left.next_artifact_id == right.next_artifact_id
 }
 
 fn next_id(connection: &Connection, table: &str) -> Result<i64, rusqlite::Error> {
@@ -418,9 +423,15 @@ fn validate_proposed(
         .iter()
         .map(|artifact| (artifact.id, artifact))
         .collect::<BTreeMap<_, _>>();
-    if expected_artifacts.len() != proposed.artifacts.len() {
+    let mut seen_artifacts = BTreeSet::new();
+    if expected_artifacts.len() != proposed.artifacts.len()
+        || !proposed
+            .artifacts
+            .iter()
+            .all(|artifact| seen_artifacts.insert(artifact.id))
+    {
         return Err(DigGearRuntimeRepositoryError::InvalidState(
-            "gear management cannot add or remove artifacts",
+            "gear management cannot add, remove, or duplicate artifacts",
         ));
     }
     for artifact in &proposed.artifacts {

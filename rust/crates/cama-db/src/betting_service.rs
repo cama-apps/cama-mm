@@ -599,12 +599,32 @@ impl BettingServiceRepository {
             .transpose()?;
         let mut totals =
             pending_match_totals_in_transaction(&transaction, guild_id, pending_match_id)?;
+        let mut existing_investments = BTreeSet::<(i64, i64)>::new();
+        if let Some(id) = pending_match_id {
+            let mut stmt = transaction.prepare(
+                "SELECT discord_id, investment_target_id FROM bets
+                 WHERE guild_id = ?1 AND pending_match_id = ?2
+                   AND investment_target_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![guild_id, id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                existing_investments.insert(row?);
+            }
+        }
         let mut outcome = AutomaticBetOutcome {
             created: Vec::new(),
             skipped: Vec::new(),
             balance_snapshot,
         };
         for position in positions {
+            if pending_match_id.is_some()
+                && existing_investments.contains(&(position.investor_id, position.target_id))
+            {
+                outcome.skipped.push(position.investor_id);
+                continue;
+            }
             let Some(starting_balance) = starting_balances
                 .get(&position.investor_id)
                 .or_else(|| outcome.balance_snapshot.get(&position.investor_id))
@@ -1636,8 +1656,9 @@ impl BettingServiceRepository {
 
         let mut vanity_taxes = BTreeMap::new();
         let mut low_priority_taxes = BTreeMap::new();
+        let mut bankruptcy_penalties = BTreeMap::new();
         let mut tax_statement = connection.prepare(
-            "SELECT discord_id, vanity_tax, low_priority_tax
+            "SELECT discord_id, vanity_tax, low_priority_tax, COALESCE(bankruptcy_penalty, 0)
              FROM bet_settlement_taxes
              WHERE match_id = ?1 AND guild_id = ?2",
         )?;
@@ -1646,19 +1667,20 @@ impl BettingServiceRepository {
             let discord_id: i64 = row.get(0)?;
             let vanity_tax: i64 = row.get(1)?;
             let low_priority_tax: i64 = row.get(2)?;
+            let bankruptcy_penalty: i64 = row.get(3)?;
             if vanity_tax > 0 {
                 vanity_taxes.insert(discord_id, vanity_tax);
             }
             if low_priority_tax > 0 {
                 low_priority_taxes.insert(discord_id, low_priority_tax);
             }
+            if bankruptcy_penalty > 0 {
+                bankruptcy_penalties.insert(discord_id, bankruptcy_penalty);
+            }
         }
 
-        // The settlement transaction records each player's payout after the
-        // bankruptcy withholding in the immutable ledger.  Vanity and
-        // low-priority tax are separate ledger sources, so gross -
-        // bet-settlement credit recovers the bankruptcy withholding without
-        // introducing a second settlement table or a schema fork.
+        // Fall back to the immutable ledger for older rows that predate
+        // persisted bankruptcy_penalty values on bet_settlement_taxes.
         let mut net_credits = BTreeMap::<i64, i64>::new();
         if let Some(pending_match_id) = pending_match_id {
             let mut ledger_statement = connection.prepare(
@@ -1683,9 +1705,13 @@ impl BettingServiceRepository {
                 .and_modify(|gross: &mut i64| *gross = gross.saturating_add(bet.payout))
                 .or_insert(bet.payout);
         }
-        let mut bankruptcy_penalties = BTreeMap::new();
         for (discord_id, gross) in gross_by_player {
-            let net = net_credits.get(&discord_id).copied().unwrap_or(gross);
+            if bankruptcy_penalties.contains_key(&discord_id) {
+                continue;
+            }
+            let Some(&net) = net_credits.get(&discord_id) else {
+                continue;
+            };
             let penalty = gross.saturating_sub(net);
             if penalty > 0 {
                 bankruptcy_penalties.insert(discord_id, penalty);
@@ -2528,7 +2554,7 @@ fn proportional_floor(part: i64, total: i64, denominator: i64) -> i64 {
 
 fn normalized_house_multiplier(multiplier: f64) -> f64 {
     if multiplier.is_finite() {
-        multiplier
+        multiplier.clamp(0.0, 100.0)
     } else {
         1.0
     }
@@ -2538,7 +2564,7 @@ fn normalized_rate(rate: f64, maximum: f64) -> f64 {
     if rate.is_finite() {
         rate.clamp(0.0, maximum)
     } else {
-        maximum
+        0.0
     }
 }
 

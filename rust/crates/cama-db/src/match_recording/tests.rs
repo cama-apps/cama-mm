@@ -2310,6 +2310,32 @@ fn compensating_a_win_bonus_restores_the_consumed_penalty_game() {
         )
         .expect("compensate the win bonus");
     assert_eq!(remaining(), 2, "the rollback hands the consumed game back");
+    let balance = || -> i64 {
+        Connection::open(database.path())
+            .expect("reopen compensation database")
+            .query_row(
+                "SELECT jopacoin_balance FROM players
+                 WHERE discord_id=?1 AND guild_id=?2",
+                params![PLAYER, GUILD],
+                |row| row.get(0),
+            )
+            .expect("read balance")
+    };
+    assert_eq!(balance(), 500);
+
+    repository
+        .compensate_income_awards_atomic(
+            Some(GUILD),
+            &[IncomeAwardCompensation {
+                discord_id: PLAYER,
+                source: "match_win_bonus",
+                related_id: MATCH_ID,
+                amount: credited[0].balance_delta,
+            }],
+        )
+        .expect("duplicate compensate is a no-op");
+    assert_eq!(remaining(), 2, "duplicate rollback must not double-restore");
+    assert_eq!(balance(), 500, "duplicate rollback must not double-debit");
 
     let reapplied = repository
         .credit_income_awards_atomic(Some(GUILD), &[win])

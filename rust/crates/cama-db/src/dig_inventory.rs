@@ -231,13 +231,19 @@ impl DigInventoryRepository {
             });
         }
 
+        let inventory = query_inventory(&transaction, request.discord_id, guild_id)?;
+        let queued_types = inventory
+            .iter()
+            .filter(|item| item.queued)
+            .map(|item| item.item_type.as_str())
+            .collect::<HashSet<_>>();
+        let boss_prep_conflict = is_boss_preparation(request.item_type)
+            && queued_types
+                .iter()
+                .any(|queued| is_boss_preparation(queued));
         let queued = request.auto_queue_if_available
-            && !queued_type_exists(
-                &transaction,
-                request.discord_id,
-                guild_id,
-                request.item_type,
-            )?;
+            && !queued_types.contains(request.item_type)
+            && !boss_prep_conflict;
         let balance = query_balance(&transaction, request.discord_id, guild_id)?;
         if balance < request.price {
             transaction.commit()?;
@@ -317,7 +323,6 @@ impl DigInventoryRepository {
             .max(0);
         let mut tunnel_snapshot: Option<bool> = None;
         let mut results = Vec::with_capacity(request.selections.len());
-        let mut planned_purchases = Vec::new();
 
         for selection in request.selections {
             if queued_types.contains(selection.item_type) {
@@ -393,29 +398,6 @@ impl DigInventoryRepository {
                 continue;
             }
 
-            let result_index = results.len();
-            results.push(AutoBuyItemOutcome {
-                item_type: selection.item_type.to_owned(),
-                status: AutoBuyStatus::Purchased,
-                cost: selection.price,
-                item_id: None,
-            });
-            planned_purchases.push((result_index, *selection));
-            planning_balance = planning_balance
-                .checked_sub(selection.price)
-                .ok_or(DigInventoryRepositoryError::AmountOverflow)?;
-            queued_types.insert(selection.item_type.to_owned());
-            inventory.push(InventoryItemRecord {
-                id: i64::MIN,
-                discord_id: request.discord_id,
-                guild_id,
-                item_type: selection.item_type.to_owned(),
-                queued: true,
-                created_at: request.created_at,
-            });
-        }
-
-        for (result_index, selection) in planned_purchases {
             if !debit_player(
                 &transaction,
                 request.discord_id,
@@ -423,7 +405,12 @@ impl DigInventoryRepository {
                 selection.price,
                 reserved_balance,
             )? {
-                results[result_index].status = AutoBuyStatus::SkippedInsufficientBalance;
+                results.push(AutoBuyItemOutcome {
+                    item_type: selection.item_type.to_owned(),
+                    status: AutoBuyStatus::SkippedInsufficientBalance,
+                    cost: selection.price,
+                    item_id: None,
+                });
                 continue;
             }
             transaction.execute(
@@ -437,7 +424,25 @@ impl DigInventoryRepository {
                     request.created_at
                 ],
             )?;
-            results[result_index].item_id = Some(transaction.last_insert_rowid());
+            let item_id = transaction.last_insert_rowid();
+            results.push(AutoBuyItemOutcome {
+                item_type: selection.item_type.to_owned(),
+                status: AutoBuyStatus::Purchased,
+                cost: selection.price,
+                item_id: Some(item_id),
+            });
+            planning_balance = planning_balance
+                .checked_sub(selection.price)
+                .ok_or(DigInventoryRepositoryError::AmountOverflow)?;
+            queued_types.insert(selection.item_type.to_owned());
+            inventory.push(InventoryItemRecord {
+                id: item_id,
+                discord_id: request.discord_id,
+                guild_id,
+                item_type: selection.item_type.to_owned(),
+                queued: true,
+                created_at: request.created_at,
+            });
         }
 
         transaction.commit()?;
@@ -544,12 +549,15 @@ impl DigInventoryRepository {
         let next_free_traps_used = free_traps_used
             .checked_add(1)
             .ok_or(DigInventoryRepositoryError::AmountOverflow)?;
-        transaction.execute(
+        let changed = transaction.execute(
             "UPDATE tunnels
              SET trap_active = 1, trap_free_today = ?1, trap_date = ?2
-             WHERE discord_id = ?3 AND guild_id = ?4 AND trap_active = 0",
+             WHERE discord_id = ?3 AND guild_id = ?4 AND COALESCE(trap_active, 0) = 0",
             params![next_free_traps_used, game_date, discord_id, guild_id],
         )?;
+        if changed != 1 {
+            return Ok(SetTrapOutcome::AlreadyActive);
+        }
         let balance_after = balance
             .checked_sub(cost)
             .ok_or(DigInventoryRepositoryError::AmountOverflow)?;
@@ -719,25 +727,6 @@ fn tunnel_exists(
         .query_row(
             "SELECT 1 FROM tunnels WHERE discord_id = ?1 AND guild_id = ?2",
             params![discord_id, guild_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|row| row.is_some())
-}
-
-fn queued_type_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-    item_type: &str,
-) -> Result<bool, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT 1 FROM dig_inventory
-             WHERE discord_id = ?1 AND guild_id = ?2
-               AND item_type = ?3 AND queued = 1
-             LIMIT 1",
-            params![discord_id, guild_id, item_type],
             |_| Ok(()),
         )
         .optional()

@@ -85,6 +85,7 @@ pub struct AnnouncementMemory {
     pub radiant_gold_milestone: u64,
     pub dire_gold_milestone: u64,
     pub seen_events: std::collections::BTreeSet<String>,
+    seen_event_order: std::collections::VecDeque<String>,
     pub winner_announced: bool,
     pub delay_announced: bool,
 }
@@ -153,11 +154,17 @@ fn milestone(frame: &LiveAnnouncementFrame, lead: i64) -> u64 {
 }
 
 fn remember_event(memory: &mut AnnouncementMemory, id: &str) {
-    memory.seen_events.insert(id.to_owned());
+    if memory.seen_events.insert(id.to_owned()) {
+        memory.seen_event_order.push_back(id.to_owned());
+    }
     // Events also require a current timestamp; ancient IDs need not grow the
     // durable state forever. Keys from source normalization are bounded.
     while memory.seen_events.len() > 256 {
-        memory.seen_events.pop_first();
+        if let Some(oldest) = memory.seen_event_order.pop_front() {
+            memory.seen_events.remove(&oldest);
+        } else {
+            memory.seen_events.pop_first();
+        }
     }
 }
 
@@ -170,12 +177,24 @@ fn observe_baseline(memory: &mut AnnouncementMemory, frame: &LiveAnnouncementFra
         };
         *slot = (*slot).max(milestone(frame, lead));
     }
+    if frame.radiant_score.unwrap_or(0) > 0
+        || frame.dire_score.unwrap_or(0) > 0
+        || frame.players.iter().any(|p| p.kills.unwrap_or(0) > 0)
+    {
+        memory.first_blood_announced = true;
+    }
     for event in frame
         .events
         .iter()
         .filter(|e| e.game_time <= frame.game_time && e.id.len() <= 128)
         .take(64)
     {
+        if matches!(
+            event.kind,
+            LiveEventKind::FirstBlood { .. } | LiveEventKind::HeroKill { .. }
+        ) {
+            memory.first_blood_announced = true;
+        }
         remember_event(memory, &event.id);
     }
     memory.winner_announced |= frame.radiant_win.is_some();

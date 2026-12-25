@@ -1023,6 +1023,13 @@ impl BalancedShuffler {
                 actual: players.len(),
             });
         }
+        if players.iter().any(|player| {
+            player
+                .get_value(self.use_glicko, self.use_openskill, self.use_jopacoin)
+                .is_nan()
+        }) {
+            return Err(ShufflerError::NoMatchupEvaluated);
+        }
         let refs: Vec<&Player> = players.iter().collect();
         let splits = unique_team_splits();
         let mut context = ScoringContext::default();
@@ -1193,8 +1200,7 @@ impl BalancedShuffler {
 
         let refs: Vec<&Player> = players.iter().collect();
         let mut context = ScoringContext::default();
-        let total_combinations = binomial(players.len(), 10);
-        let selected_sources = if total_combinations > 2_500 {
+        let selected_sources = if players.len() >= 15 || binomial(players.len(), 10) > 2_500 {
             sample_combinations(players.len(), 10, 2_500, options.sampling_seed)
         } else {
             combinations(players.len(), 10)
@@ -1559,12 +1565,19 @@ impl BalancedShuffler {
         let use_split_bound = search.use_split_role_bound && base_terms_nonnegative;
         let constrained = avoids_nonempty || deals_nonempty;
 
+        let mut seen_non_zero_ids = HashSet::new();
+        let has_duplicate_discord_ids = refs.iter().any(|player| {
+            player
+                .discord_id
+                .filter(|id| *id != 0)
+                .is_some_and(|id| !seen_non_zero_ids.insert(id))
+        });
         let low_priority_player_mask = refs
             .iter()
             .enumerate()
             .filter(|(_, player)| {
                 low_priority_nonempty
-                    && player.discord_id.is_some_and(|id| {
+                    && player.discord_id.filter(|id| *id != 0).is_some_and(|id| {
                         options.constraints.low_priority_ids.unwrap().contains(&id)
                     })
             })
@@ -1606,10 +1619,18 @@ impl BalancedShuffler {
                     mask | (1_usize << selected_indices[*index])
                 });
                 let team2_mask = selected_mask ^ team1_mask;
-                let low_priority_team_adjustment = Self::low_priority_team_adjustment_from_counts(
-                    (team1_mask & low_priority_player_mask).count_ones() as usize,
-                    (team2_mask & low_priority_player_mask).count_ones() as usize,
-                );
+                let low_priority_team_adjustment = if has_duplicate_discord_ids {
+                    Self::calculate_low_priority_team_adjustment(
+                        &discord_ids(&team1_refs),
+                        &discord_ids(&team2_refs),
+                        options.constraints.low_priority_ids,
+                    )
+                } else {
+                    Self::low_priority_team_adjustment_from_counts(
+                        (team1_mask & low_priority_player_mask).count_ones() as usize,
+                        (team2_mask & low_priority_player_mask).count_ones() as usize,
+                    )
+                };
                 let best = if use_split_bound && constrained {
                     let summary1 = self.team_role_metrics_summary(&team1_refs, 3, &mut context);
                     let summary2 = self.team_role_metrics_summary(&team2_refs, 3, &mut context);
@@ -1677,9 +1698,9 @@ impl BalancedShuffler {
                         let split_lower_bound = min_value_diff * ADJUSTED_VALUE_DIFF_WEIGHT
                             + min_off_role_penalty
                             - rd_priority
+                            + low_priority_team_adjustment
                             + recent_penalty
-                            + combo_penalty
-                            + low_priority_team_adjustment;
+                            + combo_penalty;
                         if split_lower_bound.is_finite() && split_lower_bound >= best_score {
                             continue;
                         }
@@ -1878,7 +1899,14 @@ fn combinations_from(start: usize, end: usize, k: usize) -> Vec<Vec<usize>> {
 
 fn binomial(n: usize, k: usize) -> usize {
     let k = k.min(n.saturating_sub(k));
-    (1..=k).fold(1_usize, |value, index| value * (n + 1 - index) / index)
+    let mut value = 1_u128;
+    for index in 1..=k {
+        let Some(product) = value.checked_mul((n + 1 - index) as u128) else {
+            return usize::MAX;
+        };
+        value = product / index as u128;
+    }
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 #[derive(Clone, Copy)]
@@ -6309,5 +6337,22 @@ mod tests {
             role_list(&["4", "3", "2", "1", "5"])
         );
         assert_eq!(shuffler.diagnostics().role_metrics_built, 2);
+    }
+
+    #[test]
+    fn test_shuffle_rejects_nan_rating() {
+        let roles = ["1", "2", "3", "4", "5"];
+        let mut players: Vec<_> = (0..10)
+            .map(|i| player(format!("P{i}"), 1_500, &[roles[i % roles.len()]]))
+            .collect();
+        players[0].glicko_rating = Some(f64::NAN);
+        let shuffler = BalancedShuffler {
+            use_glicko: true,
+            ..BalancedShuffler::default()
+        };
+        assert!(matches!(
+            shuffler.shuffle(&players),
+            Err(ShufflerError::NoMatchupEvaluated)
+        ));
     }
 }
