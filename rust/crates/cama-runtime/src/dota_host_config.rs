@@ -168,6 +168,7 @@ impl DotaHostConfig {
                 .map(Secret::new),
             account_id,
             session_path: lookup("DOTA_STEAM_SESSION_PATH")
+                .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "data/steam/session.json".into()),
             server_region,

@@ -209,3 +209,11 @@ fn malformed_manifest_cannot_escape_archive_paths() {
     assert!(load(&dir).is_err());
     assert!(directory(&database, -1, 7).is_err());
 }
+
+#[test]
+fn format_recap_clock_handles_negative_pre_horn_times() {
+    assert_eq!(format_recap_clock(-30), "-0:30");
+    assert_eq!(format_recap_clock(-5), "-0:05");
+    assert_eq!(format_recap_clock(0), "0:00");
+    assert_eq!(format_recap_clock(65), "1:05");
+}

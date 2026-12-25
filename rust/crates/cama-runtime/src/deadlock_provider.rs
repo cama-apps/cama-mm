@@ -76,6 +76,12 @@ impl InteractionHandler for DeadlockCommandRouter {
         if options.iter().any(|o| o.name == "format")
             || string_option(options, "team").is_some_and(|s| s == "team1" || s == "team2")
         {
+            if matches!(request, InteractionRequest::Autocomplete { .. }) {
+                return responder
+                    .autocomplete(Vec::new())
+                    .await
+                    .map_err(|e| e.to_string().into());
+            }
             return responder.respond(InteractionResponse::message("Select Deadlock for these options: `/shuffle lobby:deadlock` or `/bet game:deadlock`.").ephemeral()).await.map_err(|e|e.to_string().into());
         }
         self.dota.handle(request, responder).await

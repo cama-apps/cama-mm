@@ -145,9 +145,7 @@ impl InteractionHandler for HeroGridHandler {
             };
             let sources = runtime_sources(persisted, &draft_states, guild_id);
             let mut player_ids = possible_hero_grid_player_ids(&sources);
-            if source == HeroGridSource::All
-                || (source == HeroGridSource::Auto && player_ids.is_empty())
-            {
+            if matches!(source, HeroGridSource::All | HeroGridSource::Auto) {
                 player_ids.extend(
                     repository
                         .players_with_enriched_data(Some(guild_id))
@@ -260,7 +258,10 @@ fn runtime_sources(
                 }
             })
             .collect(),
-        pending_match: persisted.invoking_pending_match.map(teams),
+        pending_match: persisted
+            .invoking_pending_match
+            .or(persisted.guild_pending_match)
+            .map(teams),
         draft_pool_ids,
         last_match_ids: persisted.last_match_ids,
     }

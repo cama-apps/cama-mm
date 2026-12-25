@@ -834,18 +834,23 @@ impl AdminHandler {
             .rate_limits
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if limits.len() > 256 {
+            limits.retain(|_, attempts| {
+                while attempts.front().is_some_and(|exp| *exp <= now) {
+                    attempts.pop_front();
+                }
+                !attempts.is_empty()
+            });
+        }
         let attempts = limits.entry(key).or_default();
-        while attempts
-            .front()
-            .is_some_and(|attempt| now.duration_since(*attempt) >= window)
-        {
+        while attempts.front().is_some_and(|exp| *exp <= now) {
             attempts.pop_front();
         }
         if attempts.len() >= limit {
-            let elapsed = now.duration_since(*attempts.front().expect("limit is nonzero"));
-            return Some(window.saturating_sub(elapsed).as_secs_f64().ceil() as u64);
+            let exp = *attempts.front().expect("limit is nonzero");
+            return Some(exp.saturating_duration_since(now).as_secs_f64().ceil() as u64);
         }
-        attempts.push_back(now);
+        attempts.push_back(now + window);
         None
     }
 }

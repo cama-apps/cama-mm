@@ -356,7 +356,8 @@ impl InfoHandler {
             .await;
         }
         if let Err(error) = responder.defer(false).await {
-            warn!(%error, "unable to defer /leaderboard interaction; attempting followup fallback");
+            warn!(%error, "unable to defer /leaderboard interaction");
+            return Err(error.into());
         }
 
         let selected_type = string_option(&options, "type");
@@ -462,6 +463,7 @@ impl InfoHandler {
         })?
         .map_err(InteractionHandlerError::from)?;
         let mut members = Vec::new();
+        let mut uncached = Vec::new();
         for discord_id in ids {
             let Ok(user_id) = u64::try_from(discord_id) else {
                 continue;
@@ -469,24 +471,53 @@ impl InfoHandler {
             if complete.as_ref().is_some_and(|ids| !ids.contains(&user_id)) {
                 continue;
             }
-            let name = if let Some(name) = cached.get(&user_id) {
-                name.clone()
+            if let Some(name) = cached.get(&user_id) {
+                members.push((
+                    discord_id,
+                    cama_domain::discord_content::readable_player_name(name)
+                        .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
+                        .to_owned(),
+                ));
             } else {
-                match self.discord.guild_member(guild_id, user_id).await {
-                    Ok(Some(member)) => member.display_name,
-                    Ok(None) => continue,
+                uncached.push((discord_id, user_id));
+            }
+        }
+        if !uncached.is_empty() {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut fetches = tokio::task::JoinSet::new();
+            for (discord_id, user_id) in uncached {
+                let discord = Arc::clone(&self.discord);
+                let semaphore = Arc::clone(&semaphore);
+                fetches.spawn(async move {
+                    let Ok(_permit) = semaphore.acquire_owned().await else {
+                        return None;
+                    };
+                    match discord.guild_member(guild_id, user_id).await {
+                        Ok(Some(member)) => Some((discord_id, member.display_name)),
+                        Ok(None) => None,
+                        Err(error) => {
+                            warn!(%error, guild_id, user_id, "unable to resolve leaderboard member");
+                            None
+                        }
+                    }
+                });
+            }
+            while let Some(joined) = fetches.join_next().await {
+                match joined {
+                    Ok(Some((discord_id, name))) => {
+                        members.push((
+                            discord_id,
+                            cama_domain::discord_content::readable_player_name(&name)
+                                .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(None) => {}
                     Err(error) => {
-                        warn!(%error, guild_id, user_id, "unable to resolve leaderboard member");
-                        continue;
+                        warn!(%error, guild_id, "leaderboard member fetch task failed");
                     }
                 }
-            };
-            members.push((
-                discord_id,
-                cama_domain::discord_content::readable_player_name(&name)
-                    .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
-                    .to_owned(),
-            ));
+            }
         }
         Ok(GuildMemberDirectory::new(members))
     }

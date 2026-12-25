@@ -1053,7 +1053,8 @@ impl EnrichmentHandler {
                  **Auto-enrich matches:** {auto}"
             )
         } else {
-            "No configuration set for this server.\nUse `/setleague` to configure.".to_owned()
+            "No configuration set for this server.\nUse `/enrich setleague` to configure."
+                .to_owned()
         };
         followup_ephemeral(&responder, response).await
     }
@@ -1419,7 +1420,11 @@ impl EnrichmentHandler {
         .map_err(InteractionHandlerError::from)?;
         responder
             .edit_original(
-                InteractionResponse::message(format_discovery(&result, dry_run)).ephemeral(),
+                InteractionResponse::message(truncate_discord_message(
+                    format_discovery(&result, dry_run),
+                    2000,
+                ))
+                .ephemeral(),
             )
             .await
             .map_err(Into::into)
@@ -1677,7 +1682,22 @@ impl EnrichmentHandler {
                     .map(|(match_id, error)| format!("  #{match_id}: {error}")),
             );
         }
-        followup_ephemeral(&responder, lines.join("\n")).await
+        let message = truncate_discord_message(lines.join("\n"), 2000);
+        if let Err(error) = responder
+            .followup(InteractionResponse::message(message).ephemeral())
+            .await
+        {
+            if error.is_not_found() {
+                warn!(
+                    guild_id,
+                    %error,
+                    "refresh parsed summary skipped after interaction token expired"
+                );
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     async fn handle_refill_fantasy(
@@ -1801,7 +1821,10 @@ impl EnrichmentHandler {
             );
         }
         responder
-            .edit_original(InteractionResponse::message(lines.join("\n")).ephemeral())
+            .edit_original(
+                InteractionResponse::message(truncate_discord_message(lines.join("\n"), 2000))
+                    .ephemeral(),
+            )
             .await
             .map_err(Into::into)
     }
@@ -1821,11 +1844,22 @@ impl EnrichmentHandler {
             return Ok(());
         }
         let selected_user = user_option(options, "user")?;
-        let (target_id, _target_name, selected) = selected_user.map_or_else(
+        let (target_id, payload_name, selected) = selected_user.map_or_else(
             || (context.user_id, context.user_display_name.clone(), false),
             |user| (user.id, user.readable_display_name(), true),
         );
-        let target_name = self.player_names.player_name(guild_id, target_id);
+        let resolved_name = self
+            .player_names
+            .resolve_names(guild_id, &[target_id])
+            .await
+            .resolve(target_id);
+        let target_name = if resolved_name == UNKNOWN_PLAYER {
+            readable_player_name(&payload_name)
+                .unwrap_or(UNKNOWN_PLAYER)
+                .to_owned()
+        } else {
+            resolved_name
+        };
         let limit = integer_option(options, "limit").unwrap_or(5).clamp(1, 10);
         let players = self.players.clone();
         let matches = self.matches.clone();
@@ -1974,7 +2008,20 @@ impl EnrichmentHandler {
             .map(|user| (user.id, user.readable_display_name()))
             .unwrap_or((context.user_id, context.user_display_name));
         let target_name = match context.guild_id {
-            Some(guild_id) => self.player_names.player_name(guild_id, target_id),
+            Some(guild_id) => {
+                let resolved = self
+                    .player_names
+                    .resolve_names(guild_id, &[target_id])
+                    .await
+                    .resolve(target_id);
+                if resolved == UNKNOWN_PLAYER {
+                    readable_player_name(&payload_name)
+                        .unwrap_or(UNKNOWN_PLAYER)
+                        .to_owned()
+                } else {
+                    resolved
+                }
+            }
             None => readable_player_name(&payload_name)
                 .unwrap_or(UNKNOWN_PLAYER)
                 .to_owned(),
@@ -2063,11 +2110,22 @@ impl EnrichmentHandler {
         let explicit_match_id = integer_option(options, "match_id").filter(|id| *id != 0);
         let selected_user = user_option(options, "user")?;
         let invoking_user_id = context.user_id;
-        let (target_id, _target_name, user_was_selected) = selected_user.map_or_else(
+        let (target_id, payload_name, user_was_selected) = selected_user.map_or_else(
             || (context.user_id, context.user_display_name.clone(), false),
             |user| (user.id, user.readable_display_name(), true),
         );
-        let target_name = self.player_names.player_name(guild_id, target_id);
+        let resolved_name = self
+            .player_names
+            .resolve_names(guild_id, &[target_id])
+            .await
+            .resolve(target_id);
+        let target_name = if resolved_name == UNKNOWN_PLAYER {
+            readable_player_name(&payload_name)
+                .unwrap_or(UNKNOWN_PLAYER)
+                .to_owned()
+        } else {
+            resolved_name
+        };
         let matches = self.matches.clone();
         let bankruptcy = self.bankruptcy.clone();
         let drafts = self.drafts.clone();
@@ -2901,6 +2959,16 @@ fn json_number_array(value: Option<&EnrichmentJsonValue>) -> Vec<f64> {
             _ => None,
         })
         .collect()
+}
+
+fn truncate_discord_message(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut truncated = text.chars().take(keep).collect::<String>();
+    truncated.push_str("...");
+    truncated
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

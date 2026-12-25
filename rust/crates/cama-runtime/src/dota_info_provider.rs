@@ -22,6 +22,8 @@ use cama_app::recent_matches::{
 };
 use cama_app::trivia_image_cache::TriviaImageCache;
 use cama_db::opendota_player::OpenDotaPlayerRepository;
+use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
+use cama_domain::formatting::escape_discord_text;
 
 use crate::registration::{
     CommandOptionChoice, CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
@@ -361,7 +363,8 @@ impl<S: DotaInfoSource> InteractionHandler for DotaInfoHandler<S> {
                                 DotaInfoKind::Hero => "Hero",
                                 DotaInfoKind::Ability => "Ability",
                             }
-                        )),
+                        ))
+                        .without_mentions(),
                     };
                     followup(&responder, response).await
                 }
@@ -415,10 +418,20 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
             (parsed, format!("Steam32 {parsed}"), true)
         } else {
             let (target_discord_u64, target_name) = match args.player {
-                Some((id, display_name)) => {
-                    (id, display_name.unwrap_or_else(|| format!("User {id}")))
-                }
-                None => (caller_id, caller_display_name),
+                Some((id, display_name)) => (
+                    id,
+                    display_name
+                        .as_deref()
+                        .and_then(readable_player_name)
+                        .unwrap_or(UNKNOWN_PLAYER)
+                        .to_owned(),
+                ),
+                None => (
+                    caller_id,
+                    readable_player_name(&caller_display_name)
+                        .unwrap_or(UNKNOWN_PLAYER)
+                        .to_owned(),
+                ),
             };
             let Ok(target_discord_i64) = i64::try_from(target_discord_u64) else {
                 return followup_ephemeral(&responder, "Discord user ID is out of range.").await;
@@ -431,7 +444,8 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
                             .to_owned()
                     } else {
                         format!(
-                            "**{target_name}** does not have a Steam account linked. Pass `steam_id:` directly to look them up."
+                            "**{}** does not have a Steam account linked. Pass `steam_id:` directly to look them up.",
+                            escape_discord_text(&target_name)
                         )
                     };
                     return followup_ephemeral(&responder, message).await;
@@ -469,7 +483,10 @@ impl<S: DotaInfoSource> DotaInfoHandler<S> {
             .await;
         }
 
-        let player_label = persona.unwrap_or(initial_label);
+        let player_label = persona
+            .as_deref()
+            .and_then(readable_player_name)
+            .map_or(initial_label, ToOwned::to_owned);
         let summary = RecentMatchesSummary::from_matches(&matches);
         let (_, first_page_slice) = page_slice(&matches, 0, RECENT_MATCHES_PAGE_SIZE);
         let assets = port.load_page_assets(first_page_slice).await;

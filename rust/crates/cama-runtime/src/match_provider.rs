@@ -806,16 +806,13 @@ impl GeneratedRewardOutcome {
             .saturating_sub(self.blood_pact_skim)
     }
 
-    /// The amount a saga rollback must reverse.
-    ///
-    /// Compensation has to undo the movement the credit actually made, which
-    /// is `net + garnished` (garnishment is a bookkeeping split, not a separate
-    /// debit). Reversing only `net` leaves the garnished share behind, and the
-    /// rollback row reopens the exact-once marker so a retry credits the award
-    /// again in full.
+    /// Compensation reverses only the exact-once income credit that the DB
+    /// rollback reopens (`net + garnished`). Blood Pact skims are recorded
+    /// under an idempotent `hostile_loss_events` key and recovered on retry
+    /// rather than rolled back.
     const fn compensatable_balance_delta(self) -> i64 {
         if self.receipt.applied {
-            self.balance_delta()
+            self.receipt.balance_delta
         } else {
             0
         }
@@ -852,12 +849,13 @@ impl MatchWinRewardOutcome {
             .saturating_sub(self.blood_pact_skim)
     }
 
-    /// The amount a saga rollback must reverse: the movement the credit made
-    /// (`net + garnished`, plus any communion bonus, less the pact skim), not
-    /// the post-garnishment `net`.
+    /// Compensation reverses only the reopened `match_win_bonus` credit
+    /// (`net + garnished`). Communion blessing consumption and Blood Pact
+    /// skims are independently durable and recovered on retry, so reversing
+    /// them here would forfeit the blessing or double-credit the player.
     const fn compensatable_balance_delta(self) -> i64 {
         if self.receipt.applied {
-            self.snapshot_balance_delta()
+            self.receipt.balance_delta
         } else {
             0
         }
@@ -1159,48 +1157,46 @@ impl ProductionMatchRewardControl {
             .ok_or_else(|| "match win award returned no receipt".to_owned())?;
 
         // Sanctuary's match-win income bonus is retired and therefore
-        // intentionally contributes zero here.
-        let recovered_communion = if receipt.applied {
-            0
-        } else {
-            recorder
-                .match_win_communion_bonus(
-                    Some(request.guild_id),
-                    request.match_id,
+        // intentionally contributes zero here. Always recover any previously
+        // committed Communion credit regardless of `receipt.applied` so a
+        // partial rollback + retry neither forfeits nor double-awards it.
+        let recovered_communion = recorder
+            .match_win_communion_bonus(Some(request.guild_id), request.match_id, request.discord_id)
+            .unwrap_or_default();
+        let now = unix_now();
+        let credited_communion = if recovered_communion == 0 {
+            let manashop = ManashopRepository::new(&self.database_path);
+            let communion = manashop
+                .active_for(
                     request.discord_id,
+                    Some(request.guild_id),
+                    "communion_blessing",
+                    now,
                 )
                 .unwrap_or_default()
-        };
-        let now = unix_now();
-        let manashop = ManashopRepository::new(&self.database_path);
-        let communion = manashop
-            .active_for(
-                request.discord_id,
-                Some(request.guild_id),
-                "communion_blessing",
-                now,
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .next();
-        let credited_communion = if let Some(blessing) = communion {
-            let raw = ((request.gross_reward as f64 * 0.10) as i64).max(1);
-            let scaled = scale_minigame_jc_delta(raw as f64, self.minigame_scale);
-            let adjusted = self
-                .economy
-                .adjust_reward_at(request.guild_id, scaled, now)
-                .unwrap_or(scaled);
-            if BettingServiceRepository::new(&self.database_path)
-                .consume_and_credit_match_win_atomic(
-                    blessing.id,
-                    request.discord_id,
-                    Some(request.guild_id),
-                    adjusted,
-                    request.match_id,
-                )
-                .unwrap_or(false)
-            {
-                adjusted
+                .into_iter()
+                .next();
+            if let Some(blessing) = communion {
+                let raw = ((request.gross_reward as f64 * 0.10) as i64).max(1);
+                let scaled = scale_minigame_jc_delta(raw as f64, self.minigame_scale);
+                let adjusted = self
+                    .economy
+                    .adjust_reward_at(request.guild_id, scaled, now)
+                    .unwrap_or(scaled);
+                if BettingServiceRepository::new(&self.database_path)
+                    .consume_and_credit_match_win_atomic(
+                        blessing.id,
+                        request.discord_id,
+                        Some(request.guild_id),
+                        adjusted,
+                        request.match_id,
+                    )
+                    .unwrap_or(false)
+                {
+                    adjusted
+                } else {
+                    0
+                }
             } else {
                 0
             }
@@ -1559,7 +1555,7 @@ impl InteractionHandler for MatchHandler {
                 .await?;
             return Ok(());
         }
-        responder.defer(false).await?;
+        responder.defer(name == "shuffle").await?;
         match name.as_str() {
             "shuffle" => self.handle_shuffle(context, responder).await,
             "record" => self.handle_record(context, responder).await,
@@ -5364,7 +5360,12 @@ impl MatchHandler {
                 } else {
                     "🎲 Blind Bets"
                 },
-                blind_bet_display(blind, pending.state.is_bomb_pot),
+                blind_bet_display(
+                    blind,
+                    pending.state.is_bomb_pot,
+                    self.config.bomb_pot_ante,
+                    self.config.bomb_pot_participation_bonus,
+                ),
                 false,
             );
         }
@@ -5995,7 +5996,12 @@ fn off_role_count(player_ids: &[i64], roles: &[String], players: &BTreeMap<i64, 
         .count()
 }
 
-fn blind_bet_display(blind: &serde_json::Value, is_bomb_pot: bool) -> String {
+fn blind_bet_display(
+    blind: &serde_json::Value,
+    is_bomb_pot: bool,
+    ante: i64,
+    participation_bonus: i64,
+) -> String {
     let created = blind
         .get("created")
         .and_then(serde_json::Value::as_u64)
@@ -6014,8 +6020,13 @@ fn blind_bet_display(blind: &serde_json::Value, is_bomb_pot: bool) -> String {
             .and_then(serde_json::Value::as_f64)
             .unwrap_or_default()
             * 100.0;
+        let percentage = if (percentage - percentage.round()).abs() < 1e-6 {
+            format!("{:.0}", percentage.round())
+        } else {
+            format!("{percentage:.1}")
+        };
         format!(
-            "💣 **BOMB POT:** All 10 players ante'd in! ({percentage}% + 10 {JOPACOIN_EMOTE} ante)\n🟢 Radiant: {radiant} {JOPACOIN_EMOTE} | 🔴 Dire: {dire} {JOPACOIN_EMOTE}\n_+1 bonus {JOPACOIN_EMOTE} for ALL players this match!_"
+            "💣 **BOMB POT:** All 10 players ante'd in! ({percentage}% + {ante} {JOPACOIN_EMOTE} ante)\n🟢 Radiant: {radiant} {JOPACOIN_EMOTE} | 🔴 Dire: {dire} {JOPACOIN_EMOTE}\n_+{participation_bonus} bonus {JOPACOIN_EMOTE} for ALL players this match!_"
         )
     } else {
         format!(

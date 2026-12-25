@@ -937,7 +937,14 @@ impl PetInteractionHandler {
             .map(str::to_owned)
             .unwrap_or_else(|| "standard".to_owned());
         responder.defer(false).await?;
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let display_name = escape_discord_text(
+            &self
+                .state
+                .player_names
+                .resolve_names(guild_id, &[user_id])
+                .await
+                .resolve(user_id),
+        );
         let flavor = Arc::clone(&self.state.flavor);
         let result = self
             .run_service(move |service| {
@@ -973,7 +980,12 @@ impl PetInteractionHandler {
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
         let public = optional_bool(options, "public").unwrap_or(false);
         responder.defer(!public).await?;
-        let target_name = self.state.player_names.player_name(guild_id, target.0);
+        let target_name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[target.0])
+            .await
+            .resolve(target.0);
         let built = self
             .build_status(target.0, guild_id, &target_name, target.0 == user_id)
             .await?;
@@ -1160,7 +1172,12 @@ impl PetInteractionHandler {
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
         responder.defer(true).await?;
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let display_name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
         let response = self
             .run_brawl(move |commands| {
                 let interaction = brawl_interaction(user_id, guild_id, 0, display_name, true);
@@ -1353,13 +1370,18 @@ impl PetInteractionHandler {
         let target =
             optional_user(options, "user")?.unwrap_or((user_id, display_name.to_owned(), false));
         responder.defer(false).await?;
-        let name = self.state.player_names.player_name(guild_id, target.0);
+        let name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[target.0])
+            .await
+            .resolve(target.0);
         let database_path = self.state.database_path.clone();
         let now = Utc::now().timestamp();
         let (pets, camadex, callingdex) = self
             .run_service(move |service| {
-                let pets = service.graveyard(target.0, Some(guild_id));
                 service.status(target.0, Some(guild_id))?;
+                let pets = service.graveyard(target.0, Some(guild_id));
                 let camadex = PetRepository::new(&database_path)
                     .species_raised(target.0, Some(guild_id), now)
                     .map_err(|error| error.to_string())?;
@@ -1465,7 +1487,12 @@ impl PetInteractionHandler {
             )
             .await;
         }
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let display_name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
         let mut interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
         if channel_id != self.state.pet_channel_id.unwrap_or(channel_id) {
             interaction.parent_channel_id = self.state.pet_channel_id;
@@ -1834,7 +1861,12 @@ impl PetInteractionHandler {
                 .map_err(Into::into);
         }
         responder.defer(false).await?;
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let display_name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
         let owner = state.owner_id;
         let result = self
             .run_service(move |service| match operation.as_str() {
@@ -2260,7 +2292,12 @@ impl PetInteractionHandler {
             )
             .await;
         }
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let display_name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
         let interaction = brawl_interaction(user_id, guild_id, channel_id, display_name, true);
         let claimed = {
             let mut challenges = self
@@ -2479,7 +2516,12 @@ impl PetInteractionHandler {
         let Some(battle_lock) = self.state.battle_lock(brawl_id)? else {
             return respond_battle_inactive(&responder).await;
         };
-        let display_name = self.state.player_names.player_name(guild_id, user_id);
+        let display_name = self
+            .state
+            .player_names
+            .resolve_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
         // Serialize with the other duelist's click and the round timer, from
         // reading the handle through the board edit, so edits land in order.
         let _battle_guard = battle_lock.lock().await;

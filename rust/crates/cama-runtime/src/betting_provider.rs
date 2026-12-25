@@ -464,6 +464,7 @@ const TOWN_TRIAL_COMPONENT_PREFIX: &str = "tt_";
 const DISCOVER_COMPONENT_PREFIX: &str = "disc_";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
 const DEFAULT_RATE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_RATE_WINDOW: Duration = Duration::from_secs(60);
 const DISBURSE_VOTES_PAGE_SIZE: usize = 15;
 const DISBURSE_VOTES_TTL: Duration = Duration::from_secs(300);
 const BALANCE_MARKET_PAGE_SIZE: usize = 4;
@@ -1470,6 +1471,18 @@ impl BettingInteractionHandler {
             .lock()
             .map_err(|_| "balance view state is poisoned".to_owned())?
             .retain(|_, view| view.created_at.elapsed() <= BALANCE_VIEW_TTL);
+        self.disburse_vote_pages
+            .lock()
+            .map_err(|_| "disbursement vote page state is poisoned".to_owned())?
+            .retain(|_, page| page.created_at.elapsed() <= DISBURSE_VOTES_TTL);
+        let now = Instant::now();
+        self.rates
+            .lock()
+            .map_err(|_| "betting rate limiter lock was poisoned".to_owned())?
+            .retain(|_, claims| {
+                claims.retain(|claimed| now.saturating_duration_since(*claimed) < MAX_RATE_WINDOW);
+                !claims.is_empty()
+            });
         let expired = {
             let interactions = self
                 .wheel_interactions
@@ -2383,8 +2396,8 @@ impl BettingInteractionHandler {
                         seconds_remaining,
                     )
                     .await;
-                    self.refresh_wager_message(guild_id, pending_match_id).await;
                 }
+                self.refresh_wager_message(guild_id, pending_match_id).await;
                 response
             }
             Err(error) => followup_ephemeral(responder, &format!("❌ {error}")).await,
@@ -3937,7 +3950,7 @@ impl BettingInteractionHandler {
                         0x2E_CC_71,
                     )
                 };
-                let fee_pct = self.config.loan_fee_rate * 100.0;
+                let fee_pct = modifiers.fee_rate * 100.0;
                 let mut embed = InteractionEmbed::titled(title)
                     .description(description.clone())
                     .color(color)
@@ -4365,9 +4378,10 @@ impl BettingInteractionHandler {
         }
         match action.as_str() {
             "propose" => {
+                responder.defer(false).await?;
                 let _ballot = self.disbursement_lock(guild_id).lock_owned().await;
                 if self.reserve_voting_restricted(guild_id).await? {
-                    return respond_ephemeral(
+                    return followup_ephemeral(
                         responder,
                         "Reserve voting is paused by the active economy event.",
                     )
@@ -4401,14 +4415,14 @@ impl BettingInteractionHandler {
                             && !is_tax_man
                             && channel_id.and_then(|id| i64::try_from(id).ok()) != Some(original)
                         {
-                            return respond_ephemeral(responder, &format!(
+                            return followup_ephemeral(responder, &format!(
                                 "Run `/economy disburse action:propose` in <#{original}> to repost the ballot there."
                             )).await;
                         }
                         self.send_persistent_disbursement_message(proposal, responder)
                             .await
                     }
-                    Err(error) => respond_ephemeral(responder, &error).await,
+                    Err(error) => followup_ephemeral(responder, &error).await,
                 }
             }
             "status" => {
@@ -4565,7 +4579,6 @@ impl BettingInteractionHandler {
         proposal: DisbursementProposal,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        responder.defer(false).await?;
         let receipt = responder
             .followup_with_receipt(disbursement_proposal_response(&proposal))
             .await?;
@@ -4852,11 +4865,24 @@ impl BettingInteractionHandler {
             .rates
             .lock()
             .map_err(|_| "betting rate limiter lock was poisoned".to_owned())?;
+        debug_assert!(
+            window <= MAX_RATE_WINDOW,
+            "rate window exceeds MAX_RATE_WINDOW pruning bound"
+        );
+        if rates.len() > 256 {
+            rates.retain(|_, claims| {
+                claims.retain(|claimed| now.saturating_duration_since(*claimed) < MAX_RATE_WINDOW);
+                !claims.is_empty()
+            });
+        }
         let claims = rates
             .entry((scope.to_owned(), guild_id, user_id))
             .or_default();
         claims.retain(|claimed| now.saturating_duration_since(*claimed) < window);
         if claims.len() >= limit {
+            if claims.is_empty() {
+                rates.remove(&(scope.to_owned(), guild_id, user_id));
+            }
             return Ok(false);
         }
         claims.push(now);

@@ -479,11 +479,35 @@ impl PlayerTriviaRuntimeState {
         );
         let receipt = match responder.followup_with_receipt(response).await {
             Ok(Some(receipt)) => receipt,
-            Ok(None) | Err(_) => {
-                let _ = self
+            Ok(None) => {
+                warn!(
+                    session_id,
+                    user_id,
+                    guild_id,
+                    "player-trivia initial question follow-up returned no receipt"
+                );
+                if let Err(cancel_error) = self
                     .stored(move |repository| repository.cancel_session_if_unanswered(session_id))
+                    .await
+                {
+                    warn!(session_id, error = %cancel_error, "failed to cancel unanswered player-trivia session");
+                }
+                let _ = responder
+                    .edit_original(
+                        InteractionResponse::message("Failed to start player trivia.").ephemeral(),
+                    )
                     .await;
-                return Ok(());
+                return Err("player-trivia follow-up returned no receipt".to_owned());
+            }
+            Err(error) => {
+                warn!(session_id, user_id, guild_id, %error, "player-trivia initial question follow-up failed");
+                if let Err(cancel_error) = self
+                    .stored(move |repository| repository.cancel_session_if_unanswered(session_id))
+                    .await
+                {
+                    warn!(session_id, error = %cancel_error, "failed to cancel unanswered player-trivia session");
+                }
+                return Err(error.to_string());
             }
         };
         self.arm_timeout(

@@ -948,12 +948,13 @@ async fn test_first_message_failure_cancels_unanswered_session() {
         fail_followup: true,
         ..RecordingResponder::default()
     });
-    registry(&provider)
+    let err = registry(&provider)
         .command_handler("playertrivia")
         .unwrap()
         .handle(command(USER, None), responder)
         .await
-        .expect("send failure command");
+        .expect_err("send failure must surface error instead of leaving thinking stuck");
+    assert!(err.to_string().contains("send failed"), "{err}");
     assert!(
         fixture
             .repository()

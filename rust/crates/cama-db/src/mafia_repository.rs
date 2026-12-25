@@ -1189,6 +1189,58 @@ impl MafiaRepository {
             vanity_taxable_ids,
             low_priority_tax_rate,
             low_priority_taxable_ids,
+            false,
+            receipt_factory,
+        )
+    }
+
+    /// Atomically claim any non-`RESOLVED` phase and finalize the game inside
+    /// one `IMMEDIATE` transaction so a failed force-finalize never leaves the
+    /// game rewritten to `phase='DAY'`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn force_finalize_resolution_with_receipt<F>(
+        &self,
+        game_id: i64,
+        winner: MafiaWinner,
+        payout_per_winner: i64,
+        mvp_id: Option<i64>,
+        lynched_id: Option<i64>,
+        payout_deltas: &BTreeMap<i64, i64>,
+        entry_fee: i64,
+        nonprofit_overflow: i64,
+        ended_at: i64,
+        day_number: Option<i64>,
+        lynched_was_mafia: bool,
+        alive_count: i64,
+        bankruptcy_penalty: Option<BankruptcyPenaltyPolicy>,
+        vanity_tax_rate: f64,
+        vanity_taxable_ids: &BTreeSet<i64>,
+        low_priority_tax_rate: f64,
+        low_priority_taxable_ids: &BTreeSet<i64>,
+        receipt_factory: F,
+    ) -> Result<MafiaFinalizeResult, MafiaRepositoryError>
+    where
+        F: FnOnce(&MafiaFinalizeResult) -> Result<String, MafiaRepositoryError>,
+    {
+        self.finalize_day_resolution_inner(
+            game_id,
+            winner,
+            payout_per_winner,
+            mvp_id,
+            lynched_id,
+            payout_deltas,
+            entry_fee,
+            nonprofit_overflow,
+            ended_at,
+            day_number,
+            lynched_was_mafia,
+            alive_count,
+            bankruptcy_penalty,
+            vanity_tax_rate,
+            vanity_taxable_ids,
+            low_priority_tax_rate,
+            low_priority_taxable_ids,
+            true,
             receipt_factory,
         )
     }
@@ -1213,6 +1265,7 @@ impl MafiaRepository {
         vanity_taxable_ids: &BTreeSet<i64>,
         low_priority_tax_rate: f64,
         low_priority_taxable_ids: &BTreeSet<i64>,
+        allow_any_active_phase: bool,
         receipt_factory: F,
     ) -> Result<MafiaFinalizeResult, MafiaRepositoryError>
     where
@@ -1233,10 +1286,17 @@ impl MafiaRepository {
                 ..MafiaFinalizeResult::default()
             });
         };
-        let changed = transaction.execute(
+        let phase_sql = if allow_any_active_phase {
             "UPDATE mafia_games SET phase='RESOLVED',winner=?1,payout_per_winner=?2,
                  mvp_id=?3,day_ended_at=?4
-             WHERE game_id=?5 AND phase='DAY'",
+             WHERE game_id=?5 AND phase!='RESOLVED'"
+        } else {
+            "UPDATE mafia_games SET phase='RESOLVED',winner=?1,payout_per_winner=?2,
+                 mvp_id=?3,day_ended_at=?4
+             WHERE game_id=?5 AND phase='DAY'"
+        };
+        let changed = transaction.execute(
+            phase_sql,
             params![
                 winner.as_str(),
                 payout_per_winner,

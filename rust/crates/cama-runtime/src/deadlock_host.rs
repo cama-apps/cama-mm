@@ -43,21 +43,26 @@ impl DeadlockHostConfig {
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, String> {
         let account_id = lookup("DEADLOCK_STEAM_ACCOUNT_ID")
-            .and_then(|value| value.parse::<u32>().ok())
+            .and_then(|value| value.trim().parse::<u32>().ok())
             .filter(|id| *id > 0)
             .ok_or("DEADLOCK_STEAM_ACCOUNT_ID is required")?;
         let username = lookup("DEADLOCK_STEAM_USERNAME")
-            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
             .ok_or("DEADLOCK_STEAM_USERNAME is required")?;
         let mut auth = SteamAuthConfig::new(
             username,
             lookup("DEADLOCK_STEAM_SESSION_PATH")
+                .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "data/steam/deadlock/session.json".into()),
         );
-        auth.password = lookup("DEADLOCK_STEAM_PASSWORD");
-        auth.shared_secret = lookup("DEADLOCK_STEAM_SHARED_SECRET");
-        auth.guard_code = lookup("DEADLOCK_STEAM_GUARD_CODE");
-        auth.machine_token_path = lookup("DEADLOCK_STEAM_MACHINE_TOKEN_PATH").map(PathBuf::from);
+        auth.password = lookup("DEADLOCK_STEAM_PASSWORD").filter(|s| !s.is_empty());
+        auth.shared_secret =
+            lookup("DEADLOCK_STEAM_SHARED_SECRET").filter(|s| !s.trim().is_empty());
+        auth.guard_code = lookup("DEADLOCK_STEAM_GUARD_CODE").filter(|s| !s.trim().is_empty());
+        auth.machine_token_path = lookup("DEADLOCK_STEAM_MACHINE_TOKEN_PATH")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         Ok(Self {
             account_id,
             auth,
@@ -84,7 +89,8 @@ impl DeadlockHostConfig {
             key: &str,
         ) -> Result<String, String> {
             lookup(key)
-                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("{key} is required when Deadlock hosting is enabled"))
         }
         fn number(
@@ -114,13 +120,17 @@ impl DeadlockHostConfig {
         let username = required(&mut lookup, "DEADLOCK_STEAM_USERNAME")?;
         let session_path = PathBuf::from(
             lookup("DEADLOCK_STEAM_SESSION_PATH")
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "data/steam/deadlock/session.json".into()),
         );
         let mut auth = SteamAuthConfig::new(username, session_path);
-        auth.password = lookup("DEADLOCK_STEAM_PASSWORD");
-        auth.shared_secret = lookup("DEADLOCK_STEAM_SHARED_SECRET");
-        auth.guard_code = lookup("DEADLOCK_STEAM_GUARD_CODE");
-        auth.machine_token_path = lookup("DEADLOCK_STEAM_MACHINE_TOKEN_PATH").map(PathBuf::from);
+        auth.password = lookup("DEADLOCK_STEAM_PASSWORD").filter(|s| !s.is_empty());
+        auth.shared_secret =
+            lookup("DEADLOCK_STEAM_SHARED_SECRET").filter(|s| !s.trim().is_empty());
+        auth.guard_code = lookup("DEADLOCK_STEAM_GUARD_CODE").filter(|s| !s.trim().is_empty());
+        auth.machine_token_path = lookup("DEADLOCK_STEAM_MACHINE_TOKEN_PATH")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         let cache_types = DeadlockCacheTypes {
             party: i32::try_from(number(&mut lookup, "DEADLOCK_STEAM_PARTY_SO_TYPE")?)
                 .map_err(|_| "invalid party cache type")?,
@@ -149,6 +159,8 @@ impl DeadlockHostConfig {
             _ => return Err("DEADLOCK_STEAM_AUTO_RECORD must be true or false".into()),
         };
         let result_actor_id = lookup("DEADLOCK_STEAM_RESULT_ACTOR_ID")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
             .map(|value| {
                 value
                     .parse::<i64>()

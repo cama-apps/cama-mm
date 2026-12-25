@@ -9456,7 +9456,9 @@ fn saga_compensation_reverses_the_movement_the_credit_actually_made() {
     // Reversing only `net` leaves the garnished share on the player's balance,
     // and because the rollback row reopens the exact-once marker the retry pays
     // the award again in full -- so the player keeps the difference and later
-    // corrections under-reverse by the same amount.
+    // corrections under-reverse by the same amount. Communion blessing and
+    // Blood Pact skim are independently durable and recovered on retry rather
+    // than rolled back.
     let win = MatchWinRewardOutcome {
         receipt: garnished_win_receipt(),
         communion_bonus: 15,
@@ -9465,8 +9467,8 @@ fn saga_compensation_reverses_the_movement_the_credit_actually_made() {
     assert_eq!(win.snapshot_balance_delta(), 110);
     assert_eq!(
         win.compensatable_balance_delta(),
-        win.snapshot_balance_delta(),
-        "the compensation must match what was credited"
+        win.receipt.balance_delta,
+        "compensation reverses only the reopened match_win_bonus credit"
     );
 
     let generated = GeneratedRewardOutcome {
@@ -9476,7 +9478,7 @@ fn saga_compensation_reverses_the_movement_the_credit_actually_made() {
     assert_eq!(generated.balance_delta(), 95);
     assert_eq!(
         generated.compensatable_balance_delta(),
-        generated.balance_delta()
+        generated.receipt.balance_delta
     );
 
     // A recovered (unapplied) receipt moved no money, so it compensates zero.
@@ -9488,6 +9490,85 @@ fn saga_compensation_reverses_the_movement_the_credit_actually_made() {
         blood_pact_skim: 5,
     };
     assert_eq!(recovered.compensatable_balance_delta(), 0);
+}
+
+#[test]
+fn migrated_partial_rollback_and_retry_preserves_communion_and_blood_pact_once() {
+    let (database, control) = reward_fixture();
+    let request = CorrectionWinRewardRequest {
+        guild_id: GUILD,
+        match_id: MATCH_ID,
+        discord_id: WINNER,
+        gross_reward: 100,
+    };
+
+    let first = control
+        .award_match_win(request, None)
+        .expect("first win award");
+    assert_eq!(first.communion_bonus, 10);
+    assert_eq!(first.blood_pact_skim, 12);
+    assert_eq!(first.snapshot_balance_delta(), 86);
+    assert_eq!(
+        first.compensatable_balance_delta(),
+        first.receipt.balance_delta
+    );
+
+    MatchRecordingRepository::new(database.path())
+        .compensate_income_awards_atomic(
+            Some(GUILD),
+            &[IncomeAwardCompensation {
+                discord_id: WINNER,
+                source: "match_win_bonus",
+                related_id: MATCH_ID,
+                amount: first.compensatable_balance_delta(),
+            }],
+        )
+        .expect("compensate reopened match_win_bonus");
+
+    let retry = control
+        .award_match_win(request, None)
+        .expect("retry win award after partial rollback");
+    assert_eq!(retry.communion_bonus, 10);
+    assert_eq!(retry.blood_pact_skim, 12);
+    assert_eq!(retry.snapshot_balance_delta(), 86);
+
+    let connection = Connection::open(database.path()).expect("inspect reward state");
+    let balances = connection
+        .prepare(
+            "SELECT discord_id,jopacoin_balance FROM players
+             WHERE guild_id=?1 ORDER BY discord_id",
+        )
+        .expect("prepare balances")
+        .query_map([GUILD], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .expect("read balances")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect balances");
+    assert_eq!(balances, vec![(WINNER, -14), (SKIMMER, 12)]);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT triggered FROM manashop_buffs
+                 WHERE guild_id=?1 AND discord_id=?2 AND buff_type='communion_blessing'",
+                params![GUILD, WINNER],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("check blessing consumed once"),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM economy_ledger_entries
+                 WHERE guild_id=?1 AND account_id=?2 AND source='manashop_buff'
+                   AND related_type='match_win_bonus' AND related_id=?3",
+                params![GUILD, WINNER, MATCH_ID.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("count communion credits"),
+        1
+    );
 }
 
 #[test]

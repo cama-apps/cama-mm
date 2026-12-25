@@ -81,7 +81,10 @@ impl EnrichmentHandler {
                     if counts.processed > 0 {
                         tokio::time::sleep(Duration::from_millis(1100)).await;
                     }
+                    const MAX_BACKFILL_RATE_LIMIT_RETRIES: usize = 5;
+                    let mut rate_limit_retries = 0usize;
                     let result = loop {
+                        let match_id = candidate.match_id;
                         let candidate = candidate.clone();
                         let matches = matches.clone();
                         let drafts = drafts.clone();
@@ -103,6 +106,16 @@ impl EnrichmentHandler {
                         if let Ok(outcome) = &result
                             && let Some(delay) = outcome.retry_after
                         {
+                            if rate_limit_retries >= MAX_BACKFILL_RATE_LIMIT_RETRIES {
+                                warn!(
+                                    guild_id,
+                                    match_id,
+                                    retries = rate_limit_retries,
+                                    "draft backfill rate limit retries exhausted"
+                                );
+                                break Err("provider rate limit retries exhausted".to_owned());
+                            }
+                            rate_limit_retries += 1;
                             set_draft_backfill_status(
                                 &status,
                                 guild_id,
@@ -111,7 +124,10 @@ impl EnrichmentHandler {
                                     counts.message(false),
                                 ),
                             );
-                            tokio::time::sleep(delay.max(Duration::from_millis(100))).await;
+                            tokio::time::sleep(
+                                delay.clamp(Duration::from_millis(100), Duration::from_secs(60)),
+                            )
+                            .await;
                             continue;
                         }
                         break result;

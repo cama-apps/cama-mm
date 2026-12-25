@@ -461,6 +461,39 @@ async fn invalid_or_nonplayable_gsi_input_cannot_create_start_evidence() {
         .expect("unknown GSI state is still a valid sample");
         assert!(!feed.gameplay_started(7, 8, 123));
     }
+
+    // Missing or empty player sections cannot pass a non-empty frozen roster.
+    for empty_players in [
+        json!({
+            "auth": {"token": "gsi-token-with-at-least-32-bytes-long"},
+            "map": {"matchid": "123", "game_state": "DOTA_GAMERULES_STATE_PRE_GAME"}
+        }),
+        json!({
+            "auth": {"token": "gsi-token-with-at-least-32-bytes-long"},
+            "map": {"matchid": "123", "game_state": "DOTA_GAMERULES_STATE_PRE_GAME"},
+            "allplayers": {}
+        }),
+    ] {
+        assert_eq!(
+            feed.ingest_gsi(empty_players, 705),
+            Err(LiveIngestError::RosterMismatch)
+        );
+        assert!(!feed.gameplay_started(7, 8, 123));
+    }
+
+    // Without expected accounts, a playable GSI state must not confirm start.
+    feed.publish_match(7, 9, 456, None, 5, 2, false, Vec::new());
+    feed.ingest_gsi(
+        payload(
+            "gsi-token-with-at-least-32-bytes-long",
+            "456",
+            "DOTA_GAMERULES_STATE_PRE_GAME".into(),
+            "1",
+        ),
+        706,
+    )
+    .expect("sample with no expected accounts is accepted without start evidence");
+    assert!(!feed.gameplay_started(7, 9, 456));
 }
 
 #[tokio::test]

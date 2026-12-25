@@ -30,7 +30,7 @@ use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
-use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize};
+use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize, escape_discord_text};
 use cama_domain::mana::ManaEffects;
 use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
@@ -425,43 +425,11 @@ impl TriviaRuntimeState {
         }
 
         let is_admin = self.is_admin(user_id, member_permissions);
-        let now = unix_now();
-        if !is_admin {
-            let trivia = self.trivia.clone();
-            let cooldown = self.config.cooldown_seconds;
-            let claimed = blocking("trivia cooldown claim", move || {
-                trivia.try_claim_trivia_session(user_id, Some(guild_id), now, cooldown)
-            })
-            .await?;
-            if !claimed {
-                let trivia = self.trivia.clone();
-                let last = blocking("trivia cooldown read", move || {
-                    trivia.get_last_trivia_session(user_id, Some(guild_id))
-                })
-                .await?;
-                let message = last.map_or_else(
-                    || "Trivia is on cooldown.".to_owned(),
-                    |last| {
-                        let remaining = last + self.config.cooldown_seconds - now;
-                        let hours = remaining / 3_600;
-                        let minutes = (remaining % 3_600) / 60;
-                        format!(
-                            "Trivia is on cooldown! Next session available in **{hours}h {minutes}m**."
-                        )
-                    },
-                );
-                return followup_ephemeral(&responder, message).await;
-            }
-            if let Some(reminders) = &self.reminder_hooks
-                && let Err(error) = reminders
-                    .rearm(user_id, guild_id, ReminderKind::Trivia)
-                    .await
-            {
-                warn!(user_id, guild_id, %error, "failed to schedule trivia cooldown reminder");
-            }
-        }
-
-        let user_display_name = self.player_names.player_name(guild_id, user_id);
+        let user_display_name = self
+            .player_names
+            .resolve_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
 
         let placeholder = TriviaQuestion {
             text: String::new(),
@@ -495,7 +463,7 @@ impl TriviaRuntimeState {
         );
 
         let result = self
-            .send_first_question(user_id, guild_id, &user_display_name, responder)
+            .send_first_question(user_id, guild_id, is_admin, &user_display_name, responder)
             .await;
         if result.is_err() {
             self.end_session(user_id, guild_id).await;
@@ -507,6 +475,7 @@ impl TriviaRuntimeState {
         self: &Arc<Self>,
         user_id: i64,
         guild_id: i64,
+        is_admin: bool,
         user_display_name: &str,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
@@ -529,6 +498,35 @@ impl TriviaRuntimeState {
             self.end_session(user_id, guild_id).await;
             return Ok(());
         };
+        if !is_admin {
+            let now = unix_now();
+            let trivia = self.trivia.clone();
+            let cooldown = self.config.cooldown_seconds;
+            let claimed = blocking("trivia cooldown claim", move || {
+                trivia.try_claim_trivia_session(user_id, Some(guild_id), now, cooldown)
+            })
+            .await?;
+            if !claimed {
+                let trivia = self.trivia.clone();
+                let last = blocking("trivia cooldown read", move || {
+                    trivia.get_last_trivia_session(user_id, Some(guild_id))
+                })
+                .await?;
+                let message = last.map_or_else(
+                    || "Trivia is on cooldown.".to_owned(),
+                    |last| {
+                        let remaining = last + self.config.cooldown_seconds - now;
+                        let hours = remaining / 3_600;
+                        let minutes = (remaining % 3_600) / 60;
+                        format!(
+                            "Trivia is on cooldown! Next session available in **{hours}h {minutes}m**."
+                        )
+                    },
+                );
+                self.end_session(user_id, guild_id).await;
+                return followup_ephemeral(&responder, message).await;
+            }
+        }
         let response = question_response(
             &prepared,
             1,
@@ -539,10 +537,43 @@ impl TriviaRuntimeState {
             self.config.answer_timeout,
             user_id,
         );
-        let receipt = responder
-            .followup_with_receipt(response)
-            .await?
-            .ok_or_else(|| "trivia follow-up did not return a message receipt".to_owned())?;
+        let receipt = match responder.followup_with_receipt(response).await {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => {
+                if !is_admin {
+                    let trivia = self.trivia.clone();
+                    if let Err(reset_error) = blocking("trivia cooldown rollback", move || {
+                        trivia.reset_trivia_cooldown(user_id, Some(guild_id))
+                    })
+                    .await
+                    {
+                        warn!(user_id, guild_id, error = %reset_error, "failed to roll back trivia cooldown after missing receipt");
+                    }
+                }
+                return Err("trivia follow-up did not return a message receipt".to_owned());
+            }
+            Err(error) => {
+                if !is_admin {
+                    let trivia = self.trivia.clone();
+                    if let Err(reset_error) = blocking("trivia cooldown rollback", move || {
+                        trivia.reset_trivia_cooldown(user_id, Some(guild_id))
+                    })
+                    .await
+                    {
+                        warn!(user_id, guild_id, error = %reset_error, "failed to roll back trivia cooldown after follow-up error");
+                    }
+                }
+                return Err(error.to_string());
+            }
+        };
+        if !is_admin
+            && let Some(reminders) = &self.reminder_hooks
+            && let Err(error) = reminders
+                .rearm(user_id, guild_id, ReminderKind::Trivia)
+                .await
+        {
+            warn!(user_id, guild_id, %error, "failed to schedule trivia cooldown reminder");
+        }
         {
             let mut sessions = self.sessions_lock()?;
             let Some(session) = sessions.get_mut(&(user_id, guild_id)) else {
@@ -595,11 +626,18 @@ impl TriviaRuntimeState {
             trivia.reset_trivia_cooldown(target_id, Some(guild_id))
         })
         .await?;
-        let target_name = self.player_names.player_name(guild_id, target_id);
+        let target_name = self
+            .player_names
+            .resolve_names(guild_id, &[target_id])
+            .await
+            .resolve(target_id);
+        let escaped_target_name = escape_discord_text(&target_name);
         let message = if reset {
-            format!("Trivia cooldown reset for **{target_name}**.")
+            format!("Trivia cooldown reset for **{escaped_target_name}**.")
         } else {
-            format!("No player found for **{target_name}** (not registered or no cooldown).")
+            format!(
+                "No player found for **{escaped_target_name}** (not registered or no cooldown)."
+            )
         };
         followup_ephemeral(&responder, message).await
     }
@@ -624,7 +662,11 @@ impl TriviaRuntimeState {
         if actor_id != parsed.user_id {
             return respond_ephemeral(&responder, "This isn't your trivia session!").await;
         }
-        let guild_id = guild_id.map_or(Ok(0), |value| signed_id(value, "guild"))?;
+        let Some(guild_id) = guild_id else {
+            return respond_ephemeral(&responder, "This command can only be used in a server.")
+                .await;
+        };
+        let guild_id = signed_id(guild_id, "guild")?;
         let snapshot = {
             let mut sessions = self.sessions_lock()?;
             match sessions.get_mut(&(parsed.user_id, guild_id)) {
@@ -820,21 +862,21 @@ impl TriviaRuntimeState {
         question_number: i64,
     ) -> i64 {
         let mut streak_bonus = streak_bonus_for_streak(new_streak);
-        let mut effects = None;
+        let effects = match self.active_mana_effects(user_id, guild_id) {
+            Ok(active) => Some(active),
+            Err(error) => {
+                warn!(user_id, guild_id, %error, "failed to apply trivia mana effects");
+                None
+            }
+        };
         if streak_bonus > 0 {
-            match self.active_mana_effects(user_id, guild_id) {
-                Ok(active) => {
-                    if active.trivia_payout_multiplier != 1.0 {
-                        streak_bonus =
-                            ((streak_bonus as f64 * active.trivia_payout_multiplier) as i64).max(1);
-                    }
-                    if active.trivia_streak_bonus > 0 {
-                        streak_bonus += active.trivia_streak_bonus;
-                    }
-                    effects = Some(active);
+            if let Some(active) = &effects {
+                if active.trivia_payout_multiplier != 1.0 {
+                    streak_bonus =
+                        ((streak_bonus as f64 * active.trivia_payout_multiplier) as i64).max(1);
                 }
-                Err(error) => {
-                    warn!(user_id, guild_id, %error, "failed to apply trivia mana effects")
+                if active.trivia_streak_bonus > 0 {
+                    streak_bonus += active.trivia_streak_bonus;
                 }
             }
             match self.trivia.get_balance(user_id, Some(guild_id)) {

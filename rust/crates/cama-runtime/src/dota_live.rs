@@ -850,24 +850,31 @@ impl DotaLiveFeed {
                 .ok_or(LiveIngestError::UnknownMatch)?
         };
         let players = parse_gsi_players(&payload);
-        if !registration.expected_account_ids.is_empty() {
-            let observed = players
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .filter_map(|player| player.account_id)
-                .collect::<BTreeSet<_>>();
-            let has_unknown_account = players
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .any(|player| player.account_id.is_none());
-            if has_unknown_account || !observed.is_subset(&registration.expected_account_ids) {
-                return Err(LiveIngestError::RosterMismatch);
-            }
+        let observed = players
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter_map(|player| player.account_id)
+            .collect::<BTreeSet<_>>();
+        let has_unknown_account = players
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .any(|player| player.account_id.is_none());
+        if !registration.expected_account_ids.is_empty()
+            && (has_unknown_account
+                || observed.is_empty()
+                || !observed.is_subset(&registration.expected_account_ids))
+        {
+            return Err(LiveIngestError::RosterMismatch);
         }
         let game_state = parse_gsi_game_state(map);
-        if game_state.is_some_and(gameplay_has_started) {
+        if game_state.is_some_and(gameplay_has_started)
+            && !registration.expected_account_ids.is_empty()
+            && !observed.is_empty()
+            && !has_unknown_account
+            && observed.is_subset(&registration.expected_account_ids)
+        {
             // All source, identity, and frozen-roster checks have succeeded at
             // this point. Do not let an invalid or substituted source sample
             // create game-start evidence.

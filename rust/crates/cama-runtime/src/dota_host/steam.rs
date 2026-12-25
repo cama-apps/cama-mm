@@ -38,12 +38,15 @@ pub async fn bootstrap_steam_login() -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .ok_or("DOTA_STEAM_PASSWORD is required for this bootstrap invocation")?;
     let path = std::env::var_os("DOTA_STEAM_SESSION_PATH")
+        .filter(|s| !s.is_empty() && s.to_str().is_none_or(|v| !v.trim().is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| "data/steam/session.json".into());
     let mut config = SteamAuthConfig::new(username, path)
         .with_password(password)
         .with_confirmation(cama_steam::GuardConfirmation::Console);
-    if let Ok(code) = std::env::var("DOTA_STEAM_GUARD_CODE") {
+    if let Ok(code) = std::env::var("DOTA_STEAM_GUARD_CODE")
+        && !code.trim().is_empty()
+    {
         config = config.with_guard_code(code);
     }
     let authenticated = SteamAuth::bootstrap_login(&config)

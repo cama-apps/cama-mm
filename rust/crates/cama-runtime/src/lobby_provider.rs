@@ -2568,14 +2568,19 @@ impl LobbyInteractionHandler {
             let mut members = BTreeSet::new();
             for player in reminder.unconfirmed {
                 let user_id = to_u64(player.0)?;
-                if self
-                    .state
-                    .transport
-                    .guild_member(guild_id, user_id)
-                    .await?
-                    .is_some()
-                {
-                    members.insert(player);
+                match self.state.transport.guild_member(guild_id, user_id).await {
+                    Ok(Some(_)) => {
+                        members.insert(player);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            guild_id,
+                            user_id,
+                            "ready-check reminder member lookup failed; skipping player"
+                        );
+                    }
                 }
             }
             // Reactions can arrive while Discord resolves members. Check the live roster and
