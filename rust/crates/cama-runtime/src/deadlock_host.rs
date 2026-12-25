@@ -357,6 +357,9 @@ impl DeadlockHostTransport for DeadlockSteamClient {
         self.metadata_location(id).await
     }
 }
+/// Drives Deadlock lobby hosting jobs. Calls that reuse a `&job` snapshot
+/// after `transition()` rely on the repository checking `phase != 'released'`
+/// rather than compare-and-swapping on `job.phase`.
 #[derive(Clone)]
 pub struct DeadlockHostWorker {
     path: PathBuf,

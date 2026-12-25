@@ -133,6 +133,12 @@ pub fn compute_optimal_role_assignments(player_roles_key: &[Vec<String>]) -> Vec
 }
 
 /// A team of exactly five players and, optionally, explicit role assignments.
+///
+/// When `role_assignments` is `Some`, callers must supply five entries aligned
+/// by index with `players`; `Team::new` validates only the player count.
+/// In jopacoin mode, player values are signed balances and off-role penalties
+/// use [`calculate_signed_off_role_value`] so indebted players are never
+/// clamped upward to zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Team {
     pub players: Vec<Player>,

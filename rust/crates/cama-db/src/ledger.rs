@@ -2,7 +2,9 @@
 //!
 //! The ledger triggers copy the single `economy_ledger_context` row into every
 //! ledger entry they write. Set it before changing a balance and clear it
-//! before committing.
+//! before committing. Callers must hold a single immediate write transaction
+//! across setting the context, updating balances (and reading
+//! `last_insert_rowid()` where linked), and clearing the row.
 
 use std::borrow::Cow;
 

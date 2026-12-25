@@ -772,6 +772,11 @@ pub trait InteractionResponder: Send + Sync {
     }
 
     async fn respond(&self, response: InteractionResponse) -> Result<(), InteractionResponseError>;
+    /// Acknowledge the interaction before slow work.
+    ///
+    /// On components, Discord's type-6 silent update ack is used instead of a
+    /// "thinking" reply; callers that need a separate visible thinking reply
+    /// from a component must call [`Self::defer_thinking`] explicitly.
     async fn defer(&self, ephemeral: bool) -> Result<(), InteractionResponseError>;
 
     /// Defer while showing Discord's public/private "thinking" state.

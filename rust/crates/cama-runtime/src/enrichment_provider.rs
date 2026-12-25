@@ -626,6 +626,7 @@ struct EnrichmentHandler {
     /// Prevent two administrators from refreshing the same fixed snapshot at
     /// once. The transport limiter would still protect the aggregate rate,
     /// but duplicate calls would waste the daily quota.
+    /// Process-local mutual exclusion flag assuming single-process (`process_lock`) ownership.
     parsed_refresh_running: AtomicBool,
     /// Extra maintenance pacing below the shared process-wide OpenDota
     /// limiter. Retries and concurrent consumers are still metered globally.

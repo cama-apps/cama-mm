@@ -796,6 +796,7 @@ impl DigSocialRuntimeRepository {
     /// failure between them could leave the attacker debited with the defender
     /// uncredited and no audit trail -- and the caller still reported the full
     /// bonus as paid. The receipt now carries what actually moved.
+    /// `bonus_credited` is intentionally still paid when `reflected == 0`.
     pub fn atomic_vendetta_reflect(
         &self,
         settlement: DigVendettaReflectSettlement<'_>,

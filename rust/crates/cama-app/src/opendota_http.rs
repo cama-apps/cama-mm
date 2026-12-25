@@ -794,6 +794,7 @@ impl OpenDotaRuntimeServices {
                     *id,
                     HeroMetadata {
                         name: name.clone(),
+                        // Intentionally left empty here unless populated from hero role metadata.
                         ..HeroMetadata::default()
                     },
                 )

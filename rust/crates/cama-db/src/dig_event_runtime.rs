@@ -1961,6 +1961,8 @@ fn finale_detail(
     Ok(JsonValue::Object(detail).to_string())
 }
 
+/// Intentionally validates `quest_id` only: the persisted
+/// `finale_relic_snapshot` is authoritative when replaying a quest finale.
 fn duplicate_finale_receipt(
     transaction: &Transaction<'_>,
     guild_id: i64,

@@ -586,6 +586,7 @@ fn verify_database_ledger(path: &Path) -> Result<(), HealthError> {
     Ok(())
 }
 
+/// Assumes single-writer ownership per PID/health path (`process_lock`).
 fn persist_snapshot(path: &Path, snapshot: &HealthSnapshot) -> Result<(), HealthError> {
     let mut bytes = serde_json::to_vec(snapshot).map_err(HealthError::Serialize)?;
     bytes.push(b'\n');

@@ -45,6 +45,9 @@ pub struct PetMeal {
 }
 
 /// The owner's active pet, if it can be eaten now.
+///
+/// Callers must resolve lazy starvation and Aegis state before presenting or
+/// confirming `/pet eat`, because this helper checks only persisted living state.
 pub fn edible_pet(
     repository: &PetEatingRepository,
     discord_id: i64,
@@ -65,6 +68,8 @@ pub fn edible_pet(
 
 /// Eat the owner's active pet. `roll` draws from an inclusive range. A pet
 /// that changed between the read and the write is read once more.
+///
+/// Callers must resolve lazy starvation and Aegis state before calling this.
 pub fn eat_pet(
     repository: &PetEatingRepository,
     discord_id: i64,

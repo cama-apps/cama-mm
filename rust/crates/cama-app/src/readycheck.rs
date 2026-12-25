@@ -569,7 +569,7 @@ impl ReadycheckService {
     }
 
     /// Give up a permit whose message could not be posted. Does nothing once
-    /// the permit has been committed.
+    /// the permit has been committed. Intentionally leaves the cooldown engaged.
     pub fn abort_publication(&self, permit: &ReadycheckPermit) {
         if let Some(scoped) = self.lock().scopes.get_mut(&permit.scope) {
             scoped
