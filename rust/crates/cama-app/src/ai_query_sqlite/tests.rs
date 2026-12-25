@@ -248,7 +248,9 @@ fn a_runaway_generated_query_is_aborted_instead_of_pinning_the_thread() {
     drop(connection);
 
     let repository = SqliteAIQueryRepository::new(&path);
+    assert_eq!(repository.progress_budget, GENERATED_QUERY_PROGRESS_BUDGET);
     let error = repository
+        .with_progress_budget(25)
         .execute_readonly_guild_scoped(
             "SELECT a.value FROM runaway_probe a, runaway_probe b, runaway_probe c
              ORDER BY a.value * b.value * c.value",

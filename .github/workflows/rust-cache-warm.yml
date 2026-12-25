@@ -91,9 +91,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**', '.github/workflows/ci.yml', '.github/workflows/rust-cache-warm.yml') }}
+          key: rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', '.github/scripts/cache-source-mtimes', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**', '.github/workflows/ci.yml', '.github/workflows/rust-cache-warm.yml') }}
           restore-keys: |
-            rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+            rust-ci-tests-v3-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', '.github/scripts/cache-source-mtimes', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
 
       - name: Restore unchanged source timestamps
         if: steps.rust-cache.outputs.cache-hit != 'true'
@@ -175,9 +175,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/target
-          key: rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
+          key: rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', '.github/scripts/cache-source-mtimes', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-${{ hashFiles('rust/crates/**/*.rs', 'assets/**') }}
           restore-keys: |
-            rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
+            rust-ci-lint-v2-${{ runner.os }}-${{ runner.arch }}-1.94.0-${{ hashFiles('.cargo/config.toml', '.github/scripts/cache-source-mtimes', 'rust-toolchain.toml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/crates/**/Cargo.toml', 'rust/vendor/**') }}-
 
       - name: Restore unchanged source timestamps
         if: steps.rust-cache.outputs.cache-hit != 'true'

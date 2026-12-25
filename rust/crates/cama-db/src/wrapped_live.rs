@@ -750,16 +750,14 @@ impl WrappedLiveRepository {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::copy_migrated_database;
+    use crate::test_support::fast_migrated_database;
     use rusqlite::Connection;
-    use tempfile::NamedTempFile;
 
     use super::*;
 
     #[test]
     fn annual_betting_uses_settled_outcomes_and_charges_tax_on_the_first_win() {
-        let file = NamedTempFile::new().unwrap();
-        copy_migrated_database(file.path()).unwrap();
+        let file = fast_migrated_database();
         let db = Connection::open(file.path()).unwrap();
         db.execute_batch(
             "PRAGMA foreign_keys=OFF;
@@ -784,8 +782,7 @@ mod tests {
 
     #[test]
     fn migrated_sqlite_projects_annual_summary_and_compact_enrichment() {
-        let file = NamedTempFile::new().unwrap();
-        copy_migrated_database(file.path()).unwrap();
+        let file = fast_migrated_database();
         let connection = Connection::open(file.path()).unwrap();
         connection
             .pragma_update(None, "foreign_keys", false)
@@ -838,8 +835,7 @@ mod tests {
 
     #[test]
     fn player_aggregate_preserves_python_null_kda_semantics() {
-        let file = NamedTempFile::new().unwrap();
-        copy_migrated_database(file.path()).unwrap();
+        let file = fast_migrated_database();
         let connection = Connection::open(file.path()).unwrap();
         connection
             .pragma_update(None, "foreign_keys", false)
@@ -877,9 +873,8 @@ mod tests {
     const START: i64 = 1_767_225_600;
     const END: i64 = 1_798_761_600;
 
-    fn year_fixture() -> (NamedTempFile, Connection) {
-        let file = NamedTempFile::new().unwrap();
-        copy_migrated_database(file.path()).unwrap();
+    fn year_fixture() -> (crate::test_support::FastTestDatabase, Connection) {
+        let file = fast_migrated_database();
         let connection = Connection::open(file.path()).unwrap();
         connection
             .pragma_update(None, "foreign_keys", false)
@@ -1231,7 +1226,7 @@ mod tests {
         assert_eq!(positions, [None, None, None, None, Some(1), Some(5)]);
     }
 
-    fn bans_fixture() -> (NamedTempFile, Connection) {
+    fn bans_fixture() -> (crate::test_support::FastTestDatabase, Connection) {
         let (file, db) = year_fixture();
         db.execute_batch(
             "INSERT INTO players(discord_id,guild_id,discord_username)

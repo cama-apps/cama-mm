@@ -1698,6 +1698,7 @@ pub struct PetAssetLoader<A, R> {
     renderer: R,
     byte_cache: BTreeMap<String, Vec<u8>>,
     byte_cache_size: usize,
+    byte_cache_budget: usize,
 }
 
 impl<A: AuthoredPetAssets, R: PetCardRenderer> PetAssetLoader<A, R> {
@@ -1708,7 +1709,14 @@ impl<A: AuthoredPetAssets, R: PetCardRenderer> PetAssetLoader<A, R> {
             renderer,
             byte_cache: BTreeMap::new(),
             byte_cache_size: 0,
+            byte_cache_budget: PET_BYTE_CACHE_BUDGET,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_byte_cache_budget(mut self, byte_cache_budget: usize) -> Self {
+        self.byte_cache_budget = byte_cache_budget;
+        self
     }
 
     pub fn get_pet_card(&mut self, request: &PetRenderRequest<'_>) -> PreparedPetFile {
@@ -1749,7 +1757,7 @@ impl<A: AuthoredPetAssets, R: PetCardRenderer> PetAssetLoader<A, R> {
     /// Renders are cheap relative to the memory they occupy, so exceeding the
     /// budget simply drops the cache rather than growing without bound.
     fn store_bytes(&mut self, key: String, bytes: &[u8]) {
-        if self.byte_cache_size.saturating_add(bytes.len()) > PET_BYTE_CACHE_BUDGET {
+        if self.byte_cache_size.saturating_add(bytes.len()) > self.byte_cache_budget {
             self.byte_cache.clear();
             self.byte_cache_size = 0;
         }

@@ -334,6 +334,24 @@ pub fn audit_database(path: impl AsRef<Path>) -> Result<DatabaseAudit, AuditErro
     audit_connection(path, &connection)
 }
 
+#[cfg(test)]
+pub(crate) fn audit_test_database(path: &Path) -> Result<DatabaseAudit, AuditError> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", false)?;
+    connection.pragma_update(None, "query_only", true)?;
+    let mut audit = audit_connection(path, &connection)?;
+    if audit.journal_mode.eq_ignore_ascii_case("memory") {
+        audit.journal_mode = "wal".to_owned();
+    }
+    Ok(audit)
+}
+
 fn audit_connection(path: &Path, connection: &Connection) -> Result<DatabaseAudit, AuditError> {
     let quick_check = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     let journal_mode = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;

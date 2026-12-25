@@ -12,7 +12,6 @@ use crate::discord_transport::{
 use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
 
 use super::*;
-use crate::test_support::initialize_test_database as initialize_or_migrate;
 
 #[test]
 fn dota_admin_schema_stays_within_discord_limits_and_constrains_values() {
@@ -827,8 +826,22 @@ impl AdminMatchCorrectionControl for RecordingCorrectionControl {
     }
 }
 
+enum FixtureDatabase {
+    Fast(crate::test_support::FastTestDatabase),
+    Disk(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Fast(db) => db.path(),
+            Self::Disk(file) => file.path(),
+        }
+    }
+}
+
 struct ProviderFixture {
-    database: NamedTempFile,
+    database: FixtureDatabase,
     provider: AdminRegistrationProvider,
     lobby: Arc<RecordingLobbyControl>,
     discord: Arc<RecordingDiscordControl>,
@@ -842,10 +855,20 @@ impl ProviderFixture {
         Self::with_settings(&[])
     }
 
+    fn new_disk() -> Self {
+        let database = NamedTempFile::new().expect("corrupt admin database");
+        Self::with_database_and_settings(FixtureDatabase::Disk(database), &[])
+    }
+
     /// Build the provider with extra deployment settings layered on top.
     fn with_settings(settings: &[(&str, &str)]) -> Self {
-        let database = NamedTempFile::new().expect("temporary admin database");
-        initialize_or_migrate(database.path()).expect("migrate canonical admin database");
+        Self::with_database_and_settings(
+            FixtureDatabase::Fast(crate::test_support::fast_database()),
+            settings,
+        )
+    }
+
+    fn with_database_and_settings(database: FixtureDatabase, settings: &[(&str, &str)]) -> Self {
         let config = ApplicationConfig::from_lookup(|name| match name {
             "DISCORD_BOT_TOKEN" => Some("test-token".to_owned()),
             "ADMIN_USER_IDS" => Some(ADMIN.to_string()),
@@ -1354,8 +1377,7 @@ async fn test_resetuser_requires_admin() {
 
 #[test]
 fn test_monitoring_snapshot_reports_ok_db_and_runtime_fields() {
-    let database = NamedTempFile::new().expect("temporary monitoring database");
-    initialize_or_migrate(database.path()).expect("migrate monitoring database");
+    let database = crate::test_support::fast_database();
     let usage = UsageMonitor::default();
     usage.record_command(Some("admin health"));
     let monitoring = AdminMonitoring {
@@ -1424,8 +1446,7 @@ fn test_monitoring_snapshot_rejects_empty_sqlite_file() {
 
 #[test]
 fn test_opendota_quota_boundary_degrades_health() {
-    let database = NamedTempFile::new().expect("temporary monitoring database");
-    initialize_or_migrate(database.path()).expect("migrate monitoring database");
+    let database = crate::test_support::fast_database();
     let mut snapshot = AdminMonitoring {
         database_path: database.path().to_path_buf(),
         usage: UsageMonitor::default(),
@@ -2449,7 +2470,7 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
         ),
     ];
     for (route, request) in cases {
-        let fixture = ProviderFixture::new();
+        let fixture = ProviderFixture::new_disk();
         std::fs::write(fixture.database.path(), b"not a sqlite database")
             .expect("corrupt admin database");
         let (responder, result) = fixture.try_dispatch_request(request).await;
@@ -2743,8 +2764,7 @@ async fn transferaccount_lookup_caps_results_and_suggests_refining_without_guess
 
 #[test]
 fn health_reports_whether_model_text_is_available_and_working() {
-    let database = NamedTempFile::new().expect("temporary monitoring database");
-    initialize_or_migrate(database.path()).expect("migrate monitoring database");
+    let database = crate::test_support::fast_database();
     let monitoring = |ai_configured| AdminMonitoring {
         database_path: database.path().to_path_buf(),
         usage: UsageMonitor::default(),

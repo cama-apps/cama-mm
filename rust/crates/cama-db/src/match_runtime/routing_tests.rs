@@ -3,10 +3,21 @@ use crate::dota_session_repository::{DotaSessionRepository, DotaSessionRepositor
 use serde_json::json;
 use std::sync::{Arc, Barrier};
 
-fn fixture() -> tempfile::NamedTempFile {
+fn fixture() -> crate::test_support::FastTestDatabase {
+    let file = crate::test_support::fast_migrated_database();
+    seed_routing_fixture(file.path());
+    file
+}
+
+fn disk_fixture() -> tempfile::NamedTempFile {
     let file = tempfile::NamedTempFile::new().unwrap();
     cama_db_core::schema_manager::initialize_or_migrate(file.path()).unwrap();
-    let connection = open_runtime_connection(file.path()).unwrap();
+    seed_routing_fixture(file.path());
+    file
+}
+
+fn seed_routing_fixture(path: &Path) {
+    let connection = open_runtime_connection(path).unwrap();
     connection
         .execute(
             "INSERT INTO guild_config(guild_id,league_id) VALUES(1,123),(2,123)",
@@ -22,7 +33,6 @@ fn fixture() -> tempfile::NamedTempFile {
             .unwrap();
         connection.execute("INSERT INTO player_steam_ids(discord_id,steam_id,is_primary,added_at) VALUES(?1,?1,1,100)",[player]).unwrap();
     }
-    file
 }
 fn config(repo: &PendingMatchRepository) {
     repo.configure_dota_host_routing(Some(DotaHostRouting {
@@ -107,7 +117,7 @@ fn busy_fallback_is_permanent_manual_and_keeps_timed_betting_after_restart() {
 
 #[test]
 fn concurrent_creations_reserve_the_idle_account_exactly_once() {
-    let file = fixture();
+    let file = disk_fixture();
     config(&PendingMatchRepository::new(file.path()));
     let barrier = Arc::new(Barrier::new(2));
     let workers = (0..2)

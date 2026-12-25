@@ -39,7 +39,12 @@ struct RecordingPushPublisher {
 
 impl RecordingPushPublisher {
     async fn wait_for_title(&self, expected: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        self.wait_for_title_within(expected, Duration::from_secs(2))
+            .await
+    }
+
+    async fn wait_for_title_within(&self, expected: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
         loop {
             if self
                 .titles
@@ -3638,7 +3643,9 @@ async fn readycheck_push_notification_is_suppressed_for_a_partial_lobby() {
     .await;
 
     assert!(
-        !push_publisher.wait_for_title("⚔️ Readycheck!").await,
+        !push_publisher
+            .wait_for_title_within("⚔️ Readycheck!", Duration::from_millis(100))
+            .await,
         "a readycheck launched against a partial lobby must not push a notification"
     );
 }

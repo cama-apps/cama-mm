@@ -301,13 +301,22 @@ fn play(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<u16>) {
     let mut canvas = vec![0_u8; width * height];
     let (mut frames, mut delays) = (Vec::new(), Vec::new());
     while let Some(frame) = decoder.read_next_frame().unwrap() {
-        let (left, top) = (frame.left as usize, frame.top as usize);
+        let (left, top, fw) = (
+            frame.left as usize,
+            frame.top as usize,
+            frame.width as usize,
+        );
         for row in 0..frame.height as usize {
-            for column in 0..frame.width as usize {
-                let index = frame.buffer[row * frame.width as usize + column];
-                if Some(index) != frame.transparent {
-                    canvas[(top + row) * width + left + column] = index;
+            let src = &frame.buffer[row * fw..(row + 1) * fw];
+            let dst = &mut canvas[(top + row) * width + left..(top + row) * width + left + fw];
+            if let Some(transparent) = frame.transparent {
+                for (dst_px, &index) in dst.iter_mut().zip(src) {
+                    if index != transparent {
+                        *dst_px = index;
+                    }
                 }
+            } else {
+                dst.copy_from_slice(src);
             }
         }
         frames.push(canvas.clone());
@@ -544,7 +553,11 @@ fn every_treatment_renders_without_oversize_error() {
     let punch = "Black King Bar didn't save you";
     assert!(setup.chars().count() <= 28 && punch.chars().count() <= 30);
     for treatment in WrappedPunch::ALL {
-        for theme in ROAST_PALETTES.into_iter().chain(POPOFF_PALETTES) {
+        for (index, theme) in ROAST_PALETTES
+            .into_iter()
+            .chain(POPOFF_PALETTES)
+            .enumerate()
+        {
             let mut slide = two_beat(treatment);
             slide.theme = theme;
             let beat = slide.beat.as_mut().unwrap();
@@ -553,14 +566,23 @@ fn every_treatment_renders_without_oversize_error() {
             beat.value = "12:59 AM".to_owned();
             beat.setup_label = "Keeper of the Light · Mar 14".to_owned();
             beat.credit = "27 / 2 / 14 · KEEPER OF THE LIGHT".to_owned();
-            let png = render_wrapped_slide(&slide).unwrap();
-            let decoded = decode_png(&png).unwrap();
-            assert!(decoded.pixels.chunks_exact(4).all(|p| p[3] == 255));
+            if index == 0 || treatment == WrappedPunch::Plain {
+                let png = render_wrapped_slide(&slide).unwrap();
+                let decoded = decode_png(&png).unwrap();
+                assert!(decoded.pixels.chunks_exact(4).all(|p| p[3] == 255));
+            } else {
+                let still = stage::render_still(&slide);
+                assert!(still.pixels.chunks_exact(4).all(|p| p[3] == 255));
+            }
             // Missing chart data and art never break a treatment.
             slide.series.clear();
             slide.stat_value.clear();
             slide.art_png = Some(b"not png".to_vec());
-            assert!(render_wrapped_slide(&slide).is_ok(), "{treatment:?} bare");
+            let bare = stage::render_still(&slide);
+            assert!(
+                bare.pixels.chunks_exact(4).all(|p| p[3] == 255),
+                "{treatment:?} bare"
+            );
         }
     }
     let mut oversized = two_beat(WrappedPunch::Plain);

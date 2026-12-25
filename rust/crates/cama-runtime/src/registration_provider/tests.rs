@@ -6,7 +6,6 @@ use std::thread;
 use cama_app::neon_degen::NeonConfig;
 use cama_app::opendota_http::OpenDotaHttpConfig;
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use super::*;
 use crate::discord_transport::{
@@ -17,7 +16,7 @@ use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
 use crate::registration::{
     InteractionAllowedMentions, InteractionResponseError, InteractionValue, Registry,
 };
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 #[derive(Default)]
 struct CapturedResponses {
@@ -474,10 +473,8 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn database() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary registration database");
-    initialize_or_migrate(database.path()).expect("Rust schema migration");
-    database
+fn database() -> FastTestDatabase {
+    fast_database()
 }
 
 fn services(server: &RouteServer) -> Arc<OpenDotaRuntimeServices> {
@@ -505,7 +502,7 @@ fn config() -> PlayerRegistrationConfig {
 
 /// A provider whose Neon desk is switched on and posts through `discord`.
 fn provider_with_neon(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     server: &RouteServer,
     discord: &Arc<MockDiscord>,
 ) -> (PlayerRegistrationProvider, Arc<NeonDesk>) {
@@ -723,7 +720,7 @@ fn test_player_lobby_status_has_no_target_player_option() {
 }
 
 async fn player_status_response(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     user_id: u64,
     group: &str,
 ) -> InteractionResponse {
@@ -2143,7 +2140,7 @@ fn curfew_command(user_id: u64, leaf: &str, options: Vec<InteractionOption>) -> 
 }
 
 async fn curfew_response(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     user_id: u64,
     leaf: &str,
     options: Vec<InteractionOption>,
@@ -2174,7 +2171,7 @@ async fn curfew_response(
         .clone()
 }
 
-fn seed_curfew_player(database: &NamedTempFile, discord_id: i64) {
+fn seed_curfew_player(database: &FastTestDatabase, discord_id: i64) {
     let connection = Connection::open(database.path()).expect("open curfew database");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -2363,7 +2360,7 @@ fn plea_join(player_count: usize) -> ConfirmedLobbyJoin {
     }
 }
 
-fn record_match_at(database: &NamedTempFile, match_date: &str) {
+fn record_match_at(database: &FastTestDatabase, match_date: &str) {
     Connection::open(database.path())
         .expect("open registration database")
         .execute(
