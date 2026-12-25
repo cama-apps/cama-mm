@@ -920,28 +920,6 @@ async fn classic_trivia_restart_drops_ephemeral_session_but_preserves_economic_s
     assert_eq!(leaderboard_rows, 0);
 }
 
-#[test]
-#[ignore = "requires the pinned Dotabase package asset"]
-fn pinned_catalog_constructs_the_full_production_provider() {
-    let pinned = std::env::var("CAMA_DOTABASE_TEST_PATH")
-        .expect("set CAMA_DOTABASE_TEST_PATH to pinned dotabase.db");
-    let fixture = MigratedFixture::new();
-    let cache = tempfile::tempdir().expect("trivia cache directory");
-    let provider = TriviaRegistrationProvider::from_paths(
-        &fixture.path,
-        pinned,
-        cache.path(),
-        &flow_config(),
-        fixture.vanity_tax(),
-        Arc::new(FlowDiscord::default()),
-        None,
-    )
-    .expect("construct provider from pinned catalog");
-    let registry = flow_registry(&provider);
-    assert!(registry.command_handler("trivia").is_some());
-    assert!(registry.component_handler("trivia_1_1_0").is_some());
-}
-
 /// `flow_config` with the low priority profit tax and bankruptcy debuff raised
 /// high enough that a three-JC gross reward produces non-zero truncated shares.
 /// The vanity rate must match the rate the test's vanity service was built

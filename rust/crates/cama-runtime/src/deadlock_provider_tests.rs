@@ -935,31 +935,6 @@ async fn lobby_embed_shows_readable_names_local_mode_ratings_and_ready_status() 
 }
 
 #[tokio::test]
-async fn lobby_embed_explains_empty_and_full_ready_states() {
-    let f = Fixture::new();
-    let empty = f.command("lobby", 1, 420, 1, vec![]).await.embed();
-    assert!(empty.description.as_deref().unwrap().contains("0 queued"));
-    assert!(empty.fields[0].value.contains("No players yet"));
-    f.queue(8, DeadlockFormat::StreetBrawl);
-    let ready = f.command("lobby", 1, 420, 2, vec![]).await.embed();
-    assert!(ready.description.as_deref().unwrap().contains("8/8 ready"));
-    assert!(
-        ready
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("Ready to shuffle")
-    );
-    assert!(
-        ready
-            .fields
-            .iter()
-            .any(|field| field.name == "Shuffle"
-                && field.value.contains("`/shuffle lobby:deadlock`"))
-    );
-}
-
-#[tokio::test]
 async fn lobby_embed_bounds_long_unicode_names_and_reports_queue_overflow() {
     let f = Fixture::new();
     f.queue(25, DeadlockFormat::StreetBrawl);

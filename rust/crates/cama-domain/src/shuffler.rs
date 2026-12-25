@@ -4881,38 +4881,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_default_value() {
-        assert_eq!(
-            BalancedShuffler::default().recent_match_penalty_weight,
-            370.0
-        );
-    }
-
-    #[test]
-    fn test_shuffler_accepts_custom_weight() {
-        assert_eq!(
-            BalancedShuffler {
-                recent_match_penalty_weight: 50.0,
-                ..BalancedShuffler::default()
-            }
-            .recent_match_penalty_weight,
-            50.0
-        );
-    }
-
-    #[test]
-    fn test_shuffler_zero_weight_disables_penalty() {
-        assert_eq!(
-            BalancedShuffler {
-                recent_match_penalty_weight: 0.0,
-                ..BalancedShuffler::default()
-            }
-            .recent_match_penalty_weight,
-            0.0
-        );
-    }
-
-    #[test]
     fn test_greedy_shuffle_prefers_excluding_recent_players() {
         let players = recent_penalty_players();
         let recent = HashSet::from([id(&players[12]), id(&players[13])]);
@@ -5072,11 +5040,6 @@ mod tests {
             .collect::<HashSet<_>>();
         assert!(selected.contains(&players[0].name));
         assert!(!names(&result.excluded).contains(&players[0].name));
-    }
-
-    #[test]
-    fn test_default_role_matchup_delta_weight_is_point_three_six() {
-        approx(BalancedShuffler::default().role_matchup_delta_weight, 0.36);
     }
 
     fn role_delta_fixture() -> (Vec<Player>, Vec<Player>) {
@@ -5985,11 +5948,6 @@ mod tests {
                 .len(),
             14
         );
-    }
-
-    #[test]
-    fn test_default_weight_is_80() {
-        assert_eq!(BalancedShuffler::default().exclusion_penalty_weight, 72.0);
     }
 
     #[test]

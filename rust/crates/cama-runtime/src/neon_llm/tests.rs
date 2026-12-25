@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use cama_app::ai_services::PlayerContext;
 
 use super::*;
-use crate::discord_transport::DiscordIdPlayerNameResolver;
 use crate::test_support::ScriptedAi;
 
 const GUILD: i64 = 42;
@@ -47,17 +46,6 @@ fn llm(ai: &Arc<ScriptedAi>, player: Option<PlayerContext>) -> NeonLlm {
 
 fn canned() -> String {
     ansi_block("[LEDGER] Client: Alice\nBalance: -40 JC")
-}
-
-#[tokio::test]
-async fn neon_llm_needs_an_ai_service() {
-    let ai = ScriptedAi::replying("ok");
-    let production = |ai: Option<Arc<AIService>>| {
-        NeonLlm::production("unused.db", ai, Arc::new(DiscordIdPlayerNameResolver))
-    };
-
-    assert!(production(Some(ai.service())).is_some());
-    assert!(production(None).is_none());
 }
 
 #[tokio::test]

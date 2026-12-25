@@ -180,63 +180,27 @@ fn test_calculate_system_stats_calibration_bucket_rates() {
 }
 
 #[test]
-fn test_get_bucket_key_boundaries_0_0_0_10_percent() {
-    assert_eq!(Service::bucket_key(0.0), "0-10%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_05_0_10_percent() {
-    assert_eq!(Service::bucket_key(0.05), "0-10%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_099_0_10_percent() {
-    assert_eq!(Service::bucket_key(0.099), "0-10%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_1_10_20_percent() {
-    assert_eq!(Service::bucket_key(0.1), "10-20%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_25_20_30_percent() {
-    assert_eq!(Service::bucket_key(0.25), "20-30%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_4_40_50_percent() {
-    assert_eq!(Service::bucket_key(0.4), "40-50%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_49_40_50_percent() {
-    assert_eq!(Service::bucket_key(0.49), "40-50%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_5_50_60_percent() {
-    assert_eq!(Service::bucket_key(0.5), "50-60%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_7_70_80_percent() {
-    assert_eq!(Service::bucket_key(0.7), "70-80%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_89_80_90_percent() {
-    assert_eq!(Service::bucket_key(0.89), "80-90%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_0_9_90_100_percent() {
-    assert_eq!(Service::bucket_key(0.9), "90-100%");
-}
-
-#[test]
-fn test_get_bucket_key_boundaries_1_0_90_100_percent() {
-    assert_eq!(Service::bucket_key(1.0), "90-100%");
+fn test_get_bucket_key_boundaries() {
+    for (probability, expected) in [
+        (0.0, "0-10%"),
+        (0.05, "0-10%"),
+        (0.099, "0-10%"),
+        (0.1, "10-20%"),
+        (0.25, "20-30%"),
+        (0.4, "40-50%"),
+        (0.49, "40-50%"),
+        (0.5, "50-60%"),
+        (0.7, "70-80%"),
+        (0.89, "80-90%"),
+        (0.9, "90-100%"),
+        (1.0, "90-100%"),
+    ] {
+        assert_eq!(
+            Service::bucket_key(probability),
+            expected,
+            "p={probability}"
+        );
+    }
 }
 
 #[test]

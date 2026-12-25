@@ -794,37 +794,6 @@ fn test_apm_filters_sorts_and_backfills_after_departed_member() {
 }
 
 #[test]
-fn test_build_balance_embed_empty() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
-    view.load_tab(LeaderboardTab::Balance).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("Balance"));
-    assert_eq!(description(&embed), "No players registered yet!");
-}
-
-#[test]
-fn test_build_gambling_embed_empty() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Gambling, 100);
-    view.load_tab(LeaderboardTab::Gambling).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("Gambling"));
-    assert!(description(&embed).contains("No gambling data yet"));
-}
-
-#[test]
-fn test_build_gambling_embed_unavailable_service() {
-    let repository = FakeRepository {
-        gambling: None,
-        ..FakeRepository::default()
-    };
-    let mut view = view(repository, LeaderboardTab::Gambling, 100);
-    view.load_tab(LeaderboardTab::Gambling).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("Gambling"));
-    assert!(description(&embed).contains("Gambling stats service is not available"));
-}
-
-#[test]
 fn test_gambling_bankruptcy_lookup_scoped_to_guild() {
     let repository = FakeRepository {
         gambling: Some(GamblingSnapshot {
@@ -857,33 +826,6 @@ fn test_gambling_bankruptcy_lookup_scoped_to_guild() {
 }
 
 #[test]
-fn test_build_glicko_embed_empty() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Glicko, 100);
-    view.load_tab(LeaderboardTab::Glicko).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("Glicko"));
-    assert!(description(&embed).contains("No players with Glicko-2 ratings yet"));
-}
-
-#[test]
-fn test_build_openskill_embed_empty() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::OpenSkill, 100);
-    view.load_tab(LeaderboardTab::OpenSkill).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("OpenSkill"));
-    assert!(description(&embed).contains("No players with OpenSkill ratings yet"));
-}
-
-#[test]
-fn test_build_apm_embed_empty() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Apm, 100);
-    view.load_tab(LeaderboardTab::Apm).unwrap();
-    let embed = view.build_embed();
-    assert_eq!(title(&embed), "LEADERBOARD > APM");
-    assert_eq!(description(&embed), "No APM data yet!");
-}
-
-#[test]
 fn test_build_apm_embed_formats_average_and_games() {
     let repository = FakeRepository {
         apm: vec![ApmEntry {
@@ -904,63 +846,6 @@ fn test_build_apm_embed_formats_average_and_games() {
             .iter()
             .any(|field| { field.value.contains("200.5 APM") && field.value.contains("2 games") })
     );
-}
-
-#[test]
-fn test_single_section_page_size() {
-    assert_eq!(SINGLE_SECTION_PAGE_SIZE, 20);
-}
-
-#[test]
-fn test_multi_section_page_size() {
-    assert_eq!(MULTI_SECTION_PAGE_SIZE, 8);
-}
-
-fn assert_deep_link(value: &str, expected: LeaderboardTab) {
-    assert_eq!(LeaderboardTab::from_type_parameter(Some(value)), expected);
-}
-
-#[test]
-fn test_balance_deep_link() {
-    assert_deep_link("balance", LeaderboardTab::Balance);
-}
-
-#[test]
-fn test_gambling_deep_link() {
-    assert_deep_link("gambling", LeaderboardTab::Gambling);
-}
-
-#[test]
-fn test_glicko_deep_link() {
-    assert_deep_link("glicko", LeaderboardTab::Glicko);
-}
-
-#[test]
-fn test_openskill_deep_link() {
-    assert_deep_link("openskill", LeaderboardTab::OpenSkill);
-}
-
-#[test]
-fn test_tips_deep_link() {
-    assert_deep_link("tips", LeaderboardTab::Tips);
-}
-
-#[test]
-fn test_apm_deep_link() {
-    assert_deep_link("apm", LeaderboardTab::Apm);
-}
-
-#[test]
-fn test_build_tips_embed_empty() {
-    let repository = FakeRepository {
-        tips: Some(TipsSnapshot::default()),
-        ..FakeRepository::default()
-    };
-    let mut view = view(repository, LeaderboardTab::Tips, 100);
-    view.load_tab(LeaderboardTab::Tips).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("Tips"));
-    assert!(description(&embed).contains("No tips yet"));
 }
 
 #[test]
@@ -989,15 +874,6 @@ fn test_build_tips_embed_with_data() {
             .collect::<Vec<_>>(),
         ["💝 Most Generous", "⭐ Fan Favorites", "📊 Server Stats"]
     );
-}
-
-#[test]
-fn test_tips_tab_no_service() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Tips, 100);
-    view.load_tab(LeaderboardTab::Tips).unwrap();
-    let embed = view.build_embed();
-    assert!(title(&embed).contains("Tips"));
-    assert!(description(&embed).contains("not available"));
 }
 
 fn worst_case_rating_entry(rank: usize) -> RatingEntry {

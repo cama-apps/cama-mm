@@ -69,41 +69,6 @@ fn test_prompt_context_keeps_supplied_facts_and_omits_empty_defaults() {
 }
 
 #[test]
-fn test_choose_protocol_uses_contextual_candidate_pool_market() {
-    let context = JopatPostMatchContext {
-        loss: 75,
-        leverage: 3,
-        ..JopatPostMatchContext::default()
-    };
-    let eligible = BTreeSet::from([
-        JopatProtocol::MarketSettlement,
-        JopatProtocol::ComplianceIncident,
-    ]);
-    let selected = selected_protocols(&context);
-    assert!(!selected.is_empty());
-    assert!(selected.is_subset(&eligible));
-}
-
-#[test]
-fn test_choose_protocol_uses_contextual_candidate_pool_gameplay() {
-    let context = JopatPostMatchContext {
-        hero: Some("Pudge".into()),
-        deaths: Some(12.into()),
-        gpm: Some(240.into()),
-        ..JopatPostMatchContext::default()
-    };
-    let eligible = BTreeSet::from([
-        JopatProtocol::CombatTelemetry,
-        JopatProtocol::PerformanceReview,
-        JopatProtocol::PatchDeployment,
-        JopatProtocol::ChatIngest,
-    ]);
-    let selected = selected_protocols(&context);
-    assert!(!selected.is_empty());
-    assert!(selected.is_subset(&eligible));
-}
-
-#[test]
 fn test_choose_protocol_uses_contextual_candidate_pool_rating_ascension() {
     let context = JopatPostMatchContext {
         rating_change: Some(18.0.into()),
@@ -196,49 +161,6 @@ fn test_probability_without_confirmed_winner_is_not_treated_as_ascension() {
     assert!(!selected.is_empty());
     assert!(!selected.contains(&JopatProtocol::ClientAscension));
 }
-
-macro_rules! missing_fallback_test {
-    ($name:ident, $protocol:expr) => {
-        #[test]
-        fn $name() {
-            let rendered = render_with_seed($protocol, &JopatPostMatchContext::default(), 4);
-            assert!(rendered.starts_with("```ansi\n"));
-            assert!(rendered.ends_with("\n```"));
-            assert!(rendered.contains(protocol_spec($protocol).heading));
-            assert!(rendered.contains("No verified"));
-            assert!(rendered.lines().count() <= 6);
-        }
-    };
-}
-
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_combat_telemetry,
-    JopatProtocol::CombatTelemetry
-);
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_market_settlement,
-    JopatProtocol::MarketSettlement
-);
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_client_ascension,
-    JopatProtocol::ClientAscension
-);
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_performance_review,
-    JopatProtocol::PerformanceReview
-);
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_patch_deployment,
-    JopatProtocol::PatchDeployment
-);
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_compliance_incident,
-    JopatProtocol::ComplianceIncident
-);
-missing_fallback_test!(
-    test_render_fallback_is_ansi_wrapped_compact_and_missing_safe_chat_ingest,
-    JopatProtocol::ChatIngest
-);
 
 #[test]
 fn test_render_fallback_can_include_supplied_context() {

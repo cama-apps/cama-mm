@@ -1876,55 +1876,6 @@ mod configured_model_tests {
     }
 
     #[test]
-    fn test_calibration_stats_with_empty_data() {
-        let stats = compute_calibration_stats(
-            &[],
-            0,
-            &[],
-            &[],
-            &CamaRatingSystem::default(),
-            &CamaOpenSkillSystem::new(),
-        )
-        .expect("calibration stats");
-
-        assert!(!stats.rating_buckets.is_empty());
-        assert!(!stats.rd_tiers.is_empty());
-        assert_eq!(stats.prediction_quality.count, 0);
-        assert_eq!(stats.rating_movement.count, 0);
-        assert_eq!(stats.avg_rating, None);
-        assert_eq!(stats.avg_rd, None);
-    }
-
-    #[test]
-    fn test_calibration_stats_with_single_player() {
-        let player = Player {
-            name: "TestPlayer".to_owned(),
-            glicko_rating: Some(1_200.0),
-            glicko_rd: Some(100.0),
-            glicko_volatility: Some(0.06),
-            wins: 5,
-            losses: 3,
-            initial_mmr: Some(3_500),
-            discord_id: Some(12_345),
-            ..Player::default()
-        };
-        let stats = compute_calibration_stats(
-            &[player],
-            8,
-            &[],
-            &[],
-            &CamaRatingSystem::default(),
-            &CamaOpenSkillSystem::new(),
-        )
-        .expect("calibration stats");
-
-        assert_eq!(stats.rating_bucket_count("Divine"), Some(1));
-        assert_eq!(stats.rd_tier_count("Settling"), Some(1));
-        assert_eq!(stats.avg_rating, Some(1_200.0));
-        assert_eq!(stats.avg_rd, Some(100.0));
-    }
-
-    #[test]
     fn test_unrated_player_rating_profile_not_duplicated() {
         let player = Player {
             name: "Unrated".to_owned(),

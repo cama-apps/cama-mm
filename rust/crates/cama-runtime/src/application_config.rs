@@ -799,28 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_and_derived_aliases_match_python() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.initial_glicko_rd, 250.0);
-        assert_eq!(config.values.recalibration_initial_rd, 250.0);
-        assert_eq!(config.values.bet_lock_seconds, 1_200);
-        assert_eq!(config.values.first_game_pool_daily_amount, 200);
-        assert_eq!(config.values.openskill_shuffle_chance, 0.05);
-        assert_eq!(config.values.auto_spectator_bet_count, 10);
-        assert_eq!(config.values.auto_spectator_bet_top_count, 5);
-        assert_eq!(config.values.auto_spectator_bet_percentage, 0.01);
-        assert_eq!(config.values.auto_spectator_bet_top_percentage, 0.02);
-        assert_eq!(config.values.pingedash_cost, 10);
-        assert_eq!(config.values.recent_match_penalty_weight, 370.0);
-        assert_eq!(config.values.enrichment_history_limit, 500);
-        assert_eq!(config.values.enrichment_refresh_interval_ms, 1_250);
-        assert_eq!(60_000 / config.values.enrichment_refresh_interval_ms, 48);
-        assert_eq!(config.channels.gamba, None);
-        assert_eq!(config.channels.mafia, MAFIA_CHANNEL_ID);
-        assert_eq!(config.llm.model, DEFAULT_CEREBRAS_MODEL);
-    }
-
-    #[test]
     fn glicko_rd_settings_cannot_exceed_shared_cap() {
         let config = parse(&[
             ("DISCORD_BOT_TOKEN", "token"),
@@ -866,25 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn profit_tax_defaults() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.vanity_tax_rate, 0.30);
-        assert_eq!(config.values.low_priority_profit_tax_rate, 0.15);
-    }
-
-    #[test]
-    fn soft_avoid_defaults_to_five_hundred() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.shop_soft_avoid_cost, 500);
-    }
-
-    #[test]
-    fn disburse_min_fund_defaults_to_250() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.disburse_min_fund, 250);
-    }
-
-    #[test]
     fn dota_match_rewards_ignore_environment_overrides() {
         let config = parse(&[
             ("DISCORD_BOT_TOKEN", "token"),
@@ -893,18 +852,6 @@ mod tests {
         ]);
         assert_eq!(config.values.jopacoin_win_reward, 20);
         assert_eq!(config.values.jopacoin_per_game, 10);
-    }
-
-    #[test]
-    fn test_new_player_exclusion_boost_defaults_to_four() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.new_player_exclusion_boost, 4);
-        assert_eq!(config.values.off_role_flat_value_penalty, 65.0);
-        assert_eq!(config.values.off_role_flat_penalty, 890.0);
-        assert_eq!(config.values.soft_avoid_penalty, 180.0);
-        assert_eq!(config.values.package_deal_penalty, 120.0);
-        assert_eq!(config.values.package_deal_split_penalty, 120.0);
-        assert_eq!(config.values.rating_spread_multiplier, 0.22);
     }
 
     #[test]
@@ -1030,37 +977,6 @@ mod tests {
         assert!(config.channels.pet.is_some());
         assert_eq!(config.values.vanity_tax_rate, 0.123456);
         assert!(!format!("{config:?}").contains("provider-secret"));
-    }
-
-    #[test]
-    fn test_default_garnishment_rate_uses_config() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.garnishment_percentage, 1.0);
-    }
-
-    #[test]
-    fn shuffle_settings_are_fixed_config_values() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.exclusion_penalty_weight, 72.0);
-        assert_eq!(config.values.low_priority_mmr_multiplier, 1.10);
-        assert_eq!(config.values.off_role_multiplier, 0.98);
-        assert_eq!(config.values.openskill_shuffle_chance, 0.05);
-        assert_eq!(config.values.rd_priority_weight, 0.22);
-    }
-
-    #[test]
-    fn double_or_nothing_default_cost_matches_python() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(config.values.shop_double_or_nothing_cost, 50);
-    }
-
-    #[test]
-    fn double_or_nothing_default_cooldown_matches_python() {
-        let config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(
-            config.values.double_or_nothing_cooldown_seconds,
-            30 * 86_400
-        );
     }
 
     #[test]

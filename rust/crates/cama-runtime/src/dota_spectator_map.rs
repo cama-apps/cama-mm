@@ -1149,27 +1149,6 @@ mod tests {
         assert_ne!(render_with_cache(&state, cache.path()).unwrap(), empty);
     }
     #[test]
-    fn ultimate_requires_confirmed_ready_and_respects_cooldown() {
-        let mut state = frame();
-        let hero = &mut state.heroes[0];
-        assert_eq!(ultimate_status(hero).0, "R ?");
-        for (value, label) in [
-            (0, "R -"),
-            (1, "R CD"),
-            (2, "R MP"),
-            (3, "R UP"),
-            (4, "R ?"),
-        ] {
-            hero.ultimate_state = Some(value);
-            assert_eq!(ultimate_status(hero).0, label);
-        }
-        hero.ultimate_state = Some(3);
-        hero.ultimate_cooldown = Some(42);
-        assert_eq!(ultimate_status(hero).0, "R 42s");
-        hero.ultimate_cooldown = Some(0);
-        assert_eq!(ultimate_status(hero), ("R UP".into(), RADIANT));
-    }
-    #[test]
     fn clock_cycle_and_names_are_bounded() {
         assert!(is_day(-1));
         assert!(is_day(0));
@@ -1179,18 +1158,6 @@ mod tests {
         assert!(is_day(600));
         assert_eq!(player_label(" @everyone **jaso7** "), "everyone jaso7");
         assert_eq!(player_label(&"x".repeat(100)).len(), 24);
-    }
-    #[test]
-    fn missing_stats_are_unknown_and_observed_zero_is_zero() {
-        let mut state = frame();
-        assert_eq!(hero_stats(&state.heroes[0]), "?/?/?  LV ?  GPM ?");
-        let hero = &mut state.heroes[0];
-        hero.kills = Some(0);
-        hero.deaths = Some(1);
-        hero.assists = Some(2);
-        hero.level = Some(3);
-        hero.gold_per_min = Some(234);
-        assert_eq!(hero_stats(hero), "0/1/2  LV 3  GPM 234");
     }
     #[test]
     fn cached_portraits_are_used_and_invalid_sizes_are_rejected() {

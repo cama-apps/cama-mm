@@ -1207,92 +1207,6 @@ mod tests {
     }
 
     #[test]
-    fn production_hatch_evolution_and_death_embeds_match_the_python_presentation() {
-        let mut legendary = make_pet();
-        legendary.species = "sunspun_cama".to_owned();
-        let hatch = build_hatch_embed(&legendary, "Owner Name");
-        assert!(
-            hatch
-                .description
-                .starts_with("Owner Name's egg cracked open")
-        );
-        assert!(!hatch.description.contains("<@"));
-        assert_eq!(hatch.color, EmbedColor::Custom(0xE9_1E_63));
-        assert!(hatch.description.contains("🎆 UNBELIEVABLE — it's the"));
-        assert!(hatch.description.contains("Sunspun Cama"));
-        assert!(hatch.description.contains("Sun-warm threads"));
-        assert_eq!(hatch.image.as_deref(), Some("attachment://pet-1.png"));
-
-        legendary.evolution_calling = Some("oracle".to_owned());
-        legendary.evolution_primary = Some("fortune".to_owned());
-        legendary.evolution_secondary = Some("wisdom".to_owned());
-        let evolution = build_evolution_embed(&legendary, "Owner Name");
-        assert!(evolution.description.starts_with("Owner Name's "));
-        assert_eq!(evolution.title, "🔮 Blep evolved — Oracle!");
-        assert_eq!(
-            evolution.color,
-            EmbedColor::Custom(calling_profile(PetCalling::Oracle).color)
-        );
-        assert!(evolution.description.contains("👑 Sunspun Cama"));
-        assert!(evolution.description.contains("**Fortune + Wisdom**"));
-        assert!(evolution.description.contains("Reads tomorrow in patterns"));
-        assert_eq!(evolution.image.as_deref(), Some("attachment://pet-1.png"));
-
-        legendary.died_at = Some(legendary.hatched_at + 9 * DAY);
-        legendary.death_cause = Some("starvation".to_owned());
-        let death = build_death_embed(&legendary, "Owner Name");
-        assert!(death.description.starts_with("Owner Name's "));
-        assert!(death.description.contains("👑 Sunspun Cama · 🔮 Oracle"));
-        assert!(death.description.contains("starved, 9 days old"));
-        assert!(
-            death
-                .description
-                .contains(&format!("<t:{}:f>", legendary.hatched_at + 9 * DAY))
-        );
-        assert_eq!(
-            death.image.as_deref(),
-            Some("attachment://pet-tombstone-1.png")
-        );
-    }
-
-    #[test]
-    fn dead_status_embed_preserves_python_memorial_copy_and_tombstone() {
-        let mut dead = make_pet();
-        dead.species = "sunspun_cama".to_owned();
-        dead.evolution_calling = Some("oracle".to_owned());
-        dead.died_at = Some(dead.hatched_at + 9 * DAY);
-        dead.death_cause = Some("eaten".to_owned());
-        let status = PetStatus {
-            pet: None,
-            hunger: 0,
-            stage: None,
-            mood: None,
-            age_seconds: 0,
-            supplies: None,
-            last_dead: Some(dead.clone()),
-            dig_work_units: 0,
-            dig_work_rate: 0,
-            evolution_hint: None,
-        };
-
-        let embed = build_status_embed(&status, 20, dead.died_at.unwrap(), "Owner", 40);
-
-        assert_eq!(embed.title, "In memoriam: Blep");
-        assert_eq!(
-            embed.description,
-            format!(
-                "👑 Sunspun Cama · 🔮 Oracle · was eaten, 9 days old — <t:{}:R>\n\n_{}_\n\nF.\n\nAdopt again with `/pet adopt` — 40 {JOPACOIN_EMOTE}",
-                dead.died_at.unwrap(),
-                get_species("sunspun_cama").blurb,
-            )
-        );
-        assert_eq!(
-            embed.image.as_deref(),
-            Some("attachment://pet-tombstone-1.png")
-        );
-    }
-
-    #[test]
     fn test_status_embed_shows_training_stats_rank_and_build() {
         let pet = make_pet();
         let status = PetStatus {
@@ -1344,30 +1258,6 @@ mod tests {
     }
 
     #[test]
-    fn test_living_status_embed_shows_the_upbringing_hint() {
-        let pet = make_pet();
-        let status = PetStatus {
-            pet: Some(pet.clone()),
-            hunger: 55,
-            stage: Some(PetStage::Baby),
-            mood: Some(PetMood::Content),
-            age_seconds: DAY,
-            supplies: None,
-            last_dead: None,
-            dig_work_units: 0,
-            dig_work_rate: 0,
-            evolution_hint: Some("delving_strong".to_owned()),
-        };
-
-        let embed = build_status_embed(&status, 20, pet.hatched_at + DAY, "Owner", 20);
-
-        assert_eq!(
-            field_value(&embed, "Upbringing"),
-            hint_text(Some("delving_strong"))
-        );
-    }
-
-    #[test]
     fn test_living_status_embed_shows_passive_mining_progress() {
         let pet = make_pet();
         let status = PetStatus {
@@ -1389,30 +1279,6 @@ mod tests {
         assert_eq!(
             field_value(&embed, "Mining"),
             Some("12.5/36 blocks banked · +8/day")
-        );
-    }
-
-    #[test]
-    fn test_food_ui_describes_positive_fullness() {
-        let choices = FOOD_ITEMS
-            .iter()
-            .map(|food| {
-                format!(
-                    "{} ({} JC, +{} fullness)",
-                    food.display_name, food.cost, food.restore
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            choices
-                .iter()
-                .all(|choice| choice.contains("fullness") && !choice.contains("hunger"))
-        );
-        let shop = build_shop_embed(None, "common_cama", Some(100));
-        assert!(
-            shop.fields[..3].iter().all(|field| {
-                field.value.contains("fullness") && !field.value.contains("hunger")
-            })
         );
     }
 

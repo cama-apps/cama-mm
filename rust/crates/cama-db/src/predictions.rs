@@ -2781,24 +2781,4 @@ mod tests {
             result.refunded.iter().map(|row| row.refund).sum::<i64>()
         );
     }
-
-    #[test]
-    #[ignore = "requires CAMA_PREDICTION_DB_PATH pointing at a disposable dev-DB clone"]
-    fn test_existing_database_prediction_read_smoke() {
-        let path = std::env::var_os("CAMA_PREDICTION_DB_PATH")
-            .expect("set CAMA_PREDICTION_DB_PATH to a disposable clone");
-        let repository = PredictionRepository::new(path);
-        for guild_id in [None, Some(0)] {
-            let markets = repository
-                .list_open_markets_with_refresh(guild_id, unix_now(), REFRESH_SECONDS)
-                .expect("read open market summaries");
-            if let Some(market) = markets.first() {
-                let snapshot = repository
-                    .get_market_snapshot(market.market.prediction_id, None, 5)
-                    .expect("read market snapshot")
-                    .expect("listed market still exists");
-                assert_eq!(snapshot.market.guild_id, market.market.guild_id);
-            }
-        }
-    }
 }

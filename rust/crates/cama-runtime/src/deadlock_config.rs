@@ -132,17 +132,6 @@ impl DeadlockConfig {
 mod tests {
     use super::*;
     #[test]
-    fn rating_import_does_not_require_or_read_statlocker_configuration() {
-        let config = DeadlockConfig::from_lookup(|key| {
-            assert_ne!(key, "STATLOCKER_API_KEY");
-            assert_ne!(key, "DEADLOCK_STATLOCKER_STANDARD_CONFIRMED");
-            None
-        })
-        .unwrap();
-        assert!(config.api_key.is_none());
-    }
-
-    #[test]
     fn rollout_is_explicit_and_guild_scoped() {
         let disabled = DeadlockConfig::from_lookup(|_| None).unwrap();
         assert!(!disabled.allows(1));

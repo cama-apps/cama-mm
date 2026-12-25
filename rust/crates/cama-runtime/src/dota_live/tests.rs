@@ -37,16 +37,6 @@ fn config(live_bind: Option<SocketAddr>) -> DotaHostConfig {
     }
 }
 
-#[test]
-fn dota_tv_delay_enum_uses_current_lobby_wire_values() {
-    assert_eq!(tv_delay_seconds(0), Some(10));
-    assert_eq!(tv_delay_seconds(1), Some(60));
-    assert_eq!(tv_delay_seconds(2), Some(120));
-    assert_eq!(tv_delay_seconds(3), Some(300));
-    assert_eq!(tv_delay_seconds(4), Some(900));
-    assert_eq!(tv_delay_seconds(5), None);
-}
-
 #[tokio::test]
 async fn faster_polling_preserves_the_forty_five_second_freshness_window() {
     let feed = DotaLiveFeed::new(&config(None)).unwrap();

@@ -34,29 +34,21 @@ fn pool_offers(depth: i32, prestige_level: i32, boss_id: &str) -> bool {
 }
 
 #[test]
-fn test_bright_no_penalty() {
-    assert_eq!(luminosity_combat_penalty(100), (0.0, 0));
-    assert_eq!(luminosity_combat_penalty(76), (0.0, 0));
-}
-
-#[test]
-fn test_dim_minus_3pct_hit() {
-    assert_eq!(luminosity_combat_penalty(50), (-0.03, 0));
-}
-
-#[test]
-fn test_dark_minus_8pct_hit() {
-    assert_eq!(luminosity_combat_penalty(1), (-0.08, 0));
-}
-
-#[test]
-fn test_pitch_minus_15pct_hit_plus_1_dmg() {
-    assert_eq!(luminosity_combat_penalty(0), (-0.15, 1));
-}
-
-#[test]
-fn test_below_dim_threshold_uses_dark() {
-    assert_eq!(luminosity_combat_penalty(25), (-0.08, 0));
+fn test_luminosity_combat_penalty_thresholds() {
+    for (luminosity, expected) in [
+        (100, (0.0, 0)),
+        (76, (0.0, 0)),
+        (50, (-0.03, 0)),
+        (25, (-0.08, 0)),
+        (1, (-0.08, 0)),
+        (0, (-0.15, 1)),
+    ] {
+        assert_eq!(
+            luminosity_combat_penalty(luminosity),
+            expected,
+            "lum={luminosity}"
+        );
+    }
 }
 
 #[test]

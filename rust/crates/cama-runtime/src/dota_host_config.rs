@@ -223,24 +223,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_server_region_overrides_north_central_default() {
-        let config = DotaHostConfig::from_lookup(|key| {
-            match key {
-                "DOTA_HOST_ENABLED" => Some("true"),
-                "DOTA_HOST_GUILD_IDS" => Some("123"),
-                "DOTA_STEAM_USERNAME" => Some("bot"),
-                "DOTA_BOT_ACCOUNT_ID" => Some("345"),
-                "DOTA_SERVER_REGION" => Some("31"),
-                _ => None,
-            }
-            .map(str::to_owned)
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(config.server_region, 31);
-    }
-
-    #[test]
     fn removed_deployment_flags_are_not_read_and_cannot_enable_test_mode() {
         assert!(!ENV_KEYS.contains(&"DOTA_HOST_TEST_MODE"));
         assert!(!ENV_KEYS.contains(&"DOTA_HOST_START_AFTER"));

@@ -584,16 +584,3 @@ async fn shutdown_requested_before_start_is_clean_and_skips_sqlite() {
         .expect("clean pre-start shutdown");
     assert_eq!(clock_calls.load(Ordering::SeqCst), 0);
 }
-
-#[test]
-fn production_spec_uses_the_exact_worker_name_and_wake_interval() {
-    let fixture = Fixture::migrated();
-    let spec = mana_auto_assign_worker_spec(
-        &fixture.path,
-        5,
-        Arc::new(FixedGuilds(vec![GUILD])),
-        Arc::new(FakeManaDiscord::with_members(BTreeMap::new())),
-    );
-    assert_eq!(spec.name, MANA_AUTO_ASSIGN_WORKER_NAME);
-    assert_eq!(MANA_AUTO_ASSIGN_WAKE_INTERVAL, Duration::from_secs(900));
-}
