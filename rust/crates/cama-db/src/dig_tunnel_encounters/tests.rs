@@ -1,7 +1,9 @@
+use std::sync::{Mutex, OnceLock};
+
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use super::*;
+use crate::test_support::{FastTestDatabase, memory_template_from_sql};
 
 const GUILD: i64 = 12_345;
 const OTHER_GUILD: i64 = 54_321;
@@ -9,49 +11,47 @@ const DIGGER: i64 = 10_001;
 const NOW: i64 = 2_000_000_000;
 const RECENT_ISO: &str = "2033-05-18T03:33:20+00:00";
 
+const SCHEMA_SQL: &str = "CREATE TABLE players (
+     discord_id INTEGER NOT NULL,
+     guild_id INTEGER NOT NULL DEFAULT 0,
+     discord_username TEXT NOT NULL,
+     jopacoin_balance INTEGER NOT NULL DEFAULT 0,
+     last_match_date TEXT,
+     PRIMARY KEY (discord_id, guild_id)
+ );
+ CREATE TABLE tunnels (
+     discord_id INTEGER NOT NULL,
+     guild_id INTEGER NOT NULL DEFAULT 0,
+     depth INTEGER NOT NULL DEFAULT 0,
+     max_depth INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (discord_id, guild_id)
+ );
+ CREATE TABLE dig_actions (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     guild_id INTEGER NOT NULL DEFAULT 0,
+     actor_id INTEGER NOT NULL,
+     target_id INTEGER,
+     action_type TEXT NOT NULL,
+     depth_before INTEGER NOT NULL DEFAULT 0,
+     depth_after INTEGER NOT NULL DEFAULT 0,
+     jc_delta INTEGER NOT NULL DEFAULT 0,
+     detail TEXT,
+     created_at INTEGER NOT NULL
+ );";
+
+fn schema_template() -> &'static Mutex<Connection> {
+    static TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+    TEMPLATE.get_or_init(|| memory_template_from_sql(SCHEMA_SQL))
+}
+
 struct Fixture {
-    _database: NamedTempFile,
+    _database: FastTestDatabase,
     repository: DigTunnelEncounterRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let database = NamedTempFile::new().expect("temporary SQLite database");
-        let connection = Connection::open(database.path()).expect("fixture connection");
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA busy_timeout = 5000;
-                 CREATE TABLE players (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     discord_username TEXT NOT NULL,
-                     jopacoin_balance INTEGER NOT NULL DEFAULT 0,
-                     last_match_date TEXT,
-                     PRIMARY KEY (discord_id, guild_id)
-                 );
-                 CREATE TABLE tunnels (
-                     discord_id INTEGER NOT NULL,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     depth INTEGER NOT NULL DEFAULT 0,
-                     max_depth INTEGER NOT NULL DEFAULT 0,
-                     PRIMARY KEY (discord_id, guild_id)
-                 );
-                 CREATE TABLE dig_actions (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     guild_id INTEGER NOT NULL DEFAULT 0,
-                     actor_id INTEGER NOT NULL,
-                     target_id INTEGER,
-                     action_type TEXT NOT NULL,
-                     depth_before INTEGER NOT NULL DEFAULT 0,
-                     depth_after INTEGER NOT NULL DEFAULT 0,
-                     jc_delta INTEGER NOT NULL DEFAULT 0,
-                     detail TEXT,
-                     created_at INTEGER NOT NULL
-                 );",
-            )
-            .expect("fixture schema");
-        drop(connection);
+        let database = FastTestDatabase::from_memory_template(schema_template());
         Self {
             repository: DigTunnelEncounterRepository::new(database.path()),
             _database: database,

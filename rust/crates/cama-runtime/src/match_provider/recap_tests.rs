@@ -19,7 +19,8 @@ impl Drop for RecapFlow {
 
 impl RecapFlow {
     async fn new(lose_reply: bool) -> Self {
-        let fixture = MatchRuntimeFixture::new_durable();
+        let fixture =
+            MatchRuntimeFixture::new_durable_with_discord(Arc::new(PublicationDiscord::default()));
         let now = unix_now();
         let pending = fixture.pending(now - 1);
         let recorded = fixture

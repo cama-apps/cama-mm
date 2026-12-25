@@ -226,8 +226,7 @@ mod tests {
 
     #[test]
     fn dota_hosting_preferences_merge_persist_and_reset_with_guild_isolation() {
-        let file = NamedTempFile::new().unwrap();
-        crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        let file = crate::test_support::fast_migrated_database();
         let repository = GuildConfigRepository::new(file.path(), false);
         assert_eq!(
             repository.dota_hosting_options(1).unwrap(),
@@ -287,8 +286,7 @@ mod tests {
 
     #[test]
     fn malformed_dota_preferences_fail_closed_and_admin_reset_repairs_them() {
-        let file = NamedTempFile::new().unwrap();
-        crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        let file = crate::test_support::fast_migrated_database();
         let connection = Connection::open(file.path()).unwrap();
         connection
             .execute(
@@ -315,8 +313,7 @@ mod tests {
 
     #[test]
     fn non_ai_writes_keep_the_global_ai_default_for_new_rows() {
-        let file = NamedTempFile::new().unwrap();
-        crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        let file = crate::test_support::fast_migrated_database();
         let repository = GuildConfigRepository::new(file.path(), true);
         repository.set_league_id(1, 19144).unwrap();
         repository.set_auto_enrich(2, false).unwrap();

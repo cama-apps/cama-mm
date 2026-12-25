@@ -135,12 +135,21 @@ fn section_tag(stage: &mut Stage<'_>, label: &str, ink: Rgba) {
     stage.tracked(&tag, left, baseline, size, Face::Bold, white, tracking);
     let mask = std::mem::replace(&mut stage.canvas, surface);
     let inks = [ink, stage.palette.on_accent];
+    let mut last_rgb: Option<([u8; 3], Rgba)> = None;
     for (index, coverage) in mask.pixels.chunks_exact(4).enumerate() {
         if coverage[0] == 0 {
             continue;
         }
         let under = &stage.canvas.pixels[index * 4..index * 4 + 3];
-        let ink = readable_on(Rgba::rgb(under[0], under[1], under[2]), &inks);
+        let rgb = [under[0], under[1], under[2]];
+        let ink = match last_rgb {
+            Some((prev, cached)) if prev == rgb => cached,
+            _ => {
+                let chosen = readable_on(Rgba::rgb(rgb[0], rgb[1], rgb[2]), &inks);
+                last_rgb = Some((rgb, chosen));
+                chosen
+            }
+        };
         stage.canvas.set_pixel(
             (index % mask.width) as i32,
             (index / mask.width) as i32,

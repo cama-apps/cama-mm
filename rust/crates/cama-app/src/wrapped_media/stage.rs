@@ -145,6 +145,7 @@ pub(super) fn whole_word_size(value: &str, face: Face, size: f32, width: i32) ->
 
 /// Wrap on measured glyph widths, shrinking until the block fits its box. Only
 /// extreme input reaches the visible ellipsis.
+#[cfg(test)]
 pub(super) fn fit_text(
     value: &str,
     face: Face,
@@ -479,17 +480,25 @@ pub(super) fn palette(theme: WrappedTheme) -> Palette {
 /// The WCAG contrast ratio between two colors: 4.5 reads as body text, 3 as
 /// large display type.
 pub(super) fn contrast(a: Rgba, b: Rgba) -> f32 {
-    fn luminance(color: Rgba) -> f32 {
-        let channel = |value: u8| {
-            let value = f32::from(value) / 255.0;
-            if value <= 0.03928 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(color.0[0]) + 0.7152 * channel(color.0[1]) + 0.0722 * channel(color.0[2])
+    fn srgb_lut() -> &'static [f32; 256] {
+        static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+        LUT.get_or_init(|| {
+            std::array::from_fn(|value| {
+                let value = value as f32 / 255.0;
+                if value <= 0.03928 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            })
+        })
     }
+    let lut = srgb_lut();
+    let luminance = |color: Rgba| {
+        0.2126 * lut[color.0[0] as usize]
+            + 0.7152 * lut[color.0[1] as usize]
+            + 0.0722 * lut[color.0[2] as usize]
+    };
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -521,6 +530,15 @@ type Glyph = Rc<(Metrics, Vec<u8>)>;
 /// Text wrapped to a box: the size it fit at and its lines.
 pub(super) type Fit = (f32, Rc<Vec<String>>);
 
+const GLYPH_CACHE_LIMIT: usize = 8_192;
+type GlyphKey = (Face, char, u32);
+type FitKey = (String, Face, u32, u32, i32, i32);
+
+thread_local! {
+    static GLYPH_CACHE: std::cell::RefCell<HashMap<GlyphKey, Glyph>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 pub(super) struct Stage<'a> {
     pub(super) canvas: Canvas,
     pub(super) slide: &'a WrappedSlideData,
@@ -535,8 +553,7 @@ pub(super) struct Stage<'a> {
     pub(super) row_art: Vec<Option<PreparedArt>>,
     /// Each row's small decorative icons, by row index.
     pub(super) row_icons: Vec<Vec<PreparedArt>>,
-    glyphs: HashMap<(Face, char, u32), Glyph>,
-    fits: HashMap<(String, Face, u32, i32, i32), Fit>,
+    fits: HashMap<FitKey, Fit>,
 }
 
 impl<'a> Stage<'a> {
@@ -557,7 +574,6 @@ impl<'a> Stage<'a> {
             punch_art,
             row_art: artwork::prepare_rows(slide),
             row_icons: artwork::prepare_row_icons(slide),
-            glyphs: HashMap::new(),
             fits: HashMap::new(),
         }
     }
@@ -593,10 +609,19 @@ impl<'a> Stage<'a> {
     }
 
     fn glyph(&mut self, face: Face, character: char, size: f32) -> Glyph {
-        self.glyphs
-            .entry((face, character, (size * 4.0) as u32))
-            .or_insert_with(|| Rc::new(face.font_for(character).rasterize(character, size)))
-            .clone()
+        let key = (face, character, (size * 4.0) as u32);
+        GLYPH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(glyph) = cache.get(&key) {
+                return Rc::clone(glyph);
+            }
+            if cache.len() >= GLYPH_CACHE_LIMIT {
+                cache.clear();
+            }
+            let glyph = Rc::new(face.font_for(character).rasterize(character, size));
+            cache.insert(key, Rc::clone(&glyph));
+            glyph
+        })
     }
 
     /// The size `value` is set at inside a box and the lines it wraps to.
@@ -608,11 +633,30 @@ impl<'a> Stage<'a> {
         width: i32,
         height: i32,
     ) -> Fit {
-        let key = (value.to_owned(), face, (size * 4.0) as u32, width, height);
+        self.fit_within(value, face, size, 14.0, width, height)
+    }
+
+    pub(super) fn fit_within(
+        &mut self,
+        value: &str,
+        face: Face,
+        maximum: f32,
+        smallest: f32,
+        width: i32,
+        height: i32,
+    ) -> Fit {
+        let key = (
+            value.to_owned(),
+            face,
+            (maximum * 4.0) as u32,
+            (smallest * 4.0) as u32,
+            width,
+            height,
+        );
         self.fits
             .entry(key)
             .or_insert_with(|| {
-                let (size, rows) = fit_text(value, face, size, width, height);
+                let (size, rows) = fit_text_within(value, face, maximum, smallest, width, height);
                 (size, Rc::new(rows))
             })
             .clone()
@@ -633,22 +677,60 @@ impl<'a> Stage<'a> {
         let tracking = face.tracking() * size;
         let baseline = y.round() as i32;
         let mut pen = x;
+        let canvas_width = self.canvas.width;
+        let canvas_height = self.canvas.height as i32;
+        let clip_top = clip.0.max(0);
+        let clip_bottom = clip.1.min(canvas_height);
+        let base_alpha = u16::from(color.0[3]);
+        let (sr, sg, sb) = (
+            u16::from(color.0[0]),
+            u16::from(color.0[1]),
+            u16::from(color.0[2]),
+        );
+        let src_opaque = color.0[3] == 0xff;
         for character in value.chars() {
             let glyph = self.glyph(face, character, size);
             let (metrics, bitmap) = (&glyph.0, &glyph.1);
             let left = pen.round() as i32 + metrics.xmin;
             let top = baseline - metrics.ymin - metrics.height as i32;
-            let from_row = (clip.0 - top).max(0) as usize;
-            let to_row = ((clip.1 - top).max(0) as usize).min(metrics.height);
-            for row in from_row..to_row {
-                for column in 0..metrics.width {
-                    let alpha = bitmap[row * metrics.width + column];
-                    if alpha > 0 {
-                        self.canvas.set_pixel(
-                            left + column as i32,
-                            top + row as i32,
-                            color.scaled_alpha(f32::from(alpha) / 255.0),
-                        );
+            let from_row = (clip_top - top).max(0) as usize;
+            let to_row = ((clip_bottom - top).max(0) as usize).min(metrics.height);
+            let from_col = (-left).max(0) as usize;
+            let to_col = ((canvas_width as i32 - left).max(0) as usize).min(metrics.width);
+            if from_row < to_row && from_col < to_col && base_alpha > 0 {
+                let pixels = &mut self.canvas.pixels;
+                for row in from_row..to_row {
+                    let dst_row = ((top + row as i32) as usize) * canvas_width;
+                    let bmp_row = row * metrics.width;
+                    for column in from_col..to_col {
+                        let alpha = bitmap[bmp_row + column];
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let src_a = if src_opaque {
+                            u16::from(alpha)
+                        } else {
+                            (base_alpha * u16::from(alpha) + 127) / 255
+                        };
+                        if src_a == 0 {
+                            continue;
+                        }
+                        let offset = (dst_row + (left + column as i32) as usize) * 4;
+                        if src_a == 255 {
+                            pixels[offset..offset + 4]
+                                .copy_from_slice(&[color.0[0], color.0[1], color.0[2], 0xff]);
+                        } else {
+                            let inv = 255 - src_a;
+                            pixels[offset] =
+                                ((sr * src_a + u16::from(pixels[offset]) * inv + 127) / 255) as u8;
+                            pixels[offset + 1] =
+                                ((sg * src_a + u16::from(pixels[offset + 1]) * inv + 127) / 255)
+                                    as u8;
+                            pixels[offset + 2] =
+                                ((sb * src_a + u16::from(pixels[offset + 2]) * inv + 127) / 255)
+                                    as u8;
+                            pixels[offset + 3] = 0xff;
+                        }
                     }
                 }
             }

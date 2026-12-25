@@ -4,24 +4,39 @@ use std::thread;
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 const GUILD: i64 = 9_000;
 const OTHER_GUILD: i64 = 9_001;
 const TARGET: i64 = 10;
 
+#[allow(dead_code)]
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Disk(NamedTempFile),
+}
+
 struct Fixture {
-    _database: NamedTempFile,
+    _database: FixtureDatabase,
     repository: NotificationRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let database = fast_migrated_database();
+        let repository = NotificationRepository::new(database.path());
+        Self {
+            _database: FixtureDatabase::Fast(database),
+            repository,
+        }
+    }
+
+    fn disk() -> Self {
         let database = NamedTempFile::new().expect("temporary notification database");
         copy_migrated_database(database.path()).expect("migrated notification database");
         let repository = NotificationRepository::new(database.path());
         Self {
-            _database: database,
+            _database: FixtureDatabase::Disk(database),
             repository,
         }
     }
@@ -129,7 +144,7 @@ fn watches_created_after_the_join_wait_for_the_next_one() {
 
 #[test]
 fn concurrent_claims_have_one_winner() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk();
     fixture.watch(1, TARGET, GUILD, 100);
     let start = Barrier::new(2);
     let mut claims = thread::scope(|scope| {

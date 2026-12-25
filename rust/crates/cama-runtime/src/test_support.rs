@@ -57,6 +57,8 @@ pub(crate) fn migrated_database() -> NamedTempFile {
 /// Dropping the handle releases the entire database without filesystem writes.
 pub(crate) struct FastTestDatabase {
     path: PathBuf,
+    // Drop pooled idle connections before the keeper destroys the in-memory DB.
+    _reuse: cama_db::RuntimeConnectionReuse,
     _keeper: Mutex<Connection>,
 }
 
@@ -73,6 +75,7 @@ pub(crate) fn fast_database() -> FastTestDatabase {
         std::process::id()
     ));
     let mut keeper = Connection::open(&path).expect("open shared-memory test database");
+    let reuse = cama_db::RuntimeConnectionReuse::enable(&path);
     {
         let source = migrated_memory_template()
             .lock()
@@ -84,6 +87,7 @@ pub(crate) fn fast_database() -> FastTestDatabase {
     }
     FastTestDatabase {
         path,
+        _reuse: reuse,
         _keeper: Mutex::new(keeper),
     }
 }

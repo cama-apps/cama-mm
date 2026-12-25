@@ -5,16 +5,14 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 const USER: i64 = -93_001;
 const GUILD: i64 = 93_002;
 const NOW: i64 = 1_900_000_000;
 
-fn fixture(balance: i64) -> NamedTempFile {
-    let database = NamedTempFile::new().expect("miner runtime database");
-    copy_migrated_database(database.path()).expect("migrated miner schema");
-    let connection = Connection::open(database.path()).unwrap();
+fn seed_miner_fixture(path: &std::path::Path, balance: i64) {
+    let connection = Connection::open(path).unwrap();
     connection
         .pragma_update(None, "foreign_keys", false)
         .expect("match Python legacy foreign-key behavior");
@@ -26,14 +24,26 @@ fn fixture(balance: i64) -> NamedTempFile {
             params![USER, GUILD, balance],
         )
         .unwrap();
+}
+
+fn fixture(balance: i64) -> FastTestDatabase {
+    let database = fast_migrated_database();
+    seed_miner_fixture(database.path(), balance);
     database
 }
 
-fn repository(database: &NamedTempFile) -> DigMinerRuntimeRepository {
+fn disk_fixture(balance: i64) -> NamedTempFile {
+    let database = NamedTempFile::new().expect("miner runtime database");
+    copy_migrated_database(database.path()).expect("migrated miner schema");
+    seed_miner_fixture(database.path(), balance);
+    database
+}
+
+fn repository(database: &FastTestDatabase) -> DigMinerRuntimeRepository {
     DigMinerRuntimeRepository::new(database.path())
 }
 
-fn ensure(database: &NamedTempFile) -> DigMinerSnapshot {
+fn ensure(database: &FastTestDatabase) -> DigMinerSnapshot {
     repository(database)
         .ensure_tunnel(USER, GUILD, "The Whispering Descent", NOW)
         .unwrap()
@@ -66,8 +76,10 @@ fn ensure_profile_tunnel_requires_player_and_is_idempotent() {
 
 #[test]
 fn backstory_lock_is_cas_guarded_and_only_one_concurrent_writer_wins() {
-    let database = fixture(100);
-    ensure(&database);
+    let database = disk_fixture(100);
+    DigMinerRuntimeRepository::new(database.path())
+        .ensure_tunnel(USER, GUILD, "The Whispering Descent", NOW)
+        .unwrap();
     let path = database.path().to_path_buf();
     let barrier = Arc::new(Barrier::new(3));
     let handles = ["First story", "Second story"].map(|story| {
@@ -99,7 +111,7 @@ fn backstory_lock_is_cas_guarded_and_only_one_concurrent_writer_wins() {
     );
     assert!(
         ["First story", "Second story"].contains(
-            &repository(&database)
+            &DigMinerRuntimeRepository::new(database.path())
                 .snapshot(USER, GUILD)
                 .unwrap()
                 .tunnel
@@ -192,8 +204,15 @@ fn survival_allocation_roundtrips_and_respec_returns_survival_points() {
 
 #[test]
 fn stale_or_concurrent_allocation_cannot_overspend() {
-    let database = fixture(100);
-    let expected = Arc::new(ensure(&database).tunnel.unwrap());
+    let database = disk_fixture(100);
+    let expected = Arc::new(
+        DigMinerRuntimeRepository::new(database.path())
+            .ensure_tunnel(USER, GUILD, "The Whispering Descent", NOW)
+            .unwrap()
+            .snapshot
+            .tunnel
+            .unwrap(),
+    );
     let path = database.path().to_path_buf();
     let barrier = Arc::new(Barrier::new(3));
     let handles = (0..2)
@@ -236,7 +255,7 @@ fn stale_or_concurrent_allocation_cannot_overspend() {
             .count(),
         1
     );
-    let tunnel = repository(&database)
+    let tunnel = DigMinerRuntimeRepository::new(database.path())
         .snapshot(USER, GUILD)
         .unwrap()
         .tunnel
@@ -408,21 +427,26 @@ fn injected_respec_failure_rolls_back_wallet_stats_ledger_and_audit() {
 
 #[test]
 fn concurrent_respec_charges_and_resets_exactly_once() {
-    let database = fixture(100);
-    let tunnel = ensure(&database).tunnel.unwrap();
-    repository(&database)
-        .allocate_stats(
-            USER,
-            GUILD,
-            &tunnel,
-            DigMinerAllocation {
-                strength: 5,
-                smarts: 0,
-                stamina: 0,
-                survival: 0,
-            },
-        )
+    let database = disk_fixture(100);
+    let repo = DigMinerRuntimeRepository::new(database.path());
+    let tunnel = repo
+        .ensure_tunnel(USER, GUILD, "The Whispering Descent", NOW)
+        .unwrap()
+        .snapshot
+        .tunnel
         .unwrap();
+    repo.allocate_stats(
+        USER,
+        GUILD,
+        &tunnel,
+        DigMinerAllocation {
+            strength: 5,
+            smarts: 0,
+            stamina: 0,
+            survival: 0,
+        },
+    )
+    .unwrap();
     let path = database.path().to_path_buf();
     let barrier = Arc::new(Barrier::new(3));
     let handles = (0..2)
@@ -454,7 +478,7 @@ fn concurrent_respec_charges_and_resets_exactly_once() {
             .count(),
         1
     );
-    let snapshot = repository(&database).snapshot(USER, GUILD).unwrap();
+    let snapshot = repo.snapshot(USER, GUILD).unwrap();
     assert_eq!(snapshot.balance, Some(50));
     assert_eq!(snapshot.tunnel.unwrap().stat_strength, 0);
 }

@@ -9,7 +9,6 @@ use cama_db::gambling_stats_repository::{AutoBetGroupStats, AutoBetPerformance};
 use cama_db::prediction_resolution_repository::PredictionResolutionRepository;
 use cama_db::predictions_repository::{ContractSide, NewLevel, PredictionRepository};
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use super::*;
 use crate::discord_transport::GuildPlayerNameDirectory;
@@ -17,7 +16,7 @@ use crate::registration::{
     InteractionMessageDelivery, InteractionOption, InteractionResponseError, InteractionValue,
     Registry, RegistryBuilder,
 };
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 #[derive(Debug, Default)]
 struct CapturedResponses {
@@ -220,9 +219,8 @@ fn route_body(request: &str) -> &'static str {
     }
 }
 
-fn migrated_player_fixture() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary profile database");
-    initialize_or_migrate(database.path()).expect("initialize Python-compatible schema");
+fn migrated_player_fixture() -> FastTestDatabase {
+    let database = fast_database();
     let connection = Connection::open(database.path()).expect("open profile fixture");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -278,7 +276,7 @@ fn offline_services() -> Arc<OpenDotaRuntimeServices> {
 }
 
 fn insert_profile_pairing(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     peer_id: i64,
     games_together: i64,
     wins_together: i64,
@@ -322,7 +320,7 @@ impl GuildPlayerNameResolver for PairedPlayerNames {
     }
 }
 
-fn teammates_page(database: &NamedTempFile, target_id: i64, target_name: &str) -> ProfilePage {
+fn teammates_page(database: &FastTestDatabase, target_id: i64, target_name: &str) -> ProfilePage {
     let mut sources = ProfileDataSources::new(database.path(), offline_services());
     sources.player_names = Arc::new(PairedPlayerNames);
     let page = sources
@@ -343,7 +341,7 @@ fn teammates_field<'a>(page: &'a ProfilePage, name: &str) -> &'a ProfileField {
         .unwrap_or_else(|| panic!("missing teammates field {name:?}"))
 }
 
-fn insert_rating_chart_fixture(database: &NamedTempFile) {
+fn insert_rating_chart_fixture(database: &FastTestDatabase) {
     let connection = Connection::open(database.path()).expect("open profile fixture");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -389,7 +387,7 @@ fn insert_rating_chart_fixture(database: &NamedTempFile) {
         .expect("insert OpenSkill-only history row");
 }
 
-fn insert_gambling_chart_fixture(database: &NamedTempFile) {
+fn insert_gambling_chart_fixture(database: &FastTestDatabase) {
     insert_gambling_chart_fixture_for(
         database,
         &[
@@ -400,7 +398,7 @@ fn insert_gambling_chart_fixture(database: &NamedTempFile) {
 }
 
 fn insert_gambling_chart_fixture_for(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     events: &[(i64, i64, i64, Option<i64>)],
 ) {
     let connection = Connection::open(database.path()).expect("open profile fixture");
@@ -436,7 +434,7 @@ fn insert_gambling_chart_fixture_for(
     }
 }
 
-fn insert_economy_chart_fixture(database: &NamedTempFile) {
+fn insert_economy_chart_fixture(database: &FastTestDatabase) {
     let connection = Connection::open(database.path()).expect("open profile fixture");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -491,7 +489,7 @@ fn balance_history_snapshot_reads_the_production_adapter_from_an_existing_schema
     );
 }
 
-fn insert_heroes_chart_fixture(database: &NamedTempFile) {
+fn insert_heroes_chart_fixture(database: &FastTestDatabase) {
     let connection = Connection::open(database.path()).expect("open profile fixture");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -528,7 +526,7 @@ fn insert_heroes_chart_fixture(database: &NamedTempFile) {
     }
 }
 
-fn insert_profile_apm_fixture(database: &NamedTempFile) {
+fn insert_profile_apm_fixture(database: &FastTestDatabase) {
     let connection = Connection::open(database.path()).expect("open profile APM fixture");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -562,18 +560,18 @@ fn insert_profile_apm_fixture(database: &NamedTempFile) {
     }
 }
 
-fn profile_page(database: &NamedTempFile, tab: ProfileTab) -> ProfilePage {
+fn profile_page(database: &FastTestDatabase, tab: ProfileTab) -> ProfilePage {
     ProfileDataSources::new(database.path(), offline_services())
         .build_page(tab, 100, Some(42), "Player")
         .expect("build profile page")
 }
 
-fn prediction_page(database: &NamedTempFile) -> ProfilePage {
+fn prediction_page(database: &FastTestDatabase) -> ProfilePage {
     profile_page(database, ProfileTab::Predictions)
 }
 
 fn insert_profile_prediction(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     question: &str,
 ) -> (PredictionRepository, i64) {
     let repository = PredictionRepository::new(database.path());

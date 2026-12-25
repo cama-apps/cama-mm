@@ -1,10 +1,10 @@
 //! Administration, identity, configuration, and utility repositories.
 
-#[cfg(test)]
-pub(crate) use cama_db_core::schema_manager;
 pub(crate) use cama_db_core::{
     RuntimeConnection, json_numeric, open_runtime_connection, steam_identity,
 };
+#[cfg(test)]
+pub(crate) use cama_db_core::{RuntimeConnectionReuse, schema_manager};
 
 #[path = "../../cama-db/src/admin.rs"]
 pub mod admin;

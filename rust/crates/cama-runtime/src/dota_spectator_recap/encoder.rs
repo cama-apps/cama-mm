@@ -104,7 +104,7 @@ fn encode_with_limit(paths: &[PathBuf], output: &Path, limit: u64) -> Result<Rec
     let dimensions = (first.width, first.height);
     let width = first.width as u16;
     let height = first.height as u16;
-    let palette = Palette::new(&first)?;
+    let mut palette = Palette::new(&first)?;
     let first_pixels = palette.pixels(&first);
     drop(first);
     let file = fs::OpenOptions::new()
@@ -163,8 +163,18 @@ fn encode_with_limit(paths: &[PathBuf], output: &Path, limit: u64) -> Result<Rec
     result
 }
 
+#[derive(Clone, Copy)]
+struct PaletteEntry {
+    sum: i32,
+    r: i32,
+    g: i32,
+    b: i32,
+    orig_idx: u8,
+}
+
 struct Palette {
     colors: Vec<u8>,
+    entries: Vec<PaletteEntry>,
     lookup: Vec<u8>,
 }
 
@@ -183,57 +193,116 @@ impl Palette {
             .ok_or("GIF quantization returned no palette")?;
         colors.resize(768, 0);
         // Index 255 is reserved for unchanged pixels in subsequent delta frames.
-        // Quantize a five-bit RGB lookup once instead of per pixel/per frame.
-        let lookup = (0..32768)
-            .map(|index| {
-                let r = ((index >> 10) & 31) * 8 + 4;
-                let g = ((index >> 5) & 31) * 8 + 4;
-                let b = (index & 31) * 8 + 4;
-                colors
-                    .chunks_exact(3)
-                    .take(255)
-                    .enumerate()
-                    .min_by_key(|(_, color)| {
-                        let dr = r - i32::from(color[0]);
-                        let dg = g - i32::from(color[1]);
-                        let db = b - i32::from(color[2]);
-                        dr * dr + dg * dg + db * db
-                    })
-                    .map_or(0, |(index, _)| index as u8)
+        // Sort the 255 usable entries by RGB sum and populate the 5-bit lookup lazily.
+        let mut entries = colors
+            .chunks_exact(3)
+            .take(255)
+            .enumerate()
+            .map(|(index, color)| {
+                let (r, g, b) = (
+                    i32::from(color[0]),
+                    i32::from(color[1]),
+                    i32::from(color[2]),
+                );
+                PaletteEntry {
+                    sum: r + g + b,
+                    r,
+                    g,
+                    b,
+                    orig_idx: index as u8,
+                }
             })
-            .collect();
-        Ok(Self { colors, lookup })
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|entry| (entry.sum, entry.orig_idx));
+        Ok(Self {
+            colors,
+            entries,
+            lookup: vec![u8::MAX; 32768],
+        })
     }
 
-    fn pixels(&self, image: &RasterImage) -> Vec<u8> {
-        image
-            .pixels
-            .chunks_exact(4)
-            .map(|pixel| {
-                let index = (usize::from(pixel[0] >> 3) << 10)
-                    | (usize::from(pixel[1] >> 3) << 5)
-                    | usize::from(pixel[2] >> 3);
-                self.lookup[index]
-            })
-            .collect()
+    fn nearest(&self, r: i32, g: i32, b: i32) -> u8 {
+        let entries = &self.entries;
+        let target_sum = r + g + b;
+        let mid = entries.partition_point(|entry| entry.sum < target_sum);
+        let mut best_dist = 3 * 255 * 255 + 1;
+        let mut best_idx = 0_u8;
+
+        // Cauchy-Schwarz pruning: (Δsum)^2 <= 3 * Δrgb^2.
+        let mut left = mid;
+        while left > 0 {
+            left -= 1;
+            let entry = entries[left];
+            let ds = target_sum - entry.sum;
+            if ds * ds > 3 * best_dist {
+                break;
+            }
+            let dr = entry.r - r;
+            let dg = entry.g - g;
+            let db = entry.b - b;
+            let dist = dr * dr + dg * dg + db * db;
+            if dist < best_dist || (dist == best_dist && entry.orig_idx < best_idx) {
+                best_dist = dist;
+                best_idx = entry.orig_idx;
+            }
+        }
+        let mut right = mid;
+        while right < entries.len() {
+            let entry = entries[right];
+            let ds = entry.sum - target_sum;
+            if ds * ds > 3 * best_dist {
+                break;
+            }
+            let dr = entry.r - r;
+            let dg = entry.g - g;
+            let db = entry.b - b;
+            let dist = dr * dr + dg * dg + db * db;
+            if dist < best_dist || (dist == best_dist && entry.orig_idx < best_idx) {
+                best_dist = dist;
+                best_idx = entry.orig_idx;
+            }
+            right += 1;
+        }
+        best_idx
+    }
+
+    fn pixels(&mut self, image: &RasterImage) -> Vec<u8> {
+        let mut out = Vec::with_capacity(image.pixels.len() / 4);
+        for pixel in image.pixels.chunks_exact(4) {
+            let index = (usize::from(pixel[0] >> 3) << 10)
+                | (usize::from(pixel[1] >> 3) << 5)
+                | usize::from(pixel[2] >> 3);
+            let mut cached = self.lookup[index];
+            if cached == u8::MAX {
+                let r = i32::from(pixel[0] >> 3) * 8 + 4;
+                let g = i32::from(pixel[1] >> 3) * 8 + 4;
+                let b = i32::from(pixel[2] >> 3) * 8 + 4;
+                cached = self.nearest(r, g, b);
+                self.lookup[index] = cached;
+            }
+            out.push(cached);
+        }
+        out
     }
 }
 
 fn delta_frame(current: &[u8], previous: Option<&[u8]>, width: u16, height: u16) -> Frame<'static> {
     let stride = usize::from(width);
-    let mut left = stride;
-    let mut top = usize::from(height);
-    let mut right = 0;
-    let mut bottom = 0;
-    for (index, pixel) in current.iter().enumerate() {
-        if previous.is_none_or(|old| old[index] != *pixel) {
-            left = left.min(index % stride);
-            right = right.max(index % stride);
-            top = top.min(index / stride);
-            bottom = bottom.max(index / stride);
-        }
-    }
-    if left == stride {
+    let rows = usize::from(height);
+    let Some(old) = previous else {
+        return Frame {
+            left: 0,
+            top: 0,
+            width,
+            height,
+            buffer: Cow::Owned(current.to_vec()),
+            transparent: None,
+            dispose: DisposalMethod::Keep,
+            ..Frame::default()
+        };
+    };
+    let row = |y: usize| y * stride..(y + 1) * stride;
+    let Some(top) = (0..rows).find(|y| old[row(*y)] != current[row(*y)]) else {
         return Frame {
             width: 1,
             height: 1,
@@ -242,19 +311,34 @@ fn delta_frame(current: &[u8], previous: Option<&[u8]>, width: u16, height: u16)
             dispose: DisposalMethod::Keep,
             ..Frame::default()
         };
+    };
+    let bottom = (top..rows)
+        .rev()
+        .find(|y| old[row(*y)] != current[row(*y)])
+        .unwrap_or(top);
+    let mut left = stride;
+    let mut right = 0;
+    for y in top..=bottom {
+        let range = row(y);
+        let (old_row, cur_row) = (&old[range.clone()], &current[range]);
+        if let Some(first) = (0..stride).find(|x| old_row[*x] != cur_row[*x]) {
+            left = left.min(first);
+            let last = (first..stride)
+                .rev()
+                .find(|x| old_row[*x] != cur_row[*x])
+                .unwrap_or(first);
+            right = right.max(last);
+        }
     }
     let mut pixels = Vec::with_capacity((right - left + 1) * (bottom - top + 1));
     for y in top..=bottom {
-        for x in left..=right {
-            let index = y * stride + x;
-            pixels.push(
-                if previous.is_some_and(|old| old[index] == current[index]) {
-                    255
-                } else {
-                    current[index]
-                },
-            );
-        }
+        let range = y * stride + left..=y * stride + right;
+        pixels.extend(
+            old[range.clone()]
+                .iter()
+                .zip(&current[range])
+                .map(|(old_px, cur_px)| if old_px == cur_px { 255 } else { *cur_px }),
+        );
     }
     Frame {
         left: left as u16,
@@ -262,7 +346,7 @@ fn delta_frame(current: &[u8], previous: Option<&[u8]>, width: u16, height: u16)
         width: (right - left + 1) as u16,
         height: (bottom - top + 1) as u16,
         buffer: Cow::Owned(pixels),
-        transparent: previous.map(|_| 255),
+        transparent: Some(255),
         dispose: DisposalMethod::Keep,
         ..Frame::default()
     }
@@ -309,7 +393,7 @@ mod tests {
     fn gif_global_palette_and_transparent_deltas_preserve_composited_pixels() {
         let mut image = RasterImage::new(8, 8, Rgba(20, 30, 40, 255));
         image.pixels[0..4].copy_from_slice(&[220, 20, 20, 255]);
-        let palette = Palette::new(&image).unwrap();
+        let mut palette = Palette::new(&image).unwrap();
         let first = palette.pixels(&image);
         image.pixels[4..8].copy_from_slice(&[220, 20, 20, 255]);
         let second = palette.pixels(&image);

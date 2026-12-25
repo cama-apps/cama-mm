@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 const USER: i64 = 83_001;
 const GUILD: i64 = 83_002;
@@ -22,10 +22,21 @@ type PreservedAbandonState = (
     i64,
 );
 
-fn fixture(depth: i64) -> NamedTempFile {
+fn fixture(depth: i64) -> FastTestDatabase {
+    let database = fast_migrated_database();
+    seed_abandon_fixture(database.path(), depth);
+    database
+}
+
+fn disk_fixture(depth: i64) -> NamedTempFile {
     let database = NamedTempFile::new().expect("temporary database");
     copy_migrated_database(database.path()).expect("migrated schema");
-    let connection = Connection::open(database.path()).expect("fixture connection");
+    seed_abandon_fixture(database.path(), depth);
+    database
+}
+
+fn seed_abandon_fixture(path: &std::path::Path, depth: i64) {
+    let connection = Connection::open(path).expect("fixture connection");
     connection
         .pragma_update(None, "foreign_keys", false)
         .expect("match Python foreign-key behavior");
@@ -54,7 +65,6 @@ fn fixture(depth: i64) -> NamedTempFile {
             params![USER, GUILD, depth],
         )
         .expect("tunnel");
-    database
 }
 
 fn request<'a>(
@@ -221,7 +231,7 @@ fn cooldown_includes_the_exact_twenty_four_hour_boundary() {
 
 #[test]
 fn concurrent_delivery_credits_and_audits_exactly_once() {
-    let database = fixture(100);
+    let database = disk_fixture(100);
     let path = Arc::new(database.path().to_path_buf());
     let repository = DigAbandonRuntimeRepository::new(path.as_ref());
     let snapshot = repository
@@ -410,7 +420,7 @@ fn injected_reset_failure_rolls_back_wallet_ledger_and_audit() {
     );
 }
 
-fn seed_paused_duel(database: &NamedTempFile, wager: i64) {
+fn seed_paused_duel(database: &FastTestDatabase, wager: i64) {
     Connection::open(database.path())
         .unwrap()
         .execute(
@@ -426,7 +436,7 @@ fn seed_paused_duel(database: &NamedTempFile, wager: i64) {
         .unwrap();
 }
 
-fn abandon_snapshot(database: &NamedTempFile) -> DigAbandonSnapshot {
+fn abandon_snapshot(database: &FastTestDatabase) -> DigAbandonSnapshot {
     DigAbandonRuntimeRepository::new(database.path())
         .snapshot(DigAbandonKey {
             discord_id: USER,
@@ -436,7 +446,7 @@ fn abandon_snapshot(database: &NamedTempFile) -> DigAbandonSnapshot {
         .unwrap()
 }
 
-fn paused_duel_count(database: &NamedTempFile) -> i64 {
+fn paused_duel_count(database: &FastTestDatabase) -> i64 {
     Connection::open(database.path())
         .unwrap()
         .query_row(

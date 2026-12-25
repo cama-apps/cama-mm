@@ -66,44 +66,58 @@ pub(crate) fn install_nonprofit_schema(connection: &Connection) {
 /// while avoiding durable I/O in tests that do not exercise crash semantics.
 pub(crate) struct FastTestDatabase {
     path: PathBuf,
+    // Drop pooled idle connections before the keeper destroys the in-memory DB.
+    _reuse: crate::RuntimeConnectionReuse,
     _keeper: Mutex<Connection>,
 }
 
 impl FastTestDatabase {
-    fn open_shared() -> (PathBuf, Connection) {
+    fn open_shared() -> (PathBuf, crate::RuntimeConnectionReuse, Connection) {
         let id = NEXT_FAST_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
         let path = PathBuf::from(format!(
             "file:cama-db-test-{}-{id}?mode=memory&cache=shared",
             std::process::id()
         ));
         let keeper = Connection::open(&path).expect("open shared-memory test database");
-        (path, keeper)
+        let reuse = crate::RuntimeConnectionReuse::enable(&path);
+        (path, reuse, keeper)
+    }
+
+    pub(crate) fn empty() -> Self {
+        let (path, reuse, keeper) = Self::open_shared();
+        Self {
+            path,
+            _reuse: reuse,
+            _keeper: Mutex::new(keeper),
+        }
     }
 
     pub(crate) fn from_template(template: &Path) -> Self {
-        let (path, mut keeper) = Self::open_shared();
+        let (path, reuse, mut keeper) = Self::open_shared();
         keeper
             .restore(MAIN_DB, template, None::<fn(rusqlite::backup::Progress)>)
             .expect("restore shared-memory test database");
         Self {
             path,
+            _reuse: reuse,
             _keeper: Mutex::new(keeper),
         }
     }
 
     pub(crate) fn from_sql(ddl: &str) -> Self {
-        let (path, mut keeper) = Self::open_shared();
+        let (path, reuse, mut keeper) = Self::open_shared();
         let tx = keeper.transaction().expect("begin test schema transaction");
         tx.execute_batch(ddl).expect("install test schema");
         tx.commit().expect("commit test schema transaction");
         Self {
             path,
+            _reuse: reuse,
             _keeper: Mutex::new(keeper),
         }
     }
 
     pub(crate) fn from_memory_template(template: &Mutex<Connection>) -> Self {
-        let (path, mut keeper) = Self::open_shared();
+        let (path, reuse, mut keeper) = Self::open_shared();
         {
             let source = template.lock().expect("custom template lock");
             let backup = Backup::new(&source, &mut keeper).expect("start custom in-memory backup");
@@ -113,6 +127,7 @@ impl FastTestDatabase {
         }
         Self {
             path,
+            _reuse: reuse,
             _keeper: Mutex::new(keeper),
         }
     }
@@ -132,7 +147,7 @@ pub(crate) fn memory_template_from_sql(ddl: &str) -> Mutex<Connection> {
 }
 
 pub(crate) fn fast_migrated_database() -> FastTestDatabase {
-    let (path, mut keeper) = FastTestDatabase::open_shared();
+    let (path, reuse, mut keeper) = FastTestDatabase::open_shared();
     {
         let source = migrated_memory_template()
             .lock()
@@ -144,6 +159,7 @@ pub(crate) fn fast_migrated_database() -> FastTestDatabase {
     }
     FastTestDatabase {
         path,
+        _reuse: reuse,
         _keeper: Mutex::new(keeper),
     }
 }

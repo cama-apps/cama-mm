@@ -355,6 +355,9 @@ fn changed_region(before: &[u8], after: &[u8]) -> Option<(usize, usize, usize, u
     for y in top..bottom {
         let range = row(y);
         let (old, new) = (&before[range.clone()], &after[range]);
+        if old == new {
+            continue;
+        }
         if let Some(first) = (0..WIDTH).find(|x| old[*x] != new[*x]) {
             left = left.min(first);
             let last = (first..WIDTH)

@@ -43,7 +43,9 @@ pub(crate) fn copy_migrated_database(path: &Path) -> std::io::Result<()> {
 /// routine tests avoid durable journal and database writes.
 pub(crate) struct FastTestDatabase {
     path: PathBuf,
-    _keeper: Connection,
+    // Drop pooled idle connections before the keeper destroys the in-memory DB.
+    _reuse: cama_db::RuntimeConnectionReuse,
+    _keeper: Mutex<Connection>,
 }
 
 impl FastTestDatabase {
@@ -59,6 +61,7 @@ pub(crate) fn fast_migrated_database() -> FastTestDatabase {
         std::process::id()
     ));
     let mut keeper = Connection::open(&path).expect("open shared-memory test database");
+    let reuse = cama_db::RuntimeConnectionReuse::enable(&path);
     {
         let source = migrated_memory_template()
             .lock()
@@ -70,7 +73,8 @@ pub(crate) fn fast_migrated_database() -> FastTestDatabase {
     }
     FastTestDatabase {
         path,
-        _keeper: keeper,
+        _reuse: reuse,
+        _keeper: Mutex::new(keeper),
     }
 }
 

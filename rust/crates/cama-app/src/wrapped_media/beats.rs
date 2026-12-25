@@ -213,6 +213,27 @@ fn text_height(value: &str, style: Type) -> i32 {
     block_height(rows.len(), size, style.face).ceil() as i32
 }
 
+fn stage_fitted(stage: &mut Stage<'_>, value: &str, style: Type) -> stage::Fit {
+    let text = style.apply(value);
+    let start = style.size_for(&text);
+    stage.fit_within(
+        &text,
+        style.face,
+        start,
+        style.minimum,
+        COLUMN,
+        style.height,
+    )
+}
+
+fn stage_text_height(stage: &mut Stage<'_>, value: &str, style: Type) -> i32 {
+    if value.trim().is_empty() {
+        return 0;
+    }
+    let (size, rows) = stage_fitted(stage, value, style);
+    block_height(rows.len(), size, style.face).ceil() as i32
+}
+
 /// `value` set in `style` across the column from `y`, rising into place
 /// during `rise`. Returns its bottom.
 fn text(
@@ -224,7 +245,7 @@ fn text(
     align: Align,
     rise: (f32, f32),
 ) -> i32 {
-    let (size, rows) = fitted(value, style);
+    let (size, rows) = stage_fitted(stage, value, style);
     let rect = (MARGIN, y, COLUMN, style.height);
     stage.block(&rows.join("\n"), rect, size, style.face, color, align, rise)
 }
@@ -421,9 +442,11 @@ fn setup(stage: &mut Stage<'_>, beat: &WrappedBeat) {
     let art_height = art.map_or(0, |(_, height)| {
         height + FRAME_BORDER * 2 + FRAME_SHADOW + 30
     });
+    let setup_height = stage_text_height(stage, &beat.setup, SETUP_TYPE);
+    let label_height = stage_text_height(stage, &beat.setup_label, LABEL_TYPE);
     let mut y = centered(
-        art_height + text_height(&beat.setup, SETUP_TYPE) + value_height - value_tuck
-            + text_height(&beat.setup_label, LABEL_TYPE)
+        art_height + setup_height + value_height - value_tuck
+            + label_height
             + if drain { 56 } else { 0 },
     );
     if let Some((width, height)) = art {
@@ -499,7 +522,7 @@ fn plain(stage: &mut Stage<'_>, beat: &WrappedBeat, look: Look) {
     let y = if stage.punch_art.is_some() {
         BESIDE_TYPE_TOP
     } else {
-        centered(text_height(&beat.punch, style) + chip)
+        centered(stage_text_height(stage, &beat.punch, style) + chip)
     };
     let bottom = text(
         stage,

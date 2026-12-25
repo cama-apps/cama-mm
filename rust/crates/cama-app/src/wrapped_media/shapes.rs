@@ -170,39 +170,72 @@ impl Canvas {
             bottom = bottom.max(*y);
         }
         const SAMPLES: i32 = 4;
+        const SAMPLE_WEIGHT: f32 = 1.0 / SAMPLES as f32;
         let width = self.width;
-        let mut row = vec![0.0_f32; width];
-        let mut crossings = Vec::with_capacity(8);
-        for y in (top.floor().max(0.0) as i32)..(bottom.ceil().min(self.height as f32) as i32) {
-            let (mut first, mut last) = (width, 0);
-            for sample in 0..SAMPLES {
-                let scan = y as f32 + (sample as f32 + 0.5) / SAMPLES as f32;
-                crossings.clear();
-                for index in 0..points.len() {
-                    let (x0, y0) = points[index];
-                    let (x1, y1) = points[(index + 1) % points.len()];
-                    if (y0 <= scan) != (y1 <= scan) {
-                        crossings.push(x0 + (scan - y0) / (y1 - y0) * (x1 - x0));
-                    }
-                }
-                crossings.sort_by(f32::total_cmp);
-                for pair in crossings.chunks_exact(2) {
-                    let from = pair[0].floor().max(0.0) as usize;
-                    let to = (pair[1].ceil().max(0.0) as usize).min(width);
-                    first = first.min(from);
-                    last = last.max(to);
-                    for (x, value) in row.iter_mut().enumerate().take(to).skip(from) {
-                        *value += coverage_span(pair[0], pair[1], x as i32) / SAMPLES as f32;
-                    }
-                }
-            }
-            for (x, value) in row.iter_mut().enumerate().take(last).skip(first) {
-                if *value > 0.0 {
-                    self.set_pixel(x as i32, y, color.scaled_alpha(*value));
-                }
-                *value = 0.0;
-            }
+        let opaque = color.0[3] == 0xff;
+        let y_start = top.floor().max(0.0) as i32;
+        let y_end = bottom.ceil().min(self.height as f32) as i32;
+        if y_start >= y_end {
+            return;
         }
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let (row, crossings) = &mut *scratch;
+            if row.len() < width {
+                row.resize(width, 0.0);
+            }
+            for y in y_start..y_end {
+                let (mut first, mut last) = (width, 0);
+                for sample in 0..SAMPLES {
+                    let scan = y as f32 + (sample as f32 + 0.5) / SAMPLES as f32;
+                    crossings.clear();
+                    for index in 0..points.len() {
+                        let (x0, y0) = points[index];
+                        let (x1, y1) = points[(index + 1) % points.len()];
+                        if (y0 <= scan) != (y1 <= scan) {
+                            crossings.push(x0 + (scan - y0) / (y1 - y0) * (x1 - x0));
+                        }
+                    }
+                    crossings.sort_by(f32::total_cmp);
+                    for pair in crossings.chunks_exact(2) {
+                        let from = pair[0].floor().max(0.0) as usize;
+                        let to = (pair[1].ceil().max(0.0) as usize).min(width);
+                        if from >= to {
+                            continue;
+                        }
+                        first = first.min(from);
+                        last = last.max(to);
+                        let solid_from = (pair[0].ceil().max(0.0) as usize).clamp(from, to);
+                        let solid_to = (pair[1].floor().max(0.0) as usize).clamp(solid_from, to);
+                        for (x, value) in row.iter_mut().enumerate().take(solid_from).skip(from) {
+                            *value += coverage_span(pair[0], pair[1], x as i32) * SAMPLE_WEIGHT;
+                        }
+                        for value in &mut row[solid_from..solid_to] {
+                            *value += SAMPLE_WEIGHT;
+                        }
+                        for (x, value) in row.iter_mut().enumerate().take(to).skip(solid_to) {
+                            *value += coverage_span(pair[0], pair[1], x as i32) * SAMPLE_WEIGHT;
+                        }
+                    }
+                }
+                let row_offset = y as usize * width;
+                for (x, value) in row.iter_mut().enumerate().take(last).skip(first) {
+                    if *value > 0.0 {
+                        if opaque && *value >= 1.0 {
+                            let offset = (row_offset + x) * 4;
+                            self.pixels[offset..offset + 4].copy_from_slice(&color.0);
+                        } else {
+                            self.set_pixel(x as i32, y, color.scaled_alpha(*value));
+                        }
+                    }
+                    *value = 0.0;
+                }
+            }
+        });
     }
 
     /// Opaque round-capped polyline.

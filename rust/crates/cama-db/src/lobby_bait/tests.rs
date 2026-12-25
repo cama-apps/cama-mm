@@ -2,27 +2,25 @@ use std::collections::BTreeSet;
 
 use cama_domain::dota_lobby::LobbyKind;
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use super::{
     BaitDuckOutcome, CreateLobbyBaitRequest, LobbyBaitRepository, LobbyBaitRepositoryError,
     LobbyBaitStatus,
 };
-use crate::test_support::{copy_migrated_database, open_test_database};
+use crate::test_support::{FastTestDatabase, fast_migrated_database, open_test_database};
 
 const GUILD: i64 = 42;
 const OTHER_GUILD: i64 = 99;
 const NOW: i64 = 1_786_100_000;
 
 struct Fixture {
-    database: NamedTempFile,
+    database: FastTestDatabase,
     repo: LobbyBaitRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let database = NamedTempFile::new().expect("temporary lobby bait database");
-        copy_migrated_database(database.path()).expect("copy migrated database");
+        let database = fast_migrated_database();
         Self {
             repo: LobbyBaitRepository::new(database.path()),
             database,

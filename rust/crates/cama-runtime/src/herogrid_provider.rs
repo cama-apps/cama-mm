@@ -308,7 +308,6 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::registration::{InteractionOption, InteractionResponseError, InteractionValue};
-    use cama_db::schema_manager::initialize_or_migrate;
     use rusqlite::{Connection, params};
     use tempfile::NamedTempFile;
 
@@ -364,8 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_database_renders_png_and_dispatches_discord_neutral_followup() {
-        let database = NamedTempFile::new().expect("temporary DB");
-        initialize_or_migrate(database.path()).expect("initialize Python-compatible schema");
+        let database = crate::test_support::fast_database();
         let connection = Connection::open(database.path()).expect("open fixture");
         connection
             .pragma_update(None, "foreign_keys", false)
@@ -455,8 +453,7 @@ mod tests {
 
     #[test]
     fn persisted_and_live_sources_bridge_lobby_pending_draft_and_recent_state() {
-        let database = NamedTempFile::new().expect("temporary DB");
-        initialize_or_migrate(database.path()).expect("initialize schema");
+        let database = crate::test_support::fast_database();
         let connection = Connection::open(database.path()).expect("open fixture");
         connection
             .pragma_update(None, "foreign_keys", false)

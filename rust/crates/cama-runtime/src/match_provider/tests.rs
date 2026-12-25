@@ -502,10 +502,6 @@ impl MatchRuntimeFixture {
         Self::new_with_discord(Arc::new(PublicationDiscord::default()))
     }
 
-    fn new_durable() -> Self {
-        Self::new_durable_with_discord(Arc::new(PublicationDiscord::default()))
-    }
-
     fn new_with_discord(discord: Arc<dyn DiscordTransport>) -> Self {
         Self::new_with_database_config_and_discord(
             MatchTestDatabase::Fast(fast_database()),
@@ -1525,7 +1521,7 @@ fn match_easter_egg_collector_keeps_milestones_when_pairing_lookup_fails() {
 
 #[test]
 fn committed_easter_streak_payload_survives_crash_retry_after_best_update() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let streak_data = BTreeMap::from([(
@@ -1603,7 +1599,7 @@ fn committed_easter_streak_payload_survives_crash_retry_after_best_update() {
 
 #[test]
 fn easter_streak_persistence_failure_leaves_personal_best_unmutated() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let streak_data = BTreeMap::from([(
@@ -1656,7 +1652,7 @@ fn easter_streak_persistence_failure_leaves_personal_best_unmutated() {
 
 #[test]
 fn persisted_easter_streak_payload_survives_best_update_failure() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let records = vec![WinStreakRecord {
@@ -2343,7 +2339,7 @@ impl crate::gateway_events::GuildMemberPageSource for NoReadyMembers {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ready_recovery_rearms_uncommitted_pending_match_from_absolute_deadline() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let context = ReadyRecoveryContext::new(
         Arc::<[u64]>::from([u64::try_from(GUILD).expect("guild snowflake")]),
@@ -2373,7 +2369,7 @@ async fn ready_recovery_rearms_uncommitted_pending_match_from_absolute_deadline(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_pending() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let mut pending = fixture.pending(unix_now() + 120);
     let players = PlayerRepository::new(fixture.database.path());
     for discord_id in [81_110_i64, 81_111] {
@@ -2567,7 +2563,7 @@ async fn ready_recovery_reenters_committed_match_money_exactly_once_then_clears_
 
 #[test]
 fn record_retry_recovers_settled_bet_snapshot_without_double_pay() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let winning_bettor = 82_201_i64;
     let losing_bettor = 82_202_i64;
@@ -2953,7 +2949,7 @@ fn settled_bet_summary_survives_snapshot_write_failure_with_protection() {
 
 #[test]
 fn production_reward_saga_recovers_partial_payout_without_compensation_or_double_pay() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let mut pending = fixture.pending(unix_now() + 120);
     let excluded_id = 81_120_i64;
     pending.state.excluded_player_ids = vec![excluded_id];
@@ -4667,7 +4663,7 @@ fn test_low_priority_set_after_the_shuffle_does_not_shrink_that_matchs_gain() {
 
 #[test]
 fn test_recovery_retry_counts_the_recorded_win_streak_once() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let winner = pending.state.radiant_team_ids[0];
     let connection = Connection::open(fixture.database.path()).expect("open streak fixture");
@@ -4749,7 +4745,7 @@ fn test_recovery_retry_counts_the_recorded_win_streak_once() {
 
 #[test]
 fn recording_recovery_preserves_a_loan_taken_after_the_match() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let handler = &fixture.provider.handler;
     handler
@@ -4778,7 +4774,7 @@ fn recording_recovery_preserves_a_loan_taken_after_the_match() {
 
 #[test]
 fn recording_recovery_retries_failed_loan_debits_without_charging_replacement_loans() {
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let first = pending.state.radiant_team_ids[0];
     let second = pending.state.radiant_team_ids[1];
@@ -4870,7 +4866,7 @@ async fn recording_recovery_dispatches_discovery_once() {
             Ok(RecordedMatchDiscoveryOutcome::Disabled)
         }
     }
-    let fixture = MatchRuntimeFixture::new_durable();
+    let fixture = MatchRuntimeFixture::new();
     let pending = fixture.pending(unix_now() + 120);
     let mut handler = fixture.provider.handler.as_ref().clone();
     let (sender, mut calls) = tokio::sync::mpsc::unbounded_channel();

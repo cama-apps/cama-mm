@@ -2328,7 +2328,10 @@ async fn refresh_parsed_keeps_partial_responses_eligible_for_a_later_run() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn coordinator_statistics_publish_immediately_and_original_graph_reads_later_api_data() {
-    let (_directory, path) = migrated();
+    // A background task writes API backfill while this test polls `matches`;
+    // WAL-mode disk SQLite avoids shared-cache table locks (`SQLITE_LOCKED_SHAREDCACHE`).
+    let _database = crate::test_support::migrated_database();
+    let path = _database.path().to_path_buf();
     seed_discovery_match(&path);
     Connection::open(&path)
         .unwrap()

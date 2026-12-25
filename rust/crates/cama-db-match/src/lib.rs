@@ -1,8 +1,8 @@
 //! Player, matchmaking, recording, and rating persistence repositories.
 
-#[cfg(test)]
-pub(crate) use cama_db_core::schema_manager;
 pub(crate) use cama_db_core::{RuntimeConnection, json_numeric, open_runtime_connection};
+#[cfg(test)]
+pub(crate) use cama_db_core::{RuntimeConnectionReuse, schema_manager};
 
 #[path = "../../cama-db/src/core_repositories.rs"]
 pub mod core_repositories;

@@ -40,14 +40,17 @@ const GUILD_VIEW_SOURCE: &str = "__cama_guild_filtered_rows";
 /// with an ORDER BY can run effectively forever and pin the blocking thread it
 /// runs on. Bounding virtual-machine steps rather than wall-clock time keeps
 /// the limit independent of machine speed.
-fn bound_generated_query_cost(connection: &Connection) -> Result<(), QueryRepositoryError> {
+fn bound_generated_query_cost(
+    connection: &Connection,
+    progress_budget: u64,
+) -> Result<(), QueryRepositoryError> {
     let mut callbacks = 0_u64;
     connection
         .progress_handler(
             GENERATED_QUERY_PROGRESS_INTERVAL,
             Some(move || {
                 callbacks = callbacks.saturating_add(1);
-                callbacks > GENERATED_QUERY_PROGRESS_BUDGET
+                callbacks > progress_budget
             }),
         )
         .map_err(storage)
@@ -57,6 +60,7 @@ fn bound_generated_query_cost(connection: &Connection) -> Result<(), QueryReposi
 pub struct SqliteAIQueryRepository {
     path: PathBuf,
     guild_scoped_tables: RwLock<Option<BTreeSet<String>>>,
+    progress_budget: u64,
 }
 
 impl SqliteAIQueryRepository {
@@ -65,7 +69,14 @@ impl SqliteAIQueryRepository {
         Self {
             path: path.as_ref().to_path_buf(),
             guild_scoped_tables: RwLock::new(None),
+            progress_budget: GENERATED_QUERY_PROGRESS_BUDGET,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_progress_budget(mut self, progress_budget: u64) -> Self {
+        self.progress_budget = progress_budget;
+        self
     }
 
     fn connection(&self) -> Result<Connection, QueryRepositoryError> {
@@ -87,7 +98,7 @@ impl SqliteAIQueryRepository {
         connection
             .pragma_update(None, "query_only", true)
             .map_err(storage)?;
-        bound_generated_query_cost(&connection)?;
+        bound_generated_query_cost(&connection, self.progress_budget)?;
         Ok(connection)
     }
 
@@ -108,7 +119,7 @@ impl SqliteAIQueryRepository {
         connection
             .pragma_update(None, "query_only", true)
             .map_err(storage)?;
-        bound_generated_query_cost(&connection)?;
+        bound_generated_query_cost(&connection, self.progress_budget)?;
         // Eponymous JSON table functions report their database as "main" too.
         // Only allow those names when no real table/view shadows the function.
         let json_functions = connection

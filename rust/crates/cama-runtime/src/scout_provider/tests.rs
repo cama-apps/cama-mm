@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::discord_transport::{GuildPlayerNameDirectory, GuildPlayerNameResolver};
-use crate::test_support::initialize_test_database as initialize_or_migrate;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
@@ -103,7 +102,7 @@ impl PortraitServer {
 
 struct Fixture {
     _directory: TempDir,
-    database: PathBuf,
+    database: crate::test_support::FastTestDatabase,
     dotabase: PathBuf,
     cache: PathBuf,
 }
@@ -157,10 +156,9 @@ impl GuildPlayerNameResolver for StaticPlayerNames {
 impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("temporary Scout fixture");
-        let database = directory.path().join("cama.db");
+        let database = crate::test_support::fast_database();
         let dotabase = directory.path().join("dotabase.db");
         let cache = directory.path().join("cache");
-        initialize_or_migrate(&database).expect("migrate Scout fixture");
         Connection::open(&dotabase)
             .expect("open Dotabase fixture")
             .execute_batch(
@@ -200,7 +198,7 @@ impl Fixture {
     }
 
     fn connection(&self) -> Connection {
-        let connection = Connection::open(&self.database).expect("open Scout database");
+        let connection = Connection::open(self.database.path()).expect("open Scout database");
         connection
             .pragma_update(None, "foreign_keys", false)
             .expect("match production SQLite policy");
@@ -268,7 +266,7 @@ impl Fixture {
         nicknames: Option<BTreeMap<u64, String>>,
     ) -> ScoutRegistrationProvider {
         ScoutRegistrationProvider::with_assets(
-            &self.database,
+            self.database.path(),
             Arc::new(DraftStateManager::default()),
             Arc::new(StaticPlayerNames {
                 directory: GuildPlayerNameDirectory::new(nicknames),

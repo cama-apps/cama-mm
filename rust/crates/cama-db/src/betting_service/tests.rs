@@ -1853,9 +1853,12 @@ fn test_auto_spectator_can_manual_bet_opposite_team_on_draft() {
     );
 }
 
-fn migrated_seed_fixture(match_id: i64, pending_match_id: i64, mode: BettingMode) -> NamedTempFile {
-    let file = NamedTempFile::new().expect("temporary migrated seed database");
-    copy_migrated_database(file.path()).expect("copy seed database");
+fn migrated_seed_fixture(
+    match_id: i64,
+    pending_match_id: i64,
+    mode: BettingMode,
+) -> FastTestDatabase {
+    let file = crate::test_support::fast_migrated_database();
     let connection = Connection::open(file.path()).expect("open migrated seed database");
     connection
         .execute_batch("PRAGMA foreign_keys=OFF")
@@ -1912,7 +1915,7 @@ fn seed_adjustments() -> BetSettlementAdjustments {
 }
 
 fn add_daily_player_pool(
-    file: &NamedTempFile,
+    file: &FastTestDatabase,
     match_id: i64,
     pending_match_id: i64,
     mode: BettingMode,

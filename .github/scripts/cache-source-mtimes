@@ -24,7 +24,31 @@ case "$mode" in
     ;;
   restore)
     if [[ ! -f "$manifest_path" ]]; then
-      echo "No cached source manifest in ${target_dir}; leaving checkout mtimes intact."
+      git ls-files -z -s | perl -e '
+        use strict;
+        use warnings;
+
+        my $unchanged_mtime = 1_577_836_800; # 2020-01-01T00:00:00Z
+        my $unchanged_build_script_mtime = 1_577_836_801; # 2020-01-01T00:00:01Z
+        local $/ = "\0";
+        my $count = 0;
+
+        while (my $entry = <STDIN>) {
+          chomp $entry;
+          if ($entry =~ /^100\d+\s+[0-9a-f]{40}\s+\d+\t(.+)$/s) {
+            my $path = $1;
+            next if -l $path || !-f $path;
+            my $mtime = ($path eq "build.rs" || $path =~ m{/build\.rs$})
+              ? $unchanged_build_script_mtime
+              : $unchanged_mtime;
+            utime($mtime, $mtime, $path)
+              or die "utime($path): $!\n";
+            $count++;
+          }
+        }
+
+        printf "Normalized source mtimes without manifest: %d files\n", $count;
+      '
       exit 0
     fi
     git ls-files -z -s | perl -e '
@@ -33,6 +57,7 @@ case "$mode" in
 
       my ($manifest_path) = @ARGV;
       my $unchanged_mtime = 1_577_836_800; # 2020-01-01T00:00:00Z
+      my $unchanged_build_script_mtime = 1_577_836_801; # 2020-01-01T00:00:01Z
 
       open my $mf, "<", $manifest_path or die "open($manifest_path): $!\n";
       local $/ = "\0";
@@ -60,7 +85,10 @@ case "$mode" in
           my ($sha, $path) = ($1, $2);
           next if -l $path || !-f $path;
           if (exists $cached{$path} && $cached{$path} eq $sha) {
-            utime($unchanged_mtime, $unchanged_mtime, $path)
+            my $mtime = ($path eq "build.rs" || $path =~ m{/build\.rs$})
+              ? $unchanged_build_script_mtime
+              : $unchanged_mtime;
+            utime($mtime, $mtime, $path)
               or die "utime($path): $!\n";
             $unchanged_count++;
           } else {
