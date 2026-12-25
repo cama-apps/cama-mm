@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cama_db_core::balances;
-use cama_db_core::ledger::{self, LedgerContext};
+use cama_db_core::ledger::LedgerContext;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -597,12 +597,7 @@ impl PredictionResolutionRepository {
         }
 
         for reversal in &reversals {
-            let player_exists: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-                params![reversal.discord_id, guild_id],
-                |row| row.get(0),
-            )?;
-            if !player_exists {
+            if !cama_db_core::sql::player_exists(&transaction, reversal.discord_id, guild_id)? {
                 return Err(PredictionResolutionError::WinningPlayerDeleted(
                     reversal.discord_id,
                 ));
@@ -936,20 +931,18 @@ fn update_player_with_context(
     transaction: &Transaction<'_>,
     mutation: LedgeredBalanceMutation<'_>,
 ) -> Result<(), PredictionResolutionError> {
-    LedgerContext::new(mutation.source, mutation.reason)
+    let changed = LedgerContext::new(mutation.source, mutation.reason)
         .actor(mutation.actor_id)
         .related("prediction", mutation.prediction_id)
         .metadata(mutation.metadata)
-        .set(transaction)?;
-    let changed = transaction.execute(
-        "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
-             updated_at=CURRENT_TIMESTAMP
-         WHERE discord_id=?2 AND guild_id=?3",
-        params![mutation.delta, mutation.discord_id, mutation.guild_id],
-    );
-    let cleared = ledger::clear(transaction);
-    let changed = changed?;
-    cleared?;
+        .during(transaction, || {
+            transaction.execute(
+                "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
+                     updated_at=CURRENT_TIMESTAMP
+                 WHERE discord_id=?2 AND guild_id=?3",
+                params![mutation.delta, mutation.discord_id, mutation.guild_id],
+            )
+        })?;
     if changed != 1 {
         return Err(PredictionResolutionError::WinningPlayerNotFound);
     }
@@ -1032,14 +1025,17 @@ fn settlement_metadata(
     low_priority_tax: i64,
     winning_contracts: i64,
 ) -> String {
-    format!(
-        "{{\"outcome\":\"{}\",\"base_gross_payout\":{base_gross_payout},\
-         \"gross_payout\":{gross_payout},\"payout_multiplier_bps\":{payout_multiplier_bps},\
-         \"bankruptcy_penalty\":{bankruptcy_penalty},\"vanity_tax\":{vanity_tax},\
-         \"low_priority_tax\":{low_priority_tax},\
-         \"winning_contracts\":{winning_contracts}}}",
-        outcome.as_str()
-    )
+    serde_json::json!({
+        "outcome": outcome.as_str(),
+        "base_gross_payout": base_gross_payout,
+        "gross_payout": gross_payout,
+        "payout_multiplier_bps": payout_multiplier_bps,
+        "bankruptcy_penalty": bankruptcy_penalty,
+        "vanity_tax": vanity_tax,
+        "low_priority_tax": low_priority_tax,
+        "winning_contracts": winning_contracts,
+    })
+    .to_string()
 }
 
 fn validate_adjustments(
@@ -1059,13 +1055,11 @@ fn validate_adjustments(
 }
 
 fn validate_levels(levels: &[NewLevel]) -> Result<(), PredictionResolutionError> {
-    if levels
-        .iter()
-        .any(|level| !(1..=99).contains(&level.price) || level.size < 0)
-    {
-        return Err(PredictionResolutionError::InvalidLevel);
+    if crate::predictions_repository::are_levels_valid(levels) {
+        Ok(())
+    } else {
+        Err(PredictionResolutionError::InvalidLevel)
     }
-    Ok(())
 }
 
 /// Python parity (`prediction_repository.py::resolve_market`):

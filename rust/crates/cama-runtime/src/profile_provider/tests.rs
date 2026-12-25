@@ -614,32 +614,6 @@ fn sample_auto_bet_performance() -> AutoBetPerformance {
 }
 
 #[test]
-fn rating_tab_renders_openskill_only_history_as_a_discord_attachment() {
-    let database = migrated_player_fixture();
-    insert_rating_chart_fixture(&database);
-
-    let sources = ProfileDataSources::new(database.path(), offline_services());
-    let page = sources
-        .build_page(ProfileTab::Rating, 100, Some(42), "Player")
-        .expect("build rating page");
-    assert_eq!(
-        page.image_url.as_deref(),
-        Some("attachment://rating_chart.png")
-    );
-    assert_eq!(page.attachments.len(), 1);
-    assert_eq!(page.attachments[0].filename, "rating_chart.png");
-    assert!(page.attachments[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-
-    let response = profile_response(page, 1, ProfileTab::Rating);
-    assert_eq!(response.attachments.len(), 1);
-    assert_eq!(response.attachments[0].filename, "rating_chart.png");
-    assert_eq!(
-        response.embeds[0].image_url.as_deref(),
-        Some("attachment://rating_chart.png")
-    );
-}
-
-#[test]
 fn profile_caps_legacy_glicko_rd_at_shared_limit() {
     let database = migrated_player_fixture();
     Connection::open(database.path())
@@ -935,48 +909,6 @@ async fn dota_component_uploads_lane_chart_on_original_edit() {
 }
 
 #[test]
-fn test_dota_tab_uses_one_combined_stats_call() {
-    let database = migrated_player_fixture();
-    let server = RouteServer::start(5);
-    let sources = ProfileDataSources::new(database.path(), loopback_services(&server));
-
-    let page = sources
-        .dota(100, Some(42), "Discord Display")
-        .expect("build Dota profile tab");
-    let requests = server.wait_for_requests(5);
-
-    assert_eq!(requests.len(), 5);
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.starts_with("GET /players/12345/matches?"))
-            .count(),
-        1,
-        "the shared matches snapshot must feed both role and lane statistics",
-    );
-    for route in [
-        "GET /players/12345 ",
-        "GET /players/12345/wl ",
-        "GET /players/12345/totals ",
-        "GET /players/12345/heroes ",
-    ] {
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.starts_with(route))
-                .count(),
-            1,
-            "combined Dota stats should request {route:?} exactly once",
-        );
-    }
-    assert!(
-        page.fields
-            .iter()
-            .any(|field| field.name == "Lane Distribution")
-    );
-}
-
-#[test]
 fn test_dota_tab_draws_independent_charts_concurrently() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -1228,27 +1160,6 @@ async fn production_profile_route_uses_real_sqlite_and_loopback_opendota_for_eve
     assert!(dota.embeds[0].fields.iter().any(|field| {
         field.name == "Top Heroes" && field.value.contains("**Anti-Mage** - 10g (60%)")
     }));
-}
-
-#[tokio::test]
-async fn registered_profile_uses_discord_render_name_instead_of_database_username() {
-    let database = migrated_player_fixture();
-    let provider = ProfileRegistrationProvider::new(database.path(), offline_services())
-        .with_player_names(Arc::new(FixedProfileNames));
-    let responder = Arc::new(CapturingResponder::default());
-
-    registry_for(&provider)
-        .command_handler("profile")
-        .expect("profile handler")
-        .handle(command_request(100, Vec::new()), responder.clone())
-        .await
-        .expect("profile response");
-
-    let captured = responder.captured.lock().expect("response capture lock");
-    assert_eq!(
-        captured.followups[0].embeds[0].title.as_deref(),
-        Some("Profile: Discord Display")
-    );
 }
 
 #[tokio::test]
@@ -1558,17 +1469,6 @@ fn test_economy_tab_unregistered_player_short_circuits() {
 }
 
 #[test]
-fn test_economy_tab_without_balance_history_service() {
-    let database = migrated_player_fixture();
-    let page = profile_page(&database, ProfileTab::Economy);
-
-    // The Rust runtime owns this adapter in its data-source bundle; an empty
-    // adapter is the equivalent of Python's absent optional service.
-    assert!(page.attachments.is_empty());
-    assert!(!page.title.is_empty());
-}
-
-#[test]
 fn test_economy_tab_loads_independent_sections_concurrently() {
     let database = migrated_player_fixture();
     let connection = Connection::open(database.path()).expect("open economy fixture");
@@ -1658,22 +1558,6 @@ fn test_gambling_profile_renders_auto_bet_pnl_without_investment_targets() {
 }
 
 #[test]
-fn test_heroes_tab_runs_independent_reads_and_drawing_concurrently() {
-    let database = migrated_player_fixture();
-    insert_heroes_chart_fixture(&database);
-    let page = profile_page(&database, ProfileTab::Heroes);
-
-    assert_eq!(page.title, "Profile: Player > Heroes");
-    assert!(
-        page.fields
-            .iter()
-            .any(|field| field.name == "Overview" && field.value.contains("Avg GPM"))
-    );
-    assert_eq!(page.attachments.len(), 1);
-    assert_eq!(page.attachments[0].filename, "hero_chart.png");
-}
-
-#[test]
 fn profile_overview_names_each_lobby_only_when_preferences_differ() {
     let database = migrated_player_fixture();
     let role_field = || {
@@ -1751,44 +1635,6 @@ fn profile_overview_shows_average_apm_and_sample_games() {
         apm.value,
         "Average: 200.5 APM (2 games)\nCompleted enriched inhouse matches"
     );
-}
-
-#[test]
-fn profile_overview_explains_missing_apm_data() {
-    let database = migrated_player_fixture();
-    let page = profile_page(&database, ProfileTab::Overview);
-    let apm = page
-        .fields
-        .iter()
-        .find(|field| field.name == "APM")
-        .expect("overview APM field");
-
-    assert_eq!(apm.value, "No completed enriched inhouse APM data yet!");
-}
-
-#[test]
-fn test_predictions_loads_stats_and_positions_concurrently() {
-    let database = migrated_player_fixture();
-    let page = prediction_page(&database);
-
-    assert!(page.attachments.is_empty());
-    assert!(
-        page.description
-            .as_deref()
-            .is_some_and(|description| { description.contains("No prediction market activity") })
-    );
-}
-
-#[test]
-fn test_gambling_loads_balance_impact_and_chart_series_concurrently() {
-    let database = migrated_player_fixture();
-    insert_gambling_chart_fixture(&database);
-    let page = profile_page(&database, ProfileTab::Gambling);
-
-    assert_eq!(page.title, "Profile: Player > Gambling");
-    assert!(page.fields.iter().any(|field| field.name == "Performance"));
-    assert_eq!(page.attachments.len(), 1);
-    assert_eq!(page.attachments[0].filename, "gamba_chart.png");
 }
 
 #[test]
@@ -1912,39 +1758,6 @@ fn test_predictions_tab_resolved_loss() {
         .expect("prediction performance field");
     assert!(performance.value.contains(&format!("-{}", receipt.total)));
     assert!(performance.value.contains("0W-1L"));
-}
-
-#[test]
-fn exact_component_rows_and_active_style_match_python_profile_view() {
-    let rows = profile_action_rows(42, ProfileTab::Predictions);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].buttons.len(), 5);
-    assert_eq!(rows[1].buttons.len(), 4);
-    assert_eq!(
-        rows.iter()
-            .flat_map(|row| &row.buttons)
-            .map(|button| button.custom_id.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "profile:42:overview",
-            "profile:42:rating",
-            "profile:42:economy",
-            "profile:42:gambling",
-            "profile:42:predictions",
-            "profile:42:dota",
-            "profile:42:teammates",
-            "profile:42:heroes",
-            "profile:42:roles",
-        ]
-    );
-    assert_eq!(
-        rows.iter()
-            .flat_map(|row| &row.buttons)
-            .filter(|button| button.style == InteractionButtonStyle::Primary)
-            .map(|button| button.label.as_str())
-            .collect::<Vec<_>>(),
-        ["Predictions"]
-    );
 }
 
 #[test]

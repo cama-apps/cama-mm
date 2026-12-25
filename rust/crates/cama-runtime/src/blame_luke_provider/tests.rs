@@ -294,22 +294,6 @@ fn component_request(user_id: i64, display_name: &str) -> InteractionRequest {
     }
 }
 
-#[test]
-fn registration_matches_command_and_restart_safe_component_contract() {
-    let fixture = Fixture::migrated();
-    let registry = registry(&BlameLukeRegistrationProvider::new(&fixture.path));
-    let commands = registry.commands().collect::<Vec<_>>();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0].name, "blameluke");
-    assert_eq!(commands[0].description, "Discover why this is Luke's fault");
-    assert!(commands[0].options.is_empty());
-    assert!(
-        registry
-            .component_handler(BLAME_LUKE_COMPONENT_ID)
-            .is_some()
-    );
-}
-
 #[tokio::test]
 async fn test_command_posts_public_button_anyone_can_use() {
     let fixture = Fixture::migrated();

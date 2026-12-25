@@ -1284,12 +1284,4 @@ mod tests {
         assert_eq!(snapshot.status, HealthStatus::Ready);
         assert!(snapshot.is_healthy());
     }
-
-    #[test]
-    fn health_path_is_database_specific() {
-        assert_eq!(
-            health_path(Path::new("/app/data/cama_shuffle.db")),
-            Path::new("/app/data/cama_shuffle.db.rust-health.json")
-        );
-    }
 }

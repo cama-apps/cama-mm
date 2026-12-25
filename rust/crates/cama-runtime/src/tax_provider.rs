@@ -1399,7 +1399,7 @@ fn build_audit_embed(
 ) -> InteractionEmbed {
     let summary = &snapshot.prediction_exposure.summary;
     InteractionEmbed::titled("Tax Man Guild Audit")
-        .color(0xF1C40F)
+        .color(crate::embed_colors::DISCORD_GOLD)
         .field(
             "Balances",
             format!(
@@ -1621,12 +1621,8 @@ fn parse_component_id(
 fn nested_subcommand(
     options: &[InteractionOption],
 ) -> Result<(String, Vec<InteractionOption>), InteractionHandlerError> {
-    options
-        .iter()
-        .find_map(|option| match &option.value {
-            InteractionValue::Subcommand(children) => Some((option.name.clone(), children.clone())),
-            _ => None,
-        })
+    crate::option_ext::subcommand_option(options)
+        .map(|(name, children)| (name.to_owned(), children.to_vec()))
         .ok_or_else(|| "the /tax subcommand is missing".into())
 }
 

@@ -459,7 +459,7 @@ fn draft_history_response(
             false,
         );
     }
-    let mut embed = embed_model(embed);
+    let mut embed = InteractionEmbed::from(embed);
     embed.color = Some(DISCORD_BLUE);
     let response = InteractionResponse::message("").embed(embed);
     with_draft_page_buttons(response, route, pages)
@@ -530,7 +530,7 @@ fn drafter_leaderboard_response(
             false,
         );
     }
-    let mut embed = embed_model(embed);
+    let mut embed = InteractionEmbed::from(embed);
     embed.color = Some(DISCORD_BLUE);
     with_draft_page_buttons(InteractionResponse::message("").embed(embed), route, pages)
 }

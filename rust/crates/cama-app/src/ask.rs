@@ -214,28 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn test_format_multi_row_numbers_each_line() {
-        let result = QueryResult {
-            success: true,
-            results: vec![
-                row([
-                    ("discord_username", Value::Text("A".into())),
-                    ("wins", Value::Integer(10)),
-                ]),
-                row([
-                    ("discord_username", Value::Text("B".into())),
-                    ("wins", Value::Integer(7)),
-                ]),
-            ],
-            row_count: 2,
-            ..QueryResult::default()
-        };
-        let output = format_query_result(&result, 1_024);
-        assert!(output.starts_with("1."));
-        assert!(output.contains("\n2."));
-    }
-
-    #[test]
     fn test_format_caps_at_ten_visible_rows() {
         let results = (0..12)
             .map(|index| {

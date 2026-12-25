@@ -436,8 +436,7 @@ impl WrappedHandler {
             return respond_ephemeral(&responder, "This command can only be used in a server.")
                 .await;
         };
-        if let Err(error) = responder.defer(false).await {
-            warn!(%error, "unable to defer /wrapped interaction");
+        if !crate::replies::try_defer(&responder, false, "/wrapped").await {
             return Ok(());
         }
         let (target_id, target_name) = user_option(&options, "user")?

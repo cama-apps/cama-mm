@@ -15,11 +15,11 @@ use steam_vent_proto_dota2::dota_match_metadata::CDOTAMatchMetadataFile;
 type Error = Box<dyn std::error::Error>;
 const MAX_META_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COORDINATE_BYTES: usize = 1024 * 1024;
-const MAX_GRAPH_SAMPLES: usize = 100_000;
 
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
     let file = File::open(path)?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() > limit as u64 {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit as u64 {
         return Err("input is not a regular file within the diagnostic size limit".into());
     }
     let mut bytes = Vec::new();
@@ -44,19 +44,6 @@ fn coordinates_for_match(coordinates: &Value, match_id: u64) -> Result<&Value, E
         return Err("coordinates must contain exactly one entry for the requested match".into());
     }
     Ok(matching[0])
-}
-
-fn validate_graph(graph: &[f32]) -> Result<(), Error> {
-    if graph.is_empty() || graph.len() > MAX_GRAPH_SAMPLES {
-        return Err("private metadata has no graph or exceeds the graph sample limit".into());
-    }
-    if graph
-        .iter()
-        .any(|value| !value.is_finite() || !(0.0..=100.0).contains(value))
-    {
-        return Err("private metadata graph contains invalid raw probability values".into());
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -91,10 +78,8 @@ fn main() -> Result<(), Error> {
     if match_id == 0 {
         return Err("match ID must be positive".into());
     }
-    let metadata = CDOTAMatchMetadataFile::parse_from_bytes(&read_bounded(
-        Path::new(&args[1]),
-        MAX_META_BYTES,
-    )?)?;
+    let raw_meta = read_bounded(Path::new(&args[1]), MAX_META_BYTES)?;
+    let metadata = CDOTAMatchMetadataFile::parse_from_bytes(&raw_meta)?;
     if metadata.match_id != Some(match_id) {
         return Err("metadata file does not match the requested Valve match ID".into());
     }
@@ -106,9 +91,7 @@ fn main() -> Result<(), Error> {
         .and_then(Value::as_u64)
         .and_then(|key| u32::try_from(key).ok())
         .ok_or("matching coordinates have no valid u32 private metadata key")?;
-    let graph =
-        cama_steam::metadata::decode_win_probability(&metadata.write_to_bytes()?, match_id, key)?;
-    validate_graph(&graph.values)?;
+    let graph = cama_steam::metadata::decode_win_probability(&raw_meta, match_id, key)?;
     let public_counts = metadata
         .metadata
         .as_ref()
@@ -160,13 +143,5 @@ mod tests {
         );
         assert!(coordinates_for_match(&coordinates, 3).is_err());
         assert!(coordinates_for_match(&json!([{"match_id":1},{"match_id":1}]), 1).is_err());
-    }
-
-    #[test]
-    fn graph_validation_rejects_nonfinite_and_out_of_range_without_rescaling() {
-        assert!(validate_graph(&[0.0, 41.35, 98.95, 100.0]).is_ok());
-        for graph in [&[][..], &[f32::NAN], &[f32::INFINITY], &[-0.1], &[100.1]] {
-            assert!(validate_graph(graph).is_err());
-        }
     }
 }

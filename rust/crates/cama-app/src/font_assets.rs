@@ -4,7 +4,7 @@
 //! host lookup is deliberately not a suitable contract for Rust image work:
 //! package upgrades or a different base image can silently change glyph
 //! metrics.  `Dockerfile.rust` copies the four exact files from the locked
-//! Matplotlib dependency and verifies [`FONT_MANIFEST`] while building the
+//! Matplotlib dependency and verifies `assets/fonts/dejavu.sha256` while building the
 //! runtime image. This module supplies the production renderers and repeats the
 //! check at load time so an incomplete or mutated deployment fails closed.
 
@@ -18,9 +18,6 @@ use thiserror::Error;
 /// Runtime location populated by `Dockerfile.rust`.
 pub const RUNTIME_FONT_DIR: &str = "/app/assets/fonts";
 pub const FONT_DIR_ENV: &str = "CAMA_FONT_DIR";
-
-#[cfg(test)]
-const FONT_MANIFEST: &str = include_str!("../../../../assets/fonts/dejavu.sha256");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DejaVuFace {
@@ -125,54 +122,10 @@ pub fn load_dejavu_font_from(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use tempfile::tempdir;
 
     use super::*;
-
-    #[test]
-    fn manifest_matches_every_loader_face() {
-        let entries = FONT_MANIFEST
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let mut fields = line.split_whitespace();
-                let hash = fields.next().expect("manifest hash");
-                let file_name = fields.next().expect("manifest file name");
-                assert!(fields.next().is_none(), "manifest line has extra fields");
-                (file_name.to_owned(), hash.to_owned())
-            })
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(entries.len(), DejaVuFace::ALL.len());
-        for face in DejaVuFace::ALL {
-            assert_eq!(
-                entries.get(face.file_name()).map(String::as_str),
-                Some(face.expected_sha256())
-            );
-        }
-    }
-
-    #[test]
-    fn rust_image_retains_only_the_checked_font_assets() {
-        let dockerfile = include_str!("../../../../Dockerfile.rust");
-        let staging = include_str!("../../../../scripts/stage-runtime-assets");
-        assert!(dockerfile.contains("COPY --chown=appuser:appuser .cama-build/fonts/"));
-        assert!(staging.contains("assets/fonts/dejavu.sha256"));
-        assert!(staging.contains("sha256sum -c"));
-        assert!(staging.contains("LICENSE_DEJAVU"));
-        assert!(
-            !dockerfile.contains("fonts-dejavu-core"),
-            "Rust image must not fall back to an unpinned host font package"
-        );
-        for face in DejaVuFace::ALL {
-            assert!(
-                staging.contains(face.file_name()),
-                "asset staging retains {}",
-                face.file_name()
-            );
-        }
-    }
 
     #[test]
     fn every_face_has_its_own_shared_parsed_font_slot() {

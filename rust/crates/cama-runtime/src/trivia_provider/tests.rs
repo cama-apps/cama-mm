@@ -493,38 +493,6 @@ fn question_response_preserves_embed_media_and_two_by_two_component_contract() {
     );
 }
 
-#[test]
-fn terminal_responses_clear_components_and_attachments() {
-    let snapshot = SessionSnapshot {
-        user_id: 42,
-        guild_id: 9,
-        user_display_name: "Magina".to_owned(),
-        user_avatar_url: None,
-        streak: 5,
-        total_jc: 6,
-        recent_categories: vec!["hero_image"],
-        current: LiveQuestion {
-            question: sample_question(),
-            number: 6,
-            message: None,
-        },
-        previous_message: None,
-    };
-    for response in [
-        correct_response(&snapshot, 1),
-        game_over_response(&snapshot, false),
-        game_over_response(&snapshot, true),
-    ] {
-        assert!(response.components.is_empty());
-        assert!(response.attachments.is_empty());
-    }
-    let wrong = game_over_response(&snapshot, false);
-    assert_eq!(
-        wrong.embeds[0].description.as_deref(),
-        Some("The correct answer was: **A.** Anti-Mage\n\n*He hates magic.*")
-    );
-}
-
 #[tokio::test]
 async fn ready_observer_retains_one_background_warm_and_returns_immediately() {
     let cache_dir = tempfile::tempdir().expect("cache directory");

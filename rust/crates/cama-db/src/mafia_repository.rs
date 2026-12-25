@@ -592,25 +592,6 @@ impl MafiaRepository {
         Ok(())
     }
 
-    /// Claim an active game for an administrator-forced terminal resolution.
-    ///
-    /// The claim only refuses games that are already RESOLVED; two concurrent
-    /// `/mafia admin stop` requests can both reopen an unresolved game. Double
-    /// settlement is prevented later by `finalize_day_resolution_inner`, whose
-    /// `phase='DAY'` claim inside the settlement transaction lets only one
-    /// caller pay out. The force-finalize resolver preserves the current cycle
-    /// number because the admin standing tally is not a normal day-14
-    /// transition.
-    pub fn try_reopen_for_finalize(&self, game_id: i64) -> Result<bool, MafiaRepositoryError> {
-        let connection = self.connection()?;
-        Ok(connection.execute(
-            "UPDATE mafia_games
-             SET phase='DAY', phase_started_at=?1
-             WHERE game_id=?2 AND phase!='RESOLVED'",
-            params![unix_now(), game_id],
-        )? == 1)
-    }
-
     /// Atomically apply the NIGHT deaths and claim NIGHT -> DAY. A losing
     /// resolver observes `applied=false` and must not write detective or
     /// announcement side effects for a phase it did not own.
@@ -1573,12 +1554,13 @@ impl MafiaRepository {
         discord_id: i64,
         guild_id: Option<i64>,
     ) -> Result<i64, MafiaRepositoryError> {
-        Ok(self.connection()?.query_row(
-            "SELECT COALESCE(jopacoin_balance,0) FROM players
-             WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, normalize_guild_id(guild_id)],
-            |row| row.get(0),
-        )?)
+        let connection = self.connection()?;
+        Ok(cama_db_core::balances::player_balance(
+            &connection,
+            discord_id,
+            normalize_guild_id(guild_id),
+        )?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?)
     }
 
     /// Charge the one-jopacoin wrong-channel penalty used by the Python gate.
@@ -1614,15 +1596,11 @@ impl MafiaRepository {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn nonprofit_fund(&self, guild_id: Option<i64>) -> Result<i64, MafiaRepositoryError> {
-        Ok(self
-            .connection()?
-            .query_row(
-                "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
-                [normalize_guild_id(guild_id)],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0))
+        let connection = self.connection()?;
+        Ok(cama_db_core::balances::nonprofit_total(
+            &connection,
+            normalize_guild_id(guild_id),
+        )?)
     }
 }
 
@@ -1765,14 +1743,7 @@ fn resolve_bounties(
         return Ok(BountyResolution::default());
     }
     let parked = rows.iter().map(|(_, amount)| amount).sum::<i64>();
-    let available = transaction
-        .query_row(
-            "SELECT total_collected FROM nonprofit_fund WHERE guild_id=?1",
-            [guild_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .unwrap_or(0);
+    let available = cama_db_core::balances::nonprofit_total(transaction, guild_id)?;
     let reward = alive_count.min(parked).min(available).max(0);
     if reward == 0 {
         return Ok(BountyResolution::default());

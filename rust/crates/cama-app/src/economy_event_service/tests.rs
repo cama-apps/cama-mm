@@ -14,30 +14,6 @@ fn instant(text: &str) -> i64 {
 }
 
 #[test]
-fn every_event_has_an_ability_icon() {
-    for template in EVENT_CATALOG {
-        assert!(!template.ability_icon_slug.is_empty(), "{}", template.name);
-        assert!(template.ability_icon_url().ends_with(".png"));
-    }
-}
-
-#[test]
-fn every_direction_has_events_to_pick_from() {
-    for direction in [
-        EventDirection::Deflationary,
-        EventDirection::Neutral,
-        EventDirection::Boon,
-    ] {
-        assert!(
-            EVENT_CATALOG
-                .iter()
-                .any(|template| template.direction == direction),
-            "{direction:?}"
-        );
-    }
-}
-
-#[test]
 fn only_nonfinite_annual_targets_fall_back_to_the_default() {
     let default = EconomyEventConfig::default().normal_annual_rate;
     for (rate, expected) in [

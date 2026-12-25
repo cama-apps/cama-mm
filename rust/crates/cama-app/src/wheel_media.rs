@@ -352,17 +352,7 @@ fn explosion_palette_sample_size(frame_size: (usize, usize), frame_count: usize)
     )
 }
 
-fn parse_hex_rgb(color: &str) -> Option<[u8; 3]> {
-    let value = color.strip_prefix('#').unwrap_or(color);
-    if value.len() != 6 || !value.is_ascii() {
-        return None;
-    }
-    Some([
-        u8::from_str_radix(&value[0..2], 16).ok()?,
-        u8::from_str_radix(&value[2..4], 16).ok()?,
-        u8::from_str_radix(&value[4..6], 16).ok()?,
-    ])
-}
+use crate::wheel::parse_hex_rgb;
 
 #[derive(Clone, Debug)]
 struct WheelLabelSprite {

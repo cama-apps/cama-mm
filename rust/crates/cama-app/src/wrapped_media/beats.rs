@@ -176,8 +176,7 @@ fn fitted(value: &str, style: Type) -> (f32, Vec<String>) {
 fn fits(value: &str, style: Type) -> bool {
     let (size, rows) = fitted(value, style);
     let words = style.apply(value);
-    size >= style.minimum
-        && rows.join(" ") == words.split_whitespace().collect::<Vec<_>>().join(" ")
+    size >= style.minimum && rows.join(" ") == cama_domain::formatting::collapse_whitespace(&words)
 }
 
 /// Whether a card's setup and punchline fit under every treatment.

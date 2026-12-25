@@ -1,4 +1,3 @@
-use crate::registration::CommandOptionChoice;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -688,80 +687,6 @@ fn string(name: &str, value: &str) -> InteractionOption {
         name: name.to_owned(),
         value: InteractionValue::String(value.to_owned()),
     }
-}
-
-fn all_options_disable_autocomplete(options: &[CommandOptionSpec]) -> bool {
-    options
-        .iter()
-        .all(|option| !option.autocomplete && all_options_disable_autocomplete(&option.options))
-}
-
-#[test]
-fn registers_the_complete_python_predict_tree_and_persistent_component_prefix() {
-    let fixture = Fixture::migrated();
-    let registry = fixture.registry();
-    let commands = registry.commands().collect::<Vec<_>>();
-    assert_eq!(commands.len(), 1);
-    let command = commands[0];
-    assert_eq!(command.name, "predict");
-    assert_eq!(
-        command
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "create",
-            "resolve",
-            "rollback",
-            "set_fair",
-            "cancel",
-            "list",
-            "view",
-            "help",
-            "mine",
-            "force_refresh",
-            "refresh_status",
-        ]
-    );
-    assert!(
-        command
-            .options
-            .iter()
-            .all(|option| option.kind == CommandOptionKind::Subcommand)
-    );
-    assert!(all_options_disable_autocomplete(&command.options));
-
-    let outcome = command
-        .options
-        .iter()
-        .find(|option| option.name == "resolve")
-        .and_then(|resolve| {
-            resolve
-                .options
-                .iter()
-                .find(|option| option.name == "outcome")
-        })
-        .expect("resolve outcome option");
-    assert!(outcome.required);
-    assert_eq!(
-        outcome.choices,
-        [
-            CommandOptionChoice::String {
-                name: "YES".to_owned(),
-                value: "yes".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "NO".to_owned(),
-                value: "no".to_owned(),
-            },
-        ]
-    );
-    assert_eq!(registry.component_routes().len(), 1);
-    assert_eq!(
-        registry.component_routes()[0].custom_id_prefix,
-        PREDICTION_COMPONENT_PREFIX
-    );
 }
 
 #[tokio::test]

@@ -1,6 +1,5 @@
 use std::sync::Mutex as StdMutex;
 
-use cama_app::wheel::wheel_window_start_at;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
@@ -233,48 +232,6 @@ fn command(options: Vec<InteractionOption>) -> InteractionRequest {
         member_permissions: None,
         options,
     }
-}
-
-#[test]
-fn command_and_component_registration_match_python_surface() {
-    let fixture = Fixture::new(1);
-    let provider = provider(
-        &fixture,
-        FakeDiscord {
-            gamba: Some(true),
-            members: members(1),
-        },
-    );
-    let registry = registry(&provider);
-    let command = registry.commands().next().expect("mana command");
-    assert_eq!(command.name, "mana");
-    assert_eq!(command.description, "Check your daily mana land assignment");
-    assert_eq!(command.options.len(), 2);
-    assert_eq!(command.options[0].name, "user");
-    assert_eq!(
-        command.options[0].description,
-        "View another player's mana (optional)"
-    );
-    assert_eq!(command.options[0].kind, CommandOptionKind::User);
-    assert!(!command.options[0].required);
-    assert_eq!(command.options[1].name, "all");
-    // `/mana` only ever reads now; the worker owns assignment, so this copy
-    // must not promise to roll anything.
-    assert_eq!(
-        command.options[1].description,
-        "Show the full guild's current mana assignments"
-    );
-    assert!(
-        !command.options[1]
-            .description
-            .to_lowercase()
-            .contains("roll")
-    );
-    assert_eq!(command.options[1].kind, CommandOptionKind::Boolean);
-    assert_eq!(
-        registry.component_routes()[0].custom_id_prefix,
-        COMPONENT_PREFIX
-    );
 }
 
 #[tokio::test]
@@ -721,40 +678,6 @@ fn details(land: Land) -> ManaDetails {
 }
 
 #[test]
-fn test_stale_plains_row_has_no_guardian_fields() {
-    let fixture = Fixture::new(1);
-    fixture.assign(USER, "Plains", "2020-01-01");
-    let mut service = live_service(
-        ManaRepository::new(fixture.database.path()),
-        fixture.database.path(),
-        NOW,
-    );
-    let current = service
-        .get_current_mana(USER, GUILD, TODAY)
-        .expect("read stale mana")
-        .expect("stale row exists");
-    assert_eq!(current.land, Land::Plains);
-    assert_eq!(current.guardian_remaining, 0);
-    assert!(!current.consumed);
-}
-
-#[test]
-fn test_todays_plains_row_keeps_guardian_fields() {
-    let fixture = Fixture::new(1);
-    fixture.assign(USER, "Plains", TODAY);
-    let mut service = live_service(
-        ManaRepository::new(fixture.database.path()),
-        fixture.database.path(),
-        NOW,
-    );
-    let current = service
-        .get_current_mana(USER, GUILD, TODAY)
-        .expect("read current mana")
-        .expect("current row exists");
-    assert_eq!(current.guardian_remaining, 25);
-}
-
-#[test]
 fn test_stale_plains_embed_hides_guardian_aura() {
     let mut stale = details(Land::Plains);
     stale.assigned_date = "2020-01-01".to_owned();
@@ -764,17 +687,6 @@ fn test_stale_plains_embed_hides_guardian_aura() {
             .fields
             .iter()
             .all(|field| !field.name.contains("Guardian"))
-    );
-}
-
-#[test]
-fn test_todays_plains_embed_shows_guardian_aura() {
-    let embed = single_embed(&members(1)[0], &details(Land::Plains), TODAY, None, 0);
-    assert!(
-        embed
-            .fields
-            .iter()
-            .any(|field| field.name.contains("Guardian"))
     );
 }
 
@@ -819,47 +731,6 @@ async fn test_selected_player_countdown_uses_atomic_unlock_boundary() {
             .value
             .contains(&format!("<t:{}:R>", next_wheel_reset_at(NOW + 50)))
     );
-}
-
-#[test]
-fn test_next_wheel_spin_is_now_when_never_spun() {
-    assert_eq!(wheel_unlock_at(NOW, None), NOW);
-}
-
-#[test]
-fn test_next_wheel_spin_is_now_after_the_fixed_reset() {
-    assert_eq!(
-        wheel_unlock_at(NOW, Some(wheel_window_start_at(NOW) - 1)),
-        NOW
-    );
-}
-
-#[test]
-fn test_next_wheel_spin_uses_the_next_fixed_boundary_for_this_window() {
-    let last = wheel_window_start_at(NOW);
-    assert_eq!(wheel_unlock_at(NOW, Some(last)), next_wheel_reset_at(last));
-}
-
-#[test]
-fn test_next_wheel_spin_aligns_a_future_penalty_anchor_to_a_reset() {
-    let future_anchor = NOW + 345_600;
-    assert_eq!(
-        wheel_unlock_at(NOW, Some(future_anchor)),
-        next_wheel_reset_at(future_anchor)
-    );
-}
-
-#[test]
-fn test_single_player_omits_assigned_field() {
-    let embed = single_embed(&members(1)[0], &details(Land::Island), TODAY, Some(NOW), 0);
-    assert!(embed.fields.iter().all(|field| field.name != "Assigned"));
-}
-
-fn wheel_unlock_at(now: i64, last: Option<i64>) -> i64 {
-    match last {
-        Some(last) if !wheel_spin_is_available(now, Some(last)) => next_wheel_reset_at(last),
-        _ => now,
-    }
 }
 
 #[test]

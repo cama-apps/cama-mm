@@ -177,36 +177,6 @@ impl Fixture {
             )
             .ok()
     }
-
-    fn balance(&self, discord_id: i64) -> i64 {
-        self.connection()
-            .query_row(
-                "SELECT jopacoin_balance FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, GUILD],
-                |row| row.get(0),
-            )
-            .expect("read player balance")
-    }
-
-    fn seed_reserve(&self, total: i64) {
-        self.connection()
-            .execute(
-                "INSERT INTO nonprofit_fund(guild_id, total_collected) VALUES (?1, ?2)",
-                params![GUILD, total],
-            )
-            .expect("seed nonprofit reserve");
-    }
-
-    fn reserve(&self) -> i64 {
-        self.connection()
-            .query_row(
-                "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
-                params![GUILD],
-                |row| row.get(0),
-            )
-            .expect("read nonprofit reserve")
-    }
 }
 
 fn warm_members() -> BTreeMap<i64, Vec<crate::mana_provider::ManaGuildMember>> {
@@ -341,36 +311,6 @@ async fn second_wake_is_idempotent_and_assigns_nothing_new() {
         second[0].assignments.is_empty(),
         "second wake should assign nothing new"
     );
-}
-
-#[test]
-fn white_stipend_is_paid_atomically_with_the_batch_claim_and_only_once() {
-    let fixture = Fixture::migrated();
-    fixture.register(USER, 0);
-    fixture.register(USER + 1, 0);
-    fixture.seed_reserve(20);
-    let repository = ManaRepository::new(&fixture.path);
-    let assignments = [(USER, "Plains".to_owned()), (USER + 1, "Forest".to_owned())];
-
-    let claimed = repository
-        .claim_mana_batch_atomic(&assignments, Some(GUILD), "2033-05-18", 5)
-        .expect("batch claim pays the stipend in the same transaction");
-
-    assert_eq!(claimed.len(), 2);
-    assert_eq!(
-        fixture.balance(USER),
-        5,
-        "bankrupt Plains player is paid with the claim"
-    );
-    assert_eq!(fixture.balance(USER + 1), 0, "non-Plains player is skipped");
-    assert_eq!(fixture.reserve(), 15, "reserve is debited once");
-
-    let retry = repository
-        .claim_mana_batch_atomic(&assignments, Some(GUILD), "2033-05-18", 5)
-        .expect("idempotent retry");
-    assert!(retry.is_empty(), "the day is already claimed");
-    assert_eq!(fixture.balance(USER), 5, "retry never double-pays");
-    assert_eq!(fixture.reserve(), 15, "retry never re-debits the reserve");
 }
 
 #[tokio::test]

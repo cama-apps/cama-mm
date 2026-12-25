@@ -643,7 +643,7 @@ impl<'a> Stage<'a> {
                 for column in 0..metrics.width {
                     let alpha = bitmap[row * metrics.width + column];
                     if alpha > 0 {
-                        self.canvas.set(
+                        self.canvas.set_pixel(
                             left + column as i32,
                             top + row as i32,
                             color.scaled_alpha(f32::from(alpha) / 255.0),

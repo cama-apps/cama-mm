@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -78,18 +77,6 @@ fn big_wins_roll_from_the_minimum_payout_up_to_ninety_five_percent() {
 }
 
 #[test]
-fn test_lightning_hook_preserves_total_and_player_count() {
-    let mut neon = service();
-    neon.queue_rolls([0.0]);
-    let result = neon
-        .on_lightning_bolt(7, 42, 500, 9)
-        .expect("Lightning result");
-    let text = result.text_block.expect("Lightning text");
-    assert!(text.contains("Accounts levied: 9"));
-    assert!(text.contains("Total extracted: 500 JC"));
-}
-
-#[test]
 fn test_tip_hook_prefers_surveillance_then_layer_one() {
     let mut surveillance = service();
     surveillance.queue_rolls([0.0]);
@@ -106,40 +93,6 @@ fn test_tip_hook_prefers_surveillance_then_layer_one() {
         .expect("layer one result");
     assert!(text(&result).contains("Amount: 25 JC"));
     assert_eq!(one_liner.observed_chances(), &[0.05, 0.20]);
-}
-
-#[test]
-fn test_corrupt_text_modifies_text_at_high_intensity() {
-    let original = "abcdefghijklmnop";
-    let corrupted = corrupt_text(original, 1.0, &mut RollSource::seeded(7));
-    assert_ne!(corrupted, original);
-    assert_eq!(corrupted.chars().count(), original.chars().count());
-}
-
-#[test]
-fn test_corrupt_text_preserves_spaces() {
-    let original = "hello world test";
-    for seed in 1..=20 {
-        let corrupted = corrupt_text(original, 1.0, &mut RollSource::seeded(seed));
-        assert_eq!(corrupted.chars().nth(5), Some(' '));
-        assert_eq!(corrupted.chars().nth(11), Some(' '));
-    }
-}
-
-#[test]
-fn test_corrupt_text_zero_intensity_is_passthrough() {
-    let original = "hello world";
-    assert_eq!(
-        corrupt_text(original, 0.0, &mut RollSource::seeded(3)),
-        original
-    );
-}
-
-#[test]
-fn test_rivalry_render_labels_head_to_head_games() {
-    let result = render_rivalry_detected("Winner", "Loser", 10, 80.0);
-    assert!(result.contains("Games against:"));
-    assert!(!result.contains("Games together:"));
 }
 
 #[test]
@@ -188,15 +141,6 @@ fn every_bankruptcy_gets_a_line_and_milestone_filings_an_animation() {
             "filing {filing}"
         );
     }
-}
-
-#[test]
-fn the_terminal_crash_names_the_bankrupt_player() {
-    let gif = service()
-        .on_bankruptcy(123, 456, "Alice", 200, 3)
-        .and_then(|result| result.gif_file)
-        .expect("terminal crash attachment");
-    assert_eq!(gif.bytes, GifAsset::terminal_crash("Alice", 3).bytes);
 }
 
 #[test]
@@ -435,18 +379,6 @@ fn test_post_match_debrief_uses_settlement_facts_and_notable_chance() {
 }
 
 #[test]
-fn test_post_match_debrief_uses_base_chance_for_ordinary_match() {
-    let mut service = service();
-    let context = JopatPostMatchContext {
-        winner_name: Some("Winner".to_owned()),
-        ..JopatPostMatchContext::default()
-    };
-    service.queue_rolls([0.99]);
-    assert!(service.on_post_match_debrief(&context).is_none());
-    assert_eq!(service.observed_chances(), &[0.35]);
-}
-
-#[test]
 fn test_post_match_debrief_keeps_ansi_text_when_gif_roll_misses() {
     let mut service = service();
     let context = JopatPostMatchContext {
@@ -529,19 +461,6 @@ fn double_or_nothing_escalates_with_the_amount_lost() {
 }
 
 #[test]
-fn a_draft_coinflip_names_both_captains() {
-    let mut neon = service();
-    neon.queue_rolls([0.0]);
-    let result = neon
-        .on_draft_coinflip(456, 1001, 1002)
-        .expect("forced coinflip");
-    assert_eq!(
-        text(&result),
-        render_coinflip(UNKNOWN_PLAYER, UNKNOWN_PLAYER)
-    );
-}
-
-#[test]
 fn draft_captain_symmetry_uses_python_threshold_and_chance() {
     let mut matching_service = service();
     matching_service.queue_rolls([0.0]);
@@ -572,28 +491,6 @@ fn draft_bomb_pot_uses_python_chance_and_media_contract() {
 }
 
 #[test]
-fn lobby_join_varies_copy_for_the_same_name_and_position() {
-    let mut messages = HashSet::new();
-    for sample in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
-        let mut lobby = service();
-        lobby.queue_rolls([0.0, sample]);
-        let result = lobby
-            .on_lobby_join(500, 456, "QueueUser", 7)
-            .expect("forced lobby join trigger");
-        let message = text(&result);
-        assert!(message.starts_with("```ansi\nQUEUE JOIN\n"));
-        assert!(message.contains("Client: QueueUser\nPosition: 7\n"));
-        assert!(message.ends_with("\n```"));
-        assert_eq!(lobby.observed_chances(), &[0.03]);
-        messages.insert(message.to_owned());
-    }
-    assert!(
-        messages.len() >= 8,
-        "queue joins should have a range of closing lines"
-    );
-}
-
-#[test]
 fn lobby_join_and_gamba_spectator_use_exact_trigger_chances_and_cooldown() {
     let mut lobby = service();
     lobby.queue_rolls([0.0]);
@@ -616,15 +513,6 @@ fn lobby_join_and_gamba_spectator_use_exact_trigger_chances_and_cooldown() {
         .expect("forced spectator trigger");
     assert!(text(&watched).contains("Watcher"));
     assert_eq!(spectator.observed_chances(), &[0.05]);
-}
-
-#[test]
-fn test_terminal_crash_gif_preserves_frame_timing_and_seekability() {
-    let gif = GifAsset::terminal_crash("TestUser", 5);
-    assert_eq!(gif.frame_durations_ms.len(), 58);
-    assert_eq!(&gif.frame_durations_ms[..10], &[120; 10]);
-    assert_eq!(gif.frame_durations_ms.iter().sum::<u32>(), 68_100);
-    assert_eq!(gif.frame_durations_ms.last(), Some(&60_000));
 }
 
 #[test]

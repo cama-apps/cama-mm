@@ -58,8 +58,8 @@ use crate::registration::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute,
     InteractionAcknowledgementPolicy, InteractionActionRow, InteractionButton, InteractionHandler,
     InteractionHandlerError, InteractionModal, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionTextInput, InteractionValue,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    InteractionResponder, InteractionResponse, InteractionTextInput, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 use crate::runtime_ports::{ConfirmedLobbyJoin, LobbyGambaSpectator, LobbyJoinObserver};
 
@@ -399,7 +399,7 @@ fn required_option(
     description: &'static str,
     kind: CommandOptionKind,
 ) -> CommandOptionSpec {
-    CommandOptionSpec::new(name, description, kind).required(true)
+    CommandOptionSpec::required_new(name, description, kind)
 }
 
 struct PlayerRegistrationHandler {
@@ -576,14 +576,14 @@ impl PlayerRegistrationHandler {
             "{} now has 10 players!",
             event.lobby_kind.display_name()
         ))
-        .color(0x2e_cc_71)
+        .color(crate::embed_colors::DISCORD_GREEN)
         .field("Next Step", "Run `/readycheck` before `/shuffle`.", false);
         if let (Some(channel), Some(message)) = (event.lobby_channel_id, event.lobby_message_id) {
             embed = embed.field(
                 "",
                 format!(
-                    "[Jump to Lobby](https://discord.com/channels/{}/{channel}/{message})",
-                    event.guild_id
+                    "[Jump to Lobby]({})",
+                    crate::ids::message_jump_url(event.guild_id, channel, message),
                 ),
                 false,
             );
@@ -773,13 +773,13 @@ impl PlayerRegistrationHandler {
             "{} has **{total}** players — just **+{needed}** more needed!",
             event.lobby_kind.display_name()
         ))
-        .color(0xe6_7e_22);
+        .color(crate::embed_colors::DISCORD_ORANGE);
         if let (Some(channel), Some(message)) = (event.lobby_channel_id, event.lobby_message_id) {
             embed = embed.field(
                 "",
                 format!(
-                    "[Jump to Lobby](https://discord.com/channels/{}/{channel}/{message})",
-                    event.guild_id
+                    "[Jump to Lobby]({})",
+                    crate::ids::message_jump_url(event.guild_id, channel, message),
                 ),
                 false,
             );
@@ -2285,7 +2285,7 @@ impl PlayerRegistrationHandler {
                 let message =
                     "❌ Your DM check passed, but I couldn't save the alert. Try again later."
                         .to_owned();
-                let _ = self
+                if let Err(edit_error) = self
                     .discord
                     .edit_direct_message(
                         &receipt,
@@ -2293,7 +2293,10 @@ impl PlayerRegistrationHandler {
                             InteractionResponse::message(&message).without_mentions(),
                         ),
                     )
-                    .await;
+                    .await
+                {
+                    warn!(error = %edit_error, "failed to edit DM after lobby alert save error");
+                }
                 return followup_ephemeral(&responder, message).await;
             }
         };
@@ -2376,31 +2379,12 @@ impl PlayerRegistrationHandler {
 }
 
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {
-    let Some(option) = options.iter().find(|option| {
-        matches!(
-            option.value,
-            InteractionValue::Subcommand(_) | InteractionValue::SubcommandGroup(_)
-        )
-    }) else {
-        return Err("player command is missing a subcommand".to_owned());
-    };
-    match &option.value {
-        InteractionValue::Subcommand(children) => Ok((option.name.clone(), children)),
-        InteractionValue::SubcommandGroup(children) => {
-            let (leaf, options) = leaf_command(children)?;
-            Ok((format!("{} {leaf}", option.name), options))
-        }
-        _ => unreachable!("filtered to a nested command"),
-    }
+    crate::option_ext::subcommand_path(options)
+        .ok_or_else(|| "player command is missing a subcommand".to_owned())
 }
 
 async fn defer_ephemeral(responder: &Arc<dyn InteractionResponder>) -> bool {
-    if let Err(error) = responder.defer(true).await {
-        warn!(%error, "unable to defer registration interaction");
-        false
-    } else {
-        true
-    }
+    crate::replies::try_defer(responder, true, "registration").await
 }
 
 fn parse_mmr_custom_id(custom_id: &str) -> Result<(&str, u64, u64), String> {

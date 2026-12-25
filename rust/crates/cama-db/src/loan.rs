@@ -325,57 +325,6 @@ impl LoanRepository {
         })
     }
 
-    /// Debit a player into the reserve once for a stable ledger identity.
-    ///
-    /// The reserve-side ledger row carries `context`'s source, related type,
-    /// and related id; a retry that finds it returns the recorded transfer
-    /// instead of debiting the player again.
-    pub fn transfer_balance_to_nonprofit_once_atomic(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        amount: i64,
-        context: &LedgerContext<'_>,
-    ) -> Result<NonprofitCreditReceipt, LoanRepositoryError> {
-        if amount <= 0 {
-            return Err(LoanRepositoryError::InvalidFundAmount);
-        }
-        let (Some(related_type), Some(related_id)) =
-            (context.related_type, context.related_id.as_deref())
-        else {
-            return Err(LoanRepositoryError::MissingIdempotencyContext);
-        };
-        let guild_id = normalize_guild_id(guild_id);
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((recorded_amount, recorded_total)) = transaction
-            .query_row(
-                "SELECT delta,balance_after FROM economy_ledger_entries
-                 WHERE guild_id=?1 AND account_type='nonprofit'
-                   AND source=?2 AND related_type=?3 AND related_id=?4
-                 ORDER BY ledger_id ASC LIMIT 1",
-                params![guild_id, context.source, related_type, related_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
-        {
-            transaction.commit()?;
-            return Ok(NonprofitCreditReceipt {
-                amount: recorded_amount,
-                total: recorded_total,
-                applied: false,
-            });
-        }
-        let total =
-            transfer_balance_to_nonprofit_in(&transaction, discord_id, guild_id, amount, context)?;
-        transaction.commit()?;
-        Ok(NonprofitCreditReceipt {
-            amount,
-            total,
-            applied: true,
-        })
-    }
-
     /// Charge the one-JC wrong-channel penance shared by every gamba-channel
     /// command: the debit moves into the reserve with one attributed ledger
     /// row and lowers the player's historical low-water mark. A missing player

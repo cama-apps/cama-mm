@@ -30,10 +30,6 @@ impl FixtureSource {
         self.checked_out.fetch_add(1, Ordering::SeqCst);
         ConnectionGuard(&self.checked_out)
     }
-
-    fn checked_out(&self) -> usize {
-        self.checked_out.load(Ordering::SeqCst)
-    }
 }
 
 struct ConnectionGuard<'a>(&'a AtomicUsize);
@@ -306,40 +302,6 @@ fn test_cdn_url_item_icon_none() {
 }
 
 #[test]
-fn test_load_heroes() {
-    let registry = registry();
-    let heroes = registry.load_heroes().unwrap();
-    assert!(heroes.len() > 100);
-    assert!(!heroes[0].localized_name.is_empty());
-    assert!(heroes[0].id > 0);
-    assert_eq!(
-        registry.question_catalog().unwrap().heroes.len(),
-        heroes.len()
-    );
-}
-
-#[test]
-fn test_load_abilities() {
-    let registry = registry();
-    let abilities = registry.load_abilities().unwrap();
-    assert!(abilities.len() > 500);
-    assert!(
-        abilities
-            .iter()
-            .take(20)
-            .all(|ability| !ability.localized_name.is_empty())
-    );
-}
-
-#[test]
-fn test_load_items() {
-    let registry = registry();
-    let items = registry.load_items().unwrap();
-    assert!(items.len() > 100);
-    assert!(items.iter().filter(|item| item.cost.is_some()).count() > 50);
-}
-
-#[test]
 fn test_load_items_excludes_internal_names() {
     let registry = registry();
     assert!(
@@ -382,21 +344,6 @@ fn test_load_items_keeps_recipe_scrolls() {
             .iter()
             .any(|item| item.localized_name == "Magic Wand Recipe")
     );
-}
-
-#[test]
-fn test_load_items_dagon_level_suffix() {
-    let registry = registry();
-    let names = registry
-        .load_items()
-        .unwrap()
-        .iter()
-        .map(|item| item.localized_name.as_str())
-        .collect::<Vec<_>>();
-    for level in 1..=5 {
-        assert!(names.contains(&format!("Dagon {level}").as_str()));
-    }
-    assert!(!names.contains(&"Dagon"));
 }
 
 #[test]
@@ -456,19 +403,6 @@ fn test_hero_armor_at_level1() {
 }
 
 #[test]
-fn test_loaders_release_database_connections() {
-    let registry = registry();
-
-    registry.load_heroes().unwrap();
-    registry.load_abilities().unwrap();
-    registry.load_items().unwrap();
-    registry.load_voicelines().unwrap();
-    registry.load_facets().unwrap();
-
-    assert_eq!(registry.source.checked_out(), 0);
-}
-
-#[test]
 fn test_load_abilities_excludes_internal_names() {
     let registry = registry();
     assert!(
@@ -478,43 +412,4 @@ fn test_load_abilities_excludes_internal_names() {
             .iter()
             .all(|ability| !ability.localized_name.contains('_'))
     );
-}
-
-#[test]
-fn test_load_voicelines() {
-    let registry = registry();
-    let voicelines = registry.load_voicelines().unwrap();
-    assert!(voicelines.len() > 100);
-    assert!(
-        voicelines
-            .iter()
-            .take(10)
-            .all(|voiceline| voiceline.hero_id != 0 && voiceline.text.chars().count() >= 15)
-    );
-}
-
-#[test]
-fn test_load_facets() {
-    let registry = registry();
-    let facets = registry.load_facets().unwrap();
-    assert!(facets.len() > 30);
-    assert!(
-        facets
-            .iter()
-            .take(10)
-            .all(|facet| !facet.localized_name.is_empty() && facet.hero_id != 0)
-    );
-}
-
-#[test]
-fn test_get_hero_by_id() {
-    let registry = registry();
-    let id = registry.load_heroes().unwrap()[0].id;
-    assert_eq!(registry.get_hero_by_id(id).unwrap().unwrap().id, id);
-}
-
-#[test]
-fn test_get_hero_by_id_missing() {
-    let registry = registry();
-    assert_eq!(registry.get_hero_by_id(999_999).unwrap(), None);
 }

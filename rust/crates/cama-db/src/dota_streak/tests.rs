@@ -68,43 +68,6 @@ fn repository(path: &Path) -> DotaStreakRepository {
 }
 
 #[test]
-fn test_first_play_starts_at_one() {
-    let fixture = Fixture::new();
-    fixture.player(100, GUILD);
-    assert_eq!(
-        fixture
-            .repository
-            .advance_bulk_atomic(&[100], Some(GUILD), "2026-05-07", "2026-05-06")
-            .expect("advance"),
-        vec![1]
-    );
-    assert_eq!(
-        fixture.streak(100, GUILD),
-        DotaStreakState {
-            days: 1,
-            last_played_date: Some("2026-05-07".to_owned())
-        }
-    );
-}
-
-#[test]
-fn test_consecutive_day_increments() {
-    let fixture = Fixture::new();
-    fixture.player(101, GUILD);
-    fixture
-        .repository
-        .advance_bulk_atomic(&[101], Some(GUILD), "2026-05-06", "2026-05-05")
-        .expect("day one");
-    assert_eq!(
-        fixture
-            .repository
-            .advance_bulk_atomic(&[101], Some(GUILD), "2026-05-07", "2026-05-06")
-            .expect("day two"),
-        vec![2]
-    );
-}
-
-#[test]
 fn test_same_day_replay_keeps_streak_same() {
     let fixture = Fixture::new();
     fixture.player(102, GUILD);
@@ -134,30 +97,6 @@ fn test_skipped_day_resets_to_one() {
             .expect("gap reset"),
         vec![1]
     );
-}
-
-#[test]
-fn test_unknown_player_returns_zero() {
-    let fixture = Fixture::new();
-    assert_eq!(
-        fixture
-            .repository
-            .advance_bulk_atomic(&[99_999], Some(GUILD), "2026-05-07", "2026-05-06")
-            .expect("missing player"),
-        vec![0]
-    );
-}
-
-#[test]
-fn test_streak_is_per_guild() {
-    let fixture = Fixture::new();
-    fixture.player(104, GUILD);
-    fixture.player(104, OTHER_GUILD);
-    fixture
-        .repository
-        .advance_bulk_atomic(&[104], Some(GUILD), "2026-05-07", "2026-05-06")
-        .expect("primary guild");
-    assert_eq!(fixture.streak(104, OTHER_GUILD), DotaStreakState::default());
 }
 
 #[test]

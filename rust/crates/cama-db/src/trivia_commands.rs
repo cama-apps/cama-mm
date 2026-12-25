@@ -211,12 +211,8 @@ impl TriviaCommandsRepository {
                     balances::credit_nonprofit(&transaction, guild_id, tithe)
                 })?;
         }
-        let balance = transaction.query_row(
-            "SELECT COALESCE(jopacoin_balance,0)
-             FROM players WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |row| row.get(0),
-        )?;
+        let balance = balances::player_balance(&transaction, discord_id, guild_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         transaction.commit()?;
         Ok(TriviaRewardSettlement {
             withheld: deductions.total(),

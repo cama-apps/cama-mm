@@ -593,8 +593,7 @@ impl BossPreparationActivationPort for SqliteBossPreparationActivation {
                 .boss_progress_json
                 .as_deref()
                 .filter(|raw| !raw.trim().is_empty())
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|value| value.as_object().cloned())
+                .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
                 .unwrap_or_default();
             let boundary_key = boundary.to_string();
             if progress
@@ -844,8 +843,7 @@ impl BossCombatPreparationPort for SqliteBossCombatPreparation {
         let active_cheers = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.cheer_data_json.as_deref())
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|value| value.as_array().cloned())
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
             .unwrap_or_default()
             .into_iter()
             .filter(|cheer| {
@@ -1062,8 +1060,7 @@ fn parse_boss_progress(raw: Option<&str>) -> Result<BossProgress, String> {
 fn merge_boss_progress(raw: Option<&str>, progress: &BossProgress) -> Result<String, String> {
     let mut root = raw
         .filter(|raw| !raw.trim().is_empty())
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
         .unwrap_or_default();
     for (boundary, value) in progress {
         match value {
@@ -1076,7 +1073,10 @@ fn merge_boss_progress(raw: Option<&str>, progress: &BossProgress) -> Result<Str
             BossProgressValue::Entry(entry) => {
                 let mut object = root
                     .remove(boundary)
-                    .and_then(|value| value.as_object().cloned())
+                    .and_then(|value| match value {
+                        Value::Object(map) => Some(map),
+                        _ => None,
+                    })
                     .unwrap_or_default();
                 object.insert(
                     "status".to_owned(),
@@ -1168,8 +1168,7 @@ fn set_optional_i64(object: &mut Map<String, Value>, key: &str, value: Option<i6
 
 fn parse_stinger_curse(raw: Option<&str>) -> StingerCurseState {
     let object = raw
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
         .unwrap_or_default();
     let mut state = StingerCurseState::default();
     for (key, kind) in [
@@ -1199,8 +1198,7 @@ fn parse_stinger_curse(raw: Option<&str>) -> StingerCurseState {
 
 fn merge_stinger_curse(raw: Option<&str>, state: &StingerCurseState) -> Option<String> {
     let mut object = raw
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
         .unwrap_or_default();
     for (key, kind) in [
         (
@@ -1280,26 +1278,25 @@ fn apply_route_offer(
     Ok(())
 }
 
-fn stat_boss_awards(snapshot: &DigBossRuntimeSnapshot) -> Result<BTreeSet<i32>, String> {
-    let Some(raw) = snapshot
-        .stat_boss_awards_json
-        .as_deref()
-        .filter(|raw| !raw.trim().is_empty())
-    else {
+pub(crate) fn parse_stat_boss_awards(
+    raw: Option<&str>,
+    prestige_level: i64,
+) -> Result<BTreeSet<i64>, serde_json::Error> {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
         return Ok(BTreeSet::new());
     };
-    let decoded: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    let decoded: Value = serde_json::from_str(raw)?;
     let values = if let Some(object) = decoded.as_object() {
         if object
             .get("prestige_level")
             .and_then(Value::as_i64)
             .unwrap_or_default()
-            != snapshot.prestige_level
+            != prestige_level
         {
             return Ok(BTreeSet::new());
         }
         object.get("awards").and_then(Value::as_array)
-    } else if snapshot.prestige_level == 0 {
+    } else if prestige_level == 0 {
         decoded.as_array()
     } else {
         None
@@ -1308,8 +1305,21 @@ fn stat_boss_awards(snapshot: &DigBossRuntimeSnapshot) -> Result<BTreeSet<i32>, 
         .into_iter()
         .flatten()
         .filter_map(Value::as_i64)
-        .filter_map(|value| i32::try_from(value).ok())
         .collect())
+}
+
+fn stat_boss_awards(snapshot: &DigBossRuntimeSnapshot) -> Result<BTreeSet<i32>, String> {
+    parse_stat_boss_awards(
+        snapshot.stat_boss_awards_json.as_deref(),
+        snapshot.prestige_level,
+    )
+    .map(|awards| {
+        awards
+            .into_iter()
+            .filter_map(|value| i32::try_from(value).ok())
+            .collect()
+    })
+    .map_err(|error| error.to_string())
 }
 
 fn boss_audit_detail(audit: &BossAuditRecord, commit: &RepositoryCommit) -> String {
@@ -1419,9 +1429,8 @@ fn paused_duel_row(
 fn paused_duel_from_row(row: &DigBossPausedDuelRow) -> Result<PausedBossDuel, String> {
     let mechanic = mechanic_by_id(&row.mechanic_id)
         .ok_or_else(|| format!("paused duel has unknown mechanic {}", row.mechanic_id))?;
-    let status: Value =
-        serde_json::from_str(&row.status_effects_json).unwrap_or_else(|_| json!({}));
-    let status = status.as_object().cloned().unwrap_or_default();
+    let status: Map<String, Value> =
+        serde_json::from_str(&row.status_effects_json).unwrap_or_default();
     let effects = CombatEffects {
         skip_next_round_for: parse_combatant(status.get("skip_next_round_for")),
         burn_rounds_remaining: json_u8(status.get("burn_rounds_remaining")),
@@ -1581,9 +1590,8 @@ fn round_record_json(record: &RoundRecord) -> Value {
 }
 
 fn parse_round_log(raw: &str) -> Vec<RoundRecord> {
-    serde_json::from_str::<Value>(raw)
+    serde_json::from_str::<Vec<Value>>(raw)
         .ok()
-        .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|value| {
@@ -1828,20 +1836,11 @@ fn gear_snapshot_from_paused_row(row: &DigBossPausedDuelRow) -> DigBossGearSnaps
 }
 
 fn risk_name(risk: RiskTier) -> &'static str {
-    match risk {
-        RiskTier::Cautious => "cautious",
-        RiskTier::Bold => "bold",
-        RiskTier::Reckless => "reckless",
-    }
+    risk.as_str()
 }
 
 fn parse_risk(value: &str) -> Result<RiskTier, String> {
-    match value {
-        "cautious" => Ok(RiskTier::Cautious),
-        "bold" => Ok(RiskTier::Bold),
-        "reckless" => Ok(RiskTier::Reckless),
-        _ => Err(format!("paused duel has invalid risk tier {value}")),
-    }
+    RiskTier::parse(value).ok_or_else(|| format!("paused duel has invalid risk tier {value}"))
 }
 
 fn json_u8(value: Option<&Value>) -> u8 {
@@ -3519,22 +3518,9 @@ impl DigBossRuntimeService {
             },
             pinnacle_base_combat(risk_tier),
         );
-        let mut combat = preparation.base_combat;
-        let scaled = scale_boss_stats_for_archetype(
-            BossCombatStats {
-                player_hp: combat.player_hp,
-                boss_hp: combat.boss_hp,
-                player_hit: combat.player_hit,
-                player_damage: combat.player_damage,
-                boss_hit: combat.boss_hit,
-                boss_damage: combat.boss_damage,
-            },
-            phase_definition.archetype,
-            PINNACLE_DEPTH,
-            narrow_i32(snapshot.prestige_level, "prestige level")
-                .map_err(DigBossRuntimeError::Infrastructure)?,
-            false,
-        );
+        let mut combat = preparation.base_combat.clone();
+        let prestige_level = narrow_i32(snapshot.prestige_level, "prestige level")
+            .map_err(DigBossRuntimeError::Infrastructure)?;
         let mut progress = boss_progress_object(snapshot.boss_progress_json.as_deref());
         let boundary_key = PINNACLE_DEPTH.to_string();
         let pending_event_id = progress
@@ -3544,31 +3530,24 @@ impl DigBossRuntimeService {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let phase_event = pending_event_id.as_deref().and_then(transition_event);
-        let fresh_boss_hp = ((f64::from(
-            scaled
-                .boss_hp
-                .saturating_add(phase_event.map_or(0, |event| event.boss_hp_delta))
-                .max(1),
-        ) * preparation.boss_hp_multiplier) as i32)
-            .max(1);
         let phase_key = pinnacle_phase_key(phase);
-        let (boss_hp, boss_hp_max) =
-            resolve_pinnacle_hp(&progress, &phase_key, fresh_boss_hp, request.now);
-        let phase_penalty = match phase {
-            2 => 0.10,
-            3 => 0.15,
-            _ => 0.0,
-        };
-        let prestige_penalty = pinnacle_prestige_hit_penalty(
-            narrow_i32(snapshot.prestige_level, "prestige level")
-                .map_err(DigBossRuntimeError::Infrastructure)?,
+        let ScaledPinnacleCombat {
+            scaled,
+            boss_hp,
+            boss_hp_max,
+            raw_player_hit,
+            raw_survival_player_hit,
+        } = scale_pinnacle_combat(
+            &combat,
+            &preparation,
+            phase,
+            phase_definition.archetype,
+            prestige_level,
+            phase_event,
+            &progress,
+            &phase_key,
+            request.now,
         );
-        let raw_player_hit = combat.player_hit + preparation.player_hit_offset
-            - PINNACLE_TIER_HIT_PENALTY
-            - prestige_penalty
-            - phase_penalty
-            + phase_event.map_or(0.0, |event| event.player_hit_offset);
-        let raw_survival_player_hit = raw_player_hit + preparation.survival_hit_bonus;
         let mut player_hit = if wager == 0 {
             raw_player_hit * FREE_FIGHT_ACCURACY_MULTIPLIER
         } else {
@@ -3695,23 +3674,7 @@ impl DigBossRuntimeService {
             [entropy.choose_index(phase_definition.mechanic_pool.len())];
         let mechanic = mechanic_by_id(mechanic_id)
             .ok_or_else(|| BossServiceError::UnknownMechanic(mechanic_id.to_owned()))?;
-        let win_chance = pinnacle_duel_win_probability(
-            DuelOddsInput {
-                player_hp: combat.player_hp,
-                boss_hp: combat.boss_hp,
-                player_hit: combat.player_hit,
-                player_damage: combat.player_damage,
-                boss_hit: combat.boss_hit,
-                boss_damage: combat.boss_damage,
-                critical_chance: combat.critical_chance,
-                critical_bonus: combat.critical_bonus,
-            },
-            combat
-                .effects
-                .pet_assist
-                .as_ref()
-                .map_or(0, |assist| assist.bonus_percent),
-        );
+        let win_chance = combat.win_probability();
         let gear = repository
             .gear_snapshot(database_key(request.player_key()))
             .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?;
@@ -4439,45 +4402,27 @@ impl DigBossRuntimeService {
         let make_risk = |risk_tier: RiskTier,
                          preparation: BossCombatPreparation|
          -> Result<DigPinnacleScoutRisk, DigBossRuntimeError> {
-            let mut combat = preparation.base_combat;
-            let scaled = scale_boss_stats_for_archetype(
-                BossCombatStats {
-                    player_hp: combat.player_hp,
-                    boss_hp: combat.boss_hp,
-                    player_hit: combat.player_hit,
-                    player_damage: combat.player_damage,
-                    boss_hit: combat.boss_hit,
-                    boss_damage: combat.boss_damage,
-                },
+            let mut combat = preparation.base_combat.clone();
+            let prestige_level = narrow_i32(snapshot.prestige_level, "prestige level")
+                .map_err(DigBossRuntimeError::Infrastructure)?;
+            let phase_key = pinnacle_phase_key(phase);
+            let ScaledPinnacleCombat {
+                scaled,
+                boss_hp,
+                raw_player_hit: raw_hit,
+                raw_survival_player_hit: raw_survival_hit,
+                ..
+            } = scale_pinnacle_combat(
+                &combat,
+                &preparation,
+                phase,
                 phase_definition.archetype,
-                PINNACLE_DEPTH,
-                narrow_i32(snapshot.prestige_level, "prestige level")
-                    .map_err(DigBossRuntimeError::Infrastructure)?,
-                false,
+                prestige_level,
+                pending_event,
+                &progress,
+                &phase_key,
+                request.now,
             );
-            let fresh_hp = ((f64::from(
-                scaled
-                    .boss_hp
-                    .saturating_add(pending_event.map_or(0, |event| event.boss_hp_delta))
-                    .max(1),
-            ) * preparation.boss_hp_multiplier) as i32)
-                .max(1);
-            let (boss_hp, _) =
-                resolve_pinnacle_hp(&progress, &pinnacle_phase_key(phase), fresh_hp, request.now);
-            let phase_penalty = match phase {
-                2 => 0.10,
-                3 => 0.15,
-                _ => 0.0,
-            };
-            let raw_hit = combat.player_hit + preparation.player_hit_offset
-                - PINNACLE_TIER_HIT_PENALTY
-                - pinnacle_prestige_hit_penalty(
-                    narrow_i32(snapshot.prestige_level, "prestige level")
-                        .map_err(DigBossRuntimeError::Infrastructure)?,
-                )
-                - phase_penalty
-                + pending_event.map_or(0.0, |event| event.player_hit_offset);
-            let raw_survival_hit = raw_hit + preparation.survival_hit_bonus;
             let paid_base_hit = raw_hit.clamp(WAGERED_PLAYER_HIT_FLOOR, PLAYER_HIT_CEILING);
             let paid_full_hit =
                 raw_survival_hit.clamp(WAGERED_PLAYER_HIT_FLOOR, PLAYER_HIT_CEILING);
@@ -4523,7 +4468,7 @@ impl DigBossRuntimeService {
                 critical_bonus: combat.critical_bonus,
             };
             let paid_hit = calibrate_player_hit_for_survival(paid_input, paid_full_hit, pet_bonus);
-            let paid = pinnacle_duel_win_probability(
+            let paid = duel_win_probability_with_damage_bonus(
                 DuelOddsInput {
                     player_hit: paid_hit,
                     ..paid_input
@@ -4535,7 +4480,7 @@ impl DigBossRuntimeService {
                 ..paid_input
             };
             let free_hit = calibrate_player_hit_for_survival(free_input, free_full_hit, pet_bonus);
-            let free = pinnacle_duel_win_probability(
+            let free = duel_win_probability_with_damage_bonus(
                 DuelOddsInput {
                     player_hit: free_hit,
                     ..free_input
@@ -4997,26 +4942,7 @@ fn encounter_dialogue<E: EntropyPort>(
             lines[entropy.choose_index(lines.len()).min(lines.len() - 1)].to_owned()
         }
     };
-    let template = if is_pinnacle {
-        let slots = dialogue_slots(boss_id).unwrap_or(DialogueSlots {
-            first_meet: &["A fearsome guardian blocks your path!"],
-            after_defeat: &["The boss remembers your last clash."],
-            after_retreat: &["The climb back did not end the fight."],
-            after_close_win: &["The margin was narrow. The path remains."],
-            after_scout: &["You measured the danger. It measured you."],
-        });
-        let lines = match progress_entry {
-            Some(entry) if entry.first_meet_seen => match entry.last_outcome.as_deref() {
-                Some("defeated") => slots.after_defeat,
-                Some("retreat") => slots.after_retreat,
-                Some("close_win") => slots.after_close_win,
-                Some("scout") => slots.after_scout,
-                _ => slots.first_meet,
-            },
-            _ => slots.first_meet,
-        };
-        choose(lines, entropy)
-    } else if phase > 1 {
+    let template = if !is_pinnacle && phase > 1 {
         regular_phase(boss_id, phase).map_or_else(
             || "The chamber changes shape.".to_owned(),
             |definition| choose(&definition.dialogue, entropy),
@@ -5054,8 +4980,7 @@ fn encounter_dialogue<E: EntropyPort>(
 }
 
 fn parse_active_cheers(raw: Option<&str>, now: i64) -> Vec<Value> {
-    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_array().cloned())
+    raw.and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|cheer| {
@@ -5087,9 +5012,71 @@ fn pinnacle_base_combat(risk_tier: RiskTier) -> CombatState {
     }
 }
 
+struct ScaledPinnacleCombat {
+    scaled: BossCombatStats,
+    boss_hp: i32,
+    boss_hp_max: i32,
+    raw_player_hit: f64,
+    raw_survival_player_hit: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scale_pinnacle_combat(
+    combat: &CombatState,
+    preparation: &BossCombatPreparation,
+    phase: u8,
+    archetype: &str,
+    prestige_level: i32,
+    phase_event: Option<crate::boss_duel::PhaseTransitionEvent>,
+    progress: &Map<String, Value>,
+    phase_key: &str,
+    now: i64,
+) -> ScaledPinnacleCombat {
+    let scaled = scale_boss_stats_for_archetype(
+        BossCombatStats {
+            player_hp: combat.player_hp,
+            boss_hp: combat.boss_hp,
+            player_hit: combat.player_hit,
+            player_damage: combat.player_damage,
+            boss_hit: combat.boss_hit,
+            boss_damage: combat.boss_damage,
+        },
+        archetype,
+        PINNACLE_DEPTH,
+        prestige_level,
+        false,
+    );
+    let fresh_boss_hp = ((f64::from(
+        scaled
+            .boss_hp
+            .saturating_add(phase_event.map_or(0, |event| event.boss_hp_delta))
+            .max(1),
+    ) * preparation.boss_hp_multiplier) as i32)
+        .max(1);
+    let (boss_hp, boss_hp_max) = resolve_pinnacle_hp(progress, phase_key, fresh_boss_hp, now);
+    let phase_penalty = match phase {
+        2 => 0.10,
+        3 => 0.15,
+        _ => 0.0,
+    };
+    let prestige_penalty = pinnacle_prestige_hit_penalty(prestige_level);
+    let raw_player_hit = combat.player_hit + preparation.player_hit_offset
+        - PINNACLE_TIER_HIT_PENALTY
+        - prestige_penalty
+        - phase_penalty
+        + phase_event.map_or(0.0, |event| event.player_hit_offset);
+    let raw_survival_player_hit = raw_player_hit + preparation.survival_hit_bonus;
+    ScaledPinnacleCombat {
+        scaled,
+        boss_hp,
+        boss_hp_max,
+        raw_player_hit,
+        raw_survival_player_hit,
+    }
+}
+
 fn boss_progress_object(raw: Option<&str>) -> Map<String, Value> {
-    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
+    raw.and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
         .unwrap_or_default()
 }
 
@@ -5164,10 +5151,6 @@ fn pinnacle_total_multiplier(
     let chance = WinChance::new(win_chance)
         .map_err(|error| DigBossRuntimeError::InvalidPinnacle(error.to_string()))?;
     Ok(settled_wager_multiplier(effective_wager_multiplier(base, chance), None).value())
-}
-
-fn pinnacle_duel_win_probability(input: DuelOddsInput, pet_bonus_percent: i32) -> f64 {
-    duel_win_probability_with_damage_bonus(input, pet_bonus_percent)
 }
 
 fn gear_presentation_name(gear_id: i64, slot: &str, tier: i64, item_id: Option<&str>) -> String {

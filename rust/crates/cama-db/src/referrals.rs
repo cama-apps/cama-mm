@@ -100,13 +100,7 @@ impl ReferralRepository {
     }
 }
 
-fn player_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::player_exists(connection, discord_id, guild_id)
-}
+use cama_db_core::sql::{is_constraint_violation, player_exists};
 
 fn player_games_played(
     connection: &Connection,
@@ -136,10 +130,6 @@ fn referral_exists(
         )
         .optional()
         .map(|row| row.is_some())
-}
-
-fn is_constraint_violation(error: &rusqlite::Error) -> bool {
-    cama_db_core::sql::is_constraint_violation(error)
 }
 
 /// Reward both accounts of every referral whose referred player is in their first

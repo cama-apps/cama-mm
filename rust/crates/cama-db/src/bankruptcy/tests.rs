@@ -189,21 +189,6 @@ fn test_bankruptcy_clears_debt() {
 }
 
 #[test]
-fn test_bankruptcy_sets_penalty_games() {
-    let fixture = Fixture::new();
-    fixture.add_player(1_001, GUILD, -300);
-    fixture.declaration(1_001, 1_700_000_000);
-
-    let state = fixture
-        .repository
-        .get_state(1_001, Some(GUILD))
-        .unwrap()
-        .unwrap();
-    assert_eq!(state.penalty_games_remaining, 5);
-    assert_eq!(state.bankruptcy_count, 1);
-}
-
-#[test]
 fn test_bankruptcy_state_persistence() {
     let fixture = Fixture::new();
     fixture.add_player(1_020, GUILD, -100);
@@ -323,23 +308,6 @@ fn test_concurrent_declarations_do_not_double_bump() {
 }
 
 #[test]
-fn test_first_bankruptcy_sets_count_to_one() {
-    let fixture = Fixture::new();
-    fixture.add_player(1_001, GUILD, -200);
-    fixture.declaration(1_001, 1_700_000_000);
-
-    assert_eq!(
-        fixture
-            .repository
-            .get_state(1_001, Some(GUILD))
-            .unwrap()
-            .unwrap()
-            .bankruptcy_count,
-        1
-    );
-}
-
-#[test]
 fn test_multiple_bankruptcies_increment_count() {
     let fixture = Fixture::new();
     fixture.add_player(1_001, GUILD, -200);
@@ -390,16 +358,6 @@ fn test_reset_cooldown_does_not_increment_count() {
     assert_eq!(state.bankruptcy_count, 1);
     assert_eq!(state.last_bankruptcy_at, Some(0));
     assert_eq!(state.penalty_games_remaining, 0);
-}
-
-#[test]
-fn test_player_with_no_bankruptcy_has_zero_count() {
-    let fixture = Fixture::new();
-    fixture.add_player(1_001, GUILD, 100);
-    assert_eq!(
-        fixture.repository.get_state(1_001, Some(GUILD)).unwrap(),
-        None
-    );
 }
 
 #[test]

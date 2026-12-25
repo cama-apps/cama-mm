@@ -637,6 +637,19 @@ impl NeonCanvas {
         }
     }
 
+    pub(crate) fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
     pub(crate) fn fill(&mut self, color: u8) {
         self.pixels.fill(color);
     }
@@ -647,14 +660,31 @@ impl NeonCanvas {
         }
     }
 
-    pub(crate) fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: u8) {
+    pub(crate) fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u8) {
+        self.thick_line(x0, y0, x1, y1, color, 1);
+    }
+
+    pub(crate) fn thick_line(
+        &mut self,
+        mut x0: i32,
+        mut y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u8,
+        width: i32,
+    ) {
         let dx = (x1 - x0).abs();
         let sx = if x0 < x1 { 1 } else { -1 };
         let dy = -(y1 - y0).abs();
         let sy = if y0 < y1 { 1 } else { -1 };
         let mut error = dx + dy;
+        let radius = width.saturating_sub(1) / 2;
         loop {
-            self.pixel(x0, y0, color);
+            if radius == 0 {
+                self.pixel(x0, y0, color);
+            } else {
+                self.fill_rect(x0 - radius, y0 - radius, x0 + radius, y0 + radius, color);
+            }
             if x0 == x1 && y0 == y1 {
                 break;
             }
@@ -671,10 +701,48 @@ impl NeonCanvas {
     }
 
     pub(crate) fn rect(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: u8) {
-        self.line(left, top, right, top, color);
-        self.line(right, top, right, bottom, color);
-        self.line(right, bottom, left, bottom, color);
-        self.line(left, bottom, left, top, color);
+        self.outline_rect(left, top, right, bottom, color, 1);
+    }
+
+    pub(crate) fn outline_rect(
+        &mut self,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        color: u8,
+        width: i32,
+    ) {
+        for offset in 0..width {
+            self.line(
+                left + offset,
+                top + offset,
+                right - offset,
+                top + offset,
+                color,
+            );
+            self.line(
+                left + offset,
+                bottom - offset,
+                right - offset,
+                bottom - offset,
+                color,
+            );
+            self.line(
+                left + offset,
+                top + offset,
+                left + offset,
+                bottom - offset,
+                color,
+            );
+            self.line(
+                right - offset,
+                top + offset,
+                right - offset,
+                bottom - offset,
+                color,
+            );
+        }
     }
 
     pub(crate) fn circle(&mut self, center_x: i32, center_y: i32, radius: i32, color: u8) {
@@ -690,20 +758,55 @@ impl NeonCanvas {
     }
 
     pub(crate) fn fill_rect(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: u8) {
+        let (x0, x1) = (left.min(right), left.max(right));
         for y in top..=bottom {
-            self.line(left, y, right, y, color);
+            for x in x0..=x1 {
+                self.pixel(x, y, color);
+            }
         }
     }
 
     pub(crate) fn text_left(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32) {
+        self.flat_text(text, x, y, color, scale, false);
+    }
+
+    pub(crate) fn flat_text(
+        &mut self,
+        text: &str,
+        x: i32,
+        y: i32,
+        color: u8,
+        scale: i32,
+        bold: bool,
+    ) {
+        let extra = i32::from(bold);
         for (left, top) in pixel_font::cells(text, x, y, scale) {
-            self.fill_rect(left, top, left + scale - 1, top + scale - 1, color);
+            self.fill_rect(left, top, left + scale + extra - 1, top + scale - 1, color);
         }
     }
 
     pub(crate) fn text_centered(&mut self, text: &str, y: i32, color: u8, scale: i32) {
         let width = text.chars().count() as i32 * 6 * scale;
         self.text_left(text, (i32::from(self.width) - width) / 2, y, color, scale);
+    }
+
+    pub(crate) fn text_centered_exact(
+        &mut self,
+        text: &str,
+        y: i32,
+        color: u8,
+        scale: i32,
+        bold: bool,
+    ) {
+        let width = pixel_font::text_width(text, scale);
+        self.flat_text(
+            text,
+            (i32::from(self.width) - width) / 2,
+            y,
+            color,
+            scale,
+            bold,
+        );
     }
 
     pub(crate) fn text_centered_dejavu(
@@ -724,6 +827,47 @@ impl NeonCanvas {
                 self.pixel(x, y, color);
             }
         });
+    }
+}
+
+pub(crate) fn next_xorshift64(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+pub(crate) struct TinyRandom(u64);
+
+impl TinyRandom {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    pub(crate) fn next(&mut self) -> u32 {
+        next_xorshift64(&mut self.0) as u32
+    }
+
+    pub(crate) fn bounded(&mut self, bound: u32) -> u32 {
+        if bound == 0 { 0 } else { self.next() % bound }
+    }
+}
+
+pub(crate) fn apply_glitch(pixels: &mut [u8], width: u16, height: u16, entropy: u64, bands: usize) {
+    let original = pixels.to_vec();
+    let mut random = TinyRandom::new(entropy);
+    let width_usize = usize::from(width);
+    let height_usize = usize::from(height);
+    for _ in 0..bands {
+        let y = random.bounded(u32::from(height) - 10) as usize;
+        let band_height = 2 + random.bounded(7) as usize;
+        let offset = random.bounded(31) as isize - 15;
+        for row in y..(y + band_height).min(height_usize) {
+            for x in 0..width_usize {
+                let source_x = (x as isize - offset).rem_euclid(width_usize as isize) as usize;
+                pixels[row * width_usize + x] = original[row * width_usize + source_x];
+            }
+        }
     }
 }
 
@@ -752,6 +896,42 @@ fn scene_seed<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
+pub(crate) fn try_render_indexed_gif<F>(
+    kind: &'static str,
+    width: u16,
+    height: u16,
+    palette: &[u8],
+    durations: &[u32],
+    mut frame_pixels: F,
+) -> Result<GifAsset, gif::EncodingError>
+where
+    F: FnMut(usize) -> Vec<u8>,
+{
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = Encoder::new(&mut bytes, width, height, palette)?;
+        // Pillow writes NETSCAPE loop=1 for these generators. Together with the
+        // terminal hold frame this preserves the production animations.
+        encoder.set_repeat(Repeat::Finite(1))?;
+        for (index, duration_ms) in durations.iter().copied().enumerate() {
+            let mut frame = Frame {
+                width,
+                height,
+                delay: u16::try_from(duration_ms / 10).expect("Neon GIF delay fits centiseconds"),
+                buffer: Cow::Owned(frame_pixels(index)),
+                ..Frame::default()
+            };
+            frame.dispose = gif::DisposalMethod::Keep;
+            encoder.write_frame(&frame)?;
+        }
+    }
+    Ok(GifAsset {
+        kind,
+        bytes,
+        frame_durations_ms: durations.to_vec(),
+    })
+}
+
 pub(crate) fn render_neon_animation<F>(
     kind: &'static str,
     durations: &[u32],
@@ -761,19 +941,13 @@ pub(crate) fn render_neon_animation<F>(
 where
     F: FnMut(usize, &mut NeonCanvas),
 {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = Encoder::new(
-            &mut bytes,
-            NEON_GIF_WIDTH,
-            NEON_GIF_HEIGHT,
-            NEON_GIF_PALETTE,
-        )
-        .expect("fixed Neon palette is valid");
-        encoder
-            .set_repeat(Repeat::Finite(1))
-            .expect("Neon GIF repeat marker is valid");
-        for (index, duration_ms) in durations.iter().copied().enumerate() {
+    try_render_indexed_gif(
+        kind,
+        NEON_GIF_WIDTH,
+        NEON_GIF_HEIGHT,
+        NEON_GIF_PALETTE,
+        durations,
+        |index| {
             let mut canvas = NeonCanvas::new();
             draw(index, &mut canvas);
             // Deterministic phosphor speckles make otherwise identical scene
@@ -781,34 +955,18 @@ where
             if index % 3 == 0 {
                 let mut state = seed.wrapping_add(index as u64 * 0x9e37_79b9);
                 for _ in 0..8 {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
+                    let sample = next_xorshift64(&mut state);
                     canvas.pixel(
-                        (state % 390 + 5) as i32,
-                        ((state >> 16) % 280 + 10) as i32,
+                        (sample % 390 + 5) as i32,
+                        ((sample >> 16) % 280 + 10) as i32,
                         COLOR_DIM_GREEN,
                     );
                 }
             }
-            let mut frame = Frame {
-                width: NEON_GIF_WIDTH,
-                height: NEON_GIF_HEIGHT,
-                delay: u16::try_from(duration_ms / 10).expect("Neon GIF delay fits centiseconds"),
-                buffer: Cow::Owned(canvas.pixels),
-                ..Frame::default()
-            };
-            frame.dispose = gif::DisposalMethod::Keep;
-            encoder
-                .write_frame(&frame)
-                .expect("Neon GIF frame is valid");
-        }
-    }
-    GifAsset {
-        kind,
-        bytes,
-        frame_durations_ms: durations.to_vec(),
-    }
+            canvas.into_pixels()
+        },
+    )
+    .expect("fixed Neon palette and frames are valid")
 }
 
 /// Render an indexed GIF using the same deterministic canvas as the terminal
@@ -827,35 +985,12 @@ pub(crate) fn render_sized_neon_animation<F>(
 where
     F: FnMut(usize, &mut NeonCanvas),
 {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = Encoder::new(&mut bytes, width, height, palette)
-            .expect("fixed sized Neon palette is valid");
-        encoder
-            .set_repeat(Repeat::Finite(1))
-            .expect("sized Neon GIF repeat marker is valid");
-        for (index, duration_ms) in durations.iter().copied().enumerate() {
-            let mut canvas = NeonCanvas::with_size(width, height);
-            draw(index, &mut canvas);
-            let mut frame = Frame {
-                width,
-                height,
-                delay: u16::try_from(duration_ms / 10)
-                    .expect("sized Neon GIF delay fits centiseconds"),
-                buffer: Cow::Owned(canvas.pixels),
-                ..Frame::default()
-            };
-            frame.dispose = gif::DisposalMethod::Keep;
-            encoder
-                .write_frame(&frame)
-                .expect("sized Neon GIF frame is valid");
-        }
-    }
-    GifAsset {
-        kind,
-        bytes,
-        frame_durations_ms: durations.to_vec(),
-    }
+    try_render_indexed_gif(kind, width, height, palette, durations, |index| {
+        let mut canvas = NeonCanvas::with_size(width, height);
+        draw(index, &mut canvas);
+        canvas.into_pixels()
+    })
+    .expect("fixed sized Neon palette and frames are valid")
 }
 
 #[must_use]
@@ -2260,7 +2395,7 @@ pub fn sanitize_llm_terminal_text(text: &str, max_chars: usize) -> String {
     let compact = cleaned
         .lines()
         .filter_map(|line| {
-            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = cama_domain::formatting::collapse_whitespace(line);
             (!line.is_empty()).then_some(line)
         })
         .take(4)
@@ -2355,7 +2490,7 @@ fn protect_mentions(text: &str) -> String {
     protected
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.into();
     }

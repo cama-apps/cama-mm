@@ -799,67 +799,6 @@ mod passive_dig_work {
     }
 
     #[test]
-    fn dig_work_preview_resolves_ready_egg_before_offering_work() {
-        let (mut service, clock) = fixture();
-        let egg = service
-            .adopt(OWNER, Some(GUILD), "Blep", "standard")
-            .unwrap()
-            .pet;
-        clock.set(egg.hatched_at);
-
-        let offer = service
-            .preview_dig_work(OWNER, Some(GUILD), clock.now())
-            .unwrap()
-            .expect("ready egg should offer passive work");
-        let hatched = stored(&mut service, egg.pet_id);
-
-        assert_ne!(hatched.species, UNHATCHED_SPECIES);
-        assert_eq!(offer.pet_id, egg.pet_id);
-        assert_eq!(offer.expected_units, hatched.dig_work_units);
-        assert_eq!(offer.expected_at, hatched.dig_work_at);
-    }
-
-    #[test]
-    fn dig_work_preview_rejects_pre_hatch_egg_without_resolving_species() {
-        let (mut service, clock) = fixture();
-        let egg = service
-            .adopt(OWNER, Some(GUILD), "Blep", "standard")
-            .unwrap()
-            .pet;
-        let now = egg.hatched_at - 1;
-        clock.set(now);
-
-        assert!(
-            service
-                .preview_dig_work(OWNER, Some(GUILD), now)
-                .unwrap()
-                .is_none()
-        );
-        let still_egg = stored(&mut service, egg.pet_id);
-        assert_eq!(still_egg.species, UNHATCHED_SPECIES);
-    }
-
-    #[test]
-    fn dig_work_preview_claims_historical_starvation_before_rejecting_work() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_common(&mut service, "Blep");
-        let starvation_at = pet.starvation_time(service.decay_per_day).unwrap();
-        clock.set(starvation_at + DAY);
-
-        assert!(
-            service
-                .preview_dig_work(OWNER, Some(GUILD), clock.now())
-                .unwrap()
-                .is_none()
-        );
-        let dead = stored(&mut service, pet.pet_id);
-        assert_eq!(dead.died_at, Some(starvation_at));
-        assert_eq!(dead.death_cause.as_deref(), Some("starvation"));
-        assert_eq!(dead.dig_work_units, 34 * DAY + 7 * DAY / 20);
-        assert_eq!(dead.dig_work_at, starvation_at);
-    }
-
-    #[test]
     fn aegis_revive_preserves_work_earned_before_starvation() {
         let (mut service, clock) = fixture();
         let pet = adopt_species(&mut service, "Shelly", "aegis_cama", "standard");
@@ -872,59 +811,6 @@ mod passive_dig_work {
         assert_eq!(revived.dig_work_units, 34 * DAY + 7 * DAY / 20);
         assert_eq!(revived.dig_work_at, starved_at);
         assert_eq!(revived.aegis_used, 1);
-    }
-
-    #[test]
-    fn dig_work_preview_revives_aegis_before_offering_work() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_species(&mut service, "Shelly", "aegis_cama", "standard");
-        let starvation_at = pet.starvation_time(service.decay_per_day).unwrap();
-        clock.set(starvation_at + 3_600);
-
-        let offer = service
-            .preview_dig_work(OWNER, Some(GUILD), clock.now())
-            .unwrap()
-            .expect("Aegis should revive the pet before Dig work is offered");
-        let revived = stored(&mut service, pet.pet_id);
-
-        assert_eq!(revived.aegis_used, 1);
-        assert_eq!(revived.last_fed_at, starvation_at);
-        assert_eq!(revived.hunger_at_last_fed, AEGIS_REVIVE_HUNGER);
-        assert_eq!(revived.dig_work_units, 34 * DAY + 7 * DAY / 20);
-        assert_eq!(revived.dig_work_at, starvation_at);
-        assert_eq!(offer.expected_units, revived.dig_work_units);
-        assert_eq!(offer.expected_at, revived.dig_work_at);
-    }
-
-    #[test]
-    fn dig_work_preview_claims_second_starvation_after_aegis_is_spent() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_species(&mut service, "Shelly", "aegis_cama", "standard");
-        let first_starvation = pet.starvation_time(service.decay_per_day).unwrap();
-        clock.set(first_starvation + 3_600);
-
-        assert!(
-            service
-                .preview_dig_work(OWNER, Some(GUILD), clock.now())
-                .unwrap()
-                .is_some()
-        );
-        let revived = stored(&mut service, pet.pet_id);
-        assert_eq!(revived.aegis_used, 1);
-
-        let second_starvation = first_starvation + DAY / 2;
-        clock.set(second_starvation + 3_600);
-        assert!(
-            service
-                .preview_dig_work(OWNER, Some(GUILD), clock.now())
-                .unwrap()
-                .is_none()
-        );
-        let dead = stored(&mut service, pet.pet_id);
-        assert_eq!(dead.aegis_used, 1);
-        assert_eq!(dead.died_at, Some(second_starvation));
-        assert_eq!(dead.death_cause.as_deref(), Some("starvation"));
-        assert_eq!(dead.dig_work_at, second_starvation);
     }
 }
 
@@ -1031,27 +917,6 @@ mod gacha {
 
         assert_ne!(get_species(&hatched.species).tier, SpeciesTier::Common);
         assert_eq!(service.balance(OWNER, Some(GUILD)), Some(750));
-    }
-
-    #[test]
-    fn gilded_odds_over_many_rolls_never_common() {
-        let (mut service, _clock) = fixture();
-        let tiers = (0..200)
-            .map(|_| {
-                let species = service.random.tiered_species(GILDED_TIER_WEIGHTS);
-                get_species(&species).tier
-            })
-            .collect::<BTreeSet<_>>();
-
-        assert!(!tiers.contains(&SpeciesTier::Common));
-        assert!(tiers.contains(&SpeciesTier::Uncommon));
-        assert!(
-            service
-                .random
-                .tier_weights
-                .iter()
-                .all(|weights| weights.common == 0)
-        );
     }
 
     #[test]

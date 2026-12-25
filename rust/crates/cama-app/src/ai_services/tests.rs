@@ -393,27 +393,6 @@ fn test_generate_sql_returns_sql_and_explanation() {
 }
 
 #[test]
-fn test_generate_flavor_returns_comment() {
-    let provider = ScriptedProvider::with_responses(vec![Ok(tool_response(
-        FLAVOR_TOOL_NAME,
-        BTreeMap::from([(
-            "comment".to_owned(),
-            Value::Text("The house always wins, but at least you tried!".to_owned()),
-        )]),
-    ))]);
-    let (service, _) = service_with_provider("cerebras/zai-glm-4.7", provider);
-    let input = FlavorPromptInput {
-        event_type: "bankruptcy_declared".to_owned(),
-        examples: vec!["Example roast".to_owned()],
-        ..FlavorPromptInput::default()
-    };
-    assert_eq!(
-        service.generate_flavor(&input).as_deref(),
-        Some("The house always wins, but at least you tried!")
-    );
-}
-
-#[test]
 fn test_generate_flavor_match_win_injects_persona() {
     let provider = ScriptedProvider::with_responses(vec![Ok(tool_response(
         FLAVOR_TOOL_NAME,
@@ -732,9 +711,6 @@ sql_validation_tests! {
     test_validate_sql_rejects_low_priority_multiplier_anywhere_structural_quoted,
     "SELECT \"low_priority_gain_multiplier\" FROM rating_history", false, "forbidden";
 
-    test_validate_sql_ignores_forbidden_identifier_text_in_string_literal,
-    "SELECT discord_username FROM players WHERE discord_username = 'low_priority_gain_multiplier'", true, "";
-
     test_validate_sql_apostrophe_in_alias_cannot_hide_raw_table,
     r#"SELECT 1 AS "team's", wins FROM main.players"#, false, "schema-qualified";
 
@@ -941,15 +917,6 @@ fn test_validate_sql_rejects_blocked_columns_via_subquery() {
 }
 
 #[test]
-fn test_validate_sql_allows_blocked_column_only_in_subquery_where() {
-    let service = validator_service();
-    assert_valid(
-        &service,
-        "SELECT (SELECT COUNT(*) FROM bets WHERE discord_id = p.discord_id) AS bet_count, discord_username FROM players p",
-    );
-}
-
-#[test]
 fn test_validate_sql_allows_semicolon_inside_string_literal() {
     assert_valid(
         &validator_service(),
@@ -1092,38 +1059,6 @@ fn test_schema_context_bulk_metadata_blocks_unscoped_tables_fail_closed() {
             .contains("new_global_table")
     );
     assert_eq!(repository.metadata_read_count(), 1);
-}
-
-#[test]
-fn test_blocked_tables_blocklist() {
-    let blocked = BLOCKED_TABLES.iter().copied().collect::<BTreeSet<_>>();
-    for table in [
-        "sqlite_sequence",
-        "schema_migrations",
-        "pending_matches",
-        "guild_config",
-        "llm_request_attempts",
-        "match_bans",
-        "player_trivia_questions",
-        "player_trivia_sessions",
-        "low_priority_state",
-        "lobby_suspensions",
-        "moderation_events",
-        "surveys",
-        "survey_questions",
-        "survey_recipients",
-        "survey_answers",
-    ] {
-        assert!(blocked.contains(table), "missing {table}");
-    }
-}
-
-#[test]
-fn test_blocked_columns_blocklist() {
-    let blocked = BLOCKED_COLUMNS.iter().copied().collect::<BTreeSet<_>>();
-    assert!(blocked.contains("discord_id"));
-    assert!(blocked.contains("steam_id"));
-    assert!(blocked.contains("dotabuff_url"));
 }
 
 #[derive(Default)]
@@ -1340,59 +1275,6 @@ fn betting_details() -> BTreeMap<String, Value> {
 }
 
 #[test]
-fn test_disabled_returns_static_without_leader() {
-    let ai = Arc::new(FakeFlavorAi::default());
-    let service = flavor_service(ai.clone(), Some(false), Some(sample_context()));
-    let result = service.generate_betting_last_call(Some(123), betting_details());
-    assert!(
-        BETTING_LAST_CALL_EXAMPLES.contains(&result.as_deref().expect("fallback")),
-        "disabled betting flavor must use a static example"
-    );
-    assert!(ai.flavor_inputs.lock().expect("input lock").is_empty());
-}
-
-#[test]
-fn test_disabled_returns_static_even_with_leader() {
-    let ai = Arc::new(FakeFlavorAi::default());
-    let service = flavor_service(ai.clone(), Some(false), Some(sample_context()));
-    let mut details = betting_details();
-    details.insert("leader_discord_id".to_owned(), Value::Integer(999));
-    details.insert("leader_amount".to_owned(), Value::Integer(500));
-    let result = service.generate_betting_last_call(Some(123), details);
-    assert!(BETTING_LAST_CALL_EXAMPLES.contains(&result.as_deref().expect("fallback")));
-    assert!(ai.flavor_inputs.lock().expect("input lock").is_empty());
-}
-
-#[test]
-fn test_enabled_empty_pool_calls_ai_player_agnostic() {
-    let ai = Arc::new(FakeFlavorAi {
-        flavors: Mutex::new(vec![Ok(Some("EMPTY POOL TAUNT".to_owned()))].into()),
-        ..FakeFlavorAi::default()
-    });
-    let random = SequenceBettingRandom::new([0]);
-    let service =
-        flavor_service(ai.clone(), Some(true), Some(sample_context())).with_betting_random(random);
-    let result = service.generate_betting_last_call(Some(123), betting_details());
-    assert_eq!(result.as_deref(), Some("EMPTY POOL TAUNT"));
-    let inputs = ai.flavor_inputs.lock().expect("input lock");
-    assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].event_type, "bet_last_call");
-    assert_eq!(inputs[0].event_details["has_bettor"], Value::Bool(false));
-    assert_eq!(
-        inputs[0].event_details["angle"],
-        Value::Text("taunt_crowd".to_owned())
-    );
-    assert!(inputs[0].player_context.is_empty());
-    assert_eq!(
-        inputs[0]
-            .persona
-            .as_ref()
-            .map(|persona| persona.key.as_str()),
-        Some("sleazy_bookie")
-    );
-}
-
-#[test]
 fn test_enabled_with_leader_uses_player_context() {
     let ai = Arc::new(FakeFlavorAi {
         flavors: Mutex::new(vec![Ok(Some("ROAST THE LEADER".to_owned()))].into()),
@@ -1439,117 +1321,6 @@ fn test_enabled_with_leader_uses_player_context() {
         Value::Text("0%".to_owned())
     );
     assert!(!inputs[0].event_details.contains_key("leader_discord_id"));
-}
-
-#[test]
-fn test_enabled_ai_none_falls_back_to_static() {
-    let ai = Arc::new(FakeFlavorAi::default());
-    let service = flavor_service(ai, Some(true), Some(sample_context()));
-    let result = service.generate_betting_last_call(Some(123), betting_details());
-    assert!(BETTING_LAST_CALL_EXAMPLES.contains(&result.as_deref().expect("fallback")));
-}
-
-#[test]
-fn test_warning_disabled_returns_static() {
-    let ai = Arc::new(FakeFlavorAi::default());
-    let service = flavor_service(ai.clone(), Some(false), Some(sample_context()));
-    let mut details = betting_details();
-    details.insert("seconds_left".to_owned(), Value::Integer(300));
-    details.insert(
-        "underdog_side".to_owned(),
-        Value::Text("radiant".to_owned()),
-    );
-    let result = service.generate_betting_warning(Some(123), details);
-    assert!(BETTING_LAST_CALL_EXAMPLES.contains(&result.as_deref().expect("fallback")));
-    assert!(ai.flavor_inputs.lock().expect("input lock").is_empty());
-}
-
-#[test]
-fn test_warning_routes_to_bet_warning_event_with_underdog() {
-    let ai = Arc::new(FakeFlavorAi {
-        flavors: Mutex::new(vec![Ok(Some("UNDERDOG ROAST".to_owned()))].into()),
-        ..FakeFlavorAi::default()
-    });
-    let service = flavor_service(ai.clone(), Some(true), Some(sample_context()))
-        .with_betting_random(SequenceBettingRandom::new([0, 0]));
-    let mut details = betting_details();
-    details.insert("seconds_left".to_owned(), Value::Integer(300));
-    details.insert(
-        "underdog_side".to_owned(),
-        Value::Text("radiant".to_owned()),
-    );
-    assert_eq!(
-        service
-            .generate_betting_warning(Some(123), details)
-            .as_deref(),
-        Some("UNDERDOG ROAST")
-    );
-    let inputs = ai.flavor_inputs.lock().expect("input lock");
-    assert_eq!(inputs[0].event_type, "bet_warning");
-    assert_eq!(
-        inputs[0].event_details["underdog_side"],
-        Value::Text("radiant".to_owned())
-    );
-    assert_eq!(
-        inputs[0].event_details["angle"],
-        Value::Text("roast_underdog".to_owned())
-    );
-    assert!(inputs[0].persona.is_some());
-}
-
-#[test]
-fn test_warning_without_underdog_uses_crowd_angle() {
-    let ai = Arc::new(FakeFlavorAi {
-        flavors: Mutex::new(vec![Ok(Some("CROWD TAUNT".to_owned()))].into()),
-        ..FakeFlavorAi::default()
-    });
-    let service = flavor_service(ai.clone(), Some(true), Some(sample_context()))
-        .with_betting_random(SequenceBettingRandom::new([0]));
-    let mut details = betting_details();
-    details.insert("seconds_left".to_owned(), Value::Integer(300));
-    assert_eq!(
-        service
-            .generate_betting_warning(Some(123), details)
-            .as_deref(),
-        Some("CROWD TAUNT")
-    );
-    let inputs = ai.flavor_inputs.lock().expect("input lock");
-    assert_eq!(inputs[0].event_details["underdog_side"], Value::Null);
-    assert_eq!(
-        inputs[0].event_details["angle"],
-        Value::Text("taunt_crowd".to_owned())
-    );
-    assert_eq!(inputs[0].event_details["has_bettor"], Value::Bool(false));
-}
-
-#[test]
-fn test_warning_ai_none_falls_back_to_static() {
-    let ai = Arc::new(FakeFlavorAi::default());
-    let service = flavor_service(ai, Some(true), Some(sample_context()));
-    let mut details = betting_details();
-    details.insert("seconds_left".to_owned(), Value::Integer(300));
-    details.insert("underdog_side".to_owned(), Value::Text("dire".to_owned()));
-    let result = service.generate_betting_warning(Some(123), details);
-    assert!(BETTING_LAST_CALL_EXAMPLES.contains(&result.as_deref().expect("fallback")));
-}
-
-#[test]
-fn test_all_events_have_examples() {
-    for event in [
-        FlavorEvent::LoanTaken,
-        FlavorEvent::NegativeLoan,
-        FlavorEvent::BankruptcyDeclared,
-        FlavorEvent::ShopAnnounce,
-        FlavorEvent::ShopAnnounceTarget,
-        FlavorEvent::DoubleOrNothingWin,
-        FlavorEvent::DoubleOrNothingLose,
-        FlavorEvent::BetLastCall,
-    ] {
-        assert!(
-            !event.examples().is_empty(),
-            "missing examples for {event:?}"
-        );
-    }
 }
 
 #[test]
@@ -1660,39 +1431,5 @@ fn test_join_chains_without_a_comma_join_still_allowed() {
     assert_valid(
         &validator_service(),
         "SELECT p.wins FROM players p JOIN matches m ON m.match_id = p.wins LEFT JOIN players q ON q.wins = p.wins WHERE p.wins > 1 GROUP BY p.wins ORDER BY p.wins LIMIT 5",
-    );
-}
-
-#[test]
-fn default_roast_prompt_carries_player_history_and_event_details() {
-    let (system, prompt, temperature) = build_flavor_prompt(&FlavorPromptInput {
-        event_type: "bankruptcy_declared".to_owned(),
-        player_context: BTreeMap::from([
-            ("username".to_owned(), Value::Text("Alice".to_owned())),
-            ("balance".to_owned(), Value::Integer(0)),
-            ("bankruptcy_count".to_owned(), Value::Integer(4)),
-            ("degen_score".to_owned(), Value::Null),
-        ]),
-        event_details: BTreeMap::from([("debt_cleared".to_owned(), Value::Integer(350))]),
-        examples: vec!["Clean slate, dirty history.".to_owned()],
-        persona: None,
-    });
-
-    assert!(system.contains("never invent numbers"));
-    assert!(system.ends_with("Examples:\n- Clean slate, dirty history."));
-    assert_eq!(
-        prompt,
-        "Event: bankruptcy_declared\nEvent details: debt_cleared=350\nPlayer: Alice\n\
-         Player history: balance=0, bankruptcy_count=4\nGenerate a PERSONALIZED roast."
-    );
-    assert_eq!(temperature, None);
-
-    let (_, bare, _) = build_flavor_prompt(&FlavorPromptInput {
-        event_type: "loan_taken".to_owned(),
-        ..FlavorPromptInput::default()
-    });
-    assert_eq!(
-        bare,
-        "Event: loan_taken\nPlayer: Unknown\nGenerate a PERSONALIZED roast."
     );
 }

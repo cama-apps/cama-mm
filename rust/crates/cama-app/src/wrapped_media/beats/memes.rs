@@ -3,23 +3,17 @@
 //! tiles, the Press F keycap, the skill-issue rank bar, and a bedside clock.
 
 use super::super::stage::{
-    Align, FIRST_BASELINE, Face, Stage, WIDTH, block_height, count_up, ink_height, text_width,
+    self, Align, FIRST_BASELINE, Face, Stage, WIDTH, block_height, count_up, ink_height, text_width,
 };
 use super::*;
 
 /// The cinema card's credit caption: its size, face, and letter spacing.
 pub(super) const CAPTION: (f32, Face, f32) = (26.0, Face::Medium, 0.32);
 
-fn tracked_width(glyphs: &[String], size: f32, face: Face, spacing: f32) -> f32 {
-    let letters = glyphs.iter().map(|glyph| text_width(glyph, size, face));
-    letters.sum::<f32>() + spacing * size * glyphs.len().saturating_sub(1) as f32
-}
-
 /// The size `value` takes as one line of spaced caps across `width`, shrunk
 /// from `size` only as far as it must.
 fn tracked_size(value: &str, width: i32, size: f32, face: Face, spacing: f32) -> f32 {
-    let glyphs = value.chars().map(String::from).collect::<Vec<_>>();
-    size.min(size * width as f32 / tracked_width(&glyphs, size, face, spacing))
+    size.min(size * width as f32 / stage::tracked_width(value, size, face, spacing * size))
 }
 
 /// The cinema caption's size and letter spacing for `caption`: the designed
@@ -32,9 +26,8 @@ pub(super) fn caption_fit(caption: &str) -> (f32, f32) {
     if fitted >= floor {
         return (fitted, spacing);
     }
-    let glyphs = caption.chars().map(String::from).collect::<Vec<_>>();
-    let letters = tracked_width(&glyphs, floor, face, 0.0);
-    let gaps = floor * glyphs.len().saturating_sub(1) as f32;
+    let letters = stage::tracked_width(caption, floor, face, 0.0);
+    let gaps = floor * caption.chars().count().saturating_sub(1) as f32;
     let tighter = if gaps > 0.0 {
         ((COLUMN as f32 - letters) / gaps).clamp(0.0, spacing)
     } else {
@@ -115,17 +108,18 @@ fn tracked(
     if value.trim().is_empty() {
         return;
     }
-    let glyphs = value.chars().map(String::from).collect::<Vec<_>>();
-    let measure = |size: f32| tracked_width(&glyphs, size, face, spacing);
     let size = tracked_size(value, rect.2, size, face, spacing);
     let shown = stage.ease(rise.0, rise.1);
     if shown <= 0.0 {
         return;
     }
-    let mut pen = rect.0 as f32 + (rect.2 as f32 - measure(size)).max(0.0) * anchor;
+    let width = stage::tracked_width(value, size, face, spacing * size);
+    let mut pen = rect.0 as f32 + (rect.2 as f32 - width).max(0.0) * anchor;
     let baseline = rect.1 as f32 + size * FIRST_BASELINE + (1.0 - shown) * size;
     let clip = (rect.1, rect.1 + rect.3);
-    for glyph in &glyphs {
+    let mut buffer = [0; 4];
+    for character in value.chars() {
+        let glyph = character.encode_utf8(&mut buffer);
         stage.line(glyph, pen, baseline, size, face, color, clip);
         pen += text_width(glyph, size, face) + spacing * size;
     }

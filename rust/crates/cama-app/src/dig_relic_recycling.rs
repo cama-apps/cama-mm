@@ -12,7 +12,6 @@ use cama_db::dig_relic_recycling::{
 };
 
 use crate::dig_loot::{ArtifactDef, Rarity, artifact_catalog};
-use crate::dig_prestige4_content;
 
 pub const RELIC_RARITY_ORDER: [Rarity; 4] = [
     Rarity::Common,
@@ -236,10 +235,7 @@ where
     }
 }
 
-#[must_use]
-pub fn is_ordinary_relic(artifact: ArtifactDef) -> bool {
-    dig_prestige4_content::is_ordinary_relic(artifact)
-}
+pub use crate::dig_prestige4_content::is_ordinary_relic;
 
 #[must_use]
 pub fn next_relic_rarity(rarity: Rarity) -> Option<Rarity> {

@@ -522,13 +522,16 @@ impl RouteState {
 #[must_use]
 pub fn parse_route_state(raw: Option<&str>) -> Option<RouteState> {
     let raw = raw?.trim();
-    if raw.is_empty() || !raw.starts_with('{') || !raw.ends_with('}') {
-        return None;
-    }
-    let layer = string_field(raw, "layer")?;
-    let start_depth = integer_field(raw, "start_depth")?;
-    let end_depth = integer_field(raw, "end_depth")?;
-    let offered_values = string_array_field(raw, "offered")?;
+    let map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()?;
+    let layer = map.get("layer")?.as_str()?.to_owned();
+    let start_depth = map.get("start_depth")?.as_i64()?;
+    let end_depth = map.get("end_depth")?.as_i64()?;
+    let offered_values: Vec<String> = map
+        .get("offered")?
+        .as_array()?
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
     let offered: [String; 3] = offered_values.try_into().ok()?;
     if offered
         .iter()
@@ -536,7 +539,11 @@ pub fn parse_route_state(raw: Option<&str>) -> Option<RouteState> {
     {
         return None;
     }
-    let selected = nullable_string_field(raw, "selected")?;
+    let selected = match map.get("selected")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(value) => Some(value.clone()),
+        _ => return None,
+    };
     if selected
         .as_ref()
         .is_some_and(|selected| !offered.contains(selected))
@@ -677,118 +684,6 @@ pub fn route_artifact_multiplier(route: Option<&DigRoute>) -> f64 {
 
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("string JSON serialization cannot fail")
-}
-
-fn field_value_start(raw: &str, key: &str) -> Option<usize> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0;
-    while let Some(relative) = raw[search_from..].find(&needle) {
-        let after_key = search_from + relative + needle.len();
-        let tail = &raw[after_key..];
-        let colon = tail.find(':')?;
-        if tail[..colon].chars().all(char::is_whitespace) {
-            let after_colon = after_key + colon + 1;
-            return Some(
-                after_colon
-                    + raw[after_colon..].find(|character: char| !character.is_whitespace())?,
-            );
-        }
-        search_from = after_key;
-    }
-    None
-}
-
-fn parse_json_string(raw: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = raw.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut output = String::new();
-    let mut index = start + 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => return Some((output, index + 1)),
-            b'\\' => {
-                index += 1;
-                match *bytes.get(index)? {
-                    b'"' => output.push('"'),
-                    b'\\' => output.push('\\'),
-                    b'/' => output.push('/'),
-                    b'b' => output.push('\u{0008}'),
-                    b'f' => output.push('\u{000c}'),
-                    b'n' => output.push('\n'),
-                    b'r' => output.push('\r'),
-                    b't' => output.push('\t'),
-                    _ => return None,
-                }
-                index += 1;
-            }
-            byte if byte.is_ascii_control() => return None,
-            _ => {
-                let character = raw[index..].chars().next()?;
-                output.push(character);
-                index += character.len_utf8();
-            }
-        }
-    }
-    None
-}
-
-fn string_field(raw: &str, key: &str) -> Option<String> {
-    parse_json_string(raw, field_value_start(raw, key)?).map(|(value, _)| value)
-}
-
-fn nullable_string_field(raw: &str, key: &str) -> Option<Option<String>> {
-    let start = field_value_start(raw, key)?;
-    if raw[start..].starts_with("null") {
-        Some(None)
-    } else {
-        parse_json_string(raw, start).map(|(value, _)| Some(value))
-    }
-}
-
-fn integer_field(raw: &str, key: &str) -> Option<i64> {
-    let start = field_value_start(raw, key)?;
-    let length = raw[start..]
-        .find(|character: char| !character.is_ascii_digit() && character != '-')
-        .unwrap_or(raw.len() - start);
-    raw[start..start + length].parse().ok()
-}
-
-fn string_array_field(raw: &str, key: &str) -> Option<Vec<String>> {
-    let mut index = field_value_start(raw, key)?;
-    if raw.as_bytes().get(index) != Some(&b'[') {
-        return None;
-    }
-    index += 1;
-    let mut values = Vec::new();
-    loop {
-        while raw
-            .as_bytes()
-            .get(index)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            index += 1;
-        }
-        if raw.as_bytes().get(index) == Some(&b']') {
-            return Some(values);
-        }
-        let (value, end) = parse_json_string(raw, index)?;
-        values.push(value);
-        index = end;
-        while raw
-            .as_bytes()
-            .get(index)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            index += 1;
-        }
-        match raw.as_bytes().get(index) {
-            Some(b',') => index += 1,
-            Some(b']') => return Some(values),
-            _ => return None,
-        }
-    }
 }
 
 #[cfg(test)]

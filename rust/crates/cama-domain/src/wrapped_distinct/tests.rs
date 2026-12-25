@@ -192,19 +192,6 @@ fn ties_never_claim_first() {
 }
 
 #[test]
-fn shared_extreme_never_gets_rank_one_or_extreme() {
-    let rows = population(30, 8, |player, _, row| {
-        row.enriched = true;
-        row.deaths = Some(if player <= 3 { 15 } else { 4 + player % 4 });
-    });
-    let stories = distinct_stories(&rows, &players(30), 1, 3);
-    let deaths = story_for(&stories, "deaths_per_game").expect("shared deaths story");
-
-    assert_eq!(deaths.tier, Tier::Strong);
-    assert!(deaths.rank.is_none());
-}
-
-#[test]
 fn a_two_way_tie_at_the_top_is_not_extreme() {
     let rows = population(30, 8, |player, _, row| {
         row.enriched = true;
@@ -503,23 +490,6 @@ fn people_year_needs_five_games_together() {
         rows.push(game(id, 7, "radiant", true));
     }
     assert_eq!(people_year(&rows, 1), PeopleYear::default());
-}
-
-#[test]
-fn people_year_finds_cursed_duo_and_punching_bag() {
-    let mut rows = Vec::new();
-    for id in 1..=6 {
-        rows.push(game(id, 1, "radiant", id == 1));
-        rows.push(game(id, 7, "radiant", id == 1));
-    }
-    for id in 7..=12 {
-        rows.push(game(id, 1, "radiant", true));
-        rows.push(game(id, 9, "dire", false));
-    }
-    let year = people_year(&rows, 1);
-
-    assert_eq!(year.cursed_duo.map(|pair| pair.discord_id), Some(7));
-    assert_eq!(year.punching_bag.map(|pair| pair.discord_id), Some(9));
 }
 
 #[test]

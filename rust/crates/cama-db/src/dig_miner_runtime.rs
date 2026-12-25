@@ -491,13 +491,7 @@ fn snapshot_in(
     })
 }
 
-fn player_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::player_exists(connection, discord_id, guild_id)
-}
+use cama_db_core::sql::player_exists;
 
 fn tunnel_in(
     connection: &Connection,

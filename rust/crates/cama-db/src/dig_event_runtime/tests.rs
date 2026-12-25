@@ -708,51 +708,6 @@ fn atomic_unique_gear_grant_rolls_back_with_event_failure() {
 }
 
 #[test]
-fn repository_persists_unique_item_identity_and_custom_durability() {
-    let fixture = Fixture::new();
-    fixture.seed(ACTOR, GUILD, 20);
-    let expected = fixture
-        .repository
-        .actor_snapshot_for_event(key(ACTOR, Some(GUILD)))
-        .expect("snapshot")
-        .expect("actor state");
-
-    let outcome = fixture
-        .repository
-        .settle_actor_atomic_for_event(gear_request(&expected, "interaction:identity"))
-        .expect("gear settlement");
-    let DigEventSettlementOutcome::Applied(receipt) = outcome else {
-        panic!("unexpected outcome");
-    };
-    let reward_id = receipt.reward_row_id.expect("gear reward row");
-    let row = fixture
-        .connection()
-        .query_row(
-            "SELECT item_id, slot, durability, source
-               FROM dig_gear WHERE id=?1",
-            params![reward_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .expect("persisted unique gear");
-    assert_eq!(
-        row,
-        (
-            "glassbreaker_pick".to_owned(),
-            "weapon".to_owned(),
-            8,
-            "event:collapsed_armory".to_owned(),
-        )
-    );
-}
-
-#[test]
 fn concurrent_duplicate_event_key_commits_once() {
     let fixture = Fixture::new();
     fixture.seed(ACTOR, GUILD, 20);

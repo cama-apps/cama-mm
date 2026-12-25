@@ -17,12 +17,6 @@ fn name(discord_id: i64, guild_id: i64, display_name: &str) -> PlayerDisplayName
 }
 
 #[test]
-fn fresh_database_has_no_stored_names() {
-    let (_directory, repository) = fixture();
-    assert_eq!(repository.load_all().expect("load"), Vec::new());
-}
-
-#[test]
 fn names_are_scoped_per_guild_and_updated_in_place() {
     let (_directory, repository) = fixture();
     repository

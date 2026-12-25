@@ -60,7 +60,6 @@ use cama_domain::formatting::{
 };
 use cama_domain::game_date::next_game_day_start_ts;
 use cama_domain::mana::{Land, ManaEffects, format_mana_badge};
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::tip_service::tip_fee_and_tithe;
 use chrono::Utc;
@@ -72,7 +71,6 @@ use crate::discord_transport::{
     DiscordMessage, DiscordTransport, GuildPlayerNameDirectory, cached_guild_player_names,
     resolve_guild_player_names,
 };
-use crate::gateway_events::{GatewayEventObserver, ReadyRecoveryContext, ReadyRecoveryReport};
 use crate::ids::signed_id;
 use crate::match_provider::MatchRegistrationProvider;
 use crate::neon::NeonDesk;
@@ -619,23 +617,6 @@ impl BettingRegistrationProvider {
             .map_err(|_| "betting reminder hooks were already attached".to_owned())
     }
 
-    /// Gateway observation hook for the process-local Discord views owned by
-    /// this provider. Money, cooldown claims, and Neon one-time events are
-    /// durable in the existing schema. Views intentionally survive READY,
-    /// RESUME, and guild-create notifications; a true process restart starts
-    /// with an empty in-memory map, while the supervised timeout worker owns
-    /// expiry.
-    ///
-    /// The composition root may register this observer with the shared
-    /// Serenity gateway fan-out.  Keeping it here avoids introducing a second
-    /// persistence model for Python's process-local `discord.ui.View` state.
-    #[must_use]
-    pub fn gateway_observer(&self) -> Arc<dyn GatewayEventObserver> {
-        Arc::new(BettingGatewayObserver {
-            handler: Arc::clone(&self.handler),
-        })
-    }
-
     /// Build the supervised timeout worker for the process-local wheel views.
     ///
     /// A pending key is claimed before SQLite and removed only after success;
@@ -712,27 +693,6 @@ impl BackgroundWorker for BettingViewTimeoutWorker {
             self.handler.expire_pending_views().await?;
         }
         Ok(())
-    }
-}
-
-struct BettingGatewayObserver {
-    handler: Arc<BettingInteractionHandler>,
-}
-
-#[async_trait]
-impl GatewayEventObserver for BettingGatewayObserver {
-    fn name(&self) -> &'static str {
-        "betting-view-recovery"
-    }
-
-    async fn ready_recovery(&self, context: ReadyRecoveryContext) -> ReadyRecoveryReport {
-        // Serenity dispatches this hook for READY, RESUME, and guild_create.
-        // Python's in-memory views survive a RESUME, while a process restart
-        // constructs a fresh provider with no handles.  Keep the callback
-        // observational; the supervised timeout worker owns expiry and
-        // settlement of live components.
-        let _ = &self.handler;
-        ReadyRecoveryReport::empty(self.name(), context.guild_ids().len())
     }
 }
 
@@ -1572,12 +1532,15 @@ impl BettingInteractionHandler {
                         let attachment = wheel_attachment_for_option(&pending, &option)
                             .await
                             .or_else(|| pending.initial_attachment.clone());
-                        let _ = edit_wheel_target(
+                        if let Err(error) = edit_wheel_target(
                             &original_responder,
                             original_receipt.as_ref(),
                             wheel_timeout_response(&pending, &option, &result, attachment),
                         )
-                        .await;
+                        .await
+                        {
+                            tracing::warn!(%error, user_id = pending.user_id, guild_id = pending.guild_id, "failed to edit timed-out wheel prompt");
+                        }
                     }
                     settled += 1;
                 }
@@ -2290,7 +2253,7 @@ impl BettingInteractionHandler {
                 let activity_path = self.database_path.clone();
                 let activity_source = format!("bet:{}", record.bet_id);
                 let activity_now = now;
-                let _ = blocking("bet pet activity", move || {
+                if let Err(error) = blocking("bet pet activity", move || {
                     record_betting_pet_activity(
                         &activity_path,
                         user_id,
@@ -2298,10 +2261,12 @@ impl BettingInteractionHandler {
                         PetActivity::BetPlaced,
                         &activity_source,
                         activity_now,
-                    );
-                    Ok::<_, String>(())
+                    )
                 })
-                .await;
+                .await
+                {
+                    tracing::warn!(%error, user_id, guild_id, "failed to record bet pet activity");
+                }
                 if effects.match_bet_steady_bonus > 0 {
                     let base_bonus = cama_domain::economy_scaling::scale_minigame_jc_delta(
                         effects.match_bet_steady_bonus as f64,
@@ -2643,8 +2608,11 @@ impl BettingInteractionHandler {
         let Some(guild_id) = guild_id else {
             return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
         };
-        let is_admin =
-            manages_guild(Some(permissions)) || self.config.admin_user_ids.contains(&user_id);
+        let is_admin = cama_domain::permissions::is_admin(
+            &self.config.admin_user_ids,
+            user_id,
+            Some(permissions),
+        );
         if !is_admin && !self.take_rate("bets", guild_id, user_id, 1, Duration::from_secs(60))? {
             return respond_ephemeral(responder, "Please wait before using /bets again.").await;
         }
@@ -3195,8 +3163,11 @@ impl BettingInteractionHandler {
             }
             return response;
         }
-        let admin_bypass = self.config.admin_user_ids.contains(&user_id)
-            || manages_guild(Some(member_permissions));
+        let admin_bypass = cama_domain::permissions::is_admin(
+            &self.config.admin_user_ids,
+            user_id,
+            Some(member_permissions),
+        );
         let now = unix_now();
         if !bonus_spin {
             let path = self.database_path.clone();
@@ -3406,7 +3377,7 @@ impl BettingInteractionHandler {
             return respond_ephemeral(responder, "Please wait before using `/economy tip` again.")
                 .await;
         }
-        let target = parse_nested_user(options, "player")
+        let target = parse_nested_user(options, "player")?
             .ok_or_else(|| "Choose a player to tip.".to_owned())?;
         let amount = parse_nested_i64(options, "amount")
             .ok_or_else(|| "Amount must be positive.".to_owned())?;
@@ -3502,7 +3473,7 @@ impl BettingInteractionHandler {
                     let activity_path = self.database_path.clone();
                     let activity_source = format!("tip:{tip_id}");
                     let activity_now = unix_now();
-                    let _ = blocking("tip pet activity", move || {
+                    if let Err(error) = blocking("tip pet activity", move || {
                         record_betting_pet_activity(
                             &activity_path,
                             user_id,
@@ -3510,10 +3481,12 @@ impl BettingInteractionHandler {
                             PetActivity::TipSent,
                             &activity_source,
                             activity_now,
-                        );
-                        Ok::<_, String>(())
+                        )
                     })
-                    .await;
+                    .await
+                    {
+                        tracing::warn!(%error, user_id, guild_id, tip_id, "failed to record tip pet activity");
+                    }
                 }
                 let mut mana_notes = Vec::new();
                 if effects.green_steady_bonus > 0 {
@@ -3523,20 +3496,28 @@ impl BettingInteractionHandler {
                     );
                     let event_config = self.config.economy_events.clone();
                     let event_path = self.database_path.clone();
-                    let bonus =
-                        blocking("tip economy-event reward", move || {
-                            SqliteEconomyEventService::new(event_path, event_config)
-                                .adjust_reward_at(guild_id, base_bonus, unix_now())
-                        })
-                        .await
-                        .unwrap_or(base_bonus);
+                    let bonus = match blocking("tip economy-event reward", move || {
+                        SqliteEconomyEventService::new(event_path, event_config).adjust_reward_at(
+                            guild_id,
+                            base_bonus,
+                            unix_now(),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(bonus) => bonus,
+                        Err(error) => {
+                            tracing::warn!(%error, guild_id, user_id, "tip economy-event reward adjustment failed; using base bonus");
+                            base_bonus
+                        }
+                    };
                     if bonus > 0 {
                         let path = self.database_path.clone();
                         let metadata = json!({
                             "base_reward": effects.green_steady_bonus,
                             "adjusted_reward": bonus,
                         });
-                        if blocking("tip Green mana bonus", move || {
+                        match blocking("tip Green mana bonus", move || {
                             ShopRuntimeRepository::new(path)
                                 .adjust_balance(
                                     target,
@@ -3553,16 +3534,20 @@ impl BettingInteractionHandler {
                                 .map(|_| ())
                         })
                         .await
-                        .is_ok()
                         {
-                            mana_notes.push(format!("🌲 +{bonus} bonus to recipient"));
+                            Ok(()) => {
+                                mana_notes.push(format!("🌲 +{bonus} bonus to recipient"));
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, guild_id, user_id, target, "tip Green mana bonus failed");
+                            }
                         }
                     }
                 }
                 if effects.swamp_self_tax > 0 {
                     let path = self.database_path.clone();
                     let tax = effects.swamp_self_tax;
-                    if blocking("tip Swamp self tax", move || {
+                    match blocking("tip Swamp self tax", move || {
                         ShopRuntimeRepository::new(path)
                             .adjust_balance(
                                 user_id,
@@ -3575,21 +3560,31 @@ impl BettingInteractionHandler {
                             .map(|_| ())
                     })
                     .await
-                    .is_ok()
                     {
-                        mana_notes.push(format!("🌿 Swamp tax: -{tax}"));
+                        Ok(()) => {
+                            mana_notes.push(format!("🌿 Swamp tax: -{tax}"));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, guild_id, user_id, "tip Swamp self tax failed");
+                        }
                     }
                 }
                 if effects.swamp_siphon {
                     let path = self.database_path.clone();
                     let event_id = format!("tip:{user_id}:{target}:{}", unix_now());
                     let scale = self.config.minigame_jc_delta_scale;
-                    if let Ok(Some(siphoned)) = blocking("tip Swamp siphon", move || {
+                    match blocking("tip Swamp siphon", move || {
                         apply_swamp_siphon(&path, guild_id, user_id, scale, &event_id)
                     })
                     .await
                     {
-                        mana_notes.push(format!("🌿 Siphon: +{siphoned}"));
+                        Ok(Some(siphoned)) => {
+                            mana_notes.push(format!("🌿 Siphon: +{siphoned}"));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, guild_id, user_id, target, "tip Swamp siphon failed");
+                        }
                     }
                 }
                 if tithe > 0 {
@@ -3653,7 +3648,7 @@ impl BettingInteractionHandler {
             )
             .await;
         }
-        let target = parse_nested_user(options, "player")
+        let target = parse_nested_user(options, "player")?
             .ok_or_else(|| "Choose a player whose debt to pay.".to_owned())?;
         let amount = parse_nested_i64(options, "amount")
             .ok_or_else(|| "Amount must be positive.".to_owned())?;
@@ -3875,11 +3870,17 @@ impl BettingInteractionHandler {
         }
         let effects = {
             let path = self.database_path.clone();
-            blocking("loan mana effects", move || {
+            match blocking("loan mana effects", move || {
                 active_mana_effects(&path, user_id, guild_id)
             })
             .await
-            .unwrap_or_default()
+            {
+                Ok(effects) => effects,
+                Err(error) => {
+                    tracing::warn!(%error, guild_id, user_id, "loan mana effects lookup failed; using defaults");
+                    Default::default()
+                }
+            }
         };
         let modifiers = cama_domain::mana::apply_loan_modifiers(
             &effects,
@@ -3909,7 +3910,7 @@ impl BettingInteractionHandler {
                 if effects.swamp_self_tax > 0 {
                     let tax = effects.swamp_self_tax;
                     let path = self.database_path.clone();
-                    if blocking("loan Swamp self tax", move || {
+                    match blocking("loan Swamp self tax", move || {
                         ShopRuntimeRepository::new(path)
                             .adjust_balance(
                                 user_id,
@@ -3922,9 +3923,13 @@ impl BettingInteractionHandler {
                             .map(|_| ())
                     })
                     .await
-                    .is_ok()
                     {
-                        mana_notes.push(format!("🌿 Swamp tax: -{tax}"));
+                        Ok(()) => {
+                            mana_notes.push(format!("🌿 Swamp tax: -{tax}"));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, guild_id, user_id, "loan Swamp self tax failed");
+                        }
                     }
                 }
                 if effects.swamp_siphon {
@@ -3955,7 +3960,7 @@ impl BettingInteractionHandler {
                         format!("{title_prefix}🎪 LEGENDARY DEGEN MOVE 🎪"),
                         "You... you took out a loan while already in debt. The money went straight to your creditors. You're now even MORE in debt. Congratulations, you absolute degenerate."
                             .to_owned(),
-                        0x9B_59_B6,
+                        crate::embed_colors::DISCORD_PURPLE,
                     )
                 } else {
                     (
@@ -3964,7 +3969,7 @@ impl BettingInteractionHandler {
                             "The bank approves your request. {} {} deposited. You now owe {}. Good luck.",
                             loan.amount, JOPACOIN_EMOTE, loan.total_owed
                         ),
-                        0x2E_CC_71,
+                        crate::embed_colors::DISCORD_GREEN,
                     )
                 };
                 let fee_pct = modifiers.fee_rate * 100.0;
@@ -4226,7 +4231,7 @@ impl BettingInteractionHandler {
                 respond_ephemeral(responder, &content).await
             }
             "remove" => {
-                let target = parse_nested_user(options, "player");
+                let target = parse_nested_user(options, "player")?;
                 let position = parse_nested_i64(options, "position");
                 if target.is_some() && position.is_some() {
                     return respond_ephemeral(
@@ -4284,7 +4289,7 @@ impl BettingInteractionHandler {
                 respond_ephemeral(responder, &content).await
             }
             "set" => {
-                let Some(target_id) = parse_nested_user(options, "player") else {
+                let Some(target_id) = parse_nested_user(options, "player")? else {
                     return respond_ephemeral(
                         responder,
                         "Choose a target player when setting an investment.",
@@ -4387,8 +4392,11 @@ impl BettingInteractionHandler {
             return respond_ephemeral(responder, GUILD_ONLY_MESSAGE).await;
         };
         let action = parse_nested_string(options, "action").unwrap_or_else(|| "status".to_owned());
-        let is_tax_man =
-            manages_guild(Some(permissions)) || self.config.tax_man_user_ids.contains(&user_id);
+        let is_tax_man = cama_domain::permissions::is_admin(
+            &self.config.tax_man_user_ids,
+            user_id,
+            Some(permissions),
+        );
         if matches!(action.as_str(), "reset" | "votes" | "execute") && !is_tax_man {
             return respond_ephemeral(responder, "Only Tax Men can manage disbursement proposals.")
                 .await;
@@ -4964,7 +4972,7 @@ fn bounded_bet_team_fields(
 fn paginated_bet_embeds(title: &str, fields: Vec<(String, String)>) -> Vec<InteractionEmbed> {
     let title_chars = title.chars().count();
     let mut embeds = Vec::new();
-    let mut embed = InteractionEmbed::titled(title).color(0xF1_C4_0F);
+    let mut embed = InteractionEmbed::titled(title).color(crate::embed_colors::DISCORD_GOLD);
     let mut total_chars = title_chars;
 
     for (name, value) in fields {
@@ -4973,7 +4981,7 @@ fn paginated_bet_embeds(title: &str, fields: Vec<(String, String)>) -> Vec<Inter
             && (embed.fields.len() == MAX_FIELDS || total_chars + field_chars > TOTAL_LIMIT)
         {
             embeds.push(embed);
-            embed = InteractionEmbed::titled(title).color(0xF1_C4_0F);
+            embed = InteractionEmbed::titled(title).color(crate::embed_colors::DISCORD_GOLD);
             total_chars = title_chars;
         }
         total_chars += field_chars;
@@ -5370,14 +5378,8 @@ fn team_name(team: BettingTeam) -> &'static str {
     }
 }
 
-fn parse_user(options: &[InteractionOption], name: &str) -> Option<i64> {
-    options
-        .iter()
-        .find(|option| option.name == name)
-        .and_then(|option| match option.value {
-            InteractionValue::User { id, .. } => i64::try_from(id).ok(),
-            _ => None,
-        })
+fn parse_user(options: &[InteractionOption], name: &str) -> Result<Option<i64>, String> {
+    crate::option_ext::user_option(options, name).map(|user| user.map(|user| user.id))
 }
 
 fn parse_string(options: &[InteractionOption], name: &str) -> Option<String> {
@@ -5421,8 +5423,11 @@ fn parse_nested_i64(options: &[InteractionOption], name: &str) -> Option<i64> {
     parse_i64(parse_nested_options(options), name).or_else(|| parse_i64(options, name))
 }
 
-fn parse_nested_user(options: &[InteractionOption], name: &str) -> Option<i64> {
-    parse_user(parse_nested_options(options), name).or_else(|| parse_user(options, name))
+fn parse_nested_user(options: &[InteractionOption], name: &str) -> Result<Option<i64>, String> {
+    if let Some(id) = parse_user(parse_nested_options(options), name)? {
+        return Ok(Some(id));
+    }
+    parse_user(options, name)
 }
 
 fn qualified_name(name: &str, options: &[InteractionOption]) -> String {
@@ -5636,7 +5641,7 @@ fn balance_overview_embed(
         .description(format!(
             "{badge}A live, private view of your wallet, obligations, market positions, and ledger activity."
         ))
-        .color(0xF1C40F)
+        .color(crate::embed_colors::DISCORD_GOLD)
         .field(
             "Estimated Portfolio",
             format!(
@@ -5725,7 +5730,7 @@ fn balance_markets_embed(
             signed_portfolio_jc(summary.ev),
             format_jc(summary.max_payout),
         ))
-        .color(0x3498DB)
+        .color(crate::embed_colors::DISCORD_BLUE)
         .footer(footer);
     let start = (page - 1).saturating_mul(BALANCE_MARKET_PAGE_SIZE);
     let end = snapshot
@@ -6518,7 +6523,7 @@ fn wheel_result_embed(
             } else {
                 (
                     "🎉 Winner!".to_owned(),
-                    0x2ecc71,
+                    crate::embed_colors::DISCORD_GREEN,
                     format!("**+{value} JC**\n\nYou won **{value} {JOPACOIN_EMOTE}!**"),
                 )
             }
@@ -6723,7 +6728,7 @@ fn wheel_mechanic_embed_copy(mechanic: WheelMechanic, landed_label: &str) -> (St
         ),
         WheelMechanic::BlueShell => (
             "🔵 BLUE SHELL STRIKE! 🔵".to_owned(),
-            0x3498db,
+            crate::embed_colors::DISCORD_BLUE,
             "**BLUE**\n\n💥 Blue Shell targets the leader.\n\n*The price of being on top.*".to_owned(),
         ),
         WheelMechanic::LightningBolt => (
@@ -6816,7 +6821,7 @@ fn scrying_display_label(option: &WheelOption) -> String {
 fn wheel_bankrupt_preview_embed(preview: &str) -> InteractionEmbed {
     InteractionEmbed::titled("Wheel preview")
         .description(preview)
-        .color(0x34_98_DB)
+        .color(crate::embed_colors::DISCORD_BLUE)
 }
 
 /// The spinner's readable name for wheel embeds, which never resolve mention
@@ -6855,7 +6860,7 @@ fn wheel_interaction_prompt_embed(pending: &PendingWheelInteraction) -> Interact
                 .description(format!(
                     "🔮 {name}, the Island reveals two fates:\n\n**A:** {first}\n**B:** {second}\n\nChoose wisely. *(Blue mana: winnings reduced by 25%)*"
                 ))
-                .color(0x34_98_DB)
+                .color(crate::embed_colors::DISCORD_BLUE)
         }
         WheelInteractionKind::Reroll => InteractionEmbed::titled("Re-roll available")
             .description(format!(

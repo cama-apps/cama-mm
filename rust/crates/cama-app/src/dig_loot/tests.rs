@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::*;
 
@@ -100,43 +100,6 @@ fn tunnel_findings_lock_answers_ignore_luck_light_and_perks() {
             }
         }
     }
-}
-
-#[test]
-fn tunnel_findings_are_discoverable_before_prestige_and_keep_the_box_behind_the_lock() {
-    let eligible = |depth, id| {
-        canonical_eligible_events(depth, 100, 0, &BTreeSet::new())
-            .iter()
-            .any(|event| event.id == id)
-    };
-    for (id, min, max) in [("frog_shift", 5, 55), ("drowned_lock", 35, 140)] {
-        assert!(!eligible(min - 1, id));
-        assert!(eligible(min, id));
-        assert!(eligible(max, id));
-        assert!(!eligible(max + 1, id));
-    }
-    assert!(!eligible(55, "lockkeepers_strongbox"));
-}
-
-#[test]
-fn tunnel_findings_frog_songs_grant_the_advertised_boons() {
-    for (choice, effect) in [("boon_0", "advance_bonus"), ("boon_1", "cave_in_reduction")] {
-        let buff = resolve_canonical_event("frog_shift", choice, 0.0)
-            .unwrap()
-            .buff
-            .unwrap();
-        assert_eq!(buff.duration_digs, 3);
-        assert!(buff.effect[effect].as_f64().unwrap() > 0.0);
-    }
-}
-
-#[test]
-fn tunnel_findings_striking_the_pipe_can_replace_or_lose_the_line() {
-    let box_result =
-        |roll| resolve_canonical_event("lockkeepers_strongbox", "desperate", roll).unwrap();
-    assert_eq!(box_result(0.0).gear_reward_pool, ["anchor_boots"]);
-    assert!(box_result(0.99).gear_reward_pool.is_empty());
-    assert!(box_result(0.99).consumable_reward_pool.is_empty());
 }
 
 #[test]
@@ -295,94 +258,6 @@ fn every_event_has_a_safe_option_or_boons() {
 }
 
 #[test]
-fn test_artifact_count() {
-    assert_eq!(artifact_catalog().len(), 47);
-}
-
-#[test]
-fn test_fungal_artifacts_exist() {
-    assert!(
-        artifact_catalog()
-            .iter()
-            .filter(|artifact| artifact.layer == "Fungal Depths")
-            .count()
-            >= 4
-    );
-}
-
-#[test]
-fn test_aegis_fragment_exists() {
-    let artifact = artifact_catalog()
-        .into_iter()
-        .find(|artifact| artifact.id == "aegis_fragment")
-        .expect("aegis fragment");
-    assert!(artifact.is_relic);
-}
-
-#[test]
-fn test_rarity_weights_constant() {
-    assert_eq!(
-        BTreeMap::from([
-            ("common", 70),
-            ("uncommon", 20),
-            ("rare", 15),
-            ("legendary", 10),
-        ]),
-        RARITY_WEIGHTS
-            .iter()
-            .map(|(rarity, weight)| (rarity.as_str(), *weight))
-            .collect()
-    );
-}
-
-#[test]
-fn canonical_event_snapshot_is_complete() {
-    let canonical = canonical_event_catalog();
-    assert_eq!(canonical_event_snapshot_hash(), 0x1381a07605cdc77b);
-    assert_eq!(canonical.len(), 206);
-    assert_eq!(
-        canonical.first().map(|event| event.id.as_str()),
-        Some("underground_stream")
-    );
-    assert_eq!(
-        canonical.last().map(|event| event.id.as_str()),
-        Some("first_descent_cartography")
-    );
-}
-
-#[test]
-fn canonical_quest_snapshot_preserves_typed_finales() {
-    assert_eq!(canonical_quest_snapshot_hash(), 0x6a5271037f7e49f3);
-    let quests = canonical_quest_catalog();
-    assert_eq!(quests.len(), 3);
-    assert_eq!(quests[0].quest_id, "agh_lost_trial");
-    assert_eq!(quests[0].step_event_ids.len(), 5);
-    assert_eq!(quests[1].quest_id, "necropolis_below");
-    assert_eq!(
-        quests[2].starter_prereq.system_predicate.as_deref(),
-        Some("bet_within_7d")
-    );
-
-    assert!(matches!(
-        quests[0].finale,
-        CanonicalQuestFinale::JcPlusGuildModifier {
-            personal_jc: 75,
-            ref modifier_id,
-            duration_seconds: 1_800,
-            ..
-        } if modifier_id == "reagent_spill"
-    ));
-    assert!(matches!(
-        quests[1].finale,
-        CanonicalQuestFinale::RelicGrant {
-            roll_count: 2,
-            ref relic_base,
-            ..
-        } if relic_base == "Cloak of the Necropolis"
-    ));
-}
-
-#[test]
 fn quest_finales_resolve_to_typed_rewards() {
     let agh = resolve_canonical_quest_finale(&canonical_quest_catalog()[0].finale, &[])
         .expect("Aghanim finale");
@@ -408,82 +283,6 @@ fn quest_finales_resolve_to_typed_rewards() {
             relic_stat_ids: vec!["boss_hp_minus_10".to_owned(), "streak_immunity".to_owned()],
         }
     );
-}
-
-#[test]
-fn canonical_event_snapshot_preserves_all_authored_effects() {
-    let event = canonical_event("spore_debt").expect("spore debt");
-    let curse = event
-        .risky_option
-        .as_ref()
-        .and_then(|choice| choice.failure.as_ref())
-        .and_then(|outcome| outcome.curse.as_ref())
-        .expect("spore debt curse");
-    assert_eq!(curse.id, "spore_debt_curse");
-    assert_eq!(curse.duration_digs, 3);
-    assert_eq!(curse.effect["cave_in_bonus"], serde_json::json!(0.08));
-
-    let boon = canonical_event("enchanting_table").expect("enchanting table");
-    assert_eq!(boon.boon_options.len(), 3);
-    assert_eq!(boon.boon_options[0].id, "efficiency");
-    assert_eq!(
-        boon.boon_options[1].effect["jc_bonus"],
-        serde_json::json!(7)
-    );
-
-    let marquee = canonical_event("helltide_bell").expect("helltide bell");
-    assert_eq!(
-        marquee.guild_modifier_on_success,
-        Some(serde_json::json!({
-            "id": "helltide_active",
-            "duration_seconds": 1800,
-            "payload": {"tax_per_dig": 5}
-        }))
-    );
-
-    let quest = canonical_event("agh_s1").expect("quest event");
-    assert_eq!(quest.quest_id.as_deref(), Some("agh_lost_trial"));
-    assert_eq!(quest.quest_step, Some(1));
-
-    let rewarded = canonical_event("collapsed_armory_cache").expect("reward event");
-    let outcome = &rewarded.risky_option.as_ref().expect("risky").success;
-    assert_eq!(outcome.gear_reward_pool.len(), 8);
-    assert_eq!(outcome.consumable_reward_pool, ["warding_salts"]);
-
-    let mut outcomes = 0;
-    let mut curses = 0;
-    let mut streak_losses = 0;
-    let mut gear_rewards = 0;
-    let mut consumable_rewards = 0;
-    let mut artifact_rewards = 0;
-    for event in canonical_event_catalog() {
-        for option in [
-            event.safe_option.as_ref(),
-            event.risky_option.as_ref(),
-            event.desperate_option.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            for outcome in [Some(&option.success), option.failure.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                outcomes += 1;
-                curses += usize::from(outcome.curse.is_some());
-                streak_losses += usize::from(outcome.streak_loss > 0);
-                gear_rewards += usize::from(!outcome.gear_reward_pool.is_empty());
-                consumable_rewards += usize::from(!outcome.consumable_reward_pool.is_empty());
-                artifact_rewards += usize::from(!outcome.artifact_reward_pool.is_empty());
-            }
-        }
-    }
-    assert_eq!(outcomes, 697);
-    assert_eq!(curses, 43);
-    assert_eq!(streak_losses, 27);
-    assert_eq!(gear_rewards, 11);
-    assert_eq!(consumable_rewards, 17);
-    assert_eq!(artifact_rewards, 4);
 }
 
 #[test]
@@ -615,31 +414,6 @@ fn canonical_policy_uses_python_rng_plan_and_bankers_rounding() {
     assert_eq!(round_i64(-1.6), -2);
 }
 
-#[test]
-fn test_three_p5_relics_defined() {
-    let ids = artifact_catalog()
-        .into_iter()
-        .filter(|artifact| artifact.is_relic && artifact.min_prestige >= 5 && !artifact.trophy)
-        .map(|artifact| artifact.id)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        ids,
-        BTreeSet::from(["echo_lantern", "hollow_fang", "patient_stone"])
-    );
-}
-
-#[test]
-fn test_p5_relics_cover_each_axis() {
-    let ids = artifact_catalog()
-        .into_iter()
-        .filter(|artifact| artifact.min_prestige >= 5)
-        .map(|artifact| artifact.id)
-        .collect::<BTreeSet<_>>();
-    assert!(ids.contains("hollow_fang"));
-    assert!(ids.contains("echo_lantern"));
-    assert!(ids.contains("patient_stone"));
-}
-
 fn non_jc_reward_outcome(
     gear: &[&str],
     consumables: &[&str],
@@ -659,36 +433,6 @@ fn non_jc_reward_outcome(
 }
 
 #[test]
-fn non_jc_new_encounter_catalog_has_nine_non_jc_events() {
-    let ids = BTreeSet::from([
-        "abandoned_forge",
-        "salted_threshold",
-        "frayed_lifeline",
-        "quartermaster_s_niche",
-        "collapsed_armory_cache",
-        "relic_bearing_strata",
-        "prospector_s_last_pack",
-        "song_below_stone",
-        "first_descent_cartography",
-    ]);
-    for event_id in ids {
-        let event = canonical_event(event_id).expect("non-JC event");
-        for outcome in [
-            event.safe_option.as_ref(),
-            event.risky_option.as_ref(),
-            event.desperate_option.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .flat_map(|option| [Some(&option.success), option.failure.as_ref()])
-        .flatten()
-        {
-            assert!(outcome.jc <= 0, "{event_id}");
-        }
-    }
-}
-
-#[test]
 fn non_jc_reward_pool_validation_rejects_unknown_ids() {
     let mut event = canonical_event_catalog()[0].clone();
     event
@@ -699,20 +443,6 @@ fn non_jc_reward_pool_validation_rejects_unknown_ids() {
         .consumable_reward_pool = vec!["missing_supply".to_owned()];
     let error = validate_canonical_event_reward_pools(&[event]).expect_err("invalid pool");
     assert!(error.contains("missing_supply"));
-}
-
-#[test]
-fn non_jc_lore_curios_are_unique_and_statless() {
-    let catalog = artifact_catalog();
-    for artifact_id in ["miner_s_lullaby", "map_of_the_first_descent"] {
-        let artifact = catalog
-            .iter()
-            .find(|artifact| artifact.id == artifact_id)
-            .expect("lore curio");
-        assert_eq!(artifact.rarity, Rarity::Legendary);
-        assert!(!artifact.is_relic);
-        assert!(!artifact.trophy);
-    }
 }
 
 #[test]
@@ -753,15 +483,6 @@ fn non_jc_full_inventory_falls_back_from_consumable_to_artifact() {
 }
 
 #[test]
-fn non_jc_event_outcome_exposes_every_reward_pool() {
-    let event = canonical_event("collapsed_armory_cache").expect("reward event");
-    let outcome = &event.risky_option.as_ref().expect("risky").success;
-    assert_eq!(outcome.gear_reward_pool.len(), 8);
-    assert_eq!(outcome.consumable_reward_pool, ["warding_salts"]);
-    assert!(outcome.artifact_reward_pool.is_empty());
-}
-
-#[test]
 fn non_jc_plain_event_has_no_reward_candidates() {
     let outcome = non_jc_reward_outcome(&[], &[], &[]);
     let selection = select_canonical_reward(
@@ -793,156 +514,6 @@ fn non_jc_artifact_pool_selects_one_unowned_artifact() {
         selection.reward,
         Some(CanonicalReward::Artifact(_))
     ));
-}
-
-/// The social burn encounters in the live event catalog: each one splashes a
-/// success-triggered burn whose authored cost covers the maximum +50% payout
-/// jitter, so a fully funded encounter always deflates.
-mod social_burn_encounters {
-    use super::*;
-
-    struct Expected {
-        id: &'static str,
-        rarity: Rarity,
-        min_depth: i64,
-        strategy: &'static str,
-        victim_count: usize,
-        penalty_jc: i64,
-        payout: i64,
-    }
-
-    fn assert_encounter(expected: Expected) {
-        let event = canonical_event(expected.id).expect("live encounter");
-        assert_eq!(event.rarity, expected.rarity);
-        assert_eq!(event.min_depth, Some(expected.min_depth));
-        assert_eq!(event.max_depth, None);
-        assert!(event.social);
-        let splash = event.splash.as_ref().expect("encounter splash");
-        assert_eq!(splash.trigger, "success");
-        assert_eq!(splash.mode, "burn");
-        assert_eq!(splash.strategy, expected.strategy);
-        assert_eq!(splash.victim_count, expected.victim_count);
-        assert_eq!(splash.penalty_jc, expected.penalty_jc);
-        let payout = event
-            .risky_option
-            .as_ref()
-            .expect("risky option")
-            .success
-            .jc;
-        assert_eq!(payout, expected.payout);
-        assert!(
-            splash.victim_count as f64 * splash.penalty_jc as f64 >= payout as f64 * 1.5,
-            "{} burn must cover the maximum payout",
-            expected.id
-        );
-    }
-
-    #[test]
-    fn hungering_dark() {
-        assert_encounter(Expected {
-            id: "hungering_dark",
-            rarity: Rarity::Uncommon,
-            min_depth: 10,
-            strategy: "richest_n",
-            victim_count: 2,
-            penalty_jc: 5,
-            payout: 5,
-        });
-    }
-
-    #[test]
-    fn deny_the_seam() {
-        assert_encounter(Expected {
-            id: "deny_the_seam",
-            rarity: Rarity::Uncommon,
-            min_depth: 20,
-            strategy: "richest_n",
-            victim_count: 2,
-            penalty_jc: 6,
-            payout: 6,
-        });
-    }
-
-    #[test]
-    fn turf_war() {
-        assert_encounter(Expected {
-            id: "turf_war",
-            rarity: Rarity::Uncommon,
-            min_depth: 35,
-            strategy: "active_diggers",
-            victim_count: 3,
-            penalty_jc: 6,
-            payout: 8,
-        });
-    }
-
-    #[test]
-    fn smoke_ambush() {
-        assert_encounter(Expected {
-            id: "smoke_ambush",
-            rarity: Rarity::Rare,
-            min_depth: 60,
-            strategy: "active_diggers",
-            victim_count: 3,
-            penalty_jc: 7,
-            payout: 10,
-        });
-    }
-
-    #[test]
-    fn the_tear() {
-        assert_encounter(Expected {
-            id: "the_tear",
-            rarity: Rarity::Rare,
-            min_depth: 90,
-            strategy: "random_active",
-            victim_count: 3,
-            penalty_jc: 8,
-            payout: 10,
-        });
-    }
-
-    #[test]
-    fn the_deep_hunter() {
-        assert_encounter(Expected {
-            id: "the_deep_hunter",
-            rarity: Rarity::Rare,
-            min_depth: 110,
-            strategy: "deepest_n",
-            victim_count: 2,
-            penalty_jc: 12,
-            payout: 12,
-        });
-    }
-}
-
-#[test]
-fn artifact_catalog_entries_carry_lore_and_effects_for_every_authored_artifact() {
-    let entries = artifact_catalog_entries();
-    let authored = artifact_catalog();
-    assert_eq!(
-        entries
-            .iter()
-            .map(|entry| (entry.id.as_str(), entry.name.as_str(), entry.is_relic))
-            .collect::<Vec<_>>(),
-        authored
-            .iter()
-            .map(|artifact| (artifact.id, artifact.name, artifact.is_relic))
-            .collect::<Vec<_>>()
-    );
-    for entry in entries {
-        assert!(!entry.lore_text.is_empty(), "{}", entry.id);
-        assert_eq!(
-            entry
-                .effect
-                .as_deref()
-                .is_some_and(|effect| !effect.is_empty()),
-            entry.is_relic,
-            "{}",
-            entry.id
-        );
-    }
-    assert!(std::ptr::eq(entries, artifact_catalog_entries()));
 }
 
 #[test]

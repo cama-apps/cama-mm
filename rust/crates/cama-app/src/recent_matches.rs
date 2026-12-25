@@ -18,7 +18,7 @@ use crate::wrapped_media::decode_png;
 pub const DEFAULT_RECENT_MATCH_COUNT: usize = 10;
 pub const MAX_RECENT_MATCH_COUNT: usize = 50;
 pub const RECENT_MATCHES_PAGE_SIZE: usize = 10;
-const STEAM64_OFFSET: i64 = 76_561_197_960_265_728;
+use crate::player_mmr_fallback::STEAM_ID64_OFFSET as STEAM64_OFFSET;
 
 // Modern Discord dark palette
 const BG_CANVAS: Rgba = Rgba::rgb(0x1e, 0x1f, 0x22);
@@ -978,54 +978,16 @@ fn inside_rounded_rect(dx: i32, dy: i32, w: i32, h: i32, r: i32) -> bool {
 }
 
 fn resample_png(image: &DecodedPng, width: usize, height: usize) -> DecodedPng {
-    if image.width == 0 || image.height == 0 || width == 0 || height == 0 {
-        return DecodedPng {
-            width,
-            height,
-            pixels: vec![0_u8; width * height * 4],
-        };
-    }
-    let mut pixels = vec![0_u8; width * height * 4];
-    for dy in 0..height {
-        let y = ((dy as f32 + 0.5) * image.height as f32 / height as f32 - 0.5)
-            .clamp(0.0, (image.height - 1) as f32);
-        let y0 = y.floor() as usize;
-        let y1 = (y0 + 1).min(image.height - 1);
-        let fy = y - y0 as f32;
-        for dx in 0..width {
-            let x = ((dx as f32 + 0.5) * image.width as f32 / width as f32 - 0.5)
-                .clamp(0.0, (image.width - 1) as f32);
-            let x0 = x.floor() as usize;
-            let x1 = (x0 + 1).min(image.width - 1);
-            let fx = x - x0 as f32;
-            let mut alpha = 0.0;
-            let mut rgb = [0.0; 3];
-            for (sx, sy, weight) in [
-                (x0, y0, (1.0 - fx) * (1.0 - fy)),
-                (x1, y0, fx * (1.0 - fy)),
-                (x0, y1, (1.0 - fx) * fy),
-                (x1, y1, fx * fy),
-            ] {
-                let px = &image.pixels[(sy * image.width + sx) * 4..][..4];
-                let a = f32::from(px[3]) * weight;
-                alpha += a;
-                for c in 0..3 {
-                    rgb[c] += f32::from(px[c]) * a;
-                }
-            }
-            if alpha > 0.0 {
-                let out = &mut pixels[(dy * width + dx) * 4..][..4];
-                for c in 0..3 {
-                    out[c] = (rgb[c] / alpha).round() as u8;
-                }
-                out[3] = alpha.round() as u8;
-            }
-        }
-    }
     DecodedPng {
         width,
         height,
-        pixels,
+        pixels: crate::raster::resample_rgba(
+            image.width,
+            image.height,
+            &image.pixels,
+            width,
+            height,
+        ),
     }
 }
 

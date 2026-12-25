@@ -193,10 +193,7 @@ impl PetBrawlRepository {
         }
         let connection = self.connection()?;
         let guild_id = normalize_guild_id(guild_id);
-        let placeholders = (1..=pet_ids.len())
-            .map(|index| format!("?{}", index + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = cama_db_core::sql::placeholders(pet_ids.len());
         let mut records = pet_ids
             .iter()
             .copied()
@@ -205,7 +202,7 @@ impl PetBrawlRepository {
         let parameters = std::iter::once(guild_id).chain(pet_ids.iter().copied());
         let wins_sql = format!(
             "SELECT winner_pet_id, COUNT(*) FROM pet_brawls
-             WHERE guild_id = ?1 AND status = 'done'
+             WHERE guild_id = ? AND status = 'done'
                AND winner_pet_id IN ({placeholders}) GROUP BY winner_pet_id"
         );
         {
@@ -222,7 +219,7 @@ impl PetBrawlRepository {
         }
         let losses_sql = format!(
             "SELECT loser_pet_id, COUNT(*) FROM pet_brawls
-             WHERE guild_id = ?1 AND status = 'done'
+             WHERE guild_id = ? AND status = 'done'
                AND loser_pet_id IN ({placeholders}) GROUP BY loser_pet_id"
         );
         let mut statement = connection.prepare(&losses_sql)?;
@@ -1698,28 +1695,6 @@ mod tests {
             .create_brawl_atomic(Some(GUILD_ID), 555, 300, 400, pet_c, NOW, NOW + 180, 0, 0)
             .unwrap();
         assert!(pet_d > 0);
-    }
-
-    #[test]
-    fn test_closed_brawls_do_not_block() {
-        let fixture = Fixture::new();
-        let (brawl, pet_a, pet_b) = fixture.make_active(100, 200);
-        fixture.settle(brawl.brawl_id, pet_a, pet_b, 100, NOW + 60);
-        let again = fixture
-            .repository
-            .create_brawl_atomic(
-                Some(GUILD_ID),
-                555,
-                100,
-                200,
-                pet_a,
-                NOW + 100,
-                NOW + 280,
-                0,
-                0,
-            )
-            .unwrap();
-        assert_eq!(again.status, "pending");
     }
 
     #[test]

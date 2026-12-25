@@ -1251,7 +1251,7 @@ fn cover_reveals_the_bottom_of_the_illustration_inside_its_reserved_band() {
     let mut art = Canvas::new(WRAPPED_SLIDE_WIDTH, 540, sky);
     for y in 480..540 {
         for x in 0..WRAPPED_SLIDE_WIDTH {
-            art.set(x as i32, y, foreground);
+            art.set_pixel(x as i32, y, foreground);
         }
     }
     stage.art = Some(stage::PreparedArt {

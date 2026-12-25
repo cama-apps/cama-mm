@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Arc, Barrier, OnceLock};
 use std::thread;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
@@ -433,26 +433,6 @@ fn test_repay_loan_adds_fee_to_nonprofit() {
 }
 
 #[test]
-fn test_repay_loan_updates_fees_paid() {
-    let fixture = Fixture::new();
-    fixture.add_player(4_004, 200);
-    issue(&fixture, 4_004, 50).unwrap();
-    fixture
-        .repository
-        .execute_repayment_for_match_atomic(4_004, Some(TEST_GUILD_ID), MATCH)
-        .unwrap();
-    assert_eq!(
-        fixture
-            .repository
-            .get_state(4_004, Some(TEST_GUILD_ID))
-            .unwrap()
-            .unwrap()
-            .total_fees_paid,
-        10
-    );
-}
-
-#[test]
 fn test_repay_loan_can_push_into_debt() {
     let fixture = Fixture::new();
     fixture.add_player(4_005, 0);
@@ -464,53 +444,6 @@ fn test_repay_loan_can_push_into_debt() {
         .unwrap();
     assert_eq!(result.new_balance, -120);
     assert_eq!(fixture.balance(4_005), -120);
-}
-
-#[test]
-fn test_repay_no_outstanding_loan() {
-    let fixture = Fixture::new();
-    fixture.add_player(4_006, 100);
-    assert!(matches!(
-        fixture
-            .repository
-            .execute_repayment_for_match_atomic(4_006, Some(TEST_GUILD_ID), MATCH),
-        Err(LoanRepositoryError::NoOutstandingLoan)
-    ));
-}
-
-#[test]
-fn test_full_repayment_flow() {
-    let fixture = Fixture::new();
-    fixture.add_player(14_001, 0);
-    fixture
-        .repository
-        .execute_loan_atomic_at(14_001, Some(TEST_GUILD_ID), 50, 10, 60, 1_000, NOW)
-        .expect("issue canonical loan");
-    let fund_before = fixture.fund();
-
-    let result = fixture
-        .repository
-        .execute_repayment_for_match_atomic(14_001, Some(TEST_GUILD_ID), MATCH)
-        .expect("repay canonical loan");
-
-    assert_eq!(
-        (
-            result.principal,
-            result.fee,
-            result.total_owed,
-            result.balance_before,
-            result.new_balance,
-        ),
-        (50, 10, 60, 50, -10)
-    );
-    assert_eq!(fixture.balance(14_001), -10);
-    let state = fixture
-        .repository
-        .get_state(14_001, Some(TEST_GUILD_ID))
-        .unwrap()
-        .unwrap();
-    assert_eq!((state.outstanding_principal, state.outstanding_fee), (0, 0));
-    assert_eq!(fixture.fund() - fund_before, 10);
 }
 
 #[test]
@@ -604,24 +537,6 @@ fn test_get_state_no_loans() {
 }
 
 #[test]
-fn test_get_state_with_outstanding_loan() {
-    let fixture = Fixture::new();
-    fixture.add_player(6_002, 100);
-    issue(&fixture, 6_002, 50).unwrap();
-    let state = fixture
-        .repository
-        .get_state(6_002, Some(TEST_GUILD_ID))
-        .unwrap()
-        .unwrap();
-    assert_eq!(state.total_loans_taken, 1);
-    assert_eq!(
-        (state.outstanding_principal, state.outstanding_fee),
-        (50, 10)
-    );
-    assert_eq!(state.total_fees_paid, 0);
-}
-
-#[test]
 fn test_get_state_after_repayment() {
     let fixture = Fixture::new();
     fixture.add_player(6_003, 200);
@@ -637,13 +552,6 @@ fn test_get_state_after_repayment() {
         .unwrap();
     assert_eq!((state.total_loans_taken, state.total_fees_paid), (1, 10));
     assert_eq!((state.outstanding_principal, state.outstanding_fee), (0, 0));
-}
-
-#[test]
-fn test_loan_while_negative_flagged() {
-    let fixture = Fixture::new();
-    fixture.add_player(7_001, -100);
-    assert!(issue(&fixture, 7_001, 50).unwrap().was_negative_loan);
 }
 
 #[test]
@@ -682,71 +590,6 @@ fn test_negative_loans_counted() {
 }
 
 #[test]
-fn test_full_loan_cycle() {
-    let fixture = Fixture::new();
-    fixture.add_player(8_001, 0);
-    issue(&fixture, 8_001, 100).unwrap();
-    fixture.set_balance(8_001, 150);
-    let repayment = fixture
-        .repository
-        .execute_repayment_for_match_atomic(8_001, Some(TEST_GUILD_ID), MATCH)
-        .unwrap();
-    assert_eq!(repayment.total_owed, 120);
-    assert_eq!(fixture.balance(8_001), 30);
-    assert_eq!(fixture.fund(), 20);
-}
-
-#[test]
-fn test_loan_then_lose_everything() {
-    let fixture = Fixture::new();
-    fixture.add_player(8_002, 0);
-    issue(&fixture, 8_002, 100).unwrap();
-    fixture.set_balance(8_002, 0);
-    fixture
-        .repository
-        .execute_repayment_for_match_atomic(8_002, Some(TEST_GUILD_ID), MATCH)
-        .unwrap();
-    assert_eq!(fixture.balance(8_002), -120);
-}
-
-#[test]
-fn test_successful_loan() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    let result = issue(&fixture, 12_345, 50).unwrap();
-    assert_eq!(
-        (result.amount, result.fee, result.new_balance),
-        (50, 10, 60)
-    );
-    assert!(!result.was_negative_loan);
-}
-
-#[test]
-fn test_loan_updates_balance() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    issue(&fixture, 12_345, 50).unwrap();
-    assert_eq!(fixture.balance(12_345), 60);
-}
-
-#[test]
-fn test_loan_creates_outstanding() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    issue(&fixture, 12_345, 50).unwrap();
-    let state = fixture
-        .repository
-        .get_state(12_345, Some(TEST_GUILD_ID))
-        .unwrap()
-        .unwrap();
-    assert!(state.has_outstanding_loan());
-    assert_eq!(
-        (state.outstanding_principal, state.outstanding_fee),
-        (50, 10)
-    );
-}
-
-#[test]
 fn test_negative_loan_tracked() {
     let fixture = Fixture::new();
     fixture.add_player(12_345, -5);
@@ -761,65 +604,6 @@ fn test_negative_loan_tracked() {
             .negative_loans_taken,
         1
     );
-}
-
-#[test]
-fn test_successful_repayment() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    issue(&fixture, 12_345, 50).unwrap();
-    let result = fixture
-        .repository
-        .execute_repayment_for_match_atomic(12_345, Some(TEST_GUILD_ID), MATCH)
-        .unwrap();
-    assert_eq!(
-        (result.principal, result.fee, result.total_owed),
-        (50, 10, 60)
-    );
-}
-
-#[test]
-fn test_repayment_clears_outstanding() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    issue(&fixture, 12_345, 50).unwrap();
-    fixture
-        .repository
-        .execute_repayment_for_match_atomic(12_345, Some(TEST_GUILD_ID), MATCH)
-        .unwrap();
-    assert!(
-        !fixture
-            .repository
-            .get_state(12_345, Some(TEST_GUILD_ID))
-            .unwrap()
-            .unwrap()
-            .has_outstanding_loan()
-    );
-}
-
-#[test]
-fn test_repayment_adds_to_nonprofit() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    issue(&fixture, 12_345, 50).unwrap();
-    let result = fixture
-        .repository
-        .execute_repayment_for_match_atomic(12_345, Some(TEST_GUILD_ID), MATCH)
-        .unwrap();
-    assert_eq!(result.nonprofit_total, 10);
-    assert_eq!(fixture.fund(), 10);
-}
-
-#[test]
-fn test_no_outstanding_loan_fails() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_345, 10);
-    assert!(matches!(
-        fixture
-            .repository
-            .execute_repayment_for_match_atomic(12_345, Some(TEST_GUILD_ID), MATCH),
-        Err(LoanRepositoryError::NoOutstandingLoan)
-    ));
 }
 
 #[test]
@@ -864,11 +648,6 @@ fn test_reset_without_state_row_is_noop() {
     );
 }
 
-/// The stable identity an idempotent transfer needs.
-fn spin_context() -> LedgerContext<'static> {
-    LedgerContext::new("test", "tithe").related("wheel_spin", "spin")
-}
-
 #[test]
 fn nonprofit_credit_once_recovers_the_first_receipt_without_minting_again() {
     let fixture = Fixture::new();
@@ -899,97 +678,6 @@ fn nonprofit_credit_once_recovers_the_first_receipt_without_minting_again() {
     );
     assert_eq!(fixture.fund(), 7);
     assert_eq!(fixture.ledger_count(), 1);
-}
-
-#[test]
-fn test_missing_player_raises_and_mints_nothing() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .add_to_nonprofit_fund(Some(TEST_GUILD_ID), 40, None)
-        .unwrap();
-    assert!(matches!(
-        fixture
-            .repository
-            .transfer_balance_to_nonprofit_once_atomic(
-                999_999_999,
-                Some(TEST_GUILD_ID),
-                20,
-                &spin_context()
-            ),
-        Err(LoanRepositoryError::PlayerNotFound)
-    ));
-    assert_eq!(fixture.fund(), 40);
-}
-
-#[test]
-fn test_transfer_rejects_non_positive_amounts_without_moving_balance() {
-    let fixture = Fixture::new();
-    fixture.add_player(88_004, 50);
-    for amount in [0, -5] {
-        assert!(matches!(
-            fixture
-                .repository
-                .transfer_balance_to_nonprofit_once_atomic(
-                    88_004,
-                    Some(TEST_GUILD_ID),
-                    amount,
-                    &spin_context()
-                ),
-            Err(LoanRepositoryError::InvalidFundAmount)
-        ));
-    }
-    assert_eq!(fixture.balance(88_004), 50);
-    assert_eq!(fixture.fund(), 0);
-    assert_eq!(fixture.ledger_count(), 0);
-}
-
-#[test]
-fn test_transfer_once_debits_a_retried_identity_only_once() {
-    let fixture = Fixture::new();
-    fixture.add_player(88_005, 50);
-    let context = LedgerContext::new("gamba", "gamba chain reaction loss reserve credit")
-        .related("wheel_spin", "1:88005:abc");
-    let first = fixture
-        .repository
-        .transfer_balance_to_nonprofit_once_atomic(88_005, Some(TEST_GUILD_ID), 20, &context)
-        .unwrap();
-    let retry = fixture
-        .repository
-        .transfer_balance_to_nonprofit_once_atomic(88_005, Some(TEST_GUILD_ID), 35, &context)
-        .unwrap();
-    assert_eq!(
-        first,
-        NonprofitCreditReceipt {
-            amount: 20,
-            total: 20,
-            applied: true,
-        }
-    );
-    assert_eq!(
-        retry,
-        NonprofitCreditReceipt {
-            amount: 20,
-            total: 20,
-            applied: false,
-        }
-    );
-    assert_eq!(fixture.balance(88_005), 30);
-    assert_eq!(fixture.fund(), 20);
-    assert!(matches!(
-        fixture
-            .repository
-            .transfer_balance_to_nonprofit_once_atomic(
-                88_005,
-                Some(TEST_GUILD_ID),
-                5,
-                &LedgerContext {
-                    related_id: None,
-                    ..spin_context()
-                }
-            ),
-        Err(LoanRepositoryError::MissingIdempotencyContext)
-    ));
 }
 
 #[test]
@@ -1204,41 +892,6 @@ fn loan_and_repayment_emit_contextual_ledger_rows_and_leave_no_context() {
         .unwrap();
     assert_eq!(sources, ["loan", "loan_repayment", "loan_repayment"]);
     assert_eq!(fixture.context_count(), 0);
-}
-
-#[test]
-fn fee_only_state_is_not_bulk_outstanding() {
-    let fixture = Fixture::new();
-    fixture.outstanding(-91_001, 0, 0, 99);
-    assert!(
-        fixture
-            .repository
-            .get_outstanding_borrower_ids(&[-91_001], None)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn absent_nonprofit_row_reads_as_zero() {
-    let fixture = Fixture::new();
-    let raw = fixture
-        .connection()
-        .query_row(
-            "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
-            [OTHER_GUILD_ID],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .unwrap();
-    assert_eq!(raw, None);
-    assert_eq!(
-        fixture
-            .repository
-            .get_nonprofit_fund(Some(OTHER_GUILD_ID))
-            .unwrap(),
-        0
-    );
 }
 
 #[test]

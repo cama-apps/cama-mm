@@ -315,11 +315,7 @@ impl Default for MinerAllocation {
 
 #[must_use]
 pub fn sanitize_backstory(value: &str, max_chars: usize) -> String {
-    value
-        .replace('@', "(at)")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    cama_domain::formatting::collapse_whitespace(&value.replace('@', "(at)"))
         .chars()
         .take(max_chars)
         .collect()

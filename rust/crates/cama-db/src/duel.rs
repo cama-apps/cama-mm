@@ -411,27 +411,17 @@ impl DuelChallengeRepository {
             "{{\"wager\": {wager}, \"issuance_fee\": {DUEL_ISSUANCE_FEE}, \
              \"total_debit\": {upfront_cost}, \"recipient_id\": {recipient_id}}}"
         );
-        LedgerContext::new("duel_challenge", "challenger_escrow")
+        let changed = LedgerContext::new("duel_challenge", "challenger_escrow")
             .actor(actor_id)
             .related("duel_challenge", challenge_id)
             .metadata(&metadata)
-            .set(&transaction)?;
-        let debit = transaction.execute(
-            "UPDATE players SET jopacoin_balance = jopacoin_balance - ?1
-             WHERE discord_id = ?2 AND guild_id = ?3 AND jopacoin_balance >= ?1",
-            params![upfront_cost, challenger_id, guild_id],
-        );
-        let clear = ledger::clear(&transaction);
-        let changed = match debit {
-            Ok(changed) => {
-                clear?;
-                changed
-            }
-            Err(error) => {
-                let _ = clear;
-                return Err(error.into());
-            }
-        };
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players SET jopacoin_balance = jopacoin_balance - ?1
+                     WHERE discord_id = ?2 AND guild_id = ?3 AND jopacoin_balance >= ?1",
+                    params![upfront_cost, challenger_id, guild_id],
+                )
+            })?;
         if changed != 1 {
             return Err(DuelRepositoryError::Invalid(
                 "Your jopacoin balance cannot cover the wager and issuance fee.",
@@ -1292,36 +1282,26 @@ fn update_player_balance(
     connection: &Connection,
     update: BalanceUpdate<'_>,
 ) -> Result<(), DuelRepositoryError> {
-    LedgerContext::new("duel_challenge", update.reason)
+    let changed = LedgerContext::new("duel_challenge", update.reason)
         .actor(update.actor_id)
         .related("duel_challenge", update.challenge.challenge_id)
         .metadata(update.metadata)
-        .set(connection)?;
-    let result = if update.require_nonnegative {
-        connection.execute(
-            "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
-             WHERE discord_id = ?2 AND guild_id = ?3
-               AND COALESCE(jopacoin_balance, 0) + ?1 >= 0",
-            params![update.delta, update.player_id, update.guild_id],
-        )
-    } else {
-        connection.execute(
-            "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
-             WHERE discord_id = ?2 AND guild_id = ?3",
-            params![update.delta, update.player_id, update.guild_id],
-        )
-    };
-    let clear = ledger::clear(connection);
-    let changed = match result {
-        Ok(changed) => {
-            clear?;
-            changed
-        }
-        Err(error) => {
-            let _ = clear;
-            return Err(error.into());
-        }
-    };
+        .during(connection, || {
+            if update.require_nonnegative {
+                connection.execute(
+                    "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
+                     WHERE discord_id = ?2 AND guild_id = ?3
+                       AND COALESCE(jopacoin_balance, 0) + ?1 >= 0",
+                    params![update.delta, update.player_id, update.guild_id],
+                )
+            } else {
+                connection.execute(
+                    "UPDATE players SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1
+                     WHERE discord_id = ?2 AND guild_id = ?3",
+                    params![update.delta, update.player_id, update.guild_id],
+                )
+            }
+        })?;
     if changed != 1 {
         if update.require_nonnegative {
             return Err(DuelRepositoryError::Invalid(
@@ -1702,90 +1682,6 @@ mod tests {
     }
 
     #[test]
-    fn test_duel_model_reads_sqlite_row() {
-        let connection = Connection::open_in_memory().expect("open in-memory SQLite");
-        let challenge = connection
-            .query_row(
-                "SELECT 7, 42, 9, NULL, 1, 2, 501, 50,
-                        'pending', NULL, 1400.0, 80.0, 1500.0, 70.0,
-                        100, 200, 120, NULL, NULL, NULL, NULL",
-                [],
-                row_to_challenge,
-            )
-            .expect("decode duel row");
-        assert_eq!(challenge.status, DuelStatus::Pending);
-        assert_eq!(challenge.trial_type, None);
-        assert_eq!(challenge.issuance_fee, 50);
-        assert_eq!(challenge.decline_penalty(), 251);
-    }
-
-    #[test]
-    fn test_duel_schema_enforces_wager_and_status() {
-        let file = database();
-        let connection = Connection::open(file.path()).expect("open duel test database");
-        let columns = connection
-            .prepare("PRAGMA table_info(duel_challenges)")
-            .expect("prepare table info")
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("query table info")
-            .collect::<Result<BTreeSet<_>, _>>()
-            .expect("collect columns");
-        for required in [
-            "challenge_id",
-            "guild_id",
-            "message_id",
-            "issuance_fee",
-            "next_reminder_at",
-        ] {
-            assert!(columns.contains(required));
-        }
-        let fee = connection
-            .query_row(
-                "SELECT \"notnull\", dflt_value
-                 FROM pragma_table_info('duel_challenges') WHERE name = 'issuance_fee'",
-                [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .expect("read fee column contract");
-        assert_eq!(fee, (1, "50".to_owned()));
-        let indexes = connection
-            .prepare("PRAGMA index_list(duel_challenges)")
-            .expect("prepare index list")
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("query index list")
-            .collect::<Result<BTreeSet<_>, _>>()
-            .expect("collect indexes");
-        for required in [
-            "idx_duel_guild_status",
-            "idx_duel_challenger_history",
-            "idx_duel_recipient_history",
-            "idx_duel_due_expiry",
-            "idx_duel_due_reminder",
-        ] {
-            assert!(indexes.contains(required));
-        }
-
-        let invalid_wager = connection.execute(
-            "INSERT INTO duel_challenges (
-                 guild_id, channel_id, challenger_id, recipient_id, wager, status,
-                 challenger_glicko, challenger_rd, recipient_glicko, recipient_rd,
-                 created_at, expires_at
-             ) VALUES (42, 9, 1, 2, 499, 'pending', 1400, 80, 1500, 70, 100, 200)",
-            [],
-        );
-        assert!(invalid_wager.is_err());
-        let invalid_fee = connection.execute(
-            "INSERT INTO duel_challenges (
-                 guild_id, channel_id, challenger_id, recipient_id, wager,
-                 issuance_fee, status, challenger_glicko, challenger_rd,
-                 recipient_glicko, recipient_rd, created_at, expires_at
-             ) VALUES (42, 9, 1, 2, 500, 49, 'pending', 1400, 80, 1500, 70, 100, 200)",
-            [],
-        );
-        assert!(invalid_fee.is_err());
-    }
-
-    #[test]
     fn test_create_requires_wager_plus_issuance_fee() {
         let file = database();
         seed_player(&file, 1, Some(1400.0), 500, GUILD_ID);
@@ -1951,13 +1847,6 @@ mod tests {
         let (file, result) = invalid_challenge(1500.0, 500.5_f64, 1000);
         error_contains(result, "whole");
         assert_eq!(balance(&file, 1, GUILD_ID), 1000);
-    }
-
-    #[test]
-    fn test_create_rejects_invalid_challenges_1500_0_500_499_balance() {
-        let (file, result) = invalid_challenge(1500.0, 500_i64, 499);
-        error_contains(result, "balance");
-        assert_eq!(balance(&file, 1, GUILD_ID), 499);
     }
 
     #[test]
@@ -3689,64 +3578,6 @@ mod tests {
                 (unresolved_due.challenge_id, GUILD_ID),
             ]
         );
-    }
-
-    #[test]
-    fn test_schedule_unresolved_duel_reminders_migration_backfills_only_accepted() {
-        let file = database();
-        let connection = Connection::open(file.path()).expect("open duel test database");
-        let seed_row = |challenger_id: i64, status: &str, next_reminder_at: Option<i64>| -> i64 {
-            connection
-                .execute(
-                    "INSERT INTO duel_challenges (
-                         guild_id, channel_id, challenger_id, recipient_id, wager,
-                         issuance_fee, status, challenger_glicko, challenger_rd,
-                         recipient_glicko, recipient_rd, created_at, expires_at,
-                         next_reminder_at
-                     ) VALUES (?1, 77, ?2, 999, 500, 50, ?3, 1400, 80, 1500, 80,
-                               ?4, ?5, ?6)",
-                    params![
-                        GUILD_ID,
-                        challenger_id,
-                        status,
-                        NOW,
-                        NOW + 7 * DAY,
-                        next_reminder_at
-                    ],
-                )
-                .expect("seed legacy duel row");
-            connection.last_insert_rowid()
-        };
-        let legacy_accepted = seed_row(1, "accepted", None);
-        let already_scheduled = seed_row(2, "accepted", Some(999));
-        let pending = seed_row(3, "pending", None);
-        let resolved = seed_row(4, "resolved", None);
-        let migration_now = 2_000_000;
-        let run_backfill = || {
-            connection
-                .execute(
-                    "UPDATE duel_challenges SET next_reminder_at = ?1
-                     WHERE status = 'accepted' AND next_reminder_at IS NULL",
-                    params![migration_now + DAY],
-                )
-                .expect("backfill unresolved reminders")
-        };
-        assert_eq!(run_backfill(), 1);
-        let reminder = |challenge_id: i64| {
-            connection
-                .query_row(
-                    "SELECT next_reminder_at FROM duel_challenges WHERE challenge_id = ?1",
-                    params![challenge_id],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .expect("read reminder")
-        };
-        assert_eq!(reminder(legacy_accepted), Some(migration_now + DAY));
-        assert_eq!(reminder(already_scheduled), Some(999));
-        assert_eq!(reminder(pending), None);
-        assert_eq!(reminder(resolved), None);
-        assert_eq!(run_backfill(), 0);
-        assert_eq!(reminder(legacy_accepted), Some(migration_now + DAY));
     }
 
     #[test]

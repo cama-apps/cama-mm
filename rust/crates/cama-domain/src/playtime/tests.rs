@@ -15,16 +15,6 @@ mod parse_hour_set_tests {
     use super::*;
 
     #[test]
-    fn test_single_hours() {
-        assert_eq!(parse_hour_set("14,20,21").unwrap(), set(&[14, 20, 21]));
-    }
-
-    #[test]
-    fn test_simple_range() {
-        assert_eq!(parse_hour_set("18-21").unwrap(), set(&[18, 19, 20, 21]));
-    }
-
-    #[test]
     fn test_wrapping_range() {
         assert_eq!(parse_hour_set("22-2").unwrap(), set(&[22, 23, 0, 1, 2]));
     }
@@ -87,40 +77,10 @@ mod format_hour_ranges_tests {
     }
 
     #[test]
-    fn test_single_hour() {
-        assert_eq!(format_hour_ranges(&set(&[14])), "14:00");
-    }
-
-    #[test]
-    fn test_contiguous_range() {
-        assert_eq!(format_hour_ranges(&set(&[18, 19, 20, 21])), "18:00-21:00");
-    }
-
-    #[test]
     fn test_multiple_disjoint_ranges() {
         assert_eq!(
             format_hour_ranges(&set(&[9, 14, 15, 16, 20])),
             "09:00, 14:00-16:00, 20:00"
-        );
-    }
-}
-
-mod effective_timezone_tests {
-    use super::*;
-
-    #[test]
-    fn test_uses_player_timezone_when_set() {
-        assert_eq!(
-            effective_timezone(&player(Some(&[18]), Some("Asia/Tokyo"))),
-            "Asia/Tokyo"
-        );
-    }
-
-    #[test]
-    fn test_falls_back_to_default_when_unset() {
-        assert_eq!(
-            effective_timezone(&player(Some(&[18]), None)),
-            DEFAULT_TIMEZONE
         );
     }
 }

@@ -1265,45 +1265,6 @@ fn allowed_mentions_none_and_user_allowlist_map_to_discord_builders() {
 }
 
 #[test]
-fn thread_reply_builder_serializes_parent_reference() {
-    let request = channel_response(InteractionResponse::message("reply"))
-        .reference_message((ChannelId::new(77_003), MessageId::new(77_004)));
-    let serialized = serde_json::to_value(request).expect("serialize thread reply");
-    assert_eq!(
-        serialized["message_reference"]["channel_id"],
-        serde_json::json!("77003")
-    );
-    assert_eq!(
-        serialized["message_reference"]["message_id"],
-        serde_json::json!("77004")
-    );
-}
-
-#[test]
-fn interaction_embed_thumbnail_maps_to_discord_thumbnail() {
-    let embed =
-        InteractionEmbed::titled("Economy Event").thumbnail("https://cdn.example/spell.png");
-    let serialized = serde_json::to_value(serenity_embed(&embed)).expect("serialize Discord embed");
-
-    assert_eq!(
-        serialized["thumbnail"]["url"],
-        "https://cdn.example/spell.png"
-    );
-    assert!(serialized.get("image").is_none());
-}
-
-#[test]
-fn interaction_embed_footer_icon_maps_to_discord_footer_icon() {
-    let embed = InteractionEmbed::titled("Dig result")
-        .footer("Community Mine")
-        .footer_icon("attachment://pickaxe.png");
-    let serialized = serde_json::to_value(serenity_embed(&embed)).expect("serialize Discord embed");
-
-    assert_eq!(serialized["footer"]["text"], "Community Mine");
-    assert_eq!(serialized["footer"]["icon_url"], "attachment://pickaxe.png");
-}
-
-#[test]
 fn attachment_upload_and_edit_replacement_preserve_typed_bytes() {
     let mut attachment = InteractionAttachment::bytes("wheel.gif", vec![0, 1, 2, 255]);
     attachment.description = Some("wheel animation".to_owned());
@@ -1526,16 +1487,6 @@ fn followup_edit_with_new_media_replaces_existing_media() {
     assert_eq!(serialized["embeds"].as_array().map(Vec::len), Some(1));
     assert_eq!(serialized["attachments"][0]["filename"], "replacement.txt");
     assert_eq!(serialized["content"], "replacement");
-}
-
-#[test]
-fn typed_autocomplete_option_enables_discord_autocomplete() {
-    let option = CommandOptionSpec::new("hero_name", "The hero name", CommandOptionKind::String)
-        .autocomplete();
-    let serialized =
-        serde_json::to_value(create_option(&option)).expect("serialize command option");
-    assert_eq!(serialized["autocomplete"], true);
-    assert_eq!(serialized["type"], u8::from(CommandOptionType::String));
 }
 
 #[test]

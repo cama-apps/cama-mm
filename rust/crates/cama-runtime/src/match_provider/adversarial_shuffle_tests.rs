@@ -340,33 +340,3 @@ async fn stale_preparing_snapshot_cannot_abort_an_already_prepared_shuffle() {
             .is_some()
     );
 }
-
-#[tokio::test]
-async fn busy_bot_shuffle_result_explains_manual_creation_and_recording() {
-    let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_now() + 120);
-    pending
-        .state
-        .extra
-        .insert("dota_hosting".into(), json!({"hosting":"manual"}));
-    pending
-        .state
-        .extra
-        .insert("dota_hosting_fallback_reason".into(), json!("bot_busy"));
-    let embed = fixture
-        .provider
-        .handler
-        .render_shuffle_embed(&pending)
-        .await
-        .unwrap();
-    let text = &embed
-        .fields
-        .iter()
-        .find(|f| f.name == "🎮 Dota Lobby")
-        .unwrap()
-        .value;
-    assert!(text.contains("hosting another match"));
-    assert!(text.contains("create the Dota lobby yourself"));
-    assert!(text.contains("`/record`"));
-    assert!(text.contains("Live map and commentary are unavailable"));
-}

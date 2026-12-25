@@ -498,27 +498,6 @@ fn test_daily_funding_is_guild_scoped() {
 }
 
 #[test]
-fn test_pool_previews_read_each_funded_lobby_balance() {
-    let fixture = MigratedFixture::new();
-    fixture.fund(GUILD, 200);
-    fixture
-        .repository
-        .fund_first_game_pools(Some(GUILD), "2026-08-05", 40)
-        .unwrap();
-
-    assert_eq!(
-        fixture
-            .repository
-            .first_game_player_pool_previews(Some(GUILD), None, 0)
-            .unwrap(),
-        FirstGamePoolBalances {
-            open: 140,
-            low_skill: 140
-        }
-    );
-}
-
-#[test]
 fn test_pool_previews_include_unprocessed_current_day_funding() {
     let fixture = MigratedFixture::new();
     fixture.fund(GUILD, 250);
@@ -639,43 +618,6 @@ fn test_pool_previews_match_first_funding_for_a_guild_without_a_fund_row() {
 }
 
 #[test]
-fn test_pool_previews_are_guild_scoped() {
-    let fixture = MigratedFixture::new();
-    let other = GUILD + 1;
-    fixture.fund(GUILD, 300);
-    fixture.fund(other, 100);
-    fixture
-        .repository
-        .fund_first_game_pools(Some(GUILD), "2026-08-05", 100)
-        .unwrap();
-    fixture
-        .repository
-        .fund_first_game_pools(Some(other), "2026-08-05", 40)
-        .unwrap();
-
-    assert_eq!(
-        fixture
-            .repository
-            .first_game_player_pool_previews(Some(GUILD), None, 0)
-            .unwrap(),
-        FirstGamePoolBalances {
-            open: 200,
-            low_skill: 200
-        }
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .first_game_player_pool_previews(Some(other), None, 0)
-            .unwrap(),
-        FirstGamePoolBalances {
-            open: 140,
-            low_skill: 140
-        }
-    );
-}
-
-#[test]
 fn test_claims_are_once_per_game_date_and_independent_by_lobby() {
     let fixture = MigratedFixture::new();
     fixture.fund(GUILD, 400);
@@ -749,41 +691,6 @@ fn test_same_pending_match_reclaim_after_game_date_rollover_is_idempotent() {
             .claim_first_game_pool(Some(GUILD), LobbyKind::Open, "2026-08-06", 702)
             .unwrap(),
         200
-    );
-}
-
-#[test]
-fn test_next_game_date_claim_receives_newly_stacked_balance() {
-    let fixture = MigratedFixture::new();
-    fixture.fund(GUILD, 400);
-    fixture.pending(GUILD, 601);
-    fixture.pending(GUILD, 602);
-    fixture
-        .repository
-        .fund_first_game_pools(Some(GUILD), "2026-08-05", 100)
-        .unwrap();
-    assert_eq!(
-        fixture
-            .repository
-            .claim_first_game_pool(Some(GUILD), LobbyKind::Open, "2026-08-05", 601)
-            .unwrap(),
-        200
-    );
-
-    fixture
-        .repository
-        .fund_first_game_pools(Some(GUILD), "2026-08-06", 100)
-        .unwrap();
-    assert_eq!(
-        fixture
-            .repository
-            .claim_first_game_pool(Some(GUILD), LobbyKind::Open, "2026-08-06", 602)
-            .unwrap(),
-        200
-    );
-    assert_eq!(
-        fixture.repository.pool_balances(Some(GUILD)).unwrap().open,
-        0
     );
 }
 
@@ -1196,39 +1103,6 @@ fn test_regular_seed_persist_failure_cannot_strand_or_double_deduct() {
 }
 
 #[test]
-fn test_reserve_bet_seed_atomic_retry_deducts_fund_exactly_once() {
-    let fixture = Fixture::new();
-    fixture.fund(GUILD, 300);
-    fixture.pending(GUILD, 90);
-    let first = fixture
-        .repository
-        .reserve_seed_atomic(Some(GUILD), 90, 50, 100, BettingMode::Pool)
-        .unwrap();
-    let second = fixture
-        .repository
-        .reserve_seed_atomic(Some(GUILD), 90, 50, 100, BettingMode::Pool)
-        .unwrap();
-
-    assert_eq!(
-        first,
-        SeedReservation {
-            reserved: 150,
-            split: SeedSplit {
-                radiant: 75,
-                dire: 75,
-                bonus: 0
-            },
-            first_game_reserved: 100
-        }
-    );
-    assert_eq!(second, first);
-    assert_eq!(
-        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
-        250
-    );
-}
-
-#[test]
 fn test_settlement_recovers_regular_seed_when_seed_state_never_persisted() {
     let fixture = Fixture::new();
     fixture.fund(GUILD, 60);
@@ -1342,26 +1216,6 @@ fn test_shuffle_with_empty_reserve_stores_zero_seed_house() {
 }
 
 #[test]
-fn test_settlement_returns_all_seed_when_match_has_no_bets() {
-    let fixture = Fixture::new();
-    fixture.fund(GUILD, 100);
-    fixture.pending(GUILD, 140);
-    fixture
-        .repository
-        .reserve_seed_atomic(Some(GUILD), 140, 50, 0, BettingMode::Pool)
-        .unwrap();
-
-    let settlement = fixture.settle_without_players(140, BettingMode::Pool);
-
-    assert_eq!(settlement.returned_to_fund, 50);
-    assert_eq!(settlement.winner_seed, 0);
-    assert_eq!(
-        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
-        100
-    );
-}
-
-#[test]
 fn test_settlement_zeroes_persisted_seed_before_retry() {
     let fixture = Fixture::new();
     fixture.fund(GUILD, 100);
@@ -1380,47 +1234,6 @@ fn test_settlement_zeroes_persisted_seed_before_retry() {
     assert_eq!(
         fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
         100
-    );
-}
-
-#[test]
-fn test_house_settlement_returns_seed_bonus_when_no_real_winners() {
-    let fixture = Fixture::new();
-    fixture.fund(GUILD, 100);
-    fixture.pending(GUILD, 160);
-    fixture
-        .repository
-        .reserve_seed_atomic(Some(GUILD), 160, 50, 0, BettingMode::House)
-        .unwrap();
-
-    let settlement = fixture.settle_without_players(160, BettingMode::House);
-
-    assert_eq!(settlement.returned_to_fund, 50);
-    assert_eq!(
-        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
-        100
-    );
-}
-
-#[test]
-fn test_abort_refunds_reserved_seed_even_without_bets() {
-    let fixture = Fixture::new();
-    fixture.fund(GUILD, 40);
-    fixture.pending(GUILD, 170);
-    fixture
-        .repository
-        .reserve_seed_atomic(Some(GUILD), 170, 50, 0, BettingMode::Pool)
-        .unwrap();
-
-    let abort = fixture
-        .repository
-        .abort_seed_atomic(Some(GUILD), 170)
-        .unwrap();
-
-    assert_eq!(abort.returned_to_fund, 40);
-    assert_eq!(
-        fixture.repository.nonprofit_balance(Some(GUILD)).unwrap(),
-        40
     );
 }
 

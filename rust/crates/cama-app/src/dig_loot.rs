@@ -454,11 +454,7 @@ pub enum CanonicalQuestFinaleOutcome {
 /// generated snapshot is regenerated whenever the Python catalog changes.
 #[must_use]
 pub fn canonical_event_snapshot_hash() -> u64 {
-    CANONICAL_EVENT_JSON
-        .bytes()
-        .fold(0xcbf29ce484222325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        })
+    cama_domain::digest::fnv1a_64(CANONICAL_EVENT_JSON.as_bytes())
 }
 
 /// Resolve one authored event choice without touching persistence.  The
@@ -1169,11 +1165,7 @@ const CANONICAL_QUEST_JSON: &str = include_str!("dig_quest_catalog.json");
 /// Stable checksum for the generated quest/finale snapshot.
 #[must_use]
 pub fn canonical_quest_snapshot_hash() -> u64 {
-    CANONICAL_QUEST_JSON
-        .bytes()
-        .fold(0xcbf29ce484222325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        })
+    cama_domain::digest::fnv1a_64(CANONICAL_QUEST_JSON.as_bytes())
 }
 
 #[must_use]

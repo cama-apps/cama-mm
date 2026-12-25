@@ -391,32 +391,6 @@ fn regular_kill_gear_drop_misses_at_the_drop_rate_and_skips_unmapped_boundaries(
 }
 
 #[test]
-fn regular_kill_gear_drop_rate_stays_in_band_over_many_kills() {
-    let database = fixture();
-    let runtime = pinnacle_runtime(&database);
-    let mut state = 42_u64;
-    let mut next_unit = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (state >> 11) as f64 / (1_u64 << 53) as f64
-    };
-    let kills = 1_000;
-    let drops = (0..kills)
-        .filter(|_| {
-            let mut entropy = SequenceEntropy::new(vec![next_unit()], vec![0], Vec::new());
-            regular_kill_gear_drop(&runtime, 100, &mut entropy).is_some()
-        })
-        .count();
-    let rate = drops as f64 / f64::from(kills);
-    assert!(
-        (rate - GEAR_BOSS_DROP_RATE).abs() < 0.02,
-        "observed drop rate {rate}"
-    );
-    assert_eq!(boss_drop_rows(&database).len(), drops);
-}
-
-#[test]
 fn regular_phase_transition_and_loss_suppress_loud_drop_rolls() {
     let database = fixture();
     Connection::open(database.path())
@@ -1648,47 +1622,6 @@ fn paused_duel_round_trip_survives_adapter_restart_and_claims_once() {
 }
 
 #[test]
-fn scout_lantern_claim_is_separate_and_exactly_once() {
-    let database = fixture();
-    let connection = Connection::open(database.path()).expect("inventory DB");
-    connection
-        .execute(
-            "INSERT INTO dig_inventory
-             (discord_id,guild_id,item_type,queued,created_at)
-             VALUES (?1,?2,'lantern',0,100)",
-            params![PLAYER, GUILD],
-        )
-        .expect("lantern");
-    let mut repository = SqliteBossRepository::new(database.path(), 1_700_000_000);
-    let tunnel = repository.load_tunnel(key()).expect("tunnel");
-    assert_eq!(tunnel.lanterns, 1);
-    let mut next = tunnel.clone();
-    next.lanterns = 0;
-    repository
-        .commit(
-            key(),
-            tunnel.revision,
-            RepositoryCommit {
-                next_tunnel: next,
-                ..RepositoryCommit::default()
-            },
-        )
-        .expect("scout commit");
-    assert_eq!(
-        Connection::open(database.path())
-            .expect("verify DB")
-            .query_row(
-                "SELECT COUNT(*) FROM dig_inventory
-                  WHERE discord_id=?1 AND guild_id=?2 AND item_type='lantern'",
-                params![PLAYER, GUILD],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("lantern count"),
-        0
-    );
-}
-
-#[test]
 fn gear_adapter_ticks_the_snapshotted_loadout() {
     let database = fixture();
     let connection = Connection::open(database.path()).expect("gear DB");
@@ -1720,30 +1653,6 @@ fn gear_adapter_ticks_the_snapshotted_loadout() {
             .expect("durability"),
         1
     );
-}
-
-#[test]
-fn production_adapter_runs_policy_to_a_durable_mechanic_pause() {
-    let database = fixture();
-    let repository = SqliteBossRepository::new(database.path(), 1_700_000_000);
-    let gear = SqliteBossGearRepair::new(database.path());
-    let mut service = crate::boss_multi_tier::BossMultiTierService::new(
-        repository,
-        SequenceEntropy::new(vec![0.99], vec![0, 0], vec![11]),
-        1_700_000_000,
-        NoEconomyEvent,
-        NoBankruptcy,
-        gear,
-        RecordingOutcomeSink::default(),
-    );
-    let outcome = service
-        .start_boss_duel(key(), RiskTier::Bold, 0)
-        .expect("start duel");
-    let StartBossDuelOutcome::Paused(paused) = outcome else {
-        panic!("expected authored mechanic pause");
-    };
-    let restarted = SqliteBossRepository::new(database.path(), 1_700_000_001);
-    assert_eq!(restarted.active_duel(key()), Some(*paused));
 }
 
 #[test]

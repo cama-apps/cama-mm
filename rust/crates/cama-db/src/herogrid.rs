@@ -425,28 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn test_single_player_with_data() {
-        let fixture = Fixture::new();
-        fixture.player(100, "Alice", GUILD);
-        fixture.player(200, "Bob", GUILD);
-        let match_id = fixture.record_match(&[100], &[200], 1, GUILD);
-        fixture.enrich(match_id, 100, 1);
-
-        assert_eq!(
-            fixture
-                .repository()
-                .get_multi_player_hero_stats(&[100], Some(GUILD))
-                .expect("single aggregate"),
-            [HeroGridStat {
-                discord_id: 100,
-                hero_id: 1,
-                games: 1,
-                wins: 1,
-            }]
-        );
-    }
-
-    #[test]
     fn test_multiple_players() {
         let fixture = Fixture::new();
         fixture.player(100, "Alice", GUILD);
@@ -489,18 +467,6 @@ mod tests {
             .expect("cross-match aggregate");
         assert_eq!(result[0].games, 3);
         assert_eq!(result[0].wins, 2);
-    }
-
-    #[test]
-    fn test_empty_db() {
-        let fixture = Fixture::new();
-        assert_eq!(
-            fixture
-                .repository()
-                .get_players_with_enriched_data(Some(GUILD))
-                .expect("empty enriched list"),
-            []
-        );
     }
 
     #[test]

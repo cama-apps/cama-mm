@@ -60,6 +60,22 @@ async fn await_admission<T>(
     }
 }
 
+pub(crate) fn gc_protobuf_body(message: &CMsgGCClient) -> Result<&[u8], NetworkError> {
+    let payload = message.payload();
+    if message.msgtype() & PROTO_MASK == 0 || payload.len() < 8 {
+        return Err(NetworkError::InvalidHeader);
+    }
+    let header_len = u32::from_le_bytes(
+        payload[4..8]
+            .try_into()
+            .map_err(|_| NetworkError::InvalidHeader)?,
+    ) as usize;
+    payload
+        .get(8..)
+        .and_then(|rest| rest.get(header_len..))
+        .ok_or(NetworkError::InvalidHeader)
+}
+
 fn admission_status(message: &CMsgGCClient) -> Result<Option<i32>, DotaSteamError> {
     if message.appid() != DOTA_APP_ID {
         return Ok(None);
@@ -68,15 +84,7 @@ fn admission_status(message: &CMsgGCClient) -> Result<Option<i32>, DotaSteamErro
     if kind != CONNECTION_STATUS && kind != CLIENT_SUSPENDED {
         return Ok(None);
     }
-    let payload = message.payload();
-    if message.msgtype() & PROTO_MASK == 0 || payload.len() < 8 {
-        return Err(NetworkError::InvalidHeader.into());
-    }
-    let header_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
-    let body = payload
-        .get(8..)
-        .and_then(|rest| rest.get(header_len..))
-        .ok_or(NetworkError::InvalidHeader)?;
+    let body = gc_protobuf_body(message)?;
     if kind == CLIENT_SUSPENDED {
         let suspension =
             CMsgClientSuspended::parse_from_bytes(body).map_err(DotaSteamError::Protobuf)?;

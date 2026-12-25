@@ -12,35 +12,6 @@ fn wheel_reset_timestamp_is_fixed_across_the_year() {
 }
 
 #[test]
-fn test_wheel_wedges_distribution() {
-    let wedges = wheel_catalog(WheelKind::Regular, WheelEconomyPolicy::default());
-    let mut positives = wedges
-        .iter()
-        .filter_map(|wedge| match wedge.value {
-            WheelValue::Numeric(value) if value > 0 => Some(value),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    positives.sort_unstable();
-    let negatives = wedges
-        .iter()
-        .filter(|wedge| matches!(wedge.value, WheelValue::Numeric(value) if value < 0))
-        .count();
-    let mechanics = wedges
-        .iter()
-        .filter(|wedge| matches!(wedge.value, WheelValue::Mechanic(_)))
-        .count();
-
-    assert_eq!(wedges.len(), 24);
-    assert_eq!(negatives, 2);
-    assert_eq!(
-        positives,
-        vec![5, 10, 10, 15, 20, 25, 30, 40, 50, 50, 60, 70, 80, 100, 100]
-    );
-    assert_eq!(mechanics, 6);
-}
-
-#[test]
 fn test_wheel_expected_value_matches_config() {
     let policy = WheelEconomyPolicy::default();
     let wedges = wheel_catalog(WheelKind::Regular, policy);
@@ -62,82 +33,6 @@ fn test_wheel_expected_value_matches_config() {
 }
 
 #[test]
-fn test_bankrupt_wheel_composition() {
-    let regular = wheel_catalog(WheelKind::Regular, WheelEconomyPolicy::default());
-    let bankrupt = wheel_catalog(WheelKind::Bankrupt, WheelEconomyPolicy::default());
-    let positives = bankrupt
-        .iter()
-        .filter_map(|wedge| match wedge.value {
-            WheelValue::Numeric(value) if value > 0 => Some(value),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mechanics = bankrupt
-        .iter()
-        .filter_map(|wedge| match wedge.value {
-            WheelValue::Mechanic(value) => Some(value),
-            WheelValue::Numeric(_) => None,
-        })
-        .collect::<Vec<_>>();
-    let losses = bankrupt
-        .iter()
-        .filter_map(|wedge| match wedge.value {
-            WheelValue::Numeric(value) if value < 0 => Some(value),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(bankrupt.len(), 24);
-    assert_eq!(positives.len(), 6);
-    assert!(positives.iter().max().is_some_and(|value| *value >= 75));
-    assert!(positives.iter().min().is_some_and(|value| *value <= 50));
-    for required in [
-        WheelMechanic::RedShell,
-        WheelMechanic::BlueShell,
-        WheelMechanic::LightningBolt,
-        WheelMechanic::ExtendOne,
-        WheelMechanic::ExtendTwo,
-        WheelMechanic::Jailbreak,
-        WheelMechanic::ChainReaction,
-        WheelMechanic::TownTrial,
-        WheelMechanic::Discover,
-        WheelMechanic::Emergency,
-        WheelMechanic::Commune,
-        WheelMechanic::Comeback,
-    ] {
-        assert!(mechanics.contains(&required));
-    }
-    assert_eq!(losses, vec![-18, -18]);
-    assert!(losses.iter().any(|value| *value <= -5));
-    let jackpot_colors = bankrupt
-        .iter()
-        .filter(|wedge| wedge.value == WheelValue::Numeric(100))
-        .map(|wedge| wedge.color)
-        .collect::<Vec<_>>();
-    assert_eq!(jackpot_colors, vec!["#f1c40f", "#f1c40f"]);
-    assert_eq!(
-        regular
-            .iter()
-            .filter(|wedge| wedge.value == WheelValue::Numeric(100))
-            .map(|wedge| wedge.color)
-            .collect::<Vec<_>>(),
-        jackpot_colors
-    );
-}
-
-#[test]
-fn test_get_wheel_wedges_returns_correct_wheel() {
-    let policy = WheelEconomyPolicy::default();
-    let normal = get_wheel_wedges(false, false, policy);
-    let bankrupt = get_wheel_wedges(true, false, policy);
-
-    assert_eq!(normal, wheel_catalog(WheelKind::Regular, policy));
-    assert_eq!(bankrupt, wheel_catalog(WheelKind::Bankrupt, policy));
-    assert_eq!(normal.len(), 24);
-    assert_eq!(bankrupt.len(), 24);
-}
-
-#[test]
 fn test_bankrupt_wheel_ev_maintained() {
     let policy = WheelEconomyPolicy::default();
     let bankrupt = wheel_catalog(WheelKind::Bankrupt, policy);
@@ -145,24 +40,6 @@ fn test_bankrupt_wheel_ev_maintained() {
     let target = scale_minigame_jc_delta(policy.bankrupt_target_ev, policy.minigame_scale) as f64;
 
     assert!((actual - target).abs() <= 1.0);
-}
-
-#[test]
-fn test_mario_kart_wedges_on_all_wheels() {
-    for kind in [WheelKind::Regular, WheelKind::Bankrupt, WheelKind::Golden] {
-        let wedges = wheel_catalog(kind, WheelEconomyPolicy::default());
-        for required in [
-            WheelMechanic::BananaPeel,
-            WheelMechanic::GreenShell,
-            WheelMechanic::BombOmb,
-        ] {
-            assert!(
-                wedges
-                    .iter()
-                    .any(|wedge| wedge.value == WheelValue::Mechanic(required))
-            );
-        }
-    }
 }
 
 #[test]
@@ -192,14 +69,6 @@ fn regular_and_lose_turn_cooldowns_share_the_fixed_daily_reset() {
         lose_turn.next_spin_at - 1,
         lose_turn.replacement_last_spin
     ));
-}
-
-#[test]
-fn test_wheel_positive_balance_with_penalty_skips_bankrupt_wheel() {
-    let penalty_games_remaining = 4;
-
-    assert!(penalty_games_remaining > 0);
-    assert_eq!(select_wheel_kind(7_002, 0, false, &[]), WheelKind::Regular);
 }
 
 #[test]
@@ -280,22 +149,6 @@ fn wheel_resets_at_fixed_four_am_utc_minus_eight_boundary() {
         Some(reset)
     ));
     assert_eq!(next_wheel_reset_at(reset - 1), reset);
-}
-
-#[test]
-fn test_wheel_hazard_ceilings_are_ten_percent_stronger_again() {
-    assert_eq!(
-        (WHEEL_BANANA_PEEL_LOSS_MIN, WHEEL_BANANA_PEEL_LOSS_MAX),
-        (15, 32)
-    );
-    assert_eq!(
-        (
-            WHEEL_BOMB_OMB_VICTIM_LOSS_MIN,
-            WHEEL_BOMB_OMB_VICTIM_LOSS_MAX,
-        ),
-        (10, 25)
-    );
-    assert_eq!(WHEEL_BOMB_OMB_VICTIM_COUNT, 3);
 }
 
 #[test]

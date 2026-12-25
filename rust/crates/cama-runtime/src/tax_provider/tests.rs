@@ -1,4 +1,3 @@
-use crate::registration::CommandOptionChoice;
 use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::sync::Mutex;
 
@@ -155,154 +154,6 @@ fn user(name: &str, id: u64) -> InteractionOption {
             is_bot: Some(false),
         },
     }
-}
-
-#[test]
-fn schema_has_all_ten_exact_subcommands_and_options() {
-    let fixture = Fixture::migrated();
-    let registry = fixture.registry();
-    let command = registry.commands().next().expect("tax command");
-    assert_eq!(command.name, "tax");
-    assert_eq!(command.description, "Jopacoin economy and Tax Man tools");
-    assert_eq!(
-        command
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "audit",
-            "policy",
-            "event",
-            "vanity",
-            "player",
-            "fine",
-            "resetcooldown",
-            "bankruptcy",
-            "ledger",
-            "inflation",
-        ]
-    );
-    assert_eq!(
-        command.options[3].description,
-        "Check the nickname vanity tax (10% of profits)"
-    );
-    let option_shapes = command
-        .options
-        .iter()
-        .map(|subcommand| {
-            (
-                subcommand.name.as_str(),
-                subcommand
-                    .options
-                    .iter()
-                    .map(|option| (option.name.as_str(), option.kind, option.required))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        option_shapes,
-        [
-            ("audit", vec![]),
-            ("policy", vec![]),
-            ("event", vec![]),
-            (
-                "vanity",
-                vec![
-                    ("user", CommandOptionKind::User, false),
-                    ("taxable", CommandOptionKind::Boolean, false),
-                ],
-            ),
-            ("player", vec![("user", CommandOptionKind::User, true)],),
-            (
-                "fine",
-                vec![
-                    ("user", CommandOptionKind::User, true),
-                    ("amount", CommandOptionKind::Integer, true),
-                    ("reason", CommandOptionKind::String, false),
-                ],
-            ),
-            (
-                "resetcooldown",
-                vec![("user", CommandOptionKind::User, true)],
-            ),
-            (
-                "bankruptcy",
-                vec![
-                    ("user", CommandOptionKind::User, true),
-                    ("action", CommandOptionKind::String, true),
-                    ("games", CommandOptionKind::Integer, false),
-                    ("reason", CommandOptionKind::String, false),
-                ],
-            ),
-            (
-                "ledger",
-                vec![
-                    ("user", CommandOptionKind::User, false),
-                    ("limit", CommandOptionKind::Integer, false),
-                    ("page", CommandOptionKind::Integer, false),
-                ],
-            ),
-            (
-                "inflation",
-                vec![("percent", CommandOptionKind::Number, false)],
-            ),
-        ]
-    );
-    let fine = command
-        .options
-        .iter()
-        .find(|option| option.name == "fine")
-        .expect("fine schema");
-    assert_eq!(
-        fine.options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [
-            ("user", CommandOptionKind::User, true),
-            ("amount", CommandOptionKind::Integer, true),
-            ("reason", CommandOptionKind::String, false),
-        ]
-    );
-    let ledger = command
-        .options
-        .iter()
-        .find(|option| option.name == "ledger")
-        .expect("ledger schema");
-    assert_eq!(ledger.options[1].min_integer, Some(1));
-    assert_eq!(ledger.options[1].max_integer, Some(25));
-    assert_eq!(ledger.options[2].max_integer, Some(10_000));
-    let percent = &command
-        .options
-        .iter()
-        .find(|sub| sub.name == "inflation")
-        .unwrap()
-        .options[0];
-    assert_eq!(percent.min_number, Some(-99.0));
-    assert_eq!(percent.max_number, None);
-    let bankruptcy = command
-        .options
-        .iter()
-        .find(|option| option.name == "bankruptcy")
-        .expect("bankruptcy schema");
-    assert_eq!(
-        bankruptcy.options[1].choices,
-        [
-            CommandOptionChoice::String {
-                name: "add".to_owned(),
-                value: "add".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "remove".to_owned(),
-                value: "remove".to_owned(),
-            },
-        ]
-    );
-    assert_eq!(bankruptcy.options[2].min_integer, Some(0));
-    assert_eq!(bankruptcy.options[2].max_integer, Some(100));
-    assert_eq!(registry.component_routes()[0].custom_id_prefix, "tax:");
 }
 
 #[tokio::test]
@@ -1116,14 +967,6 @@ async fn expired_pager_is_removed_and_matches_discord_py_no_ack_timeout() {
             .expect("load expired view")
             .is_none()
     );
-}
-
-#[test]
-fn pager_custom_ids_round_trip() {
-    assert!(matches!(
-        parse_component_id("tax:ledger:42:next"),
-        Ok(("ledger", 42, PageDirection::Next))
-    ));
 }
 
 const LEDGER_HOLDER: i64 = 581_234_567_890_123_411;

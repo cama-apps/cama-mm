@@ -1,5 +1,7 @@
 //! Small helpers for building queries and reading loosely typed columns.
 
+use std::collections::BTreeSet;
+
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, params};
 
@@ -46,6 +48,26 @@ pub fn tunnel_exists(
         params![discord_id, guild_id],
         |row| row.get(0),
     )
+}
+
+/// Whether a table exists in SQLite's main schema catalog.
+pub fn table_exists(connection: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )
+}
+
+/// Collect the first text column returned by a parameterless query into a set.
+pub fn query_string_set(
+    connection: &Connection,
+    sql: &str,
+) -> Result<BTreeSet<String>, rusqlite::Error> {
+    let mut statement = connection.prepare(sql)?;
+    statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<BTreeSet<_>, _>>()
 }
 
 /// Whether a SQLite error represents a constraint violation.

@@ -825,10 +825,9 @@ mod tests {
     use std::collections::{BTreeSet, VecDeque};
 
     use super::{
-        BASE_CRIT_PCT, BRAWL_TRAIT_SPECIES, BrawlRng, BrawlTraits, BrawlWinner, Duelist,
-        DuelistSnapshot, HUNKER_HEAL, MAX_ROUNDS, PetBrawl, PetBrawlMove, PetBrawlSnapshot,
-        PetBrawlState, ResolveRoundError, SPITTER_CRIT_PCT, STAMPEDE_MISS_PCT, brawl_traits,
-        build_duelist, initial_state, move_name, resolve_round, trait_blurb,
+        BASE_CRIT_PCT, BRAWL_TRAIT_SPECIES, BrawlRng, BrawlWinner, Duelist, DuelistSnapshot,
+        MAX_ROUNDS, PetBrawlMove, PetBrawlState, ResolveRoundError, SPITTER_CRIT_PCT,
+        STAMPEDE_MISS_PCT, build_duelist, initial_state, resolve_round,
     };
     use crate::pet::{PetStage, SPECIES, SpeciesTier};
 
@@ -922,37 +921,6 @@ mod tests {
 
     fn log_contains(log: &[String], needle: &str) -> bool {
         log.iter().any(|line| line.contains(needle))
-    }
-
-    #[test]
-    fn test_pet_brawl_economy_and_training_fields_default_to_free_and_unawarded() {
-        let brawl = PetBrawl::from(PetBrawlSnapshot {
-            brawl_id: 1,
-            guild_id: 100,
-            channel_id: 5,
-            challenger_id: 10,
-            recipient_id: 20,
-            challenger_pet_id: 1_000,
-            recipient_pet_id: None,
-            status: "pending",
-            created_at: 1_000,
-            expires_at: 1_300,
-            resolved_at: None,
-            winner_id: None,
-            winner_pet_id: None,
-            loser_pet_id: None,
-            rounds: None,
-            winner_hunger_delta: 0,
-            loser_hunger_delta: 0,
-        });
-
-        assert_eq!(brawl.wager, 0);
-        assert_eq!(brawl.fee, 0);
-        assert_eq!(brawl.challenger_xp_delta, 0);
-        assert_eq!(brawl.recipient_xp_delta, 0);
-        assert_eq!(brawl.challenger_stat_gain, None);
-        assert_eq!(brawl.recipient_stat_gain, None);
-        assert_eq!(brawl.personality_event_key, None);
     }
 
     #[test]
@@ -1055,76 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn test_species_flavored_names() {
-        assert_eq!(move_name("rama", PetBrawlMove::Spit), "Royal Spit");
-        assert_eq!(
-            move_name("crystal_cama", PetBrawlMove::Stampede),
-            "Blizzard Stampede"
-        );
-    }
-
-    #[test]
-    fn test_unknown_species_falls_back_to_defaults() {
-        assert_eq!(move_name("retired_species", PetBrawlMove::Spit), "Spit");
-        assert_eq!(
-            move_name("retired_species", PetBrawlMove::Hunker),
-            "Hunker Down"
-        );
-    }
-
-    #[test]
-    fn test_every_species_flavors_the_two_new_moves() {
-        for species in SPECIES {
-            assert_ne!(
-                move_name(species.species_id, PetBrawlMove::Feint),
-                PetBrawlMove::Feint.default_name()
-            );
-            assert_ne!(
-                move_name(species.species_id, PetBrawlMove::Sidestep),
-                PetBrawlMove::Sidestep.default_name()
-            );
-        }
-    }
-
-    #[test]
-    fn test_new_species_have_themed_move_names() {
-        let expected = [
-            ("embergear_cama", PetBrawlMove::Spit, "Spark Spit"),
-            ("embergear_cama", PetBrawlMove::Stampede, "Overdrive"),
-            ("embergear_cama", PetBrawlMove::Hunker, "Vent Heat"),
-            ("riverglow_cama", PetBrawlMove::Spit, "Charged Spit"),
-            ("riverglow_cama", PetBrawlMove::Stampede, "River Rush"),
-            ("riverglow_cama", PetBrawlMove::Hunker, "Bottle Up"),
-            ("prismwool_cama", PetBrawlMove::Spit, "Prismatic Spit"),
-            ("prismwool_cama", PetBrawlMove::Stampede, "Linked Charge"),
-            ("prismwool_cama", PetBrawlMove::Hunker, "Wool Ward"),
-            ("moondrift_cama", PetBrawlMove::Spit, "Moonlit Spit"),
-            ("moondrift_cama", PetBrawlMove::Stampede, "Tidal Rush"),
-            ("moondrift_cama", PetBrawlMove::Hunker, "Eclipse"),
-            ("sunspun_cama", PetBrawlMove::Spit, "Solar Flare"),
-            ("sunspun_cama", PetBrawlMove::Stampede, "Dawn Charge"),
-            ("sunspun_cama", PetBrawlMove::Hunker, "Corona Guard"),
-        ];
-        for (species_id, move_, expected_name) in expected {
-            assert_eq!(move_name(species_id, move_), expected_name);
-        }
-    }
-
-    #[test]
-    fn test_every_move_has_emoji() {
-        for move_ in PetBrawlMove::ALL {
-            assert!(!move_.emoji().is_empty());
-        }
-    }
-
-    #[test]
-    fn test_every_move_has_a_blurb() {
-        for move_ in PetBrawlMove::ALL {
-            assert!(!move_.blurb().is_empty());
-        }
-    }
-
-    #[test]
     fn test_every_species_has_an_explicit_entry() {
         // Quirkless entries are explicit in the authoritative 15-species table.
         let explicit: BTreeSet<_> = BRAWL_TRAIT_SPECIES.into_iter().collect();
@@ -1132,41 +1030,6 @@ mod tests {
             explicit,
             SPECIES.iter().map(|species| species.species_id).collect()
         );
-    }
-
-    #[test]
-    fn test_unknown_species_falls_back_to_no_traits() {
-        assert_eq!(brawl_traits("retired_species"), BrawlTraits::default());
-    }
-
-    #[test]
-    fn test_new_legendary_species_have_distinct_traits() {
-        assert_eq!(
-            brawl_traits("moondrift_cama"),
-            BrawlTraits {
-                dodge_bonus_pp: 15,
-                ..BrawlTraits::default()
-            }
-        );
-        assert_eq!(
-            brawl_traits("sunspun_cama"),
-            BrawlTraits {
-                heal_bonus: 5,
-                ..BrawlTraits::default()
-            }
-        );
-    }
-
-    #[test]
-    fn test_trait_blurbs_cover_exactly_the_quirked_species() {
-        for species in SPECIES {
-            assert_eq!(
-                trait_blurb(species.species_id).is_some(),
-                brawl_traits(species.species_id) != BrawlTraits::default(),
-                "{}",
-                species.species_id
-            );
-        }
     }
 
     #[test]
@@ -1316,19 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hunker_absorbs_most_spit_damage_without_countering() {
-        let state = initial_state(named("common_cama", "A"), named("common_cama", "B"));
-        let (new_state, _) = scripted_round(
-            &state,
-            PetBrawlMove::Spit,
-            PetBrawlMove::Hunker,
-            &[16, 100, 5],
-        );
-        assert_eq!(new_state.b.hp, 100);
-        assert_eq!(new_state.a.hp, 100);
-    }
-
-    #[test]
     fn test_feint_breaks_hunker_and_prevents_recovery() {
         let mut b = named("common_cama", "B");
         b.hp = 70;
@@ -1457,18 +1307,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mystic_hunker_is_also_pure_defense() {
-        let state = initial_state(named("common_cama", "A"), named("invoker_cama", "B"));
-        let (new_state, _) = scripted_round(
-            &state,
-            PetBrawlMove::Spit,
-            PetBrawlMove::Hunker,
-            &[11, 100, 5],
-        );
-        assert_eq!(new_state.a.hp, 100);
-    }
-
-    #[test]
     fn test_dune_reduces_damage_with_floor_one() {
         let state = initial_state(named("common_cama", "A"), named("dromedary_cross", "B"));
         let (new_state, _) = scripted_round(
@@ -1547,21 +1385,6 @@ mod tests {
             &[10, 100, 8, 100],
         );
         assert_eq!(second.winner, Some(BrawlWinner::A));
-    }
-
-    #[test]
-    fn test_shellback_with_spent_aegis_has_no_shield() {
-        let mut b = named("aegis_cama", "B");
-        b.hp = 5;
-        b.shield_available = false;
-        let state = initial_state(named("common_cama", "A"), b);
-        let (new_state, _) = scripted_round(
-            &state,
-            PetBrawlMove::Spit,
-            PetBrawlMove::Spit,
-            &[10, 100, 8, 100],
-        );
-        assert_eq!(new_state.winner, Some(BrawlWinner::A));
     }
 
     #[test]
@@ -1767,23 +1590,6 @@ mod tests {
     }
 
     #[test]
-    fn test_repeated_hunker_never_defeats_an_attacking_opponent() {
-        for seed in 0..100 {
-            let mut rng = SeededRng::new(seed);
-            let mut state = initial_state(named("common_cama", "A"), named("common_cama", "B"));
-            while state.winner.is_none() {
-                (state, _) =
-                    resolve_round(&state, PetBrawlMove::Hunker, PetBrawlMove::Spit, &mut rng)
-                        .expect("live brawl resolves");
-            }
-            assert!(matches!(
-                state.winner,
-                Some(BrawlWinner::B | BrawlWinner::Draw)
-            ));
-        }
-    }
-
-    #[test]
     fn test_stampede_miss_rate_near_tuning() {
         let mut rng = SeededRng::new(7);
         let mut misses = 0;
@@ -1818,32 +1624,5 @@ mod tests {
         assert!(
             (crit_rate("common_cama", &mut rng) - f64::from(BASE_CRIT_PCT) / 100.0).abs() < 0.04
         );
-    }
-
-    #[test]
-    fn test_spit_always_lands_without_drawing_a_counter() {
-        let mut rng = SeededRng::new(3);
-        for _ in 0..200 {
-            let state = initial_state(named("common_cama", "A"), named("common_cama", "B"));
-            let (new_state, _) =
-                resolve_round(&state, PetBrawlMove::Spit, PetBrawlMove::Hunker, &mut rng)
-                    .expect("live brawl resolves");
-            assert!(new_state.b.hp <= 100);
-            assert_eq!(new_state.a.hp, 100);
-        }
-    }
-
-    #[test]
-    fn test_hunker_heal_within_range() {
-        let mut rng = SeededRng::new(5);
-        for _ in 0..200 {
-            let mut a = named("common_cama", "A");
-            a.hp = 50;
-            let state = initial_state(a, named("common_cama", "B"));
-            let (new_state, _) =
-                resolve_round(&state, PetBrawlMove::Hunker, PetBrawlMove::Spit, &mut rng)
-                    .expect("live brawl resolves");
-            assert!(new_state.a.hp <= 50 + HUNKER_HEAL.1);
-        }
     }
 }

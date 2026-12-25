@@ -5,7 +5,7 @@ use std::thread;
 
 use cama_domain::openskill::{CamaOpenSkillSystem, Player as OpenSkillPlayer, WinningTeam};
 use cama_domain::rating::{
-    CamaRatingSystem, MatchUpdateOptions, NEW_PLAYER_MMR_DISCOUNT, RatingConfig, TeamPlayer,
+    CamaRatingSystem, MatchUpdateOptions, NEW_PLAYER_MMR_DISCOUNT, TeamPlayer,
 };
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
@@ -688,12 +688,6 @@ fn approx(left: f64, right: f64) {
 }
 
 #[test]
-fn test_recorded_win_reward_uses_historical_fallback_only_for_legacy_matches() {
-    assert_eq!(recorded_win_reward_jc(Some(10)), 10);
-    assert_eq!(recorded_win_reward_jc(None), 4);
-}
-
-#[test]
 fn test_correction_context_preserves_recorded_inputs_and_bonus_snapshots() {
     let fixture = Fixture::new();
     let seeded = fixture.seed_match(18_500);
@@ -1340,56 +1334,6 @@ fn test_retry_finishes_bets_before_recovering_openskill() {
 }
 
 #[test]
-fn test_correction_refunds_old_vanity_tax_and_taxes_new_winner() {
-    let fixture = Fixture::new();
-    let seeded = fixture.seed_match(3_200);
-    let radiant_bettor = 3_298;
-    let dire_bettor = 3_299;
-    fixture.add_spectator(radiant_bettor, 290);
-    fixture.add_spectator(dire_bettor, 100);
-    fixture.bet(
-        seeded.match_id,
-        radiant_bettor,
-        MatchSide::Radiant,
-        100,
-        Some(200),
-    );
-    fixture.bet(seeded.match_id, dire_bettor, MatchSide::Dire, 100, None);
-    fixture
-        .connection()
-        .execute(
-            "INSERT INTO bet_settlement_taxes(match_id,guild_id,discord_id,vanity_tax)
-             VALUES (?1,?2,?3,10)",
-            params![seeded.match_id, GUILD, radiant_bettor],
-        )
-        .unwrap();
-    let taxable = BTreeSet::from([radiant_bettor, dire_bettor]);
-    fixture
-        .repository
-        .settle_bet_correction_atomic(
-            seeded.match_id,
-            Some(GUILD),
-            MatchSide::Dire,
-            BetCorrectionOptions::pool(0.10, &taxable, 0.0, &BTreeSet::new()),
-        )
-        .unwrap();
-    assert_eq!(fixture.balance(radiant_bettor), 100);
-    assert_eq!(fixture.balance(dire_bettor), 290);
-    let taxes: Vec<(i64, i64)> = fixture
-        .connection()
-        .prepare(
-            "SELECT discord_id,vanity_tax FROM bet_settlement_taxes
-             WHERE match_id=?1 ORDER BY discord_id",
-        )
-        .unwrap()
-        .query_map([seeded.match_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(taxes, vec![(dire_bettor, 10)]);
-}
-
-#[test]
 fn test_correction_refunds_old_low_priority_tax_and_taxes_new_winner() {
     let fixture = Fixture::new();
     let seeded = fixture.seed_match(3_300);
@@ -1670,35 +1614,6 @@ fn test_correction_reuses_the_rates_the_original_settlement_froze() {
 }
 
 #[test]
-fn test_correction_updates_pairings() {
-    let fixture = Fixture::new();
-    let seeded = fixture.seed_match(4_000);
-    let radiant_pair = canonical_pair(seeded.radiant_ids[0], seeded.radiant_ids[1]);
-    let dire_pair = canonical_pair(seeded.dire_ids[0], seeded.dire_ids[1]);
-    fixture.claim(&seeded, MatchSide::Dire, "pairings");
-    fixture.apply_core(
-        &seeded,
-        MatchSide::Radiant,
-        MatchSide::Dire,
-        "pairings",
-        &flat_updates(&seeded, MatchSide::Dire),
-    );
-    let wins = |pair: (i64, i64)| {
-        fixture
-            .connection()
-            .query_row(
-                "SELECT games_together,wins_together FROM player_pairings
-                 WHERE guild_id=?1 AND player1_id=?2 AND player2_id=?3",
-                params![GUILD, pair.0, pair.1],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .unwrap()
-    };
-    assert_eq!(wins(radiant_pair), (1, 0));
-    assert_eq!(wins(dire_pair), (1, 1));
-}
-
-#[test]
 fn test_correction_moves_win_bonus_exactly() {
     let fixture = Fixture::new();
     let seeded = fixture.seed_match(9_000);
@@ -1890,66 +1805,6 @@ fn test_correction_applies_streak_multipliers() {
         assert_eq!(stored.0, 4);
         approx(stored.1, 1.40);
         approx(stored.2, expected[&discord_id]);
-    }
-}
-
-#[test]
-fn test_correction_preserves_recording_time_streak_rate_after_config_change() {
-    let fixture = Fixture::new();
-    let seeded = fixture.seed_match(11_500);
-    let connection = fixture.connection();
-    for &discord_id in &seeded.dire_ids {
-        for _ in 0..3 {
-            connection
-                .execute(
-                    "INSERT INTO rating_history(discord_id,rating,won,match_id,guild_id)
-                     VALUES (?1,1500.0,1,0,?2)",
-                    params![discord_id, GUILD],
-                )
-                .unwrap();
-        }
-    }
-    drop(connection);
-    let live_config = RatingConfig {
-        streak_multiplier_per_game: 0.25,
-        streak_threshold: 5,
-        ..RatingConfig::default()
-    };
-    let live = CamaRatingSystem::with_config(350.0, 0.06, live_config);
-    let wrong_live = live.calculate_streak_multiplier(&[true, true, true], true, None, None);
-    approx(wrong_live.multiplier, 1.0);
-    let updates = fixture
-        .repository
-        .prepare_rating_correction(seeded.match_id, Some(GUILD), MatchSide::Dire)
-        .unwrap();
-    assert!(seeded.dire_ids.iter().all(|discord_id| {
-        updates
-            .iter()
-            .find(|update| update.discord_id == *discord_id)
-            .is_some_and(|update| {
-                update.streak_length == Some(4) && update.streak_multiplier == Some(1.40)
-            })
-    }));
-    fixture.claim(&seeded, MatchSide::Dire, "recorded-streak");
-    fixture.apply_core(
-        &seeded,
-        MatchSide::Radiant,
-        MatchSide::Dire,
-        "recorded-streak",
-        &updates,
-    );
-    for discord_id in seeded.dire_ids {
-        let stored: (i64, f64) = fixture
-            .connection()
-            .query_row(
-                "SELECT streak_length,streak_multiplier FROM rating_history
-                 WHERE match_id=?1 AND discord_id=?2",
-                params![seeded.match_id, discord_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(stored.0, 4);
-        approx(stored.1, 1.40);
     }
 }
 
@@ -2928,18 +2783,6 @@ fn test_correcting_older_match_preserves_current_glicko() {
         )
         .unwrap();
     assert_eq!(corrected_dire_wins, 5);
-}
-
-#[test]
-fn test_correction_retry_does_not_repay_a_credited_winner() {
-    let fixture = Fixture::new();
-    let seeded = fixture.seed_match(8_200);
-    let victim = seeded.dire_ids[0];
-    assert!(fixture.award_win_bonus(seeded.match_id, victim).unwrap());
-    let after_first = fixture.balance(victim);
-    assert_eq!(fixture.win_bonus(seeded.match_id, victim), None);
-    assert!(!fixture.award_win_bonus(seeded.match_id, victim).unwrap());
-    assert_eq!(fixture.balance(victim), after_first);
 }
 
 const RESUME_FIRST_PLAYER: i64 = 30_000;

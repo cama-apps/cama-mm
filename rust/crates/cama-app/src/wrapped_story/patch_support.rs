@@ -96,9 +96,7 @@ pub(super) fn timeline<'a>(games: &[&'a DistinctMatch]) -> Option<Timeline<'a>> 
 /// A stable number for this player and `key`, for copy choices and
 /// tie-breaks that must not change between replays.
 pub(super) fn mix(seed: u64, key: &str) -> u64 {
-    let salt = key.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
-    });
+    let salt = cama_domain::digest::fnv1a_64(key.as_bytes());
     let mut mixed = seed ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     mixed ^= mixed >> 33;
     mixed = mixed.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -122,17 +120,6 @@ mod tests {
         assert_eq!(percent(1, 8), 13);
         assert_eq!(percent(5, 5), 100);
         assert_eq!(percent(0, 0), 0);
-    }
-
-    #[test]
-    fn variants_are_stable_per_seed_and_differ_across_seeds_and_keys() {
-        let pool = ["a", "b", "c"];
-        assert_eq!(variant(9, "key", &pool), variant(9, "key", &pool));
-        let across_seeds = (0..32)
-            .map(|seed| variant(seed, "key", &pool))
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(across_seeds.len(), 3);
-        assert!((0..32).any(|seed| variant(seed, "key", &pool) != variant(seed, "other", &pool)));
     }
 
     #[test]

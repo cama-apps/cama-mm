@@ -74,6 +74,127 @@ impl Display for InvalidMaxChars {
 
 impl Error for InvalidMaxChars {}
 
+/// Sanitize AI-generated text for Discord display: fold compatibility forms,
+/// drop control/format characters, collapse whitespace, cap to `max_chars`,
+/// reject links/Discord markup, and neutralize `@` mentions.
+#[must_use]
+pub fn sanitize_ai_output(value: &str, max_chars: usize) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+
+    let normalized: String = value
+        .chars()
+        .map(compatibility_fold)
+        .map(|character| {
+            if character.is_control() || is_unicode_format(character) {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed: String = crate::formatting::collapse_whitespace(&normalized)
+        .chars()
+        .take(max_chars)
+        .collect();
+    if collapsed.is_empty() || contains_link_or_markup(&collapsed) {
+        None
+    } else {
+        Some(collapsed.replace('@', "＠"))
+    }
+}
+
+/// Whether `value` contains a URL scheme, Markdown link, Discord markup,
+/// bare domain, or IPv4 address.
+#[must_use]
+pub fn contains_link_or_markup(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("://")
+        || ["data:", "javascript:", "mailto:", "sms:", "tel:"]
+            .iter()
+            .any(|scheme| lower.contains(scheme))
+        || contains_markdown_link(value)
+        || contains_discord_markup(value)
+    {
+        return true;
+    }
+
+    value.split_whitespace().any(token_contains_network_address)
+}
+
+fn contains_markdown_link(value: &str) -> bool {
+    value.match_indices('[').any(|(start, _)| {
+        value[start + 1..]
+            .find("](")
+            .and_then(|offset| {
+                let destination = start + 1 + offset + 2;
+                value[destination..].find(')')
+            })
+            .is_some()
+    })
+}
+
+fn contains_discord_markup(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(start) = rest.find('<') {
+        let candidate = &rest[start + 1..];
+        let Some(end) = candidate.find('>') else {
+            return false;
+        };
+        let body = &candidate[..end];
+        if body.starts_with('@')
+            || body.starts_with('#')
+            || body.starts_with('/')
+            || body.starts_with("t:")
+            || body.starts_with(':')
+            || body.starts_with("a:")
+        {
+            return true;
+        }
+        rest = candidate;
+    }
+    false
+}
+
+fn token_contains_network_address(token: &str) -> bool {
+    let candidate = token.trim_matches(|character: char| {
+        matches!(
+            character,
+            ',' | '!' | ';' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+    });
+    let authority = candidate
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.');
+    let labels: Vec<_> = authority.split('.').collect();
+    if labels.len() == 4
+        && labels.iter().all(|label| {
+            !label.is_empty() && label.len() <= 3 && label.chars().all(|c| c.is_ascii_digit())
+        })
+    {
+        return true;
+    }
+    if labels.len() < 2 {
+        return false;
+    }
+    let Some(top_level) = labels.last() else {
+        return false;
+    };
+    (2..=63).contains(&top_level.len())
+        && top_level
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        && labels[..labels.len() - 1].iter().all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        })
+}
+
 /// Split Discord content on newlines, then spaces, then hard character limits.
 ///
 /// Character counts use Unicode scalar values, matching Python's `len(str)` for
@@ -86,34 +207,28 @@ pub fn chunk_discord_content(
         return Err(InvalidMaxChars);
     }
 
-    let mut remaining = content.trim().to_owned();
+    let mut remaining = content.trim();
     let mut chunks = Vec::new();
 
     while remaining.chars().count() > max_chars {
-        // Python searches the half-open slice ending at `max_chars + 1`, so a
-        // separator exactly on the limit is still a preferred boundary.
-        let prefix: String = remaining.chars().take(max_chars + 1).collect();
-        let newline = prefix.rfind('\n');
-        let space = prefix.rfind(' ');
-        let (split_at_chars, separator_chars) = if let Some(byte_index) = newline.filter(|i| *i > 0)
-        {
-            (remaining[..byte_index].chars().count(), 1)
-        } else if let Some(byte_index) = space.filter(|i| *i > 0) {
-            (remaining[..byte_index].chars().count(), 1)
+        // Search the half-open slice ending at `max_chars + 1`, so a separator
+        // exactly on the limit is still a preferred boundary.
+        let prefix = &remaining[..byte_index_at_char(remaining, max_chars + 1)];
+        let (split_at, rest_start) = if let Some(index) = prefix.rfind('\n').filter(|i| *i > 0) {
+            (index, index + 1)
+        } else if let Some(index) = prefix.rfind(' ').filter(|i| *i > 0) {
+            (index, index + 1)
         } else {
-            (max_chars, 0)
+            let split = byte_index_at_char(remaining, max_chars);
+            (split, split)
         };
 
-        let split_at_bytes = byte_index_at_char(&remaining, split_at_chars);
-        chunks.push(remaining[..split_at_bytes].trim_end().to_owned());
-
-        let rest_start_chars = split_at_chars + separator_chars;
-        let rest_start_bytes = byte_index_at_char(&remaining, rest_start_chars);
-        remaining = remaining[rest_start_bytes..].trim_start().to_owned();
+        chunks.push(remaining[..split_at].trim_end().to_owned());
+        remaining = remaining[rest_start..].trim_start();
     }
 
     if !remaining.is_empty() {
-        chunks.push(remaining);
+        chunks.push(remaining.to_owned());
     }
     Ok(chunks)
 }

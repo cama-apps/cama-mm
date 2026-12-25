@@ -237,34 +237,25 @@ impl PushNotificationRepository {
             return Ok(Vec::new());
         }
         let column = kind.column(PushNotificationChannel::Ntfy);
-        let placeholders = discord_ids
-            .iter()
-            .enumerate()
-            .map(|(index, _)| format!("?{}", index + 2))
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = cama_db_core::sql::placeholders(discord_ids.len());
         let sql = format!(
             "SELECT discord_id,ntfy_topic FROM push_notification_targets
-             WHERE guild_id=?1 AND ntfy_topic IS NOT NULL AND {column}=1
+             WHERE guild_id=? AND ntfy_topic IS NOT NULL AND {column}=1
                AND discord_id IN ({placeholders})"
         );
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let params: Vec<Box<dyn rusqlite::ToSql>> =
-            std::iter::once(Box::new(normalize_guild_id(guild_id)) as Box<dyn rusqlite::ToSql>)
-                .chain(
-                    discord_ids
-                        .iter()
-                        .copied()
-                        .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
-                )
-                .collect();
-        let rows = statement.query_map(params_from_iter(params), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                PushNotificationTarget { topic: row.get(1)? },
-            ))
-        })?;
+        let rows = statement.query_map(
+            params_from_iter(
+                std::iter::once(normalize_guild_id(guild_id)).chain(discord_ids.iter().copied()),
+            ),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    PushNotificationTarget { topic: row.get(1)? },
+                ))
+            },
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -280,28 +271,19 @@ impl PushNotificationRepository {
             return Ok(Vec::new());
         }
         let column = kind.column(PushNotificationChannel::DirectMessage);
-        let placeholders = discord_ids
-            .iter()
-            .enumerate()
-            .map(|(index, _)| format!("?{}", index + 2))
-            .collect::<Vec<_>>()
-            .join(",");
+        let placeholders = cama_db_core::sql::placeholders(discord_ids.len());
         let sql = format!(
             "SELECT discord_id FROM push_notification_targets
-             WHERE guild_id=?1 AND {column}=1 AND discord_id IN ({placeholders})"
+             WHERE guild_id=? AND {column}=1 AND discord_id IN ({placeholders})"
         );
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let params: Vec<Box<dyn rusqlite::ToSql>> =
-            std::iter::once(Box::new(normalize_guild_id(guild_id)) as Box<dyn rusqlite::ToSql>)
-                .chain(
-                    discord_ids
-                        .iter()
-                        .copied()
-                        .map(|id| Box::new(id) as Box<dyn rusqlite::ToSql>),
-                )
-                .collect();
-        let rows = statement.query_map(params_from_iter(params), |row| row.get::<_, i64>(0))?;
+        let rows = statement.query_map(
+            params_from_iter(
+                std::iter::once(normalize_guild_id(guild_id)).chain(discord_ids.iter().copied()),
+            ),
+            |row| row.get::<_, i64>(0),
+        )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

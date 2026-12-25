@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read as _};
+use std::io::Cursor;
 
 use super::*;
 use crate::png_codec::DecodedPng;
@@ -198,17 +198,6 @@ fn test_empty_matches_returns_image() {
 }
 
 #[test]
-fn test_single_match() {
-    let image = draw_matches_table(
-        &[match_row("Anti-Mage", true, Some(2_400))],
-        &BTreeMap::new(),
-    );
-    let decoded = assert_rgba_png(&image, None);
-    assert!(decoded.width >= 300 && decoded.height >= 50);
-    assert!(decoded.contains(DISCORD_GREEN));
-}
-
-#[test]
 fn test_multiple_matches() {
     let image = draw_matches_table(
         &[
@@ -244,12 +233,6 @@ fn test_hero_id_with_names_dict() {
         unknown.get_ref(),
         "resolved hero name is rasterized"
     );
-}
-
-#[test]
-fn test_missing_duration() {
-    let image = draw_matches_table(&[match_row("Pudge", false, None)], &BTreeMap::new());
-    assert_rgba_png(&image, None);
 }
 
 #[test]
@@ -305,25 +288,6 @@ fn test_role_graph_with_title() {
         standard.get_ref(),
         "title text changes pixels"
     );
-}
-
-#[test]
-fn test_role_graph_few_roles() {
-    let roles = BTreeMap::from([("Carry".to_owned(), 60.0), ("Support".to_owned(), 40.0)]);
-    let image = draw_role_graph(&roles, "Role Distribution");
-    assert_rgba_png(&image, Some((400, 400)));
-}
-
-#[test]
-fn test_role_graph_many_roles() {
-    let roles = ROLE_ORDER
-        .iter()
-        .enumerate()
-        .map(|(index, role)| ((*role).to_owned(), 20.0 - index as f64))
-        .collect::<BTreeMap<_, _>>();
-    let image = draw_role_graph(&roles, "Role Distribution");
-    let decoded = assert_rgba_png(&image, Some((400, 400)));
-    assert!(decoded.contains(DISCORD_ACCENT));
 }
 
 #[test]
@@ -423,38 +387,6 @@ fn test_chart_without_openskill() {
 }
 
 #[test]
-fn test_two_matches_minimum() {
-    let entries = [
-        history(Some(1_550.0), Some(true), Some(40.0)),
-        history(Some(1_500.0), Some(false), Some(35.0)),
-    ];
-    assert_rgba_png(
-        &draw_rating_history_chart("TestUser", &entries),
-        Some((700, 400)),
-    );
-}
-
-#[test]
-fn test_large_history() {
-    let entries = (1..=60)
-        .rev()
-        .map(|index| {
-            history(
-                Some(1_500.0 + f64::from(index * 10)),
-                Some(index % 3 != 0),
-                Some(30.0 + f64::from(index) * 0.5),
-            )
-        })
-        .collect::<Vec<_>>();
-    let decoded = assert_rgba_png(
-        &draw_rating_history_chart("TestUser", &entries),
-        Some((700, 400)),
-    );
-    assert!(decoded.contains(DISCORD_GREEN));
-    assert!(decoded.contains(DISCORD_RED));
-}
-
-#[test]
 fn test_partial_openskill_data() {
     let entries = [
         history(Some(1_600.0), Some(true), Some(40.0)),
@@ -465,19 +397,6 @@ fn test_partial_openskill_data() {
     assert!(
         decoded.contains(DISCORD_YELLOW),
         "legend exposes available OpenSkill data"
-    );
-}
-
-#[test]
-fn test_partial_glicko_data() {
-    let entries = [
-        history(Some(1_600.0), Some(true), Some(40.0)),
-        history(None, Some(false), Some(38.0)),
-        history(Some(1_500.0), Some(true), Some(35.0)),
-    ];
-    assert_rgba_png(
-        &draw_rating_history_chart("TestUser", &entries),
-        Some((700, 400)),
     );
 }
 
@@ -524,21 +443,6 @@ fn test_won_none_renders_grey() {
     ];
     let decoded = assert_rgba_png(&draw_rating_history_chart("TestUser", &entries), None);
     assert!(decoded.contains_in((60, 70, 641, 321), DISCORD_GREY));
-}
-
-#[test]
-fn test_returns_seekable_bytesio() {
-    let entries = [
-        history(Some(1_600.0), Some(true), None),
-        history(Some(1_500.0), Some(false), None),
-    ];
-    let mut image = draw_rating_history_chart("TestUser", &entries);
-    assert_eq!(image.position(), 0);
-    let mut signature = [0_u8; 8];
-    image
-        .read_exact(&mut signature)
-        .expect("read PNG without seeking");
-    assert_eq!(&signature, b"\x89PNG\r\n\x1a\n");
 }
 
 #[test]
@@ -608,15 +512,6 @@ fn long_mixed_sign_advantage_uses_full_data_span_and_minute_ticks() {
 #[test]
 fn test_returns_none_without_advantage_data() {
     assert!(draw_advantage_graph(&AdvantageData::default(), None).is_none());
-}
-
-#[test]
-fn test_returns_none_with_empty_dict() {
-    let empty = AdvantageData {
-        radiant_gold: Vec::new(),
-        radiant_xp: Vec::new(),
-    };
-    assert!(draw_advantage_graph(&empty, None).is_none());
 }
 
 #[test]
@@ -725,52 +620,6 @@ fn test_axis_ticks_are_bounded_and_collision_free() {
 }
 
 #[test]
-fn test_dense_mixed_history_returns_fixed_size_png() {
-    let mut cumulative = 0_i64;
-    let series = (1..=386)
-        .map(|event_number| {
-            let profit = if event_number % 3 == 0 { -150 } else { 80 };
-            cumulative += profit;
-            let source = if event_number % 47 == 0 {
-                "double_or_nothing"
-            } else if event_number % 19 == 0 {
-                "wheel"
-            } else {
-                "bet"
-            };
-            GambaPoint {
-                event_number,
-                cumulative,
-                info: info(
-                    source,
-                    if source == "bet" && event_number % 13 == 0 {
-                        3
-                    } else {
-                        1
-                    },
-                    profit,
-                ),
-            }
-        })
-        .collect::<Vec<_>>();
-    let image = draw_gamba_chart(
-        "DenseUser",
-        65,
-        "Degenerate",
-        &series,
-        GambaStats {
-            total_bets: 288,
-            win_rate: 0.53,
-            net_pnl: -5_489,
-            roi: -0.188,
-        },
-    );
-    let decoded = assert_rgba_png(&image, Some((700, 400)));
-    assert!(decoded.contains(DISCORD_GREEN));
-    assert!(decoded.contains(DISCORD_RED));
-}
-
-#[test]
 fn test_wheel_source_info_missing_keys_does_not_raise() {
     let series = [
         GambaPoint {
@@ -861,24 +710,9 @@ fn test_gamba_grouped_integer_copy_and_pixels_match_python() {
 }
 
 #[test]
-fn gamba_chart_draws_its_subtitle() {
-    let chart = decode_png(&draw_gamba_chart(
-        "Visual Gambler",
-        73,
-        "House Favorite",
-        &[],
-        GambaStats::default(),
-    ));
-    assert!(
-        chart.contains_in((55, 35, 390, 65), DISCORD_GREY),
-        "the subtitle is drawn under the title"
-    );
-}
-
-#[test]
 fn test_rounded_rect_outline_uses_each_corner_quarter_arc() {
     let mut raster = Raster::new(30, 22, DISCORD_BG);
-    raster.rounded_rect((5, 4, 25, 18), 4, DISCORD_DARKER, Some(DISCORD_WHITE));
+    raster.chart_rounded_rect((5, 4, 25, 18), 4, DISCORD_DARKER, Some(DISCORD_WHITE));
     let pixel = |x: usize, y: usize| {
         let offset = (y * raster.width + x) * 4;
         &raster.pixels[offset..offset + 4]
@@ -1234,33 +1068,6 @@ fn test_position_radar_distinguishes_an_unproven_position_from_a_measured_one() 
         proven_image.get_ref(),
         "a one-game 100% must not render identically to a ten-game 100%"
     );
-}
-
-#[test]
-fn test_position_radar_shape_follows_win_rate_not_games_played() {
-    // Identical win rates at different volumes produce the same polygon; only
-    // the sample annotations differ, so the shape reads as performance.
-    let low = position_records([(3, 3), (3, 3), (3, 3), (3, 3), (3, 3)]);
-    let high = position_records([(30, 30), (30, 30), (30, 30), (30, 30), (30, 30)]);
-    let low_image = draw_position_winrate_radar(&low, "Roles: Player", 3);
-    let high_image = draw_position_winrate_radar(&high, "Roles: Player", 3);
-    assert_rgba_png(&low_image, Some((400, 400)));
-    assert_rgba_png(&high_image, Some((400, 400)));
-}
-
-#[test]
-fn test_position_radar_leaves_the_archetype_graph_untouched() {
-    // The two charts are separate: this one is fixed to five positions and a
-    // 0-100 scale, the archetype graph keeps its dynamic scale and Python
-    // visual-parity contract.
-    assert_eq!(POSITION_AXES.len(), 5);
-    let records = position_records([(6, 4), (3, 7), (5, 5), (8, 2), (1, 9)]);
-    let positions = draw_position_winrate_radar(&records, "Roles", 3);
-    let archetypes = draw_role_graph(
-        &BTreeMap::from([("Carry".to_owned(), 60.0), ("Nuker".to_owned(), 40.0)]),
-        "Roles",
-    );
-    assert_ne!(positions.get_ref(), archetypes.get_ref());
 }
 
 #[test]

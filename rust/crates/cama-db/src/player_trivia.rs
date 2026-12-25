@@ -387,15 +387,12 @@ impl PlayerTriviaRepository {
         discord_id: i64,
         guild_id: i64,
     ) -> Result<bool, PlayerTriviaRepositoryError> {
-        Ok(self
-            .connection()?
-            .query_row(
-                "SELECT 1 FROM players WHERE guild_id = ?1 AND discord_id = ?2",
-                params![guild_id, discord_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        let connection = self.connection()?;
+        Ok(cama_db_core::sql::player_exists(
+            &connection,
+            discord_id,
+            guild_id,
+        )?)
     }
 
     pub fn get_last_session_started(

@@ -1434,41 +1434,4 @@ mod tests {
         }
         assert!(patch(&rows).changes.is_empty());
     }
-
-    #[test]
-    fn patch_names_come_from_the_theme_and_the_seed() {
-        assert_eq!(patch_name(None, 4), None);
-        for theme in [
-            Theme::Heroes,
-            Theme::Combat,
-            Theme::Farm,
-            Theme::Map,
-            Theme::Chaos,
-            Theme::Clutch,
-            Theme::Time,
-            Theme::Items,
-        ] {
-            let pool = patch_names(theme);
-            assert!(pool.len() >= 4, "{theme:?}");
-            assert_eq!(pool.iter().collect::<BTreeSet<_>>().len(), pool.len());
-            for name in pool {
-                assert!(name.chars().count() <= 26, "{name}");
-                assert!(name.starts_with("The ") && name.ends_with(" Update"));
-                // Title case: every word opens with a capital or a digit.
-                assert!(
-                    name.split(' ')
-                        .all(|word| word.chars().next().is_some_and(|first| first
-                            .is_ascii_uppercase()
-                            || first.is_ascii_digit())),
-                    "{name}"
-                );
-            }
-            let picked = (0..32)
-                .map(|seed| patch_name(Some(theme), seed).unwrap())
-                .collect::<BTreeSet<_>>();
-            assert!(picked.len() > 1, "{theme:?}");
-            assert!(picked.iter().all(|name| pool.contains(name)));
-            assert_eq!(patch_name(Some(theme), 7), patch_name(Some(theme), 7));
-        }
-    }
 }

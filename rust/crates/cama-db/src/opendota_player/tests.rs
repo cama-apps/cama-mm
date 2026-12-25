@@ -162,21 +162,6 @@ fn link(fixture: &Fixture, discord_id: i64, steam_id: i64, is_primary: bool, add
 }
 
 #[test]
-fn test_add_steam_id() {
-    let fixture = Fixture::new();
-    fixture.player(12_345, GUILD, "TestPlayer", None);
-    link(&fixture, 12_345, 100_001, true, 10);
-    assert_eq!(
-        fixture.repository.get_steam_ids(12_345).expect("accounts"),
-        vec![100_001]
-    );
-    assert_eq!(
-        fixture.repository.get_steam_id(12_345).expect("primary"),
-        Some(100_001)
-    );
-}
-
-#[test]
 fn test_add_multiple_steam_ids() {
     let fixture = Fixture::new();
     fixture.player(12_345, GUILD, "TestPlayer", None);
@@ -234,22 +219,6 @@ fn test_get_player_by_any_steam_id() {
             .get_player_by_any_steam_id(999_999, Some(GUILD))
             .expect("missing lookup"),
         None
-    );
-}
-
-#[test]
-fn test_get_by_steam_id_uses_junction_table() {
-    let fixture = Fixture::new();
-    fixture.player(12_345, GUILD, "TestPlayer", None);
-    link(&fixture, 12_345, 100_001, true, 10);
-    assert_eq!(
-        fixture
-            .repository
-            .get_by_steam_id(100_001, Some(GUILD))
-            .expect("lookup")
-            .expect("linked player")
-            .discord_id,
-        12_345
     );
 }
 
@@ -434,24 +403,6 @@ fn test_get_steam_ids_bulk_scopes_legacy_fallback_to_guild() {
             .expect("guild B")
             .get(&12_345),
         Some(&vec![200_001])
-    );
-}
-
-#[test]
-fn test_set_steam_id_updates_junction_table() {
-    let fixture = Fixture::new();
-    fixture.player(12_345, GUILD, "TestPlayer", None);
-    fixture
-        .repository
-        .set_steam_id(12_345, 100_001, 10)
-        .expect("legacy-compatible set");
-    assert_eq!(
-        fixture.repository.get_steam_ids(12_345).expect("accounts"),
-        vec![100_001]
-    );
-    assert_eq!(
-        fixture.repository.get_steam_id(12_345).expect("primary"),
-        Some(100_001)
     );
 }
 

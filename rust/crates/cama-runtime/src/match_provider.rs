@@ -83,7 +83,6 @@ use cama_domain::formatting::{
     escape_discord_text, format_betting_display,
 };
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating as OpenSkillRating};
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::player::Player;
 use cama_domain::rate_limiter::RateLimiter;
@@ -2177,8 +2176,11 @@ impl MatchHandler {
     }
 
     fn is_admin(&self, context: &MatchCommandContext) -> bool {
-        self.config.admin_user_ids.contains(&context.user_id)
-            || manages_guild(context.member_permissions)
+        cama_domain::permissions::is_admin(
+            &self.config.admin_user_ids,
+            context.user_id,
+            context.member_permissions,
+        )
     }
 
     async fn handle_shuffle(
@@ -5491,7 +5493,7 @@ impl MatchHandler {
             pending.state.shuffle_message_id,
         ) {
             (Some(channel_id), Some(message_id)) if channel_id >= 0 && message_id >= 0 => Some(
-                format!("https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"),
+                crate::ids::message_jump_url(guild_id, channel_id as u64, message_id as u64),
             ),
             _ => None,
         };
@@ -5529,49 +5531,70 @@ impl MatchHandler {
         is_final_warning: bool,
     ) {
         let repository = self.pending.clone();
-        let pending = tokio::task::spawn_blocking(move || {
+        let pending = match crate::blocking::blocking("betting reminder pending match", move || {
             repository.pending_match(guild_id, pending_match_id)
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
-        let Some(pending) = pending else {
-            return;
+        {
+            Ok(Some(pending)) => pending,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(%error, guild_id, pending_match_id, "betting reminder pending match lookup failed");
+                return;
+            }
         };
         if pending.state.bet_lock_until != Some(expected_lock_until) {
             return;
         }
         let totals_repository = self.bets.clone();
         let since = pending.state.shuffle_timestamp.unwrap_or_default();
-        let betting_data = tokio::task::spawn_blocking(move || {
-            let totals = totals_repository
-                .get_pending_totals(Some(guild_id), since, Some(pending_match_id))
-                .unwrap_or_default();
-            let bets = totals_repository
-                .get_pending_bets(Some(guild_id), None, since, Some(pending_match_id))
-                .unwrap_or_default();
-            let top_bettor = bets
-                .into_iter()
-                .filter(|bet| !bet.is_blind)
-                .max_by_key(|bet| (bet.amount, std::cmp::Reverse(bet.bet_id)))
-                .map(|bet| TopBettor {
-                    discord_id: bet.discord_id,
-                    team_bet_on: Some(
-                        match bet.team {
-                            BettingTeam::Radiant => "radiant",
-                            BettingTeam::Dire => "dire",
-                        }
-                        .to_owned(),
-                    ),
-                    amount: bet.amount,
-                });
-            (totals, top_bettor)
-        })
+        let (totals, top_bettor) = match crate::blocking::offload(
+            "betting reminder totals",
+            move || {
+                let totals = match totals_repository
+                    .get_pending_totals(Some(guild_id), since, Some(pending_match_id))
+                {
+                    Ok(totals) => totals,
+                    Err(error) => {
+                        warn!(%error, guild_id, pending_match_id, "betting reminder totals lookup failed");
+                        Default::default()
+                    }
+                };
+                let bets = match totals_repository
+                    .get_pending_bets(Some(guild_id), None, since, Some(pending_match_id))
+                {
+                    Ok(bets) => bets,
+                    Err(error) => {
+                        warn!(%error, guild_id, pending_match_id, "betting reminder bets lookup failed");
+                        Vec::new()
+                    }
+                };
+                let top_bettor = bets
+                    .into_iter()
+                    .filter(|bet| !bet.is_blind)
+                    .max_by_key(|bet| (bet.amount, std::cmp::Reverse(bet.bet_id)))
+                    .map(|bet| TopBettor {
+                        discord_id: bet.discord_id,
+                        team_bet_on: Some(
+                            match bet.team {
+                                BettingTeam::Radiant => "radiant",
+                                BettingTeam::Dire => "dire",
+                            }
+                            .to_owned(),
+                        ),
+                        amount: bet.amount,
+                    });
+                (totals, top_bettor)
+            },
+        )
         .await
-        .ok()
-        .unwrap_or_default();
-        let (totals, top_bettor) = betting_data;
+        {
+            Ok(data) => data,
+            Err(error) => {
+                warn!(%error, guild_id, pending_match_id, "betting reminder totals task failed");
+                return;
+            }
+        };
         let pending_state = reminder_pending_state(&pending);
         let message_info = reminder_message_info(&pending);
         let flavor = self
@@ -5579,7 +5602,7 @@ impl MatchHandler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let plan = tokio::task::spawn_blocking(move || {
+        let plan = match crate::blocking::offload("betting reminder plan", move || {
             build_reminder(
                 ReminderRequest {
                     guild_id: Some(guild_id),
@@ -5600,10 +5623,13 @@ impl MatchHandler {
             )
         })
         .await
-        .ok()
-        .flatten();
-        let Some(plan) = plan else {
-            return;
+        {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(%error, guild_id, pending_match_id, "betting reminder plan task failed");
+                return;
+            }
         };
         for delivery in plan.deliveries {
             let message = reminder_discord_message(delivery.content, delivery.allowed_mentions);
@@ -5638,7 +5664,10 @@ impl MatchHandler {
             }
         }
         if plan.locked_wager_refresh.is_some() {
-            let _ = self.refresh_shuffle_messages(&pending).await;
+            let (_, errors) = self.refresh_shuffle_messages(&pending).await;
+            for error in errors {
+                warn!(%error, guild_id, pending_match_id, "shuffle message refresh failed during betting reminder");
+            }
         }
     }
 

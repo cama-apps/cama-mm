@@ -90,11 +90,7 @@ pub struct EncounterPresentation {
 fn stable_unit_interval(seed: &str) -> f64 {
     // FNV-1a is deliberately specified here instead of relying on a process-
     // randomized hasher. The same encounter key therefore never re-rolls.
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in seed.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let mut hash = cama_domain::digest::fnv1a_64(seed.as_bytes());
     // Avalanche nearby encounter timestamps; raw FNV values share high bits
     // for long common prefixes and would otherwise cluster at a 50% cutoff.
     hash ^= hash >> 30;

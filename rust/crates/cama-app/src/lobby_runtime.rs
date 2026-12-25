@@ -328,25 +328,12 @@ where
             };
         let scope = LobbyScope::new(request.guild_id, kind);
 
-        match pending_refusal(pending_matches, scope).await {
-            Ok(Some(content)) => {
-                return self
-                    .refuse(transport, Some(scope), ResetRefusal::PendingMatch, content)
-                    .await;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                return self
-                    .refuse(
-                        transport,
-                        Some(scope),
-                        ResetRefusal::GuardFailure,
-                        pending_guard_failure_message(),
-                    )
-                    .await;
-            }
+        if let Some((refusal, message)) = self
+            .check_volatile_guards(pending_matches, drafts, request, scope)
+            .await
+        {
+            return self.refuse(transport, Some(scope), refusal, message).await;
         }
-
         let Some(lobby) = self.service.get_lobby(scope) else {
             return self
                 .refuse(
@@ -367,26 +354,6 @@ where
                 )
                 .await;
         }
-        if drafts.active_draft_kind(request.guild_id) == Some(kind) {
-            return self
-                .refuse(
-                    transport,
-                    Some(scope),
-                    ResetRefusal::ActiveDraft,
-                    active_draft_message(),
-                )
-                .await;
-        }
-        if self.service.has_in_flight_lobby_players(scope) {
-            return self
-                .refuse(
-                    transport,
-                    Some(scope),
-                    ResetRefusal::InFlight,
-                    in_flight_message(),
-                )
-                .await;
-        }
 
         let lock = self.operation_lock(scope);
         let Ok(_guard) = tokio::time::timeout(Duration::from_millis(500), lock.lock()).await else {
@@ -404,43 +371,11 @@ where
         };
 
         // Repeat every volatile guard under the shared operation lock.
-        match pending_refusal(pending_matches, scope).await {
-            Ok(Some(content)) => {
-                return self
-                    .refuse(transport, Some(scope), ResetRefusal::PendingMatch, content)
-                    .await;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                return self
-                    .refuse(
-                        transport,
-                        Some(scope),
-                        ResetRefusal::GuardFailure,
-                        pending_guard_failure_message(),
-                    )
-                    .await;
-            }
-        }
-        if drafts.active_draft_kind(request.guild_id) == Some(kind) {
-            return self
-                .refuse(
-                    transport,
-                    Some(scope),
-                    ResetRefusal::ActiveDraft,
-                    active_draft_message(),
-                )
-                .await;
-        }
-        if self.service.has_in_flight_lobby_players(scope) {
-            return self
-                .refuse(
-                    transport,
-                    Some(scope),
-                    ResetRefusal::InFlight,
-                    in_flight_message(),
-                )
-                .await;
+        if let Some((refusal, message)) = self
+            .check_volatile_guards(pending_matches, drafts, request, scope)
+            .await
+        {
+            return self.refuse(transport, Some(scope), refusal, message).await;
         }
         let Some(lobby) = self.service.get_lobby(scope) else {
             return self
@@ -530,6 +465,29 @@ where
             content,
             publication_failures,
         }
+    }
+
+    async fn check_volatile_guards(
+        &self,
+        pending_matches: &dyn ResetPendingMatchPort,
+        drafts: &dyn ActiveDraftPort,
+        request: &ResetLobbyRequest,
+        scope: LobbyScope,
+    ) -> Option<(ResetRefusal, String)> {
+        match pending_refusal(pending_matches, scope).await {
+            Ok(Some(content)) => return Some((ResetRefusal::PendingMatch, content)),
+            Ok(None) => {}
+            Err(()) => {
+                return Some((ResetRefusal::GuardFailure, pending_guard_failure_message()));
+            }
+        }
+        if drafts.active_draft_kind(request.guild_id) == Some(scope.kind) {
+            return Some((ResetRefusal::ActiveDraft, active_draft_message()));
+        }
+        if self.service.has_in_flight_lobby_players(scope) {
+            return Some((ResetRefusal::InFlight, in_flight_message()));
+        }
+        None
     }
 
     async fn refuse(

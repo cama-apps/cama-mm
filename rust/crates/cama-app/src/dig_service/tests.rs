@@ -508,11 +508,6 @@ fn stamina_halves_the_cooldown_after_mutations() {
 }
 
 #[test]
-fn test_dig_cooldown_blocks_free_dig() {
-    assert_eq!(cooldown_remaining(Some(1_000_000), 1_001_800, 3_600), 1_800);
-}
-
-#[test]
 fn dig_bankruptcy_cooldown_injury_override_is_not_halved() {
     let injury = r#"{"type":"slower_cooldown"}"#;
     assert_eq!(

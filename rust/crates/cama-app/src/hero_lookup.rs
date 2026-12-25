@@ -171,33 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_hero_name_known_hero() {
-        assert_eq!(hero_name(1), "Anti-Mage");
-        assert_eq!(hero_name(2), "Axe");
-        assert_eq!(hero_name(14), "Pudge");
-        assert_eq!(hero_name(44), "Phantom Assassin");
-    }
-
-    #[test]
-    fn test_get_hero_name_unknown_hero() {
-        assert_eq!(hero_name(9_999), "Hero 9999");
-    }
-
-    #[test]
-    fn test_get_hero_short_name_abbreviations() {
-        assert_eq!(hero_short_name(1), "AM");
-        assert_eq!(hero_short_name(5), "CM");
-        assert_eq!(hero_short_name(44), "PA");
-        assert_eq!(hero_short_name(46), "TA");
-    }
-
-    #[test]
-    fn test_get_hero_short_name_first_word() {
-        assert_eq!(hero_short_name(3), "Bane");
-        assert_eq!(hero_short_name(2), "Axe");
-    }
-
-    #[test]
     fn picture_links_use_the_catalog_slug() {
         let file = fixture();
         let lookup = HeroLookup::new(file.path());

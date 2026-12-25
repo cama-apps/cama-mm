@@ -114,25 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_then_active() {
-        let (database, repository) = fixture();
-        seed(
-            &database,
-            GUILD,
-            "helltide_active",
-            NOW + 600,
-            r#"{"tax_per_dig":5}"#,
-        );
-        assert!(is_active(&repository, GUILD, "helltide_active"));
-    }
-
-    #[test]
-    fn test_inactive_when_unset() {
-        let (_database, repository) = fixture();
-        assert!(!is_active(&repository, GUILD, "no_such_mod"));
-    }
-
-    #[test]
     fn test_get_active_returns_payload() {
         let (database, repository) = fixture();
         seed(

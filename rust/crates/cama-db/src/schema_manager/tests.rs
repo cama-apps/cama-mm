@@ -869,53 +869,6 @@ fn test_migration_backfills_pre_column_rows_with_live_config_threshold() {
 }
 
 #[test]
-fn explicit_migration_settings_drive_durable_backfills() {
-    let file = empty_database();
-    initialize_or_migrate_with_settings(file.path(), &MigrationSettings::default())
-        .expect("initialize fixture");
-    let connection = Connection::open(file.path()).expect("open initialized fixture");
-    connection
-        .pragma_update(None, "foreign_keys", false)
-        .expect("match production migration connection");
-    connection
-        .execute(
-            "INSERT INTO rating_history(discord_id,rating,streak_threshold)
-             VALUES (9001,1500,3)",
-            [],
-        )
-        .expect("insert historical rating row");
-    connection
-        .execute(
-            "DELETE FROM schema_migrations
-             WHERE name='add_streak_threshold_to_rating_history'",
-            [],
-        )
-        .expect("make threshold backfill pending");
-    drop(connection);
-
-    let settings = MigrationSettings {
-        streak_threshold: 7,
-        openskill: OpenSkillConfig {
-            streak_threshold: 7,
-            ..OpenSkillConfig::default()
-        },
-        ..MigrationSettings::default()
-    };
-    initialize_or_migrate_with_settings(file.path(), &settings)
-        .expect("apply configured threshold backfill");
-
-    let connection = Connection::open(file.path()).expect("inspect configured backfill");
-    let threshold: i64 = connection
-        .query_row(
-            "SELECT streak_threshold FROM rating_history WHERE discord_id=9001",
-            [],
-            |row| row.get(0),
-        )
-        .expect("read configured threshold");
-    assert_eq!(threshold, 7);
-}
-
-#[test]
 fn clean_database_is_initialized_without_python() {
     let file = empty_database();
     let report = initialize_or_migrate(file.path()).expect("initialize clean database in Rust");

@@ -99,7 +99,7 @@ pub async fn fetch_win_probability(
     // Valve's verified replay CDN currently fails TLS for some clusters.
     // Only this exact numeric Valve URL may fall back to HTTP. The key is
     // never included in either request; redirects remain disabled.
-    let mut response = match response {
+    let response = match response {
         Ok(response) => response,
         Err(_) => client
             .get(url.replacen("https://", "http://", 1))
@@ -110,55 +110,80 @@ pub async fn fetch_win_probability(
     if !response.status().is_success() {
         return Err(MetadataError::Request);
     }
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_DOWNLOAD as u64)
-    {
-        return Err(MetadataError::TooLarge);
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| MetadataError::Request)? {
-        if data.len().saturating_add(chunk.len()) > MAX_DOWNLOAD {
-            return Err(MetadataError::TooLarge);
-        }
-        data.extend_from_slice(&chunk);
-    }
+    let data = read_bounded_body(response, MAX_DOWNLOAD).await?;
     let match_id = location.match_id;
     let key = location
         .private_metadata_key()
         .ok_or(MetadataError::Unavailable)?;
     tokio::task::spawn_blocking(move || {
-        let metadata = decompress(&data, MAX_METADATA)?;
+        let metadata = bounded_decompress(&data, MAX_METADATA)?;
         decode_win_probability(&metadata, match_id, key)
     })
     .await
     .map_err(|_| MetadataError::PrivateBlock)?
 }
 
-fn bounded_read(reader: impl Read, limit: usize) -> Result<Vec<u8>, MetadataError> {
+impl From<BoundedError> for MetadataError {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::Request => Self::Request,
+            BoundedError::Compression => Self::Compression,
+            BoundedError::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum BoundedError {
+    Request,
+    Compression,
+    TooLarge,
+}
+
+pub(crate) async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BoundedError> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Err(BoundedError::TooLarge);
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| BoundedError::Request)? {
+        if data.len().saturating_add(chunk.len()) > limit {
+            return Err(BoundedError::TooLarge);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+fn bounded_read(reader: impl Read, limit: usize) -> Result<Vec<u8>, BoundedError> {
     let mut output = Vec::new();
     reader
         .take(limit as u64 + 1)
         .read_to_end(&mut output)
-        .map_err(|_| MetadataError::Compression)?;
+        .map_err(|_| BoundedError::Compression)?;
     if output.len() > limit {
-        return Err(MetadataError::TooLarge);
+        return Err(BoundedError::TooLarge);
     }
     Ok(output)
 }
 
-fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, MetadataError> {
+pub(crate) fn bounded_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, BoundedError> {
     if data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         let mut decoder =
-            zstd::stream::read::Decoder::new(data).map_err(|_| MetadataError::Compression)?;
+            zstd::stream::read::Decoder::new(data).map_err(|_| BoundedError::Compression)?;
         decoder
             .window_log_max(26)
-            .map_err(|_| MetadataError::Compression)?;
+            .map_err(|_| BoundedError::Compression)?;
         bounded_read(decoder.single_frame(), limit)
     } else if data.len() >= 4 && &data[..3] == b"BZh" && (b'1'..=b'9').contains(&data[3]) {
         bounded_read(bzip2::read::BzDecoder::new(data), limit)
     } else {
-        Err(MetadataError::Compression)
+        Err(BoundedError::Compression)
     }
 }
 
@@ -182,7 +207,7 @@ pub fn decode_win_probability(
         .as_deref()
         .ok_or(MetadataError::PrivateBlock)?;
     let decrypted = crypto::decrypt(encrypted, key).map_err(|_| MetadataError::PrivateBlock)?;
-    let private_data = decompress(
+    let private_data = bounded_decompress(
         decrypted.get(4..).ok_or(MetadataError::PrivateBlock)?,
         MAX_PRIVATE,
     )?;
@@ -228,16 +253,19 @@ mod tests {
         let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
         bz.write_all(FIXTURE).unwrap();
         for compressed in [zstd, bz.finish().unwrap()] {
-            assert_eq!(decompress(&compressed, MAX_METADATA).unwrap(), FIXTURE);
+            assert_eq!(
+                bounded_decompress(&compressed, MAX_METADATA).unwrap(),
+                FIXTURE
+            );
             assert!(matches!(
-                decompress(&compressed, 32),
-                Err(MetadataError::TooLarge)
+                bounded_decompress(&compressed, 32),
+                Err(BoundedError::TooLarge)
             ));
         }
-        assert!(decompress(b"not compressed", MAX_METADATA).is_err());
+        assert!(bounded_decompress(b"not compressed", MAX_METADATA).is_err());
         assert!(matches!(
             bounded_read(&b"12345"[..], 4),
-            Err(MetadataError::TooLarge)
+            Err(BoundedError::TooLarge)
         ));
     }
 }

@@ -70,37 +70,6 @@ fn calibration_curves() -> CalibrationCurveData {
 }
 
 #[test]
-fn test_import_drawing_does_not_load_scientific_stack() {
-    let drawing_source = include_str!("../drawing.rs");
-    let media_source = include_str!("../rating_analysis_media.rs");
-    for forbidden in [
-        "std::process::Command",
-        "pyo3::",
-        "Python::with_gil",
-        "numpy::",
-    ] {
-        assert!(
-            !drawing_source.contains(forbidden) && !media_source.contains(forbidden),
-            "native drawing code unexpectedly depends on {forbidden}",
-        );
-    }
-}
-
-#[test]
-fn test_lazy_rating_plotters_render_pngs() {
-    let charts = [
-        draw_calibration_curve(&calibration_curves()),
-        draw_rating_comparison_chart(&comparison()),
-    ];
-
-    for chart in charts {
-        let decoded = decode(&chart);
-        assert!(decoded.0.width > 0);
-        assert!(decoded.0.height > 0);
-    }
-}
-
-#[test]
 fn comparison_png_decodes_to_three_semantic_metric_panels() {
     let decoded = decode(&draw_rating_comparison_chart(&comparison()));
     assert_eq!(

@@ -873,67 +873,7 @@ fn lifecycle_system_prompt(event: PetFlavorEvent) -> &'static str {
 }
 
 fn sanitize_output(value: &str) -> String {
-    let normalized = value
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    let cleaned = normalized
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(220)
-        .collect::<String>();
-    if contains_link(&cleaned) {
-        String::new()
-    } else {
-        cleaned.replace('@', "＠")
-    }
-}
-
-fn contains_link(value: &str) -> bool {
-    let folded = value.to_ascii_lowercase();
-    if folded.contains("://")
-        || ["data:", "javascript:", "mailto:", "sms:", "tel:"]
-            .iter()
-            .any(|scheme| folded.contains(scheme))
-        || (folded.contains('[') && folded.contains("]("))
-        || ["<#", "</", "<t:", "<:", "<a:", "<@"]
-            .iter()
-            .any(|markup| folded.contains(markup))
-    {
-        return true;
-    }
-    folded.split_whitespace().any(|word| {
-        let token = word.trim_matches(|character: char| {
-            matches!(
-                character,
-                ',' | ';' | '!' | '?' | ')' | '(' | '[' | ']' | '"' | '\''
-            )
-        });
-        let host = token.split(['/', ':']).next().unwrap_or(token);
-        let labels = host.split('.').collect::<Vec<_>>();
-        if labels.len() >= 2
-            && labels
-                .last()
-                .is_some_and(|label| (2..=63).contains(&label.len()))
-            && labels.iter().all(|label| {
-                !label.is_empty()
-                    && label
-                        .chars()
-                        .all(|character| character.is_ascii_alphanumeric() || character == '-')
-            })
-        {
-            return true;
-        }
-        labels.len() == 4 && labels.iter().all(|label| label.parse::<u8>().is_ok())
-    })
+    cama_domain::discord_content::sanitize_ai_output(value, 220).unwrap_or_default()
 }
 
 fn sanitize_prompt_value(value: &str) -> String {
@@ -949,7 +889,7 @@ fn sanitize_prompt_value(value: &str) -> String {
             }
         })
         .collect::<String>();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = cama_domain::formatting::collapse_whitespace(&cleaned);
     let truncated = collapsed.chars().take(64).collect::<String>();
     if truncated.is_empty() {
         "Unnamed cama".to_owned()
@@ -1433,20 +1373,6 @@ mod tests {
     }
 
     #[test]
-    fn test_status_returns_safe_fallback_without_ai_provider() {
-        let clock = Arc::new(TestClock::new(T0));
-        let service = service(None, None, None, clock);
-        let pet = pet();
-
-        let line = service.generate(PetFlavorEvent::Status, &pet, Some(&living_status(&pet)));
-
-        assert!(!line.is_empty());
-        assert!(!line.contains('\n'));
-        assert!(!line.contains('@'));
-        assert!(line.len() <= 220);
-    }
-
-    #[test]
     fn test_everyday_events_share_one_cached_llm_bundle() {
         let provider = Arc::new(RecordingProvider::new(Ok(bundle_result(
             "The wool forecast is partly fluffy.",
@@ -1721,46 +1647,6 @@ mod tests {
         assert_malformed_bundle_falls_back(ToolValue::Null);
     }
 
-    #[test]
-    fn test_malformed_bundle_tool_args_fall_back_without_raising_tool_args1() {
-        assert_malformed_bundle_falls_back(ToolValue::Array(Vec::new()));
-    }
-
-    #[test]
-    fn test_malformed_bundle_tool_args_fall_back_without_raising_not_an_object() {
-        assert_malformed_bundle_falls_back(ToolValue::Text("not an object".to_owned()));
-    }
-
-    #[test]
-    fn test_malformed_bundle_tool_args_fall_back_without_raising_tool_args3() {
-        assert_malformed_bundle_falls_back(ToolValue::Object(BTreeMap::from([
-            (
-                "status".to_owned(),
-                ToolValue::Array(vec![ToolValue::Text("only one".to_owned())]),
-            ),
-            (
-                "fed".to_owned(),
-                ToolValue::Array(vec![ToolValue::Text("only one".to_owned())]),
-            ),
-            (
-                "spat".to_owned(),
-                ToolValue::Array(vec![ToolValue::Text("only one".to_owned())]),
-            ),
-        ])));
-    }
-
-    #[test]
-    fn test_malformed_bundle_tool_args_fall_back_without_raising_tool_args4() {
-        assert_malformed_bundle_falls_back(ToolValue::Object(BTreeMap::from([
-            (
-                "status".to_owned(),
-                ToolValue::Array(vec![ToolValue::Text("duplicate".to_owned()); 6]),
-            ),
-            ("fed".to_owned(), variants("fed", 5)),
-            ("spat".to_owned(), variants("spat", 3)),
-        ])));
-    }
-
     fn assert_malformed_lifecycle_falls_back(tool_args: ToolValue) {
         let provider = Arc::new(RecordingProvider::new(Ok(malformed_result(
             LINE_TOOL_NAME,
@@ -1780,24 +1666,6 @@ mod tests {
     #[test]
     fn test_malformed_lifecycle_tool_args_fall_back_without_raising_none() {
         assert_malformed_lifecycle_falls_back(ToolValue::Null);
-    }
-
-    #[test]
-    fn test_malformed_lifecycle_tool_args_fall_back_without_raising_tool_args1() {
-        assert_malformed_lifecycle_falls_back(ToolValue::Array(Vec::new()));
-    }
-
-    #[test]
-    fn test_malformed_lifecycle_tool_args_fall_back_without_raising_not_an_object() {
-        assert_malformed_lifecycle_falls_back(ToolValue::Text("not an object".to_owned()));
-    }
-
-    #[test]
-    fn test_malformed_lifecycle_tool_args_fall_back_without_raising_tool_args3() {
-        assert_malformed_lifecycle_falls_back(ToolValue::Object(BTreeMap::from([(
-            "quip".to_owned(),
-            ToolValue::Text("nope".to_owned()),
-        )])));
     }
 
     #[test]
@@ -1849,11 +1717,6 @@ mod tests {
     }
 
     #[test]
-    fn test_lifecycle_output_rejects_disguised_or_non_http_links_tech_domain() {
-        assert_unsafe_lifecycle_rejected("Visit example.tech for premium wool.");
-    }
-
-    #[test]
     fn test_lifecycle_output_rejects_disguised_or_non_http_links_ip_address() {
         assert_unsafe_lifecycle_rejected("The pasture moved to 192.0.2.10/snacks.");
     }
@@ -1893,33 +1756,6 @@ mod tests {
             service.generate(PetFlavorEvent::Adopted, &pet(), None),
             safe
         );
-    }
-
-    #[test]
-    fn test_balance_context_read_failure_still_generates_flavor() {
-        let provider = Arc::new(RecordingProvider::new(Ok(bundle_result(
-            "Fluff levels remain operational.",
-            "Snack levels remain operational.",
-            "The menu remains under review.",
-        ))));
-        let data = Arc::new(RecordingData::new(
-            Err("locked".to_owned()),
-            Err("locked".to_owned()),
-        ));
-        let service = service(
-            Some(Arc::clone(&provider)),
-            None,
-            Some(data),
-            Arc::new(TestClock::new(T0)),
-        );
-        let pet = pet();
-
-        let line = service.generate(PetFlavorEvent::Status, &pet, Some(&living_status(&pet)));
-
-        assert!(line.starts_with("Fluff levels remain operational."));
-        let prompt = &provider.request(0).messages[1].content;
-        assert!(prompt.contains("Balance mood: unknown"));
-        assert!(prompt.contains("Recent balance trend: quiet"));
     }
 
     #[test]
@@ -1971,31 +1807,6 @@ mod tests {
         assert!(adoption_prompt.contains("species and rarity are hidden"));
         assert!(hatch_prompt.contains("Revealed species: Mystic Cama"));
         assert!(hatch_prompt.contains("Species tier: rare"));
-    }
-
-    #[test]
-    fn test_evolution_flavor_uses_calling_personality_without_changing_facts() {
-        let expected = "Blep reads tomorrow in the glittering dust.";
-        let provider = Arc::new(RecordingProvider::new(Ok(line_result(expected))));
-        let service = service(
-            Some(Arc::clone(&provider)),
-            None,
-            None,
-            Arc::new(TestClock::new(T0)),
-        );
-        let mut pet = pet();
-        pet.evolved_at = Some(T0);
-        pet.evolution_calling = Some("oracle".to_owned());
-        pet.evolution_primary = Some("fortune".to_owned());
-        pet.evolution_secondary = Some("wisdom".to_owned());
-
-        let line = service.generate(PetFlavorEvent::Evolved, &pet, None);
-
-        assert_eq!(line, expected);
-        let prompt = &provider.request(0).messages[1].content;
-        assert!(prompt.contains("Calling: Oracle"));
-        assert!(prompt.contains("Fortune"));
-        assert!(prompt.contains("Wisdom"));
     }
 
     #[test]

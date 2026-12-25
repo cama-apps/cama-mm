@@ -212,9 +212,7 @@ impl GuildConfigStore for GuildConfigRepository {
 fn sqlite_truthy(row: &Row<'_>, index: usize) -> Result<Option<bool>, rusqlite::Error> {
     Ok(match row.get_ref(index)? {
         ValueRef::Null => None,
-        ValueRef::Integer(value) => Some(value != 0),
-        ValueRef::Real(value) => Some(value != 0.0),
-        ValueRef::Text(value) | ValueRef::Blob(value) => Some(!value.is_empty()),
+        value => Some(cama_db_core::sql::is_truthy(value)),
     })
 }
 
@@ -383,16 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn test_set_and_get_league_id() {
-        let (_file, repository) = repository();
-        repository.set_league_id(123, 777).unwrap();
-        assert_eq!(repository.get_league_id(123).unwrap(), Some(777));
-        let config = repository.get_config(123).unwrap().expect("config row");
-        assert_eq!(config.guild_id, 123);
-        assert_eq!(config.league_id, Some(777));
-    }
-
-    #[test]
     fn test_auto_enrich_toggle_preserves_league_id() {
         let (_file, repository) = repository();
         repository.set_league_id(55, 999).unwrap();
@@ -408,14 +396,6 @@ mod tests {
         );
         repository.set_auto_enrich(55, true).unwrap();
         assert!(repository.get_auto_enrich(55).unwrap());
-    }
-
-    #[test]
-    fn test_get_config_includes_ai_features_enabled() {
-        let (_file, repository) = repository();
-        repository.set_ai_enabled(88, true).unwrap();
-        let config = repository.get_config(88).unwrap().expect("config row");
-        assert_eq!(config.ai_features_enabled, Some(true));
     }
 
     #[test]

@@ -49,7 +49,6 @@ use cama_db::readycheck_repository::{
 use cama_domain::clock::unix_now_precise;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LOWSKILL_RATING_CUTOFF, LobbyKind};
-use cama_domain::embed_safety::EmbedModel;
 use cama_domain::formatting::{
     JOPACOIN_EMOJI_ID, JOPACOIN_EMOTE, escape_discord_text, format_duration_short,
 };
@@ -83,8 +82,7 @@ use crate::registration::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, ComponentRoute, InteractionActionRow,
     InteractionButton, InteractionButtonStyle, InteractionEmbed, InteractionHandler,
     InteractionHandlerError, InteractionOption, InteractionRequest, InteractionResponder,
-    InteractionResponse, InteractionValue, RegistrationError, RegistrationProvider,
-    RegistryBuilder,
+    InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 use crate::runtime_ports::{
     AdminLobbyControl, AdminLobbyEjectionRequest, AdminLobbyEjectionResult,
@@ -535,24 +533,6 @@ fn private_suspension_message(restriction: &LobbyRestriction) -> String {
         "You are suspended from {scope} {terms}. Reason: {}",
         suspension.reason
     )
-}
-
-fn interaction_embed(embed: EmbedModel) -> InteractionEmbed {
-    InteractionEmbed {
-        title: embed.title,
-        description: embed.description,
-        footer: embed.footer,
-        fields: embed
-            .fields
-            .into_iter()
-            .map(|field| crate::registration::InteractionEmbedField {
-                name: field.name,
-                value: field.value,
-                inline: field.inline,
-            })
-            .collect(),
-        ..InteractionEmbed::default()
-    }
 }
 
 struct LobbyRuntimeState {
@@ -1296,7 +1276,7 @@ impl LobbyRuntimeState {
             .await;
         let lobby_for_embed = lobby.clone();
         let embed = offload("lobby display render", move || {
-            interaction_embed(service.build_lobby_embed_with_name_overrides(
+            InteractionEmbed::from(service.build_lobby_embed_with_name_overrides(
                 &lobby_for_embed,
                 Some(&previews),
                 Some(&name_overrides),
@@ -1449,7 +1429,7 @@ impl LobbyRuntimeState {
             InteractionResponse::message("").embed(
                 InteractionEmbed::titled(format!("{} — {reason}", scope.kind.label()))
                     .description("This lobby is closed.")
-                    .color(0xe7_4c_3c),
+                    .color(crate::embed_colors::DISCORD_RED),
             ),
         )
         .preserving_content();
@@ -1931,11 +1911,12 @@ impl FirstGamePoolDisplayPort for FirstGamePoolLobbyDisplay {
                         .first_game_previews
                         .load(guild_id, &cama_domain::game_date::get_game_date())?,
                 );
-                let embed = interaction_embed(state.service.build_lobby_embed_with_name_overrides(
-                    &lobby,
-                    Some(&previews),
-                    Some(&name_overrides),
-                ));
+                let embed =
+                    InteractionEmbed::from(state.service.build_lobby_embed_with_name_overrides(
+                        &lobby,
+                        Some(&previews),
+                        Some(&name_overrides),
+                    ));
                 Ok::<_, String>(Some((
                     lobby,
                     DiscordMessage::silent(lobby_display_response(scope, embed)),
@@ -3301,7 +3282,7 @@ impl LobbyInteractionHandler {
             .player_name_overrides(scope.guild_id, &lobby.players)
             .await;
         let embed = offload("handle lobby", move || {
-            interaction_embed(state.service.build_lobby_embed_with_name_overrides(
+            InteractionEmbed::from(state.service.build_lobby_embed_with_name_overrides(
                 &lobby_for_embed,
                 Some(&state.first_game_previews),
                 Some(&name_overrides),
@@ -4364,7 +4345,7 @@ fn readycheck_embed(
     }
     let mut embed = InteractionEmbed::titled(format!("{} Ready Check", kind.label()))
         .description(readycheck_description(player_data.len(), ready_threshold))
-        .color(0x34_98_db)
+        .color(crate::embed_colors::DISCORD_BLUE)
         .footer(format!(
             "React with ✅ within {} minutes or be removed from the lobby",
             READYCHECK_SWEEP_SECONDS / 60.0
@@ -4425,11 +4406,10 @@ fn discord_jump_url(
     channel_id: AppChannelId,
     message_id: AppMessageId,
 ) -> Result<String, String> {
-    Ok(format!(
-        "https://discord.com/channels/{}/{}/{}",
+    Ok(crate::ids::message_jump_url(
         to_u64(guild_id.0)?,
         to_u64(channel_id.0)?,
-        to_u64(message_id.0)?
+        to_u64(message_id.0)?,
     ))
 }
 
@@ -4438,43 +4418,15 @@ fn guild_channel(command: &CommandContext) -> Option<(AppGuildId, AppChannelId)>
 }
 
 fn selected_string<'a>(options: &'a [InteractionOption], name: &str) -> Option<&'a str> {
-    options.iter().find_map(|option| {
-        (option.name == name)
-            .then_some(&option.value)
-            .and_then(|value| match value {
-                InteractionValue::String(value) => Some(value.as_str()),
-                _ => None,
-            })
-    })
+    crate::option_ext::string_option(options, name)
 }
 
 fn selected_user(
     options: &[InteractionOption],
     name: &str,
 ) -> Result<Option<(AppUserId, String)>, InteractionHandlerError> {
-    options
-        .iter()
-        .find_map(|option| (option.name == name).then_some(&option.value))
-        .map(|value| match value {
-            InteractionValue::User {
-                id, display_name, ..
-            } => Ok((
-                AppUserId(i64::try_from(*id).map_err(|_| {
-                    InteractionHandlerError::Transformer {
-                        value: id.to_string(),
-                    }
-                })?),
-                display_name
-                    .as_deref()
-                    .and_then(readable_player_name)
-                    .unwrap_or(UNKNOWN_PLAYER)
-                    .to_owned(),
-            )),
-            _ => Err(InteractionHandlerError::Transformer {
-                value: format!("{value:?}"),
-            }),
-        })
-        .transpose()
+    Ok(crate::option_ext::user_option(options, name)?
+        .map(|user| (AppUserId(user.id), user.readable_display_name())))
 }
 
 struct InteractionLobbyTransport {

@@ -761,7 +761,7 @@ fn board_pages(
                 } else {
                     chunk.join("\n")
                 })
-                .color(0x9B_59_B6)
+                .color(crate::embed_colors::DISCORD_PURPLE)
                 .footer(format!(
                     "Page {}/{page_count} · {today_count}/{} assigned today · Resets 4 AM PST",
                     page + 1,

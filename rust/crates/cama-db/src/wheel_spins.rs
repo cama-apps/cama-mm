@@ -154,7 +154,7 @@ impl WheelSpinRepository {
                  is_golden, outcome_code, is_bonus, event_id, outcome_metadata
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                spin.guild_id.unwrap_or(0),
+                cama_domain::guild::normalize_guild_id(spin.guild_id),
                 spin.discord_id,
                 spin.result,
                 spin.spin_time,
@@ -185,7 +185,7 @@ impl WheelSpinRepository {
               ORDER BY spin_time DESC, spin_id DESC LIMIT 1",
         )?;
         statement
-            .query_row([guild_id.unwrap_or(0)], |row| {
+            .query_row([cama_domain::guild::normalize_guild_id(guild_id)], |row| {
                 Ok(WheelSpinRecord {
                     spin_id: row.get(0)?,
                     guild_id: row.get(1)?,

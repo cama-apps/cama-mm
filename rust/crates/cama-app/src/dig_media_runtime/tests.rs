@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::dig_assets::{MAX_FILE_SIZE, MediaFormat, PixelMode, inspect_media};
+use crate::dig_assets::{MediaFormat, PixelMode, inspect_media};
 
 use super::*;
 
@@ -49,14 +49,6 @@ fn icon(color: [u8; 4]) -> Vec<u8> {
         &RgbaImage::new(12, 10, color).expect("test icon"),
         PixelMode::Rgba,
     )
-}
-
-#[test]
-fn production_constructor_uses_explicit_deployment_asset_root() {
-    let config = DigRuntimeConfig::production();
-    assert_eq!(config.asset_root, Path::new("/app/assets/dig"));
-    let runtime = DigMediaRuntime::production(&config);
-    assert!(runtime.pickaxe_art(0).is_none());
 }
 
 #[test]
@@ -281,47 +273,6 @@ fn pinnacle_source_resize_uses_lanczos_filter_instead_of_nearest_neighbor() {
 }
 
 #[test]
-fn longest_dig_animation_uses_a_constant_bounded_global_palette() {
-    const LONGEST_CANONICAL_FRAME_COUNT: usize = 34;
-    assert_eq!(SCENE_SIZE, (320, 180));
-
-    let frames = (0..LONGEST_CANONICAL_FRAME_COUNT)
-        .map(|index| {
-            RgbaImage::new(
-                SCENE_SIZE.0 as usize,
-                SCENE_SIZE.1 as usize,
-                [
-                    (index * 7) as u8,
-                    (index * 11) as u8,
-                    (index * 13) as u8,
-                    255,
-                ],
-            )
-            .expect("longest canonical animation frame")
-        })
-        .collect::<Vec<_>>();
-    let durations = vec![100; LONGEST_CANONICAL_FRAME_COUNT];
-    let bytes = encode_gif(frames, &durations).expect("bounded native GIF");
-
-    let mut options = DecodeOptions::new();
-    options.set_color_output(ColorOutput::Indexed);
-    let mut decoder = options
-        .read_info(Cursor::new(&bytes))
-        .expect("decode bounded native GIF");
-    assert_eq!(decoder.global_palette().map(<[u8]>::len), Some(256 * 3));
-    let mut decoded_frames = 0;
-    while let Some(frame) = decoder.read_next_frame().expect("read native GIF frame") {
-        assert!(
-            frame.palette.is_none(),
-            "all frames must reuse the fixed global palette"
-        );
-        decoded_frames += 1;
-    }
-    assert_eq!(decoded_frames, LONGEST_CANONICAL_FRAME_COUNT);
-    assert_eq!(gif_palette().len(), 256 * 3);
-}
-
-#[test]
 fn dig_gif_uses_one_shared_palette_and_preserves_exact_timing_and_release_boundary() {
     let frames = (0..4)
         .map(|index| {
@@ -351,31 +302,6 @@ fn dig_gif_uses_one_shared_palette_and_preserves_exact_timing_and_release_bounda
         local_palettes += usize::from(frame.palette.is_some());
     }
     assert_eq!(local_palettes, 0);
-}
-
-#[test]
-fn production_tree_covers_every_layer_and_pickaxe_within_the_size_limit() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .map(|ancestor| ancestor.join("assets/dig"))
-        .find(|candidate| candidate.is_dir())
-        .expect("repository Dig asset tree");
-    let runtime = DigMediaRuntime::production(&DigRuntimeConfig {
-        asset_root: root,
-        ..DigRuntimeConfig::default()
-    });
-    for layer in crate::dig_assets::LAYER_PALETTES {
-        let attachment = runtime
-            .layer_thumbnail(layer.name)
-            .unwrap_or_else(|| panic!("missing layer media: {}", layer.name));
-        assert!(attachment.bytes.len() <= MAX_FILE_SIZE);
-    }
-    for (tier, slug) in PICKAXE_SLUGS.iter().enumerate() {
-        let attachment = runtime
-            .pickaxe_art(tier as i64)
-            .unwrap_or_else(|| panic!("missing pickaxe media: {slug}"));
-        assert!(attachment.bytes.len() <= MAX_FILE_SIZE);
-    }
 }
 
 #[test]

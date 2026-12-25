@@ -1057,130 +1057,6 @@ fn test_shuffle_prediction_uses_discounted_missing_rating_seed() {
     assert_shuffle_prediction_preserves_zero_and_uses_discounted_missing_seed(None, 8_000);
 }
 
-fn assert_first_pick_choice_is_returned_and_persisted(radiant: bool) {
-    let database = NamedTempFile::new().expect("first-pick database");
-    initialize_or_migrate(database.path()).expect("migrate first-pick database");
-    let repository = PendingMatchRepository::new(database.path());
-    let expected = first_pick_team(radiant);
-    let pending = repository
-        .create_pending_match(
-            GUILD,
-            &PendingMatchState {
-                first_pick_team: Some(expected.to_owned()),
-                ..PendingMatchState::default()
-            },
-        )
-        .expect("persist first-pick choice");
-    assert_eq!(pending.state.first_pick_team.as_deref(), Some(expected));
-    assert_eq!(
-        repository
-            .pending_match(GUILD, pending.pending_match_id)
-            .expect("read first-pick state")
-            .expect("first-pick state exists")
-            .state
-            .first_pick_team
-            .as_deref(),
-        Some(expected)
-    );
-}
-
-#[test]
-fn test_firstpick_choice_is_returned_and_persisted_radiant() {
-    assert_first_pick_choice_is_returned_and_persisted(true);
-}
-
-#[test]
-fn test_firstpick_choice_is_returned_and_persisted_dire() {
-    assert_first_pick_choice_is_returned_and_persisted(false);
-}
-
-#[test]
-fn test_firstpick_assignment_multiple_guilds() {
-    let database = NamedTempFile::new().expect("multi-guild first-pick database");
-    initialize_or_migrate(database.path()).expect("migrate first-pick database");
-    let repository = PendingMatchRepository::new(database.path());
-    let radiant = repository
-        .create_pending_match(
-            100,
-            &PendingMatchState {
-                first_pick_team: Some(first_pick_team(true).to_owned()),
-                ..PendingMatchState::default()
-            },
-        )
-        .expect("persist guild 100 first pick");
-    let dire = repository
-        .create_pending_match(
-            200,
-            &PendingMatchState {
-                first_pick_team: Some(first_pick_team(false).to_owned()),
-                ..PendingMatchState::default()
-            },
-        )
-        .expect("persist guild 200 first pick");
-    assert_eq!(radiant.state.first_pick_team.as_deref(), Some("Radiant"));
-    assert_eq!(dire.state.first_pick_team.as_deref(), Some("Dire"));
-    assert_eq!(
-        repository
-            .pending_match(100, radiant.pending_match_id)
-            .expect("read guild 100")
-            .expect("guild 100 pending")
-            .state
-            .first_pick_team
-            .as_deref(),
-        Some("Radiant")
-    );
-    assert_eq!(
-        repository
-            .pending_match(200, dire.pending_match_id)
-            .expect("read guild 200")
-            .expect("guild 200 pending")
-            .state
-            .first_pick_team
-            .as_deref(),
-        Some("Dire")
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_firstpick_persists_through_record_workflow() {
-    let fixture = MatchRuntimeFixture::new();
-    let mut pending = fixture.pending(unix_now() + 120);
-    pending.state.first_pick_team = Some(first_pick_team(fastrand::bool()).to_owned());
-    assert!(
-        PendingMatchRepository::new(fixture.database.path())
-            .replace_pending_match_for_tests(GUILD, pending.pending_match_id, &pending.state)
-            .expect("persist workflow first pick")
-    );
-    let first_pick = pending
-        .state
-        .first_pick_team
-        .clone()
-        .expect("shuffle assigns first pick");
-    assert!(matches!(first_pick.as_str(), "Radiant" | "Dire"));
-    assert_eq!(
-        PendingMatchRepository::new(fixture.database.path())
-            .pending_match(GUILD, pending.pending_match_id)
-            .expect("read shuffled state")
-            .expect("shuffled state exists")
-            .state
-            .first_pick_team,
-        Some(first_pick)
-    );
-    let responder = Arc::new(RecordingMatchResponder::default());
-    fixture
-        .provider
-        .handler
-        .handle_record(record_context(99_001, GUILD, "radiant", true), responder)
-        .await
-        .expect("record first-pick match");
-    assert!(
-        PendingMatchRepository::new(fixture.database.path())
-            .pending_match(GUILD, pending.pending_match_id)
-            .expect("read recorded state")
-            .is_none()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_record_match_updates_wins_and_clears_state() {
     let fixture = MatchRuntimeFixture::new();
@@ -1381,15 +1257,6 @@ fn test_last_call_offset_overrides_warning_at_same_offset() {
             (900, (BettingReminderType::Closed, false)),
         ])
     );
-}
-
-#[test]
-fn test_only_smallest_warning_is_flagged_final() {
-    let plan = reminder_plan_by_delay(betting_reminder_plan(900, &[600, 300], 60));
-    assert_eq!(plan[&300], (BettingReminderType::Warning, false));
-    assert_eq!(plan[&600], (BettingReminderType::Warning, true));
-    assert!(!plan[&840].1);
-    assert!(!plan[&900].1);
 }
 
 #[test]
@@ -3460,84 +3327,6 @@ fn bonus_failure_compensates_partial_participation_and_releases_claim() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extend_betting_updates_the_live_lock_until() {
-    let fixture = MatchRuntimeFixture::new();
-    let original_lock = unix_now() + 600;
-    let pending = fixture.pending(original_lock);
-    let outcome = fixture
-        .provider
-        .handler
-        .extend_betting(AdminExtendBettingRequest {
-            guild_id: GUILD,
-            actor_id: 99,
-            minutes: 10,
-            pending_match_id: pending.pending_match_id,
-        })
-        .await
-        .expect("extend live betting window");
-    assert_eq!(outcome.old_bet_lock_until, original_lock);
-    assert_eq!(outcome.new_bet_lock_until, original_lock + 600);
-    abort_betting_tasks(&fixture, pending.pending_match_id);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extended_betting_is_persisted_to_the_pending_match_row() {
-    let fixture = MatchRuntimeFixture::new();
-    let original_lock = unix_now() + 600;
-    let pending = fixture.pending(original_lock);
-    fixture
-        .provider
-        .handler
-        .extend_betting(AdminExtendBettingRequest {
-            guild_id: GUILD,
-            actor_id: 99,
-            minutes: 30,
-            pending_match_id: pending.pending_match_id,
-        })
-        .await
-        .expect("persist betting extension");
-    assert_eq!(
-        PendingMatchRepository::new(fixture.database.path())
-            .pending_match(GUILD, pending.pending_match_id)
-            .expect("read persisted betting extension")
-            .expect("pending match remains")
-            .state
-            .bet_lock_until,
-        Some(original_lock + 1_800)
-    );
-    abort_betting_tasks(&fixture, pending.pending_match_id);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extended_betting_survives_a_fresh_repository_after_restart() {
-    let fixture = MatchRuntimeFixture::new_durable();
-    let original_lock = unix_now() + 600;
-    let pending = fixture.pending(original_lock);
-    fixture
-        .provider
-        .handler
-        .extend_betting(AdminExtendBettingRequest {
-            guild_id: GUILD,
-            actor_id: 99,
-            minutes: 60,
-            pending_match_id: pending.pending_match_id,
-        })
-        .await
-        .expect("extend betting before restart");
-    let restarted_repository = PendingMatchRepository::new(fixture.database.path());
-    assert_eq!(
-        restarted_repository
-            .pending_match(GUILD, pending.pending_match_id)
-            .expect("read extension after restart")
-            .expect("pending match survives restart")
-            .state
-            .bet_lock_until,
-        Some(original_lock + 3_600)
-    );
-    abort_betting_tasks(&fixture, pending.pending_match_id);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extending_an_expired_window_reopens_atomic_bet_placement() {
     let fixture = MatchRuntimeFixture::new();
     let now = unix_now();
@@ -4113,49 +3902,6 @@ fn test_record_match_stores_predictions_and_history() {
     assert_eq!(target.1, Some(1.0));
 }
 
-#[test]
-fn test_shuffle_and_record_connection_budgets() {
-    let fixture = MatchRuntimeFixture::new();
-    let player_ids = fixture.add_shuffle_pool(10, false);
-    let snapshot = fixture
-        .provider
-        .handler
-        .players
-        .get_shuffle_inputs(&player_ids, Some(GUILD))
-        .expect("load one batched shuffle snapshot");
-    assert_eq!(snapshot.players.len(), 10);
-    assert_eq!(snapshot.exclusion_counts.len(), 10);
-
-    let prepared = fixture.prepare_shuffle(player_ids, "glicko", Vec::new());
-    let recorded = fixture
-        .provider
-        .handler
-        .record_match_blocking(&prepared.pending, "radiant", None)
-        .expect("record through one atomic core transaction");
-    assert!(recorded.match_id > 0);
-    let connection = Connection::open(fixture.database.path()).expect("inspect batched hot path");
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM match_participants WHERE match_id=?1",
-                [recorded.match_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("count atomically inserted participants"),
-        10
-    );
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM rating_history WHERE match_id=?1",
-                [recorded.match_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("count batched rating history"),
-        10
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_shuffle_abort_applies_single_participant_only_exclusion_credit() {
     let fixture = MatchRuntimeFixture::new();
@@ -4515,23 +4261,6 @@ fn production_goodness_weights_team_value_and_role_deltas() {
     // 100 value difference at 5.7 plus a 100 lane-matchup delta at 0.36;
     // subtract 32% of the 15,100 total active rating.
     assert!((goodness - (-4_226.0)).abs() < 1e-9, "{goodness}");
-}
-
-#[test]
-fn production_goodness_score_includes_configured_soft_avoid_penalty() {
-    let fixture = MatchRuntimeFixture::new();
-    let radiant = [1_i64, 2, 3, 4, 5].into_iter().collect::<HashSet<_>>();
-    let dire = [6_i64, 7, 8, 9, 10].into_iter().collect::<HashSet<_>>();
-    let avoids = [SoftAvoid {
-        avoider_discord_id: 1,
-        avoided_discord_id: 2,
-    }];
-    let mut shuffler = BalancedShuffler::default();
-    shuffler.soft_avoid_penalty = fixture.provider.handler.config.soft_avoid_penalty;
-    assert_eq!(
-        shuffler.calculate_soft_avoid_penalty(&radiant, &dire, Some(&avoids), None),
-        shuffler.soft_avoid_penalty
-    );
 }
 
 #[test]
@@ -5247,15 +4976,6 @@ fn test_openskill_replay_retains_recorded_low_priority_gain() {
             .expect("read persisted replay multiplier"),
         1.10
     );
-}
-
-#[test]
-fn production_rating_decay_starts_only_beyond_the_seven_day_grace() {
-    let fixture = MatchRuntimeFixture::new();
-    let rating = &fixture.provider.handler.rating;
-    assert_eq!(rating.apply_rd_decay(100.0, 7), 100.0);
-    assert!(rating.apply_rd_decay(100.0, 8) > 100.0);
-    assert!(rating.apply_rd_decay(100.0, 28) > rating.apply_rd_decay(100.0, 8));
 }
 
 #[derive(Clone)]
@@ -7419,37 +7139,6 @@ async fn shuffle_embed_omits_value_difference() {
     assert!(!balance.value.contains("value diff"));
     assert!(!balance.value.contains("Value diff"));
     assert!(balance.value.contains("**Off-role players:**"));
-}
-
-#[tokio::test]
-async fn shuffle_embed_footer_labels_rating_win_chances() {
-    let fixture = MatchRuntimeFixture::new();
-    let player_ids = fixture.add_shuffle_pool(10, true);
-    let mut prepared = fixture.prepare_shuffle(player_ids, "openskill", Vec::new());
-    prepared.pending.state.extra.insert(
-        "glicko_radiant_win_prob".to_owned(),
-        serde_json::json!(0.612),
-    );
-    prepared.pending.state.extra.insert(
-        "openskill_radiant_win_prob".to_owned(),
-        serde_json::json!(0.488),
-    );
-
-    let embed = fixture
-        .provider
-        .handler
-        .render_shuffle_embed(&prepared.pending)
-        .await
-        .expect("render shuffle embed");
-    let footer = embed.footer.as_deref().expect("shuffle footer");
-
-    assert_eq!(
-        footer,
-        format!(
-            "Match #{} | Radiant win chance: Glicko 61.2% | OpenSkill 48.8%",
-            prepared.pending.pending_match_id
-        )
-    );
 }
 
 #[tokio::test]

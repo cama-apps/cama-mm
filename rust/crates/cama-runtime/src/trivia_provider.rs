@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::blocking::{blocking, offload};
 use crate::replies::{followup_ephemeral, respond_ephemeral};
@@ -789,7 +789,9 @@ impl TriviaRuntimeState {
         }
         let prepared = prepared_result?;
         let Some(prepared) = prepared else {
-            let _ = responder.followup(no_more_response(&snapshot)).await;
+            if let Err(error) = responder.followup(no_more_response(&snapshot)).await {
+                warn!(user_id, guild_id, %error, "failed to send no-more-questions trivia followup");
+            }
             self.end_session(user_id, guild_id).await;
             return Ok(());
         };
@@ -1039,10 +1041,13 @@ impl TriviaRuntimeState {
         let Some(message) = message else {
             return;
         };
-        let _ = self
+        if let Err(error) = self
             .discord
             .delete_trivia_message(message.channel_id, message.message_id)
-            .await;
+            .await
+        {
+            warn!(%error, channel_id = message.channel_id, message_id = message.message_id, "failed to delete previous trivia message");
+        }
     }
 
     async fn end_session(&self, user_id: i64, guild_id: i64) {
@@ -1162,11 +1167,8 @@ struct FastrandTriviaRandom {
 
 impl FastrandTriviaRandom {
     fn new() -> Self {
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos() as u64);
         Self {
-            random: fastrand::Rng::with_seed(seed),
+            random: fastrand::Rng::with_seed(crate::entropy_seed()),
         }
     }
 }

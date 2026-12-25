@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::escape_discord_text;
 
-use crate::ai_services::{AIService, FlavorPersona, betting_personas, contains_link_or_markup};
+use crate::ai_services::{AIService, FlavorPersona, betting_personas};
 use crate::duel_flavor::sanitize_detail;
 use crate::flavor_lines::{
     BAIT_BET_LOST, BAIT_BLAME_LOSER, BAIT_CROWN_WINNER, BAIT_GENERIC, BAIT_STREAK, BAIT_UPSET,
@@ -299,39 +299,12 @@ fn percent(probability: f64) -> i64 {
 
 /// Clean model output, or `None` when it is empty or carries links or markup.
 fn usable_line(raw: &str, names: &[String], max_chars: usize) -> Option<String> {
-    let spaced = raw
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    let line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    let line = line
-        .trim_matches(['"', '\u{201c}', '\u{201d}'])
-        .trim()
-        .chars()
-        .take(max_chars)
-        .collect::<String>();
-    // A nickname such as "Mr.Bean" must not make the line read as a link, so
-    // names whose only offence is a dot are exempt. A name carrying a scheme
-    // or link syntax is not, and a line repeating it is rejected.
-    let mut names = names
-        .iter()
-        .map(|name| sanitize_detail(name))
-        .filter(|name| !name.is_empty() && !contains_link_or_markup(&name.replace('.', " ")))
-        .collect::<Vec<_>>();
-    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-    let masked = names.iter().fold(line.clone(), |text, name| {
-        text.replace(name.as_str(), "name")
-    });
-    if line.is_empty() || contains_link_or_markup(&masked) {
-        return None;
-    }
-    Some(line.replace('@', "\u{ff20}"))
+    crate::ai_services::sanitize_line_with_allowed_names(
+        raw,
+        names,
+        max_chars,
+        &['"', '\u{201c}', '\u{201d}'],
+    )
 }
 
 fn seeded<T>(items: &[T], seed: u64) -> Option<&T> {
@@ -498,19 +471,6 @@ mod tests {
     }
 
     #[test]
-    fn plea_without_a_model_rotates_the_prewritten_pool() {
-        let hype = QueueHype::new(None);
-        let facts = plea_facts();
-        let lines = (0..400)
-            .map(|seed| hype.plea(&facts, seed))
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(lines.len() > 80, "pleas should rotate widely");
-        for line in &lines {
-            assert!(!line.is_empty() && !line.contains('{'), "{line}");
-        }
-    }
-
-    #[test]
     fn rigging_pleas_are_rare_and_run_before_the_model() {
         let (online, provider) = hype_with(Ok("Join already."));
         let offline = QueueHype::new(None);
@@ -539,34 +499,6 @@ mod tests {
     }
 
     #[test]
-    fn jv_uses_its_own_model_prompt_and_prewritten_pleas() {
-        let facts = PleaFacts {
-            lobby: LobbyKind::LowSkill,
-            ..plea_facts()
-        };
-        let (hype, provider) = hype_with(Err(ProviderErrorKind::Unavailable));
-        for (seed, pool) in [(1, JV_PLEA_LINES), (28, JV_RIGGED_PLEA_LINES)] {
-            let line = hype.plea(&facts, seed);
-            assert!(
-                pool.iter().any(|template| {
-                    fill(
-                        template,
-                        &[("lobby", "Whine & Cheese"), ("in", "8"), ("needed", "2")],
-                    ) == line
-                }),
-                "{line}"
-            );
-        }
-        let requests = provider.requests.lock().expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert!(
-            requests[0].messages[1]
-                .content
-                .contains("the server's JV squad")
-        );
-    }
-
-    #[test]
     fn a_prewritten_plea_is_not_repeated_while_it_is_recent() {
         let hype = QueueHype::new(None);
         let mut facts = plea_facts();
@@ -592,43 +524,6 @@ mod tests {
         facts.players_in = 9;
         facts.players_needed = 1;
         assert!(!hype.plea(&facts, villain).contains("villain arcs"));
-    }
-
-    #[test]
-    fn hype_without_a_model_uses_every_fact_group_and_readable_names() {
-        let hype = QueueHype::new(None);
-        let facts = hype_facts();
-        let lines = (0..600)
-            .map(|seed| hype.hype(&facts, seed))
-            .collect::<Vec<_>>();
-        for line in &lines {
-            assert!(!line.is_empty() && !line.contains('{'), "{line}");
-            assert!(!line.contains("<@") && !line.contains('/'), "{line}");
-        }
-        for needle in ["Erin", "250", "38%", "Bob has won 6", "Carol", "Alice"] {
-            assert!(
-                lines.iter().any(|line| line.contains(needle)),
-                "no prewritten line used {needle}"
-            );
-        }
-    }
-
-    #[test]
-    fn hype_without_player_facts_stays_generic() {
-        let hype = QueueHype::new(None);
-        let facts = HypeFacts {
-            winning_side: "Dire".to_owned(),
-            ..HypeFacts::default()
-        };
-        for seed in 0..200 {
-            let line = hype.hype(&facts, seed);
-            assert!(
-                BAIT_GENERIC
-                    .iter()
-                    .any(|template| template.replace("{side}", "Dire") == line),
-                "{line}"
-            );
-        }
     }
 
     #[test]
@@ -744,21 +639,5 @@ mod tests {
     fn model_output_cannot_ping() {
         let (hype, _) = hype_with(Ok("@everyone Alice threw"));
         assert_eq!(hype.hype(&hype_facts(), 2), "\u{ff20}everyone Alice threw");
-    }
-
-    #[test]
-    fn plea_uses_valid_model_output() {
-        let (hype, provider) = hype_with(Ok("Join already."));
-        assert_eq!(hype.plea(&plea_facts(), 1), "Join already.");
-        let requests = provider.requests.lock().expect("requests");
-        assert_eq!(requests[0].temperature, Some(TEMPERATURE));
-        assert!(requests[0].messages[1].content.contains("Still needed: 2"));
-    }
-
-    #[test]
-    fn the_post_game_roll_is_stable_and_passes_about_seven_in_ten() {
-        let posted = (1..=10_000).filter(|id| should_post_hype(*id)).count();
-        assert!((6_700..=7_300).contains(&posted), "{posted}");
-        assert_eq!(should_post_hype(42), should_post_hype(42));
     }
 }

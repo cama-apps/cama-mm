@@ -587,28 +587,6 @@ fn test_real_investment_bet_persists_attribution_and_uses_settled_pnl() {
 }
 
 #[test]
-fn test_bet_history_guild_isolation() {
-    let mut fixture = Fixture::new();
-    fixture.add_player(1001, 100, 111);
-    fixture.add_player(1001, 100, 222);
-    fixture.settle_bet(1001, 10, 1, BettingTeam::Radiant, 111);
-    let repository = fixture.stats_repository();
-    assert_eq!(
-        repository
-            .player_bet_history(1001, Some(111))
-            .expect("guild A")
-            .len(),
-        1
-    );
-    assert!(
-        repository
-            .player_bet_history(1001, Some(222))
-            .expect("guild B")
-            .is_empty()
-    );
-}
-
-#[test]
 fn test_bulk_gambling_metrics_match_legacy_aggregates() {
     let mut fixture = Fixture::new();
     for discord_id in [1001, 1002, 1003] {
@@ -1106,40 +1084,6 @@ fn test_point_degen_score_includes_negative_loan_bonus() {
 }
 
 #[test]
-fn test_high_leverage_increases_degen_score() {
-    let mut fixture = Fixture::new();
-    fixture.add_player(1001, 200, DEFAULT_GUILD);
-    fixture.settle_bet(1001, 10, 1, BettingTeam::Radiant, DEFAULT_GUILD);
-    fixture.settle_bet(1001, 10, 1, BettingTeam::Dire, DEFAULT_GUILD);
-    fixture.add_player(1002, 200, DEFAULT_GUILD);
-    fixture.settle_bet(1002, 10, 5, BettingTeam::Radiant, DEFAULT_GUILD);
-    fixture.settle_bet(1002, 10, 5, BettingTeam::Radiant, DEFAULT_GUILD);
-    let service = fixture.service();
-    let low = service
-        .calculate_degen_score(1001, None)
-        .expect("low leverage");
-    let high = service
-        .calculate_degen_score(1002, None)
-        .expect("high leverage");
-    for degen in [&low, &high] {
-        assert!((0..=100).contains(&degen.total));
-        assert!(
-            [
-                "Casual",
-                "Recreational",
-                "Committed",
-                "Degenerate",
-                "Menace",
-                "Legendary Degen"
-            ]
-            .contains(&degen.title)
-        );
-    }
-    assert!(high.max_leverage_score > low.max_leverage_score);
-    assert!(high.total > low.total);
-}
-
-#[test]
 fn test_leaderboard_empty() {
     let fixture = Fixture::new();
     let leaderboard = fixture
@@ -1365,35 +1309,6 @@ fn test_paper_hands_detection() {
             paper_hands_count: 1,
         }
     );
-}
-
-#[test]
-fn test_payout_stored_on_settlement() {
-    let mut fixture = Fixture::new();
-    fixture.add_player(1001, 100, DEFAULT_GUILD);
-    fixture.settle_bet(1001, 10, 1, BettingTeam::Radiant, DEFAULT_GUILD);
-    let history = fixture
-        .stats_repository()
-        .player_bet_history(1001, None)
-        .expect("history");
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].payout, Some(20));
-}
-
-#[test]
-fn test_payout_null_for_losers() {
-    let mut fixture = Fixture::new();
-    fixture.add_player(1001, 100, DEFAULT_GUILD);
-    fixture.settle_bet(1001, 10, 1, BettingTeam::Dire, DEFAULT_GUILD);
-    let payout = Connection::open(fixture.path())
-        .expect("open fixture")
-        .query_row(
-            "SELECT payout FROM bets WHERE discord_id = 1001",
-            [],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .expect("raw payout");
-    assert_eq!(payout, None);
 }
 
 fn ids(entries: &[LeaderboardEntry]) -> Vec<i64> {

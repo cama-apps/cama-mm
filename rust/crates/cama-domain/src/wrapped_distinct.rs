@@ -288,18 +288,7 @@ fn int(value: Option<i64>) -> Option<f64> {
 }
 
 fn commas(value: f64) -> String {
-    let digits = (value.round() as i64).unsigned_abs().to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    if value.round() < 0.0 {
-        grouped.insert(0, '-');
-    }
-    grouped
+    crate::formatting::format_grouped(value.round() as i64)
 }
 
 fn one_decimal(value: f64) -> String {
@@ -544,7 +533,7 @@ impl Player<'_> {
             .map(|(_, count)| count)
             .sum();
         let rate = bought as f64 / stocked.len() as f64;
-        let mut measure = Measure::new(rate, one_decimal(rate));
+        let mut measure = Measure::new(rate, format!("{rate:.1}"));
         measure.item = Some(item.to_string());
         Some(measure)
     }

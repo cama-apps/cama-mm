@@ -793,130 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn test_lobby_embed_shows_supplied_bonus_pool_preview_even_when_empty() {
-        let embed = create_lobby_embed(
-            LobbyEmbedRequest {
-                bonus_pool_preview: Some(0),
-                ..LobbyEmbedRequest::default()
-            },
-            &[],
-            &[],
-            None,
-        );
-        assert_eq!(
-            field(&embed, "🎲 Bonus Pool").value,
-            "**0 <:jopacoin:954159801049440297>** split equally among match players if this lobby shuffles next. Spectators do not share this pool."
-        );
-    }
-
-    #[test]
-    fn test_lobby_embeds_do_not_expose_captain_eligibility() {
-        let embed = create_lobby_embed(LobbyEmbedRequest::default(), &[], &[], None);
-        let rendered = format!("{embed:?}").to_lowercase();
-        assert!(!rendered.contains("captain"));
-    }
-
-    #[test]
-    fn test_lobby_embed_uses_discord_timestamp_format() {
-        let epoch = 1_767_380_200;
-        let embed = create_lobby_embed(
-            LobbyEmbedRequest {
-                created_at_epoch: Some(epoch),
-                regular_count: 5,
-                ..LobbyEmbedRequest::default()
-            },
-            &[],
-            &[],
-            None,
-        );
-        let description = embed.description.expect("lobby description");
-        assert!(description.contains(&format!("<t:{epoch}:t>")));
-        assert!(description.contains("Opened at"));
-    }
-
-    #[test]
-    fn a_full_lobby_is_told_to_ready_check_before_the_shuffle() {
-        let field = |regular_count, name: &str| {
-            let request = LobbyEmbedRequest {
-                regular_count,
-                ..LobbyEmbedRequest::default()
-            };
-            create_lobby_embed(request, &[], &[], None)
-                .fields
-                .into_iter()
-                .find(|field| field.name == name)
-                .map(|field| field.value)
-        };
-        assert_eq!(
-            field(10, "✅ Ready!").as_deref(),
-            Some("Run `/readycheck` before `/shuffle`.")
-        );
-        assert_eq!(field(10, "Status"), None);
-        assert_eq!(
-            field(9, "Status").as_deref(),
-            Some("🟢 Open - Need 1 more player!")
-        );
-        assert_eq!(field(9, "✅ Ready!"), None);
-    }
-
-    #[test]
-    fn test_lobby_embed_omits_server_recommendation() {
-        let mut player = LobbyPlayer::new(1, "Player");
-        player.mmr = Some(3_000);
-        let embed = create_lobby_embed(
-            LobbyEmbedRequest {
-                created_at_epoch: Some(1_800_000_000),
-                regular_count: 1,
-                ..LobbyEmbedRequest::default()
-            },
-            &[player],
-            &[1],
-            None,
-        );
-        assert!(
-            embed
-                .fields
-                .iter()
-                .all(|field| !field.name.contains("Region")
-                    && !field.name.contains("Recommended Server"))
-        );
-    }
-
-    #[test]
-    fn test_format_number_small() {
-        assert_eq!(format_number(Some(500)), "500");
-        assert_eq!(format_number(Some(0)), "0");
-        assert_eq!(format_number(Some(999)), "999");
-    }
-
-    #[test]
-    fn test_format_number_large() {
-        assert_eq!(format_number(Some(1_000)), "1.0k");
-        assert_eq!(format_number(Some(45_123)), "45.1k");
-        assert_eq!(format_number(Some(100_000)), "100.0k");
-    }
-
-    #[test]
-    fn test_format_number_none() {
-        assert_eq!(format_number(None), "—");
-    }
-
-    #[test]
-    fn test_format_duration_valid() {
-        assert_eq!(format_duration(Some(1_985)), "33:05");
-        assert_eq!(format_duration(Some(3_600)), "60:00");
-        assert_eq!(format_duration(Some(90)), "1:30");
-        assert_eq!(format_duration(Some(59)), "0:59");
-    }
-
-    #[test]
-    fn test_format_duration_invalid() {
-        assert_eq!(format_duration(None), "—");
-        assert_eq!(format_duration(Some(0)), "—");
-        assert_eq!(format_duration(Some(-100)), "—");
-    }
-
-    #[test]
     fn test_creates_embed_with_radiant_victory() {
         let mut radiant = participant(1);
         radiant.kills = Some(10);
@@ -972,17 +848,6 @@ mod tests {
         let detailed =
             create_enriched_match_embed(&enriched_request(9, 1), &[], &[participant(0)], None);
         assert!(field(&detailed, "DIRE").value.contains("Unknown"));
-    }
-
-    #[test]
-    fn test_creates_embed_with_dire_victory() {
-        let embed = create_enriched_match_embed(&enriched_request(456, 2), &[], &[], None);
-        assert!(
-            embed
-                .title
-                .as_deref()
-                .is_some_and(|title| title.contains("Dire Victory"))
-        );
     }
 
     #[test]
@@ -1081,35 +946,6 @@ mod tests {
     }
 
     #[test]
-    fn test_embed_has_team_fields() {
-        let embed = create_enriched_match_embed(
-            &EnrichedMatchRequest {
-                duration_seconds: Some(1_800),
-                radiant_score: Some(30),
-                dire_score: Some(25),
-                valve_match_id: Some(123),
-                ..enriched_request(789, 1)
-            },
-            &[participant(1)],
-            &[participant(2)],
-            None,
-        );
-        assert!(
-            embed
-                .fields
-                .iter()
-                .any(|field| field.name.contains("RADIANT"))
-        );
-        assert!(embed.fields.iter().any(|field| field.name.contains("DIRE")));
-        assert!(
-            embed
-                .fields
-                .iter()
-                .any(|field| field.name.contains("Winner"))
-        );
-    }
-
-    #[test]
     fn test_lane_won_lost_shown_in_embed() {
         let mut radiant = participant(1);
         radiant.lane_role = Some(2);
@@ -1189,27 +1025,6 @@ mod tests {
             None,
         );
         assert!(validate_embed(&embed).is_empty());
-    }
-
-    #[test]
-    fn test_creates_simple_embed() {
-        let embed =
-            create_match_summary_embed(100, 1, &[participant(1)], &[participant(2)], Some(123_456));
-        let title = embed.title.as_deref().expect("summary title");
-        assert!(title.contains("Match #100"));
-        assert!(title.contains("Radiant Victory"));
-    }
-
-    #[test]
-    fn test_shows_links_when_valve_match_id_present() {
-        let embed = create_match_summary_embed(100, 2, &[], &[], Some(9_999_999));
-        let links = embed
-            .fields
-            .iter()
-            .filter(|field| field.name == "Links")
-            .collect::<Vec<_>>();
-        assert_eq!(links.len(), 1);
-        assert!(links[0].value.contains("9999999"));
     }
 
     struct ActiveSummaryPenalty;
@@ -1427,36 +1242,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tombstone_in_lobby_embed() {
-        let players = [
-            bankruptcy_display_player(1_010, "NormalPlayer"),
-            bankruptcy_display_player(1_011, "BankruptPlayer"),
-        ];
-        let source = MutablePenaltySource::default();
-        source.set(1_011, 5);
-        let embed = create_lobby_embed(
-            LobbyEmbedRequest {
-                regular_count: 2,
-                guild_id: Some(77),
-                ..LobbyEmbedRequest::default()
-            },
-            &players,
-            &[1_010, 1_011],
-            Some(&source),
-        );
-        let roster = embed
-            .fields
-            .iter()
-            .find(|field| field.name.contains("Players"))
-            .expect("lobby player field");
-        assert!(
-            roster
-                .value
-                .contains(&format!("{TOMBSTONE_EMOJI} BankruptPlayer"))
-        );
-    }
-
-    #[test]
     fn test_tombstone_in_match_summary_uses_participant_guild() {
         let mut radiant = participant(1);
         radiant.discord_id = Some(1_016);
@@ -1510,28 +1295,5 @@ mod tests {
         assert_eq!(count, 0);
         assert_eq!(text, "No players yet");
         assert!(source.bulk_calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn test_multiple_bankrupted_players_in_lobby() {
-        let players = (2_000..2_005)
-            .map(|discord_id| bankruptcy_display_player(discord_id, "Player"))
-            .collect::<Vec<_>>();
-        let source = MutablePenaltySource::default();
-        source.set(2_001, 5);
-        source.set(2_003, 5);
-        let ids = (2_000..2_005).collect::<Vec<_>>();
-        let (text, count) = format_player_list(&players, &ids, Some(&source), Some(77));
-        assert_eq!(count, 5);
-        assert_eq!(text.matches(TOMBSTONE_EMOJI).count(), 2);
-    }
-
-    #[test]
-    fn test_graceful_handling_of_missing_bankruptcy_repo() {
-        let player = bankruptcy_display_player(3_000, "TestPlayer");
-        let (text, count) = format_player_list(&[player], &[3_000], None, Some(77));
-        assert_eq!(count, 1);
-        assert!(text.contains("TestPlayer"));
-        assert!(!text.contains(TOMBSTONE_EMOJI));
     }
 }

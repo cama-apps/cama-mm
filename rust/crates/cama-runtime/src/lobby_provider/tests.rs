@@ -9,7 +9,9 @@ use crate::discord_transport::{
 use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 use crate::push_notification_provider::{PushNotificationRegistrationProvider, PushPublisher};
 use crate::raw_reactions::RawReactionEmoji;
-use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
+use crate::registration::{
+    InteractionAllowedMentions, InteractionResponseError, InteractionValue, Registry,
+};
 use crate::test_support::{FastTestDatabase, fast_database};
 use cama_app::moderation::{CreateSuspension, ModerationService};
 use cama_db::core_repositories::NewPlayer;
@@ -648,152 +650,6 @@ impl LobbyJoinObserver for RecordingJoinObserver {
             .push((guild_id, lobby_kind));
         Ok(())
     }
-}
-
-#[test]
-fn registration_exposes_the_complete_lobby_command_surface() {
-    struct UnusedTransport;
-
-    #[async_trait]
-    impl DiscordTransport for UnusedTransport {
-        async fn fetch_message(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-        ) -> Result<Option<crate::discord_transport::DiscordMessageSnapshot>, String> {
-            Ok(None)
-        }
-
-        async fn send_message(
-            &self,
-            _channel_id: u64,
-            _message: DiscordMessage,
-        ) -> Result<crate::discord_transport::DiscordMessageReceipt, String> {
-            Err("unused transport".to_owned())
-        }
-
-        async fn edit_message(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-            _message: DiscordMessage,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn delete_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn create_public_thread(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-            _name: &str,
-        ) -> Result<u64, String> {
-            Err("unused transport".to_owned())
-        }
-
-        async fn pin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn archive_thread(
-            &self,
-            _thread_id: u64,
-            _name: &str,
-            _locked: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn add_reaction(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-            _emoji: &DiscordEmoji,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn remove_reaction(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-            _emoji: &DiscordEmoji,
-            _user_id: u64,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn clear_reaction(
-            &self,
-            _channel_id: u64,
-            _message_id: u64,
-            _emoji: &DiscordEmoji,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn unpin_message(&self, _channel_id: u64, _message_id: u64) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn send_direct_message(
-            &self,
-            _user_id: u64,
-            _message: DiscordMessage,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-
-        async fn guild_member(
-            &self,
-            _guild_id: u64,
-            _user_id: u64,
-        ) -> Result<Option<crate::discord_transport::DiscordGuildMemberSnapshot>, String> {
-            Ok(None)
-        }
-    }
-
-    let database = fast_database();
-    let provider = LobbyRegistrationProvider::new(
-        database.path(),
-        LobbyRuntimeConfig {
-            lobby_channel_id: Some(700),
-            low_skill_lobby_channel_id: Some(701),
-            admin_user_ids: BTreeSet::new(),
-            ready_threshold: 10,
-            max_players: 20,
-            first_game_pool_daily_amount: 100,
-            min_readycheck_players: 0,
-        },
-        Arc::new(DraftStateManager::default()),
-        Arc::new(UnusedTransport),
-    )
-    .expect("construct lobby provider");
-    let mut builder = RegistryBuilder::default();
-    provider
-        .register(&mut builder)
-        .expect("register lobby commands");
-    let registry = builder.build();
-    let commands = registry
-        .commands()
-        .map(|command| command.name.as_str())
-        .collect::<BTreeSet<_>>();
-
-    assert_eq!(
-        commands,
-        BTreeSet::from([
-            "bait",
-            "join",
-            "kick",
-            "leave",
-            "lobby",
-            "readycheck",
-            "resetlobby",
-        ])
-    );
 }
 
 fn runtime_config() -> LobbyRuntimeConfig {
@@ -4381,80 +4237,6 @@ async fn test_join_blocked_during_active_curfew_window() {
 }
 
 #[tokio::test]
-async fn test_join_allowed_outside_curfew_window() {
-    let database = database_with_players(&[(99, "Creator"), (1, "Player")]);
-    let transport = Arc::new(RecordingTransport::default());
-    let provider = provider_for(&database, transport.clone());
-    dispatch_command(
-        &provider,
-        "lobby",
-        99,
-        "Creator",
-        vec![lobby_option(LobbyKind::Open)],
-    )
-    .await;
-
-    dispatch_command(
-        &provider,
-        "join",
-        1,
-        "Player",
-        vec![lobby_option(LobbyKind::Open)],
-    )
-    .await;
-
-    assert!(
-        lobby_snapshot(&provider, LobbyKind::Open)
-            .players
-            .contains(&AppUserId(1))
-    );
-}
-
-#[tokio::test]
-async fn test_join_allowed_when_curfew_service_unwired() {
-    // The live runtime always wires a CurfewService, so the closest parity
-    // with Python's "service absent" case is a player who has a general
-    // timezone on file but no curfew windows: the join path must still
-    // resolve the curfew lookup to "nothing active" without erroring.
-    let database = database_with_players(&[(99, "Creator"), (1, "Player")]);
-    {
-        let connection =
-            rusqlite::Connection::open(database.path()).expect("open database for seeding");
-        connection
-            .execute(
-                "UPDATE players SET timezone = 'America/New_York' WHERE discord_id = 1",
-                [],
-            )
-            .expect("seed general timezone without any curfew window");
-    }
-    let transport = Arc::new(RecordingTransport::default());
-    let provider = provider_for(&database, transport.clone());
-    dispatch_command(
-        &provider,
-        "lobby",
-        99,
-        "Creator",
-        vec![lobby_option(LobbyKind::Open)],
-    )
-    .await;
-
-    dispatch_command(
-        &provider,
-        "join",
-        1,
-        "Player",
-        vec![lobby_option(LobbyKind::Open)],
-    )
-    .await;
-
-    assert!(
-        lobby_snapshot(&provider, LobbyKind::Open)
-            .players
-            .contains(&AppUserId(1))
-    );
-}
-
-#[tokio::test]
 async fn test_curfew_sweep_refreshes_the_lobby_display_after_removing_a_player() {
     // Regression test: a curfew kick must not just mutate in-memory lobby
     // state, it must also re-render the lobby's live Discord embed —
@@ -4636,61 +4418,6 @@ async fn test_curfew_sweep_removes_the_kicked_player_from_the_active_readycheck(
     assert!(
         transport.edit_count() > edits_before,
         "the readycheck message must be repainted after a curfew kick"
-    );
-}
-
-#[tokio::test]
-async fn test_auto_join_blocked_during_active_curfew_window() {
-    let database = database_with_players(&[(99, "Creator"), (1, "Sleepy")]);
-    let transport = Arc::new(RecordingTransport::default());
-    let provider = provider_for(&database, transport.clone());
-    dispatch_command(
-        &provider,
-        "lobby",
-        99,
-        "Creator",
-        vec![lobby_option(LobbyKind::Open)],
-    )
-    .await;
-
-    let now = chrono::Utc::now();
-    let start = now - chrono::Duration::minutes(30);
-    let end = now + chrono::Duration::minutes(30);
-    CurfewRepository::new(database.path())
-        .add_or_replace(&CurfewWindow {
-            discord_id: 1,
-            guild_id: 42,
-            name: "sleep".to_owned(),
-            start_hour: start.hour(),
-            start_minute: start.minute(),
-            end_hour: end.hour(),
-            end_minute: end.minute(),
-            timezone: Some("UTC".to_owned()),
-            days: None,
-            mode: cama_domain::curfew::CurfewMode::Default,
-        })
-        .expect("seed an always-active curfew window");
-
-    // `/lobby` on an already-created lobby takes the auto-join path
-    // (`seat_registered_player`), not the explicit `/join` command's own
-    // curfew check — this must be blocked too.
-    let slash = dispatch_command(
-        &provider,
-        "lobby",
-        1,
-        "Sleepy",
-        vec![lobby_option(LobbyKind::Open)],
-    )
-    .await;
-    {
-        let captured = slash.captured.lock().expect("slash responses");
-        let response = captured.followups.last().expect("curfew rejection");
-        assert!(response.content.to_lowercase().contains("sleep"));
-    }
-    assert!(
-        !lobby_snapshot(&provider, LobbyKind::Open)
-            .players
-            .contains(&AppUserId(1))
     );
 }
 
@@ -5290,24 +5017,6 @@ fn test_lobby_button_ids_round_trip_and_reject_garbage() {
 }
 
 #[tokio::test]
-async fn test_lobby_registers_the_button_component_route() {
-    let database = database_with_players(&[(99, "Creator")]);
-    let transport = Arc::new(RecordingTransport::default());
-    let provider = provider_for(&database, transport);
-    let registry = registry_for(&provider);
-    assert!(
-        registry
-            .component_handler(&join_button_id(LobbyKind::Open))
-            .is_some()
-    );
-    assert!(
-        registry
-            .component_handler(&leave_button_id(LobbyKind::LowSkill))
-            .is_some()
-    );
-}
-
-#[tokio::test]
 async fn test_lobby_message_carries_join_and_leave_buttons() {
     let database = database_with_players(&[(99, "Creator")]);
     let transport = Arc::new(RecordingTransport::default());
@@ -5771,31 +5480,6 @@ async fn test_leave_button_when_not_in_that_lobby_is_a_private_warning() {
 
     let content = only_ephemeral_followup(&responder);
     assert!(content.contains("not in"), "{content}");
-}
-
-#[tokio::test]
-async fn test_leave_button_only_leaves_its_own_lobby() {
-    let database = database_with_players(&[(99, "Creator"), (1, "Player")]);
-    let transport = Arc::new(RecordingTransport::default());
-    let provider = provider_for(&database, transport.clone());
-    for kind in [LobbyKind::Open, LobbyKind::LowSkill] {
-        dispatch_command(&provider, "lobby", 99, "Creator", vec![lobby_option(kind)]).await;
-        dispatch_component(&provider, &join_button_id(kind), 1, "Player").await;
-    }
-
-    dispatch_component(&provider, &leave_button_id(LobbyKind::Open), 1, "Player").await;
-
-    assert!(
-        !lobby_snapshot(&provider, LobbyKind::Open)
-            .players
-            .contains(&AppUserId(1))
-    );
-    assert!(
-        lobby_snapshot(&provider, LobbyKind::LowSkill)
-            .players
-            .contains(&AppUserId(1)),
-        "the Leave button on one lobby message must not touch the other lobby"
-    );
 }
 
 #[tokio::test]

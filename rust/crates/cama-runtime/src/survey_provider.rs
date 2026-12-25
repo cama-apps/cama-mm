@@ -2296,29 +2296,7 @@ fn boolean(name: &str, description: &str, required: bool) -> CommandOptionSpec {
 }
 
 fn leaf_command(options: &[InteractionOption]) -> Result<(String, &[InteractionOption]), String> {
-    let first = options
-        .iter()
-        .find(|option| {
-            matches!(
-                option.value,
-                InteractionValue::Subcommand(_) | InteractionValue::SubcommandGroup(_)
-            )
-        })
-        .ok_or_else(|| "Choose a survey action".to_owned())?;
-    match &first.value {
-        InteractionValue::Subcommand(children) => Ok((first.name.clone(), children)),
-        InteractionValue::SubcommandGroup(children) => {
-            let second = children
-                .iter()
-                .find(|option| matches!(option.value, InteractionValue::Subcommand(_)))
-                .ok_or_else(|| "Choose a survey question action".to_owned())?;
-            let InteractionValue::Subcommand(leaf) = &second.value else {
-                unreachable!();
-            };
-            Ok((format!("{} {}", first.name, second.name), leaf))
-        }
-        _ => unreachable!(),
-    }
+    crate::option_ext::subcommand_path(options).ok_or_else(|| "Choose a survey action".to_owned())
 }
 
 fn string_option(options: &[InteractionOption], name: &str) -> Result<String, String> {

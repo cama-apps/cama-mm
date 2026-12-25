@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant as StdInstant};
 
 use crate::blocking::{blocking, offload};
 use crate::replies::{followup, followup_ephemeral, respond};
@@ -796,7 +796,6 @@ impl PetInteractionHandler {
             user_display_name: _,
             guild_id,
             channel_id,
-            values,
             ..
         } = request
         else {
@@ -843,7 +842,6 @@ impl PetInteractionHandler {
                 .component_battle(action, user_id, guild_id, channel_id, responder)
                 .await;
         }
-        let _ = values;
         respond(
             &responder,
             InteractionResponse::message(
@@ -1193,6 +1191,17 @@ impl PetInteractionHandler {
         followup(&responder, response).await
     }
 
+    async fn rearm_pet_reminder(&self, user_id: i64, guild_id: i64) {
+        if let Err(error) = self
+            .state
+            .reminders
+            .rearm(user_id, guild_id, ReminderKind::Pet)
+            .await
+        {
+            warn!(%error, user_id, guild_id, "failed to rearm pet reminder");
+        }
+    }
+
     async fn command_feed(
         &self,
         user_id: i64,
@@ -1220,11 +1229,7 @@ impl PetInteractionHandler {
             Ok(content) => content,
             Err(error) => return followup_error(&responder, error).await,
         };
-        let _ = self
-            .state
-            .reminders
-            .rearm(user_id, guild_id, ReminderKind::Pet)
-            .await;
+        self.rearm_pet_reminder(user_id, guild_id).await;
         followup_ephemeral(&responder, content).await
     }
 
@@ -1890,11 +1895,7 @@ impl PetInteractionHandler {
         if let Err(error) = result {
             return followup_error(&responder, error).await;
         }
-        let _ = self
-            .state
-            .reminders
-            .rearm(owner, guild_id, ReminderKind::Pet)
-            .await;
+        self.rearm_pet_reminder(owner, guild_id).await;
         let built = self
             .build_status(owner, guild_id, &display_name, true)
             .await?;
@@ -2067,11 +2068,7 @@ impl PetInteractionHandler {
         // The replacement egg is durable even when Discord temporarily
         // rejects the farewell edit. Keep its reminder lifecycle alive while
         // leaving the old death unannounced for the sweep retry.
-        let _ = self
-            .state
-            .reminders
-            .rearm(owner_id, expected_guild, ReminderKind::Pet)
-            .await;
+        self.rearm_pet_reminder(owner_id, expected_guild).await;
         if posted {
             Ok(())
         } else {
@@ -2223,11 +2220,7 @@ impl PetInteractionHandler {
         };
         // The eaten pet no longer needs a reminder, but one promoted from the
         // stable does. A failed post stays unannounced for the sweep to retry.
-        let _ = self
-            .state
-            .reminders
-            .rearm(owner_id, expected_guild, ReminderKind::Pet)
-            .await;
+        self.rearm_pet_reminder(owner_id, expected_guild).await;
         let outcome = &meal.outcome;
         let result = DurableEatingOutcome {
             reward: meal.reward,
@@ -2392,16 +2385,16 @@ impl PetInteractionHandler {
                 .lock()
                 .map_err(|_| "pet battle lock map poisoned".to_owned())?
                 .insert(brawl_id, battle_lock);
-            let _ = self
-                .state
+            self.state
                 .battle_channels
                 .lock()
-                .map(|mut channels| channels.insert(brawl_id, challenge_channel_id));
-            let _ = self
-                .state
+                .map_err(|_| "pet battle channel map poisoned".to_owned())?
+                .insert(brawl_id, challenge_channel_id);
+            self.state
                 .battle_guilds
                 .lock()
-                .map(|mut guilds| guilds.insert(brawl_id, guild_id));
+                .map_err(|_| "pet battle guild map poisoned".to_owned())?
+                .insert(brawl_id, guild_id);
             if let Some(handle) = outcome.clone() {
                 self.state
                     .battle_views
@@ -3249,17 +3242,17 @@ async fn followup_error(
 
 fn color(color: EmbedColor) -> u32 {
     match color {
-        EmbedColor::Blue => 0x34_98_db,
-        EmbedColor::Green => 0x57_f287,
-        EmbedColor::Gold => 0xf1_c4_0f,
-        EmbedColor::Orange => 0xf3_9c_12,
-        EmbedColor::Red => 0xe7_4c_3c,
-        EmbedColor::Slate => 0x5d_6d_7e,
+        EmbedColor::Blue => crate::embed_colors::DISCORD_BLUE,
+        EmbedColor::Green => 0x57_F2_87,
+        EmbedColor::Gold => crate::embed_colors::DISCORD_GOLD,
+        EmbedColor::Orange => 0xF3_9C_12,
+        EmbedColor::Red => crate::embed_colors::DISCORD_RED,
+        EmbedColor::Slate => 0x5D_6D_7E,
         EmbedColor::Custom(value) => value,
     }
 }
 
-fn interaction_embed(
+pub(crate) fn pet_interaction_embed(
     mut embed: Embed,
     attachment: Option<&InteractionAttachment>,
 ) -> InteractionEmbed {
@@ -3284,6 +3277,10 @@ fn interaction_embed(
         output = output.field(field.name, field.value, field.inline);
     }
     output
+}
+
+fn interaction_embed(embed: Embed, attachment: Option<&InteractionAttachment>) -> InteractionEmbed {
+    pet_interaction_embed(embed, attachment)
 }
 
 fn response_embed(
@@ -3580,12 +3577,7 @@ fn eating_warning_embed(pet: &Pet) -> Embed {
     )
 }
 
-pub(crate) fn entropy_seed() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos() as u64);
-    nanos ^ (std::process::id() as u64).rotate_left(17)
-}
+pub(crate) use crate::entropy_seed;
 
 #[derive(Clone)]
 struct ProductionPetFlavorRuntime {
@@ -3904,7 +3896,7 @@ fn error_code(error: &PetTrainingError) -> String {
         PetTrainingError::NoTrainingSessions => "no_training_sessions",
         PetTrainingError::InBrawl => "in_brawl",
         PetTrainingError::InvalidGameDay => "invalid_game_day",
-        PetTrainingError::PetRow(_) | PetTrainingError::Sqlite(_) => "validation_error",
+        PetTrainingError::Sqlite(_) => "validation_error",
     }
     .to_owned()
 }

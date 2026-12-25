@@ -6,7 +6,7 @@
 //! consumes the Guardian pool, and records one idempotency row per hostile
 //! event. This focused adapter owns that exact existing-schema transition.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::LedgerContext;
@@ -53,19 +53,14 @@ impl ManaProtectionRepository {
         mana_date: &str,
         now: i64,
     ) -> Result<BTreeMap<i64, i64>, ManaProtectionRepositoryError> {
-        let mut seen = BTreeSet::new();
-        let unique_ids = discord_ids
-            .iter()
-            .copied()
-            .filter(|discord_id| seen.insert(*discord_id))
-            .collect::<Vec<_>>();
+        let unique_ids = cama_domain::guild::unique_ids(discord_ids.iter().copied());
         if unique_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
 
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let guild_id = guild_id.unwrap_or_default();
+        let guild_id = cama_domain::guild::normalize_guild_id(guild_id);
         let mut refunds = BTreeMap::new();
         for discord_id in unique_ids {
             transaction.execute_batch("SAVEPOINT guardian_recipient")?;
@@ -81,11 +76,18 @@ impl ManaProtectionRepository {
                     transaction.execute_batch("RELEASE SAVEPOINT guardian_recipient")?;
                     refunds.insert(discord_id, refunded);
                 }
-                Err(_) => {
+                Err(ManaProtectionRepositoryError::PlayerNotFound(_)) => {
                     transaction.execute_batch(
                         "ROLLBACK TO SAVEPOINT guardian_recipient;
                          RELEASE SAVEPOINT guardian_recipient",
                     )?;
+                }
+                Err(error) => {
+                    transaction.execute_batch(
+                        "ROLLBACK TO SAVEPOINT guardian_recipient;
+                         RELEASE SAVEPOINT guardian_recipient",
+                    )?;
+                    return Err(error);
                 }
             }
         }
@@ -95,12 +97,93 @@ impl ManaProtectionRepository {
 }
 
 #[derive(Clone, Debug)]
-struct RetroEvent {
-    event_id: i64,
-    event_key: String,
-    kind: String,
-    applied: i64,
-    retro_covered: i64,
+pub(crate) struct RetroEvent {
+    pub(crate) event_id: i64,
+    pub(crate) event_key: String,
+    pub(crate) kind: String,
+    pub(crate) applied: i64,
+    pub(crate) retro_covered: i64,
+}
+
+pub(crate) fn eligible_retro_events(
+    connection: &Connection,
+    victim_id: i64,
+    guild_id: i64,
+    since_ts: i64,
+    through_ts: i64,
+    pool_key: &str,
+) -> Result<Vec<RetroEvent>, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT h.event_id, h.event_key, h.kind, h.applied, h.retro_covered
+         FROM hostile_loss_events h
+         WHERE h.guild_id = ?1 AND h.victim_id = ?2
+           AND h.shieldable = 1
+           AND h.occurred_at >= ?3 AND h.occurred_at <= ?4
+           AND h.applied > h.retro_covered
+           AND NOT EXISTS (
+               SELECT 1 FROM mana_protection_events p
+               WHERE p.hostile_loss_event_id = h.event_id
+                 AND p.pool_key = ?5
+           )
+         ORDER BY h.occurred_at ASC, h.event_id ASC",
+    )?;
+    statement
+        .query_map(
+            params![guild_id, victim_id, since_ts, through_ts, pool_key],
+            |row| {
+                Ok(RetroEvent {
+                    event_id: row.get(0)?,
+                    event_key: row.get(1)?,
+                    kind: row.get(2)?,
+                    applied: row.get(3)?,
+                    retro_covered: row.get(4)?,
+                })
+            },
+        )?
+        .collect()
+}
+
+pub(crate) fn credit_retro_balance(
+    connection: &Connection,
+    event: &RetroEvent,
+    guild_id: i64,
+    victim_id: i64,
+    amount: i64,
+    protection_type: &str,
+    pool_key: &str,
+) -> Result<bool, rusqlite::Error> {
+    let metadata = json!({
+        "event_key": event.event_key,
+        "kind": event.kind,
+        "amount": amount,
+        "protection_type": protection_type,
+        "pool_key": pool_key,
+    })
+    .to_string();
+    let changed = LedgerContext::new(
+        "mana_protection",
+        format!("retroactive {protection_type} reimbursement"),
+    )
+    .related("hostile_loss_event", event.event_id)
+    .metadata(&metadata)
+    .during(connection, || {
+        connection.execute(
+            "UPDATE players
+             SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE discord_id = ?2 AND guild_id = ?3",
+            params![amount, victim_id, guild_id],
+        )
+    })?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    connection.execute(
+        "UPDATE hostile_loss_events
+         SET retro_covered = retro_covered + ?1 WHERE event_id = ?2",
+        params![amount, event.event_id],
+    )?;
+    Ok(true)
 }
 
 fn reconcile_one(
@@ -129,36 +212,14 @@ fn reconcile_one(
     }
 
     let pool_key = format!("guardian:{mana_date}");
-    let events = {
-        let mut statement = connection.prepare(
-            "SELECT h.event_id, h.event_key, h.kind, h.applied, h.retro_covered
-             FROM hostile_loss_events h
-             WHERE h.guild_id = ?1 AND h.victim_id = ?2
-               AND h.shieldable = 1
-               AND h.occurred_at >= ?3 AND h.occurred_at <= ?4
-               AND h.applied > h.retro_covered
-               AND NOT EXISTS (
-                   SELECT 1 FROM mana_protection_events p
-                   WHERE p.hostile_loss_event_id = h.event_id
-                     AND p.pool_key = ?5
-               )
-             ORDER BY h.occurred_at ASC, h.event_id ASC",
-        )?;
-        statement
-            .query_map(
-                params![guild_id, discord_id, since_timestamp, now, pool_key],
-                |row| {
-                    Ok(RetroEvent {
-                        event_id: row.get(0)?,
-                        event_key: row.get(1)?,
-                        kind: row.get(2)?,
-                        applied: row.get(3)?,
-                        retro_covered: row.get(4)?,
-                    })
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let events = eligible_retro_events(
+        connection,
+        discord_id,
+        guild_id,
+        since_timestamp,
+        now,
+        &pool_key,
+    )?;
 
     let mut refunded = 0_i64;
     for event in events {
@@ -208,35 +269,11 @@ fn credit_retro_event(
     pool_key: &str,
     now: i64,
 ) -> Result<(), ManaProtectionRepositoryError> {
-    let metadata = json!({
-        "event_key": event.event_key,
-        "kind": event.kind,
-        "amount": amount,
-        "protection_type": "guardian",
-        "pool_key": pool_key,
-    })
-    .to_string();
-    let changed = LedgerContext::new("mana_protection", "retroactive guardian reimbursement")
-        .related("hostile_loss_event", event.event_id)
-        .metadata(&metadata)
-        .during(connection, || {
-            connection.execute(
-                "UPDATE players
-         SET jopacoin_balance = COALESCE(jopacoin_balance, 0) + ?1,
-             updated_at = CURRENT_TIMESTAMP
-         WHERE discord_id = ?2 AND guild_id = ?3",
-                params![amount, discord_id, guild_id],
-            )
-        })?;
-    if changed != 1 {
+    if !credit_retro_balance(
+        connection, event, guild_id, discord_id, amount, "guardian", pool_key,
+    )? {
         return Err(ManaProtectionRepositoryError::PlayerNotFound(discord_id));
     }
-
-    connection.execute(
-        "UPDATE hostile_loss_events
-         SET retro_covered = retro_covered + ?1 WHERE event_id = ?2",
-        params![amount, event.event_id],
-    )?;
     connection.execute(
         "INSERT INTO mana_protection_events (
              hostile_loss_event_id, guild_id, victim_id, protection_type,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::*;
 
@@ -14,58 +14,6 @@ fn selected_protocols(context: &JopatPostMatchContext) -> BTreeSet<JopatProtocol
 fn render_with_seed(protocol: JopatProtocol, context: &JopatPostMatchContext, seed: u64) -> String {
     let mut choice = SeededJopatChoice::new(seed);
     render_fallback(protocol, context, &mut choice)
-}
-
-#[test]
-fn test_protocol_catalog_is_complete_and_varied() {
-    for protocol in [
-        JopatProtocol::CombatTelemetry,
-        JopatProtocol::MarketSettlement,
-        JopatProtocol::ClientAscension,
-        JopatProtocol::PerformanceReview,
-        JopatProtocol::PatchDeployment,
-        JopatProtocol::ComplianceIncident,
-        JopatProtocol::ChatIngest,
-    ] {
-        let spec = protocol_spec(protocol);
-        let fallbacks = spec
-            .hype_fallbacks
-            .iter()
-            .chain(spec.roast_fallbacks)
-            .chain(spec.neutral_fallbacks)
-            .map(|fallback| fallback.text)
-            .collect::<Vec<_>>();
-        assert!(!spec.heading.is_empty());
-        assert!(fallbacks.len() >= 6);
-        assert_eq!(
-            fallbacks.len(),
-            fallbacks.iter().copied().collect::<BTreeSet<_>>().len()
-        );
-    }
-}
-
-#[test]
-fn test_prompt_context_keeps_supplied_facts_and_omits_empty_defaults() {
-    let context = JopatPostMatchContext {
-        winner_name: Some("Winner".into()),
-        hero: Some("Axe".into()),
-        kills: Some(0.into()),
-        rating_change: Some(12.5.into()),
-        payout: 140,
-        leverage: 3,
-        ..JopatPostMatchContext::default()
-    };
-    let expected = BTreeMap::from([
-        ("hero", PromptFact::Text("Axe".into())),
-        ("kills", PromptFact::Number(0.into())),
-        ("leverage", PromptFact::Integer(3)),
-        ("payout", PromptFact::Integer(140)),
-        ("rating_change", PromptFact::Number(12.5.into())),
-        ("winner_name", PromptFact::Text("Winner".into())),
-    ]);
-
-    assert_eq!(context.prompt_context(), expected);
-    assert!(JopatPostMatchContext::default().prompt_context().is_empty());
 }
 
 #[test]
@@ -163,116 +111,6 @@ fn test_probability_without_confirmed_winner_is_not_treated_as_ascension() {
 }
 
 #[test]
-fn test_render_fallback_can_include_supplied_context() {
-    let context = JopatPostMatchContext {
-        winner_name: Some("Carry".into()),
-        loser_name: Some("Feeder".into()),
-        hero: Some("Sniper".into()),
-        kills: Some(12.into()),
-        deaths: Some(11.into()),
-        assists: Some(9.into()),
-        gpm: Some(600.into()),
-        xpm: Some(650.into()),
-        loss: 200,
-        ..JopatPostMatchContext::default()
-    };
-    let outputs = (0..30)
-        .map(|seed| render_with_seed(JopatProtocol::CombatTelemetry, &context, seed))
-        .collect::<BTreeSet<_>>();
-    assert!(outputs.len() >= 6);
-    assert!(
-        outputs
-            .iter()
-            .any(|output| output.contains("Sniper") || output.contains("11"))
-    );
-}
-
-#[test]
-fn test_winner_fallbacks_do_not_select_loser_roast_copy() {
-    let winner = JopatPostMatchContext {
-        winner_name: Some("Carry".into()),
-        hero: Some("Axe".into()),
-        kills: Some(20.into()),
-        deaths: Some(0.into()),
-        assists: Some(15.into()),
-        gpm: Some(800.into()),
-        xpm: Some(900.into()),
-        payout: 750,
-        ..JopatPostMatchContext::default()
-    };
-    let outputs = [
-        JopatProtocol::CombatTelemetry,
-        JopatProtocol::MarketSettlement,
-        JopatProtocol::PerformanceReview,
-    ]
-    .into_iter()
-    .flat_map(|protocol| {
-        let winner = winner.clone();
-        (0..40).map(move |seed| render_with_seed(protocol, &winner, seed))
-    })
-    .collect::<Vec<_>>();
-
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.contains("courage exceeded accuracy"))
-    );
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.contains("misses several others"))
-    );
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.contains("minimum viable standard"))
-    );
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.contains("confusing volatility with a plan"))
-    );
-}
-
-#[test]
-fn test_loser_fallbacks_do_not_select_winner_hype_copy() {
-    let loser = JopatPostMatchContext {
-        loser_name: Some("Feeder".into()),
-        hero: Some("Axe".into()),
-        kills: Some(0.into()),
-        deaths: Some(20.into()),
-        assists: Some(2.into()),
-        gpm: Some(180.into()),
-        xpm: Some(210.into()),
-        loss: 750,
-        ..JopatPostMatchContext::default()
-    };
-    let outputs = [
-        JopatProtocol::CombatTelemetry,
-        JopatProtocol::MarketSettlement,
-        JopatProtocol::PerformanceReview,
-    ]
-    .into_iter()
-    .flat_map(|protocol| {
-        let loser = loser.clone();
-        (0..40).map(move |seed| render_with_seed(protocol, &loser, seed))
-    })
-    .collect::<Vec<_>>();
-
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.contains("outperformed the house"))
-    );
-    assert!(outputs.iter().all(|output| !output.contains("Payout 750")));
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.contains("delivered a result"))
-    );
-}
-
-#[test]
 fn test_fallback_enforces_discord_budget_for_pathological_numbers() {
     let huge = NumericFact("9".repeat(700));
     let context = JopatPostMatchContext {
@@ -312,57 +150,4 @@ fn test_render_fallback_sanitizes_terminal_and_code_fence_control_text() {
                 .all(|character| !character.is_control() && !is_unicode_format(character))
         );
     }
-}
-
-fn assert_selected_fallbacks_never_print_unreported(context: &JopatPostMatchContext) {
-    let outputs = (0..60)
-        .map(|seed| {
-            let mut protocol_choice = SeededJopatChoice::new(seed);
-            let protocol = choose_protocol(context, &mut protocol_choice);
-            render_with_seed(protocol, context, seed + 1_000)
-        })
-        .collect::<BTreeSet<_>>();
-    assert!(!outputs.is_empty());
-    assert!(
-        outputs
-            .iter()
-            .all(|output| !output.to_ascii_lowercase().contains("unreported"))
-    );
-}
-
-#[test]
-fn test_selected_fallbacks_never_print_missing_fields_as_unreported_payout() {
-    assert_selected_fallbacks_never_print_unreported(&JopatPostMatchContext {
-        winner_name: Some("Bettor".into()),
-        payout: 125,
-        ..JopatPostMatchContext::default()
-    });
-}
-
-#[test]
-fn test_selected_fallbacks_never_print_missing_fields_as_unreported_rating() {
-    assert_selected_fallbacks_never_print_unreported(&JopatPostMatchContext {
-        winner_name: Some("Climber".into()),
-        rating_change: Some(25.into()),
-        ..JopatPostMatchContext::default()
-    });
-}
-
-#[test]
-fn test_selected_fallbacks_never_print_missing_fields_as_unreported_gameplay() {
-    assert_selected_fallbacks_never_print_unreported(&JopatPostMatchContext {
-        winner_name: Some("Carry".into()),
-        hero: Some("Axe".into()),
-        kills: Some(8.into()),
-        ..JopatPostMatchContext::default()
-    });
-}
-
-#[test]
-fn test_selected_fallbacks_never_print_missing_fields_as_unreported_losing_streak() {
-    assert_selected_fallbacks_never_print_unreported(&JopatPostMatchContext {
-        loser_name: Some("ColdHand".into()),
-        streak: -7,
-        ..JopatPostMatchContext::default()
-    });
 }

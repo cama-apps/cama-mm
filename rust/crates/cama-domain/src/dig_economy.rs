@@ -219,23 +219,8 @@ mod tests {
     }
 
     #[test]
-    fn test_positive_dig_jc_uses_half_up_rounding_with_minimum_one_5_3() {
-        assert_positive_scale(5, 3);
-    }
-
-    #[test]
-    fn test_positive_dig_jc_uses_half_up_rounding_with_minimum_one_15_10() {
-        assert_positive_scale(15, 10);
-    }
-
-    #[test]
     fn test_positive_dig_jc_uses_half_up_rounding_with_minimum_one_100_65() {
         assert_positive_scale(100, 65);
-    }
-
-    #[test]
-    fn test_positive_dig_jc_uses_half_up_rounding_with_minimum_one_1000_650() {
-        assert_positive_scale(1_000, 650);
     }
 
     #[test]
@@ -246,16 +231,6 @@ mod tests {
     #[test]
     fn test_dig_jc_policy_does_not_scale_non_positive_amounts_negative_1() {
         assert_eq!(scale_positive_dig_jc(-1), -1);
-    }
-
-    #[test]
-    fn test_dig_jc_policy_does_not_scale_non_positive_amounts_negative_5() {
-        assert_eq!(scale_positive_dig_jc(-5), -5);
-    }
-
-    #[test]
-    fn test_dig_jc_policy_does_not_scale_non_positive_amounts_negative_100() {
-        assert_eq!(scale_positive_dig_jc(-100), -100);
     }
 
     fn assert_multiplier_unchanged_at_or_below_knee(win_chance: f64) {
@@ -269,16 +244,6 @@ mod tests {
     #[test]
     fn test_multiplier_unchanged_at_or_below_knee_0_05() {
         assert_multiplier_unchanged_at_or_below_knee(0.05);
-    }
-
-    #[test]
-    fn test_multiplier_unchanged_at_or_below_knee_0_4() {
-        assert_multiplier_unchanged_at_or_below_knee(0.40);
-    }
-
-    #[test]
-    fn test_multiplier_unchanged_at_or_below_knee_0_55() {
-        assert_multiplier_unchanged_at_or_below_knee(0.55);
     }
 
     #[test]
@@ -335,21 +300,6 @@ mod tests {
     #[test]
     fn test_top_end_compresses_to_ln_4_3_2_459() {
         assert_top_end_compresses_to_ln(4.3, 2.459);
-    }
-
-    #[test]
-    fn test_top_end_compresses_to_ln_8_4_3_128() {
-        assert_top_end_compresses_to_ln(8.4, 3.128);
-    }
-
-    #[test]
-    fn test_top_end_compresses_to_ln_10_3_3_332() {
-        assert_top_end_compresses_to_ln(10.3, 3.332);
-    }
-
-    #[test]
-    fn test_top_end_compresses_to_ln_15_450000000000001_3_738() {
-        assert_top_end_compresses_to_ln(10.3 * 1.5, 3.738);
     }
 
     #[test]

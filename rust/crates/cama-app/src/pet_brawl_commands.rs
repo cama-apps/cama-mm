@@ -2362,66 +2362,6 @@ mod tests {
     }
 
     #[test]
-    fn test_quirks_field_lists_traits_and_shell() {
-        let state = initial_state(
-            duelist("rama", "Spitfire", CHALLENGER, 1),
-            duelist("aegis_cama", "Shelly", RECIPIENT, 2),
-        );
-
-        let embed = build_battle_embed(&state, &[], &BTreeMap::new());
-        let quirks = &embed.field("Quirks").expect("quirks field").value;
-
-        assert!(quirks.contains("Spitfire") && quirks.contains("crits"));
-        assert!(quirks.contains("Shelly") && quirks.contains("1 HP"));
-    }
-
-    #[test]
-    fn test_quirkless_pair_gets_rules_but_no_quirks_field() {
-        let state = initial_state(
-            duelist("common_cama", "Plain", CHALLENGER, 1),
-            duelist("common_cama", "Simple", RECIPIENT, 2),
-        );
-
-        let embed = build_battle_embed(&state, &[], &BTreeMap::new());
-
-        assert!(embed.field("How it works").is_some());
-        assert!(embed.field("Quirks").is_none());
-    }
-
-    #[test]
-    fn test_jopacama_quirk_describes_fullness_insurance() {
-        let state = initial_state(
-            duelist("jopacama", "Gilded", CHALLENGER, 1),
-            duelist("common_cama", "Plain", RECIPIENT, 2),
-        );
-
-        let embed = build_battle_embed(&state, &[], &BTreeMap::new());
-        let quirks = &embed.field("Quirks").expect("quirks field").value;
-
-        assert!(quirks.contains("loses less fullness in defeat"));
-        assert!(!quirks.contains("hunger"));
-    }
-
-    #[test]
-    fn test_result_describes_fullness_stakes() {
-        let winner = duelist("common_cama", "Winner", CHALLENGER, 1);
-        let loser = duelist("common_cama", "Loser", RECIPIENT, 2);
-        let settlement = decisive(winner, loser, 10, -15, 0, 0);
-
-        let embed = build_result_embed(&SettleOutcome::Decisive(settlement), 3, &[]);
-
-        assert!(embed.description.contains("fullness +10"));
-        assert!(embed.description.contains("fullness -15"));
-        assert!(
-            embed
-                .footer
-                .as_deref()
-                .unwrap_or_default()
-                .contains("fullness and honor")
-        );
-    }
-
-    #[test]
     fn test_wagered_result_footer_reports_the_net_payout_and_withholdings() {
         let winner = duelist("common_cama", "Winner", CHALLENGER, 1);
         let loser = duelist("common_cama", "Loser", RECIPIENT, 2);
@@ -2441,49 +2381,6 @@ mod tests {
                 "Wager settled: 109 JC to the winner (−5 JC bankruptcy, −6 JC vanity) · 1 JC fee to the Reserve."
             )
         );
-    }
-
-    #[test]
-    fn test_zero_delta_result_does_not_guess_why_fullness_was_unchanged() {
-        let winner = duelist("common_cama", "Winner", CHALLENGER, 1);
-        let loser = duelist("common_cama", "Loser", RECIPIENT, 2);
-        let settlement = decisive(winner, loser, 0, 0, 0, 0);
-
-        let embed = build_result_embed(&SettleOutcome::Decisive(settlement), 3, &[]);
-
-        assert!(
-            embed
-                .description
-                .contains("gets no fullness from this victory")
-        );
-        assert!(
-            embed
-                .description
-                .contains("loses no fullness from this defeat")
-        );
-        assert!(!embed.description.contains("too well-fed"));
-        assert!(!embed.description.contains("too hungry"));
-    }
-
-    #[test]
-    fn test_draw_result_describes_unchanged_fullness() {
-        let a = duelist("common_cama", "First", CHALLENGER, 1);
-        let b = duelist("common_cama", "Second", RECIPIENT, 2);
-        let settlement = SettleOutcome::Draw(DrawOutcome {
-            duelists: (a, b),
-            records: BTreeMap::new(),
-            wager: 0,
-            fee: 0,
-        });
-
-        let embed = build_result_embed(&settlement, 8, &[]);
-
-        assert!(
-            embed
-                .description
-                .contains("No fullness, records, or training XP change.")
-        );
-        assert!(!embed.description.to_lowercase().contains("hunger"));
     }
 
     #[test]

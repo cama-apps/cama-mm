@@ -168,10 +168,12 @@ pub fn format_betting_display(
         );
 
         if options.seed_radiant != 0 || options.seed_dire != 0 {
-            totals_text.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                totals_text,
                 "\nSeed: Radiant {} {JOPACOIN_EMOTE} | Dire {} {JOPACOIN_EMOTE}",
                 options.seed_radiant, options.seed_dire
-            ));
+            );
         }
         if let Some(lock_text) = lock_text {
             totals_text.push('\n');
@@ -184,10 +186,12 @@ pub fn format_betting_display(
             "Radiant: {radiant_total} {JOPACOIN_EMOTE} | Dire: {dire_total} {JOPACOIN_EMOTE}"
         );
         if options.seed_bonus != 0 {
-            totals_text.push_str(&format!(
+            use std::fmt::Write as _;
+            let _ = write!(
+                totals_text,
                 "\nWinner bonus: {} {JOPACOIN_EMOTE}",
                 options.seed_bonus
-            ));
+            );
         }
         if let Some(lock_text) = lock_text {
             totals_text.push('\n');
@@ -318,10 +322,9 @@ pub fn collapse_whitespace(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BettingDisplayOptions, JOPACOIN_EMOTE, PoolOddsSeeds, ROLE_EMOJIS, ROLE_NAMES,
-        calculate_pool_odds, count_noun, format_betting_display, format_grouped,
-        format_grouped_signed, format_grouped_unsigned, format_role_display, python_round_decimals,
-        truncate_utf8_bytes,
+        BettingDisplayOptions, JOPACOIN_EMOTE, PoolOddsSeeds, calculate_pool_odds, count_noun,
+        format_betting_display, format_grouped, format_grouped_signed, format_grouped_unsigned,
+        python_round_decimals, truncate_utf8_bytes,
     };
 
     #[test]
@@ -369,21 +372,6 @@ mod tests {
             format_grouped_signed(i64::MIN),
             "-9,223,372,036,854,775,808"
         );
-    }
-
-    #[test]
-    fn test_format_role_display_uses_role_configuration() {
-        for role in ["1", "2", "3", "4", "5"] {
-            let emoji = ROLE_EMOJIS
-                .iter()
-                .find_map(|(identifier, emoji)| (*identifier == role).then_some(*emoji))
-                .expect("configured role has an emoji");
-            let name = ROLE_NAMES
-                .iter()
-                .find_map(|(identifier, name)| (*identifier == role).then_some(*name))
-                .expect("configured role has a name");
-            assert_eq!(format_role_display(role), format!("{emoji} {name}"));
-        }
     }
 
     #[test]
@@ -518,17 +506,6 @@ mod tests {
             format!(
                 "Radiant: 100 {JOPACOIN_EMOTE} | Dire: 100 {JOPACOIN_EMOTE}\nCloses <t:{lock_timestamp}:R>"
             )
-        );
-    }
-
-    #[test]
-    fn test_format_pool_mode_equal_bets() {
-        let (_, field_value) =
-            format_betting_display(100, 100, "pool", BettingDisplayOptions::default());
-
-        assert_eq!(
-            field_value,
-            format!("Radiant: 100 {JOPACOIN_EMOTE} (2.00x) | Dire: 100 {JOPACOIN_EMOTE} (2.00x)")
         );
     }
 

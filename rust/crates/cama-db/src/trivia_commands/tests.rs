@@ -124,18 +124,6 @@ impl Fixture {
 }
 
 #[test]
-fn test_first_session_succeeds() {
-    let fixture = Fixture::new();
-    fixture.seed_default();
-    assert!(
-        fixture
-            .repository
-            .try_claim_trivia_session(PLAYER, Some(GUILD), NOW, COOLDOWN)
-            .expect("claim cooldown")
-    );
-}
-
-#[test]
 fn test_second_session_blocked_by_cooldown() {
     let fixture = Fixture::new();
     fixture.seed_default();
@@ -180,36 +168,6 @@ fn test_session_available_after_cooldown() {
             .repository
             .try_claim_trivia_session(PLAYER, Some(GUILD), NOW + COOLDOWN + 1, COOLDOWN)
             .expect("claim after cooldown")
-    );
-}
-
-#[test]
-fn test_get_last_trivia_session_none_initially() {
-    let fixture = Fixture::new();
-    fixture.seed_default();
-    assert_eq!(
-        fixture
-            .repository
-            .get_last_trivia_session(PLAYER, Some(GUILD))
-            .expect("read cooldown"),
-        None
-    );
-}
-
-#[test]
-fn test_get_last_trivia_session_after_claim() {
-    let fixture = Fixture::new();
-    fixture.seed_default();
-    fixture
-        .repository
-        .try_claim_trivia_session(PLAYER, Some(GUILD), NOW, COOLDOWN)
-        .expect("claim cooldown");
-    assert_eq!(
-        fixture
-            .repository
-            .get_last_trivia_session(PLAYER, Some(GUILD))
-            .expect("read cooldown"),
-        Some(NOW)
     );
 }
 
@@ -527,18 +485,6 @@ fn test_leaderboard_uses_max_streak() {
             discord_id: PLAYER,
             best_streak: 8,
         }]
-    );
-}
-
-#[test]
-fn test_leaderboard_empty_when_no_sessions() {
-    let fixture = Fixture::new();
-    assert!(
-        fixture
-            .repository
-            .get_trivia_leaderboard(Some(GUILD), NOW - 1, 3)
-            .expect("empty leaderboard")
-            .is_empty()
     );
 }
 

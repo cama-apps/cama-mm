@@ -17,7 +17,7 @@ use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
 use cama_db::match_recording_repository::{
     IncomeAwardReceipt, IncomeAwardRequest, MatchRecordingRepository,
 };
-use cama_db::pet_evolution_repository::PetEvolutionRepository;
+use cama_db::pet_evolution_repository::{PetEvolutionRepository, PetEvolutionRepositoryError};
 use cama_db::shop_runtime::{
     HostileDestination as DbHostileDestination, HostileLossRequest as DbHostileLossRequest,
     HostileLossSettlement, ShopRuntimeRepository,
@@ -191,14 +191,10 @@ pub fn record_betting_pet_activity(
     activity: PetActivity,
     source_key: &str,
     occurred_at: i64,
-) {
-    let _ = PetEvolutionRepository::new(path).record_activity(
-        user_id,
-        Some(guild_id),
-        activity,
-        source_key,
-        occurred_at,
-    );
+) -> Result<(), PetEvolutionRepositoryError> {
+    PetEvolutionRepository::new(path)
+        .record_activity(user_id, Some(guild_id), activity, source_key, occurred_at)
+        .map(|_| ())
 }
 
 fn apply_mana_wheel_modifiers(
@@ -2145,14 +2141,16 @@ fn finish_wheel_spin(
         tail.event_id,
         metadata(next.next_spin_at, blood_pact_skim),
     )?;
-    record_betting_pet_activity(
+    if let Err(error) = record_betting_pet_activity(
         tail.path,
         tail.user_id,
         tail.guild_id,
         PetActivity::WheelSpun,
         &format!("wheel:{}", tail.event_id),
         tail.now,
-    );
+    ) {
+        warnings.push(format!("failed to record wheel pet activity: {error}"));
+    }
     if next.schedule_reminder
         && let Err(error) = reminders.rearm_wheel(tail.user_id, tail.guild_id)
     {

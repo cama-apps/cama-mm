@@ -78,6 +78,7 @@ pub struct DigHelpResult {
     pub mentor_target_deductions: ProfitDeductions,
     pub helper_balance_after: i64,
     pub action_id: i64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -339,6 +340,7 @@ impl DigSocialRuntimeService {
             "reward_multiplier": DIG_POSITIVE_JC_MULTIPLIER,
         })
         .to_string();
+        let mut warnings = Vec::new();
         let (mentor_target_bonus, mentor_target_deductions) = if target_reward > 0 {
             match self.repository.credit_help_target_bonus(
                 helper_id,
@@ -349,7 +351,13 @@ impl DigSocialRuntimeService {
                 &self.deductions.as_policy(),
             ) {
                 Ok(Some(receipt)) => (target_reward, receipt.deductions),
-                Ok(None) | Err(_) => (0, ProfitDeductions::default()),
+                Ok(None) => (0, ProfitDeductions::default()),
+                Err(error) => {
+                    warnings.push(format!(
+                        "failed to credit help target mentor bonus: {error}"
+                    ));
+                    (0, ProfitDeductions::default())
+                }
             }
         } else {
             (0, ProfitDeductions::default())
@@ -370,6 +378,7 @@ impl DigSocialRuntimeService {
             mentor_target_deductions,
             helper_balance_after: receipt.helper_balance_after,
             action_id: receipt.action_id,
+            warnings,
         })
     }
 

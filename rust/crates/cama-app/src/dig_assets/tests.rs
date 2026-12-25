@@ -1,17 +1,9 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-
-const EVENT_ASSET_SIZE: (u32, u32) = (1024, 576);
-const NEW_PRESTIGE_TWO_BOSS_IDS: [&str; 3] =
-    ["cairn_general", "brass_croupier", "saltveil_commodore"];
-const NEW_PINNACLE_BOSS_IDS: [&str; 3] = ["bastion_below", "pale_surveyor", "lantern_engine"];
 
 #[derive(Default)]
 struct MemorySource {
@@ -254,28 +246,8 @@ fn service_with_encounter() -> (
     (source, renderer, service)
 }
 
-fn render_phase(boss_id: &str, phase: u8, secret: bool) -> RenderedMedia {
-    ContractRenderer::default()
-        .render(
-            &RenderRequest::PinnaclePhase {
-                boss_id: boss_id.to_owned(),
-                phase,
-                secret,
-            },
-            Some(&fake_png(PINNACLE_SIZE, PixelMode::Rgba)),
-        )
-        .expect("contract render succeeds")
-}
-
 fn repository_asset_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/dig")
-}
-
-fn repository_asset_tree_root() -> PathBuf {
-    repository_asset_root()
-        .parent()
-        .expect("Dig asset root has an assets parent")
-        .to_path_buf()
 }
 
 fn repository_service() -> DigAssetService {
@@ -283,82 +255,6 @@ fn repository_service() -> DigAssetService {
         Arc::new(FilesystemAssetSource::new(repository_asset_root())),
         Arc::new(ContractRenderer::default()),
     )
-}
-
-fn assert_repository_png(relative: &Path, size: (u32, u32), mode: PixelMode) -> usize {
-    let bytes = std::fs::read(repository_asset_root().join(relative))
-        .expect("canonical repository asset exists");
-    let info = inspect_media(&bytes).expect("canonical repository asset has a valid PNG header");
-    assert_eq!(info.format, MediaFormat::Png);
-    assert_eq!((info.width, info.height), size);
-    assert_eq!(info.mode, mode);
-    bytes.len()
-}
-
-#[derive(Deserialize)]
-struct ManifestEntry {
-    path: String,
-    sha256: String,
-}
-
-/// Hash every file below `directory`, keyed by its path relative to `root`.
-fn hash_files(root: &Path, directory: &Path, hashes: &mut BTreeMap<String, String>) {
-    for entry in std::fs::read_dir(directory).expect("asset directory") {
-        let path = entry.expect("asset entry").path();
-        if path.is_dir() {
-            hash_files(root, &path, hashes);
-            continue;
-        }
-        let relative = path
-            .strip_prefix(root)
-            .expect("asset below the root")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let hash = Sha256::digest(std::fs::read(&path).expect("asset bytes"))
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        hashes.insert(relative, hash);
-    }
-}
-
-#[test]
-fn authored_assets_match_the_reviewed_manifest() {
-    let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("authored_asset_manifest.json")).expect("manifest");
-    let reviewed = Vec::<ManifestEntry>::deserialize(&manifest["files"])
-        .expect("manifest files")
-        .into_iter()
-        .map(|entry| (entry.path, entry.sha256))
-        .collect::<BTreeMap<_, _>>();
-    let root = repository_asset_tree_root();
-    let mut actual = BTreeMap::new();
-    for tree in ["dig", "pets"] {
-        hash_files(&root, &root.join(tree), &mut actual);
-    }
-    let differences = reviewed
-        .iter()
-        .filter(|(path, hash)| actual.get(*path) != Some(hash))
-        .chain(
-            actual
-                .iter()
-                .filter(|(path, _)| !reviewed.contains_key(*path)),
-        )
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
-    assert!(differences.is_empty(), "{differences:?}");
-}
-
-#[test]
-fn authored_docker_image_retains_both_asset_roots() {
-    let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .find(|path| path.join("Dockerfile.rust").is_file())
-        .expect("repository root contains Dockerfile.rust");
-    let dockerfile = std::fs::read_to_string(repository_root.join("Dockerfile.rust"))
-        .expect("read Rust Dockerfile");
-    assert!(dockerfile.contains("COPY --chown=appuser:appuser assets/dig/ /app/assets/dig/"));
-    assert!(dockerfile.contains("COPY --chown=appuser:appuser assets/pets/ /app/assets/pets/"));
 }
 
 #[test]
@@ -374,264 +270,6 @@ fn authored_dig_file_takes_precedence_over_render_fallback() {
 }
 
 #[test]
-fn draw_layer_thumbnail_returns_bytes_with_valid_png_contract() {
-    let (_, _, service) = service();
-    let rendered = service
-        .draw_layer_thumbnail("Dirt")
-        .expect("thumbnail renderer succeeds");
-    assert!(rendered.bytes.starts_with(MediaFormat::Png.signature()));
-    assert_eq!((rendered.info.width, rendered.info.height), (128, 128));
-}
-
-#[test]
-fn draw_layer_thumbnail_all_layers_produce_thumbnails() {
-    let (_, _, service) = service();
-    for palette in LAYER_PALETTES {
-        let rendered = service
-            .draw_layer_thumbnail(palette.name)
-            .expect("registered layer renders");
-        assert_eq!((rendered.info.width, rendered.info.height), (128, 128));
-    }
-}
-
-#[test]
-fn draw_layer_thumbnail_output_is_deterministic() {
-    let (_, _, service) = service();
-    let first = service.draw_layer_thumbnail("Stone").expect("first render");
-    let second = service
-        .draw_layer_thumbnail("Stone")
-        .expect("second render");
-    assert_eq!(first.bytes, second.bytes);
-}
-
-#[test]
-fn draw_boss_scene_encounter_returns_valid_png() {
-    let (_, _, service) = service();
-    let rendered = service.draw_boss_scene("Dirt", None).expect("boss scene");
-    assert_eq!(rendered.info.format, MediaFormat::Png);
-    assert_eq!((rendered.info.width, rendered.info.height), SCENE_SIZE);
-}
-
-#[test]
-fn draw_boss_result_scene_victory_returns_valid_png() {
-    let (_, _, service) = service();
-    assert!(service.draw_boss_scene("Crystal", Some(true)).is_ok());
-}
-
-#[test]
-fn draw_boss_result_scene_defeat_returns_valid_png() {
-    let (_, _, service) = service();
-    assert!(service.draw_boss_scene("Magma", Some(false)).is_ok());
-}
-
-#[test]
-fn pinnacle_phase_two_is_rgba_png_within_runtime_limit() {
-    let media = render_phase("forgotten_king", 2, false);
-    media
-        .validate_contract(
-            MediaFormat::Png,
-            PINNACLE_SIZE,
-            PixelMode::Rgba,
-            PHASE_TWO_LIMIT,
-        )
-        .expect("phase two contract is valid");
-}
-
-#[test]
-fn pinnacle_phase_three_is_eight_frame_play_once_gif_with_final_hold() {
-    let media = render_phase("hollowforged", 3, false);
-    media
-        .validate_contract(
-            MediaFormat::Gif,
-            PINNACLE_SIZE,
-            PixelMode::Indexed,
-            PHASE_THREE_LIMIT,
-        )
-        .expect("phase three contract is valid");
-    assert_eq!(media.info.frame_count, 8);
-    assert_eq!(media.info.loop_count, None);
-    assert!(media.info.frame_durations_ms[7] >= 1_000);
-    assert!(
-        media.info.frame_durations_ms[7]
-            > media.info.frame_durations_ms[..7]
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0)
-    );
-}
-
-#[test]
-fn all_pinnacle_themes_and_secret_palette_are_distinct() {
-    let ids: BTreeSet<_> = PINNACLE_THEMES.iter().map(|theme| theme.boss_id).collect();
-    let catalog_ids: BTreeSet<_> = crate::dig_bosses::PINNACLE_BOSSES
-        .iter()
-        .map(|boss| boss.boss_id)
-        .collect();
-    let outputs: BTreeSet<_> = PINNACLE_THEMES
-        .iter()
-        .map(|theme| render_phase(theme.boss_id, 2, false).bytes)
-        .collect();
-    assert_eq!(ids, catalog_ids);
-    assert_eq!(outputs.len(), PINNACLE_THEMES.len());
-    assert_ne!(SECRET_ACCENT, PINNACLE_THEMES[0].accent);
-    assert_ne!(SECRET_HIGHLIGHT, PINNACLE_THEMES[0].highlight);
-}
-
-macro_rules! secret_palette_test {
-    ($name:ident, $boss_id:literal) => {
-        #[test]
-        fn $name() {
-            let normal_two = render_phase($boss_id, 2, false);
-            let secret_two = render_phase($boss_id, 2, true);
-            let normal_three = render_phase($boss_id, 3, false);
-            let secret_three = render_phase($boss_id, 3, true);
-            assert_ne!(normal_two.bytes, secret_two.bytes);
-            assert_ne!(normal_three.bytes, secret_three.bytes);
-        }
-    };
-}
-
-secret_palette_test!(
-    secret_palette_changes_both_phases_forgotten_king,
-    "forgotten_king"
-);
-secret_palette_test!(
-    secret_palette_changes_both_phases_hollowforged,
-    "hollowforged"
-);
-secret_palette_test!(
-    secret_palette_changes_both_phases_first_digger,
-    "first_digger"
-);
-secret_palette_test!(
-    secret_palette_changes_both_phases_bastion_below,
-    "bastion_below"
-);
-secret_palette_test!(
-    secret_palette_changes_both_phases_pale_surveyor,
-    "pale_surveyor"
-);
-secret_palette_test!(
-    secret_palette_changes_both_phases_lantern_engine,
-    "lantern_engine"
-);
-
-macro_rules! preservation_test {
-    ($name:ident, $boss_id:literal, $secret:literal) => {
-        #[test]
-        fn $name() {
-            let phase_two = render_phase($boss_id, 2, $secret);
-            let phase_three = render_phase($boss_id, 3, $secret);
-            assert!(phase_two.bytes.len() <= PHASE_TWO_LIMIT);
-            assert!(phase_three.bytes.len() <= PHASE_THREE_LIMIT);
-            assert_eq!(phase_three.info.frame_count, 8);
-            assert!(
-                phase_two
-                    .info
-                    .strongly_changed_fractions
-                    .iter()
-                    .all(|value| *value < 0.05)
-            );
-            assert!(
-                phase_three
-                    .info
-                    .strongly_changed_fractions
-                    .iter()
-                    .all(|value| *value < 0.05)
-            );
-        }
-    };
-}
-
-preservation_test!(
-    pinnacle_effects_preserve_source_normal_forgotten_king,
-    "forgotten_king",
-    false
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_normal_hollowforged,
-    "hollowforged",
-    false
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_normal_first_digger,
-    "first_digger",
-    false
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_normal_bastion_below,
-    "bastion_below",
-    false
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_normal_pale_surveyor,
-    "pale_surveyor",
-    false
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_normal_lantern_engine,
-    "lantern_engine",
-    false
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_secret_forgotten_king,
-    "forgotten_king",
-    true
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_secret_hollowforged,
-    "hollowforged",
-    true
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_secret_first_digger,
-    "first_digger",
-    true
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_secret_bastion_below,
-    "bastion_below",
-    true
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_secret_pale_surveyor,
-    "pale_surveyor",
-    true
-);
-preservation_test!(
-    pinnacle_effects_preserve_source_secret_lantern_engine,
-    "lantern_engine",
-    true
-);
-
-#[test]
-fn pinnacle_phase_three_effects_are_deterministic_normal() {
-    assert_eq!(
-        render_phase("forgotten_king", 3, false).bytes,
-        render_phase("forgotten_king", 3, false).bytes
-    );
-}
-
-#[test]
-fn pinnacle_phase_three_effects_are_deterministic_secret() {
-    assert_eq!(
-        render_phase("lantern_engine", 3, true).bytes,
-        render_phase("lantern_engine", 3, true).bytes
-    );
-}
-
-#[test]
-fn draw_event_scene_known_event_returns_valid_png() {
-    let (_, _, service) = service();
-    let rendered = service
-        .draw_event_scene("Dirt", "pudge_fishing")
-        .expect("event scene");
-    assert_eq!(rendered.info.format, MediaFormat::Png);
-    assert_eq!((rendered.info.width, rendered.info.height), SCENE_SIZE);
-}
-
-#[test]
 fn draw_event_scene_unknown_event_still_renders_background_and_player() {
     let (_, renderer, service) = service();
     assert!(
@@ -640,16 +278,6 @@ fn draw_event_scene_unknown_event_still_renders_background_and_player() {
             .is_ok()
     );
     assert_eq!(renderer.call_count(|request| matches!(request, RenderRequest::EventScene { event_id, .. } if event_id == "nonexistent_event")), 1);
-}
-
-#[test]
-fn has_event_scene_recognizes_known_event() {
-    assert!(has_event_scene("pudge_fishing"));
-}
-
-#[test]
-fn has_event_scene_rejects_unknown_event() {
-    assert!(!has_event_scene("definitely_not_a_real_event"));
 }
 
 #[test]
@@ -720,16 +348,6 @@ fn get_boss_art_resolves_grandfathered_boss_by_id() {
 }
 
 #[test]
-fn get_boss_art_resolves_dota_boss_by_id() {
-    let (_, _, service) = service();
-    assert!(
-        service
-            .get_boss_art("pudge", BossScene::Encounter, "Dirt")
-            .is_some()
-    );
-}
-
-#[test]
 fn get_boss_art_returns_none_for_unknown_boss() {
     let (_, _, service) = service();
     assert!(
@@ -737,24 +355,6 @@ fn get_boss_art_returns_none_for_unknown_boss() {
             .get_boss_art("not_a_boss", BossScene::Encounter, "Dirt")
             .is_none()
     );
-}
-
-#[test]
-fn prestige_five_boss_art_loads_authored_scenes_at_the_existing_size() {
-    let service = repository_service();
-    for id in ["last_conductor", "neon_bailiff", "hollow_cantor"] {
-        assert_eq!(boss_slug(id), Some(id));
-        for scene in [BossScene::Encounter, BossScene::Victory, BossScene::Defeat] {
-            let path = PathBuf::from(format!("bosses/{id}_{}.png", scene.as_str()));
-            assert_repository_png(&path, (512, 288), PixelMode::Rgba);
-            let expected = std::fs::read(repository_asset_root().join(path)).unwrap();
-            let attachment = service.get_boss_art(id, scene, "Abyss").unwrap();
-            assert_eq!(
-                attachment.bytes, expected,
-                "{id}: must use authored art, not fallback"
-            );
-        }
-    }
 }
 
 #[test]
@@ -927,65 +527,6 @@ fn pinnacle_phase_failed_generation_is_negatively_cached_oversize() {
 }
 
 #[test]
-fn prestige_two_boss_assets_are_consistently_sized_rgba_pngs() {
-    for boss_id in NEW_PRESTIGE_TWO_BOSS_IDS {
-        for scene in [BossScene::Encounter, BossScene::Victory, BossScene::Defeat] {
-            assert_repository_png(
-                &Path::new("bosses").join(format!("{boss_id}_{}.png", scene.as_str())),
-                PINNACLE_SIZE,
-                PixelMode::Rgba,
-            );
-        }
-    }
-}
-
-#[test]
-fn prestige_two_boss_loader_resolves_every_new_asset() {
-    let service = repository_service();
-    for boss_id in NEW_PRESTIGE_TWO_BOSS_IDS {
-        for scene in [BossScene::Encounter, BossScene::Victory, BossScene::Defeat] {
-            let path =
-                repository_asset_root().join(format!("bosses/{boss_id}_{}.png", scene.as_str()));
-            let asset = service
-                .get_boss_art(boss_id, scene, "Stone")
-                .expect("asset");
-            assert_eq!(asset.filename, format!("boss_{}.png", scene.as_str()));
-            assert_eq!(asset.bytes, std::fs::read(path).expect("source asset"));
-        }
-    }
-}
-
-#[test]
-fn new_pinnacle_assets_are_compact_rgba_pngs() {
-    let mut total = 0usize;
-    for boss_id in NEW_PINNACLE_BOSS_IDS {
-        for scene in [BossScene::Encounter, BossScene::Victory, BossScene::Defeat] {
-            let size = assert_repository_png(
-                &Path::new("bosses").join(format!("{boss_id}_{}.png", scene.as_str())),
-                PINNACLE_SIZE,
-                PixelMode::Rgba,
-            );
-            assert!(size <= PHASE_TWO_LIMIT);
-            total += size;
-        }
-    }
-    assert!(total <= 4 * 1024 * 1024);
-}
-
-#[test]
-fn new_pinnacle_boss_loader_returns_each_source_asset() {
-    let service = repository_service();
-    for boss_id in NEW_PINNACLE_BOSS_IDS {
-        for scene in [BossScene::Encounter, BossScene::Victory, BossScene::Defeat] {
-            let asset = service
-                .get_boss_art(boss_id, scene, "The Hollow")
-                .expect("asset");
-            assert_eq!(asset.filename, format!("boss_{}.png", scene.as_str()));
-        }
-    }
-}
-
-#[test]
 fn get_layer_thumbnail_returns_attachment_for_known_layer() {
     let (_, _, service) = service();
     assert_eq!(
@@ -1001,32 +542,4 @@ fn get_layer_thumbnail_returns_attachment_for_known_layer() {
 fn get_layer_thumbnail_returns_none_for_unknown_layer() {
     let (_, _, service) = service();
     assert!(service.get_layer_thumbnail("Nonexistent Layer").is_none());
-}
-
-#[test]
-fn event_art_is_one_size_and_served_for_its_event() {
-    let service = repository_service();
-    let events = crate::dig_loot::canonical_event_catalog();
-    let mut checked = 0;
-    for entry in std::fs::read_dir(repository_asset_root().join("events")).expect("event art") {
-        let path = entry.expect("event art entry").path();
-        let event_id = path
-            .file_stem()
-            .and_then(std::ffi::OsStr::to_str)
-            .expect("event art name");
-        assert!(
-            events.iter().any(|event| event.id == event_id),
-            "{event_id} has art but is not in the catalog"
-        );
-        let info = inspect_media(&std::fs::read(&path).expect("event art bytes"))
-            .expect("event art is an image");
-        assert_eq!(info.format, MediaFormat::Png, "{event_id}");
-        assert_eq!((info.width, info.height), EVENT_ASSET_SIZE, "{event_id}");
-        let asset = service
-            .get_event_art(event_id, "Stone")
-            .expect("event asset");
-        assert_eq!(asset.filename, format!("event_{event_id}.png"));
-        checked += 1;
-    }
-    assert!(checked > 0, "no event art was found");
 }

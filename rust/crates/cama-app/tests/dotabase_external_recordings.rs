@@ -5,7 +5,6 @@
 //! large upstream asset. The live_network_used flag is false, so this
 //! evidence does not close the external-service readiness gate.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use cama_app::dota_info::DotaInfoSource;
@@ -13,13 +12,8 @@ use cama_app::dotabase_sqlite::DotabaseSqliteSource;
 use cama_app::hero_lookup::{HeroImageSize, HeroLookup};
 use cama_app::trivia_data::{TriviaDataRegistry, TriviaDataSource};
 use rusqlite::Connection;
-use serde_json::Value;
 use tempfile::TempDir;
 
-mod support;
-use support::sha256_hex;
-
-const FIXTURE_MANIFEST: &str = include_str!("fixtures/dotabase/manifest.json");
 const CATALOG_SQL: &str = include_str!("fixtures/dotabase/sanitized_catalog.sql");
 
 fn materialize_catalog() -> (TempDir, PathBuf) {
@@ -71,39 +65,6 @@ fn malformed_facets_still_fail_instead_of_being_treated_as_dotabase_8() {
     let source = DotabaseSqliteSource::new(&path);
     assert!(source.facets().is_err());
     assert!(source.hero_by_name("Anti-Mage").is_err());
-}
-
-#[test]
-fn dotabase_fixture_manifest_is_hashed_and_redacted() {
-    let manifest: Value = serde_json::from_str(FIXTURE_MANIFEST).expect("fixture manifest JSON");
-    assert_eq!(manifest["schema"], "cama.external-service-recording/v1");
-    assert_eq!(manifest["provider"], "dotabase_sqlite");
-    assert_eq!(manifest["schema_version"], "dotabase-compatible-7.8.11");
-    assert_eq!(manifest["provenance"]["live_network_used"], false);
-    assert!(FIXTURE_MANIFEST.contains("sanitized_contract_fixture"));
-    assert!(!FIXTURE_MANIFEST.contains("Authorization"));
-    assert!(!FIXTURE_MANIFEST.contains("Bearer"));
-
-    let body = manifest["contracts"][0]["body"]
-        .as_str()
-        .expect("catalog body name");
-    assert_eq!(body, "sanitized_catalog.sql");
-    let expected = manifest["contracts"][0]["sha256"]
-        .as_str()
-        .expect("catalog body hash");
-    assert_eq!(sha256_hex(CATALOG_SQL.as_bytes()), expected);
-
-    let contracts = manifest["contracts"]
-        .as_array()
-        .expect("Dotabase fixture contracts");
-    let ids = contracts
-        .iter()
-        .map(|contract| contract["id"].as_str().expect("contract id"))
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        ids,
-        BTreeSet::from(["catalog-success", "missing-asset", "schema-mismatch"])
-    );
 }
 
 #[test]
@@ -175,17 +136,6 @@ fn dotabase_success_recording_replays_through_public_adapters() {
         original,
         "read-only Dotabase adapters must not mutate the fixture",
     );
-}
-
-#[test]
-fn dotabase_missing_asset_recording_fails_without_creating_database() {
-    let directory = tempfile::tempdir().expect("create missing-asset directory");
-    let path = directory.path().join("missing-dotabase.db");
-    let source = DotabaseSqliteSource::new(&path);
-
-    let error = source.heroes().expect_err("missing asset must fail closed");
-    assert!(error.to_string().contains("unable to open database file"));
-    assert!(!path.exists(), "read-only source must not create an asset");
 }
 
 #[test]

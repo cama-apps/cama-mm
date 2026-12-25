@@ -461,8 +461,9 @@ fn parse_tool_call(call: &JsonValue) -> Option<ToolCall> {
     let arguments = function
         .get("arguments")
         .and_then(JsonValue::as_str)
-        .and_then(|arguments| serde_json::from_str::<JsonValue>(arguments).ok())
-        .and_then(|arguments| arguments.as_object().cloned())
+        .and_then(|arguments| {
+            serde_json::from_str::<serde_json::Map<String, JsonValue>>(arguments).ok()
+        })
         .map_or_else(BTreeMap::new, |arguments| {
             arguments
                 .into_iter()

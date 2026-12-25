@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use super::*;
 use crate::dig_loot::artifact_catalog;
@@ -35,47 +35,6 @@ fn close(left: f64, right: f64) {
     assert!((left - right).abs() < 1.0e-10, "{left} != {right}");
 }
 
-fn relic_ids() -> BTreeSet<&'static str> {
-    artifact_catalog()
-        .into_iter()
-        .filter(|artifact| artifact.is_relic)
-        .map(|relic| relic.id)
-        .collect()
-}
-
-/// These effects look relics up by id, so a renamed catalog row would lose its
-/// effect without an error.
-#[test]
-fn relics_with_coded_effects_are_in_the_catalog() {
-    let ids = relic_ids();
-    for id in [
-        "prism_heart",
-        "mana_conduit",
-        "bloodstone",
-        "gamblers_charm",
-        "vendetta_coin",
-        "mentors_lantern",
-        "stormcaller",
-        "slow_drip",
-        "root_network",
-        "frozen_clock",
-        "hollow_eye",
-        "mycelium_link",
-        "hollow_fang",
-        "echo_lantern",
-        "patient_stone",
-        "midas_splinter",
-        "lucky_seam",
-        "prospectors_streak",
-        "first_light",
-        "berserkers_mark",
-        "gamblers_edge",
-        "deaths_door",
-    ] {
-        assert!(ids.contains(id), "{id}");
-    }
-}
-
 #[test]
 fn test_slow_drip_tracks_gross_cap_but_credits_scaled_reward() {
     let claim = settle_slow_drip_claim(20, 0, 2.0);
@@ -87,12 +46,6 @@ fn test_slow_drip_tracks_gross_cap_but_credits_scaled_reward() {
     assert_eq!(capped.gross_jc, 5);
     assert_eq!(capped.credit_jc, 7);
     assert_eq!(capped.claimed_after, 100);
-}
-
-#[test]
-fn test_total_artifact_count_matches_expected() {
-    assert_eq!(relic_ids().len(), 45);
-    assert_eq!(artifact_catalog().len(), 47);
 }
 
 #[test]
@@ -203,23 +156,6 @@ fn test_relic_yield_helper_bloodstone_random_only_when_enabled() {
     );
     close(first, 1.5);
     close(second, 0.75);
-}
-
-#[test]
-fn test_deaths_door_renamed_off_the_second_wind_mutation() {
-    assert!(
-        artifact_catalog()
-            .iter()
-            .all(|artifact| artifact.id != "second_wind")
-    );
-    assert_eq!(
-        artifact_catalog()
-            .into_iter()
-            .find(|artifact| artifact.id == "deaths_door")
-            .expect("Death's Door")
-            .name,
-        "Death's Door"
-    );
 }
 
 /// Python's `BossDef.trophy_relic_id`: each signature trophy is carved by

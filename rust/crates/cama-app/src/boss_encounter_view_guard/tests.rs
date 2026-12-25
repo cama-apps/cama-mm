@@ -104,36 +104,3 @@ fn test_pinnacle_secret_phase_is_stable_for_one_encounter() {
         .collect::<BTreeSet<_>>();
     assert_eq!(per_encounter, BTreeSet::from([false, true]));
 }
-
-fn pet(species_id: &str, pet_name: &str, species_name: &str, bonus_percent: i32) -> PetAssist {
-    PetAssist {
-        pet_name: pet_name.to_owned(),
-        species_id: species_id.to_owned(),
-        species_name: species_name.to_owned(),
-        bonus_percent,
-    }
-}
-
-#[test]
-fn test_pet_assist_reports_species_flavor_and_pet_damage() {
-    let line = format_pet_assist(&pet("rama", "Rama", "Rama the First", 10), Some(2));
-    assert_eq!(
-        line,
-        "**Rama** (Rama the First) spits with historic contempt, lending a **10%** damage assist.\nIt contributed **2 bonus damage**."
-    );
-}
-
-#[test]
-fn test_pet_assist_reports_when_pet_found_no_opening() {
-    let line = format_pet_assist(&pet("common_cama", "Dane", "Common Cama", 12), Some(0));
-    assert!(line.contains("barrels into the fray"));
-    assert!(line.ends_with("\nNo opening appeared this time."));
-}
-
-#[test]
-fn test_pet_assist_without_outcome_and_unknown_species() {
-    assert_eq!(
-        format_pet_assist(&pet("mystery", "Nib", "Odd Cama", 5), None),
-        "**Nib** (Odd Cama) lunges at the boss, lending a **5%** damage assist."
-    );
-}

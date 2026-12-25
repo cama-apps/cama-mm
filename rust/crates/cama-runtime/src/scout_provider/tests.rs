@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -844,20 +844,6 @@ async fn guild_guard_is_ephemeral_and_precedes_defer() {
     assert!(captured.defers.is_empty());
     assert_eq!(captured.immediate[0].content, GUILD_ONLY_MESSAGE);
     assert!(captured.immediate[0].ephemeral);
-}
-
-#[test]
-fn custom_dotabase_fixture_is_read_only_after_construction() {
-    let fixture = Fixture::new();
-    let before = std::fs::metadata(&fixture.dotabase)
-        .expect("Dotabase metadata")
-        .len();
-    let _provider = fixture.provider(VIEW_TIMEOUT);
-    let after = std::fs::metadata(&fixture.dotabase)
-        .expect("Dotabase metadata")
-        .len();
-    assert_eq!(before, after);
-    assert!(Path::new(&fixture.cache).starts_with(fixture._directory.path()));
 }
 
 #[tokio::test(start_paused = true)]

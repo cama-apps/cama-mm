@@ -23,7 +23,9 @@ use cama_domain::rating::{
     STREAK_THRESHOLD,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
 
@@ -831,19 +833,10 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<ColumnInfo>
         .collect()
 }
 
-fn table_exists(connection: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1
-        )",
-        [table],
-        |row| row.get::<_, i64>(0).map(|value| value != 0),
-    )
-}
+use crate::sql::table_exists;
 
 fn migration_names(connection: &Connection) -> Result<BTreeSet<String>, rusqlite::Error> {
-    let mut statement = connection.prepare("SELECT name FROM schema_migrations")?;
-    statement.query_map([], |row| row.get(0))?.collect()
+    crate::sql::query_string_set(connection, "SELECT name FROM schema_migrations")
 }
 
 fn quote_identifier(identifier: &str) -> String {
@@ -1932,8 +1925,7 @@ fn backfill_overgrowth_charges(transaction: &Transaction<'_>) -> Result<(), rusq
     for (buff_id, raw) in rows {
         let mut data = raw
             .as_deref()
-            .and_then(|value| serde_json::from_str::<JsonValue>(value).ok())
-            .and_then(|value| value.as_object().cloned())
+            .and_then(|value| serde_json::from_str::<JsonMap<String, JsonValue>>(value).ok())
             .unwrap_or_default();
         if data.contains_key("charges_remaining") {
             continue;
@@ -2099,17 +2091,6 @@ fn json_coerce_i64(value: &JsonValue) -> Option<i64> {
     }
 }
 
-fn json_number_f64(value: Option<&JsonValue>) -> Option<f64> {
-    number_f64(value)
-}
-
-fn json_number_i64(value: Option<&JsonValue>) -> Option<i64> {
-    value.and_then(|number| match number {
-        JsonValue::Number(number) => number.as_i64(),
-        _ => None,
-    })
-}
-
 fn backfill_wrapped_enrichment(transaction: &Transaction<'_>) -> Result<(), rusqlite::Error> {
     transaction.execute("DELETE FROM wrapped_enrichment_facts", [])?;
     let mut statement = transaction.prepare(
@@ -2143,13 +2124,19 @@ fn backfill_wrapped_enrichment(transaction: &Transaction<'_>) -> Result<(), rusq
                     guild_id,
                     match_id,
                     discord_id,
-                    json_number_f64(player.and_then(|fields| fields.get("actions_per_min"))),
-                    json_number_i64(player.and_then(|fields| fields.get("courier_kills"))),
-                    json_number_i64(player.and_then(|fields| fields.get("pings"))),
+                    number_f64(player.and_then(|fields| fields.get("actions_per_min"))),
+                    player
+                        .and_then(|fields| fields.get("courier_kills"))
+                        .and_then(JsonValue::as_i64),
+                    player
+                        .and_then(|fields| fields.get("pings"))
+                        .and_then(JsonValue::as_i64),
                     purchases.rapier_count,
-                    json_number_i64(player.and_then(|fields| fields.get("lane_role"))),
-                    json_number_f64(payload.get("comeback")),
-                    json_number_f64(payload.get("throw")),
+                    player
+                        .and_then(|fields| fields.get("lane_role"))
+                        .and_then(JsonValue::as_i64),
+                    number_f64(payload.get("comeback")),
+                    number_f64(payload.get("throw")),
                     player
                         .and_then(|fields| fields.get("buyback_count"))
                         .and_then(coerce_integral_i64),
@@ -2340,9 +2327,8 @@ fn parse_datetime_timestamp(value: Option<&str>) -> Option<i64> {
 }
 
 fn parse_team_ids(raw: &str) -> Vec<i64> {
-    serde_json::from_str::<JsonValue>(raw)
+    serde_json::from_str::<Vec<JsonValue>>(raw)
         .ok()
-        .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
         .iter()
         .filter_map(json_coerce_i64)
@@ -2844,20 +2830,6 @@ fn replay_openskill(
            updated_at=CURRENT_TIMESTAMP;",
     )?;
     Ok(())
-}
-
-trait OptionalRow<T> {
-    fn optional(self) -> Result<Option<T>, rusqlite::Error>;
-}
-
-impl<T> OptionalRow<T> for Result<T, rusqlite::Error> {
-    fn optional(self) -> Result<Option<T>, rusqlite::Error> {
-        match self {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 #[cfg(test)]

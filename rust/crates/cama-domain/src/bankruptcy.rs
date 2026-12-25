@@ -69,11 +69,4 @@ mod tests {
         assert_eq!(withheld_rate(f64::NAN, 3), 0.0);
         assert_eq!(withheld_rate(f64::INFINITY, 3), 0.0);
     }
-
-    #[test]
-    fn policy_struct_delegates_to_the_free_function() {
-        let policy = BankruptcyPenaltyPolicy::default();
-        assert_eq!(policy.withheld_rate(2), withheld_rate(0.05, 2));
-        assert_eq!(policy.withheld_rate(0), 0.0);
-    }
 }

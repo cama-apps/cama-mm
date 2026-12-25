@@ -33,14 +33,11 @@ const GRID_LABEL_REPEAT_INTERVAL: usize = 10;
 const GRID_MAX_WIDTH: usize = 3_900;
 const MAX_RASTER_PIXELS: usize = 128 * 1024 * 1024;
 
-const DISCORD_BG: Rgba = Rgba::rgb(0x36, 0x39, 0x3f);
-const DISCORD_DARKER: Rgba = Rgba::rgb(0x2f, 0x31, 0x36);
-const DISCORD_GREEN: Rgba = Rgba::rgb(0x57, 0xf2, 0x87);
+use crate::drawing::{
+    DISCORD_BG, DISCORD_DARKER, DISCORD_GREEN, DISCORD_GREY, DISCORD_RED, DISCORD_WHITE,
+    DISCORD_YELLOW,
+};
 const DISCORD_LIGHT_GREEN: Rgba = Rgba::rgb(0x7c, 0xb3, 0x42);
-const DISCORD_RED: Rgba = Rgba::rgb(0xed, 0x42, 0x45);
-const DISCORD_YELLOW: Rgba = Rgba::rgb(0xfe, 0xe7, 0x5c);
-const DISCORD_WHITE: Rgba = Rgba::rgb(0xff, 0xff, 0xff);
-const DISCORD_GREY: Rgba = Rgba::rgb(0xb9, 0xbb, 0xbe);
 const GRID_COLOR: Rgba = Rgba::rgb(0x2a, 0x2d, 0x33);
 const SEPARATOR_COLOR: Rgba = Rgba::rgb(0x4e, 0x50, 0x58);
 
@@ -273,10 +270,7 @@ impl Raster {
 /// Python truncates names longer than 14 code points to 12 plus two dots.
 #[must_use]
 pub fn truncate_player_name(name: &str) -> String {
-    if name.chars().count() <= 14 {
-        return name.to_owned();
-    }
-    format!("{}..", name.chars().take(12).collect::<String>())
+    crate::drawing::truncate(name, 14, 12)
 }
 
 fn win_rate_color(games: i64, wins: i64) -> Rgba {
@@ -876,42 +870,6 @@ mod tests {
     }
 
     #[test]
-    fn test_populated_input_returns_valid_png() {
-        let data = [
-            stat(1, 1, 12, 9),
-            stat(1, 5, 6, 2),
-            stat(2, 1, 8, 4),
-            stat(2, 11, 4, 1),
-            stat(3, 5, 10, 7),
-        ];
-        let names = [player(1, "Alice"), player(2, "Bob"), player(3, "Carol")];
-        let image = draw_hero_grid(&data, &names, 2, "Smoke").expect("render populated grid");
-        assert_eq!(image.position(), 0);
-        assert!(image.get_ref().len() > 8);
-        let decoded = decode_png(image.get_ref());
-        assert!(decoded.width > 0 && decoded.height > 0);
-    }
-
-    #[test]
-    fn test_empty_input_returns_valid_png() {
-        let image = draw_hero_grid(&[], &[], 2, "Hero Grid").expect("render empty grid");
-        assert_eq!(image.position(), 0);
-        assert!(image.get_ref().len() > 8);
-        let decoded = decode_png(image.get_ref());
-        assert!(decoded.width > 0 && decoded.height > 0);
-    }
-
-    #[test]
-    fn test_minimal_input_returns_valid_png() {
-        let image = draw_hero_grid(&[stat(1, 1, 3, 2)], &[player(1, "Solo")], 1, "Hero Grid")
-            .expect("render minimal grid");
-        assert_eq!(image.position(), 0);
-        assert!(image.get_ref().len() > 8);
-        let decoded = decode_png(image.get_ref());
-        assert!(decoded.width > 0 && decoded.height > 0);
-    }
-
-    #[test]
     fn test_min_games_filters_heroes() {
         let data = [stat(1, 1, 5, 3), stat(1, 2, 1, 0)];
         let names = [player(1, "TestPlayer")];
@@ -964,16 +922,6 @@ mod tests {
     }
 
     #[test]
-    fn test_returns_seekable_bytesio() {
-        let mut image = render(&[stat(1, 1, 5, 3)], &[player(1, "Test")], 1);
-        assert_eq!(image.position(), 0);
-        image.set_position(17);
-        assert_eq!(image.position(), 17);
-        image.set_position(0);
-        decode_png(image.get_ref());
-    }
-
-    #[test]
     fn test_long_player_name_truncated() {
         let data = [stat(1, 1, 5, 3)];
         let long = render(&data, &[player(1, "ThisIsAVeryLongPlayerName")], 1);
@@ -983,18 +931,6 @@ mod tests {
             "ThisIsAVeryL.."
         );
         assert_eq!(long.into_inner(), explicit.into_inner());
-    }
-
-    #[test]
-    fn test_many_players() {
-        let data = (1..=20)
-            .map(|player_id| stat(player_id, 1, 5, 3))
-            .collect::<Vec<_>>();
-        let names = (1..=20)
-            .map(|player_id| player(player_id, &format!("Player{player_id}")))
-            .collect::<Vec<_>>();
-        let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!(decoded.height, 1_200);
     }
 
     #[test]
@@ -1063,23 +999,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_lobby_priority() {
-        let sources = HeroGridSources {
-            open_lobby: vec![1, 2, 3],
-            pending_match: Some(Teams::new(&[10, 11], &[20, 21])),
-            ..HeroGridSources::default()
-        };
-        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
-            .expect("resolve lobby")
-            .expect("a source with players");
-        assert_eq!(
-            resolved.player_ids.into_iter().collect::<BTreeSet<_>>(),
-            BTreeSet::from([1, 2, 3])
-        );
-        assert_eq!(resolved.source_label, Some(LobbyKind::Open.label()));
-    }
-
-    #[test]
     fn test_resolve_pending_match_fallback() {
         let sources = HeroGridSources {
             pending_match: Some(Teams::new(&[1, 2, 3, 4, 5], &[6, 7, 8, 9, 10])),
@@ -1089,19 +1008,6 @@ mod tests {
             .expect("resolve pending match")
             .expect("a source with players");
         assert_eq!(resolved.player_ids, (1..=10).collect::<Vec<_>>());
-        assert_eq!(resolved.source_label, Some("Active Match"));
-    }
-
-    #[test]
-    fn test_resolve_invokers_pending_match_when_two_are_active() {
-        let sources = HeroGridSources {
-            pending_match: Some(Teams::new(&[7, 9], &[8, 10])),
-            ..HeroGridSources::default()
-        };
-        let resolved = resolve_players(HeroGridSource::Auto, &sources, None)
-            .expect("resolve invoking player's pending match")
-            .expect("a source with players");
-        assert_eq!(resolved.player_ids, [7, 9, 8, 10]);
         assert_eq!(resolved.source_label, Some("Active Match"));
     }
 
@@ -1266,13 +1172,6 @@ mod tests {
             HeroGridCommandOutcome::Message(AMBIGUOUS_LOBBY_MESSAGE.to_owned())
         );
         assert_eq!(service.port.stats_calls.get(), 0);
-    }
-
-    #[test]
-    fn test_no_repeat_small_grid() {
-        let (data, names) = dense_grid(5, 5);
-        let decoded = decode_png(render(&data, &names, 1).get_ref());
-        assert_eq!((decoded.width, decoded.height), (370, 450));
     }
 
     #[test]

@@ -469,14 +469,7 @@ impl DotaBetSeedRepository {
             )?;
             queued
         } else {
-            let available = transaction
-                .query_row(
-                    "SELECT COALESCE(total_collected, 0) FROM nonprofit_fund
-                      WHERE guild_id = ?1",
-                    [guild_id],
-                    |row| row.get::<_, i64>(0),
-                )?
-                .max(0);
+            let available = cama_db_core::balances::nonprofit_total(&transaction, guild_id)?.max(0);
             let deduction = max_seed_amount.max(0).min(available);
             if deduction > 0 {
                 let changed = LedgerContext::new("nonprofit_fund", "reserve match bet seed")

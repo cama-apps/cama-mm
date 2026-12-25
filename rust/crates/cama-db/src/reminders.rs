@@ -3,7 +3,7 @@
 //! This adapter never creates or migrates schema. Database initialization must
 //! complete before it is used by the runtime.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use cama_db_core::sql;
@@ -52,19 +52,14 @@ impl ReminderRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, DigReminderAnchor>, ReminderRepositoryError> {
-        let unique_ids: Vec<_> = discord_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let unique_ids = cama_domain::guild::unique_ids(discord_ids.iter().copied());
         let mut anchors = BTreeMap::new();
         if unique_ids.is_empty() {
             return Ok(anchors);
         }
 
         let connection = self.connection()?;
-        let guild_id = guild_id.unwrap_or_default();
+        let guild_id = cama_domain::guild::normalize_guild_id(guild_id);
         for chunk in unique_ids.chunks(SQLITE_BIND_CHUNK) {
             let placeholders = sql::placeholders(chunk.len());
             let sql = format!(

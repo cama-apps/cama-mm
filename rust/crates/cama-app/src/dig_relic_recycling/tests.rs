@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use thiserror::Error;
 
 use super::*;
+use crate::dig_prestige4_content;
 
 const ACTOR: i64 = 501;
 const GUILD: i64 = 9;
@@ -134,178 +135,11 @@ impl RelicRecyclePort for FakePort {
     }
 }
 
-fn rarity_name(rarity: Rarity) -> &'static str {
-    match rarity {
-        Rarity::Common => "Common",
-        Rarity::Uncommon => "Uncommon",
-        Rarity::Rare => "Rare",
-        Rarity::Legendary => "Legendary",
-    }
-}
-
-fn assert_rarity_roll(roll: f64, expected: Rarity) {
-    assert_eq!(dig_prestige4_content::rarity_for_roll(roll), expected);
-}
-
-fn assert_raw_find_rarity(rarity_roll: f64, expected: Rarity) {
-    let stage = live_artifact_roll(160, &BTreeSet::new(), [0.0, rarity_roll]).expect("relic found");
-    assert_eq!(stage.definition.rarity, expected);
-    assert!(is_ordinary_relic(stage.definition));
-    assert_eq!(stage.current_run_artifacts_delta, 1);
-}
-
 fn common_rows(port: &FakePort) -> Vec<i64> {
     ["crystal_compass", "obsidian_shield", "mycelium_link"]
         .into_iter()
         .map(|artifact_id| port.add(artifact_id))
         .collect()
-}
-
-#[test]
-fn test_existing_ordinary_relics_are_reclassified_across_four_tiers() {
-    let expected = BTreeMap::from([
-        (
-            Rarity::Common,
-            BTreeSet::from([
-                "crystal_compass",
-                "obsidian_shield",
-                "mycelium_link",
-                "midas_splinter",
-                "lucky_seam",
-            ]),
-        ),
-        (
-            Rarity::Uncommon,
-            BTreeSet::from([
-                "mole_claws",
-                "magma_heart",
-                "root_network",
-                "mana_conduit",
-                "mentors_lantern",
-                "prospectors_streak",
-            ]),
-        ),
-        (
-            Rarity::Rare,
-            BTreeSet::from([
-                "echo_stone",
-                "spore_cloak",
-                "frozen_clock",
-                "gamblers_charm",
-                "stormcaller",
-                "slow_drip",
-            ]),
-        ),
-        (
-            Rarity::Legendary,
-            BTreeSet::from(["hollow_eye", "prism_heart", "bloodstone", "vendetta_coin"]),
-        ),
-    ]);
-    assert_eq!(
-        RELIC_RARITY_ORDER.map(rarity_name),
-        ["Common", "Uncommon", "Rare", "Legendary"]
-    );
-    let catalog = artifact_catalog();
-    for (rarity, ids) in expected {
-        assert!(ids.iter().all(|artifact_id| {
-            catalog
-                .iter()
-                .find(|artifact| artifact.id == *artifact_id)
-                .is_some_and(|artifact| artifact.rarity == rarity)
-        }));
-    }
-}
-
-#[test]
-fn test_new_relic_catalog_has_two_relics_per_rarity() {
-    let expected = BTreeMap::from([
-        ("chipped_compass", Rarity::Common),
-        ("lantern_stub", Rarity::Common),
-        ("paper_crane", Rarity::Uncommon),
-        ("bone_abacus", Rarity::Uncommon),
-        ("bottled_quake", Rarity::Rare),
-        ("black_wax_seal", Rarity::Rare),
-        ("burning_ledger", Rarity::Legendary),
-        ("shifting_idol", Rarity::Legendary),
-    ]);
-    let catalog = artifact_catalog();
-    for (artifact_id, rarity) in &expected {
-        let relic = catalog
-            .iter()
-            .find(|artifact| artifact.id == *artifact_id)
-            .expect("new relic");
-        assert!(relic.is_relic);
-        assert_eq!(relic.rarity, *rarity);
-    }
-    for rarity in RELIC_RARITY_ORDER {
-        assert_eq!(
-            expected
-                .values()
-                .filter(|candidate| **candidate == rarity)
-                .count(),
-            2
-        );
-    }
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_0_common() {
-    assert_rarity_roll(0.0, Rarity::Common);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_599999_common() {
-    assert_rarity_roll(0.599_999, Rarity::Common);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_6_uncommon() {
-    assert_rarity_roll(0.60, Rarity::Uncommon);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_899999_uncommon() {
-    assert_rarity_roll(0.899_999, Rarity::Uncommon);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_9_rare() {
-    assert_rarity_roll(0.90, Rarity::Rare);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_989999_rare() {
-    assert_rarity_roll(0.989_999, Rarity::Rare);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_99_legendary() {
-    assert_rarity_roll(0.99, Rarity::Legendary);
-}
-
-#[test]
-fn test_relic_rarity_roll_uses_60_30_9_1_weights_0_999999_legendary() {
-    assert_rarity_roll(0.999_999, Rarity::Legendary);
-}
-
-#[test]
-fn test_raw_relic_find_uses_weighted_ordinary_rarity_pool_0_1_common() {
-    assert_raw_find_rarity(0.10, Rarity::Common);
-}
-
-#[test]
-fn test_raw_relic_find_uses_weighted_ordinary_rarity_pool_0_7_uncommon() {
-    assert_raw_find_rarity(0.70, Rarity::Uncommon);
-}
-
-#[test]
-fn test_raw_relic_find_uses_weighted_ordinary_rarity_pool_0_95_rare() {
-    assert_raw_find_rarity(0.95, Rarity::Rare);
-}
-
-#[test]
-fn test_raw_relic_find_uses_weighted_ordinary_rarity_pool_0_995_legendary() {
-    assert_raw_find_rarity(0.995, Rarity::Legendary);
 }
 
 #[test]

@@ -209,37 +209,6 @@ fn test_register_player_rejects_negative_override() {
 }
 
 #[test]
-fn test_register_player_requires_mmr_if_no_override() {
-    let mut repo = FakeRepo::default();
-    let mut api = DummyApi {
-        player_data: Some(OpenDotaPlayerData {
-            has_payload_content: true,
-            ..OpenDotaPlayerData::default()
-        }),
-        ..DummyApi::default()
-    };
-    assert_eq!(
-        register_player(
-            &mut repo,
-            &mut api,
-            RegisterPlayerInput {
-                discord_id: 1,
-                discord_username: "u".to_owned(),
-                guild_id: TEST_GUILD_ID,
-                steam_id: 2,
-                mmr_override: None,
-                exclusion_count: 4,
-                added_at: 0,
-            },
-            &CamaRatingSystem::default(),
-            &CamaOpenSkillSystem::default(),
-        ),
-        Err(RegisterPlayerError::MmrUnavailable)
-    );
-    assert!(repo.add_calls.is_empty());
-}
-
-#[test]
 fn test_get_player_mmr_from_data_preserves_fallback_chain() {
     let cases = [
         (

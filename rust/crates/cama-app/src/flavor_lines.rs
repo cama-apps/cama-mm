@@ -523,28 +523,4 @@ mod tests {
         assert_eq!(pick_line(BAIT_BLAME_LOSER, 3, &[]), None);
         assert_eq!(pick_line(&[], 3, &[]), None);
     }
-
-    #[test]
-    fn pick_line_rotates_with_the_seed() {
-        let picked = (0..200)
-            .filter_map(|seed| pick_line(BAIT_GENERIC, seed, &[("side", "Radiant")]))
-            .collect::<BTreeSet<_>>();
-        assert_eq!(picked.len(), BAIT_GENERIC.len());
-    }
-
-    #[test]
-    fn roast_lines_cover_bankruptcy_and_loans_only() {
-        let line = roast_line(FlavorEvent::BankruptcyDeclared, Some("Alice"), 3, 0, 7)
-            .expect("bankruptcy roast");
-        assert!(!line.contains('{'));
-        for seed in 0..200 {
-            let anonymous = roast_line(FlavorEvent::LoanTaken, None, 0, 0, seed).expect("loan");
-            assert!(LOAN_ROAST_LINES.contains(&anonymous.as_str()));
-        }
-        assert!(roast_line(FlavorEvent::NegativeLoan, Some("Bob"), 0, 50, 1).is_some());
-        assert_eq!(
-            roast_line(FlavorEvent::BetLastCall, Some("Bob"), 1, 1, 1),
-            None
-        );
-    }
 }

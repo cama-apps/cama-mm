@@ -21,10 +21,6 @@ mod architecture_tests;
 pub mod dig_weather_worker;
 pub mod serenity_transport;
 
-#[cfg(test)]
-#[allow(dead_code, unused_imports)]
-pub(crate) mod test_support;
-
 pub use cama_runtime_core::{
     application_config, config, discord_transport, dota_host_config, embed_colors, gateway_events,
     global_hooks, option_ext, raw_reactions, registration, runtime_ports,

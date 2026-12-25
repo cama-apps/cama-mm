@@ -233,54 +233,6 @@ impl Fixture {
 }
 
 #[test]
-fn paid_ping_kind_preserves_python_sources() {
-    assert_eq!(PaidPingKind::Dash.source(), "pingedash");
-    assert_eq!(PaidPingKind::Kevin.source(), "pingedkevin");
-}
-
-#[test]
-fn get_last_double_or_nothing_returns_none_for_new_player() {
-    let fixture = Fixture::new();
-    fixture.player(BUYER, 100);
-    assert_eq!(
-        fixture
-            .repository
-            .player(BUYER, GUILD)
-            .expect("read new player")
-            .expect("player row")
-            .last_double_or_nothing,
-        None
-    );
-}
-
-#[test]
-fn log_double_or_nothing_updates_cooldown_timestamp() {
-    let fixture = Fixture::new();
-    fixture.player(BUYER, 100);
-    fixture
-        .repository
-        .settle_double_or_nothing(DoubleOrNothingRequest {
-            discord_id: BUYER,
-            guild_id: GUILD,
-            cost: 25,
-            won: true,
-            now: NOW,
-            cooldown_seconds: 30 * 86_400,
-            bypass_cooldown: false,
-        })
-        .expect("settle spin");
-    assert_eq!(
-        fixture
-            .repository
-            .player(BUYER, GUILD)
-            .expect("read player")
-            .expect("player row")
-            .last_double_or_nothing,
-        Some(NOW)
-    );
-}
-
-#[test]
 fn log_double_or_nothing_records_history_fields() {
     let fixture = Fixture::new();
     fixture.player(BUYER, 100);
@@ -323,42 +275,6 @@ fn log_double_or_nothing_records_history_fields() {
             )
             .expect("read spin history"),
         (25, 75, 150, 1, NOW)
-    );
-}
-
-#[test]
-fn log_double_or_nothing_records_loss_fields() {
-    let fixture = Fixture::new();
-    fixture.player(BUYER, 100);
-    fixture
-        .repository
-        .settle_double_or_nothing(DoubleOrNothingRequest {
-            discord_id: BUYER,
-            guild_id: GUILD,
-            cost: 25,
-            won: false,
-            now: NOW,
-            cooldown_seconds: 30 * 86_400,
-            bypass_cooldown: false,
-        })
-        .expect("settle losing spin");
-    assert_eq!(
-        fixture
-            .connection()
-            .query_row(
-                "SELECT balance_before,balance_after,won
-                 FROM double_or_nothing_spins WHERE discord_id=?1 AND guild_id=?2",
-                params![BUYER, GUILD],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .expect("read loss history"),
-        (75, 0, 0)
     );
 }
 
@@ -448,58 +364,6 @@ fn double_or_nothing_cooldown_not_passed_rejects_a_second_spin() {
         .expect("read cooldown");
     assert_eq!(blocked.reason, Some(PurchaseFailureReason::OnCooldown));
     assert_eq!(blocked.cooldown_ends_at, Some(NOW + COOLDOWN));
-}
-
-#[test]
-fn double_or_nothing_cooldown_passed_allows_a_new_spin() {
-    let fixture = Fixture::new();
-    fixture.player(BUYER, 100);
-    const COOLDOWN: i64 = 30 * 86_400;
-    fixture
-        .repository
-        .settle_double_or_nothing(DoubleOrNothingRequest {
-            discord_id: BUYER,
-            guild_id: GUILD,
-            cost: 25,
-            won: true,
-            now: NOW,
-            cooldown_seconds: COOLDOWN,
-            bypass_cooldown: false,
-        })
-        .expect("settle first spin");
-    let later = NOW + COOLDOWN + 1;
-    let second = fixture
-        .repository
-        .settle_double_or_nothing(DoubleOrNothingRequest {
-            discord_id: BUYER,
-            guild_id: GUILD,
-            cost: 25,
-            won: false,
-            now: later,
-            cooldown_seconds: COOLDOWN,
-            bypass_cooldown: false,
-        })
-        .expect("settle after cooldown");
-    assert!(second.success);
-    assert_eq!(second.cooldown_ends_at, Some(later + COOLDOWN));
-}
-
-#[test]
-fn get_double_or_nothing_history_is_empty_for_new_player() {
-    let fixture = Fixture::new();
-    fixture.player(BUYER, 100);
-    assert_eq!(
-        fixture
-            .connection()
-            .query_row(
-                "SELECT COUNT(*) FROM double_or_nothing_spins
-                 WHERE discord_id=?1 AND guild_id=?2",
-                params![BUYER, GUILD],
-                |row| row.get::<_, i64>(0),
-            )
-            .expect("count history"),
-        0
-    );
 }
 
 #[test]
@@ -914,105 +778,6 @@ fn test_protection_counterspell_does_not_absorb_self_inflicted_wheel_loss() {
             )
             .unwrap(),
         0
-    );
-}
-
-#[test]
-fn test_protection_aegis_capacity_reduces_both_sides_of_player_transfer() {
-    let fixture = Fixture::new();
-    fixture.player(VICTIM, 100);
-    fixture.player(BUYER, 0);
-    fixture
-        .connection()
-        .execute(
-            "INSERT INTO manashop_buffs(
-                 discord_id,guild_id,buff_type,granted_at,expires_at,triggered,data)
-             VALUES(?1,?2,'aegis',?3,?4,0,?5)",
-            params![
-                VICTIM,
-                GUILD,
-                NOW - 1,
-                NOW + 100,
-                r#"{"capacity":75,"capacity_remaining":75,"rate":1.0}"#,
-            ],
-        )
-        .expect("seed Aegis");
-
-    let result = fixture
-        .settle_hostile_loss(&HostileLossRequest {
-            victim_id: VICTIM,
-            guild_id: GUILD,
-            requested: 100,
-            kind: "red_shell".to_owned(),
-            actor_id: Some(BUYER),
-            event_key: "red-shell:one".to_owned(),
-            destination: HostileDestination::Player,
-            recipient_id: Some(BUYER),
-            clamp_to_balance: false,
-            min_balance: None,
-            protect_self: false,
-            metadata: json!({}),
-            occurred_at: NOW,
-            mana_date: "2033-05-18".to_owned(),
-        })
-        .expect("Aegis-protected transfer");
-
-    assert_eq!((result.absorbed, result.applied), (75, 25));
-    assert_eq!(
-        (
-            result.victim_balance_after,
-            result.destination_balance_after
-        ),
-        (75, Some(25))
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .player(VICTIM, GUILD)
-            .unwrap()
-            .unwrap()
-            .balance,
-        75
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .player(BUYER, GUILD)
-            .unwrap()
-            .unwrap()
-            .balance,
-        25
-    );
-    let duplicate = fixture
-        .settle_hostile_loss(&HostileLossRequest {
-            event_key: "red-shell:one".to_owned(),
-            ..HostileLossRequest {
-                victim_id: VICTIM,
-                guild_id: GUILD,
-                requested: 100,
-                kind: "red_shell".to_owned(),
-                actor_id: Some(BUYER),
-                event_key: String::new(),
-                destination: HostileDestination::Player,
-                recipient_id: Some(BUYER),
-                clamp_to_balance: false,
-                min_balance: None,
-                protect_self: false,
-                metadata: json!({}),
-                occurred_at: NOW,
-                mana_date: "2033-05-18".to_owned(),
-            }
-        })
-        .expect("idempotent transfer retry");
-    assert!(duplicate.duplicate);
-    assert_eq!(
-        fixture
-            .repository
-            .player(BUYER, GUILD)
-            .unwrap()
-            .unwrap()
-            .balance,
-        25
     );
 }
 

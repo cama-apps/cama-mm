@@ -349,7 +349,7 @@ impl BettingServiceRepository {
                 guild_id,
                 pending_match_id: request.pending_match_id,
             })?;
-        validate_pending_bet(&transaction, &payload, request)?;
+        validate_pending_bet_with_setup(&transaction, &payload, request, false)?;
         let record = insert_bet_in_transaction_with_attribution(
             &transaction,
             guild_id,
@@ -1461,12 +1461,9 @@ impl BettingServiceRepository {
         };
         for bet in bets {
             let payout = payouts.get(&bet.bet_id).copied().unwrap_or_default();
-            let balance_after = transaction.query_row(
-                "SELECT COALESCE(jopacoin_balance, 0) FROM players
-                 WHERE discord_id = ?1 AND guild_id = ?2",
-                params![bet.discord_id, guild_id],
-                |row| row.get(0),
-            )?;
+            let balance_after =
+                cama_db_core::balances::player_balance(&transaction, bet.discord_id, guild_id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let settled = SettledBet {
                 bet_id: bet.bet_id,
                 discord_id: bet.discord_id,
@@ -2002,13 +1999,11 @@ fn configured_investments_in_transaction(
     guild_id: i64,
     target_ids: &BTreeSet<i64>,
 ) -> Result<Vec<crate::autobet_investments::AutobetInvestment>, BettingServiceRepositoryError> {
-    let placeholders = std::iter::repeat_n("?", target_ids.len())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = cama_db_core::sql::placeholders(target_ids.len());
     let sql = format!(
         "SELECT guild_id, investor_id, target_id, direction, percentage
          FROM autobet_investments
-         WHERE guild_id = ?1 AND investor_id > 0 AND target_id > 0 AND target_id IN ({placeholders})
+         WHERE guild_id = ? AND investor_id > 0 AND target_id > 0 AND target_id IN ({placeholders})
          ORDER BY investor_id ASC, target_id ASC"
     );
     let mut values = Vec::with_capacity(target_ids.len() + 1);
@@ -2200,14 +2195,6 @@ fn insert_bet_in_transaction_with_attribution(
         investment_target_id,
         investment_direction,
     })
-}
-
-fn validate_pending_bet(
-    transaction: &Transaction<'_>,
-    payload: &str,
-    request: PlaceBetRequest,
-) -> Result<(), BettingServiceRepositoryError> {
-    validate_pending_bet_with_setup(transaction, payload, request, false)
 }
 
 fn pending_payload(payload: &str) -> Result<serde_json::Value, BettingServiceRepositoryError> {
@@ -2560,9 +2547,7 @@ fn normalized_house_multiplier(multiplier: f64) -> f64 {
     }
 }
 
-fn normalized_rate(rate: f64, maximum: f64) -> f64 {
-    cama_db_core::profit_deductions::normalized_rate(rate, maximum)
-}
+use cama_db_core::profit_deductions::normalized_rate;
 
 fn normalized_payout_multiplier(multiplier: f64) -> f64 {
     if multiplier.is_finite() {

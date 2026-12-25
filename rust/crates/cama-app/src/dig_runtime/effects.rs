@@ -32,23 +32,24 @@ impl Default for ActiveBuffEffects {
     }
 }
 
-pub(super) fn active_buff_effects(raw: Option<&str>) -> Option<(ActiveBuffEffects, i64)> {
+fn parse_timed_effect(raw: Option<&str>) -> Option<(Value, i64)> {
     let value = serde_json::from_str::<Value>(raw?).ok()?;
     let remaining = value.get("digs_remaining")?.as_i64()?;
     if remaining <= 0 {
         return None;
     }
-    let effect = value.get("effect").or_else(|| value.get("effects"));
-    let number_i64 = |key: &str| {
-        effect
-            .and_then(|effect| effect.get(key))
-            .and_then(Value::as_i64)
-    };
-    let number_f64 = |key: &str| {
-        effect
-            .and_then(|effect| effect.get(key))
-            .and_then(Value::as_f64)
-    };
+    let effect = value
+        .get("effect")
+        .or_else(|| value.get("effects"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    Some((effect, remaining))
+}
+
+pub(super) fn active_buff_effects(raw: Option<&str>) -> Option<(ActiveBuffEffects, i64)> {
+    let (effect, remaining) = parse_timed_effect(raw)?;
+    let number_i64 = |key: &str| effect.get(key).and_then(Value::as_i64);
+    let number_f64 = |key: &str| effect.get(key).and_then(Value::as_f64);
     Some((
         ActiveBuffEffects {
             advance_bonus: number_i64("advance_bonus").unwrap_or(0),
@@ -123,22 +124,9 @@ pub(super) struct ActiveCurseEffects {
 }
 
 pub(super) fn active_curse_effects(raw: Option<&str>) -> Option<(ActiveCurseEffects, i64)> {
-    let value: Value = serde_json::from_str(raw?).ok()?;
-    let remaining = value.get("digs_remaining")?.as_i64()?;
-    if remaining <= 0 {
-        return None;
-    }
-    let effect = value.get("effect").or_else(|| value.get("effects"));
-    let number_i64 = |key: &str| {
-        effect
-            .and_then(|effect| effect.get(key))
-            .and_then(Value::as_i64)
-    };
-    let number_f64 = |key: &str| {
-        effect
-            .and_then(|effect| effect.get(key))
-            .and_then(Value::as_f64)
-    };
+    let (effect, remaining) = parse_timed_effect(raw)?;
+    let number_i64 = |key: &str| effect.get(key).and_then(Value::as_i64);
+    let number_f64 = |key: &str| effect.get(key).and_then(Value::as_f64);
     Some((
         ActiveCurseEffects {
             advance_bonus: number_i64("advance_bonus").unwrap_or(0),

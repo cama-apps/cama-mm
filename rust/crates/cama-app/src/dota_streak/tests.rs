@@ -1,58 +1,22 @@
 use super::*;
 
 #[test]
-fn test_streak_bonus_for_each_tier_0_0() {
-    assert_eq!(dota_streak_bonus(0), 0);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_1_0() {
-    assert_eq!(dota_streak_bonus(1), 0);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_2_0() {
-    assert_eq!(dota_streak_bonus(2), 0);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_3_1() {
-    assert_eq!(dota_streak_bonus(3), 1);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_6_1() {
-    assert_eq!(dota_streak_bonus(6), 1);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_7_3() {
-    assert_eq!(dota_streak_bonus(7), 3);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_13_3() {
-    assert_eq!(dota_streak_bonus(13), 3);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_14_6() {
-    assert_eq!(dota_streak_bonus(14), 6);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_29_6() {
-    assert_eq!(dota_streak_bonus(29), 6);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_30_10() {
-    assert_eq!(dota_streak_bonus(30), 10);
-}
-
-#[test]
-fn test_streak_bonus_for_each_tier_55_10() {
-    assert_eq!(dota_streak_bonus(55), 10);
+fn test_streak_bonus_tiers() {
+    for (streak, expected) in [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (3, 1),
+        (6, 1),
+        (7, 3),
+        (13, 3),
+        (14, 6),
+        (29, 6),
+        (30, 10),
+        (55, 10),
+    ] {
+        assert_eq!(dota_streak_bonus(streak), expected, "streak={streak}");
+    }
 }
 
 #[test]

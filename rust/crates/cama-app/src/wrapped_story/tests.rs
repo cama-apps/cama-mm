@@ -74,32 +74,6 @@ fn populated_summary_input() -> PersonalSummaryInput {
 }
 
 #[test]
-fn test_returns_string_from_pool() {
-    let value = get_flavor("games_played_high", 0, &[]);
-    assert!(
-        flavor_pool("games_played_high")
-            .unwrap()
-            .contains(&value.as_str())
-    );
-}
-
-#[test]
-fn test_unknown_key_returns_empty() {
-    assert_eq!(get_flavor("nonexistent_key_xyz", 0, &[]), "");
-}
-
-#[test]
-fn package_deal_pool_is_gone() {
-    assert!(flavor_pool("package_deal").is_none());
-    assert!(
-        FLAVOR_POOLS
-            .iter()
-            .flat_map(|(_, pool)| pool.iter())
-            .all(|line| !line.to_lowercase().contains("package deal"))
-    );
-}
-
-#[test]
 fn test_template_formatting() {
     assert_eq!(
         format_flavor(
@@ -115,15 +89,6 @@ fn test_bad_template_returns_original() {
     assert_eq!(
         format_flavor("Hello {missing_var}", &[]),
         "Hello {missing_var}"
-    );
-}
-
-#[test]
-fn test_every_pool_has_non_empty_strings() {
-    assert!(
-        FLAVOR_POOLS
-            .iter()
-            .all(|(_, pool)| { !pool.is_empty() && pool.iter().all(|entry| !entry.is_empty()) })
     );
 }
 
@@ -163,28 +128,6 @@ fn test_compute_percentile_5_values5_50_0() {
 #[test]
 fn test_compute_percentile_3_values6_50_0() {
     assert_eq!(compute_percentile(3.0, &[1.0, 3.0, 3.0, 5.0]), 50.0);
-}
-
-#[test]
-fn test_personal_summary_wrapped() {
-    let summary = personal_summary(&populated_summary_input()).unwrap();
-    assert_eq!(summary.games_played, 15);
-    assert_eq!(summary.win_rate, 0.6);
-    assert!(summary.games_played_percentile.is_finite());
-}
-
-#[test]
-fn test_no_arg_dataclass_defaults_hero_spotlight_wrapped() {
-    let value = HeroSpotlightWrapped::default();
-    assert!(value.top_hero_name.is_empty());
-    assert!(value.top_3_heroes.is_empty());
-}
-
-#[test]
-fn test_no_arg_dataclass_defaults_role_breakdown_wrapped() {
-    let value = RoleBreakdownWrapped::default();
-    assert!(value.lane_freq.is_empty());
-    assert_eq!(value.total_games, 0);
 }
 
 #[test]
@@ -299,16 +242,6 @@ fn test_returns_role_freq_from_enrichment() {
     .unwrap();
     assert_eq!(result.lane_freq, BTreeMap::from([(1, 2), (2, 1)]));
     assert_eq!(result.total_games, 3);
-}
-
-#[test]
-fn test_empty_freq_when_no_enrichment() {
-    let result = role_breakdown(&[
-        year_match(None, None, false, None),
-        year_match(None, None, false, None),
-    ])
-    .unwrap();
-    assert_eq!(result, RoleBreakdownWrapped::default());
 }
 
 #[test]

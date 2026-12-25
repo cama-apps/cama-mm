@@ -962,20 +962,17 @@ impl EconomyEventRepository {
         let event_id = transaction.last_insert_rowid();
         let available = balances::nonprofit_total(&transaction, guild_id)?;
 
-        let wallet_burn_rate = if effects.wallet_burn_rate.is_finite() {
-            effects.wallet_burn_rate.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let wallet_burn_rate =
+            cama_db_core::profit_deductions::normalized_rate(effects.wallet_burn_rate, 1.0);
         let mut collected = 0_i64;
         if wallet_burn_rate > 0.0 {
             let players = player_balances(&transaction, guild_id)?;
             let reason = format!("{} wallet collection for the Jopa Reserve", draft.name);
-            let metadata = format!(
-                "{{\"event_date\": {}, \"rate\": {}}}",
-                json_string(&draft.event_date),
-                float_json(wallet_burn_rate),
-            );
+            let metadata = serde_json::json!({
+                "event_date": draft.event_date,
+                "rate": wallet_burn_rate,
+            })
+            .to_string();
             LedgerContext::new("economy_event", &reason)
                 .related("daily_economy_event", event_id)
                 .metadata(&metadata)
@@ -1348,7 +1345,7 @@ fn player_ids(transaction: &Transaction<'_>, guild_id: i64) -> Result<Vec<i64>, 
 }
 
 fn event_date_metadata(event_date: &str) -> String {
-    format!("{{\"event_date\": {}}}", json_string(event_date))
+    serde_json::json!({ "event_date": event_date }).to_string()
 }
 
 fn float_json(value: f64) -> String {
@@ -1361,10 +1358,6 @@ fn float_json(value: f64) -> String {
     } else {
         format!("{value:?}")
     }
-}
-
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).expect("string JSON serialization cannot fail")
 }
 
 #[cfg(test)]

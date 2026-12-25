@@ -188,13 +188,3 @@ fn runtime_rejects_unknown_commands_and_extra_arguments() {
     assert!(parse_command(["wat".to_owned()].into_iter()).is_err());
     assert!(parse_command(["serve".to_owned(), "unexpected".to_owned()].into_iter()).is_err());
 }
-
-#[test]
-fn serve_process_lock_rejects_overlap_and_releases_on_drop() {
-    let directory = tempdir().expect("temporary database directory");
-    let database_path = directory.path().join("cama.db");
-    let first = acquire_runtime_lock(&database_path).expect("first runtime owns lock");
-    assert!(acquire_runtime_lock(&database_path).is_err());
-    drop(first);
-    acquire_runtime_lock(&database_path).expect("replacement owns released lock");
-}

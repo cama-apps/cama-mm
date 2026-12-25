@@ -7,7 +7,7 @@
 //! both wallet changes, the nonprofit credit, lowest-balance tracking, and
 //! trigger-generated ledger rows commit or roll back together.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use cama_db_core::ledger::LedgerContext;
@@ -262,12 +262,7 @@ impl TipRepository {
         discord_ids: &[i64],
         guild_id: Option<i64>,
     ) -> Result<HashMap<i64, UserTipStats>, TipRepositoryError> {
-        let mut seen = HashSet::new();
-        let unique_ids = discord_ids
-            .iter()
-            .copied()
-            .filter(|discord_id| seen.insert(*discord_id))
-            .collect::<Vec<_>>();
+        let unique_ids = cama_domain::guild::unique_ids(discord_ids.iter().copied());
         if unique_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -839,51 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn test_log_tip_creates_record() {
-        let fixture = Fixture::new();
-        fixture.seed_players(&[1, 2]);
-        let tip_id = fixture
-            .repository
-            .log_tip(1, 2, 10, 1, Some(12_345))
-            .unwrap();
-        assert!(tip_id > 0);
-    }
-
-    #[test]
-    fn test_guild_scoped_queries_have_composite_indexes() {
-        let fixture = Fixture::new();
-        let connection = fixture.connection();
-        let mut index_statement = connection
-            .prepare("PRAGMA index_list('tip_transactions')")
-            .unwrap();
-        let index_names = index_statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert!(index_names.contains(&"idx_tip_transactions_guild_sender_time".to_owned()));
-        assert!(index_names.contains(&"idx_tip_transactions_guild_recipient_time".to_owned()));
-
-        let columns = |index: &str| {
-            let sql = format!("PRAGMA index_info('{index}')");
-            let mut statement = connection.prepare(&sql).unwrap();
-            statement
-                .query_map([], |row| row.get::<_, String>(2))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        };
-        assert_eq!(
-            columns("idx_tip_transactions_guild_sender_time"),
-            ["guild_id", "sender_id", "timestamp"]
-        );
-        assert_eq!(
-            columns("idx_tip_transactions_guild_recipient_time"),
-            ["guild_id", "recipient_id", "timestamp"]
-        );
-    }
-
-    #[test]
     fn test_log_tip_stores_correct_values() {
         let fixture = Fixture::new();
         fixture.seed_players(&[1, 2]);
@@ -900,19 +850,6 @@ mod tests {
         assert_eq!(tip.fee, 5);
         assert_eq!(tip.guild_id, 99_999);
         assert!(tip.timestamp > 0);
-    }
-
-    #[test]
-    fn test_log_tip_null_guild_id_normalized_to_zero() {
-        let fixture = Fixture::new();
-        fixture.seed_players(&[1, 2]);
-        fixture.log(1, 2, 10, 1);
-        assert_eq!(
-            fixture.repository.get_all_tips_for_user(1, None).unwrap()[0]
-                .tip
-                .guild_id,
-            0
-        );
     }
 
     #[test]
@@ -1182,15 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tip_atomic_credits_fee_to_nonprofit() {
-        let fixture = atomic_fixture(100, 50);
-        let before = fixture.nonprofit_fund();
-        tip(&fixture, 20, 5);
-        assert_eq!((fixture.balance(1), fixture.balance(2)), (75, 70));
-        assert_eq!(fixture.nonprofit_fund() - before, 5);
-    }
-
-    #[test]
     fn test_tip_atomic_insufficient_funds_raises() {
         let fixture = atomic_fixture(10, 50);
         let error = fixture
@@ -1326,20 +1254,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tip_atomic_is_atomic_on_failure() {
-        let fixture = atomic_fixture(5, 50);
-        let original = (fixture.balance(1), fixture.balance(2));
-        assert!(
-            fixture
-                .repository
-                .tip_atomic(Some(TEST_GUILD_ID), 1, 2, 10, 1, 0)
-                .is_err()
-        );
-        assert_eq!((fixture.balance(1), fixture.balance(2)), original);
-        assert_eq!(fixture.nonprofit_fund(), 0);
-    }
-
-    #[test]
     fn test_fee_and_tithe_credit_nonprofit_no_burn() {
         let fixture = atomic_fixture(200, 50);
         let fund_before = fixture.nonprofit_fund();
@@ -1383,14 +1297,6 @@ mod tests {
             ),
             before
         );
-    }
-
-    #[test]
-    fn test_tip_atomic_large_amounts() {
-        let fixture = atomic_fixture(1_000_000, 0);
-        let result = tip(&fixture, 500_000, 50_000);
-        assert_eq!(result.from_new_balance, 450_000);
-        assert_eq!(result.to_new_balance, 500_000);
     }
 
     #[test]

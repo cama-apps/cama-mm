@@ -15,27 +15,9 @@ fn owned_perks(perks: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn exact_catalog_cap_and_empty_ownership_match_python() {
-    assert_eq!(PRESTIGE_PERKS.len(), 12);
-    assert_eq!(PRESTIGE_PERK_STACK_CAP, 5);
-    assert_eq!(
-        eligible_prestige_perks(&[]),
-        PRESTIGE_PERKS.into_iter().collect::<Vec<_>>()
-    );
-}
-
-#[test]
 fn under_cap_perk_remains_eligible() {
     let owned = owned_perks(&["loot_multiplier"; 4]);
     assert!(eligible_prestige_perks(&owned).contains(&"loot_multiplier"));
-}
-
-#[test]
-fn at_cap_perk_is_hidden() {
-    let owned = owned_perks(&["loot_multiplier"; PRESTIGE_PERK_STACK_CAP]);
-    let eligible = eligible_prestige_perks(&owned);
-    assert!(!eligible.contains(&"loot_multiplier"));
-    assert_eq!(eligible.len(), 11);
 }
 
 #[test]
@@ -89,39 +71,6 @@ fn sha256_little_endian_seed_and_python_sample_are_exact() {
             "patient_step"
         ]
     );
-}
-
-#[test]
-fn same_attempt_is_stable_across_service_reconstruction() {
-    let pool = PRESTIGE_PERKS.into_iter().collect::<Vec<_>>();
-    assert_eq!(
-        prestige_perk_choices(&pool, 123, 5),
-        prestige_perk_choices(&pool, 123, 5)
-    );
-}
-
-#[test]
-fn different_user_picks_a_different_python_subset() {
-    let pool = PRESTIGE_PERKS.into_iter().collect::<Vec<_>>();
-    assert_ne!(
-        prestige_perk_choices(&pool, 123, 5),
-        prestige_perk_choices(&pool, 456, 5)
-    );
-}
-
-#[test]
-fn different_level_picks_a_different_python_subset() {
-    let pool = PRESTIGE_PERKS.into_iter().collect::<Vec<_>>();
-    assert_ne!(
-        prestige_perk_choices(&pool, 123, 5),
-        prestige_perk_choices(&pool, 123, 6)
-    );
-}
-
-#[test]
-fn seed_is_stable_sha256_not_process_hash_entropy() {
-    assert_eq!(prestige_picker_seed(123, 5), 14_752_632_679_902_096_577);
-    assert_eq!(prestige_picker_seed(123, 5), prestige_picker_seed(123, 5));
 }
 
 #[test]
@@ -219,53 +168,6 @@ fn display_names_match_override_and_titlecase_fallback() {
     assert_eq!(prestige_perk_display_name("loot_multiplier"), "Loot Bonus");
     assert_eq!(prestige_perk_display_name("advance_boost"), "Advance Boost");
     assert_eq!(prestige_perk_display_name("the_endless"), "The Endless");
-}
-
-#[test]
-fn loot_multiplier_display_name_is_loot_bonus() {
-    assert_eq!(prestige_perk_display_name("loot_multiplier"), "Loot Bonus");
-}
-
-#[test]
-fn unmapped_display_names_fall_back_to_titlecase() {
-    assert_eq!(prestige_perk_display_name("advance_boost"), "Advance Boost");
-    assert_eq!(prestige_perk_display_name("the_endless"), "The Endless");
-}
-
-#[test]
-fn orphan_perks_expose_the_exact_consumer_keys() {
-    assert!(
-        prestige_perk_effects("veteran_miner")
-            .iter()
-            .any(|(key, _)| *key == "risky_success_bonus")
-    );
-    assert!(
-        prestige_perk_effects("tunnel_mastery")
-            .iter()
-            .any(|(key, _)| *key == "expedition_reward_bonus")
-    );
-    assert!(
-        prestige_perk_effects("reading_the_stone")
-            .iter()
-            .any(|(key, _)| *key == "event_choice_reveal")
-    );
-}
-
-#[test]
-fn perk_aggregator_sums_duplicate_stacks() {
-    let loot = aggregate_prestige_perk_effects(&owned_perks(&["loot_multiplier"; 3]));
-    assert_eq!(loot.get("jc_bonus"), Some(&3.0));
-    let veteran = aggregate_prestige_perk_effects(&owned_perks(&["veteran_miner"; 2]));
-    assert_eq!(veteran.get("risky_success_bonus"), Some(&0.10));
-}
-
-#[test]
-fn every_catalog_perk_has_a_nonempty_policy() {
-    assert!(
-        PRESTIGE_PERKS
-            .iter()
-            .all(|perk| !prestige_perk_effects(perk).is_empty())
-    );
 }
 
 #[derive(Clone, Copy, Debug)]

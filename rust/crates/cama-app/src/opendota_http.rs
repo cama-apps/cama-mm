@@ -316,35 +316,25 @@ impl TokenBucket {
     }
 
     async fn observe_remaining(&self, remaining: u32, reset_after: Duration) {
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
-        if state.upstream_reset_at.is_some_and(|reset| reset <= now) {
-            state.upstream_remaining = None;
-            state.upstream_reset_at = None;
-        }
-        state.upstream_remaining = Some(
-            state
-                .upstream_remaining
-                .map_or(remaining, |current| current.min(remaining)),
-        );
-        let reset_at = now + reset_after;
-        state.upstream_reset_at = Some(
-            state
-                .upstream_reset_at
-                // Never shorten a live upstream window. In particular, a
-                // later 429 with a longer Retry-After must extend the shared
-                // circuit instead of reopening at an older, earlier reset.
-                .map_or(reset_at, |current| current.max(reset_at)),
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        observe_upstream_window(
+            &mut state.upstream_remaining,
+            &mut state.upstream_reset_at,
+            remaining,
+            reset_after,
+            Instant::now(),
         );
     }
 
     async fn upstream_remaining(&self) -> Option<u32> {
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
-        if state.upstream_reset_at.is_some_and(|reset| reset <= now) {
-            state.upstream_remaining = None;
-            state.upstream_reset_at = None;
-        }
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        expire_upstream_window(
+            &mut state.upstream_remaining,
+            &mut state.upstream_reset_at,
+            Instant::now(),
+        );
         state.upstream_remaining
     }
 
@@ -502,24 +492,14 @@ impl DailyQuota {
             // daily block for authenticated traffic.
             return;
         }
-        let mut state = self.state.lock().await;
-        let now = Instant::now();
-        if state.upstream_reset_at.is_some_and(|reset| reset <= now) {
-            state.upstream_remaining = None;
-            state.upstream_reset_at = None;
-        }
-        state.upstream_remaining = Some(
-            state
-                .upstream_remaining
-                .map_or(remaining, |current| current.min(remaining)),
-        );
-        let reset_at = now + reset_after;
-        state.upstream_reset_at = Some(
-            state
-                .upstream_reset_at
-                // As with the minute circuit, retain the later live reset so
-                // a subsequent daily header can only make the guard stricter.
-                .map_or(reset_at, |current| current.max(reset_at)),
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        observe_upstream_window(
+            &mut state.upstream_remaining,
+            &mut state.upstream_reset_at,
+            remaining,
+            reset_after,
+            Instant::now(),
         );
         if let Some(limit) = self.limit {
             state.used = state.used.max(limit.saturating_sub(remaining));
@@ -893,10 +873,11 @@ impl OpenDotaHttpClient {
         ];
         self.get_json_diagnostic(&format!("/players/{steam_id}/matches"), &params)
             .await
-            .and_then(|value| {
-                value.as_array().cloned().ok_or_else(|| {
-                    format!("OpenDota player history for {steam_id} was not a JSON array")
-                })
+            .and_then(|value| match value {
+                Value::Array(items) => Ok(items),
+                _ => Err(format!(
+                    "OpenDota player history for {steam_id} was not a JSON array"
+                )),
             })
     }
 
@@ -939,10 +920,11 @@ impl OpenDotaHttpClient {
         }
         self.get_json_diagnostic(&format!("/players/{steam_id}/matches"), &params)
             .await
-            .and_then(|value| {
-                value.as_array().cloned().ok_or_else(|| {
-                    format!("OpenDota player history for {steam_id} was not a JSON array")
-                })
+            .and_then(|value| match value {
+                Value::Array(items) => Ok(items),
+                _ => Err(format!(
+                    "OpenDota player history for {steam_id} was not a JSON array"
+                )),
             })
     }
 
@@ -1003,7 +985,10 @@ impl OpenDotaHttpClient {
         }
         self.get_json(&format!("/players/{steam_id}/matches"), &params)
             .await
-            .and_then(|value| value.as_array().cloned())
+            .and_then(|value| match value {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
     }
 
     async fn get_json(&self, path: &str, params: &[(String, String)]) -> Option<Value> {
@@ -1179,6 +1164,32 @@ impl OpenDotaHttpClient {
     }
 }
 
+fn expire_upstream_window(
+    remaining: &mut Option<u32>,
+    reset_at: &mut Option<Instant>,
+    now: Instant,
+) {
+    if reset_at.is_some_and(|reset| reset <= now) {
+        *remaining = None;
+        *reset_at = None;
+    }
+}
+
+fn observe_upstream_window(
+    remaining_slot: &mut Option<u32>,
+    reset_at_slot: &mut Option<Instant>,
+    remaining: u32,
+    reset_after: Duration,
+    now: Instant,
+) {
+    expire_upstream_window(remaining_slot, reset_at_slot, now);
+    *remaining_slot = Some(remaining_slot.map_or(remaining, |current| current.min(remaining)));
+    let reset_at = now + reset_after;
+    // Never shorten a live upstream window; a later 429 or daily header can
+    // only extend the shared circuit.
+    *reset_at_slot = Some(reset_at_slot.map_or(reset_at, |current| current.max(reset_at)));
+}
+
 fn dedicated_executor() -> Result<Arc<Runtime>, std::io::Error> {
     if let Some(executor) = OPENDOTA_EXECUTOR.get() {
         return Ok(executor.clone());
@@ -1196,8 +1207,8 @@ fn dedicated_executor() -> Result<Arc<Runtime>, std::io::Error> {
             .enable_all()
             .build()?,
     );
-    let _ = OPENDOTA_EXECUTOR.set(executor.clone());
-    Ok(OPENDOTA_EXECUTOR.get().cloned().unwrap_or(executor))
+    let _ = OPENDOTA_EXECUTOR.set(Arc::clone(&executor));
+    Ok(executor)
 }
 
 async fn read_bounded(mut response: Response, max_bytes: usize) -> Option<Vec<u8>> {
@@ -1579,8 +1590,7 @@ impl OpenDotaDiscoveryPort for OpenDotaHttpClient {
 
 impl DotabuffIdExtractionPort for OpenDotaHttpClient {
     fn extract_player_id_from_dotabuff(&self, url: &str) -> Option<SteamId> {
-        const STEAM_ID64_OFFSET: i64 = 76_561_197_960_265_728;
-        const STEAM_ACCOUNT_ID_UPPER_BOUND: i64 = 1_i64 << 32;
+        use crate::player_mmr_fallback::{STEAM_ACCOUNT_ID_UPPER_BOUND, STEAM_ID64_OFFSET};
 
         // Dotabuff profile links have existed in both forms: the current
         // account-ID form (`/players/<Steam32>`) and older links generated

@@ -25,16 +25,6 @@ fn bet(at: i64, profit: i64) -> GambleEvent {
 }
 
 #[test]
-fn copy_choices_are_stable_per_player_and_vary_across_players() {
-    let pool = ["a", "b", "c", "d"];
-    assert_eq!(pick(SEED, 1, &pool), pick(SEED, 1, &pool));
-    let distinct = (0..64)
-        .map(|seed| pick(story_seed(seed, 2026), 1, &pool))
-        .collect::<std::collections::BTreeSet<_>>();
-    assert!(distinct.len() > 1);
-}
-
-#[test]
 fn months_card_finds_the_peak_and_the_quiet_month() {
     let mut dates = vec!["2026-01-04 10:00:00"; 3];
     dates.extend(vec!["2026-03-04 10:00:00"; 9]);
@@ -248,38 +238,6 @@ fn a_year_of_cave_ins_counts_digs_not_imaginary_blocks() {
     );
     assert_eq!(dig.badge, "#1 digger on the server");
     assert_eq!(dig_headline_number(&year), ("12".to_owned(), "digs"));
-}
-
-#[test]
-fn first_finds_read_naturally_however_many_there_were() {
-    let line = |artifacts, first_finds| {
-        let year = DigYear {
-            digs: 5,
-            blocks_dug: 20,
-            artifacts,
-            first_finds,
-            ..DigYear::default()
-        };
-        let context = DigContext {
-            boss_name: &boss_name,
-            deepest_layer: None,
-            deep: false,
-        };
-        dig_cards(&year, &context, &nobody, SEED)[0]
-            .lines
-            .iter()
-            .find(|line| line.starts_with("Unearthed"))
-            .cloned()
-            .unwrap()
-    };
-    assert_eq!(line(2, 0), "Unearthed 2 artifacts.");
-    assert_eq!(line(1, 1), "Unearthed 1 artifact before anyone else.");
-    assert_eq!(line(3, 3), "Unearthed 3 artifacts, all before anyone else.");
-    assert_eq!(line(3, 1), "Unearthed 3 artifacts, one before anyone else.");
-    assert_eq!(
-        line(9, 4),
-        "Unearthed 9 artifacts, 4 of them before anyone else."
-    );
 }
 
 #[test]

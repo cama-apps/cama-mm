@@ -21,7 +21,6 @@ use cama_db::rating_analysis::{
     RatingAnalysisHistoricalMatch, RatingAnalysisPlayer, RatingAnalysisRepository,
 };
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError, Rating};
-use cama_domain::permissions::manages_guild;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use thiserror::Error;
 use tracing::{error, warn};
@@ -39,7 +38,7 @@ use crate::registration::{
 const GUILD_ONLY: &str = "This command can only be used in a server.";
 const ADMIN_ONLY: &str = "This command is admin-only.";
 const STARTING_BACKFILL: &str = "Starting OpenSkill backfill... This may take a while.";
-const BLUE: u32 = 0x34_98_db;
+const BLUE: u32 = crate::embed_colors::DISCORD_BLUE;
 const GREEN: u32 = 0x57_f2_87;
 
 #[derive(Debug, Error)]
@@ -233,7 +232,7 @@ impl InteractionHandler for RatingAnalysisHandler {
 
 impl RatingAnalysisHandler {
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.admin_user_ids.contains(&user_id) || manages_guild(permissions)
+        cama_domain::permissions::is_admin(&self.admin_user_ids, user_id, permissions)
     }
 }
 
@@ -512,8 +511,6 @@ fn interaction_embed(
     attachment_filename: Option<&str>,
 ) -> InteractionEmbed {
     InteractionEmbed {
-        title: embed.title.clone(),
-        description: embed.description.clone(),
         color: Some(
             if embed.title.as_deref() == Some("OpenSkill Backfill Complete") {
                 GREEN
@@ -522,16 +519,7 @@ fn interaction_embed(
             },
         ),
         image_url: attachment_filename.map(|filename| format!("attachment://{filename}")),
-        fields: embed
-            .fields
-            .iter()
-            .map(|field| crate::registration::InteractionEmbedField {
-                name: field.name.clone(),
-                value: field.value.clone(),
-                inline: field.inline,
-            })
-            .collect(),
-        ..InteractionEmbed::default()
+        ..InteractionEmbed::from(embed)
     }
 }
 

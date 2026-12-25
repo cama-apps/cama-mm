@@ -1,9 +1,6 @@
 //! Draft, betting, and Dig bonus wheel runtime providers.
 
-pub use cama_runtime_lobby::{
-    deadlock_config, deadlock_economy_hooks, deadlock_provider, deadlock_ratings, lobby_provider,
-    match_provider,
-};
+pub use cama_runtime_lobby::{deadlock_provider, lobby_provider, match_provider};
 pub use cama_runtime_shared::*;
 
 pub mod betting_provider;

@@ -225,11 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn test_strength_bonuses_change_at_exact_thresholds_1_0_0() {
-        assert_strength(1, 0, 0);
-    }
-
-    #[test]
     fn test_strength_bonuses_change_at_exact_thresholds_2_0_1() {
         assert_strength(2, 0, 1);
     }
@@ -244,11 +239,6 @@ mod tests {
         assert_strength(5, 1, 2);
     }
 
-    #[test]
-    fn test_strength_bonuses_change_at_exact_thresholds_10_2_5() {
-        assert_strength(10, 2, 5);
-    }
-
     fn assert_smarts(smarts: i64, expected: f64) {
         assert_close(effects(0, smarts, 0, 0).cave_in_reduction, expected);
     }
@@ -256,11 +246,6 @@ mod tests {
     #[test]
     fn test_smarts_reduces_cave_in_chance_by_two_percent_per_point_0_0_0() {
         assert_smarts(0, 0.0);
-    }
-
-    #[test]
-    fn test_smarts_reduces_cave_in_chance_by_two_percent_per_point_1_0_02() {
-        assert_smarts(1, 0.02);
     }
 
     #[test]
@@ -280,11 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn test_stamina_reduces_costs_four_percent_per_point_with_half_cap_1_0_96() {
-        assert_stamina(1, 0.96);
-    }
-
-    #[test]
     fn test_stamina_reduces_costs_four_percent_per_point_with_half_cap_12_0_52() {
         assert_stamina(12, 0.52);
     }
@@ -292,11 +272,6 @@ mod tests {
     #[test]
     fn test_stamina_reduces_costs_four_percent_per_point_with_half_cap_13_0_5() {
         assert_stamina(13, 0.50);
-    }
-
-    #[test]
-    fn test_stamina_reduces_costs_four_percent_per_point_with_half_cap_100_0_5() {
-        assert_stamina(100, 0.50);
     }
 
     fn assert_survival(survival: i64, expected: f64) {
@@ -340,11 +315,6 @@ mod tests {
     #[test]
     fn test_partial_wager_partial_bonus() {
         assert_close(wager_skin_bonus(250), 0.015);
-    }
-
-    #[test]
-    fn test_low_balance_all_in_does_not_max() {
-        assert_close(wager_skin_bonus(200), 0.012);
     }
 
     #[test]

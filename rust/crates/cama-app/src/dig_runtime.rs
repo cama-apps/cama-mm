@@ -92,16 +92,12 @@ pub const DEFAULT_DIG_ASSET_ROOT: &str = "/app/assets/dig";
 /// The hard wall after the pinnacle run.  Keep this application constant in
 /// the same units as the persisted tunnel depth so the runtime can reject a
 /// request before weather, pet work, or any other side effect is staged.
-pub const PRESTIGE_HARD_CAP: i64 = cama_app_boss_hard_cap();
+pub const PRESTIGE_HARD_CAP: i64 = crate::dig_bosses::PRESTIGE_HARD_CAP as i64;
 
 /// Depth at which the authored endgame luminosity ramp begins.
 pub const LUMINOSITY_DEEP_DRAIN_START_DEPTH: i64 = 350;
 /// Every this many endgame blocks adds one luminosity drain point per dig.
 pub const LUMINOSITY_DEEP_DRAIN_BLOCKS_PER_STEP: i64 = 20;
-
-const fn cama_app_boss_hard_cap() -> i64 {
-    crate::dig_bosses::PRESTIGE_HARD_CAP as i64
-}
 
 /// True when the next canonical boss row is at most one block below the
 /// tunnel head, or the tunnel has reached the pinnacle stretch.
@@ -978,17 +974,17 @@ impl DigRuntimeService {
             .map(|artifact| artifact.artifact_id.clone())
             .collect::<Vec<_>>();
         let relics = RelicSet::new(equipped_relics);
-        if route_status(tunnel.route_state.as_deref()).choice_required {
-            return Ok(DigRuntimeOutcome {
-                success: false,
-                error: Some("Choose your route before digging again.".to_owned()),
+        let tunnel_outcome =
+            |success: bool, error: Option<&str>, balance_after: i64| DigRuntimeOutcome {
+                success,
+                error: error.map(str::to_owned),
                 depth_before: tunnel.depth,
                 depth_after: tunnel.depth,
                 advance: 0,
                 jc_earned: 0,
                 vanity_tax: 0,
                 low_priority_tax: 0,
-                balance_after: current.balance,
+                balance_after,
                 tunnel_name: tunnel.tunnel_name.clone(),
                 milestone_bonus: 0,
                 streak_bonus: 0,
@@ -1013,7 +1009,7 @@ impl DigRuntimeService {
                 items_used: Vec::new(),
                 consumed_item_ids: Vec::new(),
                 action_id: None,
-                route_choice_required: true,
+                route_choice_required: false,
                 pickaxe_tier: tunnel.pickaxe_tier,
                 pet_dig_bonus: 0,
                 pet_name: None,
@@ -1022,6 +1018,15 @@ impl DigRuntimeService {
                 active_curse: None,
                 streak_charm_used: false,
                 auto_purchases: Vec::new(),
+            };
+        if route_status(tunnel.route_state.as_deref()).choice_required {
+            return Ok(DigRuntimeOutcome {
+                route_choice_required: true,
+                ..tunnel_outcome(
+                    false,
+                    Some("Choose your route before digging again."),
+                    current.balance,
+                )
             });
         }
 
@@ -1029,17 +1034,11 @@ impl DigRuntimeService {
         // prestige/boss/cooldown admission.  Its gross cap and wallet credit
         // are already durable by the time any of those later gates return;
         // a failed claim commits neither and never blocks the Dig.
-        let slow_drip_claim =
-            match self
-                .store
-                .claim_slow_drip(&current, now, &self.config.economy_event)
-            {
-                Ok(claim) => claim,
-                Err(error) => {
-                    let _ = error;
-                    None
-                }
-            };
+        let slow_drip_claim = self
+            .store
+            .claim_slow_drip(&current, now, &self.config.economy_event)
+            .ok()
+            .flatten();
         if let Some(claim) = slow_drip_claim.as_ref() {
             current.balance = current.balance.saturating_add(claim.credit_jc);
             snapshot.balance = snapshot.balance.saturating_add(claim.credit_jc);
@@ -1072,48 +1071,8 @@ impl DigRuntimeService {
             && !boss_rest_pending_from_json(&tunnel.boss_progress, boundary)
         {
             return Ok(DigRuntimeOutcome {
-                success: true,
-                error: None,
-                depth_before: tunnel.depth,
-                depth_after: tunnel.depth,
-                advance: 0,
-                jc_earned: 0,
-                vanity_tax: 0,
-                low_priority_tax: 0,
-                balance_after: current.balance,
-                tunnel_name: tunnel.tunnel_name.clone(),
-                milestone_bonus: 0,
-                streak_bonus: 0,
-                bankruptcy_penalty: 0,
-                luminosity_after: tunnel.luminosity,
-                luminosity_drained: 0,
-                corruption_description: None,
-                mutation_names: mutations_from_json(tunnel.mutations.as_deref())
-                    .into_iter()
-                    .map(|mutation| mutation.name.to_owned())
-                    .collect(),
-                tip: String::new(),
-                cave_in: false,
-                cave_in_detail: None,
-                event_id: None,
-                artifact_id: None,
                 boss_boundary: Some(boundary),
-                first_dig: false,
-                paid_dig_cost: 0,
-                cooldown_remaining: 0,
-                paid_dig_available: false,
-                items_used: Vec::new(),
-                consumed_item_ids: Vec::new(),
-                action_id: None,
-                route_choice_required: false,
-                pickaxe_tier: tunnel.pickaxe_tier,
-                pet_dig_bonus: 0,
-                pet_name: None,
-                forced_event_consumed: false,
-                weather: None,
-                active_curse: None,
-                streak_charm_used: false,
-                auto_purchases: Vec::new(),
+                ..tunnel_outcome(true, None, current.balance)
             });
         }
 

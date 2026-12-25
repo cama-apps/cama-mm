@@ -21,7 +21,6 @@ use cama_db::mana_service_repository::ManaRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::deadlock::DeadlockFormat;
 use cama_domain::economy_scaling::rate_percentage_points;
-use cama_domain::permissions::manages_guild;
 use cama_domain::rate_limiter::RateLimiter;
 
 use crate::application_config::ApplicationConfig;
@@ -301,7 +300,12 @@ impl DeadlockRegistrationProvider {
                 lobby_locks: Mutex::new(BTreeMap::new()),
                 match_locks: Mutex::new(BTreeMap::new()),
                 lobby_rendered: Mutex::new(BTreeMap::new()),
-                admin_ids: application.identities.admin_user_ids.clone(),
+                admin_ids: application
+                    .identities
+                    .admin_user_ids
+                    .iter()
+                    .copied()
+                    .collect(),
                 economy: Arc::new(SqliteEconomyEventService::new(
                     path.as_ref(),
                     application.economy_events(),
@@ -346,7 +350,7 @@ struct DeadlockHandler {
     config: DeadlockConfig,
     ratings: DeadlockRatingClient,
     discord: Arc<dyn DiscordTransport>,
-    admin_ids: Vec<i64>,
+    admin_ids: std::collections::BTreeSet<i64>,
     terms: DeadlockMarketTerms,
     vanity: Arc<VanityTaxService>,
     economy: Arc<SqliteEconomyEventService>,
@@ -731,7 +735,7 @@ impl DeadlockHandler {
             .clone()
     }
     fn is_admin(&self, c: &Context) -> bool {
-        self.admin_ids.contains(&c.user) || manages_guild(c.permissions)
+        cama_domain::permissions::is_admin(&self.admin_ids, c.user, c.permissions)
     }
     async fn execute(&self, c: &Context) -> Result<(InteractionResponse, Option<i64>), String> {
         let repo = DeadlockRepository::new(&self.path);

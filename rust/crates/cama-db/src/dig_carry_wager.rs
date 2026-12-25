@@ -242,14 +242,7 @@ fn query_snapshot(
     let Some((depth, pinnacle_phase, boss_progress)) = row else {
         return Ok(None);
     };
-    let balance = connection
-        .query_row(
-            "SELECT COALESCE(jopacoin_balance, 0) FROM players
-             WHERE discord_id = ?1 AND guild_id = ?2",
-            params![key.discord_id, guild_id],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let balance = cama_db_core::balances::player_balance(connection, key.discord_id, guild_id)?;
     let is_valid_json =
         connection.query_row("SELECT json_valid(?1)", params![boss_progress], |row| {
             row.get::<_, bool>(0)
@@ -416,13 +409,7 @@ fn mutate_progress(
     }
 }
 
-fn tunnel_exists(
-    transaction: &Transaction<'_>,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::tunnel_exists(transaction, discord_id, guild_id)
-}
+use cama_db_core::sql::tunnel_exists;
 
 #[cfg(test)]
 #[path = "dig_carry_wager/tests.rs"]

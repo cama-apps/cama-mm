@@ -30,3 +30,17 @@ pub(crate) fn buffer_gc_messages<T: Send + 'static>(
     let stream = futures_util::stream::poll_fn(move |cx| receiver.poll_recv(cx));
     (stream, task)
 }
+
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
+
+impl std::fmt::Debug for AbortOnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortOnDrop").finish_non_exhaustive()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

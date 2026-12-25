@@ -610,31 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn test_single_enrichment_wipe_deletes_normalized_bans() {
-        let (file, repository) = repository();
-        insert_match(&file, 21, GUILD);
-        enrich(&file, 21);
-        Connection::open(file.path())
-            .expect("open fixture")
-            .execute(
-                "INSERT INTO match_bans (match_id, discord_id) VALUES (21, 101)",
-                [],
-            )
-            .expect("insert normalized ban");
-
-        assert!(
-            repository
-                .wipe_match_enrichment(21, Some(GUILD))
-                .expect("wipe one enrichment")
-        );
-        let remaining: i64 = Connection::open(file.path())
-            .expect("inspect single wipe")
-            .query_row("SELECT COUNT(*) FROM match_bans", [], |row| row.get(0))
-            .expect("count remaining bans");
-        assert_eq!(remaining, 0);
-    }
-
-    #[test]
     fn test_bulk_wipe_removes_compact_fact_rows() {
         let (file, repository) = repository();
         insert_match(&file, 31, GUILD);

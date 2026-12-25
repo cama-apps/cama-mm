@@ -1013,7 +1013,7 @@ mod tests {
         );
         assert_eq!(
             rows.join(" "),
-            value.split_whitespace().collect::<Vec<_>>().join(" "),
+            cama_domain::formatting::collapse_whitespace(value),
             "{value:?} breaks inside a word"
         );
     }

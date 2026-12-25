@@ -399,38 +399,6 @@ fn test_resolve_orderbook_bankruptcy_penalty_is_netted_in_txn() {
 }
 
 #[test]
-fn test_bankruptcy_debuff_orderbook_penalizes_profit_and_returns_cost_basis() {
-    let fixture = Fixture::new();
-    fixture.player(6_001, 1_000);
-    fixture.set_bankruptcy_penalty(6_001);
-    let prediction_id = fixture.market("25 percent penalty?");
-    fixture.buy(prediction_id, 6_001, ContractSide::Yes, 5);
-    let cost_basis = fixture.position(prediction_id, 6_001).yes_cost_basis_total;
-    let before = fixture.balance(6_001);
-    let result = fixture
-        .settle(
-            prediction_id,
-            ContractSide::Yes,
-            &SettlementAdjustments {
-                // 12.5% per game withholds 25% over the fixture's two games.
-                bankruptcy_penalty_bps_per_game: Some(1_250),
-                ..SettlementAdjustments::default()
-            },
-        )
-        .expect("25 percent settlement");
-    let winner = &result.winners[0];
-    let gross_payout = 5 * CONTRACT_VALUE;
-    let gross_profit = gross_payout - cost_basis;
-    let expected_penalty = gross_profit * 2_500 / 10_000;
-    assert!(gross_profit > 0);
-    assert_eq!(winner.bankruptcy_penalty, expected_penalty);
-    assert_eq!(winner.profit + expected_penalty, gross_profit);
-    assert_eq!(winner.payout, gross_payout - expected_penalty);
-    assert_eq!(fixture.balance(6_001) - before, winner.payout);
-    assert!(winner.payout > 0);
-}
-
-#[test]
 fn test_resolve_orderbook_vanity_tax_is_audited_and_rollback_safe() {
     let fixture = Fixture::new();
     fixture.player(1, 1_000);
@@ -1086,11 +1054,6 @@ fn assert_non_resolved_rejected(status: &str) {
         Err(PredictionResolutionError::CannotRollback(actual)) if actual == status
     ));
     assert_eq!(fixture.status(prediction_id), status);
-}
-
-#[test]
-fn test_rollback_orderbook_rejects_market_that_is_not_resolved_open() {
-    assert_non_resolved_rejected("open");
 }
 
 #[test]

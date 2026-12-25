@@ -230,15 +230,7 @@ impl PlayerRepository {
         }
         let guild_id = normalize_guild_id(player.guild_id);
         let connection = self.connection()?;
-        if connection
-            .query_row(
-                "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![player.discord_id, guild_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some()
-        {
+        if cama_db_core::sql::player_exists(&connection, player.discord_id, guild_id)? {
             return Err(CoreRepositoryError::DuplicatePlayer {
                 discord_id: player.discord_id,
                 guild_id,
@@ -283,9 +275,7 @@ impl PlayerRepository {
             ],
         ) {
             Ok(_) => Ok(()),
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
-            {
+            Err(error) if cama_db_core::sql::is_constraint_violation(&error) => {
                 Err(CoreRepositoryError::DuplicatePlayer {
                     discord_id: player.discord_id,
                     guild_id,
@@ -382,14 +372,11 @@ impl PlayerRepository {
         guild_id: Option<i64>,
     ) -> Result<bool, CoreRepositoryError> {
         let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, normalize_guild_id(guild_id)],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        Ok(cama_db_core::sql::player_exists(
+            &connection,
+            discord_id,
+            normalize_guild_id(guild_id),
+        )?)
     }
 
     /// Snapshot every rating input and the guild OpenSkill revision from one
@@ -742,15 +729,7 @@ impl PlayerRepository {
         if deadlock_enrolled {
             return Err(CoreRepositoryError::InvalidInput("This shared account is enrolled in Deadlock. Ask an admin for an audited account migration before resetting it; its wallet and Deadlock history must be preserved.".to_owned()));
         }
-        let exists = transaction
-            .query_row(
-                "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !exists {
+        if !cama_db_core::sql::player_exists(&transaction, discord_id, guild_id)? {
             transaction.commit()?;
             return Ok(false);
         }
@@ -902,98 +881,6 @@ impl PlayerRepository {
             )?
         };
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn get_player_above(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        min_balance: Option<i64>,
-    ) -> Result<Option<Player>, CoreRepositoryError> {
-        self.get_balance_neighbor(discord_id, guild_id, min_balance, true)
-    }
-
-    pub fn get_player_below(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-    ) -> Result<Option<Player>, CoreRepositoryError> {
-        self.get_balance_neighbor(discord_id, guild_id, None, false)
-    }
-
-    fn get_balance_neighbor(
-        &self,
-        discord_id: i64,
-        guild_id: Option<i64>,
-        min_balance: Option<i64>,
-        above: bool,
-    ) -> Result<Option<Player>, CoreRepositoryError> {
-        let guild_id = normalize_guild_id(guild_id);
-        let connection = self.connection()?;
-        let user = connection
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0), COALESCE(wins, 0),
-                        COALESCE(glicko_rating, 0)
-                 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, f64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((balance, wins, rating)) = user else {
-            return Ok(None);
-        };
-
-        let (comparison, ordering) = if above {
-            (
-                "COALESCE(jopacoin_balance, 0) > ?3
-                 OR (COALESCE(jopacoin_balance, 0) = ?3 AND (
-                    COALESCE(wins, 0) > ?4
-                    OR (COALESCE(wins, 0) = ?4 AND (
-                       COALESCE(glicko_rating, 0) > ?5
-                       OR (COALESCE(glicko_rating, 0) = ?5 AND discord_id < ?6)
-                    ))
-                 ))",
-                "COALESCE(jopacoin_balance, 0) ASC, COALESCE(wins, 0) ASC,
-                 COALESCE(glicko_rating, 0) ASC, discord_id DESC",
-            )
-        } else {
-            (
-                "COALESCE(jopacoin_balance, 0) < ?3
-                 OR (COALESCE(jopacoin_balance, 0) = ?3 AND (
-                    COALESCE(wins, 0) < ?4
-                    OR (COALESCE(wins, 0) = ?4 AND (
-                       COALESCE(glicko_rating, 0) < ?5
-                       OR (COALESCE(glicko_rating, 0) = ?5 AND discord_id > ?6)
-                    ))
-                 ))",
-                "COALESCE(jopacoin_balance, 0) DESC, COALESCE(wins, 0) DESC,
-                 COALESCE(glicko_rating, 0) DESC, discord_id ASC",
-            )
-        };
-        let eligibility = if above {
-            " AND COALESCE(jopacoin_balance, 0) >= ?2"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "{PLAYER_SELECT} WHERE guild_id = ?1 AND discord_id > 0{eligibility} AND ({comparison})
-             ORDER BY {ordering} LIMIT 1"
-        );
-        let minimum = min_balance.unwrap_or(balance);
-        connection
-            .query_row(
-                &sql,
-                params![guild_id, minimum, balance, wins, rating, discord_id],
-                player_from_row,
-            )
-            .optional()
-            .map_err(Into::into)
     }
 
     pub fn get_lowest_balance(
@@ -1278,23 +1165,8 @@ fn encode_i64_array(values: &[i64]) -> String {
 }
 
 fn decode_i64_array(json: &str) -> Result<Vec<i64>, CoreRepositoryError> {
-    let value = json.trim();
-    let Some(body) = value
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-    else {
-        return Err(CoreRepositoryError::InvalidJson(json.to_owned()));
-    };
-    if body.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    body.split(',')
-        .map(|part| {
-            part.trim()
-                .parse::<i64>()
-                .map_err(|_| CoreRepositoryError::InvalidJson(json.to_owned()))
-        })
-        .collect()
+    serde_json::from_str::<Vec<i64>>(json)
+        .map_err(|_| CoreRepositoryError::InvalidJson(json.to_owned()))
 }
 
 fn encode_string_array(values: &[String]) -> String {
@@ -1309,231 +1181,6 @@ fn encode_string_array(values: &[String]) -> String {
 fn decode_string_array(json: &str) -> Result<Vec<String>, CoreRepositoryError> {
     serde_json::from_str::<Vec<String>>(json)
         .map_err(|_| CoreRepositoryError::InvalidJson(json.to_owned()))
-}
-
-fn parse_enrichment_json(raw: &str) -> Result<EnrichmentJsonValue, CoreRepositoryError> {
-    let mut parser = EnrichmentJsonParser { raw, cursor: 0 };
-    let value = parser
-        .parse_value()
-        .map_err(|()| CoreRepositoryError::InvalidJson(raw.to_owned()))?;
-    parser.skip_whitespace();
-    if parser.cursor != raw.len() {
-        return Err(CoreRepositoryError::InvalidJson(raw.to_owned()));
-    }
-    Ok(value)
-}
-
-struct EnrichmentJsonParser<'a> {
-    raw: &'a str,
-    cursor: usize,
-}
-
-impl EnrichmentJsonParser<'_> {
-    fn parse_value(&mut self) -> Result<EnrichmentJsonValue, ()> {
-        self.skip_whitespace();
-        match self.peek() {
-            Some(b'n') => {
-                self.consume_literal("null")?;
-                Ok(EnrichmentJsonValue::Null)
-            }
-            Some(b't') => {
-                self.consume_literal("true")?;
-                Ok(EnrichmentJsonValue::Bool(true))
-            }
-            Some(b'f') => {
-                self.consume_literal("false")?;
-                Ok(EnrichmentJsonValue::Bool(false))
-            }
-            Some(b'N') => {
-                self.consume_literal("NaN")?;
-                Ok(EnrichmentJsonValue::Float(f64::NAN))
-            }
-            Some(b'I') => {
-                self.consume_literal("Infinity")?;
-                Ok(EnrichmentJsonValue::Float(f64::INFINITY))
-            }
-            Some(b'-') if self.remaining().starts_with("-Infinity") => {
-                self.consume_literal("-Infinity")?;
-                Ok(EnrichmentJsonValue::Float(f64::NEG_INFINITY))
-            }
-            Some(b'"') => self.parse_string().map(EnrichmentJsonValue::String),
-            Some(b'[') => self.parse_array(),
-            Some(b'{') => self.parse_object(),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err(()),
-        }
-    }
-
-    fn parse_array(&mut self) -> Result<EnrichmentJsonValue, ()> {
-        self.consume_byte(b'[')?;
-        self.skip_whitespace();
-        let mut values = Vec::new();
-        if self.peek() == Some(b']') {
-            self.cursor += 1;
-            return Ok(EnrichmentJsonValue::Array(values));
-        }
-        loop {
-            values.push(self.parse_value()?);
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.cursor += 1,
-                Some(b']') => {
-                    self.cursor += 1;
-                    break;
-                }
-                _ => return Err(()),
-            }
-        }
-        Ok(EnrichmentJsonValue::Array(values))
-    }
-
-    fn parse_object(&mut self) -> Result<EnrichmentJsonValue, ()> {
-        self.consume_byte(b'{')?;
-        self.skip_whitespace();
-        let mut values = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.cursor += 1;
-            return Ok(EnrichmentJsonValue::Object(values));
-        }
-        loop {
-            self.skip_whitespace();
-            let key = self.parse_string()?;
-            self.skip_whitespace();
-            self.consume_byte(b':')?;
-            values.insert(key, self.parse_value()?);
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.cursor += 1,
-                Some(b'}') => {
-                    self.cursor += 1;
-                    break;
-                }
-                _ => return Err(()),
-            }
-        }
-        Ok(EnrichmentJsonValue::Object(values))
-    }
-
-    fn parse_number(&mut self) -> Result<EnrichmentJsonValue, ()> {
-        let start = self.cursor;
-        while matches!(
-            self.peek(),
-            Some(b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E')
-        ) {
-            self.cursor += 1;
-        }
-        let number = &self.raw[start..self.cursor];
-        if number.contains(['.', 'e', 'E']) {
-            number
-                .parse::<f64>()
-                .map(EnrichmentJsonValue::Float)
-                .map_err(|_| ())
-        } else {
-            number
-                .parse::<i64>()
-                .map(EnrichmentJsonValue::Integer)
-                .map_err(|_| ())
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, ()> {
-        self.consume_byte(b'"')?;
-        let mut value = String::new();
-        loop {
-            let byte = self.peek().ok_or(())?;
-            match byte {
-                b'"' => {
-                    self.cursor += 1;
-                    return Ok(value);
-                }
-                b'\\' => {
-                    self.cursor += 1;
-                    let escaped = self.peek().ok_or(())?;
-                    self.cursor += 1;
-                    match escaped {
-                        b'"' => value.push('"'),
-                        b'\\' => value.push('\\'),
-                        b'/' => value.push('/'),
-                        b'b' => value.push('\u{08}'),
-                        b'f' => value.push('\u{0c}'),
-                        b'n' => value.push('\n'),
-                        b'r' => value.push('\r'),
-                        b't' => value.push('\t'),
-                        b'u' => value.push(self.parse_unicode_escape()?),
-                        _ => return Err(()),
-                    }
-                }
-                0..=0x1f => return Err(()),
-                0x20..=0x7f => {
-                    value.push(char::from(byte));
-                    self.cursor += 1;
-                }
-                _ => {
-                    let character = self.remaining().chars().next().ok_or(())?;
-                    value.push(character);
-                    self.cursor += character.len_utf8();
-                }
-            }
-        }
-    }
-
-    fn parse_unicode_escape(&mut self) -> Result<char, ()> {
-        let first = self.parse_hex_quad()?;
-        let scalar = if (0xd800..=0xdbff).contains(&first) {
-            self.consume_byte(b'\\')?;
-            self.consume_byte(b'u')?;
-            let second = self.parse_hex_quad()?;
-            if !(0xdc00..=0xdfff).contains(&second) {
-                return Err(());
-            }
-            0x1_0000 + ((first - 0xd800) << 10) + (second - 0xdc00)
-        } else if (0xdc00..=0xdfff).contains(&first) {
-            return Err(());
-        } else {
-            first
-        };
-        char::from_u32(scalar).ok_or(())
-    }
-
-    fn parse_hex_quad(&mut self) -> Result<u32, ()> {
-        let end = self.cursor.checked_add(4).ok_or(())?;
-        let digits = self.raw.get(self.cursor..end).ok_or(())?;
-        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(());
-        }
-        self.cursor = end;
-        u32::from_str_radix(digits, 16).map_err(|_| ())
-    }
-
-    fn consume_literal(&mut self, literal: &str) -> Result<(), ()> {
-        if !self.remaining().starts_with(literal) {
-            return Err(());
-        }
-        self.cursor += literal.len();
-        Ok(())
-    }
-
-    fn consume_byte(&mut self, expected: u8) -> Result<(), ()> {
-        if self.peek() != Some(expected) {
-            return Err(());
-        }
-        self.cursor += 1;
-        Ok(())
-    }
-
-    fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-            self.cursor += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.raw.as_bytes().get(self.cursor).copied()
-    }
-
-    fn remaining(&self) -> &str {
-        &self.raw[self.cursor..]
-    }
 }
 
 /// Per-role win/loss tallies keyed by `(discord_id, assigned_role)`.
@@ -1919,17 +1566,6 @@ pub struct MatchWithoutFantasyData {
 
 /// Dependency-free parsed representation of Python's persisted OpenDota JSON.
 #[derive(Clone, Debug, PartialEq)]
-pub enum EnrichmentJsonValue {
-    Null,
-    Bool(bool),
-    Integer(i64),
-    Float(f64),
-    String(String),
-    Array(Vec<Self>),
-    Object(BTreeMap<String, Self>),
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct MatchParticipant {
     pub match_id: i64,
     pub discord_id: i64,
@@ -2280,31 +1916,22 @@ impl MatchRepository {
                AND won IS NOT NULL AND discord_id IN ({placeholders})
              GROUP BY discord_id, derived_role"
         ))?;
-        let mut parameters: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(discord_ids.len() + 1);
-        parameters.push(&guild_id);
-        for discord_id in discord_ids {
-            parameters.push(discord_id);
-        }
-        let rows = statement
-            .query_map(parameters.as_slice(), |row| {
+        let rows = statement.query_map(
+            rusqlite::params_from_iter(
+                std::iter::once(guild_id).chain(discord_ids.iter().copied()),
+            ),
+            |row| {
                 Ok((
                     (row.get::<_, i64>(0)?, row.get::<_, String>(1)?),
-                    (row.get::<_, i64>(2)?, row.get::<_, i64>(3)?),
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows
-            .into_iter()
-            .map(|(key, (wins, losses))| {
-                (
-                    key,
                     (
-                        u32::try_from(wins).unwrap_or(0),
-                        u32::try_from(losses).unwrap_or(0),
+                        u32::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                        u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                     ),
-                )
-            })
-            .collect())
+                ))
+            },
+        )?;
+        rows.collect::<Result<RoleRecordRows, _>>()
+            .map_err(Into::into)
     }
 
     /// Backfill farm-at-ten-minute fields and `derived_role` from archived OpenDota
@@ -3218,7 +2845,7 @@ impl MatchRepository {
         &self,
         match_id: i64,
         guild_id: Option<i64>,
-    ) -> Result<Option<EnrichmentJsonValue>, CoreRepositoryError> {
+    ) -> Result<Option<serde_json::Value>, CoreRepositoryError> {
         let connection = self.connection()?;
         let raw = connection
             .query_row(
@@ -3229,7 +2856,11 @@ impl MatchRepository {
             )
             .optional()?
             .flatten();
-        raw.map(|raw| parse_enrichment_json(&raw)).transpose()
+        raw.map(|raw| {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|_| CoreRepositoryError::InvalidJson(raw))
+        })
+        .transpose()
     }
 
     pub fn get_lobby_type_stats(
@@ -4488,18 +4119,6 @@ mod tests {
     }
 
     #[test]
-    fn test_player_not_found() {
-        let fixture = Fixture::new();
-        assert!(
-            fixture
-                .players
-                .get_by_id(99_999, Some(TEST_GUILD_ID))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn test_exists() {
         let fixture = Fixture::new();
         fixture.add_player(12_345, TEST_GUILD_ID);
@@ -4960,25 +4579,6 @@ mod tests {
     // contracts.  The repository tests above remain the canonical focused
     // cases; these keep the legacy API surface independently enumerable in the
     // cross-language parity ledger.
-    #[test]
-    fn test_add_player() {
-        test_add_and_get_player();
-    }
-
-    #[test]
-    fn test_get_player_not_found() {
-        test_player_not_found();
-    }
-
-    #[test]
-    fn test_get_players_by_ids() {
-        test_get_by_ids_preserves_order();
-    }
-
-    #[test]
-    fn test_record_match_creates_match() {
-        test_record_match();
-    }
 
     #[test]
     fn test_record_match_persists_the_shufflers_assigned_roles() {
@@ -5744,11 +5344,6 @@ mod tests {
     }
 
     #[test]
-    fn test_database_delete_player() {
-        test_delete_player();
-    }
-
-    #[test]
     fn test_get_by_ids_skips_missing_players() {
         let fixture = Fixture::new();
         for (discord_id, name) in [(7_001, "Player1"), (7_002, "Player2")] {
@@ -5820,229 +5415,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_all_players_compatibility_operation() {
-        let fixture = Fixture::new();
-        for discord_id in 10_001..10_006 {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-        }
-        let connection = fixture.connection();
-        let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM players", [], |row| row.get(0))
-            .unwrap();
-        connection
-            .execute_batch(
-                "BEGIN IMMEDIATE;
-                 DELETE FROM players;
-                 DELETE FROM match_participants;
-                 DELETE FROM rating_history;
-                 DELETE FROM match_predictions;
-                 DELETE FROM matches;
-                 COMMIT;",
-            )
-            .unwrap();
-        assert_eq!(count, 5);
-        assert!(
-            fixture
-                .players
-                .get_by_id(10_001, Some(TEST_GUILD_ID))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_get_player_above_returns_higher_balance() {
-        let fixture = Fixture::new();
-        assert!(
-            fixture
-                .players
-                .get_player_above(99_999, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .is_none()
-        );
-        for (discord_id, balance) in [(1_001, 10), (1_002, 50), (1_003, 100)] {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), balance)
-                .unwrap();
-        }
-        assert_eq!(
-            fixture
-                .players
-                .get_player_above(1_001, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(1_002)
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_player_above(1_002, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(1_003)
-        );
-        assert!(
-            fixture
-                .players
-                .get_player_above(1_003, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .is_none()
-        );
-        for discord_id in [2_001, 2_002] {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), 500)
-                .unwrap();
-        }
-        assert_eq!(
-            fixture
-                .players
-                .get_player_above(2_002, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(2_001)
-        );
-    }
-
-    #[test]
-    fn test_get_player_above_skips_players_below_minimum_balance() {
-        let fixture = Fixture::new();
-        for (discord_id, balance) in [(1_101, 2), (1_102, 10), (1_103, 100)] {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), balance)
-                .unwrap();
-        }
-        assert_eq!(
-            fixture
-                .players
-                .get_player_above(1_101, Some(TEST_GUILD_ID), Some(50))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(1_103)
-        );
-    }
-
-    #[test]
-    fn test_get_player_below_returns_lower_balance() {
-        let fixture = Fixture::new();
-        for (discord_id, balance) in [(3_001, 10), (3_002, 50), (3_003, 100)] {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), balance)
-                .unwrap();
-        }
-        assert_eq!(
-            fixture
-                .players
-                .get_player_below(3_003, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(3_002)
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_player_below(3_002, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(3_001)
-        );
-        assert!(
-            fixture
-                .players
-                .get_player_below(3_001, Some(TEST_GUILD_ID))
-                .unwrap()
-                .is_none()
-        );
-        for discord_id in [4_001, 4_002] {
-            fixture.add_player(discord_id, TEST_GUILD_ID);
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), 500)
-                .unwrap();
-        }
-        assert_eq!(
-            fixture
-                .players
-                .get_player_below(4_001, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(4_002)
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_player_below(4_002, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(3_003)
-        );
-    }
-
-    #[test]
-    fn test_balance_neighbors_match_wins_and_rating_tiebreakers() {
-        let fixture = Fixture::new();
-        for (discord_id, rating) in [(5_003, 1_600.0), (5_002, 1_400.0), (5_001, 1_400.0)] {
-            let mut player = NewPlayer::new(
-                discord_id,
-                format!("Player {discord_id}"),
-                Some(TEST_GUILD_ID),
-            );
-            player.glicko_rating = Some(rating);
-            fixture.players.add(&player).unwrap();
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), 50)
-                .unwrap();
-        }
-        fixture.add_wins(5_001, 1);
-        fixture.add_wins(5_002, 1);
-        let leaderboard = fixture
-            .players
-            .get_leaderboard(Some(TEST_GUILD_ID), 3, 0)
-            .unwrap();
-        assert_eq!(
-            leaderboard
-                .iter()
-                .filter_map(|player| player.discord_id)
-                .collect::<Vec<_>>(),
-            [5_001, 5_002, 5_003]
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_player_above(5_002, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(5_001)
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_player_below(5_002, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(5_003)
-        );
-    }
-
-    #[test]
     fn test_leaderboard_sorts_by_jopacoin_then_wins_then_rating() {
         let fixture = Fixture::new();
         for (discord_id, balance, wins, rating) in [
@@ -6078,38 +5450,6 @@ mod tests {
                 .filter_map(|player| player.discord_id)
                 .collect::<Vec<_>>(),
             [400_002, 400_001, 400_004, 400_003]
-        );
-    }
-
-    #[test]
-    fn test_balance_neighbors_use_rating_before_discord_id() {
-        let fixture = Fixture::new();
-        for (discord_id, rating) in [(5_101, 1_400.0), (5_102, 1_600.0)] {
-            let mut player = NewPlayer::new(discord_id, "Rated", Some(TEST_GUILD_ID));
-            player.glicko_rating = Some(rating);
-            fixture.players.add(&player).unwrap();
-            fixture
-                .players
-                .update_balance(discord_id, Some(TEST_GUILD_ID), 50)
-                .unwrap();
-        }
-        assert_eq!(
-            fixture
-                .players
-                .get_player_above(5_101, Some(TEST_GUILD_ID), None)
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(5_102)
-        );
-        assert_eq!(
-            fixture
-                .players
-                .get_player_below(5_102, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap()
-                .discord_id,
-            Some(5_101)
         );
     }
 
@@ -6234,39 +5574,6 @@ mod tests {
             .expect("empty-team match exists");
         assert!(summary.team1_players.is_empty());
         assert_eq!(summary.team2_players, dire);
-    }
-
-    #[test]
-    fn test_balanced_record_writes_side_and_won_flags() {
-        let fixture = Fixture::new();
-        let radiant = (44_000..44_005).collect::<Vec<_>>();
-        let dire = (44_005..44_010).collect::<Vec<_>>();
-        let match_id = fixture
-            .matches
-            .record_match(&MatchRecord::new(
-                radiant.clone(),
-                dire.clone(),
-                1,
-                Some(TEST_GUILD_ID),
-            ))
-            .expect("record balanced match");
-        let participants = fixture
-            .matches
-            .get_match_participants(match_id, Some(TEST_GUILD_ID))
-            .expect("load balanced participants");
-        assert_eq!(participants.len(), 10);
-        for participant in participants {
-            if radiant.contains(&participant.discord_id) {
-                assert_eq!(participant.team_number, Value::Integer(1));
-                assert_eq!(participant.side, Value::Text("radiant".to_owned()));
-                assert_eq!(participant.won, Value::Integer(1));
-            } else {
-                assert!(dire.contains(&participant.discord_id));
-                assert_eq!(participant.team_number, Value::Integer(2));
-                assert_eq!(participant.side, Value::Text("dire".to_owned()));
-                assert_eq!(participant.won, Value::Integer(0));
-            }
-        }
     }
 
     fn assert_match_storage_invariants(winning_team: i64) {
@@ -6448,22 +5755,6 @@ mod tests {
     }
 
     #[test]
-    fn test_returns_participants_from_last_match() {
-        let fixture = Fixture::new();
-        let team1 = [1_001, 1_002, 1_003, 1_004, 1_005];
-        let team2 = [1_006, 1_007, 1_008, 1_009, 1_010];
-        fixture.record(&team1, &team2, 1, TEST_GUILD_ID);
-
-        assert_eq!(
-            fixture
-                .matches
-                .get_last_match_participant_ids(Some(TEST_GUILD_ID))
-                .unwrap(),
-            team1.into_iter().chain(team2).collect()
-        );
-    }
-
-    #[test]
     fn test_returns_only_most_recent_match() {
         let fixture = Fixture::new();
         let old_team1 = [101, 102, 103, 104, 105];
@@ -6553,34 +5844,18 @@ mod tests {
             r#"{"radiant_gold_adv":[0,500,1200,2000],"radiant_xp_adv":[0,200,800,1500],"duration":2400}"#,
         );
 
-        let Some(EnrichmentJsonValue::Object(data)) = fixture
+        let data = fixture
             .matches
             .get_enrichment_data(match_id, Some(TEST_GUILD_ID))
             .unwrap()
-        else {
-            panic!("expected parsed enrichment object");
-        };
+            .expect("expected parsed enrichment object");
         assert_eq!(
-            data.get("radiant_gold_adv"),
-            Some(&EnrichmentJsonValue::Array(vec![
-                EnrichmentJsonValue::Integer(0),
-                EnrichmentJsonValue::Integer(500),
-                EnrichmentJsonValue::Integer(1_200),
-                EnrichmentJsonValue::Integer(2_000),
-            ]))
-        );
-        assert_eq!(
-            data.get("radiant_xp_adv"),
-            Some(&EnrichmentJsonValue::Array(vec![
-                EnrichmentJsonValue::Integer(0),
-                EnrichmentJsonValue::Integer(200),
-                EnrichmentJsonValue::Integer(800),
-                EnrichmentJsonValue::Integer(1_500),
-            ]))
-        );
-        assert_eq!(
-            data.get("duration"),
-            Some(&EnrichmentJsonValue::Integer(2_400))
+            data,
+            serde_json::json!({
+                "radiant_gold_adv": [0, 500, 1200, 2000],
+                "radiant_xp_adv": [0, 200, 800, 1500],
+                "duration": 2400,
+            })
         );
     }
 
@@ -7969,144 +7244,6 @@ mod tests {
     }
 
     #[test]
-    fn test_full_match_workflow_10_players() {
-        let fixture = Fixture::new();
-        let player_ids = (20_001..20_011).collect::<Vec<_>>();
-        for (index, discord_id) in player_ids.iter().copied().enumerate() {
-            let role = ["1", "2", "3", "4", "5"][index % 5];
-            let mut player = NewPlayer::new(
-                discord_id,
-                format!("E2E Player {discord_id}"),
-                Some(TEST_GUILD_ID),
-            );
-            player.initial_mmr = Some(1_500 + i64::try_from(index).unwrap() * 10);
-            player.glicko_rating = Some(1_500.0 + index as f64 * 5.0);
-            player.glicko_rd = Some(350.0);
-            player.glicko_volatility = Some(0.06);
-            player.preferred_roles = Some(vec![role.to_owned()]);
-            fixture.players.add(&player).unwrap();
-        }
-
-        let registered = fixture
-            .players
-            .get_by_ids(&player_ids, Some(TEST_GUILD_ID))
-            .unwrap();
-        assert_eq!(registered.len(), 10);
-        assert!(registered.iter().all(|player| {
-            player
-                .preferred_roles
-                .as_ref()
-                .is_some_and(|roles| !roles.is_empty())
-        }));
-
-        let mut shuffler = BalancedShuffler::default();
-        shuffler.use_glicko = true;
-        shuffler.off_role_flat_penalty = 50.0;
-        let PoolResult { team1, team2, .. } = shuffler
-            .shuffle_from_pool(&registered, PoolOptions::default())
-            .unwrap();
-        assert_eq!(team1.players.len(), 5);
-        assert_eq!(team2.players.len(), 5);
-        let team1_ids = ids_for_team(&team1);
-        let team2_ids = ids_for_team(&team2);
-        let team1_set = team1_ids.iter().copied().collect::<HashSet<_>>();
-        let team2_set = team2_ids.iter().copied().collect::<HashSet<_>>();
-        assert!(team1_set.is_disjoint(&team2_set));
-        assert_eq!(team1_set.len() + team2_set.len(), player_ids.len());
-        assert_eq!(team1_set.union(&team2_set).count(), 10);
-
-        let first_match = fixture
-            .matches
-            .record_match_core_atomic(&core_match(&team1_ids, &team2_ids, 1))
-            .unwrap();
-        assert!(
-            fixture
-                .matches
-                .get_match(first_match, Some(TEST_GUILD_ID))
-                .unwrap()
-                .is_some()
-        );
-        for discord_id in &team1_ids {
-            let player = fixture
-                .players
-                .get_by_id(*discord_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!((player.wins, player.losses), (1, 0));
-        }
-        for discord_id in &team2_ids {
-            let player = fixture
-                .players
-                .get_by_id(*discord_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!((player.wins, player.losses), (0, 1));
-        }
-
-        fixture
-            .matches
-            .record_match_core_atomic(&core_match(&team1_ids, &team2_ids, 2))
-            .unwrap();
-        for discord_id in player_ids {
-            let player = fixture
-                .players
-                .get_by_id(discord_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!((player.wins, player.losses), (1, 1));
-        }
-    }
-
-    #[test]
-    fn test_workflow_with_pool_selection() {
-        let fixture = Fixture::new();
-        let player_ids = (30_001..30_013).collect::<Vec<_>>();
-        for (index, discord_id) in player_ids.iter().copied().enumerate() {
-            add_rated_player(
-                &fixture,
-                discord_id,
-                format!("Pool Player {discord_id}"),
-                1_500.0 + index as f64,
-                Some(vec![["1", "2", "3", "4", "5"][index % 5].to_owned()]),
-            );
-        }
-        let players = fixture
-            .players
-            .get_by_ids(&player_ids, Some(TEST_GUILD_ID))
-            .unwrap();
-        let mut shuffler = BalancedShuffler::default();
-        shuffler.use_glicko = true;
-        shuffler.off_role_flat_penalty = 50.0;
-        let result = shuffler
-            .shuffle_from_pool(&players, PoolOptions::default())
-            .unwrap();
-        assert_eq!(result.team1.players.len(), 5);
-        assert_eq!(result.team2.players.len(), 5);
-        assert_eq!(result.excluded.len(), 2);
-
-        let selected = result
-            .team1
-            .players
-            .iter()
-            .chain(&result.team2.players)
-            .filter_map(|player| player.discord_id)
-            .collect::<HashSet<_>>();
-        let excluded = result
-            .excluded
-            .iter()
-            .filter_map(|player| player.discord_id)
-            .collect::<HashSet<_>>();
-        assert_eq!(selected.len(), 10);
-        assert_eq!(excluded.len(), 2);
-        assert!(selected.is_disjoint(&excluded));
-        assert_eq!(selected.union(&excluded).count(), 12);
-        assert_eq!(
-            selected.union(&excluded).copied().collect::<HashSet<_>>(),
-            player_ids.into_iter().collect::<HashSet<_>>()
-        );
-    }
-
-    #[test]
     fn test_workflow_with_rating_updates() {
         let fixture = Fixture::new();
         let player_ids = (50_001..50_011).collect::<Vec<_>>();
@@ -8286,97 +7423,6 @@ mod tests {
     }
 
     #[test]
-    fn test_record_to_stats_and_leaderboard_flow() {
-        let fixture = Fixture::new();
-        let player_ids = (91_001..91_011).collect::<Vec<_>>();
-        for discord_id in player_ids.iter().copied() {
-            add_rated_player(
-                &fixture,
-                discord_id,
-                format!("Stats Player {discord_id}"),
-                1_500.0,
-                None,
-            );
-        }
-        let radiant = player_ids[..5].to_vec();
-        let dire = player_ids[5..].to_vec();
-        fixture
-            .matches
-            .record_match_core_atomic(&core_match(&radiant, &dire, 1))
-            .unwrap();
-
-        let winner = fixture
-            .players
-            .get_by_id(radiant[0], Some(TEST_GUILD_ID))
-            .unwrap()
-            .unwrap();
-        let loser = fixture
-            .players
-            .get_by_id(dire[0], Some(TEST_GUILD_ID))
-            .unwrap()
-            .unwrap();
-        assert_eq!((winner.wins, winner.losses), (1, 0));
-        assert_eq!((loser.wins, loser.losses), (0, 1));
-
-        let leaderboard = fixture
-            .players
-            .get_leaderboard(Some(TEST_GUILD_ID), 10, 0)
-            .unwrap();
-        assert_eq!(leaderboard.len(), 10);
-        assert!(leaderboard[..5].iter().all(|player| player.wins == 1));
-        assert!(leaderboard[5..].iter().all(|player| player.losses == 1));
-        assert_eq!(
-            leaderboard
-                .iter()
-                .filter_map(|player| player.discord_id)
-                .collect::<HashSet<_>>(),
-            player_ids.into_iter().collect::<HashSet<_>>()
-        );
-    }
-
-    #[test]
-    fn test_multi_match_accumulation_and_nonparticipant() {
-        let fixture = Fixture::new();
-        let player_ids = (92_001..92_011).collect::<Vec<_>>();
-        for discord_id in player_ids.iter().copied() {
-            add_rated_player(
-                &fixture,
-                discord_id,
-                format!("Accumulation Player {discord_id}"),
-                1_500.0,
-                None,
-            );
-        }
-        let bench = 93_001;
-        add_rated_player(&fixture, bench, "Bench Player", 1_500.0, None);
-        let radiant = player_ids[..5].to_vec();
-        let dire = player_ids[5..].to_vec();
-        fixture
-            .matches
-            .record_match_core_atomic(&core_match(&radiant, &dire, 1))
-            .unwrap();
-        fixture
-            .matches
-            .record_match_core_atomic(&core_match(&radiant, &dire, 2))
-            .unwrap();
-
-        for discord_id in player_ids {
-            let player = fixture
-                .players
-                .get_by_id(discord_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!((player.wins, player.losses), (1, 1));
-        }
-        let bench_player = fixture
-            .players
-            .get_by_id(bench, Some(TEST_GUILD_ID))
-            .unwrap()
-            .unwrap();
-        assert_eq!((bench_player.wins, bench_player.losses), (0, 0));
-    }
-
-    #[test]
     fn test_multiple_matches_with_exclusions() {
         let fixture = Fixture::new();
         let player_ids = (100_001..100_013).collect::<Vec<_>>();
@@ -8436,86 +7482,6 @@ mod tests {
                 expected,
                 "player {discord_id}"
             );
-        }
-    }
-
-    #[test]
-    fn test_balanced_shuffle_real_world_example() {
-        let fixture = Fixture::new();
-        let player_data = [
-            ("FakeUser172699", 1_623.0, "1"),
-            ("FakeUser169817", 1_018.0, "2"),
-            ("FakeUser167858", 1_744.0, "3"),
-            ("FakeUser175544", 1_822.0, "4"),
-            ("FakeUser173967", 1_836.0, "5"),
-            ("FakeUser170233", 1_590.0, "1"),
-            ("FakeUser174788", 1_457.0, "2"),
-            ("FakeUser171621", 1_882.0, "3"),
-            ("FakeUser166664", 1_579.0, "4"),
-            ("FakeUser168472", 1_537.0, "5"),
-        ];
-        let player_ids = (90_001..90_011).collect::<Vec<_>>();
-        for (discord_id, (name, rating, role)) in player_ids.iter().copied().zip(player_data) {
-            add_rated_player(
-                &fixture,
-                discord_id,
-                name,
-                rating,
-                Some(vec![role.to_owned()]),
-            );
-        }
-        let players = fixture
-            .players
-            .get_by_ids(&player_ids, Some(TEST_GUILD_ID))
-            .unwrap();
-        assert!(players.iter().all(|player| {
-            player
-                .preferred_roles
-                .as_ref()
-                .is_some_and(|roles| roles.len() == 1)
-        }));
-
-        let mut shuffler = BalancedShuffler::default();
-        shuffler.use_glicko = true;
-        shuffler.off_role_flat_penalty = 100.0;
-        let mut result = shuffler
-            .shuffle_from_pool(&players, PoolOptions::default())
-            .unwrap();
-        let value_diff = (result.team1_value - result.team2_value).abs();
-        assert!((7_000.0..9_000.0).contains(&result.team1_value));
-        assert!((7_000.0..9_000.0).contains(&result.team2_value));
-        assert!(value_diff < 10.0, "teams differ by {value_diff}");
-        for team in [&mut result.team1, &mut result.team2] {
-            let assigned = team.ensure_role_assignments().to_vec();
-            let preferred = team
-                .players
-                .iter()
-                .map(|player| player.preferred_roles.as_ref().unwrap()[0].clone())
-                .collect::<Vec<_>>();
-            assert_eq!(assigned, preferred);
-        }
-
-        let team1_ids = ids_for_team(&result.team1);
-        let team2_ids = ids_for_team(&result.team2);
-        fixture
-            .matches
-            .record_match_core_atomic(&core_match(&team1_ids, &team2_ids, 2))
-            .unwrap();
-        for discord_id in team2_ids {
-            let player = fixture
-                .players
-                .get_by_id(discord_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!((player.wins, player.losses), (1, 0));
-        }
-        for discord_id in team1_ids {
-            let player = fixture
-                .players
-                .get_by_id(discord_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!((player.wins, player.losses), (0, 1));
         }
     }
 

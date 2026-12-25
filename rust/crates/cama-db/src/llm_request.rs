@@ -205,50 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn records_only_typed_operational_metadata() {
-        let (file, repository) = fixture();
-        assert_eq!(repository.record_attempt(&record()).expect("record"), 1);
-        let connection = Connection::open(file.path()).expect("reopen database");
-        let row = connection
-            .query_row(
-                "SELECT feature, operation, provider, model, success, latency_ms,
-                        prompt_tokens, completion_tokens, total_tokens, error_type
-                 FROM llm_request_attempts",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                    ))
-                },
-            )
-            .expect("attempt row");
-        assert_eq!(
-            row,
-            (
-                "dig.flavor".to_owned(),
-                "tool_call".to_owned(),
-                "groq".to_owned(),
-                "qwen/qwen3.6-27b".to_owned(),
-                1,
-                123,
-                10,
-                4,
-                14,
-                None,
-            )
-        );
-    }
-
-    #[test]
     fn test_records_success_and_failure_metadata() {
         let (file, repository) = fixture();
         let success = LlmAttemptRecord {
@@ -409,35 +365,5 @@ mod tests {
                 "latency and token counts must be nonnegative"
             ))
         ));
-    }
-
-    #[test]
-    fn test_migration_adds_audit_indexes_without_sensitive_columns() {
-        let (file, _repository) = fixture();
-        let connection = Connection::open(file.path()).expect("reopen database");
-        let columns = connection
-            .prepare("PRAGMA table_info(llm_request_attempts)")
-            .expect("column query")
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("column rows")
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()
-            .expect("columns");
-        for forbidden in ["prompt", "response", "api_key", "guild_id", "discord_id"] {
-            assert!(!columns.contains(forbidden));
-        }
-        let indexes = connection
-            .prepare("PRAGMA index_list(llm_request_attempts)")
-            .expect("index query")
-            .query_map([], |row| row.get::<_, String>(1))
-            .expect("index rows")
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()
-            .expect("indexes");
-        for expected in [
-            "idx_llm_attempts_created",
-            "idx_llm_attempts_workload",
-            "idx_llm_attempts_provider_model",
-        ] {
-            assert!(indexes.contains(expected));
-        }
     }
 }

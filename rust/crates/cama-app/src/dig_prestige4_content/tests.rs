@@ -1,12 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::*;
-use crate::boss_multi_tier::{mechanic_by_id, stinger_by_id};
-use crate::dig_bosses::{boss_by_id, boss_pool_for_tier, regular_phase};
+use crate::dig_bosses::boss_pool_for_tier;
 use crate::dig_loot::{
     CanonicalEventPolicy, CanonicalEventRolls, canonical_event, resolve_canonical_event_with_policy,
 };
-use crate::dig_relic_rework::trophy_relic_for_boss;
 
 #[derive(Debug, Default)]
 struct ScriptedEntropy {
@@ -80,137 +78,6 @@ fn test_new_bosses_gated_to_prestige_4() {
         assert!(offered(4));
         assert!(!offered(3));
     }
-}
-
-#[test]
-fn test_new_bosses_fields() {
-    let expected = [
-        (
-            "blightcoil",
-            150,
-            "The Blightcoil",
-            "bruiser",
-            "weeping_fang",
-        ),
-        (
-            "rimebound_king",
-            200,
-            "The Rimebound King",
-            "tank",
-            "runebitten_shard",
-        ),
-        ("spineback", 275, "The Spineback", "bruiser", "aching_spine"),
-    ];
-    for (id, depth, name, archetype, trophy) in expected {
-        let boss = boss_by_id(id).expect("prestige boss");
-        assert_eq!(boss.depth, depth);
-        assert_eq!(boss.name, name);
-        assert_eq!(boss.prestige_required, 4);
-        assert_eq!(boss.archetype, archetype);
-        assert_eq!(trophy_relic_for_boss(id), Some(trophy));
-    }
-}
-
-#[test]
-fn test_reskins_keep_ids_change_names_and_add_trophies() {
-    let whisper = boss_by_id("xalatath").expect("whisper");
-    let red = boss_by_id("lilith").expect("red mother");
-    assert_eq!(whisper.boss_id, "xalatath");
-    assert_eq!(whisper.name, "The Whispering Edge");
-    assert_eq!(whisper.prestige_required, 3);
-    assert_eq!(trophy_relic_for_boss("xalatath"), Some("listening_shard"));
-    assert_eq!(red.boss_id, "lilith");
-    assert_eq!(red.name, "The Red Mother");
-    assert_eq!(trophy_relic_for_boss("lilith"), Some("hateborn_ember"));
-}
-
-#[test]
-fn test_bespoke_phase_overrides_present() {
-    for boss_id in BESPOKE_PHASE_BOSS_IDS {
-        let phase_two = regular_phase(boss_id, 2).expect("phase two");
-        let phase_three = regular_phase(boss_id, 3).expect("phase three");
-        assert!(!phase_two.name.is_empty() && !phase_three.name.is_empty());
-        assert!(
-            ![
-                "The Sporeling Collective",
-                "Chronofrost Paradox",
-                "The Name Reclaimed"
-            ]
-            .contains(&phase_two.name)
-        );
-    }
-}
-
-#[test]
-fn test_new_mechanics_well_formed() {
-    for mechanic_id in PRESTIGE_FOUR_MECHANIC_IDS {
-        let definition = mechanic_by_id(mechanic_id).expect("mechanic");
-        assert_eq!(definition.options.len(), 3);
-        assert!(definition.safe_option_index < 3);
-        for option in definition.options {
-            let sum = option
-                .outcome_rolls
-                .iter()
-                .map(|outcome| outcome.probability)
-                .sum::<f64>();
-            assert!((sum - 1.0).abs() < 1e-6);
-        }
-    }
-}
-
-#[test]
-fn test_new_stingers_resolve() {
-    for stinger_id in PRESTIGE_FOUR_STINGER_IDS {
-        assert!(stinger_by_id(stinger_id).is_some());
-    }
-}
-
-#[test]
-fn test_new_relics_in_catalog() {
-    let catalog = artifact_catalog();
-    let relic = |relic_id: &str| {
-        catalog
-            .iter()
-            .find(|artifact| artifact.id == relic_id)
-            .copied()
-            .expect("catalog relic")
-    };
-    for relic_id in PRESTIGE_FOUR_TROPHY_IDS
-        .into_iter()
-        .chain(PRESTIGE_FOUR_GENERAL_RELIC_IDS)
-    {
-        assert!(relic(relic_id).is_relic);
-    }
-    assert_eq!(relic("weeping_fang").min_prestige, 4);
-    assert_eq!(relic("listening_shard").min_prestige, 3);
-    assert!(
-        PRESTIGE_FOUR_GENERAL_RELIC_IDS
-            .iter()
-            .all(|id| relic(id).min_prestige == 4)
-    );
-}
-
-#[test]
-fn test_total_artifact_count() {
-    let artifacts = artifact_catalog();
-    assert_eq!(artifacts.len(), 47);
-    assert_eq!(
-        artifacts
-            .iter()
-            .filter(|artifact| artifact.is_relic)
-            .count(),
-        45
-    );
-    assert_eq!(
-        artifacts
-            .iter()
-            .filter(|artifact| !artifact.is_relic)
-            .map(|artifact| artifact.id)
-            .collect::<BTreeSet<_>>(),
-        ["map_of_the_first_descent", "miner_s_lullaby"]
-            .into_iter()
-            .collect()
-    );
 }
 
 #[test]

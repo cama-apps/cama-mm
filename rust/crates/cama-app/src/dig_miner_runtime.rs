@@ -1,6 +1,5 @@
 //! Cohesive application service for `/dig miner`.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cama_db::dig_miner_runtime::{
@@ -8,7 +7,6 @@ use cama_db::dig_miner_runtime::{
     DigMinerRuntimeRepositoryError, DigMinerSnapshot, DigMinerTunnelSnapshot,
 };
 use cama_domain::dig_stats::{MinerStats, miner_stat_effects};
-use serde_json::Value;
 use thiserror::Error;
 
 use crate::boss_duel::RiskTier;
@@ -295,11 +293,7 @@ impl DigMinerRuntimeService {
     ) -> Result<DigMinerProfile, DigMinerRuntimeError> {
         let mut entropy = FastrandDigSocialEntropy::default();
         self.ensure_profile(discord_id, guild_id, now, &mut entropy)?;
-        let stored_risk = risk.map(|risk| match risk {
-            RiskTier::Cautious => "cautious",
-            RiskTier::Bold => "bold",
-            RiskTier::Reckless => "reckless",
-        });
+        let stored_risk = risk.map(RiskTier::as_str);
         let outcome = self
             .repository
             .set_default_boss_risk(discord_id, guild_id, stored_risk)?;
@@ -418,12 +412,9 @@ fn profile_from_snapshot(
 fn parse_default_boss_risk(raw: Option<&str>) -> Result<Option<RiskTier>, DigMinerRuntimeError> {
     match raw {
         None => Ok(None),
-        Some("cautious") => Ok(Some(RiskTier::Cautious)),
-        Some("bold") => Ok(Some(RiskTier::Bold)),
-        Some("reckless") => Ok(Some(RiskTier::Reckless)),
-        Some(_) => Err(DigMinerRuntimeError::InvalidState(
-            "invalid default boss risk".to_owned(),
-        )),
+        Some(value) => RiskTier::parse(value).map(Some).ok_or_else(|| {
+            DigMinerRuntimeError::InvalidState("invalid default boss risk".to_owned())
+        }),
     }
 }
 
@@ -464,38 +455,13 @@ fn effects_from_stats(stats: DigMinerStats) -> DigMinerEffects {
 }
 
 fn stat_boss_awards(tunnel: &DigMinerTunnelSnapshot) -> Vec<i64> {
-    let Some(raw) = tunnel
-        .stat_boss_awards_json
-        .as_deref()
-        .filter(|raw| !raw.trim().is_empty())
-    else {
-        return Vec::new();
-    };
-    let Ok(decoded) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
-    };
-    let values = if let Some(object) = decoded.as_object() {
-        if object
-            .get("prestige_level")
-            .and_then(Value::as_i64)
-            .unwrap_or_default()
-            != tunnel.prestige_level
-        {
-            return Vec::new();
-        }
-        object.get("awards").and_then(Value::as_array)
-    } else if tunnel.prestige_level == 0 {
-        decoded.as_array()
-    } else {
-        None
-    };
-    values
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_i64)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    crate::dig_boss_runtime::parse_stat_boss_awards(
+        tunnel.stat_boss_awards_json.as_deref(),
+        tunnel.prestige_level,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .collect()
 }
 
 fn unexpected_status(context: &str, status: DigMinerMutationStatus) -> DigMinerRuntimeError {

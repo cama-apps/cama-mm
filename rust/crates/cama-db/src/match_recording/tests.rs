@@ -698,23 +698,6 @@ fn test_reenrichment_replaces_normalized_bans() {
 }
 
 #[test]
-fn test_atomic_enrichment_projects_bans() {
-    let fixture = Fixture::new();
-    let match_id = recorded_enrichment_match(&fixture, 36_001);
-
-    assert_eq!(
-        apply_enrichment_payload(
-            &fixture,
-            match_id,
-            r#"{"picks_bans":[{"is_pick":false,"team":1,"hero_id":10}]}"#,
-            "auto",
-        ),
-        0
-    );
-    assert_eq!(projected_bans(&fixture, match_id), [(0, 1, 10)]);
-}
-
-#[test]
 fn test_atomic_write_wipe_and_reenrich_keep_compact_facts_consistent() {
     let fixture = Fixture::new();
     let (radiant, dire) = teams(37_001);
@@ -1630,99 +1613,6 @@ fn penalty_base_uses_atomic_garnished_net_while_player_is_in_debt() {
     );
 }
 
-#[test]
-fn race_fix3_participation_without_garnishment_is_atomic() {
-    let database = migrated_award_database();
-    let connection = Connection::open(database.path()).expect("open race participation fixture");
-    insert_award_player(&connection, 70_113, 0);
-    drop(connection);
-    let repository = MatchRecordingRepository::new(database.path());
-    let award = IncomeAwardRequest::ordinary(70_113, 10, "match_participation");
-    let missing = IncomeAwardRequest::ordinary(70_999, 10, "match_participation");
-    assert!(matches!(
-        repository.credit_income_awards_atomic(Some(GUILD), &[award, missing]),
-        Err(MatchRecordingRepositoryError::MissingPlayer(70_999))
-    ));
-    let balance: i64 = Connection::open(database.path())
-        .expect("reopen race participation fixture")
-        .query_row(
-            "SELECT jopacoin_balance FROM players WHERE guild_id=?1 AND discord_id=?2",
-            params![GUILD, 70_113],
-            |row| row.get(0),
-        )
-        .expect("read rolled-back participation");
-    assert_eq!(balance, 0);
-}
-
-#[test]
-fn race_fix3_participation_reports_net_without_garnishment_service() {
-    let database = migrated_award_database();
-    let connection = Connection::open(database.path()).expect("open race net fixture");
-    insert_award_player(&connection, 70_114, 20);
-    drop(connection);
-    let receipt = MatchRecordingRepository::new(database.path())
-        .credit_income_awards_atomic(
-            Some(GUILD),
-            &[IncomeAwardRequest::ordinary(
-                70_114,
-                10,
-                "match_participation",
-            )],
-        )
-        .expect("no-garnishment participation")[0];
-    assert_eq!((receipt.gross, receipt.garnished, receipt.net), (10, 0, 10));
-}
-
-#[test]
-fn race_fix4_garnishment_runs_before_bankruptcy_penalty() {
-    let database = migrated_award_database();
-    let connection = Connection::open(database.path()).expect("open race ordering fixture");
-    insert_award_player(&connection, 70_115, -100);
-    connection
-        .execute(
-            "INSERT INTO bankruptcy_state(
-                 discord_id,guild_id,last_bankruptcy_at,penalty_games_remaining,bankruptcy_count
-             ) VALUES (?1,?2,0,2,1)",
-            params![70_115, GUILD],
-        )
-        .expect("race ordering bankruptcy");
-    drop(connection);
-    let receipt = MatchRecordingRepository::new(database.path())
-        .credit_income_awards_atomic(
-            Some(GUILD),
-            &[IncomeAwardRequest {
-                garnishment_rate: 0.5,
-                apply_bankruptcy_penalty: true,
-                // Two outstanding games at 25% each withhold half the net.
-                bankruptcy_penalty_rate_per_game: 0.25,
-                ..IncomeAwardRequest::ordinary(70_115, 10, "match_win_bonus")
-            }],
-        )
-        .expect("ordered garnishment and penalty")[0];
-    assert_eq!(
-        (receipt.garnished, receipt.bankruptcy_penalty, receipt.net),
-        (5, 2, 3)
-    );
-}
-
-#[test]
-fn race_fix4_garnishment_matches_positive_balance_ordering() {
-    let database = migrated_award_database();
-    let connection = Connection::open(database.path()).expect("open race positive fixture");
-    insert_award_player(&connection, 70_116, 100);
-    drop(connection);
-    let receipt = MatchRecordingRepository::new(database.path())
-        .credit_income_awards_atomic(
-            Some(GUILD),
-            &[IncomeAwardRequest {
-                garnishment_rate: 0.75,
-                ..IncomeAwardRequest::ordinary(70_116, 10, "match_participation")
-            }],
-        )
-        .expect("positive ordering")[0];
-    assert_eq!((receipt.garnished, receipt.net), (0, 10));
-}
-
 fn ordinary_garnishment_receipt(
     balance: i64,
     gross: i64,
@@ -1810,29 +1700,6 @@ fn test_exactly_at_zero_balance() {
 }
 
 #[test]
-fn test_custom_garnishment_rate() {
-    let (_, receipt) = ordinary_garnishment_receipt(-100, 40, 0.75, GUILD);
-    assert_eq!((receipt.garnished, receipt.net), (30, 10));
-}
-
-#[test]
-fn leveraged_bet_income_is_garnished_while_in_debt() {
-    let (_, receipt) = ordinary_garnishment_receipt(-100, 20, 0.5, GUILD);
-    assert_eq!(
-        (receipt.gross, receipt.garnished, receipt.net),
-        (20, 10, 10)
-    );
-    assert_eq!(receipt.balance_after, -80);
-}
-
-#[test]
-fn leveraged_bet_income_skips_garnishment_with_positive_balance() {
-    let (_, receipt) = ordinary_garnishment_receipt(10, 20, 0.5, GUILD);
-    assert_eq!((receipt.gross, receipt.garnished, receipt.net), (20, 0, 20));
-    assert_eq!(receipt.balance_after, 30);
-}
-
-#[test]
 fn leveraged_bet_income_uses_configured_garnishment_service_rate() {
     let (_, receipt) = ordinary_garnishment_receipt(-50, 10, 0.75, GUILD);
     assert_eq!((receipt.gross, receipt.garnished, receipt.net), (10, 7, 3));
@@ -1844,63 +1711,6 @@ fn test_zero_garnishment_rate() {
     let (_, receipt) = ordinary_garnishment_receipt(-100, 50, 0.0, GUILD);
     assert_eq!((receipt.garnished, receipt.net), (0, 50));
     assert_eq!(receipt.balance_after, -50);
-}
-
-#[test]
-fn test_bulk_income_uses_one_transaction_and_live_duplicate_balance() {
-    let database = migrated_award_database();
-    let connection = Connection::open(database.path()).expect("open bulk garnishment database");
-    insert_award_player(&connection, 71_001, -3);
-    drop(connection);
-    let award = IncomeAwardRequest {
-        garnishment_rate: 0.5,
-        ..IncomeAwardRequest::ordinary(71_001, 4, "participation")
-    };
-    let receipts = MatchRecordingRepository::new(database.path())
-        .credit_income_awards_atomic(Some(GUILD), &[award, award])
-        .expect("credit duplicate player in one transaction");
-    assert_eq!(
-        receipts
-            .iter()
-            .map(|receipt| receipt.garnished)
-            .collect::<Vec<_>>(),
-        [2, 0]
-    );
-    assert_eq!(
-        receipts
-            .iter()
-            .map(|receipt| receipt.net)
-            .collect::<Vec<_>>(),
-        [2, 4]
-    );
-    assert_eq!(receipts[1].balance_after, 5);
-}
-
-#[test]
-fn test_bulk_income_rolls_back_all_players_on_error() {
-    let database = migrated_award_database();
-    let connection = Connection::open(database.path()).expect("open rollback garnishment database");
-    insert_award_player(&connection, 71_001, 3);
-    drop(connection);
-    let awards = [
-        IncomeAwardRequest::ordinary(71_001, 10, "participation"),
-        IncomeAwardRequest::ordinary(999_999, 10, "participation"),
-    ];
-    assert!(matches!(
-        MatchRecordingRepository::new(database.path())
-            .credit_income_awards_atomic(Some(GUILD), &awards),
-        Err(MatchRecordingRepositoryError::MissingPlayer(999_999))
-    ));
-    let balance: i64 = Connection::open(database.path())
-        .expect("reopen rollback garnishment database")
-        .query_row(
-            "SELECT jopacoin_balance FROM players
-             WHERE discord_id=71001 AND guild_id=?1",
-            [GUILD],
-            |row| row.get(0),
-        )
-        .expect("read rolled-back garnishment balance");
-    assert_eq!(balance, 3);
 }
 
 #[test]

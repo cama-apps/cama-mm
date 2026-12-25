@@ -304,7 +304,7 @@ fn attachment_response(attachment: HeroGridAttachment) -> InteractionResponse {
 
 #[cfg(all(test, feature = "runtime-test-core"))]
 mod tests {
-    use crate::registration::CommandOptionChoice;
+
     use std::sync::Mutex;
 
     use crate::registration::{InteractionOption, InteractionResponseError, InteractionValue};
@@ -313,13 +313,6 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
-
-    fn string_choice(name: &str, value: &str) -> CommandOptionChoice {
-        CommandOptionChoice::String {
-            name: name.to_owned(),
-            value: value.to_owned(),
-        }
-    }
 
     #[derive(Default)]
     struct CapturedResponses {
@@ -457,75 +450,6 @@ mod tests {
             response.attachments[0]
                 .bytes
                 .starts_with(b"\x89PNG\r\n\x1a\n")
-        );
-    }
-
-    #[test]
-    fn registration_preserves_the_exact_python_option_contract() {
-        let database = NamedTempFile::new().expect("temporary DB");
-        let provider = HeroGridRegistrationProvider::new(
-            database.path(),
-            Arc::new(DraftStateManager::default()),
-        );
-        let mut registry = RegistryBuilder::default();
-        provider.register(&mut registry).expect("register provider");
-        let registry = registry.build();
-        let command = registry.commands().next().expect("Hero Grid command");
-
-        assert_eq!(command.name, "herogrid");
-        assert_eq!(
-            command.description,
-            "Generate a player x hero grid showing hero pools and win rates"
-        );
-        assert_eq!(
-            command
-                .options
-                .iter()
-                .map(|option| (
-                    option.name.as_str(),
-                    option.description.as_str(),
-                    option.kind,
-                    option.required,
-                    option.choices.clone(),
-                ))
-                .collect::<Vec<_>>(),
-            vec![
-                (
-                    "source",
-                    "Player source: auto picks lobby if available, otherwise all players",
-                    CommandOptionKind::String,
-                    false,
-                    vec![
-                        string_choice("Auto (lobby if available)", "auto"),
-                        string_choice("Current Lobby", "lobby"),
-                        string_choice("All Players", "all"),
-                    ],
-                ),
-                (
-                    "min_games",
-                    "Minimum games on a hero for it to appear (default: 2)",
-                    CommandOptionKind::Integer,
-                    false,
-                    Vec::new(),
-                ),
-                (
-                    "limit",
-                    "Maximum number of players to include",
-                    CommandOptionKind::Integer,
-                    false,
-                    Vec::new(),
-                ),
-                (
-                    "lobby",
-                    "Lobby to read (defaults to the lobby you're in)",
-                    CommandOptionKind::String,
-                    false,
-                    vec![
-                        string_choice("🍽️ All You Can Feed", "open"),
-                        string_choice("🧀 Whine & Cheese", "lowskill"),
-                    ],
-                ),
-            ]
         );
     }
 

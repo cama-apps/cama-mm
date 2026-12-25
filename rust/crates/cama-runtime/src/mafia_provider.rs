@@ -42,7 +42,6 @@ use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::clock::unix_now;
 use cama_domain::formatting::{JOPACOIN_EMOTE, escape_discord_text};
 use cama_domain::game_date::{game_date_for_timestamp, get_game_date, weekday_of_game_date};
-use cama_domain::permissions::manages_guild;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -682,7 +681,11 @@ impl MafiaInteractionHandler {
     }
 
     fn is_admin(&self, context: &CommandContext) -> bool {
-        self.admin_user_ids.contains(&context.actor_id) || manages_guild(context.permissions)
+        cama_domain::permissions::is_admin(
+            &self.admin_user_ids,
+            context.actor_id,
+            context.permissions,
+        )
     }
 
     fn allow_reminder(&self, actor_id: i64) -> bool {
@@ -1109,7 +1112,7 @@ impl MafiaInteractionHandler {
             InteractionResponse::message("").ephemeral().embed(
                 InteractionEmbed::titled("Mafia Leaderboard")
                     .description(text)
-                    .color(0xF1C40F),
+                    .color(crate::embed_colors::DISCORD_GOLD),
             ),
         )
         .await
@@ -1288,16 +1291,15 @@ impl MafiaInteractionHandler {
                         && let Some(standings_message_id) = game.standings_message_id
                         && let Ok(channel_id) = self.public_channel_id(guild_id).await
                     {
-                        let _ = self
-                            .discord
-                            .unpin_message(
-                                channel_id,
-                                unsigned_id(standings_message_id, "Mafia standings message")?,
-                            )
-                            .await;
+                        let message_id =
+                            unsigned_id(standings_message_id, "Mafia standings message")?;
+                        if let Err(error) = self.discord.unpin_message(channel_id, message_id).await
+                        {
+                            warn!(%error, channel_id, message_id, "failed to unpin Mafia standings message on abort");
+                        }
                     }
-                    if let Ok(channel_id) = self.public_channel_id(guild_id).await {
-                        let _ = self
+                    if let Ok(channel_id) = self.public_channel_id(guild_id).await
+                        && let Err(error) = self
                             .discord
                             .send_message(
                                 channel_id,
@@ -1308,7 +1310,9 @@ impl MafiaInteractionHandler {
                                     ),
                                 )),
                             )
-                            .await;
+                            .await
+                    {
+                        warn!(%error, channel_id, guild_id, "failed to post Mafia abort notice");
                     }
                 }
                 let text = if result.applied {
@@ -1905,10 +1909,13 @@ impl MafiaInteractionHandler {
                 DiscordMessage::mentioning(response, mention_ids),
             )
             .await?;
-        let _ = self
+        if let Err(error) = self
             .discord
             .pin_message(channel_id, receipt.message_id)
-            .await;
+            .await
+        {
+            warn!(%error, channel_id, message_id = receipt.message_id, "failed to pin Mafia standings message");
+        }
         let standings_message_id =
             i64::try_from(receipt.message_id).map_err(|_| "standings message id overflow")?;
         let repository = self.repository.clone();
@@ -1987,7 +1994,7 @@ impl MafiaInteractionHandler {
                 current_game.day_number, current_game.game_id
             ))
             .description(description)
-            .color(0xF1C40F)
+            .color(crate::embed_colors::DISCORD_GOLD)
             .field("Phase ends", format!("<t:{}:R>", phase_end(&current_game)), false)
             .footer(
                 "Living players: debate, then `/mafia vote target:@x` (you can change it until dusk). `/mafia bounty target:@x` to stake a read.",
@@ -2004,13 +2011,17 @@ impl MafiaInteractionHandler {
         // Each dawn gets a fresh Town Square. Archive the prior discussion
         // first so only one live public discussion remains discoverable.
         if let Some(previous_thread) = current_game.discussion_thread_id {
-            let _ = self
+            let thread_id = unsigned_id(previous_thread, "Mafia discussion thread")?;
+            if let Err(error) = self
                 .mafia_discord
                 .archive_thread(
-                    unsigned_id(previous_thread, "Mafia discussion thread")?,
+                    thread_id,
                     &format!("Day {} — Town Square (archived)", current_game.day_number),
                 )
-                .await;
+                .await
+            {
+                warn!(%error, thread_id, game_id = current_game.game_id, "failed to archive previous Mafia discussion thread");
+            }
         }
         if let Ok(thread_id) = self
             .mafia_discord
@@ -2216,7 +2227,7 @@ impl MafiaInteractionHandler {
                     current_game.day_number, current_game.game_id
                 ))
                 .description(lines.join("\n"))
-                .color(0xF1C40F)
+                .color(crate::embed_colors::DISCORD_GOLD)
                 .field(
                     "Phase ends",
                     format!("<t:{}:R>", phase_end(&current_game)),
@@ -2254,24 +2265,8 @@ impl MafiaInteractionHandler {
         // Keep the two Python lifecycle cleanups best-effort on retries.
         if current_game.resolution_message_id.is_some() {
             let public_channel = self.public_channel_id(current_game.guild_id).await?;
-            if let Some(thread_id) = current_game.discussion_thread_id {
-                let _ = self
-                    .mafia_discord
-                    .archive_thread(
-                        unsigned_id(thread_id, "Mafia discussion thread")?,
-                        &format!("Day {} — Town Square (resolved)", current_game.day_number),
-                    )
-                    .await;
-            }
-            if let Some(standings_message_id) = current_game.standings_message_id {
-                let _ = self
-                    .discord
-                    .unpin_message(
-                        public_channel,
-                        unsigned_id(standings_message_id, "Mafia standings message")?,
-                    )
-                    .await;
-            }
+            self.cleanup_resolved_game_discord(&current_game, public_channel)
+                .await?;
             return Ok(());
         }
         let summary = if let Some(payload) = current_game.resolution_summary.as_deref() {
@@ -2433,23 +2428,34 @@ impl MafiaInteractionHandler {
         })
         .await?;
 
-        if let Some(thread_id) = current_game.discussion_thread_id {
-            let _ = self
+        self.cleanup_resolved_game_discord(&current_game, public_channel)
+            .await?;
+        Ok(())
+    }
+
+    async fn cleanup_resolved_game_discord(
+        &self,
+        game: &MafiaGame,
+        public_channel: u64,
+    ) -> Result<(), String> {
+        if let Some(thread_id) = game.discussion_thread_id {
+            let thread_id = unsigned_id(thread_id, "Mafia discussion thread")?;
+            if let Err(error) = self
                 .mafia_discord
                 .archive_thread(
-                    unsigned_id(thread_id, "Mafia discussion thread")?,
-                    &format!("Day {} — Town Square (resolved)", current_game.day_number),
+                    thread_id,
+                    &format!("Day {} — Town Square (resolved)", game.day_number),
                 )
-                .await;
+                .await
+            {
+                warn!(%error, thread_id, game_id = game.game_id, "failed to archive resolved Mafia discussion thread");
+            }
         }
-        if let Some(standings_message_id) = current_game.standings_message_id {
-            let _ = self
-                .discord
-                .unpin_message(
-                    public_channel,
-                    unsigned_id(standings_message_id, "Mafia standings message")?,
-                )
-                .await;
+        if let Some(standings_message_id) = game.standings_message_id {
+            let message_id = unsigned_id(standings_message_id, "Mafia standings message")?;
+            if let Err(error) = self.discord.unpin_message(public_channel, message_id).await {
+                warn!(%error, public_channel, message_id, game_id = game.game_id, "failed to unpin resolved Mafia standings message");
+            }
         }
         Ok(())
     }
@@ -2723,11 +2729,8 @@ fn mafia_options() -> Vec<CommandOptionSpec> {
         ),
     ]
 }
-fn option(name: &str, description: &str, kind: CommandOptionKind) -> CommandOptionSpec {
-    CommandOptionSpec::new(name, description, kind)
-}
 fn required(name: &str, description: &str, kind: CommandOptionKind) -> CommandOptionSpec {
-    option(name, description, kind).required(true)
+    CommandOptionSpec::required_new(name, description, kind)
 }
 
 fn phase_end(game: &MafiaGame) -> i64 {

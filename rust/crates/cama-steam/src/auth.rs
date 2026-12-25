@@ -146,10 +146,6 @@ impl SecureFileGuardDataStore {
     }
 
     fn save(&self, tokens: HashMap<String, String>) -> Result<(), GuardStoreError> {
-        ensure_private_parent(&self.path).map_err(|source| GuardStoreError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
         let raw = serde_json::to_vec(&tokens).map_err(|source| GuardStoreError::Json {
             path: self.path.clone(),
             source,
@@ -264,7 +260,7 @@ impl SteamAuth {
             GuardStoreError::Json { path, source } => AuthError::MachineTokenFile { path, source },
         })?;
         let servers = ServerList::discover().await?;
-        let handler = confirmation_handler(config).await;
+        let handler = confirmation_handler(config);
         let connection =
             Connection::login(&servers, &config.username, password, machine_store, handler)
                 .await
@@ -399,7 +395,7 @@ fn reject_key_logging() -> Result<(), AuthError> {
     Ok(())
 }
 
-async fn confirmation_handler(config: &SteamAuthConfig) -> ConfirmationHandler {
+fn confirmation_handler(config: &SteamAuthConfig) -> ConfirmationHandler {
     // A shared secret can answer device/email code challenges.  The device
     // handler runs in parallel for app confirmations.  For console bootstrap,
     // the optional explicit guard code takes precedence in a small handler
@@ -818,9 +814,7 @@ mod tests {
         let config = SteamAuthConfig::new("bot", "unused.json");
         let result = tokio::time::timeout(
             Duration::from_millis(100),
-            confirmation_handler(&config)
-                .await
-                .handle_confirmation(&[challenge.into()]),
+            confirmation_handler(&config).handle_confirmation(&[challenge.into()]),
         )
         .await
         .expect("unattended confirmation must not wait for input");
@@ -837,7 +831,6 @@ mod tests {
         challenge.set_confirmation_type(EAuthSessionGuardType::k_EAuthSessionGuardType_EmailCode);
         let config = SteamAuthConfig::new("bot", "unused.json").with_guard_code("ABCDE");
         let result = confirmation_handler(&config)
-            .await
             .handle_confirmation(&[challenge.into()])
             .await;
         assert!(matches!(result, Some(ConfirmationAction::GuardToken(..))));

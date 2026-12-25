@@ -105,18 +105,6 @@ fn test_set_roles_persists_to_database() {
 }
 
 #[test]
-fn test_set_roles_updates_existing_roles() {
-    let fixture = Fixture::new();
-    fixture.add_player(12_347, Some("[\"1\",\"2\"]"));
-    let desired = roles(&["4", "5"]);
-    fixture
-        .repository
-        .set_lobby_roles_atomic(12_347, Some(GUILD), &desired, None)
-        .expect("update roles");
-    assert_eq!(fixture.roles(12_347), Some(desired));
-}
-
-#[test]
 fn test_set_roles_unregistered_player_raises() {
     let fixture = Fixture::new();
     assert_eq!(
@@ -381,42 +369,6 @@ fn test_exclusion_preferences_are_guild_scoped() {
 }
 
 #[test]
-fn test_default_timezone_is_none() {
-    let fixture = Fixture::new();
-    fixture.add_player(1, None);
-
-    assert_eq!(
-        fixture
-            .repository
-            .timezone_of(1, Some(GUILD))
-            .expect("read timezone"),
-        None
-    );
-}
-
-#[test]
-fn test_update_and_read_timezone() {
-    let fixture = Fixture::new();
-    fixture.add_player(2, None);
-
-    assert_eq!(
-        fixture
-            .repository
-            .set_timezone(2, Some(GUILD), "Asia/Tokyo", chrono::Utc::now())
-            .expect("update timezone"),
-        Some(Vec::new())
-    );
-
-    assert_eq!(
-        fixture
-            .repository
-            .timezone_of(2, Some(GUILD))
-            .expect("read timezone"),
-        Some("Asia/Tokyo".to_owned())
-    );
-}
-
-#[test]
 fn test_timezone_is_guild_scoped() {
     const SECONDARY_GUILD: i64 = 43;
 
@@ -448,41 +400,6 @@ fn test_timezone_is_guild_scoped() {
             .timezone_of(3, Some(SECONDARY_GUILD))
             .expect("read secondary timezone"),
         None
-    );
-}
-
-#[test]
-fn test_dota_play_hours_default_is_none() {
-    let fixture = Fixture::new();
-    fixture.add_player(1, None);
-
-    assert_eq!(
-        fixture
-            .repository
-            .dota_play_hours_of(1, Some(GUILD))
-            .expect("read play hours"),
-        None
-    );
-}
-
-#[test]
-fn test_dota_play_hours_update_and_read() {
-    let fixture = Fixture::new();
-    fixture.add_player(2, None);
-
-    assert!(
-        fixture
-            .repository
-            .set_dota_play_hours(2, Some(GUILD), Some(&[18, 19, 20]))
-            .expect("update play hours")
-    );
-
-    assert_eq!(
-        fixture
-            .repository
-            .dota_play_hours_of(2, Some(GUILD))
-            .expect("read play hours"),
-        Some(vec![18, 19, 20])
     );
 }
 

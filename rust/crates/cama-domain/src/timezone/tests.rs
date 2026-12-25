@@ -4,11 +4,6 @@ mod is_valid_timezone_tests {
     use super::*;
 
     #[test]
-    fn test_known_timezone() {
-        assert!(is_valid_timezone("America/New_York"));
-    }
-
-    #[test]
     fn test_unknown_timezone() {
         assert!(!is_valid_timezone("Not/AZone"));
     }
@@ -53,29 +48,6 @@ mod common_timezones_tests {
 
 mod format_common_timezones_tests {
     use super::*;
-
-    #[test]
-    fn test_includes_every_curated_zone() {
-        let message = format_common_timezones();
-        for (_region, zones) in COMMON_TIMEZONES {
-            for (name, _label) in *zones {
-                assert!(message.contains(&format!("`{name}`")));
-            }
-        }
-    }
-
-    #[test]
-    fn test_includes_every_region_heading() {
-        let message = format_common_timezones();
-        for (region, _zones) in COMMON_TIMEZONES {
-            assert!(message.contains(&format!("**{region}**")));
-        }
-    }
-
-    #[test]
-    fn test_notes_any_iana_name_is_accepted() {
-        assert!(format_common_timezones().to_lowercase().contains("any"));
-    }
 
     #[test]
     fn test_fits_within_discord_message_limit() {

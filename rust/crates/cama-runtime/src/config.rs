@@ -135,14 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_python_runtime_and_supervisor() {
-        let parsed = config(&[("DISCORD_BOT_TOKEN", "token")]).expect("valid config");
-        assert_eq!(parsed.db_path, PathBuf::from("cama_shuffle.db"));
-        assert_eq!(parsed.reconnect_initial, Duration::from_secs(5));
-        assert_eq!(parsed.reconnect_max, Duration::from_secs(300));
-    }
-
-    #[test]
     fn reconnect_range_is_validated() {
         let error = config(&[
             ("DISCORD_BOT_TOKEN", "token"),

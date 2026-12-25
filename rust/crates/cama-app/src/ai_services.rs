@@ -813,31 +813,7 @@ impl AIService {
 
     #[must_use]
     pub fn call_with_tools(&self, request: ToolRequest) -> ToolCallResult {
-        let response = self.invoke(Invocation {
-            feature: request.feature,
-            operation: AiOperation::ToolCall,
-            messages: request.messages,
-            tools: request.tools,
-            tool_choice: request.tool_choice,
-            temperature: request.temperature,
-            max_tokens: request.max_tokens,
-            timeout_override: None,
-        });
-        let Ok(response) = response else {
-            return ToolCallResult::default();
-        };
-        if let Some(call) = response.tool_calls.first() {
-            return ToolCallResult {
-                tool_name: Some(call.name.clone()),
-                tool_args: call.arguments.clone(),
-                content: None,
-            };
-        }
-        ToolCallResult {
-            tool_name: None,
-            tool_args: BTreeMap::new(),
-            content: response.content,
-        }
+        self.call_with_tools_inner(request, None)
     }
 
     /// Execute one tool call with a caller-owned hard deadline.
@@ -852,6 +828,14 @@ impl AIService {
         request: ToolRequest,
         timeout: Duration,
     ) -> ToolCallResult {
+        self.call_with_tools_inner(request, Some(timeout))
+    }
+
+    fn call_with_tools_inner(
+        &self,
+        request: ToolRequest,
+        timeout_override: Option<Duration>,
+    ) -> ToolCallResult {
         let response = self.invoke(Invocation {
             feature: request.feature,
             operation: AiOperation::ToolCall,
@@ -860,7 +844,7 @@ impl AIService {
             tool_choice: request.tool_choice,
             temperature: request.temperature,
             max_tokens: request.max_tokens,
-            timeout_override: Some(timeout),
+            timeout_override,
         });
         let Ok(response) = response else {
             return ToolCallResult::default();
@@ -1173,29 +1157,57 @@ pub fn build_flavor_prompt(input: &FlavorPromptInput) -> (String, String, Option
             .join("\n")
     };
     let username = context_text(&input.player_context, "username").unwrap_or("Unknown");
+    let format_examples = |items: &[String]| {
+        if items.is_empty() {
+            "None".to_owned()
+        } else {
+            items
+                .iter()
+                .map(|example| format!("- {example}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    let persona_voice = |default_voice: &'static str, default_name: &'static str| {
+        let persona_examples = input
+            .persona
+            .as_ref()
+            .map_or(&input.examples, |value| &value.examples);
+        let voice = input
+            .persona
+            .as_ref()
+            .map_or(default_voice, |value| value.system_prompt.as_str());
+        let name = input
+            .persona
+            .as_ref()
+            .map_or(default_name, |value| value.name.as_str());
+        (voice, name, format_examples(persona_examples))
+    };
+    let format_leader_block = |has_bettor: bool,
+                               leader_name: Option<&str>,
+                               leader_team: Option<&str>,
+                               leader_amount: Option<i64>| {
+        if has_bettor {
+            format!(
+                "Biggest bettor so far: {} ({} on {})\nTheir bet win rate: {} | Degen score: {} /100 | Bankruptcies: {}\n",
+                leader_name.unwrap_or("Unknown"),
+                leader_amount.map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
+                leader_team.unwrap_or("unknown"),
+                context_text(&input.player_context, "bet_win_rate").unwrap_or("Unknown"),
+                context_integer(&input.player_context, "degen_score")
+                    .map_or_else(|| "Unknown".to_owned(), |value| value.to_string()),
+                context_integer(&input.player_context, "bankruptcy_count").unwrap_or(0),
+            )
+        } else {
+            String::new()
+        }
+    };
     match input.event_type.as_str() {
         "match_win" | "mvp_callout" => {
-            let persona_examples = input
-                .persona
-                .as_ref()
-                .map_or(&input.examples, |value| &value.examples);
-            let persona_examples = if persona_examples.is_empty() {
-                "None".to_owned()
-            } else {
-                persona_examples
-                    .iter()
-                    .map(|example| format!("- {example}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let voice = input.persona.as_ref().map_or(
+            let (voice, name, persona_examples) = persona_voice(
                 "You are a hype commentator for a Dota 2 inhouse league.",
-                |value| value.system_prompt.as_str(),
+                "the commentator",
             );
-            let name = input
-                .persona
-                .as_ref()
-                .map_or("the commentator", |value| value.name.as_str());
             let narrative = if context_bool(&input.event_details, "is_underdog") {
                 "UNDERDOG VICTORY — they defied the odds".to_owned()
             } else if context_bool(&input.event_details, "is_big_gainer") {
@@ -1224,27 +1236,10 @@ pub fn build_flavor_prompt(input: &FlavorPromptInput) -> (String, String, Option
             let leader_name = context_text(&input.event_details, "leader_name");
             let leader_team = context_text(&input.event_details, "leader_team");
             let leader_amount = context_integer(&input.event_details, "leader_amount");
-            let persona_examples = input
-                .persona
-                .as_ref()
-                .map_or(&input.examples, |value| &value.examples);
-            let persona_examples = if persona_examples.is_empty() {
-                "None".to_owned()
-            } else {
-                persona_examples
-                    .iter()
-                    .map(|example| format!("- {example}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let voice = input.persona.as_ref().map_or(
+            let (voice, name, persona_examples) = persona_voice(
                 "You are a hype announcer for a Dota 2 gambling Discord.",
-                |value| value.system_prompt.as_str(),
+                "the announcer",
             );
-            let name = input
-                .persona
-                .as_ref()
-                .map_or("the announcer", |value| value.name.as_str());
             let angle_line = if !has_bettor {
                 "Nobody has placed a real bet yet — the pool is empty or only has auto-liquidity. Mock the empty pool and DARE someone to be the first in.".to_owned()
             } else if angle == "roast_leader" {
@@ -1260,20 +1255,8 @@ pub fn build_flavor_prompt(input: &FlavorPromptInput) -> (String, String, Option
             } else {
                 "TAUNT everyone who hasn't bet yet. Dare them to step up before the window slams shut.".to_owned()
             };
-            let leader_block = if has_bettor {
-                format!(
-                    "Biggest bettor so far: {} ({} on {})\nTheir bet win rate: {} | Degen score: {} /100 | Bankruptcies: {}\n",
-                    leader_name.unwrap_or("Unknown"),
-                    leader_amount.map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
-                    leader_team.unwrap_or("unknown"),
-                    context_text(&input.player_context, "bet_win_rate").unwrap_or("Unknown"),
-                    context_integer(&input.player_context, "degen_score")
-                        .map_or_else(|| "Unknown".to_owned(), |value| value.to_string()),
-                    context_integer(&input.player_context, "bankruptcy_count").unwrap_or(0),
-                )
-            } else {
-                String::new()
-            };
+            let leader_block =
+                format_leader_block(has_bettor, leader_name, leader_team, leader_amount);
             (
                 format!(
                     "{voice}\n\nYou are making the FINAL CALL for betting on a Dota 2 inhouse match — the window closes in about {seconds} seconds.\n\nRULES:\n- Stay in character as {name}.\n- GOAL: get more people to place a bet RIGHT NOW.\n- {angle_line}\n- You may reference the live standings/odds below.\n- PG-13. No slurs.\n- One short, punchy line, soft-cap ~30 words.\n\nExample lines from this persona:\n{persona_examples}"
@@ -1300,27 +1283,10 @@ pub fn build_flavor_prompt(input: &FlavorPromptInput) -> (String, String, Option
             let leader_name = context_text(&input.event_details, "leader_name");
             let leader_team = context_text(&input.event_details, "leader_team");
             let leader_amount = context_integer(&input.event_details, "leader_amount");
-            let persona_examples = input
-                .persona
-                .as_ref()
-                .map_or(&input.examples, |value| &value.examples);
-            let persona_examples = if persona_examples.is_empty() {
-                "None".to_owned()
-            } else {
-                persona_examples
-                    .iter()
-                    .map(|example| format!("- {example}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            let voice = input.persona.as_ref().map_or(
+            let (voice, name, persona_examples) = persona_voice(
                 "You are a hype announcer for a Dota 2 gambling Discord.",
-                |value| value.system_prompt.as_str(),
+                "the announcer",
             );
-            let name = input
-                .persona
-                .as_ref()
-                .map_or("the announcer", |value| value.name.as_str());
             let angle_line = if angle == "roast_underdog" && !underdog.is_empty() {
                 format!(
                     "The pool is badly lopsided AGAINST {underdog} — barely anyone is backing them. ROAST {underdog} and the cowards too scared to take the long-shot payout. Keep it qualitative; don't quote exact numbers."
@@ -1342,20 +1308,8 @@ pub fn build_flavor_prompt(input: &FlavorPromptInput) -> (String, String, Option
             } else {
                 "TAUNT everyone who hasn't bet yet. Remind them the window is closing, but do not frame this as the final call.".to_owned()
             };
-            let leader_block = if has_bettor {
-                format!(
-                    "Biggest bettor so far: {} ({} on {})\nTheir bet win rate: {} | Degen score: {} /100 | Bankruptcies: {}\n",
-                    leader_name.unwrap_or("Unknown"),
-                    leader_amount.map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
-                    leader_team.unwrap_or("unknown"),
-                    context_text(&input.player_context, "bet_win_rate").unwrap_or("Unknown"),
-                    context_integer(&input.player_context, "degen_score")
-                        .map_or_else(|| "Unknown".to_owned(), |value| value.to_string()),
-                    context_integer(&input.player_context, "bankruptcy_count").unwrap_or(0),
-                )
-            } else {
-                String::new()
-            };
+            let leader_block =
+                format_leader_block(has_bettor, leader_name, leader_team, leader_amount);
             (
                 format!(
                     "{voice}\n\nYou are rallying bettors — about {minutes} minute(s) left. There is still time; do not scream a final warning.\n\nRULES:\n- Stay in character as {name}.\n- GOAL: get more people to place a bet before the window closes.\n- {angle_line}\n- PG-13. No slurs.\n- One short line, soft-cap ~30 words.\n\nExample lines from this persona:\n{persona_examples}"
@@ -2968,46 +2922,23 @@ fn render_value(value: Option<&Value>) -> String {
     }
 }
 
-#[must_use]
-pub fn contains_link_or_markup(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("://")
-        || ["data:", "javascript:", "mailto:", "sms:", "tel:"]
-            .iter()
-            .any(|scheme| lower.contains(scheme))
-        || (lower.contains('[') && lower.contains("]("))
-        || ["<@", "<#", "</", "<t:", "<:", "<a:"]
-            .iter()
-            .any(|prefix| lower.contains(prefix))
-    {
-        return true;
-    }
-    lower.split_whitespace().any(|token| {
-        let token = token.trim_matches(|character: char| {
-            !character.is_ascii_alphanumeric() && !matches!(character, '.' | ':' | '/' | '-')
-        });
-        let host = token.split(['/', ':']).next().unwrap_or(token);
-        let mut labels = host.split('.');
-        let first = labels.next();
-        let rest = labels.collect::<Vec<_>>();
-        let domain = first.is_some()
-            && !rest.is_empty()
-            && rest.last().is_some_and(|suffix| {
-                suffix.len() >= 2
-                    && suffix
-                        .chars()
-                        .all(|character| character.is_ascii_alphabetic())
-            });
-        let ipv4 = host.split('.').count() == 4
-            && host.split('.').all(|octet| octet.parse::<u8>().is_ok());
-        domain || ipv4
-    })
-}
+pub use cama_domain::discord_content::contains_link_or_markup;
 
 #[must_use]
 pub fn sanitize_output(value: Option<&str>, max_chars: usize) -> Option<String> {
-    let value = value?;
-    let cleaned = value
+    cama_domain::discord_content::sanitize_ai_output(value?, max_chars)
+}
+
+/// Clean model output while allowing listed display names whose only offense is
+/// a dot (e.g. `"Mr.Bean"`). Names that carry real link/markup syntax are not
+/// exempted.
+pub(crate) fn sanitize_line_with_allowed_names(
+    raw: &str,
+    allowed_names: &[String],
+    max_chars: usize,
+    trim_chars: &[char],
+) -> Option<String> {
+    let spaced: String = raw
         .chars()
         .map(|character| {
             if character.is_control() {
@@ -3016,17 +2947,29 @@ pub fn sanitize_output(value: Option<&str>, max_chars: usize) -> Option<String> 
                 character
             }
         })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    let line: String = cama_domain::formatting::collapse_whitespace(&spaced)
+        .trim_matches(trim_chars)
+        .trim()
         .chars()
         .take(max_chars)
-        .collect::<String>();
-    if cleaned.is_empty() || contains_link_or_markup(&cleaned) {
+        .collect();
+    if line.is_empty() {
         return None;
     }
-    Some(cleaned.replace('@', "＠"))
+    let mut names: Vec<String> = allowed_names
+        .iter()
+        .map(|name| crate::duel_flavor::sanitize_detail(name))
+        .filter(|name| !name.is_empty() && !contains_link_or_markup(&name.replace('.', " ")))
+        .collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let masked = names.iter().fold(line.clone(), |text, name| {
+        text.replace(name.as_str(), "name")
+    });
+    if contains_link_or_markup(&masked) {
+        return None;
+    }
+    Some(line.replace('@', "\u{ff20}"))
 }
 
 #[cfg(test)]

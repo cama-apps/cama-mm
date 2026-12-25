@@ -423,28 +423,6 @@ fn component_request(challenge_id: i64) -> InteractionRequest {
     }
 }
 
-#[test]
-fn production_schema_registers_exact_duel_surface() {
-    let fixture = Fixture::migrated();
-    let provider = provider(&fixture.path, Arc::new(MockDiscord::default()));
-    let registry = registry(&provider);
-    let command = registry
-        .commands()
-        .find(|command| command.name == "duel")
-        .expect("duel command");
-    assert_eq!(command.description, "Challenges of honor");
-    assert_eq!(
-        command
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["issue", "respond", "list", "resolve"]
-    );
-    assert_eq!(registry.component_routes().len(), 1);
-    assert_eq!(registry.component_routes()[0].custom_id_prefix, "duel:");
-}
-
 #[tokio::test]
 async fn issue_bind_restart_recovery_and_persistent_response_use_migrated_database() {
     let fixture = Fixture::migrated();

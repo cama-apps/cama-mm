@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
         .transpose()?
         .unwrap_or(0);
     let mut settings = LobbyConfig {
-        game_name: "Cama PR669 Ubuntu temporary test".into(),
+        game_name: "Cama Steam lobby smoke test".into(),
         league_id,
         server_region: 31,
         game_mode: 2,

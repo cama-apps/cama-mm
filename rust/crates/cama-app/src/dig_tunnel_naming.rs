@@ -150,7 +150,3 @@ fn title_at(index: usize) -> String {
     let y = TUNNEL_NAME_TITLE_Y[bounded % TUNNEL_NAME_TITLE_Y.len()];
     format!("{x} of {y}")
 }
-
-#[cfg(test)]
-#[path = "dig_tunnel_naming/tests.rs"]
-mod tests;

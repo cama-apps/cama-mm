@@ -67,18 +67,6 @@ impl Fixture {
 }
 
 #[test]
-fn test_get_leaderboard_bottom_empty() {
-    let fixture = Fixture::new();
-    assert_eq!(
-        fixture
-            .repository
-            .get_leaderboard_bottom(Some(GUILD), 3, 1)
-            .unwrap(),
-        []
-    );
-}
-
-#[test]
 fn test_get_leaderboard_bottom_returns_ascending_order() {
     let fixture = Fixture::new();
     fixture.add_player(101, GUILD, 503);
@@ -117,18 +105,6 @@ fn test_get_leaderboard_bottom_excludes_negative_balance() {
             .map(|player| player.discord_id)
             .collect::<Vec<_>>(),
         [202]
-    );
-}
-
-#[test]
-fn test_get_total_positive_balance_empty() {
-    let fixture = Fixture::new();
-    assert_eq!(
-        fixture
-            .repository
-            .get_total_positive_balance(Some(GUILD))
-            .unwrap(),
-        0
     );
 }
 

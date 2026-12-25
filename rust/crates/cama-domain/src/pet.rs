@@ -877,56 +877,6 @@ impl Pet {
         }
     }
 
-    pub fn from_row(row: &PetRow) -> Result<Self, PetRowError> {
-        let mut pet = Self::new(PetBase {
-            pet_id: required_integer(row, "pet_id")?,
-            discord_id: required_integer(row, "discord_id")?,
-            guild_id: required_integer(row, "guild_id")?,
-            name: required_text(row, "name")?,
-            species: required_text(row, "species")?,
-            adopted_at: required_integer(row, "adopted_at")?,
-            hatched_at: required_integer(row, "hatched_at")?,
-            adopt_fee: required_integer(row, "adopt_fee")?,
-            last_fed_at: required_integer(row, "last_fed_at")?,
-            hunger_at_last_fed: required_integer(row, "hunger_at_last_fed")?,
-            times_fed: required_integer(row, "times_fed")?,
-            feeds_today: required_integer(row, "feeds_today")?,
-            feed_date: required_nullable_text(row, "feed_date")?,
-            week_consumed_jc: required_integer(row, "week_consumed_jc")?,
-            week_key: required_nullable_text(row, "week_key")?,
-            prev_week_consumed_jc: required_integer(row, "prev_week_consumed_jc")?,
-            prev_week_key: required_nullable_text(row, "prev_week_key")?,
-            pampered_until: required_nullable_integer(row, "pampered_until")?,
-            accessory: required_nullable_text(row, "accessory")?,
-            dig_work_units: required_integer(row, "dig_work_units")?,
-            dig_work_at: required_integer(row, "dig_work_at")?,
-            aegis_used: required_integer(row, "aegis_used")?,
-            hatch_announced_at: required_nullable_integer(row, "hatch_announced_at")?,
-            died_at: required_nullable_integer(row, "died_at")?,
-            death_cause: required_nullable_text(row, "death_cause")?,
-            death_announced_at: required_nullable_integer(row, "death_announced_at")?,
-        });
-
-        pet.egg_tier = default_text(row, "egg_tier", "standard")?;
-        pet.training_xp = default_integer(row, "training_xp", 0)?;
-        pet.training_str = default_integer(row, "training_str", 0)?;
-        pet.training_int = default_integer(row, "training_int", 0)?;
-        pet.training_dex = default_integer(row, "training_dex", 0)?;
-        pet.solo_training_sessions = default_integer(row, "solo_training_sessions", 3)?;
-        pet.solo_training_recharged_at =
-            nullable_integer_or_missing(row, "solo_training_recharged_at")?;
-        pet.evolution_started_at = nullable_integer_or_missing(row, "evolution_started_at")?;
-        pet.evolution_due_at = nullable_integer_or_missing(row, "evolution_due_at")?;
-        pet.evolved_at = nullable_integer_or_missing(row, "evolved_at")?;
-        pet.evolution_calling = nullable_text_or_missing(row, "evolution_calling")?;
-        pet.evolution_primary = nullable_text_or_missing(row, "evolution_primary")?;
-        pet.evolution_secondary = nullable_text_or_missing(row, "evolution_secondary")?;
-        pet.evolution_announced_at = nullable_integer_or_missing(row, "evolution_announced_at")?;
-        pet.is_active = default_integer(row, "is_active", 1)? != 0;
-        pet.stabled_at = nullable_integer_or_missing(row, "stabled_at")?;
-        Ok(pet)
-    }
-
     #[must_use]
     pub fn current_hunger(&self, now: i64, decay_per_day: i64) -> i64 {
         if self.died_at.is_some() {
@@ -1093,164 +1043,6 @@ fn ceil_div(numerator: i128, denominator: i128) -> i128 {
 
 fn narrow(value: i128) -> Result<i64, PetError> {
     i64::try_from(value).map_err(|_| PetError::ArithmeticOutOfRange)
-}
-
-/// SQLite scalar values accepted by [`Pet::from_row`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SqliteValue {
-    Integer(i64),
-    Text(String),
-    Null,
-}
-
-impl From<i64> for SqliteValue {
-    fn from(value: i64) -> Self {
-        Self::Integer(value)
-    }
-}
-
-impl From<&str> for SqliteValue {
-    fn from(value: &str) -> Self {
-        Self::Text(value.to_owned())
-    }
-}
-
-impl From<String> for SqliteValue {
-    fn from(value: String) -> Self {
-        Self::Text(value)
-    }
-}
-
-impl From<Option<i64>> for SqliteValue {
-    fn from(value: Option<i64>) -> Self {
-        value.map_or(Self::Null, Self::Integer)
-    }
-}
-
-pub type PetRow = BTreeMap<String, SqliteValue>;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PetRowError {
-    MissingColumn(&'static str),
-    WrongType {
-        column: &'static str,
-        expected: &'static str,
-    },
-}
-
-impl Display for PetRowError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingColumn(column) => write!(formatter, "missing pet column: {column}"),
-            Self::WrongType { column, expected } => {
-                write!(formatter, "pet column {column} must be {expected}")
-            }
-        }
-    }
-}
-
-impl Error for PetRowError {}
-
-fn value<'row>(row: &'row PetRow, column: &'static str) -> Result<&'row SqliteValue, PetRowError> {
-    row.get(column).ok_or(PetRowError::MissingColumn(column))
-}
-
-fn required_integer(row: &PetRow, column: &'static str) -> Result<i64, PetRowError> {
-    match value(row, column)? {
-        SqliteValue::Integer(value) => Ok(*value),
-        _ => Err(PetRowError::WrongType {
-            column,
-            expected: "INTEGER",
-        }),
-    }
-}
-
-fn required_text(row: &PetRow, column: &'static str) -> Result<String, PetRowError> {
-    match value(row, column)? {
-        SqliteValue::Text(value) => Ok(value.clone()),
-        _ => Err(PetRowError::WrongType {
-            column,
-            expected: "TEXT",
-        }),
-    }
-}
-
-fn required_nullable_integer(
-    row: &PetRow,
-    column: &'static str,
-) -> Result<Option<i64>, PetRowError> {
-    match value(row, column)? {
-        SqliteValue::Integer(value) => Ok(Some(*value)),
-        SqliteValue::Null => Ok(None),
-        SqliteValue::Text(_) => Err(PetRowError::WrongType {
-            column,
-            expected: "INTEGER or NULL",
-        }),
-    }
-}
-
-fn required_nullable_text(
-    row: &PetRow,
-    column: &'static str,
-) -> Result<Option<String>, PetRowError> {
-    match value(row, column)? {
-        SqliteValue::Text(value) => Ok(Some(value.clone())),
-        SqliteValue::Null => Ok(None),
-        SqliteValue::Integer(_) => Err(PetRowError::WrongType {
-            column,
-            expected: "TEXT or NULL",
-        }),
-    }
-}
-
-fn default_integer(row: &PetRow, column: &'static str, default: i64) -> Result<i64, PetRowError> {
-    match row.get(column) {
-        None => Ok(default),
-        Some(SqliteValue::Integer(value)) => Ok(*value),
-        Some(_) => Err(PetRowError::WrongType {
-            column,
-            expected: "INTEGER",
-        }),
-    }
-}
-
-fn default_text(row: &PetRow, column: &'static str, default: &str) -> Result<String, PetRowError> {
-    match row.get(column) {
-        None => Ok(default.to_owned()),
-        Some(SqliteValue::Text(value)) => Ok(value.clone()),
-        Some(_) => Err(PetRowError::WrongType {
-            column,
-            expected: "TEXT",
-        }),
-    }
-}
-
-fn nullable_integer_or_missing(
-    row: &PetRow,
-    column: &'static str,
-) -> Result<Option<i64>, PetRowError> {
-    match row.get(column) {
-        None | Some(SqliteValue::Null) => Ok(None),
-        Some(SqliteValue::Integer(value)) => Ok(Some(*value)),
-        Some(SqliteValue::Text(_)) => Err(PetRowError::WrongType {
-            column,
-            expected: "INTEGER or NULL",
-        }),
-    }
-}
-
-fn nullable_text_or_missing(
-    row: &PetRow,
-    column: &'static str,
-) -> Result<Option<String>, PetRowError> {
-    match row.get(column) {
-        None | Some(SqliteValue::Null) => Ok(None),
-        Some(SqliteValue::Text(value)) => Ok(Some(value.clone())),
-        Some(SqliteValue::Integer(_)) => Err(PetRowError::WrongType {
-            column,
-            expected: "TEXT or NULL",
-        }),
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1453,17 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn test_training_fields_default_to_an_untrained_pet() {
-        let pet = make_pet();
-        assert_eq!(pet.training_xp, 0);
-        assert_eq!(pet.training_str, 0);
-        assert_eq!(pet.training_int, 0);
-        assert_eq!(pet.training_dex, 0);
-        assert_eq!(pet.solo_training_sessions, 3);
-        assert_eq!(pet.solo_training_recharged_at, None);
-    }
-
-    #[test]
     fn test_full_pet_loses_20_points_per_day() {
         let pet = make_pet();
         let hatch = pet.hatched_at;
@@ -1503,22 +1284,6 @@ mod tests {
     }
 
     #[test]
-    fn test_starvation_moment_independent_of_discovery_time() {
-        let pet = make_pet();
-        let death = pet.starvation_time(RATE).unwrap();
-        assert!(pet.is_starved(death + 3_600, RATE).unwrap());
-        assert!(pet.is_starved(death + 21 * DAY, RATE).unwrap());
-        assert_eq!(pet.starvation_time(RATE).unwrap(), death);
-    }
-
-    #[test]
-    fn test_egg_cannot_starve_invariant() {
-        let pet = make_pet();
-        assert!(pet.starvation_time(RATE).unwrap() > pet.hatched_at);
-        assert!(!pet.is_starved(pet.hatched_at, RATE).unwrap());
-    }
-
-    #[test]
     fn test_dead_pet_reports_zero_hunger_and_never_starves_again() {
         let mut pet = make_pet();
         pet.died_at = Some(T0 + 10 * DAY);
@@ -1555,13 +1320,6 @@ mod tests {
         let pet = make_pet();
         let now = pet.last_fed_at + DAY;
         assert_eq!(pet.restored_hunger(now, RATE, 100), 100);
-    }
-
-    #[test]
-    fn test_shellback_has_aegis_and_rama_spits() {
-        assert!(get_species("aegis_cama").has_aegis);
-        assert_eq!(get_species("rama").spit_one_in, 20);
-        assert!(!get_species("common_cama").has_aegis);
     }
 
     #[test]
@@ -1631,15 +1389,6 @@ mod tests {
     }
 
     #[test]
-    fn test_art_mood_collapses_to_three_keys() {
-        let pet = make_pet();
-        let feed = pet.last_fed_at;
-        assert_eq!(pet.mood(feed, RATE).art_key(), "happy");
-        assert_eq!(pet.mood(feed + 2 * DAY, RATE).art_key(), "neutral");
-        assert_eq!(pet.mood(feed + 4 * DAY, RATE).art_key(), "hungry");
-    }
-
-    #[test]
     fn test_accrues_across_historical_mood_bands() {
         let pet = make_pet();
         let units = pet
@@ -1688,160 +1437,12 @@ mod tests {
     }
 
     #[test]
-    fn test_new_species_have_distinct_care_quirks() {
-        assert_eq!(
-            (
-                get_species("embergear_cama").display_name,
-                get_species("embergear_cama").tier,
-                get_species("embergear_cama").match_feed_bonus,
-                get_species("embergear_cama").salt_lick_pct,
-                get_species("embergear_cama").restore_pct,
-            ),
-            ("Embergear Cama", SpeciesTier::Common, 2, 100, 100)
-        );
-        assert_eq!(
-            (
-                get_species("riverglow_cama").display_name,
-                get_species("riverglow_cama").tier,
-                get_species("riverglow_cama").match_feed_bonus,
-                get_species("riverglow_cama").salt_lick_pct,
-                get_species("riverglow_cama").restore_pct,
-            ),
-            ("Riverglow Cama", SpeciesTier::Uncommon, 0, 125, 100)
-        );
-        assert_eq!(
-            (
-                get_species("prismwool_cama").display_name,
-                get_species("prismwool_cama").tier,
-                get_species("prismwool_cama").match_feed_bonus,
-                get_species("prismwool_cama").salt_lick_pct,
-                get_species("prismwool_cama").restore_pct,
-            ),
-            ("Prismwool Cama", SpeciesTier::Rare, 0, 100, 105)
-        );
-    }
-
-    #[test]
-    fn test_species_weights_define_reduced_legendary_odds() {
-        let tier_weight = |tier| {
-            SPECIES
-                .iter()
-                .filter(|species| species.tier == tier)
-                .map(|species| species.weight)
-                .sum::<i64>()
-        };
-        assert_eq!(tier_weight(SpeciesTier::Common), 6_050);
-        assert_eq!(tier_weight(SpeciesTier::Uncommon), 3_000);
-        assert_eq!(tier_weight(SpeciesTier::Rare), 900);
-        assert_eq!(tier_weight(SpeciesTier::Legendary), 50);
-    }
-
-    #[test]
-    fn test_legendary_species_are_rare_and_varied_across_hatch_paths() {
-        let legendary: BTreeMap<_, _> = SPECIES
-            .iter()
-            .filter(|species| species.tier == SpeciesTier::Legendary)
-            .map(|species| (species.species_id, species.weight))
-            .collect();
-        assert_eq!(
-            legendary,
-            BTreeMap::from([("rama", 10), ("moondrift_cama", 20), ("sunspun_cama", 20)])
-        );
-        assert_eq!(
-            GILDED_TIER_WEIGHTS,
-            TierWeights {
-                common: 0,
-                uncommon: 67,
-                rare: 31,
-                legendary: 2,
-            }
-        );
-        assert_eq!(
-            PITY_TIER_WEIGHTS,
-            TierWeights {
-                common: 0,
-                uncommon: 81,
-                rare: 18,
-                legendary: 1,
-            }
-        );
-        assert_eq!(
-            SACRIFICE_TIER_WEIGHTS.map(|(key, weights)| (key, weights.legendary)),
-            [
-                ((SpeciesTier::Common, false), 1),
-                ((SpeciesTier::Common, true), 2),
-                ((SpeciesTier::Uncommon, false), 3),
-                ((SpeciesTier::Uncommon, true), 4),
-                ((SpeciesTier::Rare, false), 5),
-                ((SpeciesTier::Rare, true), 8),
-                ((SpeciesTier::Legendary, false), 10),
-                ((SpeciesTier::Legendary, true), 13),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_new_legendary_species_have_distinct_care_quirks() {
-        assert_eq!(
-            (
-                get_species("moondrift_cama").display_name,
-                get_species("moondrift_cama").tier,
-                get_species("moondrift_cama").decay_pct,
-                get_species("moondrift_cama").restore_pct,
-            ),
-            ("Moondrift Cama", SpeciesTier::Legendary, 80, 100)
-        );
-        assert_eq!(
-            (
-                get_species("sunspun_cama").display_name,
-                get_species("sunspun_cama").tier,
-                get_species("sunspun_cama").decay_pct,
-                get_species("sunspun_cama").restore_pct,
-            ),
-            ("Sunspun Cama", SpeciesTier::Legendary, 100, 120)
-        );
-    }
-
-    #[test]
     fn test_feeds_used_on_resets_across_game_days() {
         let mut pet = make_pet();
         pet.feeds_today = 4;
         pet.feed_date = Some("2026-07-25".to_owned());
         assert_eq!(pet.feeds_used_on("2026-07-25"), 4);
         assert_eq!(pet.feeds_used_on("2026-07-26"), 0);
-    }
-
-    #[test]
-    fn test_from_row_round_trip() {
-        let row = PetRow::from([
-            ("pet_id".to_owned(), 1_i64.into()),
-            ("discord_id".to_owned(), 111_i64.into()),
-            ("guild_id".to_owned(), 999_i64.into()),
-            ("name".to_owned(), "Testcama".into()),
-            ("species".to_owned(), "common_cama".into()),
-            ("adopted_at".to_owned(), T0.into()),
-            ("hatched_at".to_owned(), (T0 + EGG_HATCH_SECONDS).into()),
-            ("adopt_fee".to_owned(), 20_i64.into()),
-            ("last_fed_at".to_owned(), (T0 + EGG_HATCH_SECONDS).into()),
-            ("hunger_at_last_fed".to_owned(), 100_i64.into()),
-            ("times_fed".to_owned(), 0_i64.into()),
-            ("feeds_today".to_owned(), 0_i64.into()),
-            ("feed_date".to_owned(), SqliteValue::Null),
-            ("week_consumed_jc".to_owned(), 0_i64.into()),
-            ("week_key".to_owned(), SqliteValue::Null),
-            ("prev_week_consumed_jc".to_owned(), 0_i64.into()),
-            ("prev_week_key".to_owned(), SqliteValue::Null),
-            ("pampered_until".to_owned(), SqliteValue::Null),
-            ("accessory".to_owned(), SqliteValue::Null),
-            ("dig_work_units".to_owned(), 0_i64.into()),
-            ("dig_work_at".to_owned(), (T0 + EGG_HATCH_SECONDS).into()),
-            ("aegis_used".to_owned(), 0_i64.into()),
-            ("hatch_announced_at".to_owned(), SqliteValue::Null),
-            ("died_at".to_owned(), SqliteValue::Null),
-            ("death_cause".to_owned(), SqliteValue::Null),
-            ("death_announced_at".to_owned(), SqliteValue::Null),
-        ]);
-        assert_eq!(Pet::from_row(&row).unwrap(), make_pet());
     }
 
     #[test]

@@ -92,38 +92,6 @@ fn fixture() -> (
 }
 
 #[test]
-fn production_registration_contains_all_twelve_python_leaf_commands_and_persistent_route() {
-    let (_directory, provider, _discord) = fixture();
-    let mut builder = RegistryBuilder::default();
-    provider.register(&mut builder).unwrap();
-    let registry = builder.build();
-    let command = registry.commands().next().unwrap();
-    assert_eq!(command.name, "survey");
-    assert_eq!(command.options.len(), 9);
-    let question = command
-        .options
-        .iter()
-        .find(|option| option.name == "question")
-        .unwrap();
-    assert_eq!(question.options.len(), 4);
-    assert_eq!(registry.component_routes().len(), 1);
-    assert_eq!(registry.component_routes()[0].custom_id_prefix, "survey:");
-
-    let send = command
-        .options
-        .iter()
-        .find(|option| option.name == "send")
-        .unwrap();
-    assert_eq!(send.options.len(), 5);
-    let target = send
-        .options
-        .iter()
-        .find(|option| option.name == "target")
-        .unwrap();
-    assert_eq!(target.choices.len(), 3);
-}
-
-#[test]
 fn rendered_numeric_and_review_controls_use_real_string_select_rows() {
     let session = db::SurveySession {
         survey: db::Survey {

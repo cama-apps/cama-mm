@@ -3213,7 +3213,10 @@ impl DigInteractionHandler {
                             "Tunnel abandoned. You received **{}** {JOPACOIN_EMOTE}.",
                             result.refund
                         )),
-                        Err(_) => InteractionResponse::message("Abandon failed."),
+                        Err(error) => {
+                            warn!(%error, user_id, guild_id, "dig abandon failed");
+                            InteractionResponse::message("Abandon failed.")
+                        }
                     }
                     .action_rows(Vec::new()),
                 )
@@ -3916,7 +3919,9 @@ impl DigInteractionHandler {
                 )
                 .await
             {
-                let _ = self.retire_route_view(&token);
+                if let Err(retire_error) = self.retire_route_view(&token) {
+                    warn!(%retire_error, "failed to retire dig route view");
+                }
                 return Err(error);
             }
             return Ok(());
@@ -4112,7 +4117,9 @@ impl DigInteractionHandler {
                 Ok(())
             }
             Err(error) => {
-                let _ = self.retire_route_view(&token);
+                if let Err(retire_error) = self.retire_route_view(&token) {
+                    warn!(%retire_error, "failed to retire dig route view");
+                }
                 Err(error.to_string())
             }
         }
@@ -4551,7 +4558,9 @@ impl DigInteractionHandler {
                 Ok(())
             }
             Err(error) => {
-                let _ = self.retire_route_view(&token);
+                if let Err(retire_error) = self.retire_route_view(&token) {
+                    warn!(%retire_error, "failed to retire dig route view");
+                }
                 Err(error.to_string())
             }
         }
@@ -6055,7 +6064,7 @@ impl DigInteractionHandler {
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        let Some((target_id, target_name)) = user_option(options, "user")? else {
+        let Some((target_id, _)) = user_option(options, "user")? else {
             return Err("/dig help requires user".to_owned());
         };
         if target_id == user_id {
@@ -6073,7 +6082,6 @@ impl DigInteractionHandler {
             )
             .await;
         }
-        let _ = target_name;
         let target_name = self.render_player_name(target_id, guild_id).await;
         let state = Arc::clone(&self.state);
         let now = unix_now();
@@ -6087,14 +6095,19 @@ impl DigInteractionHandler {
         })
         .await?;
         let response = match result {
-            Ok(result) => InteractionResponse::message("").embed(
-                InteractionEmbed::titled("Tunnel Assistance")
-                    .description(format!(
-                        "You helped **{}**'s tunnel!\nBlocks added: **{}**",
-                        target_name, result.advance
-                    ))
-                    .color(0x2E_CC_71),
-            ),
+            Ok(result) => {
+                for warning in &result.warnings {
+                    warn!(user_id, target_id, guild_id, %warning, "dig help post-action warning");
+                }
+                InteractionResponse::message("").embed(
+                    InteractionEmbed::titled("Tunnel Assistance")
+                        .description(format!(
+                            "You helped **{}**'s tunnel!\nBlocks added: **{}**",
+                            target_name, result.advance
+                        ))
+                        .color(crate::embed_colors::DISCORD_GREEN),
+                )
+            }
             Err(error) => InteractionResponse::message(error.to_string()).ephemeral(),
         };
         followup(&responder, response).await
@@ -6107,7 +6120,7 @@ impl DigInteractionHandler {
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        let Some((target_id, target_name)) = user_option(options, "user")? else {
+        let Some((target_id, _)) = user_option(options, "user")? else {
             return Err("/dig sabotage requires user".to_owned());
         };
         if target_id == user_id {
@@ -6118,11 +6131,8 @@ impl DigInteractionHandler {
             .await;
         }
         let path = self.state.database_path.clone();
-        let preview = blocking("Dig", move || {
-            Ok::<_, String>(
-                DigSocialRuntimeService::sqlite(&path)
-                    .sabotage_preview(user_id, target_id, guild_id),
-            )
+        let preview = crate::blocking::offload("Dig", move || {
+            DigSocialRuntimeService::sqlite(&path).sabotage_preview(user_id, target_id, guild_id)
         })
         .await?;
         let preview = match preview {
@@ -6135,7 +6145,6 @@ impl DigInteractionHandler {
                 .await;
             }
         };
-        let _ = target_name;
         let target_name = self.render_player_name(target_id, guild_id).await;
         let token = self.create_sabotage_view(
             user_id,
@@ -6412,23 +6421,22 @@ impl DigInteractionHandler {
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        let Some((target_id, target_name)) = user_option(options, "user")? else {
+        let Some((target_id, _)) = user_option(options, "user")? else {
             return Err("/dig gift requires user".to_owned());
         };
-        let _ = target_name;
         let target_name = self.render_player_name(target_id, guild_id).await;
         let artifact = string_option(options, "artifact")?.unwrap_or_default();
         let path = self.state.database_path.clone();
         let artifact_for_db = artifact.clone();
         let now = unix_now();
-        let result = blocking("Dig", move || {
-            Ok::<_, String>(DigSocialRuntimeService::sqlite(&path).gift_relic(
+        let result = crate::blocking::offload("Dig", move || {
+            DigSocialRuntimeService::sqlite(&path).gift_relic(
                 user_id,
                 target_id,
                 guild_id,
                 &artifact_for_db,
                 now,
-            ))
+            )
         })
         .await?;
         let response = match result {
@@ -6939,7 +6947,7 @@ impl DigInteractionHandler {
         options: &[InteractionOption],
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), String> {
-        if !is_admin(user_id, permissions, &self.state.admin_user_ids) {
+        if !cama_domain::permissions::is_admin(&self.state.admin_user_ids, user_id, permissions) {
             return respond(
                 &responder,
                 InteractionResponse::message("Admin only.").ephemeral(),
@@ -7269,7 +7277,9 @@ impl DigInteractionHandler {
         };
 
         if let Err(error) = responder.defer(false).await {
-            let _ = self.reset_route_view_claim(&token, user_id, guild_id);
+            if let Err(reset_error) = self.reset_route_view_claim(&token, user_id, guild_id) {
+                warn!(%reset_error, user_id, guild_id, "failed to reset dig route view claim");
+            }
             return Err(error.to_string());
         }
         let path = self.state.database_path.clone();
@@ -8339,10 +8349,6 @@ fn integer_option(options: &[InteractionOption], name: &str) -> Result<Option<i6
 
 fn bool_option(options: &[InteractionOption], name: &str) -> Result<Option<bool>, String> {
     crate::option_ext::boolean_value(option(options, name), name)
-}
-
-fn is_admin(user_id: i64, permissions: Option<u64>, admin_ids: &BTreeSet<i64>) -> bool {
-    cama_domain::permissions::is_admin(admin_ids, user_id, permissions)
 }
 
 #[derive(Clone, Copy)]

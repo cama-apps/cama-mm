@@ -26,7 +26,6 @@ use cama_db::player_trivia::{
 use cama_domain::clock::unix_now;
 use cama_domain::economy_scaling::scale_minigame_jc_delta;
 use cama_domain::formatting::JOPACOIN_EMOTE;
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -492,11 +491,14 @@ impl PlayerTriviaRuntimeState {
                 {
                     warn!(session_id, error = %cancel_error, "failed to cancel unanswered player-trivia session");
                 }
-                let _ = responder
+                if let Err(edit_error) = responder
                     .edit_original(
                         InteractionResponse::message("Failed to start player trivia.").ephemeral(),
                     )
-                    .await;
+                    .await
+                {
+                    warn!(session_id, error = %edit_error, "failed to report missing player-trivia receipt");
+                }
                 return Err("player-trivia follow-up returned no receipt".to_owned());
             }
             Err(error) => {
@@ -764,7 +766,7 @@ impl PlayerTriviaRuntimeState {
     }
 
     fn is_admin(&self, user_id: i64, permissions: Option<u64>) -> bool {
-        self.config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
+        cama_domain::permissions::is_admin(&self.config.admin_user_ids, user_id, permissions)
     }
 
     fn take_command_rate_limit(&self, user_id: i64) -> Result<Option<f64>, String> {

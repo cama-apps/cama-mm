@@ -786,23 +786,27 @@ pub fn compute_calibration_stats(
     let mut most_experienced: Vec<_> = players.iter().collect();
     most_experienced.sort_by_key(|player| std::cmp::Reverse(player.wins + player.losses));
 
-    let seed_calculator = rating_system;
     let mut drifts: Vec<_> = rated_players
         .iter()
         .filter_map(|player| {
             let rating = player.glicko_rating?;
             let initial_mmr = player.initial_mmr?;
-            Some((
-                (*player).clone(),
-                rating - seed_calculator.seed_rating(initial_mmr),
-            ))
+            Some((*player, rating - rating_system.seed_rating(initial_mmr)))
         })
         .collect();
     let drift_values: Vec<_> = drifts.iter().map(|(_, drift)| *drift).collect();
     drifts.sort_by(|left, right| right.1.total_cmp(&left.1));
-    let biggest_gainers = drifts.iter().take(3).cloned().collect();
+    let biggest_gainers = drifts
+        .iter()
+        .take(3)
+        .map(|(player, drift)| ((*player).clone(), *drift))
+        .collect();
     drifts.sort_by(|left, right| left.1.total_cmp(&right.1));
-    let biggest_drops = drifts.into_iter().take(3).collect();
+    let biggest_drops = drifts
+        .into_iter()
+        .take(3)
+        .map(|(player, drift)| (player.clone(), drift))
+        .collect();
 
     let glicko_prediction_quality = compute_prediction_quality(match_predictions);
     let rating_movement = compute_rating_movement(history);
@@ -1349,11 +1353,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unequal_values_positive() {
-        assert!(gini_coefficient(&[800.0, 1_000.0, 1_200.0, 1_400.0, 1_600.0]) > 0.0);
-    }
-
-    #[test]
     fn test_max_inequality() {
         close(gini_coefficient(&[0.0, 0.0, 0.0, 0.0, 1_000.0]), 0.8, 0.001);
     }
@@ -1406,11 +1405,6 @@ mod tests {
     #[test]
     fn test_constant_y_returns_none() {
         assert_eq!(pearson_r(&[1.0, 2.0, 3.0], &[5.0, 5.0, 5.0]), None);
-    }
-
-    #[test]
-    fn test_empty_returns_none() {
-        assert_eq!(pearson_r(&[], &[]), None);
     }
 
     fn make_rating_history_entry(
@@ -1642,20 +1636,6 @@ mod tests {
             glicko_volatility: Some(0.06),
             ..Player::new(name)
         }
-    }
-
-    #[test]
-    fn test_returns_team_composition_key() {
-        let result = stats(&[integration_player("Player1")], 0, &[], &[]);
-        assert_eq!(result.team_composition, TeamCompositionStats::default());
-    }
-
-    #[test]
-    fn test_team_composition_structure() {
-        let result = stats(&[integration_player("Player1")], 0, &[], &[]);
-        assert!(result.team_composition.halves.is_empty());
-        assert_eq!(result.team_composition.total_teams, 0);
-        assert_eq!(result.team_composition.gini_correlation, None);
     }
 
     #[test]

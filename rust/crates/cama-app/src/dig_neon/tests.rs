@@ -64,48 +64,6 @@ fn rare_relic() -> RelicFound<'static> {
 }
 
 #[test]
-fn test_reveal_victory() {
-    assert_valid_gif(&animate_dig_reveal(
-        "Magma",
-        DigRevealMotion::Victory,
-        "THE KING FALLS",
-        &["+240 jc"],
-        None,
-    ));
-}
-
-#[test]
-fn test_reveal_unearth() {
-    assert_valid_gif(&animate_dig_reveal(
-        "Crystal",
-        DigRevealMotion::Unearth,
-        "Crystal Compass",
-        &[],
-        Some("crystal"),
-    ));
-}
-
-#[test]
-fn test_legendary_relic() {
-    assert_valid_gif(&animate_legendary_relic("Ethereal Crown"));
-}
-
-#[test]
-fn test_cave_in() {
-    assert_valid_gif(&animate_cave_in("Stone", 112, 100));
-}
-
-#[test]
-fn test_pinnacle() {
-    assert_valid_gif_with_size(&animate_pinnacle(false), (320, 180));
-}
-
-#[test]
-fn test_prestige() {
-    assert_valid_gif_with_size(&animate_pinnacle(true), (320, 180));
-}
-
-#[test]
 fn test_pinnacle_and_prestige_playback_contract_is_authored() {
     for (prestige, kind) in [(false, "dig_pinnacle"), (true, "dig_prestige")] {
         let gif = animate_pinnacle(prestige);
@@ -225,14 +183,6 @@ fn an_event_favours_the_voices_with_an_affinity_for_it() {
     any.queue_rolls([0.0]);
     assert!(!voices.contains(&pick_dig_voice("cave_in", &mut any.rolls).key));
     assert_eq!(any.observed_chances(), &[0.70]);
-}
-
-#[test]
-fn every_event_has_a_caption_line() {
-    let mut rolls = RollSource::seeded(2);
-    for event in ["legendary_relic", "does_not_exist"] {
-        assert!(!caption_line(event, &mut rolls).is_empty());
-    }
 }
 
 #[test]

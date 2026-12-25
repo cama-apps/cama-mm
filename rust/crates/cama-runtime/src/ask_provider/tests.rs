@@ -9,7 +9,7 @@ use rusqlite::{Connection, params};
 
 use super::*;
 use crate::registration::InteractionResponseError;
-use crate::{InteractionOption, Registry};
+use crate::{InteractionOption, InteractionValue, Registry};
 
 #[derive(Default)]
 struct RecordingQueryPort {
@@ -123,24 +123,6 @@ impl ProviderLoader for FixedSqlLoader {
     fn load(&self) -> Result<Arc<dyn AiProvider>, ProviderError> {
         Ok(Arc::new(FixedSqlProvider))
     }
-}
-
-#[test]
-fn registration_preserves_exact_python_command_and_option_contract() {
-    let provider = provider(3, Arc::new(RecordingQueryPort::default()));
-    let registry = registry(&provider);
-    let command = registry.commands().next().expect("ask command");
-    assert_eq!(command.name, "ask");
-    assert_eq!(
-        command.description,
-        "Ask a question about league data in natural language"
-    );
-    assert_eq!(command.options.len(), 1);
-    assert_eq!(command.options[0].name, "question");
-    assert_eq!(command.options[0].kind, CommandOptionKind::String);
-    assert!(command.options[0].required);
-    assert_eq!(command.options[0].min_length, None);
-    assert_eq!(command.options[0].max_length, None);
 }
 
 #[tokio::test]

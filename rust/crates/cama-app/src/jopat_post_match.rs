@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use cama_domain::discord_content::{compatibility_fold, is_unicode_format};
 
-use crate::neon_degen::ansi_block;
+use crate::neon_degen::{ansi_block, skip_control_sequence, skip_osc_sequence};
 
 const FALLBACK_PAYLOAD_LIMIT: usize = 1_800;
 
@@ -746,35 +746,25 @@ fn sanitize_terminal_label(value: &str) -> String {
             character => safe.push(character),
         }
     }
-    safe.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    cama_domain::formatting::collapse_whitespace(&safe)
         .chars()
         .take(80)
         .collect()
 }
 
-use crate::neon_degen::{skip_control_sequence, skip_osc_sequence};
-
 fn render_template(template: &str, facts: &BTreeMap<&str, String>) -> String {
-    facts
+    let slots = facts
         .iter()
-        .fold(template.to_owned(), |rendered, (key, value)| {
-            rendered.replace(&format!("{{{key}}}"), value)
-        })
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect::<Vec<_>>();
+    crate::flavor_lines::fill(template, &slots)
 }
 
 fn render_bounded_ansi(payload: &str) -> String {
-    let bounded = if payload.chars().count() > FALLBACK_PAYLOAD_LIMIT {
-        let prefix = payload
-            .chars()
-            .take(FALLBACK_PAYLOAD_LIMIT - 3)
-            .collect::<String>();
-        format!("{}...", prefix.trim_end())
-    } else {
-        payload.to_owned()
-    };
-    ansi_block(&bounded)
+    ansi_block(&crate::neon_degen::truncate_chars(
+        payload,
+        FALLBACK_PAYLOAD_LIMIT,
+    ))
 }
 
 const fn missing_context_fallback(protocol: JopatProtocol) -> &'static str {
