@@ -630,21 +630,7 @@ fn insert_audit(
     Ok(transaction.last_insert_rowid())
 }
 
-fn player_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::player_exists(connection, discord_id, guild_id)
-}
-
-fn tunnel_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::tunnel_exists(connection, discord_id, guild_id)
-}
+use cama_db_core::sql::{player_exists, tunnel_exists};
 
 #[cfg(test)]
 #[path = "dig_gear_runtime/tests.rs"]

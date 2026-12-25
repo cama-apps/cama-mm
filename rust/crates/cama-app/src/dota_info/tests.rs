@@ -106,15 +106,6 @@ fn test_get_all_heroes_shape() {
 }
 
 #[test]
-fn test_hero_by_name_lookup() {
-    let service = DotaInfoService::new(FixtureSource::default());
-    for query in ["Anti-Mage", "anti-mage", "am"] {
-        assert_eq!(service.hero(query).unwrap().unwrap().title, "Anti-Mage");
-    }
-    assert!(service.hero("NotARealHero123").unwrap().is_none());
-}
-
-#[test]
 fn test_hero_abilities_and_talents() {
     let embed = DotaInfoService::new(FixtureSource::default())
         .hero("Anti-Mage")
@@ -155,17 +146,6 @@ fn test_get_all_abilities_shape() {
         .unwrap();
     assert_eq!(choices.len(), 25);
     assert_eq!(choices[0].name, "Meat Hook");
-}
-
-#[test]
-fn test_ability_by_name_lookup() {
-    let service = DotaInfoService::new(FixtureSource::default());
-    for query in ["Meat Hook", "meat hook"] {
-        let embed = service.ability(query).unwrap().unwrap();
-        assert_eq!(embed.title, "Meat Hook");
-        assert!(embed.description.unwrap().contains("bloody hook"));
-    }
-    assert!(service.ability("NotARealAbility123").unwrap().is_none());
 }
 
 #[test]

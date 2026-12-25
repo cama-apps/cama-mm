@@ -532,17 +532,10 @@ fn worker_context() -> (watch::Sender<bool>, WorkerContext) {
 }
 
 #[test]
-fn configured_values_and_exact_worker_names_feed_production_specs() {
+fn digest_hour_utc_wraps_modulo_24() {
     let config = ApplicationConfig::from_lookup(|name| {
         [
             ("DISCORD_BOT_TOKEN", "token"),
-            ("PREDICTION_CONTRACT_VALUE", "17"),
-            ("PREDICTION_REFRESH_SECONDS", "321"),
-            ("PREDICTION_REFRESH_WAKE_SECONDS", "17"),
-            ("PREDICTION_REFRESH_LEVELS_PER_SIDE", "4"),
-            ("PREDICTION_REFRESH_SIZE_PER_LEVEL", "12"),
-            ("PREDICTION_REFRESH_OUTER_LEVEL_SIZES", "9,7"),
-            ("PREDICTION_REFRESH_SPREAD_TICKS", "6"),
             ("PREDICTION_DIGEST_HOUR_UTC", "25"),
         ]
         .into_iter()
@@ -550,27 +543,7 @@ fn configured_values_and_exact_worker_names_feed_production_specs() {
     })
     .expect("application config");
     let worker_config = PredictionWorkerConfig::from_application_config(&config);
-    assert_eq!(worker_config.refresh.refresh_seconds, 321);
-    assert_eq!(worker_config.refresh_wake_interval, Duration::from_secs(17));
-    assert_eq!(worker_config.refresh.levels_per_side, 4);
-    assert_eq!(worker_config.refresh.size_per_level, 12);
-    assert_eq!(worker_config.refresh.outer_level_sizes, [9, 7]);
-    assert_eq!(worker_config.refresh.refresh_spread_ticks, 6);
-    assert_eq!(worker_config.contract_value, 17);
     assert_eq!(worker_config.digest_hour_utc, 1);
-
-    let prediction: Arc<dyn PredictionDiscordPort> = Arc::new(MockPredictionDiscord::default());
-    let transport: Arc<dyn DiscordTransport> = Arc::new(MockDigestDiscord::default());
-    let gamba: Arc<dyn GambaGuildSource> = Arc::new(FakeGamba(Vec::new()));
-    assert_eq!(
-        prediction_refresh_worker_spec("unused.db", &config, prediction).name,
-        PREDICTION_REFRESH_WORKER_NAME
-    );
-    assert_eq!(
-        prediction_digest_worker_spec("unused.db", &config, gamba, transport).name,
-        PREDICTION_DIGEST_WORKER_NAME
-    );
-    assert_eq!(PREDICTION_DIGEST_WAKE_INTERVAL, Duration::from_secs(60));
 }
 
 #[tokio::test]

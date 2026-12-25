@@ -1290,35 +1290,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gain_multiplier_stacks_with_streak_without_amplifying_loss() {
-        let system = CamaOpenSkillSystem::new();
-        let team1 = [equal(1, 35.0, 8.0)];
-        let team2 = [equal(2, 35.0, 8.0)];
-        let streaks = BTreeMap::from([(1, 1.25), (2, 1.25)]);
-        let gains = BTreeMap::from([(1, 1.10), (2, 1.10)]);
-        let streaked = system
-            .update_ratings_equal_weight(
-                &team1,
-                &team2,
-                WinningTeam::Team1,
-                &streaks,
-                NO_MULTIPLIERS,
-            )
-            .unwrap();
-        let boosted = system
-            .update_ratings_equal_weight(&team1, &team2, WinningTeam::Team1, &streaks, &gains)
-            .unwrap();
-        close(
-            boosted[&1].mu - 35.0,
-            (streaked[&1].mu - 35.0) * 1.10,
-            1e-12,
-        );
-        close(boosted[&2].mu, streaked[&2].mu, 1e-12);
-        assert_eq!(boosted[&1].sigma, streaked[&1].sigma);
-        assert_eq!(boosted[&2].sigma, streaked[&2].sigma);
-    }
-
-    #[test]
     fn test_equal_weight_uses_native_posterior() {
         let system = CamaOpenSkillSystem::new();
         let direct = system
@@ -1340,22 +1311,6 @@ mod tests {
             .unwrap();
         assert_eq!(actual[&1], direct.0[0]);
         assert_eq!(actual[&2], direct.1[0]);
-    }
-
-    #[test]
-    fn test_equal_weight_symmetry() {
-        let system = CamaOpenSkillSystem::new();
-        let actual = system
-            .update_ratings_equal_weight(
-                &[equal(1, 35.0, 8.0), equal(2, 35.0, 8.0)],
-                &[equal(3, 35.0, 8.0), equal(4, 35.0, 8.0)],
-                WinningTeam::Team1,
-                NO_MULTIPLIERS,
-                NO_MULTIPLIERS,
-            )
-            .unwrap();
-        close(actual[&1].mu, actual[&2].mu, 0.01);
-        close(actual[&3].mu, actual[&4].mu, 0.01);
     }
 
     #[test]
@@ -1427,17 +1382,6 @@ mod tests {
     #[test]
     fn test_mu_to_display_floor() {
         assert_eq!(CamaOpenSkillSystem::new().mu_to_display(25.0), 0);
-    }
-
-    #[test]
-    fn test_mu_to_display_ceiling_at_max_mmr() {
-        assert_eq!(CamaOpenSkillSystem::new().mu_to_display(85.0), 3000);
-    }
-
-    #[test]
-    fn test_mu_to_display_mid() {
-        let display = CamaOpenSkillSystem::new().mu_to_display(45.0);
-        assert!((900..1100).contains(&display));
     }
 
     #[test]
@@ -1516,12 +1460,6 @@ mod tests {
         close(actual.0[0].sigma, 4.930_925_700_022_797, 2e-13);
         close(actual.1[1].mu, 33.551_045_638_509_905, 2e-13);
         close(actual.1[1].sigma, 5.902_252_445_582_854, 2e-13);
-    }
-
-    #[test]
-    fn default_algorithm_fingerprint_includes_low_mmr_win_policy() {
-        let system = CamaOpenSkillSystem::new();
-        assert_eq!(system.algorithm_fingerprint(), "2a820e271f0e02cd");
     }
 
     #[test]

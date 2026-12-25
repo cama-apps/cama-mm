@@ -1,6 +1,8 @@
 //! Dota and Deadlock Steam lobby hosting isolated behind its own crate.
 
-pub use cama_runtime_lobby::{deadlock_config, match_provider};
+#[cfg(test)]
+pub(crate) use cama_runtime_lobby::deadlock_config;
+pub use cama_runtime_lobby::match_provider;
 pub use cama_runtime_shared::*;
 pub use cama_runtime_spectator::dota_live;
 

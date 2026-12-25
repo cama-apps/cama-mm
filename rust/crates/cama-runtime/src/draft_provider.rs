@@ -900,9 +900,10 @@ impl DraftHandler {
                 DiscordMessageReceipt {
                     channel_id,
                     message_id,
-                    jump_url: format!(
-                        "https://discord.com/channels/{}/{channel_id}/{message_id}",
-                        state.guild_id
+                    jump_url: crate::ids::message_jump_url(
+                        state.guild_id.max(0) as u64,
+                        channel_id,
+                        message_id,
                     ),
                 },
             );
@@ -1515,7 +1516,7 @@ impl DraftHandler {
                 plan.started_at,
             )
             .await?;
-        let (thread_embed_receipt, thread_ping_receipt) = self
+        let (thread_embed_receipt, _) = self
             .reconcile_thread_deliveries(&mut job, &owner, &plan, &state, &embed)
             .await?;
 
@@ -1537,7 +1538,6 @@ impl DraftHandler {
             draft_receipt: source_receipt.as_ref(),
         })
         .await?;
-        let _ = thread_ping_receipt;
         self.schedule_persisted_betting_reminders(&mut job, &owner, pending.clone(), true)
             .await?;
         let completion_persistence = persistence.clone();
@@ -3610,7 +3610,10 @@ impl DraftHandler {
         if let Err(error) = edit_result {
             warn!(%error, pending_match_id = pending.pending_match_id, "draft completion source edit failed");
             drop(_operation_guard);
-            let _ = self.lobbies.refresh_first_game_pool_lobbies(guild_id).await;
+            if let Err(refresh_error) = self.lobbies.refresh_first_game_pool_lobbies(guild_id).await
+            {
+                warn!(%refresh_error, guild_id, "first-game lobby refresh failed after draft source edit failure");
+            }
             return completion_response(&responder, pending.pending_match_id, deferred).await;
         }
         self.publish_persisted_completion(&state, &pending, &plan, true)
@@ -3619,7 +3622,9 @@ impl DraftHandler {
         // not hold the source-scope guard while calling it or a successful
         // completion deadlocks on the same open-lobby mutex.
         drop(_operation_guard);
-        let _ = self.lobbies.refresh_first_game_pool_lobbies(guild_id).await;
+        if let Err(error) = self.lobbies.refresh_first_game_pool_lobbies(guild_id).await {
+            warn!(%error, guild_id, "first-game lobby refresh failed after draft completion");
+        }
         self.complete_persisted_finalization(&state, pending.pending_match_id)
             .await?;
         Ok(())
@@ -3801,26 +3806,25 @@ impl DraftHandler {
             lobbies.release_players(guild_id, kind, &ids);
             if let (Some(channel_id), Some(message_id)) =
                 (snapshot.draft_channel_id, snapshot.captain_ping_message_id)
+                && let (Ok(channel_id), Ok(message_id)) = (to_u64(channel_id), to_u64(message_id))
+                && let Err(error) = discord.delete_message(channel_id, message_id).await
             {
-                let _ = discord
-                    .delete_message(
-                        to_u64(channel_id).unwrap_or_default(),
-                        to_u64(message_id).unwrap_or_default(),
-                    )
-                    .await;
+                warn!(%error, guild_id, channel_id, message_id, "failed to delete draft captain ping on timeout");
             }
             if let (Some(channel_id), Some(message_id)) =
                 (snapshot.draft_channel_id, snapshot.draft_message_id)
-            {
-                let _ = discord
+                && let (Ok(channel_id), Ok(message_id)) = (to_u64(channel_id), to_u64(message_id))
+                && let Err(error) = discord
                     .edit_message(
-                        to_u64(channel_id).unwrap_or_default(),
-                        to_u64(message_id).unwrap_or_default(),
+                        channel_id,
+                        message_id,
                         DiscordMessage::silent(
                             InteractionResponse::message("").embed(timeout_embed()),
                         ),
                     )
-                    .await;
+                    .await
+            {
+                warn!(%error, guild_id, channel_id, message_id, "failed to edit draft message on timeout");
             }
             cleanup_unused_draft_operation_lock_entry(
                 &draft_operation_locks,
@@ -4580,10 +4584,7 @@ fn f64_bits(value: f64) -> String {
 }
 
 fn discord_jump_url(guild_id: i64, channel_id: u64, message_id: u64) -> String {
-    format!(
-        "https://discord.com/channels/{}/{channel_id}/{message_id}",
-        guild_id.max(0)
-    )
+    crate::ids::message_jump_url(guild_id.max(0) as u64, channel_id, message_id)
 }
 
 /// Decode one durable delivery marker. `Some(None)` means the destination was

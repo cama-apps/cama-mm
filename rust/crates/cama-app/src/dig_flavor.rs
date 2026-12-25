@@ -259,16 +259,7 @@ pub struct FlavorResult {
     pub memory_update: Option<String>,
 }
 
-fn truncate_chars(value: &str, maximum: usize) -> String {
-    if value.chars().count() <= maximum {
-        return value.to_owned();
-    }
-    let body = value
-        .chars()
-        .take(maximum.saturating_sub(3))
-        .collect::<String>();
-    format!("{}...", body.trim_end())
-}
+use crate::neon_degen::truncate_chars;
 
 #[must_use]
 pub fn validate_flavor_args(
@@ -1049,16 +1040,11 @@ fn short_boss_name(boundary: i64) -> String {
 }
 
 fn parse_json_array(raw: &str) -> Vec<serde_json::Value> {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default()
+    serde_json::from_str(raw).unwrap_or_default()
 }
 
 fn parse_json_object(raw: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
+    serde_json::from_str(raw).ok()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

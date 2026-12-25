@@ -183,7 +183,6 @@ fn crate_dependency_dag_has_only_inward_edges() {
                 "cama-db-gameplay".to_owned(),
                 "cama-db-match".to_owned(),
                 "cama-db-platform".to_owned(),
-                "cama-domain".to_owned(),
             ]),
         ),
         (

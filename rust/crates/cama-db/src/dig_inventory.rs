@@ -718,13 +718,7 @@ fn query_balance(
     balances::player_balance(connection, discord_id, guild_id).map(Option::unwrap_or_default)
 }
 
-fn tunnel_exists(
-    connection: &Connection,
-    discord_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::tunnel_exists(connection, discord_id, guild_id)
-}
+use cama_db_core::sql::tunnel_exists;
 
 fn inventory_count(
     connection: &Connection,

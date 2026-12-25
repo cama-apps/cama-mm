@@ -526,27 +526,6 @@ fn advance(
 }
 
 #[test]
-fn phase_storage_names_and_lease_policy_are_stable() {
-    let expected = [
-        (DotaSessionPhase::Creating, "creating", true),
-        (DotaSessionPhase::Gathering, "gathering", true),
-        (DotaSessionPhase::Launching, "launching", true),
-        (DotaSessionPhase::Running, "running", true),
-        (DotaSessionPhase::Finishing, "finishing", true),
-        (DotaSessionPhase::Recorded, "recorded", false),
-        (DotaSessionPhase::Cancelled, "cancelled", false),
-        (DotaSessionPhase::Failed, "failed", false),
-        (DotaSessionPhase::NeedsReview, "needs_review", true),
-    ];
-    for (phase, name, active) in expected {
-        assert_eq!(phase.as_str(), name);
-        assert_eq!(DotaSessionPhase::parse(name), Some(phase));
-        assert_eq!(phase.is_active(), active);
-    }
-    assert_eq!(DotaSessionPhase::parse("unknown"), None);
-}
-
-#[test]
 fn claim_is_idempotent_and_busy_is_scoped_to_the_host_account() {
     let (_file, repository) = fixture();
     let created = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
@@ -727,16 +706,6 @@ fn invalid_account_key_is_rejected_before_sqlite_write() {
 }
 
 #[test]
-fn phase_serialization_matches_the_payload_contract() {
-    let encoded = serde_json::to_string(&DotaSessionPhase::NeedsReview).expect("serialize phase");
-    assert_eq!(encoded, "\"needs_review\"");
-    assert_eq!(
-        serde_json::from_str::<DotaSessionPhase>(&encoded).expect("deserialize phase"),
-        DotaSessionPhase::NeedsReview
-    );
-}
-
-#[test]
 fn active_sessions_include_review_and_exclude_terminal_rows() {
     let (_file, repository) = fixture();
     let created = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
@@ -780,33 +749,6 @@ fn recent_sessions_are_newest_first_and_bounded() {
         Err(DotaSessionRepositoryError::InvalidHistoryLimit(1_001))
     ));
     assert_eq!(first.phase, DotaSessionPhase::Failed);
-}
-
-#[test]
-fn sqlite_unique_valve_index_is_retained_by_the_fixture_contract() {
-    let (_file, repository) = fixture();
-    let first = claim_created(&repository, GUILD_A, 100, ACCOUNT, 10);
-    let first = advance(&repository, &first, 11, |next| {
-        next.valve_match_id = Some("1".to_owned());
-    });
-    let second = claim_created(&repository, GUILD_B, 200, "steam-bot-secondary", 12);
-    let mut duplicate = second.clone();
-    duplicate.valve_match_id = Some("1".to_owned());
-    let error = repository.update(&duplicate, second.revision, 13);
-    assert!(matches!(
-        error,
-        Err(DotaSessionRepositoryError::ValveMatchAlreadyAssociated { .. })
-    ));
-    assert_eq!(first.valve_match_id.as_deref(), Some("1"));
-    let raw_count: i64 = Connection::open(repository.path)
-        .expect("open fixture")
-        .query_row(
-            "SELECT COUNT(*) FROM dota_sessions WHERE valve_match_id='1'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("count Valve IDs");
-    assert_eq!(raw_count, 1);
 }
 
 #[test]

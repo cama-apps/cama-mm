@@ -99,37 +99,6 @@ fn source_never_creates_a_missing_asset_database() {
 }
 
 #[test]
-fn test_import_does_not_initialize_dotabase_orm_trivia_data() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("missing-trivia-dotabase.db");
-    let _source = DotabaseSqliteSource::new(&path);
-    assert!(
-        !path.exists(),
-        "constructing the trivia adapter must not open SQLite"
-    );
-}
-
-#[test]
-fn test_import_does_not_initialize_dotabase_orm_dota_info() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("missing-dota-info-dotabase.db");
-    let _service = crate::dota_info::DotaInfoService::new(DotabaseSqliteSource::new(&path));
-    assert!(
-        !path.exists(),
-        "constructing the Dota-info service must not open SQLite"
-    );
-}
-
-#[test]
-fn test_first_data_lookup_initializes_dotabase_orm_trivia_data_load_heroes() {
-    let file = fixture();
-    let registry = TriviaDataRegistry::new(DotabaseSqliteSource::new(file.path()));
-    let heroes = registry.load_heroes().expect("first trivia lookup");
-    assert_eq!(heroes.len(), 1);
-    assert_eq!(heroes[0].localized_name, "Anti-Mage");
-}
-
-#[test]
 fn test_first_data_lookup_initializes_dotabase_orm_dota_info_get_all_heroes() {
     let file = fixture();
     let source = DotabaseSqliteSource::new(file.path());

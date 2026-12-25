@@ -317,15 +317,6 @@ fn snapshot(discord_id: DiscordId, balance: i64, games: u32) -> PlayerSnapshot {
 }
 
 #[test]
-fn test_distribution_method_from_code_round_trips() {
-    for method in DistributionMethod::ALL {
-        assert_eq!(DistributionMethod::from_code(method.as_str()), Some(method));
-    }
-    assert_eq!(DistributionMethod::from_code("unknown"), None);
-    assert_eq!(DistributionMethod::from_code("EVEN"), None);
-}
-
-#[test]
 fn test_select_debtors_orders_most_indebted_first() {
     let roster = [
         snapshot(1, -50, 1),

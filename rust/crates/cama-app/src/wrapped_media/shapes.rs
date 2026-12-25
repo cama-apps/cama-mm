@@ -40,14 +40,14 @@ impl Canvas {
                 let dx = x as f32 + 0.5 - cx;
                 let squared = dx * dx + dy * dy;
                 if squared >= inner_solid && squared <= outer_solid {
-                    self.set(x, y, color);
+                    self.set_pixel(x, y, color);
                     continue;
                 }
                 let distance = squared.sqrt();
                 let edge = (radius - distance + 0.5).clamp(0.0, 1.0)
                     * (distance - inner + 0.5).clamp(0.0, 1.0);
                 if edge > 0.0 {
-                    self.set(x, y, color.scaled_alpha(edge));
+                    self.set_pixel(x, y, color.scaled_alpha(edge));
                 }
             }
         }
@@ -83,7 +83,7 @@ impl Canvas {
             {
                 let coverage = coverage_span(span_left, span_right, x) * vertical;
                 if coverage > 0.0 {
-                    self.set(x, y, color.scaled_alpha(coverage));
+                    self.set_pixel(x, y, color.scaled_alpha(coverage));
                 }
             }
         }
@@ -128,7 +128,7 @@ impl Canvas {
             }
             for (x, value) in row.iter_mut().enumerate().take(last).skip(first) {
                 if *value > 0.0 {
-                    self.set(x as i32, y, color.scaled_alpha(*value));
+                    self.set_pixel(x as i32, y, color.scaled_alpha(*value));
                 }
                 *value = 0.0;
             }

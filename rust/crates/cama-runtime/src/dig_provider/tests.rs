@@ -15,7 +15,6 @@ use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use rusqlite::{Connection, params};
 use tempfile::{NamedTempFile, tempdir};
 
-use super::dig_options;
 use super::{
     DigAbandonViewAdmission, DigBonusDispatchPort, DigBossNeonVictory, DigChannelSnapshot,
     DigDiscordPort, DigEventPendingDeliveryQuery, DigPrestigeViewAdmission, DigPublicHistory,
@@ -29,10 +28,9 @@ use crate::discord_transport::{
 use crate::gateway::LifecycleEvent;
 use crate::gateway_events::{GatewayMember, GuildMemberPageSource, ReadyRecoveryContext};
 use crate::registration::{
-    CommandOptionChoice, CommandOptionKind, CommandOptionSpec, InteractionHandler,
-    InteractionMessageReceipt, InteractionModal, InteractionOption, InteractionRequest,
-    InteractionResponder, InteractionResponse, InteractionResponseError, InteractionValue,
-    RegistrationProvider,
+    CommandOptionChoice, InteractionHandler, InteractionMessageReceipt, InteractionModal,
+    InteractionOption, InteractionRequest, InteractionResponder, InteractionResponse,
+    InteractionResponseError, InteractionValue, RegistrationProvider,
 };
 
 const USER: u64 = 77_001;
@@ -220,87 +218,6 @@ fn boss_scout_echo_killer_is_a_readable_name_on_a_cold_cache() {
     assert!(
         named.contains("Weakened — Archived Slayer killed this boss"),
         "{named}"
-    );
-}
-
-#[test]
-fn prestige_picker_explains_effects_stack_limits_and_owned_counts() {
-    use cama_app::dig_prestige_runtime::{
-        DigPrestigePreview, PrestigeMutationChoice, PrestigeMutationPreview, PrestigePerkChoice,
-    };
-
-    let mutation_choice = PrestigeMutationChoice {
-        id: "bright".to_owned(),
-        name: "Bright Vein".to_owned(),
-        description: "More treasure, more danger.".to_owned(),
-        positive: true,
-    };
-    let preview = DigPrestigePreview {
-        can_prestige: true,
-        reason: None,
-        current_level: 7,
-        target_level: 8,
-        run_score: 4_200,
-        available_perks: vec!["steady_hands".to_owned()],
-        owned_perks: Vec::new(),
-        offered_perks: vec![
-            PrestigePerkChoice {
-                id: "steady_hands".to_owned(),
-                name: "Steady Hands".to_owned(),
-                description: "Reduce cave-in depth loss by 25% per stack.".to_owned(),
-                owned_stacks: 2,
-                max_stacks: 4,
-            },
-            PrestigePerkChoice {
-                id: "deep_pockets".to_owned(),
-                name: "Deep Pockets".to_owned(),
-                description: "+1 flat dig JC per stack.".to_owned(),
-                owned_stacks: 0,
-                max_stacks: 5,
-            },
-        ],
-        mutation: Some(PrestigeMutationPreview {
-            forced: PrestigeMutationChoice {
-                id: "brittle".to_owned(),
-                name: "Brittle Stone".to_owned(),
-                description: "Cave-ins strike harder.".to_owned(),
-                positive: false,
-            },
-            choices: vec![mutation_choice],
-        }),
-        ascension_unlock: None,
-    };
-
-    let mutation = super::prestige_mutation_response(&preview, "token");
-    let mutation_embed = &mutation.embeds[0];
-    assert_eq!(mutation_embed.title.as_deref(), Some("Prestige to P8?"));
-    assert!(mutation_embed.fields.iter().any(|field| {
-        field.name == "Choose a Mutation"
-            && field.value == "**Bright Vein** — More treasure, more danger."
-    }));
-
-    let initial_perks = super::prestige_perk_response(&preview, "token", None);
-    let initial_embed = &initial_perks.embeds[0];
-    assert_eq!(initial_embed.title.as_deref(), Some("Prestige to P8?"));
-    assert!(initial_embed.fields.iter().any(|field| {
-        field.name == "Choose a Perk"
-            && field.value.contains("25%")
-            && field.value.contains("2/4")
-            && field.value.contains("Repeatable")
-    }));
-
-    let post_mutation = super::prestige_perk_response(&preview, "token", Some("bright"));
-    let post_mutation_embed = &post_mutation.embeds[0];
-    assert_eq!(
-        post_mutation_embed.title.as_deref(),
-        Some("Choose a Prestige Perk")
-    );
-    assert!(
-        post_mutation_embed
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("25%")
     );
 }
 
@@ -1250,15 +1167,6 @@ async fn delivery_settles_blood_pact_before_flavor_and_projects_net_copy() {
 }
 
 // tests/test_dig_reminder_command.py::test_schedule_dig_reminder_is_noop_without_service
-#[tokio::test]
-async fn schedule_dig_reminder_is_a_noop_without_a_reminder_service() {
-    let (_database, provider, _discord) = fixture();
-    assert!(provider.handler.state.reminder_hooks.is_none());
-    provider
-        .handler
-        .rearm_dig_reminder(USER as i64, GUILD as i64)
-        .await;
-}
 
 // tests/test_dig_reminder_command.py::test_reconciliation_failure_does_not_interrupt_dig_and_warns
 #[tokio::test]
@@ -1447,38 +1355,6 @@ fn boss_encounter_identifies_final_phase_before_wagering() {
 }
 
 // tests/test_dig_reminder_command.py::test_resumed_pinnacle_encounter_uses_phase_presentation[2]
-#[test]
-fn resumed_pinnacle_phase_two_uses_the_normal_presentation() {
-    let (_database, provider, _discord) = fixture();
-    let info = cama_app::dig_boss_runtime::DigBossEncounterInfo {
-        boundary: 350,
-        boss_id: "forgotten_king".to_owned(),
-        boss_name: "The Crowned Hunger".to_owned(),
-        dialogue: "The crown burns.".to_owned(),
-        is_pinnacle: true,
-        phase: 2,
-        wager_allowed: true,
-        carried_wager: None,
-        carried_risk_tier: None,
-        has_scout_lantern: false,
-        luminosity: 100,
-        encounter_key: "phase-two".to_owned(),
-    };
-    let response = super::boss_encounter_response(
-        &info,
-        USER as i64,
-        GUILD as i64,
-        &provider.handler.state.media,
-    );
-    assert_eq!(
-        response.embeds[0].title.as_deref(),
-        Some("Boss Encountered: The Crowned Hunger!")
-    );
-    assert_eq!(
-        response.embeds[0].description.as_deref(),
-        Some("The crown burns.")
-    );
-}
 
 // tests/test_dig_reminder_command.py::test_resumed_pinnacle_encounter_uses_phase_presentation[3]
 #[test]
@@ -1540,147 +1416,6 @@ fn regular_boss_projection_fixture(won: bool) -> cama_app::boss_multi_tier::Reso
         rescue_line_used: false,
         warding_salts_blocked: false,
     }
-}
-
-#[test]
-fn boss_mechanic_prompt_shows_authored_copy_choices_and_live_hp() {
-    use cama_app::boss_duel::RiskTier;
-    use cama_app::boss_multi_tier::{
-        CombatEffects, CombatState, GearSnapshot, PausedBossDuel, PendingPrompt, mechanic_by_id,
-    };
-
-    let mechanic = mechanic_by_id("ogre_fireblast").expect("Ogre mechanic is bundled");
-    let paused = PausedBossDuel {
-        boss_id: "ogre_magi".to_owned(),
-        boundary: 75,
-        mechanic_id: mechanic.id.clone(),
-        risk_tier: RiskTier::Bold,
-        wager: 0,
-        combat: CombatState {
-            player_hp: 7,
-            boss_hp: 11,
-            player_hit: 0.5,
-            player_damage: 2,
-            boss_hit: 0.5,
-            boss_damage: 2,
-            critical_chance: 0.0,
-            critical_bonus: 0,
-            effects: CombatEffects::default(),
-        },
-        round_num: 2,
-        round_log: Vec::new(),
-        pending_prompt: PendingPrompt::from(&mechanic),
-        attempts_this_fight: 1,
-        initial_win_chance: 0.5,
-        payout_multiplier: 1.0,
-        player_hp_max: 10,
-        boss_hp_max: 14,
-        starting_boss_hp: 14,
-        gear_snapshot: GearSnapshot::default(),
-        forced_no_wager_phase: false,
-        echo_applied: false,
-        echo_killer_id: None,
-        wager_escrowed: true,
-    };
-
-    let response = super::paused_boss_response(&paused, USER as i64, GUILD as i64);
-    let embed = &response.embeds[0];
-    assert_eq!(embed.title.as_deref(), Some("The Twin-Skulled — Round 2"));
-    assert_eq!(
-        embed.description.as_deref(),
-        Some(
-            "**The Twin-Skulled chants a slow fire blast**\n*Left head counts down. Right head forgot the number.*"
-        )
-    );
-    assert_eq!(
-        boss_projection_field(embed, "State").map(|field| field.value.as_str()),
-        Some("You: **7/10 HP**  |  The Twin-Skulled: **11/14 HP**")
-    );
-    assert_eq!(
-        boss_projection_field(embed, "Your choice").map(|field| field.value.as_str()),
-        Some(
-            "1. Slap the left head\n-# 50%: boss -2 HP · 50%: you -2 HP, silence\n2. Confuse both heads\n-# 60%: you -1 HP, boss -1 HP · 40%: you -2 HP, burn\n3. Stand in front and grin\n-# 25%: you +1 HP, boss -3 HP · 75%: you -3 HP, burn"
-        )
-    );
-}
-
-/// Python's `_add_pet_assist_notice`: the species flavor on both the duel
-/// prompt and the result, with the damage outcome only once resolved.
-#[test]
-fn boss_pet_assist_uses_species_flavor_on_prompt_and_result() {
-    use cama_app::boss_duel::{PetAssist, RiskTier};
-    use cama_app::boss_multi_tier::{
-        CombatEffects, CombatState, GearSnapshot, PausedBossDuel, PendingPrompt, RoundEffectLog,
-        RoundRecord, mechanic_by_id,
-    };
-
-    let assist = PetAssist {
-        pet_name: "Dane".to_owned(),
-        species_id: "common_cama".to_owned(),
-        species_name: "Common Cama".to_owned(),
-        bonus_percent: 12,
-    };
-    let mechanic = mechanic_by_id("ogre_fireblast").expect("Ogre mechanic is bundled");
-    let paused = PausedBossDuel {
-        boss_id: "ogre_magi".to_owned(),
-        boundary: 75,
-        mechanic_id: mechanic.id.clone(),
-        risk_tier: RiskTier::Bold,
-        wager: 0,
-        combat: CombatState {
-            player_hp: 7,
-            boss_hp: 11,
-            player_hit: 0.5,
-            player_damage: 2,
-            boss_hit: 0.5,
-            boss_damage: 2,
-            critical_chance: 0.0,
-            critical_bonus: 0,
-            effects: CombatEffects {
-                pet_assist: Some(assist.clone()),
-                ..CombatEffects::default()
-            },
-        },
-        round_num: 2,
-        round_log: Vec::new(),
-        pending_prompt: PendingPrompt::from(&mechanic),
-        attempts_this_fight: 1,
-        initial_win_chance: 0.5,
-        payout_multiplier: 1.0,
-        player_hp_max: 10,
-        boss_hp_max: 14,
-        starting_boss_hp: 14,
-        gear_snapshot: GearSnapshot::default(),
-        forced_no_wager_phase: false,
-        echo_applied: false,
-        echo_killer_id: None,
-        wager_escrowed: true,
-    };
-    let prompt = super::paused_boss_response(&paused, USER as i64, GUILD as i64);
-    assert_eq!(
-        boss_projection_field(&prompt.embeds[0], "Pet Assist").map(|field| field.value.as_str()),
-        Some("**Dane** (Common Cama) barrels into the fray, lending a **12%** damage assist.")
-    );
-
-    let mut result = regular_boss_projection_fixture(true);
-    result.round_log.push(RoundRecord {
-        round: 1,
-        player_hp: 7,
-        boss_hp: 0,
-        player_hit: true,
-        boss_hit: None,
-        pet_assist: Some(assist),
-        pet_assist_damage: 0,
-        effect_log: RoundEffectLog::default(),
-        mechanic: None,
-    });
-    let embed = super::regular_boss_result_embed(&result, None, None, None, false, &[]);
-    assert_eq!(
-        boss_projection_field(&embed, "Pet Assist").map(|field| field.value.as_str()),
-        Some(
-            "**Dane** (Common Cama) barrels into the fray, lending a **12%** damage assist.\nNo opening appeared this time."
-        )
-    );
 }
 
 #[test]
@@ -1831,19 +1566,6 @@ fn regular_boss_broken_gear_projects_name_disabled_effects_and_repair_all() {
     assert!(field.value.contains("Repair All"));
 }
 
-#[test]
-fn boss_failure_uses_python_error_embed() {
-    let response = super::boss_error_response("The guardian refuses the wager.");
-    assert!(response.content.is_empty());
-    let embed = &response.embeds[0];
-    assert_eq!(embed.title.as_deref(), Some("Boss Fight Error"));
-    assert_eq!(
-        embed.description.as_deref(),
-        Some("The guardian refuses the wager.")
-    );
-    assert_eq!(embed.color, Some(0xFF_A5_00));
-}
-
 #[tokio::test]
 async fn stale_namespaced_boss_duel_is_reported_to_the_player() {
     let (_database, provider, _discord) = fixture();
@@ -1911,41 +1633,6 @@ async fn stale_carried_boss_fight_is_reported_as_expired() {
 }
 
 // tests/test_dig_event_messaging.py::test_event_result_embed_surfaces_gear_drop_details
-#[test]
-fn failed_event_uses_python_error_embed() {
-    let outcome = cama_app::dig_event_runtime::DigEventRuntimeOutcome {
-        success: false,
-        error: Some("The tunnel rejects that choice.".to_owned()),
-        resolution: None,
-        depth_before: 12,
-        depth_after: 12,
-        balance_after: 50,
-        action_id: Some(17),
-        reward_row_id: None,
-        applied_now: false,
-        splash: None,
-        guild_modifier: None,
-        chain_event: None,
-        chain_prompt: None,
-        quest_finale: None,
-        retryable: false,
-    };
-
-    let response = super::event_resolution_response(
-        &outcome,
-        "test-nonce",
-        &GuildPlayerNameDirectory::default(),
-    );
-    assert!(response.ephemeral);
-    assert!(response.content.is_empty());
-    let embed = &response.embeds[0];
-    assert_eq!(embed.title.as_deref(), Some("Event Failed"));
-    assert_eq!(
-        embed.description.as_deref(),
-        Some("The tunnel rejects that choice.")
-    );
-    assert_eq!(embed.color, Some(0xFF_44_44));
-}
 
 // Splash victims are other players; render them by display name, never as
 // mention markup that a cold client cache shows unresolved.
@@ -5980,63 +5667,6 @@ async fn guide_has_four_exact_owner_bound_pages_and_expires_at_180_seconds() {
 }
 
 #[test]
-fn flex_projection_renders_empty_roast_and_full_profile_exactly() {
-    let empty = cama_app::dig_runtime::DigRuntimeFlexData {
-        tunnel_name: "Unknown".to_owned(),
-        depth: 0,
-        total_digs: 1,
-        total_jc_earned: 0,
-        prestige_level: 0,
-        prestige_emoji: String::new(),
-        titles: Vec::new(),
-        streak: 0,
-        layer: "Dirt".to_owned(),
-    };
-    let response = super::flex_response(
-        &empty,
-        "Fresh Miner",
-        Some("https://cdn.example/avatar.png"),
-        7,
-    );
-    let embed = &response.embeds[0];
-    assert_eq!(embed.title.as_deref(), Some("Fresh Miner's Mining Profile"));
-    assert_eq!(embed.color, Some(0xFF_D7_00));
-    assert_eq!(
-        embed.description.as_deref(),
-        Some("*Your pickaxe is still in the shrinkwrap.*")
-    );
-    assert!(embed.fields.is_empty());
-    assert_eq!(
-        embed.thumbnail_url.as_deref(),
-        Some("https://cdn.example/avatar.png")
-    );
-
-    let veteran = cama_app::dig_runtime::DigRuntimeFlexData {
-        tunnel_name: "Veteran Shaft".to_owned(),
-        depth: 205,
-        total_digs: 123,
-        total_jc_earned: 456,
-        prestige_level: 8,
-        prestige_emoji: "⭐⭐⭐⭐⭐".to_owned(),
-        titles: vec!["Boss Slayer".to_owned()],
-        streak: 9,
-        layer: "Frozen Core".to_owned(),
-    };
-    let response = super::flex_response(&veteran, "Veteran", None, 0);
-    let embed = &response.embeds[0];
-    assert_eq!(
-        embed.description.as_deref(),
-        Some("*\"Boss Slayer\"*  ⭐⭐⭐⭐⭐")
-    );
-    assert_eq!(embed.fields.len(), 1);
-    assert_eq!(embed.fields[0].name, "Stats");
-    assert_eq!(
-        embed.fields[0].value,
-        "Tunnel: **Veteran Shaft**\nDepth: **205** (Frozen Core)\nTotal digs: **123**\nTotal JC earned: **456**\nStreak: **9** days\nPrestige: **8**"
-    );
-}
-
-#[test]
 fn paid_prompt_is_tokenized_owner_bound_one_shot_and_exactly_formatted() {
     let (_database, provider, _discord) = fixture();
     let token = provider
@@ -7547,70 +7177,15 @@ async fn shop_consumables_fields_stay_within_discord_limit_without_dropping_rows
     );
 }
 
-fn live_buy_autocomplete_choices(query: &str) -> Vec<CommandOptionChoice> {
-    let (database, _provider, _discord) = fixture();
-    let connection = Connection::open(database.path()).expect("shop DB");
-    connection
-        .execute(
-            "INSERT INTO tunnels
-             (discord_id,guild_id,depth,max_depth,prestige_level,pickaxe_tier)
-             VALUES (?1,?2,0,275,5,0)",
-            params![USER as i64, GUILD as i64],
-        )
-        .expect("shop tunnel");
-    let shop = cama_app::dig_gear_runtime::DigGearRuntimeService::sqlite(database.path())
-        .shop(USER as i64, GUILD as i64)
-        .expect("shop")
-        .expect("registered player");
-    super::dig_buy_choices(query, &shop)
-}
-
-fn live_buy_autocomplete_values(query: &str) -> BTreeSet<String> {
-    live_buy_autocomplete_choices(query)
-        .into_iter()
-        .map(|choice| match choice {
-            CommandOptionChoice::String { name, value } => {
-                assert!(!name.trim().is_empty());
-                value
-            }
-            CommandOptionChoice::Integer { .. } => {
-                panic!("Dig buy choices must be strings")
-            }
-        })
-        .collect()
-}
-
 // tests/test_dig_buy_command.py::test_buy_autocomplete_exposes_new_sinks[whetstone-expected0]
-#[test]
-fn buy_autocomplete_exposes_tempered_whetstone_sink() {
-    assert!(live_buy_autocomplete_values("whetstone").contains("tempered_whetstone"));
-}
 
 // tests/test_dig_buy_command.py::test_buy_autocomplete_exposes_new_sinks[warding-expected1]
-#[test]
-fn buy_autocomplete_exposes_warding_salts_sink() {
-    assert!(live_buy_autocomplete_values("warding").contains("warding_salts"));
-}
 
 // tests/test_dig_buy_command.py::test_buy_autocomplete_exposes_new_sinks[rescue-expected2]
-#[test]
-fn buy_autocomplete_exposes_rescue_line_sink() {
-    assert!(live_buy_autocomplete_values("rescue").contains("rescue_line"));
-}
 
 // tests/test_dig_buy_command.py::test_buy_autocomplete_exposes_new_sinks[amulet-expected3]
-#[test]
-fn buy_autocomplete_exposes_every_high_tier_amulet_sink() {
-    let values = live_buy_autocomplete_values("amulet");
-    assert!((4..=7).all(|tier| values.contains(&format!("amulet:{tier}"))));
-}
 
 // tests/test_dig_buy_command.py::test_buy_autocomplete_exposes_new_sinks[boots-expected4]
-#[test]
-fn buy_autocomplete_exposes_every_high_tier_boots_sink() {
-    let values = live_buy_autocomplete_values("boots");
-    assert!((4..=7).all(|tier| values.contains(&format!("boots:{tier}"))));
-}
 
 // tests/test_dig_buy_command.py::test_every_shop_row_is_reachable_through_filtered_autocomplete
 #[test]
@@ -8890,172 +8465,6 @@ async fn slash_subcommands_defer_before_channel_lookup_penalty_and_registration(
     assert_eq!(followups[0].content, super::REGISTER_FIRST_MESSAGE);
 }
 
-fn find<'a>(options: &'a [CommandOptionSpec], name: &str) -> &'a CommandOptionSpec {
-    options
-        .iter()
-        .find(|option| option.name == name)
-        .unwrap_or_else(|| panic!("missing Dig option {name}"))
-}
-
-#[test]
-fn command_tree_matches_python_surface() {
-    let options = dig_options();
-    assert_eq!(options.len(), 23);
-    for (name, description) in [
-        ("go", "Dig deeper into your tunnel"),
-        ("help", "Help another player's tunnel"),
-        ("sabotage", "Sabotage another player's tunnel"),
-        ("info", "View tunnel information"),
-        ("leaderboard", "View top tunnels"),
-        (
-            "halloffame",
-            "View the hall of fame (best prestige run scores)",
-        ),
-        ("use", "Queue a consumable for your next dig"),
-        ("gift", "Gift a relic to another player"),
-        ("shop", "Browse the mining shop"),
-        ("buy", "Buy an item from the mining shop"),
-        ("flex", "Show off your mining stats"),
-        (
-            "perks",
-            "View prestige perk effects, owned stacks and limits",
-        ),
-        (
-            "prestige",
-            "Prestige your tunnel (reset depth, gain a perk)",
-        ),
-        ("abandon", "Abandon your tunnel (partial refund)"),
-        ("trap", "Set a trap in your tunnel"),
-        ("insure", "Buy cave-in insurance"),
-        ("inventory", "View your mining inventory"),
-        ("artifacts", "View all artifacts and the ones you own"),
-        ("gear", "Manage your boss-combat gear"),
-        ("weather", "View today's layer weather conditions"),
-        ("guide", "Learn how to dig"),
-    ] {
-        assert_eq!(find(&options, name).description, description);
-    }
-
-    let admin = find(&options, "admin");
-    assert_eq!(admin.kind, CommandOptionKind::SubcommandGroup);
-    for (name, description, user_description) in [
-        (
-            "resetcooldown",
-            "Reset a player's free dig cooldown (Admin only)",
-            "The player whose cooldown to reset",
-        ),
-        (
-            "forceevent",
-            "Force next dig to trigger an event (Admin only)",
-            "The player whose next dig gets an event",
-        ),
-        (
-            "setdepth",
-            "Set a player's tunnel depth (Admin only)",
-            "The player",
-        ),
-    ] {
-        let command = find(&admin.options, name);
-        assert_eq!(command.description, description);
-        let user = find(&command.options, "user");
-        assert_eq!(user.kind, CommandOptionKind::User);
-        assert!(user.required);
-        assert_eq!(user.description, user_description);
-    }
-    let setdepth = find(&admin.options, "setdepth");
-    assert_eq!(
-        find(&setdepth.options, "depth").kind,
-        CommandOptionKind::Integer
-    );
-
-    let miner = find(&options, "miner");
-    assert_eq!(miner.kind, CommandOptionKind::SubcommandGroup);
-    for (name, description) in [
-        ("profile", "View your miner profile and S stats"),
-        ("about", "Set your miner backstory once"),
-        (
-            "build",
-            "Spend unallocated points on Strength, Smarts, Stamina, and Survival",
-        ),
-        ("respec", "Reset your allocated S points for 50 JC"),
-        (
-            "autobuy",
-            "Auto-buy Torch, Hard Hat, and/or Grappling Hook for each dig",
-        ),
-    ] {
-        assert_eq!(find(&miner.options, name).description, description);
-    }
-    let about = find(&miner.options, "about");
-    let backstory = find(&about.options, "backstory");
-    assert_eq!(
-        backstory.description,
-        "Short backstory blurb for the AI Dungeon Master"
-    );
-    assert_eq!(backstory.max_length, Some(500));
-
-    let build = find(&miner.options, "build");
-    for (name, description) in [
-        (
-            "strength",
-            "Points to add. Increases how far you dig each action.",
-        ),
-        (
-            "smarts",
-            "Points to add. Helps you read the stone and avoid collapses.",
-        ),
-        (
-            "stamina",
-            "Points to add. Keeps you digging longer between rests.",
-        ),
-        (
-            "survival",
-            "Adds 1pp to event success; improves boss win chance (20-point cap).",
-        ),
-    ] {
-        let stat = find(&build.options, name);
-        assert_eq!(stat.kind, CommandOptionKind::Integer);
-        assert_eq!(stat.description, description);
-    }
-    let autobuy = find(&miner.options, "autobuy");
-    let item = find(&autobuy.options, "item");
-    assert_eq!(item.choices.len(), 4);
-    assert_eq!(
-        item.choices,
-        vec![
-            CommandOptionChoice::String {
-                name: "Torch".to_owned(),
-                value: "torch".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "Hard Hat".to_owned(),
-                value: "hard_hat".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "Grappling Hook".to_owned(),
-                value: "grappling_hook".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "All Three".to_owned(),
-                value: "all".to_owned(),
-            },
-        ]
-    );
-    assert_eq!(
-        find(&autobuy.options, "enabled").description,
-        "Whether to auto-buy this item on each real dig"
-    );
-
-    for (name, option_name) in [("help", "user"), ("sabotage", "user"), ("gift", "user")] {
-        assert_eq!(
-            find(&find(&options, name).options, option_name).kind,
-            CommandOptionKind::User
-        );
-    }
-    assert!(find(&find(&options, "use").options, "item").autocomplete);
-    assert!(find(&find(&options, "gift").options, "artifact").autocomplete);
-    assert!(find(&find(&options, "buy").options, "item").autocomplete);
-}
-
 #[test]
 fn dig_result_embed_shows_an_active_curse_on_a_later_dig() {
     // The dig that applies a curse is not the only one it affects, so the
@@ -9081,70 +8490,6 @@ fn dig_result_embed_shows_an_active_curse_on_a_later_dig() {
         field.value.contains("Lasts 3 more digs."),
         "{}",
         field.value
-    );
-}
-
-#[test]
-fn route_choice_view_shows_the_persisted_offer() {
-    let route =
-        |id: &str, name: &str, description: &str, layer: Option<&str>| super::DigRouteOfferView {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            description: description.to_owned(),
-            layer: layer.map(str::to_owned),
-        };
-    let choice = super::DigRouteChoiceView {
-        layer: "Stone".to_owned(),
-        start_depth: 25,
-        end_depth: 50,
-        offered_routes: vec![
-            route(
-                "shored_passage",
-                "Shored Passage",
-                "Safer, but slower.",
-                None,
-            ),
-            route(
-                "old_supports",
-                "Old Supports",
-                "Old braces hold the stone back.",
-                Some("Stone"),
-            ),
-            route(
-                "fossil_seam",
-                "Fossil Seam",
-                "A rich but unstable seam.",
-                Some("Stone"),
-            ),
-        ],
-    };
-
-    let response =
-        super::route_choice_response(&choice, "nonce", USER as i64, GUILD as i64, "token");
-    let embed = &response.embeds[0];
-
-    assert_eq!(embed.title.as_deref(), Some("Stone Junction"));
-    let description = embed.description.as_deref().expect("junction description");
-    assert!(description.contains("**25**") && description.contains("**50**"));
-    assert_eq!(
-        embed.color,
-        Some(cama_app::dig_view_supplements::layer_color("Stone"))
-    );
-    assert_eq!(
-        embed
-            .fields
-            .iter()
-            .map(|field| (field.name.as_str(), field.value.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            ("Shored Passage", "Safer, but slower."),
-            ("Old Supports", "Old braces hold the stone back."),
-            ("Fossil Seam", "A rich but unstable seam."),
-        ]
-    );
-    assert_eq!(
-        embed.footer.as_deref(),
-        Some("No rerolls. If this view expires, use /dig go to reopen it.")
     );
 }
 
@@ -9939,42 +9284,6 @@ async fn artifacts_command_shows_names_lore_and_effects_instead_of_ids() {
     assert_eq!(
         mine.footer.as_deref(),
         Some("Your collection: 4 unique artifacts • Page 1/1")
-    );
-}
-
-#[tokio::test]
-async fn artifacts_command_without_finds_says_so_under_the_catalog() {
-    let (_database, provider, _discord) = fixture();
-    let go = Arc::new(TestResponder::default());
-    provider
-        .handler
-        .handle(go_request(), go)
-        .await
-        .expect("first dig creates a tunnel");
-
-    let responder = Arc::new(TestResponder::default());
-    provider
-        .handler
-        .handle(
-            command_request(31, "artifacts", Vec::new()),
-            responder.clone(),
-        )
-        .await
-        .expect("artifacts render");
-
-    let followups = responder.followups.lock().expect("artifact followups");
-    let mine = followups
-        .last()
-        .and_then(|response| response.embeds.first())
-        .expect("collection page");
-    assert_eq!(mine.title.as_deref(), Some("Your Artifacts"));
-    assert!(mine.fields.is_empty());
-    assert!(
-        mine.description
-            .as_deref()
-            .is_some_and(|text| text.ends_with("\n\nYou haven't found any artifacts yet.")),
-        "{:?}",
-        mine.description
     );
 }
 

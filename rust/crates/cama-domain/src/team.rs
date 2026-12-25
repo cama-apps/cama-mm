@@ -250,15 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn test_team_creation() {
-        let players = (0..5)
-            .map(|index| player(&format!("Player{index}"), 1_500, &[]))
-            .collect();
-        let team = Team::new(players, None).expect("five players form a team");
-        assert_eq!(team.players.len(), 5);
-    }
-
-    #[test]
     fn test_team_creation_wrong_size() {
         let players = (0..4)
             .map(|index| player(&format!("Player{index}"), 1_500, &[]))

@@ -209,14 +209,8 @@ impl DeadlockRepository {
         }
         let mut conn = open_runtime_connection(&self.path)?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let owner: Option<i64> = transaction
-            .query_row(
-                "SELECT discord_id FROM (SELECT discord_id FROM player_steam_ids WHERE steam_id=?1 UNION SELECT discord_id FROM players WHERE steam_id=?1 UNION SELECT discord_id FROM deadlock_players WHERE steam_id=?1) WHERE discord_id<>?2 LIMIT 1",
-                params![steam,user],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if owner.is_some_and(|id| id != user) {
+        if cama_db_core::steam_identity::steam_id_other_owner(&transaction, user, steam)?.is_some()
+        {
             return Err(invalid("Steam account belongs to another player"));
         }
         let previous: Option<i64> = transaction

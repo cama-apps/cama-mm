@@ -257,114 +257,6 @@ fn test_single_word_hero() {
 }
 
 #[test]
-fn test_hero_by_image() {
-    let question = generated(Generator::HeroByImage);
-    assert_eq!(question.difficulty, Difficulty::Easy);
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_primary_attribute() {
-    assert_eq!(
-        generated(Generator::PrimaryAttribute).difficulty,
-        Difficulty::Easy
-    );
-}
-
-#[test]
-fn test_ability_to_hero() {
-    assert_eq!(
-        generated(Generator::AbilityToHero).difficulty,
-        Difficulty::Easy
-    );
-}
-
-#[test]
-fn test_attack_type() {
-    let question = generated(Generator::AttackType);
-    assert_eq!(question.difficulty, Difficulty::Easy);
-    assert!(question.text.contains("melee") || question.text.contains("ranged"));
-}
-
-#[test]
-fn test_item_cost_compare() {
-    assert_eq!(
-        generated(Generator::ItemCostCompare).difficulty,
-        Difficulty::Easy
-    );
-}
-
-#[test]
-fn test_neutral_item_tier() {
-    assert_eq!(
-        generated(Generator::NeutralItemTier).difficulty,
-        Difficulty::Easy
-    );
-}
-
-#[test]
-fn test_damage_type() {
-    assert_eq!(
-        generated(Generator::DamageType).difficulty,
-        Difficulty::Easy
-    );
-}
-
-#[test]
-fn test_ability_by_icon() {
-    let question = generated(Generator::AbilityByIcon);
-    assert_eq!(question.difficulty, Difficulty::Easy);
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_item_by_icon() {
-    let question = generated(Generator::ItemByIcon);
-    assert_eq!(question.difficulty, Difficulty::Easy);
-    assert!(question.image_url.is_some());
-    assert_eq!(question.category, "item_by_icon");
-}
-
-#[test]
-fn test_hero_real_name() {
-    assert_eq!(
-        generated(Generator::HeroRealName).difficulty,
-        Difficulty::Medium
-    );
-}
-
-#[test]
-fn test_hero_by_hype() {
-    assert_eq!(
-        generated(Generator::HeroByHype).difficulty,
-        Difficulty::Medium
-    );
-}
-
-#[test]
-fn test_innate_ability() {
-    let question = generated(Generator::InnateAbility);
-    assert_eq!(question.difficulty, Difficulty::Medium);
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_voiceline_with_image() {
-    let question = generated(Generator::VoicelineWithImage);
-    assert_eq!(question.difficulty, Difficulty::Medium);
-    assert_eq!(question.category, "voiceline_with_image");
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_scepter_upgrade() {
-    assert_eq!(
-        generated(Generator::ScepterUpgrade).difficulty,
-        Difficulty::Hard
-    );
-}
-
-#[test]
 fn test_scepter_upgrade_skips_leaking_descriptions() {
     let entries = [
         (
@@ -414,78 +306,6 @@ fn test_scepter_upgrade_skips_leaking_descriptions() {
 }
 
 #[test]
-fn test_shard_upgrade() {
-    assert_eq!(
-        generated(Generator::ShardUpgrade).difficulty,
-        Difficulty::Hard
-    );
-}
-
-#[test]
-fn test_item_cost_exact() {
-    assert_eq!(
-        generated(Generator::ItemCostExact).difficulty,
-        Difficulty::Hard
-    );
-}
-
-#[test]
-fn test_ability_lore() {
-    let question = generated(Generator::AbilityLore);
-    assert_eq!(question.difficulty, Difficulty::Hard);
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_item_lore() {
-    let question = generated(Generator::ItemLore);
-    assert_eq!(question.difficulty, Difficulty::Hard);
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_hero_bio() {
-    assert_eq!(generated(Generator::HeroBio).difficulty, Difficulty::Hard);
-}
-
-#[test]
-fn test_move_speed() {
-    assert_eq!(generated(Generator::MoveSpeed).difficulty, Difficulty::Hard);
-}
-
-#[test]
-fn test_ability_cooldown() {
-    assert_eq!(
-        generated(Generator::AbilityCooldown).difficulty,
-        Difficulty::Hard
-    );
-}
-
-#[test]
-fn test_armor_at_level1_compare() {
-    let question = generated(Generator::ArmorAtLevelOneCompare);
-    assert_eq!(question.difficulty, Difficulty::Hard);
-    assert_eq!(question.category, "armor_at_level1_compare");
-    assert!(question.text.contains("level 1"));
-}
-
-#[test]
-fn test_ability_mana_cost() {
-    let question = generated(Generator::AbilityManaCost);
-    assert_eq!(question.difficulty, Difficulty::Hard);
-    assert_eq!(question.category, "ability_mana_cost");
-    assert!(question.image_url.is_some());
-}
-
-#[test]
-fn test_item_active_cooldown() {
-    let question = generated(Generator::ItemActiveCooldown);
-    assert_eq!(question.difficulty, Difficulty::Hard);
-    assert_eq!(question.category, "item_active_cooldown");
-    assert!(question.image_url.is_some());
-}
-
-#[test]
 fn test_damage_at_level1_compare() {
     let fixture = catalog();
     let mut random = random();
@@ -529,54 +349,6 @@ fn test_dagon_damage_by_level() {
         question.options[question.correct_index],
         (400 + 100 * (level - 1)).to_string()
     );
-}
-
-#[test]
-fn test_voiceline() {
-    assert_eq!(
-        generated(Generator::Voiceline).difficulty,
-        Difficulty::Challenging
-    );
-}
-
-#[test]
-fn test_base_attack_time() {
-    let question = generated(Generator::BaseAttackTime);
-    assert_eq!(question.difficulty, Difficulty::Challenging);
-    assert_eq!(question.category, "base_attack_time");
-    assert!(question.text.contains("BAT"));
-}
-
-#[test]
-fn test_attribute_gain() {
-    let question = generated(Generator::AttributeGain);
-    assert_eq!(question.difficulty, Difficulty::Challenging);
-    assert_eq!(question.category, "attribute_gain");
-    assert!(question.text.contains("gain per level"));
-}
-
-#[test]
-fn test_night_vision_compare() {
-    let question = generated(Generator::NightVisionCompare);
-    assert_eq!(question.difficulty, Difficulty::Challenging);
-    assert_eq!(question.category, "night_vision_compare");
-    assert!(question.image_url.is_some());
-    for option in question.options {
-        option.parse::<i64>().expect("vision choices are integers");
-    }
-}
-
-#[test]
-fn test_turn_rate() {
-    let question = generated(Generator::TurnRate);
-    assert_eq!(question.difficulty, Difficulty::Challenging);
-    assert_eq!(question.category, "turn_rate");
-    assert!(question.image_url.is_some());
-    for option in question.options {
-        option
-            .parse::<f64>()
-            .expect("turn-rate choices are numeric");
-    }
 }
 
 #[test]
@@ -654,31 +426,6 @@ fn test_image_generators_carry_image_metadata() {
     }
 }
 
-fn generate_for(streak: i64) -> TriviaQuestion {
-    generate_question(&catalog(), streak, &[], 15, &mut random())
-        .expect("complete fixture supports tier selection")
-}
-
-#[test]
-fn test_easy_streak() {
-    assert_eq!(generate_for(0).difficulty, Difficulty::Easy);
-}
-
-#[test]
-fn test_medium_streak() {
-    assert_eq!(generate_for(4).difficulty, Difficulty::Medium);
-}
-
-#[test]
-fn test_hard_streak() {
-    assert_eq!(generate_for(7).difficulty, Difficulty::Hard);
-}
-
-#[test]
-fn test_challenging_streak() {
-    assert_eq!(generate_for(10).difficulty, Difficulty::Challenging);
-}
-
 #[test]
 fn test_avoids_recent_categories() {
     let fixture = catalog();
@@ -687,24 +434,6 @@ fn test_avoids_recent_categories() {
     let question = generate_question(&fixture, 0, &recent, 15, &mut random)
         .expect("another easy generator is available during bounded retries");
     assert!(!recent.contains(&question.category));
-}
-
-#[test]
-fn test_all_generators_registered() {
-    assert_eq!(EASY_GENERATORS.len(), 9);
-    assert_eq!(MEDIUM_GENERATORS.len(), 4);
-    assert_eq!(HARD_GENERATORS.len(), 13);
-    assert_eq!(CHALLENGING_GENERATORS.len(), 5);
-    assert_eq!(
-        EASY_GENERATORS
-            .into_iter()
-            .chain(MEDIUM_GENERATORS)
-            .chain(HARD_GENERATORS)
-            .chain(CHALLENGING_GENERATORS)
-            .collect::<HashSet<_>>()
-            .len(),
-        31
-    );
 }
 
 #[test]

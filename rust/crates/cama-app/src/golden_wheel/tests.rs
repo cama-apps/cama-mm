@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use super::*;
 
 fn static_golden() -> Vec<WheelWedge> {
@@ -17,72 +15,6 @@ fn representative_economy<'a>(
         total_positive_balance: 25_000,
         bottom_player_balances,
     }
-}
-
-#[test]
-fn test_golden_wheel_has_24_wedges() {
-    assert_eq!(static_golden().len(), 24);
-}
-
-#[test]
-fn test_golden_wheel_all_overextended_negative() {
-    let overextended = static_golden()
-        .into_iter()
-        .filter(|wedge| wedge.color == "#4a3000")
-        .collect::<Vec<_>>();
-    assert_eq!(overextended.len(), 2);
-    assert!(
-        overextended
-            .iter()
-            .all(|wedge| { matches!(wedge.value, WheelValue::Numeric(value) if value < 0) })
-    );
-}
-
-#[test]
-fn test_golden_wheel_contains_crown_jewel() {
-    let wedges = static_golden();
-    let crown = wedges
-        .iter()
-        .filter(|wedge| wedge.color == "#fffacd")
-        .collect::<Vec<_>>();
-    assert_eq!(crown.len(), 1);
-    assert_eq!(crown[0].label, "250");
-    assert_eq!(crown[0].value, WheelValue::Numeric(250));
-}
-
-#[test]
-fn test_golden_wheel_contains_new_mechanics() {
-    let values = static_golden()
-        .into_iter()
-        .filter_map(|wedge| match wedge.value {
-            WheelValue::Mechanic(value) => Some(value),
-            WheelValue::Numeric(_) => None,
-        })
-        .collect::<HashSet<_>>();
-    for mechanic in [
-        WheelMechanic::Heist,
-        WheelMechanic::MarketCrash,
-        WheelMechanic::CompoundInterest,
-        WheelMechanic::TrickleDown,
-        WheelMechanic::Dividend,
-        WheelMechanic::HostileTakeover,
-        WheelMechanic::Recession,
-    ] {
-        assert!(values.contains(&mechanic), "missing {mechanic:?}");
-    }
-}
-
-#[test]
-fn test_golden_wheel_contains_shell_mechanics() {
-    let values = static_golden()
-        .into_iter()
-        .filter_map(|wedge| match wedge.value {
-            WheelValue::Mechanic(value) => Some(value),
-            WheelValue::Numeric(_) => None,
-        })
-        .collect::<HashSet<_>>();
-    assert!(values.contains(&WheelMechanic::RedShell));
-    assert!(values.contains(&WheelMechanic::BlueShell));
 }
 
 #[test]
@@ -138,16 +70,5 @@ fn test_live_golden_wheel_in_rainbow_order() {
             .iter()
             .map(|wedge| wedge.color)
             .collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn test_heist_appears_twice() {
-    assert_eq!(
-        static_golden()
-            .iter()
-            .filter(|wedge| wedge.value == WheelValue::Mechanic(WheelMechanic::Heist))
-            .count(),
-        2
     );
 }

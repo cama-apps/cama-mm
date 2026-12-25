@@ -653,12 +653,10 @@ fn index(seed: u64, salt: u64, len: usize) -> usize {
 
 /// FNV-1a over `parts`, so each pool picks independently of the others.
 fn mix_text(parts: &[&str]) -> u64 {
-    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    let mut hash = cama_domain::digest::FNV1A_64_OFFSET_BASIS;
     for part in parts {
-        for byte in part.bytes().chain([0xFF]) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01B3);
-        }
+        hash = cama_domain::digest::fnv1a_64_update(hash, part.as_bytes());
+        hash = cama_domain::digest::fnv1a_64_update(hash, &[0xFF]);
     }
     hash
 }

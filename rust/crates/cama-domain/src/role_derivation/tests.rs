@@ -188,22 +188,3 @@ fn test_missing_ward_data_on_a_farm_tie_is_rejected_not_guessed() {
         Err(DerivationFailure::TiedFarmPriority)
     );
 }
-
-#[test]
-fn test_every_accepted_result_is_a_permutation_of_one_through_five() {
-    let accepted = [
-        standard_team(),
-        [
-            LaneStats::new(LANE_SAFE, 4_000),
-            LaneStats::new(LANE_MID, 3_800),
-            LaneStats::new(LANE_OFF, 3_000),
-            LaneStats::new(LANE_ROAM, 1_600),
-            LaneStats::new(LANE_SAFE, 1_500),
-        ],
-    ];
-    for team in accepted {
-        let mut positions = derive_positions(&team).expect("accepted shape");
-        positions.sort_unstable();
-        assert_eq!(positions, ["1", "2", "3", "4", "5"]);
-    }
-}

@@ -359,7 +359,8 @@ impl DigFlavorRepository {
         let outcome = if won.unwrap_or(0) != 0 { "won" } else { "lost" };
         let mut summary = format!("Most recent inhouse: {outcome}");
         if let Some(side) = side.filter(|side| !side.is_empty()) {
-            summary.push_str(&format!(", on {side}"));
+            use std::fmt::Write as _;
+            let _ = write!(summary, ", on {side}");
         }
         summary.push('.');
         Ok(summary)
@@ -845,8 +846,7 @@ fn load_names(
 }
 
 fn cheer_ids(raw: Option<&str>) -> Vec<i64> {
-    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_array().cloned())
+    raw.and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|entry| entry.get("cheerer_id").and_then(Value::as_i64))
@@ -903,7 +903,10 @@ fn parse_buffs(raw: Option<String>) -> Result<Vec<DigFlavorBuff>, DigFlavorRepos
             message: error.to_string(),
         }
     })?;
-    let entries = value.as_array().cloned().unwrap_or_else(|| vec![value]);
+    let entries = match value {
+        Value::Array(entries) => entries,
+        other => vec![other],
+    };
     Ok(entries
         .into_iter()
         .filter_map(|entry| {

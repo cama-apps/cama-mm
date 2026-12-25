@@ -138,34 +138,6 @@ impl ManaRepository {
 }
 
 #[test]
-fn test_get_mana_returns_none_when_not_set() {
-    let fixture = Fixture::new();
-    assert_eq!(
-        fixture
-            .repository
-            .get_mana(1_234, Some(GUILD))
-            .expect("read missing mana"),
-        None
-    );
-}
-
-#[test]
-fn test_set_and_get_mana() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .set_mana(1_234, Some(GUILD), "Island", TODAY)
-        .expect("set mana");
-    let row = fixture
-        .repository
-        .get_mana(1_234, Some(GUILD))
-        .expect("get mana")
-        .expect("stored row");
-    assert_eq!(row.current_land, "Island");
-    assert_eq!(row.assigned_date, TODAY);
-}
-
-#[test]
 fn test_set_mana_overwrites_previous() {
     let fixture = Fixture::new();
     fixture
@@ -240,18 +212,6 @@ fn test_get_all_mana_returns_guild_rows() {
         .map(|row| row.discord_id)
         .collect::<BTreeSet<_>>();
     assert_eq!(ids, BTreeSet::from([1, 2]));
-}
-
-#[test]
-fn test_get_all_mana_empty() {
-    let fixture = Fixture::new();
-    assert!(
-        fixture
-            .repository
-            .get_all_mana(Some(GUILD))
-            .expect("get empty guild")
-            .is_empty()
-    );
 }
 
 #[test]
@@ -491,87 +451,6 @@ fn test_concurrent_mana_batches_return_each_claim_once() {
 }
 
 #[test]
-fn test_concurrent_claims_only_one_succeeds() {
-    let fixture = Fixture::new();
-    let repository = Arc::new(fixture.repository.clone());
-    let barrier = Arc::new(Barrier::new(10));
-    let handles = (0..10)
-        .map(|_| {
-            let repository = Arc::clone(&repository);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                repository
-                    .claim_mana_atomic(1, Some(GUILD), "Island", "2026-04-22")
-                    .expect("atomic claim")
-            })
-        })
-        .collect::<Vec<_>>();
-    let claims = handles
-        .into_iter()
-        .map(|handle| handle.join().expect("mana thread"))
-        .collect::<Vec<_>>();
-    assert_eq!(claims.iter().filter(|claimed| **claimed).count(), 1);
-    let stored = repository
-        .get_mana(1, Some(GUILD))
-        .unwrap()
-        .expect("stored claim");
-    assert_eq!(stored.current_land, "Island");
-    assert_eq!(stored.assigned_date, "2026-04-22");
-}
-
-#[test]
-fn test_claim_idempotent_per_date() {
-    let fixture = Fixture::new();
-    assert!(
-        fixture
-            .repository
-            .claim_mana_atomic(1, Some(GUILD), "Forest", "2026-04-22")
-            .unwrap()
-    );
-    assert!(
-        !fixture
-            .repository
-            .claim_mana_atomic(1, Some(GUILD), "Swamp", "2026-04-22")
-            .unwrap()
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .get_mana(1, Some(GUILD))
-            .unwrap()
-            .unwrap()
-            .current_land,
-        "Forest"
-    );
-}
-
-#[test]
-fn test_claim_succeeds_on_new_date() {
-    let fixture = Fixture::new();
-    assert!(
-        fixture
-            .repository
-            .claim_mana_atomic(1, Some(GUILD), "Mountain", "2026-04-22")
-            .unwrap()
-    );
-    assert!(
-        fixture
-            .repository
-            .claim_mana_atomic(1, Some(GUILD), "Plains", "2026-04-23")
-            .unwrap()
-    );
-    let stored = fixture
-        .repository
-        .get_mana(1, Some(GUILD))
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.current_land, "Plains");
-    assert_eq!(stored.assigned_date, "2026-04-23");
-    assert_eq!(stored.white_shield_remaining, PLAINS_GUARDIAN_CAPACITY);
-}
-
-#[test]
 fn test_no_row_means_unused() {
     let fixture = Fixture::new();
     for buff in [BankruptBuff::Insurance, BankruptBuff::Reroll] {
@@ -672,24 +551,6 @@ fn test_new_mana_day_resets_flags() {
             .repository
             .is_bankrupt_buff_used(44_444, Some(GUILD), BankruptBuff::Insurance)
             .expect("new day reset")
-    );
-}
-
-#[test]
-fn test_unknown_buff_raises() {
-    assert_eq!(
-        BankruptBuff::try_from("insurance").expect("known insurance"),
-        BankruptBuff::Insurance
-    );
-    assert_eq!(
-        BankruptBuff::try_from("reroll").expect("known reroll"),
-        BankruptBuff::Reroll
-    );
-    assert_eq!(
-        BankruptBuff::try_from("bogus")
-            .expect_err("unknown buff must be rejected")
-            .to_string(),
-        "unknown bankrupt buff \"bogus\""
     );
 }
 

@@ -178,14 +178,7 @@ impl CurfewRepository {
     /// Whether a player row exists (mirrors `PlayerRepository.get_by_id` presence check).
     pub fn player_exists(&self, discord_id: i64, guild_id: i64) -> Result<bool, rusqlite::Error> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, guild_id],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|row| row.is_some())
+        cama_db_core::sql::player_exists(&connection, discord_id, guild_id)
     }
 
     /// Stage a strict-mode edit: the window itself is left untouched (so it
@@ -232,10 +225,12 @@ impl CurfewRepository {
             "SELECT {PENDING_CHANGE_COLUMNS} FROM player_curfew_pending_changes
              WHERE discord_id = ?1 AND guild_id = ?2"
         ))?;
-        let rows = statement
-            .query_map(params![discord_id, guild_id], row_to_pending_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows.into_iter().map(|row| (row.name, row.change)).collect())
+        statement
+            .query_map(params![discord_id, guild_id], |row| {
+                let row = row_to_pending_row(row)?;
+                Ok((row.name, row.change))
+            })?
+            .collect()
     }
 
     /// Commit every pending change whose `effective_at` has arrived. Applies
@@ -251,12 +246,14 @@ impl CurfewRepository {
             let mut statement = transaction.prepare(&format!(
                 "SELECT {PENDING_CHANGE_COLUMNS} FROM player_curfew_pending_changes"
             ))?;
-            statement
-                .query_map([], row_to_pending_row)?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .filter(|row| row.change.effective_at <= now)
-                .collect::<Vec<_>>()
+            let mut rows = Vec::new();
+            for row in statement.query_map([], row_to_pending_row)? {
+                let row = row?;
+                if row.change.effective_at <= now {
+                    rows.push(row);
+                }
+            }
+            rows
         };
         let mut applied = Vec::with_capacity(due.len());
         for row in due {

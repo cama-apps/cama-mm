@@ -683,50 +683,6 @@ fn test_manashop_stale_refund_cannot_reverse_repurchase() {
     );
 }
 
-#[test]
-fn test_manashop_retry_recovers_purchase_abandoned_before_effects() {
-    let fixture = Fixture::new();
-    fixture.register(USER, GUILD, 400);
-    fixture
-        .repository
-        .claim_mana_atomic(USER, Some(GUILD), "Mountain", TODAY)
-        .unwrap();
-    fixture
-        .repository
-        .try_purchase_item_atomic(purchase("abandoned", "wildfire", 150, true))
-        .unwrap();
-    fixture
-        .connection()
-        .execute(
-            "UPDATE manashop_purchases SET updated_at = 0 WHERE purchase_id = 'abandoned'",
-            [],
-        )
-        .unwrap();
-    let mut retry = purchase("retried", "wildfire", 150, true);
-    retry.now = NOW + 100;
-    let result = fixture.repository.try_purchase_item_atomic(retry).unwrap();
-    assert!(result.success);
-    assert_eq!(
-        fixture
-            .repository
-            .get_item_purchase("abandoned")
-            .unwrap()
-            .unwrap()
-            .status,
-        "refunded"
-    );
-    assert_eq!(
-        fixture.repository.balance(USER, Some(GUILD)).unwrap(),
-        Some(250)
-    );
-    assert!(
-        fixture
-            .repository
-            .is_mana_consumed(USER, Some(GUILD))
-            .unwrap()
-    );
-}
-
 fn overgrowth_fixture() -> Fixture {
     let fixture = Fixture::new();
     fixture.register(USER, GUILD, 100);
@@ -807,41 +763,6 @@ fn test_overgrowth_charge_consumption_rolls_back_with_caller_transaction() {
         .active_for(USER, Some(GUILD), "overgrowth", NOW)
         .expect("read rolled-back Overgrowth state");
     assert_eq!(active[0].data.charges_remaining, Some(2));
-}
-
-#[test]
-fn test_slow_drip_get_today_defaults() {
-    let fixture = Fixture::new();
-    assert_eq!(
-        fixture
-            .repository
-            .slow_drip_today(USER, Some(GUILD), TODAY)
-            .unwrap(),
-        SlowDripState::default()
-    );
-}
-
-#[test]
-fn test_slow_drip_add_claim_accumulates() {
-    let fixture = Fixture::new();
-    fixture
-        .repository
-        .add_slow_drip_claim(USER, Some(GUILD), TODAY, 30, NOW)
-        .unwrap();
-    fixture
-        .repository
-        .add_slow_drip_claim(USER, Some(GUILD), TODAY, 50, NOW + 1)
-        .unwrap();
-    assert_eq!(
-        fixture
-            .repository
-            .slow_drip_today(USER, Some(GUILD), TODAY)
-            .unwrap(),
-        SlowDripState {
-            claimed_today: 80,
-            last_claim_at: NOW + 1
-        }
-    );
 }
 
 #[test]

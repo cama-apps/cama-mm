@@ -32,7 +32,6 @@ cama-db-economy = { path = "../cama-db-economy", optional = true }
 cama-db-gameplay = { path = "../cama-db-gameplay", optional = true }
 cama-db-match = { path = "../cama-db-match", optional = true }
 cama-db-platform = { path = "../cama-db-platform", optional = true }
-cama-domain = { path = "../cama-domain" }
 
 [dev-dependencies]
 rusqlite.workspace = true

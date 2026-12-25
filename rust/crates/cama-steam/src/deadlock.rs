@@ -3,6 +3,8 @@
 //! This adapter never logs into Dota or infers a final winner from a lobby
 //! disappearing. Cache type IDs are deployment inputs: Valve does not publish
 //! them in the protobuf schema and they must be qualified against a live account.
+use crate::gc_stream::AbortOnDrop;
+use crate::handshake::{FromGc, gc_protobuf_body};
 use crate::{AuthError, AuthenticatedSteam, SteamAuth, SteamAuthConfig};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,6 @@ use steam_vent_proto_deadlock::{
 use steam_vent_proto_steam::steammessages_clientserver_2::CMsgGCClient;
 use tokio::{
     sync::{Mutex, RwLock, broadcast},
-    task::JoinHandle,
     time::timeout,
 };
 
@@ -193,20 +194,14 @@ struct ClientState {
     own_steam_id: u64,
     snapshot: DeadlockSnapshot,
 }
-struct Watcher(JoinHandle<()>);
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 #[derive(Clone)]
 pub struct DeadlockSteamClient {
     _connection: steam_vent::Connection,
     gc: Arc<Mutex<GameCoordinator>>,
     state: Arc<RwLock<ClientState>>,
     events: broadcast::Sender<DeadlockSteamEvent>,
-    _watcher: Arc<Watcher>,
-    _pump: Arc<Watcher>,
+    _watcher: Arc<AbortOnDrop>,
+    _pump: Arc<AbortOnDrop>,
     own_account_id: u32,
 }
 impl fmt::Debug for DeadlockSteamClient {
@@ -241,7 +236,7 @@ impl DeadlockSteamClient {
         // and reports overflow as EOF, so an unread subscription across the
         // handshake would otherwise end the session as soon as it starts.
         let (raw, pump) = crate::gc_stream::buffer_gc_messages(auth.connection.on::<FromGc>());
-        let pump = Watcher(pump);
+        let pump = AbortOnDrop(pump);
         let (gc, welcome) = timeout(
             COMMAND_TIMEOUT,
             auth.connection
@@ -628,10 +623,10 @@ fn spawn_watcher(
     state: &Arc<RwLock<ClientState>>,
     events: &broadcast::Sender<DeadlockSteamEvent>,
     cache_types: DeadlockCacheTypes,
-) -> Watcher {
+) -> AbortOnDrop {
     let state = state.clone();
     let events = events.clone();
-    Watcher(tokio::spawn(async move {
+    AbortOnDrop(tokio::spawn(async move {
         futures_util::pin_mut!(messages);
         let reason = loop {
             let message = match messages.next().await {
@@ -662,9 +657,17 @@ fn spawn_watcher(
         let _ = events.send(DeadlockSteamEvent::Disconnected);
     }))
 }
-const SO_OWNER_ACCOUNT: u32 = 1;
+use crate::lobby::{SO_OWNER_ACCOUNT, SO_OWNER_LOBBY};
 const SO_OWNER_PARTY: u32 = 2;
-const SO_OWNER_LOBBY: u32 = 3;
+const PROTO_MASK: u32 = 0x8000_0000;
+const GC_SO_CREATE: u32 = 21;
+const GC_SO_UPDATE: u32 = 22;
+const GC_SO_DESTROY: u32 = 23;
+const GC_SO_CACHE_SUBSCRIBED: u32 = 24;
+const GC_SO_CACHE_UNSUBSCRIBED: u32 = 25;
+const GC_SO_UPDATE_MULTIPLE: u32 = 26;
+const GC_CLIENT_WELCOME: u32 = 4004;
+const GC_CONNECTION_STATUS: u32 = 4009;
 fn apply_envelope(
     snapshot: &mut DeadlockSnapshot,
     message: &CMsgGCClient,
@@ -675,29 +678,28 @@ fn apply_envelope(
     if message.appid() != DEADLOCK_APP_ID {
         return Ok(false);
     }
-    let kind = message.msgtype() & 0x7fff_ffff;
-    if !matches!(kind, 21 | 22 | 23 | 24 | 25 | 26 | 4004 | 4009) {
+    let kind = message.msgtype() & !PROTO_MASK;
+    if !matches!(
+        kind,
+        GC_SO_CREATE
+            | GC_SO_UPDATE
+            | GC_SO_DESTROY
+            | GC_SO_CACHE_SUBSCRIBED
+            | GC_SO_CACHE_UNSUBSCRIBED
+            | GC_SO_UPDATE_MULTIPLE
+            | GC_CLIENT_WELCOME
+            | GC_CONNECTION_STATUS
+    ) {
         return Ok(false);
     }
-    let payload = message.payload();
-    if message.msgtype() & 0x8000_0000 == 0 || payload.len() < 8 {
-        return Err(NetworkError::InvalidHeader.into());
-    }
-    let header_len = u32::from_le_bytes(
-        payload[4..8]
-            .try_into()
-            .map_err(|_| NetworkError::InvalidHeader)?,
-    ) as usize;
-    let body = payload[8..]
-        .get(header_len..)
-        .ok_or(NetworkError::InvalidHeader)?;
+    let body = gc_protobuf_body(message)?;
     let previous = snapshot.clone();
     match kind {
-        4004 => {
+        GC_CLIENT_WELCOME => {
             *welcome_seen = true;
             apply_welcome(snapshot, &CMsgClientWelcome::parse_from_bytes(body)?, types)?;
         }
-        4009 => {
+        GC_CONNECTION_STATUS => {
             let status = CMsgConnectionStatus::parse_from_bytes(body)?;
             if status.status.map(|v| v.value()) != Some(0) {
                 if !*welcome_seen {
@@ -706,22 +708,22 @@ fn apply_envelope(
                 return Err(DeadlockSteamError::NotReady);
             }
         }
-        24 => apply_subscribed(
+        GC_SO_CACHE_SUBSCRIBED => apply_subscribed(
             snapshot,
             &CMsgSOCacheSubscribed::parse_from_bytes(body)?,
             types,
         )?,
-        21..=23 => {
+        GC_SO_CREATE..=GC_SO_DESTROY => {
             let object = CMsgSOSingleObject::parse_from_bytes(body)?;
             apply_object(
                 snapshot,
                 object.type_id(),
                 object.object_data(),
-                kind == 23,
+                kind == GC_SO_DESTROY,
                 types,
             )?;
         }
-        25 => {
+        GC_SO_CACHE_UNSUBSCRIBED => {
             let message = CMsgSOCacheUnsubscribed::parse_from_bytes(body)?;
             let Some(owner) = message.owner_soid.as_ref() else {
                 return Ok(false);
@@ -746,7 +748,7 @@ fn apply_envelope(
                 _ => return Ok(false),
             }
         }
-        26 => {
+        GC_SO_UPDATE_MULTIPLE => {
             let update = CMsgSOMultipleObjects::parse_from_bytes(body)?;
             for object in update.objects_added.iter().chain(&update.objects_modified) {
                 apply_object(
@@ -771,7 +773,6 @@ fn apply_envelope(
     }
     Ok(*snapshot != previous)
 }
-use crate::handshake::FromGc;
 
 #[cfg(test)]
 mod tests {
@@ -969,7 +970,7 @@ mod tests {
         let (sender, receiver) = broadcast::channel(16);
         let (messages, pump) =
             crate::gc_stream::buffer_gc_messages(steam_vent_subscription(receiver));
-        let _pump = Watcher(pump);
+        let _pump = AbortOnDrop(pump);
         // Like a 30s handshake: GC traffic arrives while nobody reads the stream.
         for join_code in 1..=100 {
             sender.send(party_update(join_code)).unwrap();

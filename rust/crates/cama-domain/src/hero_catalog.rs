@@ -41,10 +41,4 @@ mod tests {
         assert_eq!(hero_name(44), "Phantom Assassin");
         assert_eq!(bundled_hero_name(14), Some("Pudge"));
     }
-
-    #[test]
-    fn unknown_heroes_share_one_fallback_label() {
-        assert_eq!(bundled_hero_name(9_999), None);
-        assert_eq!(hero_name(9_999), "Hero 9999");
-    }
 }

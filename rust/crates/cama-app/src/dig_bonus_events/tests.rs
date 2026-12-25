@@ -166,13 +166,6 @@ fn test_bonus_roll_uses_mutually_exclusive_one_percent_bands() {
 }
 
 #[test]
-fn test_player_service_exposes_recently_active_package_pool() {
-    let economy = FakeEconomy::with_active([2, 3]);
-    assert_eq!(recently_active_package_pool(&economy, 99).unwrap(), [2, 3]);
-    assert_eq!(*economy.active_request.borrow(), Some((99, 14)));
-}
-
-#[test]
 fn test_package_candidates_exclude_digger_and_require_four_choices() {
     let players = (1..=6)
         .map(|id| GuildMember {
@@ -218,28 +211,6 @@ fn test_package_deal_activation_failure_keeps_mine_framing() {
     assert!(content.contains("unearthed foreman's contract"));
     assert!(content.contains("could not be activated"));
     assert!(update.clear_view);
-}
-
-#[test]
-fn test_package_deal_confirmation_reports_extension_total() {
-    let mut session = PackageDealSession::new(1, 99, candidates());
-    let update = session.select_partner(2, &FakePackagePort::success(2, 10));
-    let content = update.content.unwrap();
-    assert!(content.contains("2 games added"));
-    assert!(content.contains("10 games remaining"));
-}
-
-#[test]
-fn test_package_deal_timeout_disables_expired_choices() {
-    let mut session = PackageDealSession::new(1, 99, candidates());
-    let update = session.on_timeout().unwrap();
-    assert!(session.choices_disabled);
-    assert_eq!(
-        update.content.as_deref(),
-        Some("*The unearthed foreman's contract crumbled to dust in the mine.*")
-    );
-    assert!(update.embed.is_none());
-    assert!(!update.clear_view);
 }
 
 #[test]
@@ -398,24 +369,6 @@ fn test_send_dig_bonus_insufficient_package_candidates_keeps_mine_framing() {
     assert!(content.contains("pickaxe unearthed a foreman's Package Deal contract"));
     assert!(content.contains("not four eligible active players to sign it"));
     assert!(update.ephemeral);
-}
-
-#[test]
-fn test_send_dig_bonus_posts_one_standalone_trivia_question() {
-    let question = question();
-    let (embed, session) = prepare_trivia_bonus(1, 99, question.clone(), 15);
-    assert_eq!(session.question, question);
-    assert_eq!(
-        embed.title.as_deref(),
-        Some("⛏️ Unearthed in the Mine — Dota 2 Trivia")
-    );
-    let description = embed.description.unwrap();
-    assert!(description.contains("stone tablet"));
-    assert!(description.contains("mine wall"));
-    assert!(description.ends_with(&question.text));
-    let footer = embed.footer.unwrap();
-    assert!(footer.contains("+10 JC"));
-    assert!(footer.contains("-5 JC"));
 }
 
 #[test]

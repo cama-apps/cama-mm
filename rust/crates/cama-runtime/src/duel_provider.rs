@@ -22,7 +22,6 @@ use cama_db::duel_repository::{DuelChallenge, DuelChallengeRepository, DuelStatu
 use cama_db::pet_evolution_repository::PetEvolutionRepository;
 use cama_domain::clock::unix_now;
 use cama_domain::formatting::escape_discord_text;
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 
 use crate::application_config::ApplicationConfig;
@@ -380,17 +379,23 @@ impl DuelInteractionHandler {
                 Ok(())
             }
             Err(CommandError::Invalid(_)) => {
-                let _ = self
+                if let Err(delete_error) = self
                     .discord
                     .delete_message(receipt.channel_id, receipt.message_id)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%delete_error, channel_id = receipt.channel_id, message_id = receipt.message_id, "failed to delete rejected duel message");
+                }
                 Ok(())
             }
             Err(error) => {
-                let _ = self
+                if let Err(delete_error) = self
                     .discord
                     .delete_message(receipt.channel_id, receipt.message_id)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%delete_error, channel_id = receipt.channel_id, message_id = receipt.message_id, "failed to delete failed duel replacement message");
+                }
                 self.mark_recovery_delivery_failed(challenge).await?;
                 Err(format!("replacement bind failed and was refunded: {error}"))
             }
@@ -561,10 +566,13 @@ impl DuelInteractionHandler {
             .bind_challenge(challenge.clone(), guild_id, receipt)
             .await;
         if let Err(error) = bound {
-            let _ = self
+            if let Err(delete_error) = self
                 .discord
                 .delete_message(receipt.channel_id, receipt.message_id)
-                .await;
+                .await
+            {
+                tracing::warn!(%delete_error, channel_id = receipt.channel_id, message_id = receipt.message_id, "failed to delete unbound duel message");
+            }
             if !matches!(error, CommandError::Invalid(_)) {
                 self.refund_failed_delivery(&challenge, guild_id, actor_id, &responder)
                     .await?;
@@ -575,14 +583,17 @@ impl DuelInteractionHandler {
         let controls = InteractionResponse::message("")
             .embed(challenge_embed(&challenge, &flavor, &names))
             .action_row(challenge_buttons(challenge.challenge_id));
-        let _ = self
+        if let Err(error) = self
             .discord
             .edit_message(
                 receipt.channel_id,
                 receipt.message_id,
                 DiscordMessage::silent(controls).preserving_content(),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(%error, channel_id = receipt.channel_id, message_id = receipt.message_id, "failed to attach duel buttons");
+        }
         Ok(())
     }
 
@@ -770,7 +781,8 @@ impl DuelInteractionHandler {
         .await;
         let pages = challenges.len().div_ceil(25);
         for (index, page) in challenges.chunks(25).enumerate() {
-            let mut embed = InteractionEmbed::titled("Outstanding Duel Challenges").color(0xF1C40F);
+            let mut embed = InteractionEmbed::titled("Outstanding Duel Challenges")
+                .color(crate::embed_colors::DISCORD_GOLD);
             if pages > 1 {
                 embed = embed.footer(format!("Page {} of {pages}", index + 1));
             }
@@ -814,9 +826,11 @@ impl DuelInteractionHandler {
         let Some(guild_id) = context.guild_id else {
             return respond_ephemeral(&responder, "This command must be used in a server.").await;
         };
-        if !self.admin_user_ids.contains(&context.user_id)
-            && !manages_guild(context.member_permissions)
-        {
+        if !cama_domain::permissions::is_admin(
+            &self.admin_user_ids,
+            context.user_id,
+            context.member_permissions,
+        ) {
             return respond_ephemeral(
                 &responder,
                 "You do not have permission to resolve duel challenges.",
@@ -886,14 +900,17 @@ impl DuelInteractionHandler {
         let response = InteractionResponse::message("")
             .without_mentions()
             .embed(challenge_embed(challenge, flavor, &names));
-        let _ = self
+        if let Err(error) = self
             .discord
             .edit_message(
                 channel_id,
                 message_id,
                 DiscordMessage::silent(response).preserving_content(),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(%error, channel_id, message_id, "failed to update duel challenge message");
+        }
     }
 }
 
@@ -981,11 +998,11 @@ pub(crate) fn challenge_embed(
     names: &GuildPlayerNameDirectory,
 ) -> InteractionEmbed {
     let color = match challenge.status {
-        DuelStatus::Pending => 0xF1C40F,
-        DuelStatus::Accepted => 0x3498DB,
-        DuelStatus::Declined => 0xE74C3C,
+        DuelStatus::Pending => crate::embed_colors::DISCORD_GOLD,
+        DuelStatus::Accepted => crate::embed_colors::DISCORD_BLUE,
+        DuelStatus::Declined => crate::embed_colors::DISCORD_RED,
         DuelStatus::Expired | DuelStatus::Voided | DuelStatus::DeliveryFailed => 0x607D8B,
-        DuelStatus::Resolved => 0x2ECC71,
+        DuelStatus::Resolved => crate::embed_colors::DISCORD_GREEN,
     };
     let mut embed = InteractionEmbed::titled("Challenge of Honor")
         .description(flavor)

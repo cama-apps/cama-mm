@@ -36,9 +36,9 @@ use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResol
 use crate::ids::signed_id;
 use crate::registration::{
     ComponentRoute, InteractionActionRow, InteractionButton, InteractionButtonStyle,
-    InteractionEmbed, InteractionEmbedField, InteractionHandler, InteractionHandlerError,
-    InteractionMessageReceipt, InteractionRequest, InteractionResponder, InteractionResponse,
-    RegistrationError, RegistrationProvider, RegistryBuilder,
+    InteractionEmbed, InteractionHandler, InteractionHandlerError, InteractionMessageReceipt,
+    InteractionRequest, InteractionResponder, InteractionResponse, RegistrationError,
+    RegistrationProvider, RegistryBuilder,
 };
 use crate::runtime_ports::DigBonusDispatchPort;
 
@@ -609,7 +609,7 @@ impl DigBonusRuntime {
             PackageBonusPresentation::InsufficientCandidates(update) => {
                 let mut response = message_update_response(update);
                 response.ephemeral = true;
-                let _ = self.send_bonus_or_report(responder, response).await?;
+                self.send_bonus_or_report(responder, response).await?;
                 return Ok(());
             }
             PackageBonusPresentation::Offer { embed, session } => {
@@ -719,9 +719,12 @@ impl DigBonusRuntime {
             "{}\n\n(Delivery detail: {error})",
             cama_app::dig_bonus_events::PARTIAL_BONUS_FAILURE
         );
-        let _ = responder
+        if let Err(followup_error) = responder
             .followup(InteractionResponse::message(message).ephemeral())
-            .await;
+            .await
+        {
+            tracing::warn!(error = %followup_error, "failed to send partial bonus failure followup");
+        }
     }
 
     async fn insert_session_or_report(
@@ -862,7 +865,10 @@ fn package_offer_response(
 ) -> InteractionResponse {
     let buttons = package_buttons(action_id, session, false);
     InteractionResponse::message("")
-        .embed(interaction_embed_with_color(embed, Some(0xF1_C4_0F)))
+        .embed(interaction_embed_with_color(
+            embed,
+            Some(crate::embed_colors::DISCORD_GOLD),
+        ))
         .action_row(InteractionActionRow::buttons(buttons))
 }
 
@@ -943,20 +949,8 @@ fn interaction_embed_with_color(
     color: Option<u32>,
 ) -> InteractionEmbed {
     InteractionEmbed {
-        title: embed.title,
-        description: embed.description,
         color,
-        footer: embed.footer,
-        fields: embed
-            .fields
-            .into_iter()
-            .map(|field| InteractionEmbedField {
-                name: field.name,
-                value: field.value,
-                inline: field.inline,
-            })
-            .collect(),
-        ..InteractionEmbed::default()
+        ..InteractionEmbed::from(embed)
     }
 }
 

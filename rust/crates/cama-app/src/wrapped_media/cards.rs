@@ -141,7 +141,7 @@ fn section_tag(stage: &mut Stage<'_>, label: &str, ink: Rgba) {
         }
         let under = &stage.canvas.pixels[index * 4..index * 4 + 3];
         let ink = readable_on(Rgba::rgb(under[0], under[1], under[2]), &inks);
-        stage.canvas.set(
+        stage.canvas.set_pixel(
             (index % mask.width) as i32,
             (index / mask.width) as i32,
             ink.scaled_alpha(f32::from(coverage[0]) / 255.0),

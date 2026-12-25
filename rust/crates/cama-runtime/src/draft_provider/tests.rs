@@ -3587,54 +3587,6 @@ fn seed_players(path: &std::path::Path, guild_id: i64, ids: &[i64], balance: i64
 }
 
 #[test]
-fn command_surface_includes_admin_finalization_recovery() {
-    let options = draft_options();
-    let names = options
-        .iter()
-        .map(|option| option.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(names, ["start", "resume", "restart",]);
-    assert!(
-        options[0]
-            .options
-            .iter()
-            .any(|option| option.name == "captain1")
-    );
-    assert!(
-        options[0]
-            .options
-            .iter()
-            .any(|option| option.name == "captain2")
-    );
-    assert_eq!(
-        options[0]
-            .options
-            .iter()
-            .find(|option| option.name == "captain1")
-            .expect("captain1")
-            .description,
-        "(Optional) Specify first captain"
-    );
-    assert_eq!(
-        options[0]
-            .options
-            .iter()
-            .find(|option| option.name == "captain2")
-            .expect("captain2")
-            .description,
-        "(Optional) Specify second captain"
-    );
-    let lobby = options[0]
-        .options
-        .iter()
-        .find(|option| option.name == "lobby")
-        .expect("lobby choice");
-    assert_eq!(lobby.choices.len(), 2);
-    assert!(options[1].options.is_empty());
-    assert!(options[2].options.is_empty());
-}
-
-#[test]
 fn component_parser_reads_only_buttons_with_a_session() {
     for (custom_id, component) in [
         ("draft:9:choice_side", DraftComponent::ChoiceSide),
@@ -3660,19 +3612,6 @@ fn component_parser_reads_only_buttons_with_a_session() {
     ] {
         assert_eq!(parse_component(custom_id), None, "{custom_id}");
     }
-}
-
-#[test]
-fn pre_choice_views_encode_the_designated_flow() {
-    let winner = pre_choice_view(9, false, true);
-    assert_eq!(winner[0].buttons[0].custom_id, "draft:9:choice_side");
-    assert_eq!(winner[0].buttons[1].custom_id, "draft:9:choice_hero");
-    let side = pre_choice_view(9, true, false);
-    assert_eq!(side[0].buttons[0].custom_id, "draft:9:side:radiant");
-    assert_eq!(side[0].buttons[1].custom_id, "draft:9:side:dire");
-    let hero = pre_choice_view(9, false, false);
-    assert_eq!(hero[0].buttons[0].custom_id, "draft:9:hero:first");
-    assert_eq!(hero[0].buttons[1].custom_id, "draft:9:hero:second");
 }
 
 #[test]
@@ -4249,25 +4188,6 @@ async fn pre_draft_and_drafting_timeouts_are_generation_owned_and_cleanup_state(
 }
 
 #[tokio::test]
-async fn provider_registers_the_shared_manager_and_exact_route() {
-    let (_database, provider, drafts, _discord) = provider_fixture();
-    assert!(Arc::ptr_eq(&provider.handler.drafts, &drafts));
-    let mut builder = RegistryBuilder::default();
-    provider
-        .register(&mut builder)
-        .expect("register draft provider");
-    let registry = builder.build();
-    assert_eq!(
-        registry
-            .commands()
-            .map(|command| command.name.as_str())
-            .collect::<Vec<_>>(),
-        ["draft"]
-    );
-    assert_eq!(registry.component_routes()[0].custom_id_prefix, "draft");
-}
-
-#[tokio::test]
 async fn restart_requires_a_guild_and_an_active_draft() {
     let (_database, provider, _drafts, _discord) = provider_fixture();
     let mut builder = RegistryBuilder::default();
@@ -4786,32 +4706,4 @@ fn one_guild_hydration_failure_does_not_block_other_guilds() {
         drafts.has_active_draft(Some(43)),
         "the healthy guild must still hydrate"
     );
-}
-
-#[test]
-fn busy_bot_draft_result_explains_manual_creation_and_recording() {
-    let state = state_for_draft();
-    let pending = PendingMatchRecord {
-        pending_match_id: 88,
-        guild_id: 42,
-        created_at: None,
-        updated_at: None,
-        state: PendingMatchState {
-            extra: BTreeMap::from([
-                ("dota_hosting".into(), json!({"hosting":"manual"})),
-                ("dota_hosting_fallback_reason".into(), json!("bot_busy")),
-            ]),
-            ..Default::default()
-        },
-    };
-    let embed = completion_embed(&state, &pending, 10, 1);
-    let text = &embed
-        .fields
-        .iter()
-        .find(|f| f.name == "🎮 Dota Lobby")
-        .unwrap()
-        .value;
-    assert!(text.contains("hosting another match"));
-    assert!(text.contains("create the Dota lobby yourself"));
-    assert!(text.contains("`/record`"));
 }

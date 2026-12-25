@@ -253,27 +253,26 @@ impl DigAbandonRuntimeRepository {
             .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, balance_before))?;
 
         if request.refund != 0 {
-            LedgerContext::new("dig", "dig abandon credit")
+            let changed = LedgerContext::new("dig", "dig abandon credit")
                 .actor(request.expected.key.discord_id)
                 .related("abandon", request.expected.depth)
                 .metadata(request.detail_json)
-                .set(&transaction)?;
-            let update = transaction.execute(
-                "UPDATE players
-                    SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
-                        updated_at=CURRENT_TIMESTAMP
-                  WHERE discord_id=?2 AND guild_id=?3",
-                params![
-                    request.refund,
-                    request.expected.key.discord_id,
-                    request.expected.key.guild_id
-                ],
-            );
-            let clear = ledger::clear(&transaction);
-            if update? == 0 {
+                .during(&transaction, || {
+                    transaction.execute(
+                        "UPDATE players
+                            SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
+                                updated_at=CURRENT_TIMESTAMP
+                          WHERE discord_id=?2 AND guild_id=?3",
+                        params![
+                            request.refund,
+                            request.expected.key.discord_id,
+                            request.expected.key.guild_id
+                        ],
+                    )
+                })?;
+            if changed == 0 {
                 return Ok(DigAbandonSettlementOutcome::MissingPlayer);
             }
-            clear?;
         }
         if boss_stake_delta != 0 || request.boss_stake.escrow_forfeit > 0 {
             LedgerContext::new("dig", "dig abandon boss wager settlement")

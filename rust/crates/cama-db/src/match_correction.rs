@@ -873,7 +873,8 @@ impl MatchCorrectionRepository {
                 "rating updates require history and paired OpenSkill values",
             ));
         }
-        let (radiant_ids, dire_ids) = participant_teams(&transaction, request.match_id, guild_id)?;
+        let (radiant_ids, dire_ids) =
+            participant_teams_from_connection(&transaction, request.match_id, guild_id)?;
         let participant_ids = radiant_ids
             .iter()
             .chain(&dire_ids)
@@ -2523,14 +2524,14 @@ fn replay_team_ids(
 }
 
 fn parse_json_id_array(value: Option<&str>) -> Option<Vec<i64>> {
-    let value = value?.trim();
-    let inner = value.strip_prefix('[')?.strip_suffix(']')?.trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    inner
-        .split(',')
-        .map(|item| item.trim().trim_matches('"').parse::<i64>().ok())
+    let values = serde_json::from_str::<Vec<serde_json::Value>>(value?).ok()?;
+    values
+        .iter()
+        .map(|item| match item {
+            serde_json::Value::Number(number) => number.as_i64(),
+            serde_json::Value::String(text) => text.parse::<i64>().ok(),
+            _ => None,
+        })
         .collect()
 }
 
@@ -2859,14 +2860,6 @@ fn verify_owned_pending_claim(
     } else {
         Err(MatchCorrectionError::ClaimNotOwned(request.match_id))
     }
-}
-
-fn participant_teams(
-    transaction: &Transaction<'_>,
-    match_id: i64,
-    guild_id: i64,
-) -> Result<(Vec<i64>, Vec<i64>), MatchCorrectionError> {
-    participant_teams_from_connection(transaction, match_id, guild_id)
 }
 
 fn canonical_pair(first: i64, second: i64) -> (i64, i64) {

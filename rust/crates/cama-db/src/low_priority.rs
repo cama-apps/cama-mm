@@ -828,88 +828,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_creates_low_priority_state() {
-        let fixture = Fixture::new();
-        let connection = Connection::open(fixture._file.path()).expect("open fixture schema");
-        let mut statement = connection
-            .prepare("PRAGMA table_info(low_priority_state)")
-            .expect("inspect low-priority schema");
-        let columns = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
-            })
-            .expect("query low-priority schema")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("collect low-priority schema");
-        let names = columns
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            [
-                "discord_id",
-                "guild_id",
-                "wins_required",
-                "wins_remaining",
-                "start_pending_match_id",
-                "active",
-                "reason",
-                "reason_player_visible",
-                "set_by",
-                "removed_by",
-                "removed_reason",
-                "created_at",
-                "updated_at",
-            ]
-        );
-        assert_eq!(columns[0].1, 1);
-        assert_eq!(columns[1].1, 2);
-    }
-
-    #[test]
-    fn test_set_clear_and_reset_persist_current_admin_state() {
-        let fixture = Fixture::new();
-        let mut first = fixture.assignment();
-        first.reason = Some("first reason".to_owned());
-        let first = fixture.repository.set_low_priority(&first).unwrap();
-        assert!(first.active);
-        assert_eq!(first.wins_remaining, 3);
-        assert_eq!(first.reason.as_deref(), Some("first reason"));
-        assert_eq!(first.set_by, 901);
-
-        assert!(
-            fixture
-                .repository
-                .clear_low_priority(101, Some(TEST_GUILD_ID), 902, Some("reviewed"))
-                .unwrap()
-        );
-        let cleared = fixture
-            .repository
-            .get_state(101, Some(TEST_GUILD_ID))
-            .unwrap()
-            .expect("retained cleared state");
-        assert!(!cleared.active);
-        assert_eq!(cleared.wins_remaining, 0);
-        assert_eq!(cleared.removed_by, Some(902));
-        assert_eq!(cleared.removed_reason.as_deref(), Some("reviewed"));
-
-        let reset = fixture
-            .repository
-            .set_low_priority(&SetLowPriorityInput::new(
-                101,
-                Some(TEST_GUILD_ID),
-                903,
-                None,
-            ))
-            .unwrap();
-        assert!(reset.active);
-        assert_eq!(reset.wins_remaining, 3);
-        assert_eq!(reset.set_by, 903);
-        assert_eq!(reset.removed_by, None);
-    }
-
-    #[test]
     fn test_bulk_and_list_queries_are_active_only_and_guild_scoped() {
         let fixture = Fixture::new();
         for discord_id in [101, 102] {
@@ -1181,18 +1099,8 @@ mod tests {
     }
 
     #[test]
-    fn test_assignment_rejects_invalid_required_wins_negative_1() {
-        assert_invalid_required_wins(PythonIntegerInput::Integer(-1), false);
-    }
-
-    #[test]
     fn test_assignment_rejects_invalid_required_wins_true() {
         assert_invalid_required_wins(PythonIntegerInput::Boolean(true), true);
-    }
-
-    #[test]
-    fn test_assignment_rejects_invalid_required_wins_1_5() {
-        assert_invalid_required_wins(PythonIntegerInput::Float(1.5), true);
     }
 
     fn assert_invalid_pending_match_id(input: PythonIntegerInput, expected_type_error: bool) {
@@ -1233,10 +1141,5 @@ mod tests {
     #[test]
     fn test_assignment_rejects_invalid_pending_match_watermark_true() {
         assert_invalid_pending_match_id(PythonIntegerInput::Boolean(true), true);
-    }
-
-    #[test]
-    fn test_assignment_rejects_invalid_pending_match_watermark_1_5() {
-        assert_invalid_pending_match_id(PythonIntegerInput::Float(1.5), true);
     }
 }

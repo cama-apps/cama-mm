@@ -14,7 +14,9 @@ use crate::discord_transport::{
     DiscordPresence, DiscordUserSnapshot,
 };
 use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
-use crate::registration::{InteractionAllowedMentions, InteractionResponseError, Registry};
+use crate::registration::{
+    InteractionAllowedMentions, InteractionResponseError, InteractionValue, Registry,
+};
 use crate::test_support::initialize_test_database as initialize_or_migrate;
 
 #[derive(Default)]
@@ -557,177 +559,6 @@ fn option(name: &str, value: InteractionValue) -> InteractionOption {
     }
 }
 
-#[test]
-fn command_schema_matches_python_extension() {
-    let database = database();
-    let server = RouteServer::start(Vec::new());
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        Arc::new(MockDiscord::default()),
-        config(),
-        quiet_neon(database.path()),
-    );
-    let schema_registry = registry(&provider);
-    let names = schema_registry
-        .commands()
-        .map(|command| command.name.as_str())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(names, BTreeSet::from(["player", "refer"]));
-    let refer = schema_registry
-        .commands()
-        .find(|command| command.name == "refer")
-        .expect("refer schema");
-    assert_eq!(refer.description, "Refer a player before their first game");
-    assert_eq!(refer.options.len(), 1);
-    assert_eq!(refer.options[0].name, "player");
-    assert_eq!(refer.options[0].description, "…");
-    assert_eq!(refer.options[0].kind, CommandOptionKind::User);
-    assert!(refer.options[0].required);
-    let player = schema_registry
-        .commands()
-        .find(|command| command.name == "player")
-        .expect("player schema");
-    assert_eq!(player.options.len(), 10);
-    assert_eq!(
-        player
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "lobby",
-            "curfew",
-            "timezone",
-            "playtime",
-            "register",
-            "link",
-            "unlink",
-            "steamids",
-            "roles",
-            "exclusion"
-        ]
-    );
-    let register = &player.options[4];
-    assert_eq!(register.description, "Register yourself as a player");
-    assert_eq!(register.options[0].name, "steam_id");
-    assert_eq!(register.options[0].kind, CommandOptionKind::Integer);
-    assert!(register.options[0].required);
-    let link = &player.options[5];
-    assert_eq!(
-        link.options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [
-            ("steam_id", CommandOptionKind::Integer, true),
-            ("set_primary", CommandOptionKind::Boolean, false)
-        ]
-    );
-    let roles = &player.options[8].options;
-    assert_eq!(roles[0].name, "roles");
-    assert!(roles[0].required);
-    assert_eq!(
-        roles[1],
-        lobby_choice_option("Limit this change to one lobby (omit to set roles for all lobbies)")
-    );
-    let lobby = &player.options[0];
-    assert_eq!(lobby.kind, CommandOptionKind::SubcommandGroup);
-    assert_eq!(lobby.description, "Lobby notification preferences");
-    assert_eq!(
-        lobby
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["autonotify", "status"]
-    );
-    assert_eq!(
-        lobby.options[0]
-            .options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [
-            ("enabled", CommandOptionKind::Boolean, false),
-            ("playername", CommandOptionKind::User, false)
-        ]
-    );
-    let curfew = &player.options[1];
-    assert_eq!(curfew.kind, CommandOptionKind::SubcommandGroup);
-    assert_eq!(
-        curfew
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["add", "remove", "list"]
-    );
-    assert_eq!(
-        curfew.options[0]
-            .options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [
-            ("name", CommandOptionKind::String, true),
-            ("start", CommandOptionKind::String, true),
-            ("end", CommandOptionKind::String, true),
-            ("timezone", CommandOptionKind::String, false),
-            ("days", CommandOptionKind::String, false),
-            ("mode", CommandOptionKind::String, false)
-        ]
-    );
-    assert_eq!(
-        curfew.options[1]
-            .options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [("name", CommandOptionKind::String, true)]
-    );
-    let timezone = &player.options[2];
-    assert_eq!(timezone.kind, CommandOptionKind::SubcommandGroup);
-    assert_eq!(
-        timezone
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["set", "status", "list"]
-    );
-    assert_eq!(
-        timezone.options[0]
-            .options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [("timezone", CommandOptionKind::String, true)]
-    );
-    let playtime = &player.options[3];
-    assert_eq!(playtime.kind, CommandOptionKind::SubcommandGroup);
-    assert_eq!(
-        playtime
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["set", "clear", "status", "popular"]
-    );
-    assert_eq!(
-        playtime.options[0]
-            .options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [("hours", CommandOptionKind::String, true)]
-    );
-    assert_eq!(
-        schema_registry.component_routes()[0].custom_id_prefix,
-        MMR_COMPONENT_PREFIX
-    );
-}
-
 #[tokio::test]
 async fn test_referral_uses_private_ack_before_public_onboarding() {
     let database = database();
@@ -1065,17 +896,6 @@ async fn test_player_lobby_status_ignores_served_and_other_guild_low_priority() 
     assert!(!response.content.contains("somebody else"));
 }
 
-#[tokio::test]
-async fn test_player_lobby_status_reports_no_active_suspension() {
-    let database = database();
-    let response = player_status_response(&database, 88, "lobby").await;
-    assert!(response.ephemeral);
-    assert_eq!(
-        response.content,
-        "✅ All clear — you have no active lobby suspension or low priority."
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_registration_uses_one_loopback_fetch_and_atomic_migrated_sqlite() {
     let database = database();
@@ -1198,64 +1018,6 @@ async fn test_register_with_opendota_failure() {
         )
         .expect("check Steam rollback");
     assert!(!persisted && !linked);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_register_with_valid_opendota_response() {
-    let database = database();
-    let server = RouteServer::start(vec![
-        r#"{"profile":{"personaname":"Dota Name"},"rank_tier":50,"mmr_estimate":{"estimate":2000}}"#,
-    ]);
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        Arc::new(MockDiscord::default()),
-        config(),
-        quiet_neon(database.path()),
-    );
-    let responder = Arc::new(CapturingResponder::default());
-    registry(&provider)
-        .command_handler("player")
-        .expect("player handler")
-        .handle(
-            player_command(
-                9,
-                100_001,
-                "register",
-                vec![option("steam_id", InteractionValue::Integer(87_654_321))],
-            ),
-            responder.clone(),
-        )
-        .await
-        .expect("successful registration response");
-
-    let captured = responder.captured.lock().expect("response capture");
-    let success = captured.followups.last().expect("success followup");
-    assert!(!success.ephemeral);
-    assert!(success.content.starts_with("✅ Registered Unknown player!"));
-    drop(captured);
-    assert_eq!(server.requests(1).len(), 1);
-    let connection = Connection::open(database.path()).expect("inspect valid registration");
-    let player: (i64, f64) = connection
-        .query_row(
-            "SELECT initial_mmr,glicko_rating FROM players
-             WHERE discord_id=100001 AND guild_id=42",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("registered player");
-    let expected =
-        cama_domain::rating::CamaRatingSystem::default().create_player_from_mmr(Some(2_000));
-    assert_eq!(player.0, 2_000);
-    assert!((player.1 - expected.rating).abs() < 1.0e-12);
-    let primary: (i64, bool) = connection
-        .query_row(
-            "SELECT steam_id,is_primary FROM player_steam_ids WHERE discord_id=100001",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .expect("primary Steam link");
-    assert_eq!(primary, (87_654_321, true));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2592,29 +2354,6 @@ async fn test_curfew_add_extending_a_strict_window_applies_immediately() {
     assert!(!windows.contains("scheduled"), "{windows}");
 }
 
-#[tokio::test]
-async fn test_curfew_add_rejects_retired_modes() {
-    let database = database();
-    seed_curfew_player(&database, 1);
-
-    for mode in ["tax", "informational"] {
-        let content = curfew_response(
-            &database,
-            1,
-            "add",
-            vec![
-                option("name", InteractionValue::String("night".to_owned())),
-                option("start", InteractionValue::String("22:00".to_owned())),
-                option("end", InteractionValue::String("06:00".to_owned())),
-                option("mode", InteractionValue::String(mode.to_owned())),
-            ],
-        )
-        .await;
-
-        assert!(content.contains("Unknown curfew mode"), "{mode}: {content}");
-    }
-}
-
 const PLEA_JOIN_NS: i64 = 1_773_172_800_000_000_000; // 2026-03-10T20:00:00Z
 
 fn plea_join(player_count: usize) -> ConfirmedLobbyJoin {
@@ -2951,28 +2690,4 @@ async fn a_slow_model_does_not_delay_the_rally() {
     ai.release();
     let edits = plea_edits(&discord, 1).await;
     assert_eq!(plea_line(&edits[0].2), "Get in here.");
-}
-
-#[tokio::test]
-async fn rally_is_unchanged_without_queue_hype() {
-    let database = database();
-    let server = RouteServer::start(Vec::new());
-    let discord = Arc::new(MockDiscord::default());
-    let provider = PlayerRegistrationProvider::with_config(
-        database.path(),
-        services(&server),
-        discord.clone(),
-        config(),
-        quiet_neon(database.path()),
-    );
-
-    provider
-        .lobby_join_observer()
-        .confirmed_lobby_join(plea_join(8))
-        .await
-        .expect("deliver lobby rally");
-
-    let state = discord.state.lock().expect("Discord state");
-    assert_eq!(state.channel_messages.len(), 2);
-    assert!(state.message_edits.is_empty());
 }

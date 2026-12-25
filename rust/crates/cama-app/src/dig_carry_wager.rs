@@ -101,12 +101,7 @@ pub fn active_pinnacle_carry(
 }
 
 fn parse_risk(value: &str) -> Option<RiskTier> {
-    match value {
-        "cautious" => Some(RiskTier::Cautious),
-        "bold" => Some(RiskTier::Bold),
-        "reckless" => Some(RiskTier::Reckless),
-        _ => None,
-    }
+    RiskTier::parse(value)
 }
 
 #[cfg(test)]

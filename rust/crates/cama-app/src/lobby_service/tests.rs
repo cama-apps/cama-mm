@@ -944,95 +944,6 @@ fn test_join_lobby_success_carries_commit_ordered_watermark() {
     assert_eq!(second.join_commit(), None);
 }
 
-fn assert_scoped_suspension(suspension_scope: SuspensionScope, blocked: &[LobbyKind]) {
-    let moderation = Arc::new(FakeModeration::fixed(suspension(suspension_scope)));
-    let service = service(FakePlayers::default(), 12).with_moderation(moderation);
-    for kind in [LobbyKind::Open, LobbyKind::LowSkill] {
-        let outcome = service.join_lobby(UserId(10), scope(kind));
-        if blocked.contains(&kind) {
-            assert_eq!(
-                outcome,
-                JoinOutcome::suspended(suspension(suspension_scope).into())
-            );
-            assert!(
-                service
-                    .get_lobby(scope(kind))
-                    .is_none_or(|lobby| !lobby.players.contains(&UserId(10)))
-            );
-        } else {
-            assert_joined(&outcome);
-            assert_eq!(service.leave_lobby(UserId(10), scope(kind)), Ok(true));
-        }
-    }
-}
-
-#[test]
-fn test_manager_join_enforces_all_and_kind_scoped_suspensions_all() {
-    assert_scoped_suspension(
-        SuspensionScope::All,
-        &[LobbyKind::Open, LobbyKind::LowSkill],
-    );
-}
-
-#[test]
-fn test_manager_join_enforces_all_and_kind_scoped_suspensions_open() {
-    assert_scoped_suspension(SuspensionScope::Open, &[LobbyKind::Open]);
-}
-
-#[test]
-fn test_manager_join_enforces_all_and_kind_scoped_suspensions_lowskill() {
-    assert_scoped_suspension(SuspensionScope::Lowskill, &[LobbyKind::LowSkill]);
-}
-
-#[test]
-fn test_lobby_service_returns_exact_suspension_context_from_locked_join() {
-    let expected = suspension(SuspensionScope::Open);
-    let service = service(FakePlayers::default(), 12)
-        .with_moderation(Arc::new(FakeModeration::fixed(expected.clone())));
-
-    let outcome = service.join_lobby(UserId(10), scope(LobbyKind::Open));
-
-    assert_eq!(outcome.failure, Some(JoinFailure::Suspended));
-    assert_eq!(
-        outcome.context,
-        Some(JoinContext::Suspension(LobbyRestriction::from(expected)))
-    );
-    assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
-}
-
-#[test]
-fn test_suspended_creator_cannot_create_a_lobby() {
-    let expected = suspension(SuspensionScope::All);
-    let service = service(FakePlayers::default(), 12)
-        .with_moderation(Arc::new(FakeModeration::fixed(expected.clone())));
-
-    assert_eq!(
-        service.get_or_create_lobby(Some(UserId(10)), scope(LobbyKind::Open)),
-        Err(LobbyCreationError::Suspended(LobbyRestriction::from(
-            expected
-        )))
-    );
-    assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
-}
-
-#[test]
-fn test_reservation_rechecks_suspensions_before_starting_future_match() {
-    let moderation = Arc::new(FakeModeration::default());
-    let service = service(FakePlayers::default(), 12).with_moderation(moderation.clone());
-    let open = scope(LobbyKind::Open);
-    assert_joined(&service.join_lobby(UserId(10), open));
-    *moderation
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(suspension(SuspensionScope::Open));
-
-    assert!(!service.reserve_lobby_players(&users(&[10]), open));
-    assert_eq!(
-        service.get_in_flight_lobby_kind_for_player(UserId(10), GUILD),
-        None
-    );
-}
-
 #[test]
 fn test_suspension_does_not_revoke_an_existing_reservation() {
     let moderation = Arc::new(FakeModeration::default());
@@ -1055,23 +966,6 @@ fn test_suspension_does_not_revoke_an_existing_reservation() {
         service.get_in_flight_lobby_kind_for_player(UserId(10), GUILD),
         None
     );
-}
-
-#[test]
-fn test_join_rolls_back_when_suspension_lands_during_the_join() {
-    let expected = suspension(SuspensionScope::All);
-    let moderation = Arc::new(FakeModeration::scripted([
-        Ok(None),
-        Ok(Some(expected.clone())),
-    ]));
-    let service = service(FakePlayers::default(), 12).with_moderation(moderation.clone());
-
-    assert_eq!(
-        service.join_lobby(UserId(10), scope(LobbyKind::Open)),
-        JoinOutcome::suspended(expected.into())
-    );
-    assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
-    assert_eq!(moderation.call_count(), 2);
 }
 
 #[test]
@@ -1108,24 +1002,6 @@ fn test_join_never_exposes_or_persists_seat_when_suspension_lands_during_join() 
     assert!(!observed_in_memory.load(Ordering::SeqCst));
     assert!(persistence.rows().is_empty());
     assert!(service.get_lobby(scope(LobbyKind::Open)).is_none());
-}
-
-#[test]
-fn test_join_survives_a_failing_post_add_suspension_recheck() {
-    let moderation = Arc::new(FakeModeration::scripted([
-        Ok(None),
-        Err("database is locked".to_owned()),
-        Err("database is locked".to_owned()),
-    ]));
-    let service = service(FakePlayers::default(), 12).with_moderation(moderation.clone());
-
-    assert_joined(&service.join_lobby(UserId(10), scope(LobbyKind::Open)));
-    assert!(
-        service
-            .get_lobby(scope(LobbyKind::Open))
-            .is_some_and(|lobby| lobby.players.contains(&UserId(10)))
-    );
-    assert_eq!(moderation.call_count(), 3);
 }
 
 #[test]

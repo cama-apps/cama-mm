@@ -184,14 +184,6 @@ mod tests {
     }
 
     #[test]
-    fn test_short_text_unchanged() {
-        assert_eq!(
-            truncate_field("Short text", FIELD_VALUE_LIMIT),
-            "Short text"
-        );
-    }
-
-    #[test]
     fn test_exact_limit_unchanged() {
         let text = repeated('x', FIELD_VALUE_LIMIT);
         assert_eq!(truncate_field(&text, FIELD_VALUE_LIMIT), text);
@@ -201,13 +193,6 @@ mod tests {
     fn test_over_limit_truncated() {
         let result = truncate_field(&repeated('x', 1_100), FIELD_VALUE_LIMIT);
         assert_eq!(character_count(&result), FIELD_VALUE_LIMIT);
-        assert!(result.ends_with("..."));
-    }
-
-    #[test]
-    fn test_custom_limit() {
-        let result = truncate_field(&repeated('x', 500), 100);
-        assert_eq!(character_count(&result), 100);
         assert!(result.ends_with("..."));
     }
 

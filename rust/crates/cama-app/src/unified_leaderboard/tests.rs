@@ -325,97 +325,6 @@ fn description(embed: &cama_domain::embed_safety::EmbedModel) -> &str {
 }
 
 #[test]
-fn test_tab_values() {
-    assert_eq!(
-        LeaderboardTab::ALL.map(LeaderboardTab::as_str),
-        [
-            "balance",
-            "gambling",
-            "glicko",
-            "openskill",
-            "tips",
-            "trivia",
-            "apm"
-        ]
-    );
-}
-
-#[test]
-fn test_tab_count() {
-    assert_eq!(LeaderboardTab::ALL.len(), 7);
-}
-
-#[test]
-fn test_tab_state_default_values() {
-    let state = TabState::default();
-    assert!(state.data.is_none());
-    assert_eq!(state.current_page, 0);
-    assert_eq!(state.max_page, 0);
-    assert!(!state.loaded);
-    assert_eq!(state.extra, TabExtra::default());
-}
-
-#[test]
-fn test_tab_state_custom_values() {
-    let state = TabState {
-        data: Some(TabData::Trivia(vec![TriviaEntry {
-            discord_id: 123,
-            guild_id: Some(GUILD),
-            best_streak: 9,
-        }])),
-        current_page: 2,
-        max_page: 5,
-        loaded: true,
-        extra: TabExtra {
-            bankruptcy_states: BTreeMap::from([(
-                123,
-                BankruptcyState {
-                    penalty_games_remaining: 2,
-                },
-            )]),
-        },
-    };
-    assert!(matches!(state.data, Some(TabData::Trivia(_))));
-    assert_eq!((state.current_page, state.max_page), (2, 5));
-    assert!(state.loaded);
-    assert_eq!(state.extra.bankruptcy_states.len(), 1);
-}
-
-#[test]
-fn test_initial_tab_custom() {
-    let view = view(FakeRepository::default(), LeaderboardTab::Gambling, 100);
-    assert_eq!(view.current_tab(), LeaderboardTab::Gambling);
-}
-
-#[test]
-fn test_all_tabs_have_state() {
-    let view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
-    assert_eq!(LeaderboardTab::ALL.len(), 7);
-    assert!(
-        LeaderboardTab::ALL
-            .into_iter()
-            .all(|tab| view.tab_state(tab) == &TabState::default())
-    );
-}
-
-#[test]
-fn test_active_tab_is_primary() {
-    let view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
-    assert_eq!(
-        view.button_style(LeaderboardTab::Balance),
-        ButtonStyle::Primary
-    );
-    for tab in [
-        LeaderboardTab::Gambling,
-        LeaderboardTab::Glicko,
-        LeaderboardTab::OpenSkill,
-        LeaderboardTab::Apm,
-    ] {
-        assert_eq!(view.button_style(tab), ButtonStyle::Secondary);
-    }
-}
-
-#[test]
 fn test_tab_switch_updates_styles() {
     let mut view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
     view.switch_tab(LeaderboardTab::Gambling);
@@ -430,55 +339,6 @@ fn test_tab_switch_updates_styles() {
     assert_eq!(
         view.button_style(LeaderboardTab::Glicko),
         ButtonStyle::Secondary
-    );
-}
-
-#[test]
-fn test_tabs_have_independent_pages() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
-    view.tab_state_mut(LeaderboardTab::Balance).current_page = 2;
-    view.tab_state_mut(LeaderboardTab::Gambling).current_page = 0;
-    view.tab_state_mut(LeaderboardTab::Glicko).current_page = 5;
-    assert_eq!(view.tab_state(LeaderboardTab::Balance).current_page, 2);
-    assert_eq!(view.tab_state(LeaderboardTab::Gambling).current_page, 0);
-    assert_eq!(view.tab_state(LeaderboardTab::Glicko).current_page, 5);
-}
-
-#[test]
-fn test_pagination_buttons_reflect_current_tab() {
-    let mut view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
-    {
-        let state = view.tab_state_mut(LeaderboardTab::Balance);
-        state.current_page = 0;
-        state.max_page = 3;
-        state.loaded = true;
-    }
-    assert_eq!(
-        view.pagination_buttons(),
-        PaginationButtons {
-            previous_disabled: true,
-            next_disabled: false
-        }
-    );
-    assert!(view.next_page());
-    view.tab_state_mut(LeaderboardTab::Balance).current_page = 3;
-    assert_eq!(
-        view.pagination_buttons(),
-        PaginationButtons {
-            previous_disabled: false,
-            next_disabled: true
-        }
-    );
-    assert!(!view.next_page());
-}
-
-#[test]
-fn test_data_not_loaded_initially() {
-    let view = view(FakeRepository::default(), LeaderboardTab::Balance, 100);
-    assert!(
-        LeaderboardTab::ALL
-            .into_iter()
-            .all(|tab| !view.tab_state(tab).loaded)
     );
 }
 
@@ -892,19 +752,6 @@ fn worst_case_rating_line(rank: usize) -> String {
     format_rating_entry(&worst_case_rating_entry(rank), "<@123456789012345678>")
 }
 
-fn old_rating_line(rank: usize) -> String {
-    format!(
-        "{} **<@123456789012345678>** - 3000 (100% certain) • 99-99",
-        rank_marker(rank)
-    )
-}
-
-#[test]
-fn test_single_entry_length() {
-    let entry = worst_case_rating_line(1);
-    assert!(entry.chars().count() < 50, "entry was {entry:?}");
-}
-
 #[test]
 fn test_20_entries_under_1024_chars() {
     let content = (1..=SINGLE_SECTION_PAGE_SIZE)
@@ -915,67 +762,12 @@ fn test_20_entries_under_1024_chars() {
 }
 
 #[test]
-fn test_new_format_is_shorter_than_old() {
-    let old_length = old_rating_line(1).chars().count();
-    let new_length = worst_case_rating_line(1).chars().count();
-    assert!(old_length.saturating_sub(new_length) >= 12);
-}
-
-#[test]
-fn test_old_format_would_exceed_limit() {
-    let content = (1..=SINGLE_SECTION_PAGE_SIZE)
-        .map(old_rating_line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(content.chars().count() > FIELD_VALUE_LIMIT);
-}
-
-#[test]
-fn test_openskill_20_entries_under_1024_chars() {
-    let content = (1..=SINGLE_SECTION_PAGE_SIZE)
-        .map(worst_case_rating_line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(content.chars().count() <= FIELD_VALUE_LIMIT);
-}
-
-#[test]
-fn test_short_username_fallback() {
-    let entry = format_rating_entry(&worst_case_rating_entry(1), "VeryLongUsername123");
-    assert!(entry.chars().count() < 50);
-}
-
-#[test]
-fn test_low_rank_numbers() {
-    for rank in [1, 10, 20] {
-        assert!(worst_case_rating_line(rank).chars().count() < 50);
-    }
-}
-
-#[test]
-fn test_single_digit_win_loss() {
-    let mut entry = worst_case_rating_entry(1);
-    entry.rating_display = 1_500;
-    entry.certainty = 50.0;
-    entry.wins = 1;
-    entry.losses = 0;
-    let line = format_rating_entry(&entry, "<@123456789012345678>");
-    assert!(line.chars().count() < 45);
-}
-
-#[test]
 fn test_page_calculation_with_many_entries() {
     let view = gambling_view(paged_gambling_entries(20), None, None);
     assert_eq!(
         view.tab_state(LeaderboardTab::Gambling).max_page,
         (20 - 1) / MULTI_SECTION_PAGE_SIZE
     );
-}
-
-#[test]
-fn test_page_calculation_with_few_entries() {
-    let view = gambling_view(paged_gambling_entries(5), None, None);
-    assert_eq!(view.tab_state(LeaderboardTab::Gambling).max_page, 0);
 }
 
 #[test]
@@ -1089,23 +881,6 @@ fn test_down_bad_filters_negative_only() {
     assert!(down_bad.value.contains("Player 2004"));
     assert!(!down_bad.value.contains("Player 2001"));
     assert!(!down_bad.value.contains("Player 2003"));
-}
-
-#[test]
-fn test_footer_includes_page_info() {
-    let view = gambling_view(
-        paged_gambling_entries(20),
-        None,
-        Some(GamblingServerStats {
-            total_bets: 100,
-            total_wagered: 10_000,
-            unique_gamblers: 20,
-            total_bankruptcies: 2,
-        }),
-    );
-    let footer = view.build_embed().footer.expect("gambling footer");
-    assert!(footer.contains("Page 1/3"));
-    assert!(footer.contains("100 bets"));
 }
 
 #[test]

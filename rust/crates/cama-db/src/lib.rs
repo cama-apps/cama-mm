@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
 
 pub mod balances;
+pub mod dota_host_routing;
 #[doc(hidden)]
 pub mod json_numeric;
 pub mod ledger;
@@ -338,7 +339,7 @@ fn audit_connection(path: &Path, connection: &Connection) -> Result<DatabaseAudi
     let journal_mode = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let user_version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
-    let applied_migrations = query_string_set(
+    let applied_migrations = crate::sql::query_string_set(
         connection,
         "SELECT name FROM schema_migrations ORDER BY name",
     )?;
@@ -355,7 +356,7 @@ fn audit_connection(path: &Path, connection: &Connection) -> Result<DatabaseAudi
         .cloned()
         .collect();
 
-    let existing_tables = query_string_set(
+    let existing_tables = crate::sql::query_string_set(
         connection,
         "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
     )?;
@@ -376,16 +377,6 @@ fn audit_connection(path: &Path, connection: &Connection) -> Result<DatabaseAudi
         missing_migrations,
         missing_tables,
     })
-}
-
-fn query_string_set(
-    connection: &Connection,
-    sql: &str,
-) -> Result<BTreeSet<String>, rusqlite::Error> {
-    let mut statement = connection.prepare(sql)?;
-    statement
-        .query_map([], |row| row.get(0))?
-        .collect::<Result<BTreeSet<_>, _>>()
 }
 
 #[cfg(test)]
@@ -504,5 +495,3 @@ mod tests {
         assert_runtime_connection_reuses_schema_sqlite_configuration();
     }
 }
-
-pub mod dota_host_routing;

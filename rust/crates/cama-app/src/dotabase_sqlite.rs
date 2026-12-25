@@ -435,8 +435,7 @@ fn source_error(error: rusqlite::Error) -> TriviaDataError {
 }
 
 fn parse_json_object(text: Option<&str>) -> serde_json::Map<String, Value> {
-    text.and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|value| value.as_object().cloned())
+    text.and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default()
 }
 

@@ -490,7 +490,10 @@ impl MatchRecordingRepository {
                 compensation.source,
                 compensation.related_id,
             )?;
-            let metadata = format!("{{\"compensates_source\":\"{}\"}}", compensation.source);
+            let metadata = serde_json::json!({
+                "compensates_source": compensation.source,
+            })
+            .to_string();
             LedgerContext::new("match_bonus_rollback", "match bonus rollback")
                 .related(compensation.source, compensation.related_id)
                 .metadata(metadata)
@@ -835,13 +838,7 @@ fn replace_match_bans(
     Ok(())
 }
 
-fn normalized_rate(rate: f64, maximum: f64) -> f64 {
-    cama_db_core::profit_deductions::normalized_rate(rate, maximum)
-}
-
-fn truncated_rate(amount: i64, rate: f64) -> i64 {
-    (amount as f64 * rate) as i64
-}
+use cama_db_core::profit_deductions::{normalized_rate, truncated as truncated_rate};
 
 fn standing_award_exists(
     transaction: &rusqlite::Transaction<'_>,

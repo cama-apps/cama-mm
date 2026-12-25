@@ -11,7 +11,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::blocking::offload;
 use async_trait::async_trait;
@@ -82,14 +81,8 @@ struct ProductionDuelFlavorChoice {
 
 impl ProductionDuelFlavorChoice {
     fn new() -> Self {
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| {
-                duration.as_secs() ^ u64::from(duration.subsec_nanos())
-            })
-            ^ u64::from(std::process::id());
         Self {
-            state: Arc::new(AtomicU64::new(seed.max(1))),
+            state: Arc::new(AtomicU64::new(crate::entropy_seed().max(1))),
         }
     }
 

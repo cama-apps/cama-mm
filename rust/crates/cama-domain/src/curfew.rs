@@ -328,10 +328,11 @@ pub fn format_window(window: &CurfewWindow, general_timezone: Option<&str>) -> S
         // Saturday", so name the rule where it actually applies.
         let start_minutes = window.start_hour * 60 + window.start_minute;
         let end_minutes = window.end_hour * 60 + window.end_minute;
+        use std::fmt::Write as _;
         if start_minutes > end_minutes {
-            rendered.push_str(&format!(" starting {days} (runs into the next morning)"));
+            let _ = write!(rendered, " starting {days} (runs into the next morning)");
         } else {
-            rendered.push_str(&format!(" on {days}"));
+            let _ = write!(rendered, " on {days}");
         }
     }
     match window.mode {

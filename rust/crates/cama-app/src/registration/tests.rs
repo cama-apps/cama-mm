@@ -1,14 +1,6 @@
 use super::*;
 
 #[test]
-fn test_steam_id_at_uint32_ceiling_rejected() {
-    assert_eq!(
-        validate_steam_id(STEAM_ACCOUNT_ID_UPPER_BOUND),
-        Err(SteamIdValidationError::OutOfRange)
-    );
-}
-
-#[test]
 fn test_register_with_invalid_steam_id() {
     for invalid in [-1, 0, STEAM_ACCOUNT_ID_UPPER_BOUND] {
         assert_eq!(

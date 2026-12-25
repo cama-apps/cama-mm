@@ -1,5 +1,6 @@
 //! Conservative summaries of successive live snapshots, never guessed combat logs.
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LiveAnnouncementFrame {
@@ -366,11 +367,12 @@ fn kill_line(
                 .take(10)
                 .collect::<Vec<_>>();
             if !victims.is_empty() {
-                line.push_str(&format!(
+                let _ = write!(
+                    line,
                     " {} {} down.",
                     join_names(&victims),
                     if victims.len() == 1 { "goes" } else { "go" }
-                ));
+                );
             }
             if r >= 3 && d == 0 {
                 line.push_str(" Radiant are rolling.");
@@ -485,7 +487,7 @@ fn event_line(event: &LiveEvent, frame: &LiveAnnouncementFrame) -> Option<String
                 .map(|name| event_actor(name, frame))
                 .filter(|s| !s.is_empty())
             {
-                line.push_str(&format!(" — {victim} goes down"));
+                let _ = write!(line, " — {victim} goes down");
             }
             line.push('.');
             Some(line)
@@ -529,11 +531,12 @@ fn event_line(event: &LiveEvent, frame: &LiveAnnouncementFrame) -> Option<String
             if let (Some(rg), Some(dg)) = (rg, dg) {
                 let swing = rg.saturating_sub(*dg);
                 if swing.unsigned_abs() >= 500 {
-                    line.push_str(&format!(
+                    let _ = write!(
+                        line,
                         " Gold change favors {} by {}.",
                         side(swing > 0),
                         compact(swing.unsigned_abs())
-                    ));
+                    );
                 }
             }
             Some(line)
@@ -713,11 +716,11 @@ pub fn announcement_message_with_memory(
         lines.join("\n")
     );
     if let (Some(r), Some(d)) = (current.radiant_score, current.dire_score) {
-        text.push_str(&format!("\n_Radiant {r}–{d} Dire_"));
+        let _ = write!(text, "\n_Radiant {r}–{d} Dire_");
     }
     if !memory.delay_announced {
         if let Some(delay) = delay_seconds.filter(|d| *d > 0) {
-            text.push_str(&format!(" · feed {delay}s behind"));
+            let _ = write!(text, " · feed {delay}s behind");
         } else if delay_seconds.is_none() {
             text.push_str(" · feed delay unknown");
         }

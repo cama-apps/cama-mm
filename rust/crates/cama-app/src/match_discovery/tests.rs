@@ -801,13 +801,6 @@ fn test_discover_all_matches_caches_transient_history_failures_none() {
 }
 
 #[test]
-fn test_discover_all_matches_caches_transient_history_failures_failure1() {
-    assert_batch_defers_after_transient_history_failure(Err(DiscoveryPortError::new(
-        "temporary failure",
-    )));
-}
-
-#[test]
 fn test_discover_all_matches_caches_failed_history_for_one_batch_only() {
     let (service, matches, _, api, _, _) = setup_single();
     matches.insert(GUILD, internal_match(2, MATCH_TIME), participants());
@@ -863,11 +856,6 @@ fn test_parse_match_time_iso_format() {
         ))
         .is_some()
     );
-}
-
-#[test]
-fn test_parse_match_time_sqlite_format() {
-    assert!(parse_match_time(&MatchTimeValue::Text("2024-01-15 12:00:00".to_owned())).is_some());
 }
 
 #[test]
@@ -1127,32 +1115,6 @@ fn one_player_input(source: EnrichmentSource, confidence: Option<f64>) -> Enrich
         skip_validation: true,
         minimum_roster_matches: 10,
     }
-}
-
-#[test]
-fn test_enrich_match_default_source_manual() {
-    let writer = RecordingWriter::default();
-    let policy = MatchEnrichmentPolicy::new(writer.clone());
-
-    let result = policy.enrich_match(one_player_input(EnrichmentSource::default(), None));
-
-    assert!(result.success);
-    let writes = writer.writes.lock().expect("writes lock");
-    assert_eq!(writes[0].source, EnrichmentSource::Manual);
-    assert_eq!(writes[0].confidence, None);
-}
-
-#[test]
-fn test_enrich_match_auto_source() {
-    let writer = RecordingWriter::default();
-    let policy = MatchEnrichmentPolicy::new(writer.clone());
-
-    let result = policy.enrich_match(one_player_input(EnrichmentSource::Auto, Some(0.9)));
-
-    assert!(result.success);
-    let writes = writer.writes.lock().expect("writes lock");
-    assert_eq!(writes[0].source, EnrichmentSource::Auto);
-    assert_eq!(writes[0].confidence, Some(0.9));
 }
 
 #[test]

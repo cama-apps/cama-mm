@@ -46,6 +46,25 @@ pub fn subcommand_option(options: &[InteractionOption]) -> Option<(&str, &[Inter
     })
 }
 
+/// Find the leaf subcommand path (joining `SubcommandGroup` and `Subcommand`
+/// names with a space) and borrow its options.
+pub fn subcommand_path(options: &[InteractionOption]) -> Option<(String, &[InteractionOption])> {
+    for option in options {
+        match &option.value {
+            InteractionValue::SubcommandGroup(children) => {
+                if let Some((leaf, leaf_options)) = subcommand_option(children) {
+                    return Some((format!("{} {leaf}", option.name), leaf_options));
+                }
+            }
+            InteractionValue::Subcommand(children) => {
+                return Some((option.name.clone(), children.as_slice()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Borrow a string option; absent or wrong-typed values are `None`.
 pub fn string_option<'a>(options: &'a [InteractionOption], name: &str) -> Option<&'a str> {
     match option_value(options, name) {
@@ -58,6 +77,14 @@ pub fn string_option<'a>(options: &'a [InteractionOption], name: &str) -> Option
 pub fn integer_option(options: &[InteractionOption], name: &str) -> Option<i64> {
     match option_value(options, name) {
         Some(InteractionValue::Integer(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Read a floating-point number option; absent or wrong-typed values are `None`.
+pub fn number_option(options: &[InteractionOption], name: &str) -> Option<f64> {
+    match option_value(options, name) {
+        Some(InteractionValue::Number(value)) => Some(*value),
         _ => None,
     }
 }

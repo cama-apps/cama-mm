@@ -7,6 +7,7 @@
 //! exposes subsequent changes through both [`DotaSteamClient::snapshot`] and
 //! [`DotaSteamClient::subscribe`].
 
+use crate::gc_stream::AbortOnDrop;
 use crate::{AuthenticatedSteam, SO_TYPE_LOBBY, SteamAuth, SteamAuthConfig};
 use futures_util::{Stream, StreamExt};
 use std::fmt::{Debug, Formatter};
@@ -44,7 +45,6 @@ use steam_vent_proto_dota2::gcsdk_gcmessages::{
 use steam_vent_proto_dota2::gcsystemmsgs::{EGCBaseClientMsg, ESOMsg};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, broadcast};
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{trace, warn};
 
@@ -58,8 +58,22 @@ const LOBBY_REFRESH_AFTER: Duration = Duration::from_secs(15);
 /// Minimum spacing between resend requests while the GC has not answered.
 const LOBBY_REFRESH_RETRY: Duration = Duration::from_secs(5);
 const ERESULT_OK: u32 = 1;
-const SO_OWNER_ACCOUNT: u32 = 1;
-const SO_OWNER_LOBBY: u32 = 3;
+pub(crate) const SO_OWNER_ACCOUNT: u32 = 1;
+pub(crate) const SO_OWNER_LOBBY: u32 = 3;
+
+fn outcome_radiant_win(outcome: Option<EnumOrUnknown<EMatchOutcome>>) -> Option<bool> {
+    outcome.and_then(|outcome| match outcome.value() {
+        2 => Some(true),
+        3 => Some(false),
+        _ => None,
+    })
+}
+
+fn parse_lobby_proto(data: &[u8]) -> Option<CSODOTALobby> {
+    CSODOTALobby::parse_from_bytes(data)
+        .ok()
+        .filter(|value| value.lobby_id() != 0)
+}
 
 // steam-vent-proto-dota2 0.5.2 predates Valve's addition of the 60-second
 // delay and the 900-second wire value.  Keep these current wire values raw in
@@ -287,26 +301,25 @@ impl Debug for LobbyConfig {
 }
 
 impl LobbyConfig {
-    fn validate(&self) -> Result<(), DotaSteamError> {
-        if DOTA_CM_PICK::from_i32(self.cm_pick).is_none() {
-            return Err(DotaSteamError::InvalidConfig {
+    fn validate(&self) -> Result<(DOTA_CM_PICK, DOTALobbyVisibility), DotaSteamError> {
+        let cm_pick =
+            DOTA_CM_PICK::from_i32(self.cm_pick).ok_or(DotaSteamError::InvalidConfig {
                 field: "cm_pick",
                 value: self.cm_pick,
-            });
-        }
+            })?;
         if !VALID_DOTA_TV_DELAY_VALUES.contains(&self.dota_tv_delay) {
             return Err(DotaSteamError::InvalidConfig {
                 field: "dota_tv_delay",
                 value: self.dota_tv_delay,
             });
         }
-        if DOTALobbyVisibility::from_i32(self.visibility).is_none() {
-            return Err(DotaSteamError::InvalidConfig {
+        let visibility = DOTALobbyVisibility::from_i32(self.visibility).ok_or(
+            DotaSteamError::InvalidConfig {
                 field: "visibility",
                 value: self.visibility,
-            });
-        }
-        Ok(())
+            },
+        )?;
+        Ok((cm_pick, visibility))
     }
 }
 
@@ -467,13 +480,7 @@ fn map_metadata_location(match_: &CMsgDOTAMatch) -> MatchMetadataLocation {
         duration: match_.duration,
         pre_game_duration: match_.pre_game_duration,
         start_time: match_.starttime,
-        radiant_win: match_
-            .match_outcome
-            .and_then(|outcome| match outcome.value() {
-                2 => Some(true),
-                3 => Some(false),
-                _ => None,
-            }),
+        radiant_win: outcome_radiant_win(match_.match_outcome),
         cluster: match_.cluster,
         replay_salt: match_.replay_salt,
         private_metadata_key: match_.private_metadata_key,
@@ -624,25 +631,11 @@ pub struct DotaSteamClient {
     commands: Arc<Mutex<()>>,
     state: Arc<RwLock<ClientState>>,
     events: broadcast::Sender<DotaSteamEvent>,
-    _watcher: Arc<WatcherTask>,
-    _pump: Arc<WatcherTask>,
+    _watcher: Arc<AbortOnDrop>,
+    _pump: Arc<AbortOnDrop>,
     own_steam_id: u64,
     own_account_id: u32,
     command_timeout: Duration,
-}
-
-struct WatcherTask(JoinHandle<()>);
-
-impl Debug for WatcherTask {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WatcherTask").finish_non_exhaustive()
-    }
-}
-
-impl Drop for WatcherTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 impl Debug for DotaSteamClient {
@@ -714,7 +707,7 @@ impl DotaSteamClient {
             state,
             events,
             _watcher: Arc::new(watcher),
-            _pump: Arc::new(WatcherTask(pump)),
+            _pump: Arc::new(AbortOnDrop(pump)),
             own_steam_id,
             own_account_id,
             command_timeout: INITIAL_CACHE_TIMEOUT,
@@ -812,7 +805,6 @@ impl DotaSteamClient {
         &self,
         config: &LobbyConfig,
     ) -> Result<LobbySnapshot, DotaSteamError> {
-        config.validate()?;
         if let Some(snapshot) = self.snapshot().await? {
             return Err(DotaSteamError::AlreadyInLobby(snapshot.lobby_id));
         }
@@ -834,7 +826,6 @@ impl DotaSteamClient {
         lobby_id: u64,
         config: &LobbyConfig,
     ) -> Result<LobbySnapshot, DotaSteamError> {
-        config.validate()?;
         self.require_host(lobby_id).await?;
         let request = build_lobby_details(config, Some(lobby_id))?;
         self.send(request).await?;
@@ -971,9 +962,8 @@ impl DotaSteamClient {
     /// Request authoritative match details, including roster, outcome and
     /// replay metadata.
     pub async fn match_details(&self, match_id: u64) -> Result<MatchDetails, DotaSteamError> {
-        let response = self.match_details_response(match_id).await?;
-        let details = match_response_details(&response, match_id)?;
-        Ok(map_match_details(details, response.result()))
+        let (result, details) = self.match_details_response(match_id).await?;
+        Ok(map_match_details(&details, result))
     }
 
     /// Request metadata download coordinates without fetching a replay or file.
@@ -981,18 +971,17 @@ impl DotaSteamClient {
         &self,
         match_id: u64,
     ) -> Result<MatchMetadataLocation, DotaSteamError> {
-        let response = self.match_details_response(match_id).await?;
-        let details = match_response_details(&response, match_id)?;
+        let (_, details) = self.match_details_response(match_id).await?;
         if details.match_id != Some(match_id) || match_id == 0 {
             return Err(DotaSteamError::MatchNotFound(match_id));
         }
-        Ok(map_metadata_location(details))
+        Ok(map_metadata_location(&details))
     }
 
     async fn match_details_response(
         &self,
         match_id: u64,
-    ) -> Result<CMsgGCMatchDetailsResponse, DotaSteamError> {
+    ) -> Result<(u32, CMsgDOTAMatch), DotaSteamError> {
         let mut request = CMsgGCMatchDetailsRequest::new();
         request.set_match_id(match_id);
         // steam-vent registers a fresh, unique source job id before sending
@@ -1000,7 +989,7 @@ impl DotaSteamClient {
         // cannot consume the response intended for the hosted match. That
         // correlation needs no lock; holding the command lock for the whole
         // wait would block invites, launch and destroy for up to the timeout.
-        let response = timeout(
+        let mut response = timeout(
             self.command_timeout,
             self.gc
                 .job::<CMsgGCMatchDetailsRequest, CMsgGCMatchDetailsResponse>(request),
@@ -1009,8 +998,13 @@ impl DotaSteamClient {
         .map_err(|_| DotaSteamError::Timeout)?
         .map_err(DotaSteamError::from)?;
 
-        match_response_details(&response, match_id)?;
-        Ok(response)
+        let _ = match_response_details(&response, match_id)?;
+        let result = response.result();
+        let details = response
+            .match_
+            .take()
+            .ok_or(DotaSteamError::MatchNotFound(match_id))?;
+        Ok((result, details))
     }
 
     async fn send<Msg>(&self, message: Msg) -> Result<(), DotaSteamError>
@@ -1181,16 +1175,7 @@ fn build_lobby_details(
     config: &LobbyConfig,
     lobby_id: Option<u64>,
 ) -> Result<CMsgPracticeLobbySetDetails, DotaSteamError> {
-    config.validate()?;
-    let cm_pick = DOTA_CM_PICK::from_i32(config.cm_pick).ok_or(DotaSteamError::InvalidConfig {
-        field: "cm_pick",
-        value: config.cm_pick,
-    })?;
-    let visibility =
-        DOTALobbyVisibility::from_i32(config.visibility).ok_or(DotaSteamError::InvalidConfig {
-            field: "visibility",
-            value: config.visibility,
-        })?;
+    let (cm_pick, visibility) = config.validate()?;
     let mut details = CMsgPracticeLobbySetDetails::new();
     if let Some(lobby_id) = lobby_id {
         details.set_lobby_id(lobby_id);
@@ -1236,7 +1221,7 @@ fn spawn_watchers(
     state: &Arc<RwLock<ClientState>>,
     events: &broadcast::Sender<DotaSteamEvent>,
     request_resync: impl Fn() + Send + 'static,
-) -> WatcherTask {
+) -> AbortOnDrop {
     let state = Arc::clone(state);
     let events = events.clone();
     let task = tokio::spawn(async move {
@@ -1283,7 +1268,7 @@ fn spawn_watchers(
         };
         emit_disconnect(&state, &events, reason).await;
     });
-    WatcherTask(task)
+    AbortOnDrop(task)
 }
 
 /// Message kinds [`apply_gc_message`] reads; every other kind is skipped
@@ -1409,9 +1394,9 @@ async fn apply_subscribed(
         }
         contains_lobby_type = true;
         for data in &object_type.object_data {
-            match CSODOTALobby::parse_from_bytes(data) {
-                Ok(value) if value.lobby_id() != 0 => lobby = Some(map_lobby(&value)),
-                _ => {
+            match parse_lobby_proto(data) {
+                Some(value) => lobby = Some(map_lobby(&value)),
+                None => {
                     invalidate_lobby_cache(state, events).await;
                     return false;
                 }
@@ -1543,9 +1528,9 @@ async fn apply_multiple(
         if object.type_id() != SO_TYPE_LOBBY {
             continue;
         }
-        match CSODOTALobby::parse_from_bytes(object.object_data()) {
-            Ok(value) if value.lobby_id() != 0 => updates.push(map_lobby(&value)),
-            _ => {
+        match parse_lobby_proto(object.object_data()) {
+            Some(value) => updates.push(map_lobby(&value)),
+            None => {
                 invalidate_lobby_cache(state, events).await;
                 return false;
             }
@@ -1555,9 +1540,9 @@ async fn apply_multiple(
         if object.type_id() != SO_TYPE_LOBBY {
             continue;
         }
-        match CSODOTALobby::parse_from_bytes(object.object_data()) {
-            Ok(value) if value.lobby_id() != 0 => removals.push(value.lobby_id()),
-            _ => {
+        match parse_lobby_proto(object.object_data()) {
+            Some(value) => removals.push(value.lobby_id()),
+            None => {
                 invalidate_lobby_cache(state, events).await;
                 return false;
             }
@@ -1593,9 +1578,9 @@ async fn apply_single(
     if message.type_id() != SO_TYPE_LOBBY {
         return true;
     }
-    let lobby = match CSODOTALobby::parse_from_bytes(message.object_data()) {
-        Ok(value) if value.lobby_id() != 0 => map_lobby(&value),
-        _ => {
+    let lobby = match parse_lobby_proto(message.object_data()) {
+        Some(value) => map_lobby(&value),
+        None => {
             invalidate_lobby_cache(state, events).await;
             return false;
         }
@@ -1618,9 +1603,9 @@ async fn apply_single_destroy(
     if message.type_id() != SO_TYPE_LOBBY {
         return true;
     }
-    let lobby_id = match CSODOTALobby::parse_from_bytes(message.object_data()) {
-        Ok(value) if value.lobby_id() != 0 => value.lobby_id(),
-        _ => {
+    let lobby_id = match parse_lobby_proto(message.object_data()) {
+        Some(value) => value.lobby_id(),
+        None => {
             invalidate_lobby_cache(state, events).await;
             return false;
         }
@@ -1712,19 +1697,6 @@ async fn apply_lobby(
         state.lobby_observed_at = Some(Instant::now());
     }
     let _ = events.send(DotaSteamEvent::LobbyUpdated(Box::new(lobby)));
-}
-
-#[cfg(test)]
-async fn clear_lobby(state: &Arc<RwLock<ClientState>>, events: &broadcast::Sender<DotaSteamEvent>) {
-    let previous = {
-        let mut state = state.write().await;
-        state.status = CacheStatus::Ready;
-        state.lobby_observed_at = None;
-        state.lobby.take().map(|lobby| lobby.lobby_id)
-    };
-    if previous.is_some() {
-        let _ = events.send(DotaSteamEvent::LobbyCleared { lobby_id: previous });
-    }
 }
 
 fn log_lobby_transition(previous: Option<&LobbySnapshot>, lobby: &LobbySnapshot) {
@@ -1925,11 +1897,7 @@ fn map_postgame_statistics(match_: &CMsgDOTAMatch) -> serde_json::Value {
     insert_stat(
         &mut stats,
         "radiant_win",
-        match_.match_outcome.and_then(|v| match v.value() {
-            2 => Some(true),
-            3 => Some(false),
-            _ => None,
-        }),
+        outcome_radiant_win(match_.match_outcome),
     );
     if !match_.players.is_empty() {
         let players = match_
@@ -2136,6 +2104,20 @@ impl Default for DestroyLobbyWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn clear_lobby(
+        state: &Arc<RwLock<ClientState>>,
+        events: &broadcast::Sender<DotaSteamEvent>,
+    ) {
+        let previous = {
+            let mut state = state.write().await;
+            state.status = CacheStatus::Ready;
+            state.lobby_observed_at = None;
+            state.lobby.take().map(|lobby| lobby.lobby_id)
+        };
+        if previous.is_some() {
+            let _ = events.send(DotaSteamEvent::LobbyCleared { lobby_id: previous });
+        }
+    }
     use steam_vent_proto_dota2::gcsdk_gcmessages::CMsgSOIDOwner;
 
     const TEST_STEAM_ID: u64 = 76561197960287930;
@@ -2301,7 +2283,7 @@ mod tests {
         let (sender, receiver) = broadcast::channel(16);
         let (buffered, pump) =
             crate::gc_stream::buffer_gc_messages(steam_vent_subscription(receiver));
-        let _pump = WatcherTask(pump);
+        let _pump = AbortOnDrop(pump);
         let buffered = burst_through(buffered, sender).await;
         assert_eq!(buffered.len(), 100);
         assert!(buffered.iter().all(Result::is_ok));
@@ -3532,7 +3514,7 @@ mod tests {
         shared::<DotaSteamClient>();
         fn job_future<'a>(
             client: &'a DotaSteamClient,
-        ) -> impl Future<Output = Result<CMsgGCMatchDetailsResponse, DotaSteamError>> + Send + 'a
+        ) -> impl Future<Output = Result<(u32, CMsgDOTAMatch), DotaSteamError>> + Send + 'a
         {
             client.match_details_response(1)
         }

@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::blocking::{blocking, offload};
+use crate::replies::respond_ephemeral;
 use async_trait::async_trait;
 use cama_app::admin_low_priority::{REASON_DISPLAY_LIMIT, assignment_direct_message};
 use cama_app::moderation::{
@@ -2566,35 +2567,20 @@ async fn send_response(
 }
 
 async fn try_defer(responder: &Arc<dyn InteractionResponder>, ephemeral: bool) -> bool {
-    responder.defer(ephemeral).await.is_ok()
-}
-
-async fn respond_ephemeral(
-    responder: &Arc<dyn InteractionResponder>,
-    content: impl Into<String>,
-) -> Result<(), InteractionHandlerError> {
-    crate::replies::respond_ephemeral(responder, &content.into()).await
+    crate::replies::try_defer(responder, ephemeral, "admin").await
 }
 
 fn required_user(
     options: &[InteractionOption],
     name: &str,
 ) -> Result<AdminUserOption, InteractionHandlerError> {
-    let Some(InteractionValue::User {
-        id,
-        display_name,
-        is_bot,
-    }) = options
-        .iter()
-        .find(|option| option.name == name)
-        .map(|option| &option.value)
-    else {
-        return Err(format!("missing required user option {name:?}").into());
-    };
+    let user = crate::option_ext::user_option(options, name)?.ok_or_else(|| {
+        InteractionHandlerError::from(format!("missing required user option {name:?}"))
+    })?;
     Ok(AdminUserOption {
-        id: *id,
-        display_name: display_name.clone(),
-        is_bot: *is_bot,
+        id: user.raw_id,
+        display_name: user.display_name,
+        is_bot: user.is_bot,
     })
 }
 
@@ -2602,48 +2588,25 @@ fn required_number(
     options: &[InteractionOption],
     name: &str,
 ) -> Result<f64, InteractionHandlerError> {
-    match options
-        .iter()
-        .find(|option| option.name == name)
-        .map(|option| &option.value)
-    {
-        Some(InteractionValue::Number(value)) => Ok(*value),
-        _ => Err(format!("missing required number option {name:?}").into()),
-    }
+    crate::option_ext::number_option(options, name)
+        .ok_or_else(|| format!("missing required number option {name:?}").into())
 }
 
 fn user(
     options: &[InteractionOption],
     name: &str,
 ) -> Result<Option<AdminUserOption>, InteractionHandlerError> {
-    match options
-        .iter()
-        .find(|option| option.name == name)
-        .map(|option| &option.value)
-    {
-        Some(InteractionValue::User {
-            id,
-            display_name,
-            is_bot,
-        }) => Ok(Some(AdminUserOption {
-            id: *id,
-            display_name: display_name.clone(),
-            is_bot: *is_bot,
-        })),
-        None => Ok(None),
-        Some(_) => Err(format!("option {name:?} is not a user").into()),
-    }
+    Ok(
+        crate::option_ext::user_option(options, name)?.map(|user| AdminUserOption {
+            id: user.raw_id,
+            display_name: user.display_name,
+            is_bot: user.is_bot,
+        }),
+    )
 }
 
 fn integer(options: &[InteractionOption], name: &str) -> Option<i64> {
-    match options
-        .iter()
-        .find(|option| option.name == name)
-        .map(|option| &option.value)
-    {
-        Some(InteractionValue::Integer(value)) => Some(*value),
-        _ => None,
-    }
+    crate::option_ext::integer_option(options, name)
 }
 
 fn required_integer(
@@ -2654,14 +2617,7 @@ fn required_integer(
 }
 
 fn string(options: &[InteractionOption], name: &str) -> Option<String> {
-    match options
-        .iter()
-        .find(|option| option.name == name)
-        .map(|option| &option.value)
-    {
-        Some(InteractionValue::String(value)) => Some(value.clone()),
-        _ => None,
-    }
+    crate::option_ext::string_option(options, name).map(str::to_owned)
 }
 
 fn required_string(
@@ -2672,14 +2628,7 @@ fn required_string(
 }
 
 fn boolean(options: &[InteractionOption], name: &str) -> Option<bool> {
-    match options
-        .iter()
-        .find(|option| option.name == name)
-        .map(|option| &option.value)
-    {
-        Some(InteractionValue::Boolean(value)) => Some(*value),
-        _ => None,
-    }
+    crate::option_ext::boolean_option(options, name)
 }
 
 fn truncate_discord(content: String) -> String {

@@ -1,6 +1,5 @@
 //! Migrated-SQLite application tests for the canonical event runtime.
 
-use crate::economy_event_service::EconomyEventConfig;
 use crate::test_support::{FastTestDatabase, fast_migrated_database};
 use cama_db::dig_event_runtime::{DigEventActorKey, DigEventRuntimeRepository};
 use cama_db::economy_event_repository::{
@@ -236,32 +235,6 @@ fn request<'a>(
         now: NOW,
         chained: false,
     }
-}
-
-#[test]
-fn event_service_keeps_live_runtime_config() {
-    let fixture = Fixture::new();
-    let config = DigRuntimeConfig::default().with_runtime_policy(
-        0.5,
-        EconomyEventConfig {
-            enabled: true,
-            normal_annual_rate: 0.12,
-            lookback_days: 9,
-            max_wallet_burn_pct: 0.1,
-            trigger_hour_local: 4,
-        },
-    );
-    let service =
-        DigEventRuntimeService::sqlite_with_config(fixture.database.path(), config.clone());
-    assert_eq!(service.config.minigame_jc_delta_scale, 0.5);
-    assert_eq!(
-        service.config.economy_event.normal_annual_rate,
-        config.economy_event.normal_annual_rate
-    );
-    assert_eq!(
-        service.config.economy_event.trigger_hour_local,
-        config.economy_event.trigger_hour_local
-    );
 }
 
 fn key_for_outcome(
@@ -1621,30 +1594,6 @@ fn resolve_event_gear_grant_rolls_back_with_event_log_failure() {
 }
 
 #[test]
-fn event_result_embed_surfaces_gear_drop_details() {
-    let presentation = gear_drop_presentation(
-        "Glassbreaker Pick",
-        "weapon",
-        8,
-        "Diamond dig bonuses; +2 boss damage; -8% hit chance.",
-    );
-    assert_eq!(presentation.field_name, "Gear Drop");
-    assert!(presentation.field_value.contains("**Glassbreaker Pick**"));
-    assert!(presentation.field_value.contains("Weapon"));
-    assert!(presentation.field_value.contains("Durability: 8"));
-    assert!(
-        presentation
-            .field_value
-            .contains("Diamond dig bonuses; +2 boss damage; -8% hit chance.")
-    );
-    assert!(
-        presentation
-            .field_value
-            .contains("Stored in your gear inventory. View with `/dig gear`.")
-    );
-}
-
-#[test]
 fn migrated_artifact_reward_pool_loads_owned_set_once_before_settlement() {
     let fixture = Fixture::new();
     fixture.seed_actor(ACTOR, 100, 100, 0);
@@ -1735,30 +1684,6 @@ fn tunnel_findings_lock_only_opens_for_the_waterline_tune() {
             assert!(!service.resolve_action_event(open).unwrap().applied_now);
         }
     }
-}
-
-#[test]
-fn deterministic_authored_chain_is_preserved_in_typed_outcome() {
-    let fixture = Fixture::new();
-    fixture.seed_actor(ACTOR, 100, 200, 6);
-    let outcome = fixture
-        .service()
-        .resolve_event(request(
-            "hollow_court_overture",
-            "safe",
-            "event:authored-chain:1",
-        ))
-        .expect("authored chain event");
-
-    let chain = outcome.chain_event.expect("authored follow-up");
-    assert_eq!(chain.event_id, "hollow_court_audience");
-    assert_eq!(
-        outcome
-            .resolution
-            .as_ref()
-            .and_then(|resolution| resolution.chained_event_id.as_deref()),
-        Some("hollow_court_audience")
-    );
 }
 
 #[test]

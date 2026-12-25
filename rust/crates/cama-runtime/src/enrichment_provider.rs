@@ -35,8 +35,8 @@ use cama_app::opendota_player_service::{OpenDotaPlayerApiPort, did_win};
 use cama_app::trivia_data::TriviaDataRegistry;
 use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::{
-    EnrichmentJsonValue, MatchParticipant, MatchRepository, MatchSummary, ParsedStatsCoverage,
-    PlayerMatch, PlayerMatchParticipant, PlayerRepository,
+    MatchParticipant, MatchRepository, MatchSummary, ParsedStatsCoverage, PlayerMatch,
+    PlayerMatchParticipant, PlayerRepository,
 };
 use cama_db::guild_config_repository::GuildConfigRepository;
 use cama_db::match_correction_repository::MatchCorrectionRepository;
@@ -50,7 +50,6 @@ use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::embed_safety::EmbedModel;
 use cama_domain::guild_config::GuildConfigStore;
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillError};
-use cama_domain::permissions::manages_guild;
 use rusqlite::types::Value;
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
@@ -949,7 +948,11 @@ impl EnrichmentHandler {
     }
 
     fn is_admin(&self, context: &CommandContext) -> bool {
-        self.admin_user_ids.contains(&context.user_id) || manages_guild(context.member_permissions)
+        cama_domain::permissions::is_admin(
+            &self.admin_user_ids,
+            context.user_id,
+            context.member_permissions,
+        )
     }
 
     async fn require_guild(
@@ -1421,8 +1424,8 @@ impl EnrichmentHandler {
         .map_err(InteractionHandlerError::from)?;
         responder
             .edit_original(
-                InteractionResponse::message(truncate_discord_message(
-                    format_discovery(&result, dry_run),
+                InteractionResponse::message(cama_domain::embed_safety::truncate_field(
+                    &format_discovery(&result, dry_run),
                     2000,
                 ))
                 .ephemeral(),
@@ -1683,7 +1686,7 @@ impl EnrichmentHandler {
                     .map(|(match_id, error)| format!("  #{match_id}: {error}")),
             );
         }
-        let message = truncate_discord_message(lines.join("\n"), 2000);
+        let message = cama_domain::embed_safety::truncate_field(&lines.join("\n"), 2000);
         if let Err(error) = responder
             .followup(InteractionResponse::message(message).ephemeral())
             .await
@@ -1823,8 +1826,11 @@ impl EnrichmentHandler {
         }
         responder
             .edit_original(
-                InteractionResponse::message(truncate_discord_message(lines.join("\n"), 2000))
-                    .ephemeral(),
+                InteractionResponse::message(cama_domain::embed_safety::truncate_field(
+                    &lines.join("\n"),
+                    2000,
+                ))
+                .ephemeral(),
             )
             .await
             .map_err(Into::into)
@@ -2204,7 +2210,7 @@ impl EnrichmentHandler {
                     match_data.lobby_type.as_deref().unwrap_or("shuffle"),
                     Some(guild_id),
                 );
-                let mut summary = embed_model(summary);
+                let mut summary = InteractionEmbed::from(summary);
                 summary.color = Some(match_color(&match_data.winning_team));
                 return Ok(
                     InteractionResponse::message(
@@ -2461,13 +2467,7 @@ fn selected_subcommand(
 }
 
 async fn defer(responder: &Arc<dyn InteractionResponder>, ephemeral: bool) -> bool {
-    match responder.defer(ephemeral).await {
-        Ok(()) => true,
-        Err(response_error) => {
-            warn!(%response_error, "unable to defer enrichment interaction");
-            false
-        }
-    }
+    crate::replies::try_defer(responder, ephemeral, "enrichment").await
 }
 
 fn format_discovery(result: &BatchDiscoveryResult, dry_run: bool) -> String {
@@ -2671,7 +2671,7 @@ fn build_match_embed(
         &dire,
         Some(bankruptcy),
     );
-    let mut embed = embed_model(model);
+    let mut embed = InteractionEmbed::from(model);
     embed.color = Some(match_color(&match_data.winning_team));
     let winning_side = if winning_team(&match_data.winning_team) == 1 {
         "radiant"
@@ -2779,29 +2779,6 @@ fn embed_participants(
         }
     }
     (radiant, dire)
-}
-
-fn embed_model(model: EmbedModel) -> InteractionEmbed {
-    InteractionEmbed {
-        title: model.title,
-        description: model.description,
-        color: None,
-        author_name: model.author,
-        author_icon_url: None,
-        image_url: None,
-        thumbnail_url: None,
-        footer: model.footer,
-        footer_icon_url: None,
-        fields: model
-            .fields
-            .into_iter()
-            .map(|field| crate::registration::InteractionEmbedField {
-                name: field.name,
-                value: field.value,
-                inline: field.inline,
-            })
-            .collect(),
-    }
 }
 
 fn winning_team(value: &Value) -> i64 {
@@ -2929,8 +2906,8 @@ fn history_lane_outcomes(
     outcomes
 }
 
-fn advantage_data(value: &EnrichmentJsonValue) -> AdvantageData {
-    let EnrichmentJsonValue::Object(object) = value else {
+fn advantage_data(value: &serde_json::Value) -> AdvantageData {
+    let Some(object) = value.as_object() else {
         return AdvantageData::default();
     };
     AdvantageData {
@@ -2939,28 +2916,14 @@ fn advantage_data(value: &EnrichmentJsonValue) -> AdvantageData {
     }
 }
 
-fn json_number_array(value: Option<&EnrichmentJsonValue>) -> Vec<f64> {
-    let Some(EnrichmentJsonValue::Array(values)) = value else {
+fn json_number_array(value: Option<&serde_json::Value>) -> Vec<f64> {
+    let Some(values) = value.and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
     values
         .iter()
-        .filter_map(|value| match value {
-            EnrichmentJsonValue::Integer(value) => Some(*value as f64),
-            EnrichmentJsonValue::Float(value) if value.is_finite() => Some(*value),
-            _ => None,
-        })
+        .filter_map(|value| value.as_f64().filter(|number| number.is_finite()))
         .collect()
-}
-
-fn truncate_discord_message(text: String, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let keep = max_chars.saturating_sub(3);
-    let mut truncated = text.chars().take(keep).collect::<String>();
-    truncated.push_str("...");
-    truncated
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

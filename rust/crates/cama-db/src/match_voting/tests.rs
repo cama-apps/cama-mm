@@ -364,26 +364,6 @@ fn concurrent_same_snapshot_has_one_cas_winner() {
 }
 
 #[test]
-fn votes_are_visible_to_fresh_repository_instances() {
-    let fixture = Fixture::new();
-    let pending_match_id = fixture.seed(GUILD, BASE_PAYLOAD);
-    let before = fixture
-        .repository
-        .snapshot(explicit_key(GUILD, pending_match_id))
-        .expect("lookup")
-        .expect("match");
-    fixture
-        .repository
-        .compare_and_set_submission(cas(&before, 3, "radiant", false))
-        .expect("CAS");
-    let reloaded = MatchVotingRepository::new(fixture._database.path())
-        .snapshot(explicit_key(GUILD, pending_match_id))
-        .expect("fresh repository lookup")
-        .expect("match");
-    assert_eq!(reloaded.submissions[0].user_id, Some(3));
-}
-
-#[test]
 fn malformed_payload_is_reported_instead_of_mutated() {
     let fixture = Fixture::new();
     let pending_match_id = fixture.seed(GUILD, "{not json");

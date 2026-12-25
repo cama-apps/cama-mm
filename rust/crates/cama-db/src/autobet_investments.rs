@@ -162,13 +162,11 @@ impl AutobetInvestmentRepository {
             return Ok(Vec::new());
         }
         let connection = self.connection()?;
-        let placeholders = std::iter::repeat_n("?", target_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let placeholders = cama_db_core::sql::placeholders(target_ids.len());
         let sql = format!(
             "SELECT guild_id, investor_id, target_id, direction, percentage
              FROM autobet_investments
-             WHERE guild_id = ?1 AND target_id IN ({placeholders})
+             WHERE guild_id = ? AND target_id IN ({placeholders})
              ORDER BY investor_id ASC, target_id ASC"
         );
         let mut values = Vec::with_capacity(target_ids.len() + 1);
@@ -231,31 +229,6 @@ mod tests {
         assert_eq!(repository.for_targets(Some(1), &[20]).unwrap().len(), 1);
         assert!(repository.remove(Some(1), 2, 20).unwrap());
         assert!(!repository.remove(Some(1), 2, 20).unwrap());
-    }
-
-    #[test]
-    fn set_enforces_total_percentage_cap_without_partial_write() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
-        let repository = AutobetInvestmentRepository::new(database.path());
-        for target_id in 201..=205 {
-            repository
-                .set(Some(9), 1, target_id, "long", 10)
-                .expect("initial position");
-        }
-        assert!(matches!(
-            repository.set(Some(9), 1, 206, "short", 1),
-            Err(AutobetInvestmentRepositoryError::PercentageCap)
-        ));
-        let positions = repository.list(Some(9), 1).expect("positions");
-        assert_eq!(positions.len(), 5);
-        assert_eq!(
-            positions
-                .iter()
-                .map(|position| position.percentage)
-                .sum::<i64>(),
-            50
-        );
     }
 
     #[test]

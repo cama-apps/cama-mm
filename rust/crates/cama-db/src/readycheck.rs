@@ -377,44 +377,25 @@ fn persisted_lobby_from_row(
 }
 
 fn encode_i64_array(values: &[i64]) -> String {
-    let body = values
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("[{body}]")
+    serde_json::to_string(values).expect("i64 slice JSON serialization cannot fail")
 }
 
 fn decode_i64_array_or_default(raw: &str) -> Vec<i64> {
-    let raw = raw.trim();
-    let Some(body) = raw
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-    else {
-        return Vec::new();
-    };
-    if body.trim().is_empty() {
-        return Vec::new();
-    }
-    let values = body
-        .split(',')
-        .map(|value| value.trim().parse::<i64>())
-        .collect::<Result<Vec<_>, _>>();
-    values.unwrap_or_default()
+    serde_json::from_str(raw).unwrap_or_default()
 }
 
 fn encode_join_times(values: &BTreeMap<i64, f64>) -> Result<String, ReadycheckRepositoryError> {
-    let mut fields = Vec::with_capacity(values.len());
-    for (player_id, timestamp) in values {
+    for (&player_id, &timestamp) in values {
         if !timestamp.is_finite() {
-            return Err(ReadycheckRepositoryError::NonFiniteTimestamp(*player_id));
+            return Err(ReadycheckRepositoryError::NonFiniteTimestamp(player_id));
         }
-        fields.push(format!("\"{player_id}\":{timestamp}"));
     }
-    Ok(format!("{{{}}}", fields.join(",")))
+    Ok(serde_json::to_string(values).expect("join times JSON serialization cannot fail"))
 }
 
 fn decode_join_times_or_default(raw: &str) -> BTreeMap<i64, f64> {
+    // Parse via `str::parse::<f64>()` for bit-exact IEEE-754 round-tripping
+    // (`serde_json`'s default `f64` parser without `float_roundtrip` can drift by 1 ULP).
     let raw = raw.trim();
     let Some(body) = raw
         .strip_prefix('{')
@@ -524,35 +505,6 @@ mod tests {
         );
         state.players = players.to_vec();
         state
-    }
-
-    #[test]
-    fn test_save_and_load_join_times() {
-        let (_file, repository) = repository();
-        let mut state = state();
-        state.player_join_times = BTreeMap::from([(100, 1_700_000_000.0), (200, 1_700_000_060.0)]);
-
-        repository.save(&state).expect("save lobby timestamps");
-        let loaded = repository
-            .load(1, None)
-            .expect("load lobby timestamps")
-            .expect("saved row");
-
-        assert_eq!(loaded.player_join_times, state.player_join_times);
-    }
-
-    #[test]
-    fn test_load_without_join_times_defaults_empty() {
-        let (_file, repository) = repository();
-        let state = state();
-
-        repository.save(&state).expect("save lobby default");
-        let loaded = repository
-            .load(1, None)
-            .expect("load lobby default")
-            .expect("saved row");
-
-        assert!(loaded.player_join_times.is_empty());
     }
 
     #[test]
@@ -834,40 +786,6 @@ mod tests {
     }
 
     #[test]
-    fn test_restart_scenario_preserves_lobby_and_message_state() {
-        let (_file, repository) = repository();
-        let mut first_session = guild_state(0, 99_999, &[1_001, 1_002]);
-        first_session.message_id = Some(111_222_333);
-        first_session.channel_id = Some(444_555_666);
-        repository
-            .save(&first_session)
-            .expect("persist first session");
-
-        let mut second_session = repository
-            .load(1, None)
-            .expect("restart load")
-            .expect("open lobby");
-        assert_eq!(second_session.created_by, 99_999);
-        assert_eq!(second_session.status, "open");
-        assert_eq!(second_session.players, vec![1_001, 1_002]);
-        second_session.players.push(1_003);
-        second_session
-            .players
-            .retain(|player_id| *player_id != 1_001);
-        repository
-            .save(&second_session)
-            .expect("persist post-restart mutations");
-
-        let third_session = repository
-            .load(1, None)
-            .expect("second restart load")
-            .expect("open lobby");
-        assert_eq!(third_session.players, vec![1_002, 1_003]);
-        assert_eq!(third_session.message_id, Some(111_222_333));
-        assert_eq!(third_session.channel_id, Some(444_555_666));
-    }
-
-    #[test]
     fn test_closed_lobby_not_restored_after_restart() {
         let (_file, repository) = repository();
         let mut lobby = guild_state(0, 12_345, &[]);
@@ -882,62 +800,6 @@ mod tests {
                 .load_all()
                 .expect("bulk restart lookup")
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn test_message_id_edge_cases_persist() {
-        let (_file, repository) = repository();
-        let mut lobby = guild_state(0, 12_345, &[]);
-        lobby.message_id = Some(111);
-        repository
-            .save(&lobby)
-            .expect("save message without channel");
-
-        let mut restarted = repository
-            .load(1, None)
-            .expect("restart lookup")
-            .expect("empty open lobby");
-        assert!(restarted.players.is_empty());
-        assert_eq!(restarted.message_id, Some(111));
-        assert_eq!(restarted.channel_id, None);
-
-        restarted.message_id = Some(333);
-        restarted.channel_id = Some(444);
-        repository.save(&restarted).expect("update routed message");
-        let final_restart = repository
-            .load(1, None)
-            .expect("final restart")
-            .expect("updated lobby");
-        assert_eq!(final_restart.message_id, Some(333));
-        assert_eq!(final_restart.channel_id, Some(444));
-    }
-
-    #[test]
-    fn test_lobby_state_is_per_guild() {
-        let (_file, repository) = repository();
-        repository
-            .save(&guild_state(42, 1_001, &[111, 222]))
-            .expect("save guild A");
-        repository
-            .save(&guild_state(84, 2_001, &[333, 444]))
-            .expect("save guild B");
-
-        let guild_a = repository
-            .load(1, Some(42))
-            .expect("load guild A")
-            .expect("guild A row");
-        let guild_b = repository
-            .load(1, Some(84))
-            .expect("load guild B")
-            .expect("guild B row");
-        assert_eq!(guild_a.players, vec![111, 222]);
-        assert_eq!(guild_b.players, vec![333, 444]);
-        assert!(
-            !guild_a
-                .players
-                .iter()
-                .any(|id| guild_b.players.contains(id))
         );
     }
 

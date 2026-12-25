@@ -1,7 +1,7 @@
 //! Bounded authoritative Deadlock final-result decoding. A round winner, cache
 //! deletion, absent/default protobuf winner, or locator alone cannot settle bets.
 use crate::deadlock::{DeadlockGameMode, DeadlockMetadataLocation, DeadlockTeam};
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 use steam_vent_proto_common::protobuf::Message;
 use steam_vent_proto_deadlock::citadel_gcmessages_common::{
     CMsgMatchMetaData, CMsgMatchMetaDataContents,
@@ -60,30 +60,20 @@ pub async fn fetch_final_result(
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| DeadlockMetadataError::Request)?;
-    let mut response = client
+    let response = client
         .get(metadata_url(location)?)
         .send()
         .await
         .map_err(|_| DeadlockMetadataError::Request)?
         .error_for_status()
         .map_err(|_| DeadlockMetadataError::Request)?;
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAX_DOWNLOAD as u64)
-    {
-        return Err(DeadlockMetadataError::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let bytes = crate::metadata::read_bounded_body(response, MAX_DOWNLOAD)
         .await
-        .map_err(|_| DeadlockMetadataError::Request)?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD {
-            return Err(DeadlockMetadataError::TooLarge);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|error| match error {
+            crate::metadata::BoundedError::Request => DeadlockMetadataError::Request,
+            crate::metadata::BoundedError::Compression => DeadlockMetadataError::Compression,
+            crate::metadata::BoundedError::TooLarge => DeadlockMetadataError::TooLarge,
+        })?;
     let match_id = location.match_id;
     let observed_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -102,23 +92,10 @@ fn validate_result_time(
     observed_at: u64,
 ) -> Result<(), DeadlockMetadataError> {
     let latest = observed_at.saturating_add(300);
-    if u64::from(result.start_time) > latest
-        || u64::from(result.start_time).saturating_add(u64::from(result.duration_seconds)) > latest
-    {
+    if u64::from(result.start_time).saturating_add(u64::from(result.duration_seconds)) > latest {
         return Err(DeadlockMetadataError::WrongMatch);
     }
     Ok(())
-}
-fn bounded_read(reader: impl Read) -> Result<Vec<u8>, DeadlockMetadataError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_METADATA as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| DeadlockMetadataError::Compression)?;
-    if bytes.len() > MAX_METADATA {
-        return Err(DeadlockMetadataError::TooLarge);
-    }
-    Ok(bytes)
 }
 /// Decode the final overall match result; Street Brawl round outcomes are never
 /// used as an alternative to the explicit top-level match winner.
@@ -132,18 +109,12 @@ pub fn decode_final_result(
     if bytes.len() > MAX_DOWNLOAD {
         return Err(DeadlockMetadataError::TooLarge);
     }
-    let decoded = if bytes.starts_with(b"BZh") {
-        bounded_read(bzip2::read::BzDecoder::new(bytes))?
-    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        let mut decoder = zstd::stream::read::Decoder::new(bytes)
-            .map_err(|_| DeadlockMetadataError::Compression)?;
-        decoder
-            .window_log_max(26)
-            .map_err(|_| DeadlockMetadataError::Compression)?;
-        bounded_read(decoder.single_frame())?
-    } else {
-        return Err(DeadlockMetadataError::Compression);
-    };
+    let decoded =
+        crate::metadata::bounded_decompress(bytes, MAX_METADATA).map_err(|error| match error {
+            crate::metadata::BoundedError::Request => DeadlockMetadataError::Request,
+            crate::metadata::BoundedError::Compression => DeadlockMetadataError::Compression,
+            crate::metadata::BoundedError::TooLarge => DeadlockMetadataError::TooLarge,
+        })?;
     let envelope = CMsgMatchMetaData::parse_from_bytes(&decoded)
         .map_err(|_| DeadlockMetadataError::Protobuf)?;
     if envelope.match_id != Some(match_id) || match_id == 0 {
@@ -165,10 +136,11 @@ pub fn decode_final_result(
     {
         return Err(DeadlockMetadataError::WrongMatch);
     }
-    if info.match_outcome.map(|v| v.value()) != Some(0)
-        || info.not_scored == Some(true)
-        || info.duration_s.unwrap_or(0) == 0
-    {
+    let duration_seconds = info
+        .duration_s
+        .filter(|&duration| duration > 0)
+        .ok_or(DeadlockMetadataError::NoFinalResult)?;
+    if info.match_outcome.map(|v| v.value()) != Some(0) || info.not_scored == Some(true) {
         return Err(DeadlockMetadataError::NoFinalResult);
     }
     let winner = match info.winning_team.map(|v| v.value()) {
@@ -212,7 +184,7 @@ pub fn decode_final_result(
     Ok(DeadlockFinalResult {
         match_id,
         winner,
-        duration_seconds: info.duration_s.unwrap_or(0),
+        duration_seconds,
         start_time,
         brawl_rounds: info.street_brawl_rounds.len(),
     })

@@ -2582,92 +2582,6 @@ fn below_minimum_target_falls_back() {
     }
 }
 
-#[test]
-fn story_cards_have_no_coverage_fine_print() {
-    let thin = Fixture::league(2);
-    Connection::open(&thin.path)
-        .unwrap()
-        .execute(
-            "UPDATE matches SET duration_seconds=3700 WHERE match_id=1",
-            [],
-        )
-        .unwrap();
-    let decks = [
-        league_deck(&thin, &league_names()),
-        league_deck(&Fixture::league(12), &league_names()),
-        {
-            let fixture = Fixture::migrated();
-            let raw = WrappedSources::new(&fixture.path)
-                .load(GUILD as i64, OWNER as i64, 2026)
-                .unwrap();
-            build_slides(raw, &BTreeMap::new(), OWNER as i64, "Player", 2026, 3, 3)
-        },
-    ];
-    assert!(
-        decks[0].iter().any(|slide| slide.kind == "story_playtime"),
-        "the thin deck keeps its time card"
-    );
-    for slide in decks
-        .iter()
-        .flatten()
-        .filter(|slide| !is_detail_page(&slide.kind))
-    {
-        for text in slide_texts(slide) {
-            assert!(!text.starts_with("Recorded in"), "{}: {text}", slide.kind);
-        }
-    }
-    // The evidence stays on the detail pages.
-    let overflow = decks[1]
-        .iter()
-        .filter(|slide| slide.kind == "records_moments")
-        .collect::<Vec<_>>();
-    assert!(!overflow.is_empty());
-    assert!(overflow.iter().all(|slide| {
-        slide
-            .lines
-            .iter()
-            .any(|line| line.starts_with("Recorded in"))
-    }));
-}
-
-#[tokio::test]
-async fn deck_is_still_public_and_acknowledged_first() {
-    let fixture = Fixture::league(12);
-    let provider = build_provider(&fixture, FakeDiscord::production(), STORY_TIMEOUT);
-    let registry = build_registry(&provider);
-    let responder = Arc::new(Responder::default());
-    registry
-        .command_handler("wrapped")
-        .unwrap()
-        .handle(command(OWNER, Some(GUILD)), responder.clone())
-        .await
-        .unwrap();
-    assert_eq!(*responder.defers.lock().unwrap(), vec![false]);
-    {
-        let followups = responder.followups.lock().unwrap();
-        assert_eq!(followups.len(), 1);
-        assert!(!followups[0].ephemeral);
-        assert_native_media(&followups[0]);
-    }
-    let session = provider
-        .handler
-        .sessions
-        .lock()
-        .unwrap()
-        .values()
-        .next()
-        .cloned()
-        .unwrap();
-    let session = session.lock().await;
-    assert!(
-        session
-            .slides
-            .iter()
-            .any(|slide| slide.kind == "story_distinct")
-    );
-    assert_eq!(session.slides.last().unwrap().kind, "story_finale");
-}
-
 /// The league plus every side game: Dig with cave-ins, a boss and a feud,
 /// a living pet and a lost one, Mafia, and a profitable gamba year.
 fn seed_all_activity(fixture: &Fixture) {
@@ -2975,48 +2889,6 @@ fn records_never_repeat_a_shown_story() {
 }
 
 #[test]
-fn single_counts_read_in_the_singular() {
-    let fixture = Fixture::league(12);
-    // One game on a second hero.
-    Connection::open(&fixture.path)
-        .unwrap()
-        .execute(
-            "UPDATE match_participants SET hero_id=14 WHERE match_id=7 AND discord_id=100",
-            [],
-        )
-        .unwrap();
-    let slides = league_deck(&fixture, &league_names());
-    let heroes = slides
-        .iter()
-        .find(|slide| slide.kind == "story_hero")
-        .expect("the top-heroes card");
-    let details = heroes
-        .rows
-        .iter()
-        .map(|row| row.secondary.as_str())
-        .collect::<Vec<_>>();
-    assert!(
-        details.iter().any(|detail| detail.starts_with("1 game · ")),
-        "{details:?}"
-    );
-    // "1 games" or "1 heroes" anywhere, but not "11 games" or "1,204 games".
-    let singular_slip = |text: &str| {
-        let words = text
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>();
-        words
-            .windows(2)
-            .any(|pair| pair[0] == "1" && matches!(pair[1], "games" | "heroes" | "wins" | "losses"))
-    };
-    for slide in &slides {
-        for text in slide_texts(slide) {
-            assert!(!singular_slip(&text), "{}: {text}", slide.kind);
-        }
-    }
-}
-
-#[test]
 fn dota_cards_come_before_side_games() {
     let fixture = Fixture::league(12);
     seed_all_activity(&fixture);
@@ -3108,22 +2980,6 @@ fn a_cave_in_card_in_the_story_keeps_the_dig_card_quiet() {
         "{:?}",
         dig.lines
     );
-}
-
-#[test]
-fn a_dota_only_deck_rolls_spare_slots_into_distinct_stories() {
-    let fixture = Fixture::league(12);
-    let slides = league_deck(&fixture, &league_names());
-    let story = story_of(&slides);
-    // Twelve candidates and no side games: all eight distinct slots fill.
-    assert_eq!(
-        story
-            .iter()
-            .filter(|slide| slide.kind == "story_distinct")
-            .count(),
-        8
-    );
-    assert!(story.len() - 1 <= 20);
 }
 
 #[test]

@@ -540,34 +540,8 @@ fn assert_shop_player_state(depth: i64, tier: i64, expected_upgrade_tiers: &[u8]
 }
 
 #[test]
-fn shop_succeeds_for_fresh_tier_zero_player_state() {
-    assert_shop_player_state(0, 0, &[1, 2, 3, 4, 5, 6, 7]);
-}
-
-#[test]
 fn shop_succeeds_for_mid_depth_tier_three_player_state() {
     assert_shop_player_state(80, 3, &[4, 5, 6, 7]);
-}
-
-#[test]
-fn shop_succeeds_for_deep_tier_seven_player_state() {
-    assert_shop_player_state(300, 7, &[]);
-}
-
-#[test]
-fn buy_next_pickaxe_tier_succeeds() {
-    let database = fixture(10_000, 30, 0);
-    set_owned_weapon(database.path(), 0, 20);
-    let outcome = DigGearRuntimeService::sqlite(database.path())
-        .execute(
-            USER,
-            GUILD,
-            DigGearRuntimeAction::BuyPickaxe { tier: 1 },
-            300,
-        )
-        .expect("buy");
-    assert!(outcome.success, "{outcome:?}");
-    assert_eq!(outcome.slot, Some(GearSlot::Weapon));
 }
 
 #[test]

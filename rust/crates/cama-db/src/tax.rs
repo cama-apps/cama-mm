@@ -583,12 +583,7 @@ impl TaxRepository {
     ) -> Result<Option<bool>, TaxRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-            params![discord_id, guild_id],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !exists {
+        if !cama_db_core::sql::player_exists(&transaction, discord_id, guild_id)? {
             transaction.commit()?;
             return Ok(None);
         }
@@ -609,12 +604,7 @@ impl TaxRepository {
         }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-            params![request.discord_id, request.guild_id],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !exists {
+        if !cama_db_core::sql::player_exists(&transaction, request.discord_id, request.guild_id)? {
             transaction.commit()?;
             return Ok(TaxBankruptcyOutcome::TargetNotRegistered);
         }

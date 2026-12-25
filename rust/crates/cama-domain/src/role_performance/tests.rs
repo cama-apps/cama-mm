@@ -46,17 +46,6 @@ fn test_role_above_own_form_is_scaled_up_and_below_is_scaled_down() {
 }
 
 #[test]
-fn test_same_role_record_is_judged_against_the_players_own_form() {
-    let role = RoleRecord::new(15, 5);
-    // For a player who wins 75% everywhere, 75% in this role says nothing.
-    approx(role_factor(role, RoleRecord::new(75, 25)), 1.0);
-    // For a 50% player it is their best role.
-    assert!(role_factor(role, RoleRecord::new(50, 50)) > 1.0);
-    // For a 90% player it is their worst.
-    assert!(role_factor(role, RoleRecord::new(90, 10)) < 1.0);
-}
-
-#[test]
 fn test_deeper_sample_moves_the_factor_further_for_the_same_gap() {
     // The same 25-point gap at 20, 60, and 180 games: weights 1/2, 3/4, 9/10.
     approx(
@@ -190,12 +179,6 @@ fn test_games_counts_both_columns() {
     assert_eq!(RoleRecord::new(4, 3).games(), 7);
     assert_eq!(RoleRecord::default().games(), 0);
     assert_eq!(RoleRecord::new(u32::MAX, 1).games(), u32::MAX);
-}
-
-#[test]
-fn test_minimum_sample_starts_at_ten_games() {
-    assert!(!RoleRecord::new(5, 4).has_minimum_sample());
-    assert!(RoleRecord::new(5, 5).has_minimum_sample());
 }
 
 #[test]

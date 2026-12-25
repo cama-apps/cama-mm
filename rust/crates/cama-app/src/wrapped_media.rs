@@ -619,66 +619,7 @@ fn validate_slide(slide: &WrappedSlideData) -> Result<(), WrappedMediaError> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Rgba([u8; 4]);
-
-impl Rgba {
-    const fn rgb(red: u8, green: u8, blue: u8) -> Self {
-        Self([red, green, blue, 255])
-    }
-
-    fn scaled_alpha(self, coverage: f32) -> Self {
-        let alpha = (f32::from(self.0[3]) * coverage.clamp(0.0, 1.0)).round() as u8;
-        Self([self.0[0], self.0[1], self.0[2], alpha])
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Canvas {
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-}
-
-impl Canvas {
-    fn new(width: usize, height: usize, color: Rgba) -> Self {
-        let mut pixels = vec![0; width * height * 4];
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&color.0);
-        }
-        Self {
-            width,
-            height,
-            pixels,
-        }
-    }
-
-    fn set(&mut self, x: i32, y: i32, color: Rgba) {
-        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
-            return;
-        };
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let offset = (y * self.width + x) * 4;
-        if color.0[3] == u8::MAX {
-            self.pixels[offset..offset + 4].copy_from_slice(&color.0);
-            return;
-        }
-        let alpha = u16::from(color.0[3]);
-        let inverse = u16::from(u8::MAX) - alpha;
-        for channel in 0..3 {
-            self.pixels[offset + channel] = u8::try_from(
-                (u16::from(color.0[channel]) * alpha
-                    + u16::from(self.pixels[offset + channel]) * inverse
-                    + 127)
-                    / 255,
-            )
-            .unwrap_or(u8::MAX);
-        }
-        self.pixels[offset + 3] = u8::MAX;
-    }
-}
+use crate::raster::{Raster as Canvas, Rgba};
 
 pub(crate) fn decode_png(bytes: &[u8]) -> Option<DecodedPng> {
     decode_png_within(bytes, 1024)
@@ -696,7 +637,7 @@ fn decode_png_within(bytes: &[u8], longest_side: usize) -> Option<DecodedPng> {
 }
 
 fn encode_png(canvas: &Canvas) -> Vec<u8> {
-    png_codec::encode_rgba_png(canvas.width, canvas.height, &canvas.pixels)
+    canvas.encode_png()
 }
 
 #[cfg(test)]

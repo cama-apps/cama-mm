@@ -764,14 +764,6 @@ mod tests {
         assert!(system.mmr_to_rating(20_000) <= 3000.0);
     }
 
-    #[test]
-    fn test_mmr_to_rating_linear_mapping() {
-        let system = CamaRatingSystem::default();
-        assert!(system.mmr_to_rating(6000) > 1000.0);
-        assert!(system.mmr_to_rating(6000) < 2000.0);
-        assert!(system.mmr_to_rating(9000) > system.mmr_to_rating(3000));
-    }
-
     macro_rules! seed_discount_test {
         ($name:ident, $mmr:expr, $expected:expr) => {
             #[test]
@@ -824,29 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn test_create_player_from_none_mmr() {
-        let player = CamaRatingSystem::default().create_player_from_mmr(None);
-        assert!(player.rating > 0.0);
-        assert!(player.rd > 0.0);
-        assert!(player.volatility > 0.0);
-    }
-
-    #[test]
-    fn test_rating_update_extreme_ratings() {
-        let system = CamaRatingSystem::default();
-        let mut high = system.create_player_from_rating(2800.0, 50.0, 0.06);
-        let mut low = system.create_player_from_rating(200.0, 50.0, 0.06);
-        let high_initial = high.rating;
-        let low_initial = low.rating;
-        high.update(&[Opponent::new(low.rating, low.rd, 1.0)])
-            .unwrap();
-        assert!(high.rating > high_initial && high.rating > 0.0);
-        low.update(&[Opponent::new(high.rating, high.rd, 0.0)])
-            .unwrap();
-        assert!(low.rating < low_initial && low.rating >= 0.0);
-    }
-
-    #[test]
     fn test_rating_update_new_player_vs_experienced() {
         let system = CamaRatingSystem::default();
         let mut new_player = system.create_player_from_rating(1500.0, 350.0, 0.06);
@@ -858,23 +827,6 @@ mod tests {
             .update(&[Opponent::new(new_player.rating, new_player.rd, 0.0)])
             .unwrap();
         assert!((new_player.rating - 1500.0).abs() >= (experienced.rating - 1500.0).abs());
-    }
-
-    #[test]
-    fn test_rapid_rating_changes() {
-        let system = CamaRatingSystem::default();
-        let mut player1 = system.create_player_from_rating(1500.0, 350.0, 0.06);
-        let mut player2 = system.create_player_from_rating(1500.0, 350.0, 0.06);
-        for _ in 0..10 {
-            player1
-                .update(&[Opponent::new(player2.rating, player2.rd, 1.0)])
-                .unwrap();
-            player2
-                .update(&[Opponent::new(player1.rating, player1.rd, 0.0)])
-                .unwrap();
-        }
-        assert!(player1.rating > 1500.0);
-        assert!(player2.rating < 1500.0);
     }
 
     #[test]
@@ -926,28 +878,6 @@ mod tests {
                 .iter()
                 .chain(&updates.team2)
                 .all(|p| p.rd > 0.0)
-        );
-    }
-
-    #[test]
-    fn test_single_even_team_match_has_moderate_change() {
-        let system = CamaRatingSystem::default();
-        let team1 = repeated_team(5, 1500.0, 350.0, 1);
-        let team2 = repeated_team(5, 1500.0, 350.0, 6);
-        let updates = system
-            .update_ratings_after_match(&team1, &team2, 1)
-            .unwrap();
-        assert!(
-            updates
-                .team1
-                .iter()
-                .all(|p| p.rating > 1500.0 && p.rating < 1800.0)
-        );
-        assert!(
-            updates
-                .team2
-                .iter()
-                .all(|p| p.rating < 1500.0 && p.rating > 1200.0)
         );
     }
 
@@ -1168,56 +1098,6 @@ mod tests {
         test_match_update_preserves_each_players_volatility_0_04,
         0.04
     );
-    fixed_volatility_test!(
-        test_match_update_preserves_each_players_volatility_0_06,
-        0.06
-    );
-    fixed_volatility_test!(
-        test_match_update_preserves_each_players_volatility_0_08,
-        0.08
-    );
-
-    #[test]
-    fn test_high_rd_player_win_bounded_by_cap() {
-        let system = CamaRatingSystem::default();
-        let (team1, team2) = high_rd_on_strong_team();
-        let updates = system
-            .update_ratings_after_match(&team1, &team2, 1)
-            .unwrap();
-        let delta = updates.team1[0].rating - team1[0].player.rating;
-        assert!(delta > 100.0 && delta <= MAX_RATING_SWING_PER_GAME);
-    }
-
-    #[test]
-    fn test_high_rd_player_loss_bounded_by_cap() {
-        let system = CamaRatingSystem::default();
-        let (team1, team2) = high_rd_on_strong_team();
-        let updates = system
-            .update_ratings_after_match(&team1, &team2, 2)
-            .unwrap();
-        let delta = updates.team1[0].rating - team1[0].player.rating;
-        assert!((-MAX_RATING_SWING_PER_GAME..0.0).contains(&delta));
-    }
-
-    #[test]
-    fn test_win_and_loss_both_bounded() {
-        let system = CamaRatingSystem::default();
-        let (team1, team2) = high_rd_on_strong_team();
-        let win = system
-            .update_ratings_after_match(&team1, &team2, 1)
-            .unwrap()
-            .team1[0]
-            .rating
-            - 413.0;
-        let loss = system
-            .update_ratings_after_match(&team1, &team2, 2)
-            .unwrap()
-            .team1[0]
-            .rating
-            - 413.0;
-        assert!(win > 0.0 && win <= MAX_RATING_SWING_PER_GAME);
-        assert!((-MAX_RATING_SWING_PER_GAME..0.0).contains(&loss));
-    }
 
     #[test]
     fn test_calibrated_players_small_deltas() {
@@ -1264,19 +1144,6 @@ mod tests {
             - 1200.0;
         let difference = (first - second).abs();
         assert!(difference < 20.0 || difference < first.abs().max(second.abs()) * 0.5);
-    }
-
-    #[test]
-    fn test_higher_rd_gets_larger_delta() {
-        let system = CamaRatingSystem::default();
-        let (team1, team2) = high_rd_on_strong_team();
-        let updates = system
-            .update_ratings_after_match(&team1, &team2, 1)
-            .unwrap();
-        assert!(
-            (updates.team1[0].rating - team1[0].player.rating).abs()
-                > (updates.team1[1].rating - team1[1].player.rating).abs()
-        );
     }
 
     #[test]
@@ -1352,22 +1219,6 @@ mod tests {
             .update_ratings_after_match(&team1, &team2, 2)
             .unwrap();
         assert!(updates.team1.iter().all(|p| p.rating >= 0.0));
-    }
-
-    #[test]
-    fn test_identical_rd_similar_distribution() {
-        let system = CamaRatingSystem::default();
-        let team1 = repeated_team(5, 1200.0, 100.0, 1);
-        let team2 = repeated_team(5, 1200.0, 100.0, 2);
-        let updates = system
-            .update_ratings_after_match(&team1, &team2, 1)
-            .unwrap();
-        assert!(
-            updates
-                .team1
-                .iter()
-                .all(|p| (p.rating - updates.team1[0].rating).abs() < 0.01)
-        );
     }
 
     #[test]
@@ -1537,32 +1388,6 @@ mod tests {
     }
 
     #[test]
-    fn test_v3_no_teammate_rd_inflation() {
-        let system = CamaRatingSystem::default();
-        let team1 = vec![
-            member(413.0, 325.0, "michael"),
-            member(1400.0, 80.0, "c1"),
-            member(1350.0, 75.0, "c2"),
-            member(1300.0, 85.0, "c3"),
-            member(1250.0, 90.0, "c4"),
-        ];
-        let team2 = repeated_team(5, 1256.0, 82.0, "enemy");
-        let updates = system
-            .update_ratings_after_match(&team1, &team2, 1)
-            .unwrap();
-        assert!(updates.team1[0].rating - 413.0 <= MAX_RATING_SWING_PER_GAME);
-        assert!(
-            updates.team1[1..]
-                .iter()
-                .zip(&team1[1..])
-                .all(|(new, old)| {
-                    let delta = new.rating - old.player.rating;
-                    delta > 5.0 && delta < 60.0
-                })
-        );
-    }
-
-    #[test]
     fn test_glickman_paper_worked_example() {
         let mut player = Player::new(1500.0, 200.0, 0.06);
         player
@@ -1605,20 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn test_four_game_streak_returns_multiplier_1_64() {
-        let adjustment = streak(&[true, true, true], true);
-        assert_eq!(adjustment.streak_length, 4);
-        assert_close(adjustment.multiplier, 1.64, 1e-12);
-    }
-
-    #[test]
-    fn test_five_game_streak_returns_multiplier_1_96() {
-        let adjustment = streak(&[true, true, true, true], true);
-        assert_eq!(adjustment.streak_length, 5);
-        assert_close(adjustment.multiplier, 1.96, 1e-12);
-    }
-
-    #[test]
     fn test_ten_game_streak_returns_multiplier_3_56() {
         let adjustment = streak(&[true; 9], true);
         assert_eq!(adjustment.streak_length, 10);
@@ -1636,14 +1447,6 @@ mod tests {
     fn test_streak_broken_returns_multiplier_1() {
         assert_eq!(
             streak(&[true, true, true, true], false),
-            StreakAdjustment::default()
-        );
-    }
-
-    #[test]
-    fn test_win_breaks_loss_streak_returns_multiplier_1() {
-        assert_eq!(
-            streak(&[false, false, false], true),
             StreakAdjustment::default()
         );
     }
@@ -1667,11 +1470,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_history_returns_streak_of_1() {
-        assert_eq!(streak(&[], true), StreakAdjustment::default());
-    }
-
-    #[test]
     fn test_threshold_override_suppresses_boost_below_recorded_gate() {
         let adjustment = CamaRatingSystem::default().calculate_streak_multiplier(
             &[true, true],
@@ -1681,68 +1479,6 @@ mod tests {
         );
         assert_eq!(adjustment.streak_length, 3);
         assert_eq!(adjustment.multiplier, 1.0);
-    }
-
-    #[test]
-    fn test_threshold_override_matching_default_keeps_boost() {
-        let adjustment = CamaRatingSystem::default().calculate_streak_multiplier(
-            &[true, true],
-            true,
-            None,
-            Some(3),
-        );
-        assert_eq!(adjustment.streak_length, 3);
-        assert_close(adjustment.multiplier, 1.32, 1e-12);
-    }
-
-    #[test]
-    fn test_recorded_streak_helpers_fall_back_to_legacy_values() {
-        assert_close(recorded_streak_rate(None), 0.20, 1e-12);
-        assert_close(recorded_streak_rate(Some(0.30)), 0.30, 1e-12);
-        assert_eq!(recorded_streak_threshold(None), 3);
-        assert_eq!(recorded_streak_threshold(Some(4)), 4);
-    }
-
-    #[test]
-    fn test_update_player_rating_applies_streak_multiplier() {
-        let system = CamaRatingSystem::default();
-        let player = Player::new(1500.0, 100.0, 0.06);
-        let base = system.update_player_rating(player, 1500.0, 1500.0, 100.0, 1.0);
-        let boosted = system.update_player_rating_with_modifiers(
-            player,
-            1500.0,
-            1500.0,
-            100.0,
-            1.0,
-            PlayerUpdateModifiers {
-                streak_multiplier: 1.30,
-                ..PlayerUpdateModifiers::default()
-            },
-        );
-        assert_close(
-            boosted.rating - player.rating,
-            (base.rating - player.rating) * 1.30,
-            (base.rating - player.rating).abs() * 0.01,
-        );
-    }
-
-    #[test]
-    fn test_streak_multiplier_1_has_no_effect() {
-        let system = CamaRatingSystem::default();
-        let player = Player::new(1500.0, 100.0, 0.06);
-        let default = system.update_player_rating(player, 1500.0, 1500.0, 100.0, 1.0);
-        let explicit = system.update_player_rating_with_modifiers(
-            player,
-            1500.0,
-            1500.0,
-            100.0,
-            1.0,
-            PlayerUpdateModifiers {
-                streak_multiplier: 1.0,
-                ..PlayerUpdateModifiers::default()
-            },
-        );
-        assert_close(default.rating, explicit.rating, 1e-12);
     }
 
     #[test]

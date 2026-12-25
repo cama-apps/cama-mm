@@ -447,9 +447,7 @@ fn apply_pinnacle_brightness(image: &RgbaImage, factor: f64) -> RgbaImage {
     rendered
 }
 
-fn round_channel(value: f64) -> u8 {
-    value.round().clamp(0.0, 255.0) as u8
-}
+use crate::pet_assets::{lanczos_kernel, round_channel};
 
 fn draw_pinnacle_atmosphere(
     image: &mut RgbaImage,
@@ -858,17 +856,6 @@ fn lanczos_weights(source_size: usize, target_size: usize) -> Vec<Vec<(usize, f6
         .collect()
 }
 
-fn lanczos_kernel(value: f64) -> f64 {
-    if value.abs() < f64::EPSILON {
-        return 1.0;
-    }
-    if value.abs() >= 3.0 {
-        return 0.0;
-    }
-    let pi_value = std::f64::consts::PI * value;
-    (pi_value.sin() / pi_value) * ((pi_value / 3.0).sin() / (pi_value / 3.0))
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct RgbaImage {
     width: usize,
@@ -1066,8 +1053,7 @@ impl RgbaImage {
                 }
             }
         }
-        let original = std::mem::replace(&mut self.pixels, horizontal);
-        let mut vertical = vec![0_u8; original.len()];
+        let mut vertical = std::mem::replace(&mut self.pixels, horizontal);
         for x in 0..self.width {
             let mut sums = [0_u32; 4];
             let mut count = 0_u32;
@@ -1102,7 +1088,6 @@ impl RgbaImage {
             }
         }
         self.pixels = vertical;
-        drop(original);
     }
 
     fn blit(&mut self, x: usize, y: usize, source: &Self) {
@@ -1192,9 +1177,7 @@ fn rgba(color: (u8, u8, u8)) -> [u8; 4] {
 }
 
 fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    cama_domain::digest::fnv1a_64(bytes)
 }
 
 #[cfg(test)]

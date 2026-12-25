@@ -5,7 +5,6 @@
 //! while every policy decision remains deterministic and locally testable.
 
 use crate::duel::{FlavorDetails, FlavorEvent, FlavorPort};
-use cama_domain::discord_content::{compatibility_fold, is_unicode_format};
 use thiserror::Error;
 
 pub const SYSTEM_PROMPT: &str = concat!(
@@ -284,135 +283,15 @@ fn python_string_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
+pub use cama_domain::discord_content::contains_link_or_markup;
+
 pub fn sanitize_output(value: &str, max_length: usize) -> String {
-    if value.is_empty() {
-        return String::new();
-    }
-
-    let normalized = value.chars().map(compatibility_fold).map(|character| {
-        if character.is_control() || is_unicode_format(character) {
-            ' '
-        } else {
-            character
-        }
-    });
-    let collapsed = normalized
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_length)
-        .collect::<String>();
-    if contains_link_or_markup(&collapsed) {
-        String::new()
-    } else {
-        collapsed.replace('@', "＠")
-    }
-}
-
-pub fn contains_link_or_markup(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    if lower.contains("://")
-        || ["data:", "javascript:", "mailto:", "sms:", "tel:"]
-            .iter()
-            .any(|scheme| lower.contains(scheme))
-        || contains_markdown_link(value)
-        || contains_discord_markup(value)
-    {
-        return true;
-    }
-
-    value.split_whitespace().any(token_contains_network_address)
-}
-
-fn contains_markdown_link(value: &str) -> bool {
-    value.match_indices('[').any(|(start, _)| {
-        value[start + 1..]
-            .find("](")
-            .and_then(|offset| {
-                let destination = start + 1 + offset + 2;
-                value[destination..].find(')')
-            })
-            .is_some()
-    })
-}
-
-fn contains_discord_markup(value: &str) -> bool {
-    let mut rest = value;
-    while let Some(start) = rest.find('<') {
-        let candidate = &rest[start + 1..];
-        let Some(end) = candidate.find('>') else {
-            return false;
-        };
-        let body = &candidate[..end];
-        if body.starts_with('@')
-            || body.starts_with('#')
-            || body.starts_with('/')
-            || body.starts_with("t:")
-            || body.starts_with(':')
-            || body.starts_with("a:")
-        {
-            return true;
-        }
-        rest = candidate;
-    }
-    false
-}
-
-fn token_contains_network_address(token: &str) -> bool {
-    let candidate = token.trim_matches(|character: char| {
-        matches!(
-            character,
-            ',' | '!' | ';' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-        )
-    });
-    let authority = candidate
-        .split(['/', ':', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('.');
-    let labels = authority.split('.').collect::<Vec<_>>();
-    if labels.len() == 4
-        && labels.iter().all(|label| {
-            !label.is_empty() && label.len() <= 3 && label.chars().all(|c| c.is_ascii_digit())
-        })
-    {
-        return true;
-    }
-    if labels.len() < 2 {
-        return false;
-    }
-    let Some(top_level) = labels.last() else {
-        return false;
-    };
-    (2..=63).contains(&top_level.len())
-        && top_level
-            .chars()
-            .all(|character| character.is_ascii_alphabetic())
-        && labels[..labels.len() - 1].iter().all(|label| {
-            !label.is_empty()
-                && label
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '-')
-        })
+    cama_domain::discord_content::sanitize_ai_output(value, max_length).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ALL_FLAVOR_EVENTS: [FlavorEvent; 9] = [
-        FlavorEvent::Issued,
-        FlavorEvent::Reminder,
-        FlavorEvent::AcceptedCombat,
-        FlavorEvent::AcceptedFive,
-        FlavorEvent::Declined,
-        FlavorEvent::Expired,
-        FlavorEvent::Resolved,
-        FlavorEvent::Voided,
-        FlavorEvent::Unresolved,
-    ];
 
     struct FirstDuelFlavorChoice;
 
@@ -569,22 +448,6 @@ mod tests {
     }
 
     #[test]
-    fn test_flavor_falls_back_when_ai_is_missing() {
-        let mut service =
-            DuelFlavorService::<RecordingLlm, RecordingConfig, FirstDuelFlavorChoice>::new(
-                None,
-                None,
-                FirstDuelFlavorChoice,
-            );
-
-        let result = service.generate(FlavorEvent::Expired, 42, &[]);
-
-        assert!(!result.is_empty());
-        assert!(result.chars().count() <= 300);
-        assert_eq!(result, fallbacks(FlavorEvent::Expired)[0]);
-    }
-
-    #[test]
     fn test_flavor_falls_back_without_calling_ai_when_guild_ai_is_disabled() {
         let mut service = DuelFlavorService::new(
             Some(RecordingLlm::returning(Some("unused"))),
@@ -607,24 +470,6 @@ mod tests {
             service.config.as_ref().expect("config present").guild_ids,
             [42]
         );
-    }
-
-    #[test]
-    fn test_flavor_falls_back_when_provider_returns_no_usable_text_none() {
-        let mut service = service_with_result(None);
-
-        let result = service.generate(FlavorEvent::Voided, 42, &[]);
-
-        assert_eq!(result, fallbacks(FlavorEvent::Voided)[0]);
-    }
-
-    #[test]
-    fn test_flavor_falls_back_when_provider_returns_no_usable_text_whitespace() {
-        let mut service = service_with_result(Some(" \n\t\r "));
-
-        let result = service.generate(FlavorEvent::Voided, 42, &[]);
-
-        assert_eq!(result, fallbacks(FlavorEvent::Voided)[0]);
     }
 
     #[test]
@@ -665,28 +510,5 @@ mod tests {
         assert!(!prompt.contains("SECRET"));
         assert!(prompt.contains(&"x".repeat(78)));
         assert!(!prompt.contains(&"x".repeat(79)));
-    }
-
-    #[test]
-    fn test_every_lifecycle_event_has_a_distinct_fallback() {
-        let mut service =
-            DuelFlavorService::<RecordingLlm, RecordingConfig, FirstDuelFlavorChoice>::new(
-                None,
-                None,
-                FirstDuelFlavorChoice,
-            );
-
-        let results = ALL_FLAVOR_EVENTS
-            .iter()
-            .copied()
-            .map(|event| service.generate(event, 42, &[]))
-            .collect::<Vec<_>>();
-
-        assert_eq!(results.len(), ALL_FLAVOR_EVENTS.len());
-        assert!(results.iter().all(|result| !result.is_empty()));
-        assert!(results.iter().all(|result| result.chars().count() <= 300));
-        for (index, result) in results.iter().enumerate() {
-            assert!(!results[..index].contains(result));
-        }
     }
 }

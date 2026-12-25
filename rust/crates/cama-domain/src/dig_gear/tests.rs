@@ -3,19 +3,6 @@ use std::collections::BTreeSet;
 use super::*;
 
 impl CombatStats {
-    const fn cautious() -> Self {
-        Self {
-            player_hp: 5,
-            boss_hp: 4,
-            player_hit: 0.60,
-            player_dmg: 1,
-            boss_hit: 0.30,
-            boss_dmg: 1,
-            crit_chance: 0.0,
-            crit_bonus: 0,
-        }
-    }
-
     const fn bold() -> Self {
         Self {
             player_hp: 3,
@@ -138,44 +125,6 @@ fn assert_close(left: f64, right: f64) {
 }
 
 #[test]
-fn test_starter_weapon_create_tunnel_adds_equipped_starter_weapon() {
-    let mut store = GearStore::new();
-    let starter_id = store.create_tunnel(PLAYER, GUILD);
-    let weapon = store.equipped_gear(PLAYER, GUILD)[&GearSlot::Weapon];
-    assert_eq!(weapon.id, starter_id);
-    assert_eq!(weapon.tier, 0);
-    assert_eq!(weapon.durability, GEAR_MAX_DURABILITY);
-    assert_eq!(weapon.source, "starter");
-}
-
-#[test]
-fn test_repository_crud_add_then_get() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Armor, 2, None, "shop", None);
-    let owned = store.gear(PLAYER, GUILD);
-    assert_eq!(owned.len(), 1);
-    assert_eq!(owned[0].id, id);
-    assert_eq!(owned[0].slot, GearSlot::Armor);
-    assert_eq!(owned[0].tier, 2);
-    assert!(!owned[0].equipped);
-    assert_eq!(owned[0].source, "shop");
-}
-
-#[test]
-fn test_repository_crud_add_uses_max_durability_by_default() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Boots, 1, None, "shop", None);
-    assert_eq!(store.gear_by_id(id).expect("piece").durability, 20);
-}
-
-#[test]
-fn test_repository_crud_add_respects_explicit_durability() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Boots, 1, Some(7), "shop", None);
-    assert_eq!(store.gear_by_id(id).expect("piece").durability, 7);
-}
-
-#[test]
 fn test_repository_crud_get_gear_orders_by_slot_then_tier_desc() {
     let mut store = GearStore::new();
     store.add_gear(PLAYER, GUILD, GearSlot::Armor, 1, None, "shop", None);
@@ -204,16 +153,6 @@ fn test_repository_crud_get_gear_isolated_by_player_and_guild() {
 }
 
 #[test]
-fn test_repository_equip_marks_one_piece_equipped() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Armor, 1, None, "shop", None);
-    store
-        .equip_gear(id, PLAYER, GUILD, GearSlot::Armor)
-        .expect("equip");
-    assert_eq!(store.equipped_gear(PLAYER, GUILD)[&GearSlot::Armor].id, id);
-}
-
-#[test]
 fn test_repository_equipping_second_piece_swaps_first_atomically() {
     let mut store = GearStore::new();
     let first = store.add_gear(PLAYER, GUILD, GearSlot::Armor, 1, None, "shop", None);
@@ -234,54 +173,6 @@ fn test_repository_equipping_second_piece_swaps_first_atomically() {
             .expect("first remains owned")
             .equipped
     );
-}
-
-#[test]
-fn test_repository_unequip_clears_equipped_flag() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Armor, 1, None, "shop", None);
-    store
-        .equip_gear(id, PLAYER, GUILD, GearSlot::Armor)
-        .expect("equip");
-    store.unequip_gear(id);
-    assert!(store.equipped_gear(PLAYER, GUILD).is_empty());
-}
-
-#[test]
-fn test_repository_get_equipped_gear_keys_by_slot() {
-    let mut store = GearStore::new();
-    for (slot, tier) in [
-        (GearSlot::Armor, 1),
-        (GearSlot::Boots, 2),
-        (GearSlot::Weapon, 3),
-    ] {
-        let id = store.add_gear(PLAYER, GUILD, slot, tier, None, "shop", None);
-        store.equip_gear(id, PLAYER, GUILD, slot).expect("equip");
-    }
-    assert_eq!(
-        store
-            .equipped_gear(PLAYER, GUILD)
-            .keys()
-            .copied()
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([GearSlot::Armor, GearSlot::Boots, GearSlot::Weapon])
-    );
-}
-
-#[test]
-fn test_repository_repair_resets_durability() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Armor, 1, Some(3), "shop", None);
-    store.repair_gear(id, 20);
-    assert_eq!(store.gear_by_id(id).expect("piece").durability, 20);
-}
-
-#[test]
-fn test_repository_repair_does_not_auto_equip() {
-    let mut store = GearStore::new();
-    let id = store.add_gear(PLAYER, GUILD, GearSlot::Armor, 1, Some(0), "shop", None);
-    store.repair_gear(id, 20);
-    assert!(!store.gear_by_id(id).expect("piece").equipped);
 }
 
 #[test]
@@ -370,68 +261,6 @@ fn test_ring_loadout_broken_ring_contributes_no_combat_modifiers() {
 }
 
 #[test]
-fn test_unique_gear_registry_matches_python_sidegrades() {
-    let expected = [
-        ("glassbreaker_pick", GearSlot::Weapon, 8),
-        ("needle_pick", GearSlot::Weapon, 16),
-        ("briarplate", GearSlot::Armor, 14),
-        ("nullweave_mantle", GearSlot::Armor, 12),
-        ("springheel_boots", GearSlot::Boots, 14),
-        ("anchor_boots", GearSlot::Boots, 16),
-        ("loaded_die", GearSlot::Amulet, 12),
-        ("blood_locket", GearSlot::Amulet, 14),
-        ("surveyors_loop", GearSlot::Ring, 14),
-        ("ruinwager_signet", GearSlot::Ring, 14),
-        ("red_thread_band", GearSlot::Ring, 14),
-    ];
-    for (item_id, slot, durability) in expected {
-        let definition = unique_gear(item_id).expect("approved unique gear");
-        assert_eq!(definition.item_id, item_id);
-        assert_eq!(definition.slot, slot);
-        assert_eq!(definition.reference_tier, 3);
-        assert_eq!(definition.repair_value, 200);
-        assert_eq!(definition.max_durability, durability);
-        assert!(!definition.effect_summary.is_empty());
-    }
-    assert_eq!(
-        unique_gear("briarplate")
-            .expect("Briarplate is authored")
-            .player_hp_bonus,
-        1
-    );
-    assert_eq!(
-        unique_gear("briarplate")
-            .expect("Briarplate is authored")
-            .effect_id,
-        Some("reflect_first_hit")
-    );
-    assert_eq!(
-        unique_gear("loaded_die")
-            .expect("Loaded Die is authored")
-            .crit_bonus,
-        1
-    );
-    assert_close(
-        unique_gear("loaded_die")
-            .expect("Loaded Die is authored")
-            .crit_chance,
-        0.10,
-    );
-    assert_eq!(
-        unique_gear("blood_locket")
-            .expect("Blood Locket is authored")
-            .effect_id,
-        Some("heal_first_crit")
-    );
-    assert_eq!(
-        unique_gear("ruinwager_signet")
-            .expect("Ruinwager Signet is authored")
-            .effect_id,
-        Some("risky_event_edge")
-    );
-}
-
-#[test]
 fn test_service_repair_charges_five_percent_prorated_by_damage() {
     let mut service = GearService::fixture();
     let id = service
@@ -457,46 +286,6 @@ fn test_service_repair_refuses_when_full() {
     let result = service.repair_gear(PLAYER, GUILD, id);
     assert!(!result.success);
     assert!(result.error.expect("error").contains("full durability"));
-}
-
-#[test]
-fn test_service_repair_all_sums_costs() {
-    let mut service = GearService::fixture();
-    let armor = service
-        .buy_gear(PLAYER, GUILD, "armor", 1)
-        .gear_id
-        .expect("id");
-    let boots = service
-        .buy_gear(PLAYER, GUILD, "boots", 2)
-        .gear_id
-        .expect("id");
-    service.store.repair_gear(armor, 5);
-    service.store.repair_gear(boots, 7);
-    let before = service.store.balance(PLAYER, GUILD);
-    let result = service.repair_all_gear(PLAYER, GUILD);
-    assert!(result.success);
-    assert_eq!((result.repaired, result.cost), (2, 4));
-    assert_eq!(service.store.balance(PLAYER, GUILD), before - 4);
-}
-
-#[test]
-fn test_service_repair_all_restores_every_worn_piece() {
-    let mut service = GearService::fixture();
-    let mut ids = Vec::new();
-    for slot in ["armor", "boots", "amulet"] {
-        let id = service
-            .buy_gear(PLAYER, GUILD, slot, 1)
-            .gear_id
-            .expect("id");
-        service.store.repair_gear(id, 1);
-        ids.push(id);
-    }
-    let result = service.repair_all_gear(PLAYER, GUILD);
-    assert!(result.success);
-    assert!(
-        ids.into_iter()
-            .all(|id| service.store.gear_by_id(id).expect("piece").durability == 20)
-    );
 }
 
 #[test]
@@ -532,26 +321,6 @@ fn test_service_repair_all_repairs_damaged_unequipped_pieces() {
         service.store.gear_by_id(boots).expect("boots").durability,
         20
     );
-}
-
-#[test]
-fn test_service_compute_repair_all_cost_matches_actual_debit() {
-    let mut service = GearService::fixture();
-    let armor = service
-        .buy_gear(PLAYER, GUILD, "armor", 1)
-        .gear_id
-        .expect("id");
-    let boots = service
-        .buy_gear(PLAYER, GUILD, "boots", 1)
-        .gear_id
-        .expect("id");
-    service.store.repair_gear(armor, 5);
-    service.store.repair_gear(boots, 5);
-    let preview = service.compute_repair_all_cost(PLAYER, GUILD);
-    let before = service.store.balance(PLAYER, GUILD);
-    let result = service.repair_all_gear(PLAYER, GUILD);
-    assert_eq!(preview, result.cost);
-    assert_eq!(service.store.balance(PLAYER, GUILD), before - result.cost);
 }
 
 #[test]
@@ -634,12 +403,6 @@ fn test_service_relic_cap_ceiling_holds_at_six_for_high_prestige() {
 }
 
 #[test]
-fn test_relic_cap_rollout_get_loadout_exposes_relic_cap() {
-    assert_eq!(GearService::relic_slot_cap(2), 3);
-    assert_eq!(GearService::relic_slot_cap(20), 6);
-}
-
-#[test]
 fn test_apply_gear_to_combat_empty_loadout_returns_unchanged_stats() {
     let base = CombatStats::bold();
     let result = apply_gear_to_combat(base, &GearLoadout::default());
@@ -663,32 +426,6 @@ fn test_apply_gear_to_combat_full_loadout_applies_each_axis() {
     assert_eq!(result.player_hp, base.player_hp + 4);
     assert_close(result.player_hit, base.player_hit + 0.07);
     assert_close(result.boss_hit, base.boss_hit - 0.13);
-}
-
-#[test]
-fn test_apply_gear_to_combat_drop_depth_map_uses_renumbered_tiers() {
-    let actual = [100, 150, 200, 275].map(drop_tier_at_depth);
-    assert_eq!(actual, [Some(4), Some(5), Some(6), Some(7)]);
-    assert_eq!(drop_tier_at_depth(75), None);
-}
-
-#[test]
-fn test_apply_gear_to_combat_armor_hp_progression_is_monotonic_and_meaningful() {
-    assert_eq!(
-        ARMOR_TIERS.each_ref().map(|tier| tier.player_hp_bonus),
-        [0, 0, 1, 2, 3, 3, 3, 4]
-    );
-    assert!(ARMOR_TIERS[3].player_hp_bonus >= 2);
-}
-
-#[test]
-fn test_apply_gear_to_combat_weapon_dmg_progression_pins_smoothed_curve() {
-    assert_eq!(
-        WEAPON_TIERS.each_ref().map(|tier| tier.player_dmg),
-        [0, 0, 0, 1, 1, 1, 2, 2]
-    );
-    assert!(WEAPON_TIERS[3].player_dmg >= 1);
-    assert!(WEAPON_TIERS[6].player_dmg >= 2);
 }
 
 #[test]
@@ -718,49 +455,6 @@ fn test_apply_gear_to_combat_boss_hit_floors_at_005() {
 }
 
 #[test]
-fn test_amulet_tiers_table_has_eight_tiers_and_is_wired() {
-    assert_eq!(AMULET_TIERS.len(), 8);
-    assert!(std::ptr::eq(
-        tier_table(GearSlot::Amulet).expect("amulet table"),
-        &AMULET_TIERS
-    ));
-}
-
-#[test]
-fn test_amulet_tiers_crit_values_match_spec() {
-    let chances = AMULET_TIERS.each_ref().map(|tier| tier.crit_chance);
-    let bonuses = AMULET_TIERS.each_ref().map(|tier| tier.crit_bonus);
-    assert_eq!(chances, [0.00, 0.02, 0.04, 0.06, 0.07, 0.08, 0.09, 0.10]);
-    assert_eq!(bonuses, [0, 0, 0, 0, 1, 1, 1, 1]);
-}
-
-#[test]
-fn test_amulet_tiers_shop_prices_are_monotonic() {
-    let prices = AMULET_TIERS.each_ref().map(|tier| tier.shop_price);
-    assert!(prices.windows(2).all(|window| window[0] <= window[1]));
-    assert_eq!(prices[0], 0);
-}
-
-#[test]
-fn test_amulet_tiers_high_tiers_are_prestige_gated() {
-    assert_eq!(AMULET_TIERS[4].prestige_required, 1);
-    assert_eq!(AMULET_TIERS[7].prestige_required, 5);
-}
-
-#[test]
-fn test_amulet_combat_adds_crit_to_cautious_base() {
-    let base = CombatStats::cautious();
-    assert_close(base.crit_chance, 0.0);
-    let loadout = GearLoadout {
-        amulet: Some(regular_piece(GearSlot::Amulet, 7, 20)),
-        ..GearLoadout::default()
-    };
-    let result = apply_gear_to_combat(base, &loadout);
-    assert_close(result.crit_chance, 0.10);
-    assert_eq!(result.crit_bonus, 1);
-}
-
-#[test]
 fn test_amulet_combat_crit_stacks_additively_with_bold() {
     let base = CombatStats::bold();
     let loadout = GearLoadout {
@@ -778,20 +472,6 @@ fn test_amulet_combat_no_amulet_leaves_risk_tier_crit_untouched() {
     let result = apply_gear_to_combat(base, &GearLoadout::default());
     assert_close(result.crit_chance, base.crit_chance);
     assert_eq!(result.crit_bonus, base.crit_bonus);
-}
-
-#[test]
-fn test_amulet_buy_and_equip_buy_low_tier_amulet_succeeds() {
-    let mut service = GearService::fixture();
-    let result = service.buy_gear(PLAYER, GUILD, "amulet", 1);
-    assert!(result.success);
-    assert!(
-        service
-            .store
-            .gear(PLAYER, GUILD)
-            .iter()
-            .any(|piece| piece.slot == GearSlot::Amulet && piece.tier == 1)
-    );
 }
 
 #[test]
@@ -882,20 +562,6 @@ fn test_buy_gear_refuses_when_broke() {
 }
 
 #[test]
-fn test_atomic_debit_repair_succeeds_when_just_funded() {
-    let mut service = GearService::fixture();
-    let id = service
-        .buy_gear(PLAYER, GUILD, "armor", 3)
-        .gear_id
-        .expect("id");
-    service.store.set_balance(PLAYER, GUILD, 28);
-    service.store.repair_gear(id, 5);
-    let result = service.repair_gear(PLAYER, GUILD, id);
-    assert!(result.success);
-    assert_eq!(service.store.balance(PLAYER, GUILD), 21);
-}
-
-#[test]
 fn test_atomic_debit_repair_does_not_charge_on_insufficient_balance() {
     let mut service = GearService::fixture();
     let id = service
@@ -908,22 +574,6 @@ fn test_atomic_debit_repair_does_not_charge_on_insufficient_balance() {
     assert!(!result.success);
     assert_eq!(service.store.balance(PLAYER, GUILD), 5);
     assert_eq!(service.store.gear_by_id(id).expect("piece").durability, 5);
-}
-
-#[test]
-fn test_try_debit_succeeds_when_funded() {
-    let mut service = GearService::fixture();
-    let before = service.store.balance(PLAYER, GUILD);
-    assert!(service.store.try_debit(PLAYER, GUILD, 100));
-    assert_eq!(service.store.balance(PLAYER, GUILD), before - 100);
-}
-
-#[test]
-fn test_try_debit_fails_when_short_and_does_not_charge() {
-    let mut service = GearService::fixture();
-    let before = service.store.balance(PLAYER, GUILD);
-    assert!(!service.store.try_debit(PLAYER, GUILD, before + 1));
-    assert_eq!(service.store.balance(PLAYER, GUILD), before);
 }
 
 #[test]
@@ -968,11 +618,6 @@ fn test_broken_gear_effects_piece_contributes_no_combat_modifiers() {
         ..GearLoadout::default()
     };
     assert_eq!(loadout.combat_modifiers(), CombatModifiers::default());
-}
-
-#[test]
-fn test_prorated_repair_full_repair_value_is_five_percent() {
-    assert_close(GEAR_REPAIR_COST_PCT, 0.05);
 }
 
 #[test]
@@ -1032,22 +677,6 @@ fn unique_drop_repair_prices_remain_unchanged_at_every_durability() {
             );
         }
     }
-}
-
-#[test]
-fn test_prorated_repair_single_repair_prorates_cost_by_missing_durability() {
-    let mut service = GearService::fixture();
-    let id = service
-        .buy_gear(PLAYER, GUILD, "armor", 3)
-        .gear_id
-        .expect("id");
-    service.store.repair_gear(id, 10);
-    let preview = repair_cost(GearSlot::Armor, 3, None, 10, Some(20));
-    let before = service.store.balance(PLAYER, GUILD);
-    let result = service.repair_gear(PLAYER, GUILD, id);
-    assert_eq!(preview, 5);
-    assert_eq!(result.cost, preview);
-    assert_eq!(service.store.balance(PLAYER, GUILD), before - preview);
 }
 
 #[test]

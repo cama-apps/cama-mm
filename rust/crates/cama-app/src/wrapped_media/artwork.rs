@@ -269,47 +269,16 @@ fn fit_within(image: &DecodedPng, frame: (usize, usize)) -> (usize, usize) {
 /// Premultiplied-alpha bilinear sampling avoids dark fringes around feathers,
 /// ink strokes, and cloth on the transparent cutouts.
 fn resample(image: &DecodedPng, width: usize, height: usize) -> PreparedArt {
-    let mut pixels = vec![0_u8; width * height * 4];
-    for dy in 0..height {
-        let y = ((dy as f32 + 0.5) * image.height as f32 / height as f32 - 0.5)
-            .clamp(0.0, (image.height - 1) as f32);
-        let y0 = y.floor() as usize;
-        let y1 = (y0 + 1).min(image.height - 1);
-        let fy = y - y0 as f32;
-        for dx in 0..width {
-            let x = ((dx as f32 + 0.5) * image.width as f32 / width as f32 - 0.5)
-                .clamp(0.0, (image.width - 1) as f32);
-            let x0 = x.floor() as usize;
-            let x1 = (x0 + 1).min(image.width - 1);
-            let fx = x - x0 as f32;
-            let mut alpha = 0.0;
-            let mut rgb = [0.0; 3];
-            for (x, y, weight) in [
-                (x0, y0, (1.0 - fx) * (1.0 - fy)),
-                (x1, y0, fx * (1.0 - fy)),
-                (x0, y1, (1.0 - fx) * fy),
-                (x1, y1, fx * fy),
-            ] {
-                let pixel = &image.pixels[(y * image.width + x) * 4..][..4];
-                let a = f32::from(pixel[3]) * weight;
-                alpha += a;
-                for channel in 0..3 {
-                    rgb[channel] += f32::from(pixel[channel]) * a;
-                }
-            }
-            if alpha > 0.0 {
-                let output = &mut pixels[(dy * width + dx) * 4..][..4];
-                for channel in 0..3 {
-                    output[channel] = (rgb[channel] / alpha).round() as u8;
-                }
-                output[3] = alpha.round() as u8;
-            }
-        }
-    }
     PreparedArt {
         width,
         height,
-        pixels,
+        pixels: crate::raster::resample_rgba(
+            image.width,
+            image.height,
+            &image.pixels,
+            width,
+            height,
+        ),
     }
 }
 
@@ -386,7 +355,7 @@ pub(super) fn paint(
                     art.pixels[offset + 2],
                     255,
                 ]);
-                canvas.set(x, y, color.scaled_alpha(alpha));
+                canvas.set_pixel(x, y, color.scaled_alpha(alpha));
             }
         }
     }

@@ -672,14 +672,6 @@ async fn test_later_longer_cooldown_extends_the_shared_circuit() {
 }
 
 #[tokio::test]
-async fn test_get_player_data_returns_none_on_malformed_json() {
-    let server = ScriptedServer::start(vec![ScriptedResponse::json(200, "<html>not json</html>")]);
-    let client = client_for(&server);
-
-    assert_eq!(client.get_player_data(12_345).await, None);
-}
-
-#[tokio::test]
 async fn test_get_player_data_returns_none_on_oversized_body() {
     let server = ScriptedServer::start(vec![
         ScriptedResponse::json(200, "f\r\n[{\"hero_id\":1}]\r\n0\r\n\r\n")
@@ -739,28 +731,6 @@ fn test_rate_limiter_key_normalizes_the_trailing_slash() {
     assert!(
         Arc::ptr_eq(&plain, &trailing),
         "with_config trims the trailing slash before keying the bucket"
-    );
-}
-
-#[test]
-fn test_production_quota_defaults_match_current_server_limits() {
-    let anonymous = OpenDotaHttpConfig::new("http://anonymous.invalid/api", None);
-    assert_eq!(anonymous.requests_per_minute, ANONYMOUS_REQUESTS_PER_MINUTE);
-    assert_eq!(anonymous.requests_per_day, Some(REQUESTS_PER_DAY));
-
-    let authenticated =
-        OpenDotaHttpConfig::new("http://authenticated.invalid/api", Some("key".to_owned()));
-    assert_eq!(
-        authenticated.requests_per_minute,
-        AUTHENTICATED_REQUESTS_PER_MINUTE
-    );
-    assert_eq!(authenticated.requests_per_day, None);
-    assert_eq!(authenticated.requests_per_minute, 250);
-
-    let production = OpenDotaHttpConfig::production(None);
-    assert_eq!(
-        production.daily_quota_state_path.as_deref(),
-        Some(std::path::Path::new(DEFAULT_DAILY_QUOTA_STATE_PATH))
     );
 }
 

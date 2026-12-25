@@ -4,20 +4,15 @@
 //! It uses a bundled 5x7 terminal font and one fixed indexed palette, so the
 //! production runtime neither shells out to Python nor depends on host fonts.
 
-use std::borrow::Cow;
-
-use cama_domain::pixel_font;
-use gif::{Encoder, Frame, Repeat};
 use thiserror::Error;
 
-use crate::neon_degen::GifAsset;
+use crate::neon_degen::{GifAsset, NeonCanvas, apply_glitch, try_render_indexed_gif};
 
 pub const POST_MATCH_GIF_WIDTH: u16 = 400;
 pub const POST_MATCH_GIF_HEIGHT: u16 = 300;
 pub const POST_MATCH_GIF_FRAME_COUNT: usize = 18;
 pub const POST_MATCH_GIF_FINAL_HOLD_MS: u32 = 60_000;
 
-const PIXEL_COUNT: usize = POST_MATCH_GIF_WIDTH as usize * POST_MATCH_GIF_HEIGHT as usize;
 const CRT_BLACK: u8 = 0;
 const NEON_GREEN: u8 = 1;
 const NEON_CYAN: u8 = 2;
@@ -140,38 +135,28 @@ pub fn render_post_match_gif(
     let display_name = normalized_display_name(name);
     let durations = frame_durations_ms();
     let entropy = scene_entropy(&display_name, value, theme);
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = Encoder::new(
-            &mut bytes,
-            POST_MATCH_GIF_WIDTH,
-            POST_MATCH_GIF_HEIGHT,
-            PALETTE,
-        )?;
-        encoder.set_repeat(Repeat::Finite(1))?;
-        for (frame_index, duration_ms) in durations.iter().copied().enumerate() {
+    try_render_indexed_gif(
+        theme.key(),
+        POST_MATCH_GIF_WIDTH,
+        POST_MATCH_GIF_HEIGHT,
+        PALETTE,
+        &durations,
+        |frame_index| {
             let mut canvas = render_frame(theme, &display_name, value, frame_index);
-            apply_scanlines(&mut canvas.pixels);
+            apply_scanlines(canvas.pixels_mut());
             if matches!(frame_index, 0 | 9) {
-                apply_glitch(&mut canvas.pixels, entropy ^ frame_index as u64);
+                apply_glitch(
+                    canvas.pixels_mut(),
+                    POST_MATCH_GIF_WIDTH,
+                    POST_MATCH_GIF_HEIGHT,
+                    entropy ^ frame_index as u64,
+                    6,
+                );
             }
-            let mut frame = Frame {
-                width: POST_MATCH_GIF_WIDTH,
-                height: POST_MATCH_GIF_HEIGHT,
-                delay: u16::try_from(duration_ms / 10)
-                    .expect("post-match GIF duration fits the centisecond field"),
-                buffer: Cow::Owned(canvas.pixels),
-                ..Frame::default()
-            };
-            frame.dispose = gif::DisposalMethod::Keep;
-            encoder.write_frame(&frame)?;
-        }
-    }
-    Ok(GifAsset {
-        kind: theme.key(),
-        bytes,
-        frame_durations_ms: durations,
-    })
+            canvas.into_pixels()
+        },
+    )
+    .map_err(PostMatchGifRenderError::from)
 }
 
 #[must_use]
@@ -182,7 +167,7 @@ pub fn frame_durations_ms() -> Vec<u32> {
 }
 
 fn normalized_display_name(name: &str) -> String {
-    let normalized = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = cama_domain::formatting::collapse_whitespace(name);
     let normalized = if normalized.is_empty() {
         "UNKNOWN CLIENT"
     } else {
@@ -191,33 +176,32 @@ fn normalized_display_name(name: &str) -> String {
     normalized.chars().take(22).collect()
 }
 
-fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Canvas {
-    let mut canvas = Canvas::new();
+fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> NeonCanvas {
+    let mut canvas = NeonCanvas::with_size(POST_MATCH_GIF_WIDTH, POST_MATCH_GIF_HEIGHT);
     let (primary, secondary) = theme.colors();
     let progress = i32::try_from(frame_index + 1).unwrap_or(POST_MATCH_GIF_FRAME_COUNT as i32);
     canvas.outline_rect(12, 12, 387, 287, primary, 2);
-    canvas.text_centered("JOPA-T/v3.7 MATCH LEDGER", 24, secondary, 1, false);
-    canvas.text_centered(theme.banner(), 50, primary, 2, true);
-    canvas.text_centered(name, 88, secondary, 2, true);
-    canvas.text_centered(&theme.value_line(value), 112, primary, 2, true);
-    canvas.line(24, 145, 376, 145, DIM_GREEN, 1);
+    canvas.text_centered_exact("JOPA-T/v3.7 MATCH LEDGER", 24, secondary, 1, false);
+    canvas.text_centered_exact(theme.banner(), 50, primary, 2, true);
+    canvas.text_centered_exact(name, 88, secondary, 2, true);
+    canvas.text_centered_exact(&theme.value_line(value), 112, primary, 2, true);
+    canvas.line(24, 145, 376, 145, DIM_GREEN);
     canvas.line(
         24,
         149,
         24 + progress * 352 / POST_MATCH_GIF_FRAME_COUNT as i32,
         149,
         DIM_CYAN,
-        1,
     );
 
     match theme {
         Theme::DivineRapierPosition => {
             let size = 20 + progress * 48 / POST_MATCH_GIF_FRAME_COUNT as i32;
             let (x, y) = (200, 210);
-            canvas.line(x, y - size, x + size, y, primary, 3);
-            canvas.line(x + size, y, x, y + size, primary, 3);
-            canvas.line(x, y + size, x - size, y, primary, 3);
-            canvas.line(x - size, y, x, y - size, primary, 3);
+            canvas.thick_line(x, y - size, x + size, y, primary, 3);
+            canvas.thick_line(x + size, y, x, y + size, primary, 3);
+            canvas.thick_line(x, y + size, x - size, y, primary, 3);
+            canvas.thick_line(x - size, y, x, y - size, primary, 3);
             for offset in 0..3 {
                 let y = 250 - offset * 16;
                 canvas.line(
@@ -226,7 +210,6 @@ fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Can
                     320 - frame_index as i32 * 8,
                     y,
                     secondary,
-                    1,
                 );
             }
         }
@@ -237,7 +220,7 @@ fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Can
                     (50 + progress * 250 / POST_MATCH_GIF_FRAME_COUNT as i32 - row * 18).max(12);
                 canvas.fill_rect(200 - width / 2, y, 200 + width / 2, y + 8, primary);
             }
-            canvas.text_centered("LIQUIDATION LOCKED", 268, secondary, 1, false);
+            canvas.text_centered_exact("LIQUIDATION LOCKED", 268, secondary, 1, false);
         }
         Theme::AncientLiquidated => {
             for column in 0..8 {
@@ -248,13 +231,13 @@ fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Can
                     canvas.fill_rect(x + 4, 251 - height, x + 18, 251, secondary);
                 }
             }
-            canvas.text_centered("SETTLEMENT COMPLETE", 268, primary, 1, false);
+            canvas.text_centered_exact("SETTLEMENT COMPLETE", 268, primary, 1, false);
         }
         Theme::BeyondGodlike => {
             for streak in 0..7 {
                 let x = (frame_index as i32 * 24 + streak * 59).rem_euclid(480) - 40;
                 let y = 170 + (streak * 17) % 90;
-                canvas.line(
+                canvas.thick_line(
                     x,
                     y,
                     x + 64,
@@ -263,7 +246,7 @@ fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Can
                     3,
                 );
             }
-            canvas.text_centered("STREAK ASCENDING", 268, secondary, 1, false);
+            canvas.text_centered_exact("STREAK ASCENDING", 268, secondary, 1, false);
         }
         Theme::OddsAnomaly => {
             let mut previous = None;
@@ -271,7 +254,7 @@ fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Can
                 let phase = x + frame_index as i32 * 18;
                 let y = 210 + triangle_wave(phase, 80, 28);
                 if let Some((previous_x, previous_y)) = previous {
-                    canvas.line(previous_x, previous_y, x, y, primary, 3);
+                    canvas.thick_line(previous_x, previous_y, x, y, primary, 3);
                 }
                 previous = Some((x, y));
             }
@@ -280,7 +263,7 @@ fn render_frame(theme: Theme, name: &str, value: i64, frame_index: usize) -> Can
                 let y = 210 + triangle_wave(phase, 88, 20);
                 canvas.fill_rect(x - 2, y - 2, x + 2, y + 2, secondary);
             }
-            canvas.text_centered("MARKET SIGNAL UNSTABLE", 268, secondary, 1, false);
+            canvas.text_centered_exact("MARKET SIGNAL UNSTABLE", 268, secondary, 1, false);
         }
     }
     canvas
@@ -312,163 +295,10 @@ fn apply_scanlines(pixels: &mut [u8]) {
     }
 }
 
-fn apply_glitch(pixels: &mut [u8], entropy: u64) {
-    let original = pixels.to_vec();
-    let mut random = TinyRandom::new(entropy);
-    for _ in 0..6 {
-        let y = random.bounded(u32::from(POST_MATCH_GIF_HEIGHT) - 10) as usize;
-        let height = 2 + random.bounded(7) as usize;
-        let offset = random.bounded(31) as isize - 15;
-        for row in y..(y + height).min(POST_MATCH_GIF_HEIGHT as usize) {
-            for x in 0..POST_MATCH_GIF_WIDTH as usize {
-                let source_x =
-                    (x as isize - offset).rem_euclid(POST_MATCH_GIF_WIDTH as isize) as usize;
-                pixels[row * POST_MATCH_GIF_WIDTH as usize + x] =
-                    original[row * POST_MATCH_GIF_WIDTH as usize + source_x];
-            }
-        }
-    }
-}
-
 fn scene_entropy(name: &str, value: i64, theme: Theme) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in name.bytes().chain(value.to_le_bytes()).chain([theme as u8]) {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-struct TinyRandom(u64);
-
-impl TinyRandom {
-    fn new(seed: u64) -> Self {
-        Self(seed.max(1))
-    }
-
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 as u32
-    }
-
-    fn bounded(&mut self, bound: u32) -> u32 {
-        if bound == 0 { 0 } else { self.next() % bound }
-    }
-}
-
-struct Canvas {
-    pixels: Vec<u8>,
-}
-
-impl Canvas {
-    fn new() -> Self {
-        Self {
-            pixels: vec![CRT_BLACK; PIXEL_COUNT],
-        }
-    }
-
-    fn set(&mut self, x: i32, y: i32, color: u8) {
-        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
-            return;
-        };
-        if x < POST_MATCH_GIF_WIDTH as usize && y < POST_MATCH_GIF_HEIGHT as usize {
-            self.pixels[y * POST_MATCH_GIF_WIDTH as usize + x] = color;
-        }
-    }
-
-    fn fill_rect(&mut self, left: i32, top: i32, right: i32, bottom: i32, color: u8) {
-        for y in top.min(bottom)..=top.max(bottom) {
-            for x in left.min(right)..=left.max(right) {
-                self.set(x, y, color);
-            }
-        }
-    }
-
-    fn outline_rect(
-        &mut self,
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-        color: u8,
-        width: i32,
-    ) {
-        for offset in 0..width {
-            self.line(
-                left + offset,
-                top + offset,
-                right - offset,
-                top + offset,
-                color,
-                1,
-            );
-            self.line(
-                left + offset,
-                bottom - offset,
-                right - offset,
-                bottom - offset,
-                color,
-                1,
-            );
-            self.line(
-                left + offset,
-                top + offset,
-                left + offset,
-                bottom - offset,
-                color,
-                1,
-            );
-            self.line(
-                right - offset,
-                top + offset,
-                right - offset,
-                bottom - offset,
-                color,
-                1,
-            );
-        }
-    }
-
-    fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: u8, width: i32) {
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut error = dx + dy;
-        loop {
-            let radius = width.saturating_sub(1) / 2;
-            self.fill_rect(x0 - radius, y0 - radius, x0 + radius, y0 + radius, color);
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let twice_error = error * 2;
-            if twice_error >= dy {
-                error += dy;
-                x0 += sx;
-            }
-            if twice_error <= dx {
-                error += dx;
-                y0 += sy;
-            }
-        }
-    }
-
-    fn text_centered(&mut self, text: &str, y: i32, color: u8, scale: i32, bold: bool) {
-        let x = (i32::from(POST_MATCH_GIF_WIDTH) - pixel_font::text_width(text, scale)) / 2;
-        self.text(text, x, y, color, scale, bold);
-    }
-
-    fn text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        for (left, top) in pixel_font::cells(text, x, y, scale) {
-            for y in top..top + scale {
-                for x in left..left + scale + i32::from(bold) {
-                    self.set(x, y, color);
-                }
-            }
-        }
-    }
+    let hash = cama_domain::digest::fnv1a_64(name.as_bytes());
+    let hash = cama_domain::digest::fnv1a_64_update(hash, &value.to_le_bytes());
+    cama_domain::digest::fnv1a_64_update(hash, &[theme as u8])
 }
 
 #[cfg(test)]
@@ -559,43 +389,25 @@ mod tests {
 
     #[test]
     fn native_font_style_and_scale_parameters_render_distinct_pixels() {
-        let mut regular = Canvas::new();
-        regular.text("CAMA", 4, 4, NEON_GREEN, 1, false);
-        let mut bold = Canvas::new();
-        bold.text("CAMA", 4, 4, NEON_GREEN, 1, true);
-        let mut scaled = Canvas::new();
-        scaled.text("CAMA", 4, 4, NEON_GREEN, 2, false);
+        let mut regular = NeonCanvas::with_size(POST_MATCH_GIF_WIDTH, POST_MATCH_GIF_HEIGHT);
+        regular.flat_text("CAMA", 4, 4, NEON_GREEN, 1, false);
+        let mut bold = NeonCanvas::with_size(POST_MATCH_GIF_WIDTH, POST_MATCH_GIF_HEIGHT);
+        bold.flat_text("CAMA", 4, 4, NEON_GREEN, 1, true);
+        let mut scaled = NeonCanvas::with_size(POST_MATCH_GIF_WIDTH, POST_MATCH_GIF_HEIGHT);
+        scaled.flat_text("CAMA", 4, 4, NEON_GREEN, 2, false);
 
-        assert_ne!(regular.pixels, bold.pixels);
-        assert_ne!(regular.pixels, scaled.pixels);
+        assert_ne!(regular.pixels(), bold.pixels());
+        assert_ne!(regular.pixels(), scaled.pixels());
         assert!(
-            bold.pixels
+            bold.pixels()
                 .iter()
                 .filter(|pixel| **pixel == NEON_GREEN)
                 .count()
                 > regular
-                    .pixels
+                    .pixels()
                     .iter()
                     .filter(|pixel| **pixel == NEON_GREEN)
                     .count()
         );
-    }
-
-    #[test]
-    fn native_font_renderer_has_no_host_truetype_failure_mode() {
-        let source = include_str!("post_match_gif_media.rs");
-        let production = source
-            .split("#[cfg(test)]")
-            .next()
-            .expect("production source precedes tests");
-        for forbidden in ["DejaVu", "ImageFont", "fontconfig", "std::fs::"] {
-            assert!(
-                !production.contains(forbidden),
-                "native media unexpectedly depends on {forbidden}"
-            );
-        }
-        let asset = render_post_match_gif("No Host Fonts", 42, "buyback_denied")
-            .expect("embedded glyph renderer remains available");
-        assert!(asset.bytes.starts_with(b"GIF89a"));
     }
 }

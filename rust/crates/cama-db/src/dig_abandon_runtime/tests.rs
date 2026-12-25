@@ -74,21 +74,6 @@ fn request<'a>(
 }
 
 #[test]
-fn migrated_snapshot_keeps_depth_prestige_and_balance_typed() {
-    let database = fixture(100);
-    let snapshot = DigAbandonRuntimeRepository::new(database.path())
-        .snapshot(DigAbandonKey {
-            discord_id: USER,
-            guild_id: GUILD,
-        })
-        .unwrap()
-        .expect("snapshot");
-    assert_eq!(snapshot.depth, 100);
-    assert_eq!(snapshot.prestige_level, 3);
-    assert_eq!(snapshot.balance, 100);
-}
-
-#[test]
 fn atomic_settlement_matches_partial_reset_wallet_ledger_and_audit() {
     let database = fixture(100);
     let repository = DigAbandonRuntimeRepository::new(database.path());

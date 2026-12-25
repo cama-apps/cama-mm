@@ -24,6 +24,15 @@ pub mod runtime_cli;
 pub mod vanity_tax_observer;
 pub mod worker;
 
+/// Generate a lightweight non-cryptographic seed from wall time and PID.
+#[must_use]
+pub fn entropy_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    nanos ^ (std::process::id() as u64).rotate_left(17)
+}
+
 #[cfg(test)]
 #[allow(dead_code, unused_imports)]
 pub(crate) mod test_support;

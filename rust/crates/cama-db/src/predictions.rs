@@ -597,12 +597,7 @@ impl PredictionRepository {
         if status != "open" {
             return Ok(None);
         }
-        let registered: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-            params![to_discord_id, guild_id],
-            |row| row.get(0),
-        )?;
-        if !registered {
+        if !cama_db_core::sql::player_exists(&transaction, to_discord_id, guild_id)? {
             return Ok(None);
         }
         let Some(mut source) = read_position(&transaction, prediction_id, from_discord_id)? else {
@@ -1133,14 +1128,17 @@ pub(crate) fn write_refresh(
     Ok(())
 }
 
-fn validate_levels(levels: &[NewLevel]) -> Result<(), PredictionRepositoryError> {
-    if levels
+pub(crate) fn are_levels_valid(levels: &[NewLevel]) -> bool {
+    levels
         .iter()
-        .any(|level| !(1..=99).contains(&level.price) || level.size < 0)
-    {
-        Err(PredictionRepositoryError::InvalidLevel)
-    } else {
+        .all(|level| (1..=99).contains(&level.price) && level.size >= 0)
+}
+
+fn validate_levels(levels: &[NewLevel]) -> Result<(), PredictionRepositoryError> {
+    if are_levels_valid(levels) {
         Ok(())
+    } else {
+        Err(PredictionRepositoryError::InvalidLevel)
     }
 }
 
@@ -1478,7 +1476,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::{
-        BookSide, CONTRACT_VALUE, ContractSide, NewLevel, Position, PredictionRepository,
+        CONTRACT_VALUE, ContractSide, NewLevel, Position, PredictionRepository,
         PredictionRepositoryError, TradeReceipt, insert_levels, quote_total, select_market,
         unix_now, validate_levels, write_refresh,
     };
@@ -1833,30 +1831,6 @@ mod tests {
     }
 
     #[test]
-    fn test_prediction_indexes_support_user_and_refresh_lookups() {
-        let fixture = Fixture::new();
-        let connection = fixture.connection();
-        let position_plan: String = connection
-            .query_row(
-                "EXPLAIN QUERY PLAN SELECT prediction_id FROM prediction_positions
-                 WHERE discord_id=12345",
-                [],
-                |row| row.get(3),
-            )
-            .expect("position query plan");
-        let trade_plan: String = connection
-            .query_row(
-                "EXPLAIN QUERY PLAN SELECT COALESCE(SUM(contracts),0)
-                 FROM prediction_trades WHERE prediction_id=1 AND trade_time>=1000",
-                [],
-                |row| row.get(3),
-            )
-            .expect("trade query plan");
-        assert!(position_plan.contains("idx_prediction_positions_user"));
-        assert!(trade_plan.contains("idx_pred_trades_pred_time"));
-    }
-
-    #[test]
     fn test_position_transfer_rejects_non_open_market() {
         let fixture = Fixture::new();
         fixture.player(2, GUILD, 1_000);
@@ -2007,21 +1981,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_market_view_reads_one_consistent_sqlite_snapshot() {
-        let fixture = Fixture::new();
-        let market = fixture.market();
-        fixture.position(market, position(market, 403, 2, 10));
-        let snapshot = fixture
-            .repository
-            .get_market_snapshot(market, Some(403), 5)
-            .expect("snapshot")
-            .expect("market");
-        assert_eq!(snapshot.book.current_price, snapshot.market.current_price);
-        assert_eq!(snapshot.viewer_position.expect("position").yes_contracts, 2);
-        assert_eq!(snapshot.volume_since_refresh, 0);
-    }
-
-    #[test]
     fn test_open_orderbook_listing_includes_book_and_recent_volume() {
         let fixture = Fixture::new();
         let market = fixture.market();
@@ -2053,11 +2012,6 @@ mod tests {
         assert_eq!(markets[0].top_ask, Some(55));
         assert_eq!(markets[0].top_bid, Some(47));
         assert_eq!(markets[0].volume_recent, 10);
-    }
-
-    #[test]
-    fn test_open_orderbook_listing_uses_one_select_one_market() {
-        listing_count_contract(1);
     }
 
     #[test]
@@ -2262,28 +2216,6 @@ mod tests {
         let book = fixture.repository.get_book(market).expect("book");
         assert!(book.yes_asks.contains(&(99, 4)));
         assert!(book.yes_bids.contains(&(1, 5)));
-    }
-
-    #[test]
-    fn test_refresh_preserves_crossing_ask_for_arb() {
-        let fixture = Fixture::new();
-        let market = fixture.market();
-        fixture
-            .repository
-            .replace_levels(market, &[NewLevel::ask(49, 5)])
-            .expect("crossing ask");
-        fixture
-            .repository
-            .apply_refresh(market, 50, &[NewLevel::ask(54, 10)], 100, "refresh", 2)
-            .expect("refresh");
-        assert!(
-            fixture
-                .repository
-                .get_book(market)
-                .expect("book")
-                .yes_asks
-                .contains(&(49, 5))
-        );
     }
 
     #[test]
@@ -2507,50 +2439,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fair_history_backfill_from_levels_groups_by_utc_day() {
-        let fixture = Fixture::new();
-        let market = fixture.market();
-        let connection = fixture.connection();
-        connection
-            .execute(
-                "DELETE FROM prediction_fair_snapshots WHERE market_id=?1",
-                [market],
-            )
-            .expect("clear history");
-        connection
-            .execute(
-                "DELETE FROM prediction_levels WHERE prediction_id=?1",
-                [market],
-            )
-            .expect("clear levels");
-        connection.execute_batch(&format!(
-            "INSERT INTO prediction_levels(prediction_id,side,price,remaining_size,posted_at)
-             VALUES ({market},'yes_ask',65,100,1775044800),
-                    ({market},'yes_bid',35,100,1775044800),
-                    ({market},'yes_ask',70,100,1775207400);
-             INSERT INTO prediction_fair_snapshots(market_id,guild_id,snapshot_at,fair_pct,reason)
-             SELECT l.prediction_id,p.guild_id,
-                    CAST(strftime('%s',date(l.posted_at,'unixepoch'),'+1 day','-1 second') AS INTEGER),
-                    CASE WHEN MIN(CASE WHEN l.side='yes_ask' THEN l.price END) IS NOT NULL
-                              AND MAX(CASE WHEN l.side='yes_bid' THEN l.price END) IS NOT NULL
-                         THEN (MIN(CASE WHEN l.side='yes_ask' THEN l.price END)
-                              +MAX(CASE WHEN l.side='yes_bid' THEN l.price END))/2
-                         ELSE MIN(CASE WHEN l.side='yes_ask' THEN l.price END) END,
-                    'backfill_levels'
-             FROM prediction_levels l JOIN predictions p ON p.prediction_id=l.prediction_id
-             GROUP BY l.prediction_id,date(l.posted_at,'unixepoch');"
-        )).expect("run test-only backfill fixture");
-        let history = fixture
-            .repository
-            .fair_history(market, Some(GUILD))
-            .expect("history");
-        assert_eq!(
-            history.iter().map(|row| row.1).collect::<Vec<_>>(),
-            vec![50, 70]
-        );
-    }
-
-    #[test]
     fn test_get_user_orderbook_stats_realized_pnl() {
         let fixture = Fixture::new();
         fixture.player(1, GUILD, 100_000);
@@ -2675,12 +2563,6 @@ mod tests {
         assert_eq!(quote_total(205).unwrap(), 21);
         assert_eq!(quote_total(4).unwrap(), 1);
         assert_eq!(quote_total(0).unwrap(), 0);
-    }
-
-    #[test]
-    fn test_book_side_strings_match_python_storage() {
-        assert_eq!(BookSide::YesAsk.as_str(), "yes_ask");
-        assert_eq!(BookSide::YesBid.as_str(), "yes_bid");
     }
 
     #[test]

@@ -34,7 +34,6 @@ use cama_db::predictions_repository::{
 use cama_domain::clock::unix_now;
 use cama_domain::embed_safety::truncate_field;
 use cama_domain::formatting::{JOPACOIN_EMOTE, format_duration_short};
-use cama_domain::permissions::manages_guild;
 use cama_domain::pet_evolution::PetActivity;
 use cama_domain::prediction_ladder::{adjusted_spread, build_levels};
 use tracing::{debug, warn};
@@ -454,8 +453,11 @@ impl PredictionInteractionHandler {
     }
 
     fn is_admin(&self, command: &CommandContext) -> bool {
-        self.config.admin_user_ids.contains(&command.user_id)
-            || manages_guild(command.member_permissions)
+        cama_domain::permissions::is_admin(
+            &self.config.admin_user_ids,
+            command.user_id,
+            command.member_permissions,
+        )
     }
 
     async fn require_gamba_after_defer(
@@ -537,7 +539,7 @@ impl PredictionInteractionHandler {
             InteractionResponse::message("").ephemeral().embed(
                 InteractionEmbed::titled("📈 Prediction markets — quick guide")
                     .description(body)
-                    .color(0x3498DB),
+                    .color(crate::embed_colors::DISCORD_BLUE),
             ),
         )
         .await
@@ -841,7 +843,7 @@ impl PredictionInteractionHandler {
             .map_or_else(|| "?".to_owned(), |value| format!("{value}%"));
         let mut embed = InteractionEmbed::titled(format!("📈 Market #{}", market.prediction_id))
             .description(format!("\"{question}\""))
-            .color(0x3498DB)
+            .color(crate::embed_colors::DISCORD_BLUE)
             .field(
                 "Current",
                 format!(
@@ -1148,7 +1150,7 @@ impl PredictionInteractionHandler {
         } else {
             format!("📈 Open markets ({})", open.len())
         };
-        let mut embed = InteractionEmbed::titled(title).color(0x3498DB);
+        let mut embed = InteractionEmbed::titled(title).color(crate::embed_colors::DISCORD_BLUE);
         let (resolved_quota, cancelled_quota) = if show_all {
             (resolved.len().min(5), cancelled.len().min(5))
         } else {
@@ -1295,7 +1297,7 @@ impl PredictionInteractionHandler {
         let total_pnl = total_mark - total_cost;
         let embed = InteractionEmbed::titled("📈 Your open positions")
             .description(format!("```\n{}\n```", rows.join("\n")))
-            .color(0x3498DB)
+            .color(crate::embed_colors::DISCORD_BLUE)
             .footer(format!(
                 "Total cost: {total_cost} | mark {total_mark} | uPnL {total_pnl:+}"
             ));
@@ -1361,7 +1363,7 @@ impl PredictionInteractionHandler {
         }
         let embed = InteractionEmbed::titled("📈 Refresh status")
             .description(format!("```\n{}\n```", rows.join("\n")))
-            .color(0x3498DB)
+            .color(crate::embed_colors::DISCORD_BLUE)
             .footer(format!(
                 "Refresh cadence: {}",
                 format_duration_short(refresh_seconds as f64)
@@ -2061,7 +2063,7 @@ fn prediction_subcommands() -> Vec<CommandOptionSpec> {
 }
 
 fn required_option(name: &str, description: &str, kind: CommandOptionKind) -> CommandOptionSpec {
-    CommandOptionSpec::new(name, description, kind).required(true)
+    CommandOptionSpec::required_new(name, description, kind)
 }
 
 fn required_integer(name: &str, description: &str) -> CommandOptionSpec {
@@ -2174,7 +2176,11 @@ fn resolved_embed(market: &Market, question: &str) -> InteractionEmbed {
         .to_ascii_uppercase();
     InteractionEmbed::titled(format!("📈 Market #{}", market.prediction_id))
         .description(format!("\"{question}\""))
-        .color(if outcome == "YES" { 0x2ECC71 } else { 0xE74C3C })
+        .color(if outcome == "YES" {
+            crate::embed_colors::DISCORD_GREEN
+        } else {
+            crate::embed_colors::DISCORD_RED
+        })
         .field("Outcome", format!("**{outcome}**"), false)
 }
 
@@ -2342,7 +2348,7 @@ fn position_embed(
     contract_value: i64,
 ) -> InteractionEmbed {
     let mut embed = InteractionEmbed::titled(format!("Your position in market #{prediction_id}"))
-        .color(0x3498DB);
+        .color(crate::embed_colors::DISCORD_BLUE);
     if position.yes_contracts > 0 {
         let average = average_price(
             position.yes_cost_basis_total,

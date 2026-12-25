@@ -2004,7 +2004,7 @@ pub fn decode_gif_raster(bytes: &[u8]) -> Option<RasterImage> {
     Some(image)
 }
 
-fn round_channel(value: f64) -> u8 {
+pub fn round_channel(value: f64) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
 
@@ -2034,7 +2034,7 @@ fn lanczos_weights(source_size: usize, target_size: usize) -> Vec<Vec<(usize, f6
         .collect()
 }
 
-fn lanczos_kernel(value: f64) -> f64 {
+pub fn lanczos_kernel(value: f64) -> f64 {
     if value.abs() < f64::EPSILON {
         return 1.0;
     }
@@ -2115,9 +2115,7 @@ fn stable_signature(value: &str) -> u64 {
 }
 
 fn stable_bytes(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    cama_domain::digest::fnv1a_64(bytes)
 }
 
 struct DeterministicRandom(u64);

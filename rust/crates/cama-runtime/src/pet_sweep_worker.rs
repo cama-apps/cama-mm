@@ -17,8 +17,8 @@ use cama_app::pet_assets::{
     FilesystemPetAssets, HybridPetRenderer, PetAssetLoader, PetRenderRequest,
 };
 use cama_app::pet_commands::{
-    Embed, EmbedColor, build_death_embed, build_eating_outcome_embed, build_evolution_embed,
-    build_hatch_embed, build_refund_embed,
+    Embed, build_death_embed, build_eating_outcome_embed, build_evolution_embed, build_hatch_embed,
+    build_refund_embed,
 };
 use cama_app::pet_flavor::{PetFlavorEvent, PetFlavorService, fallbacks};
 use cama_app::reminders::ReminderKind;
@@ -657,31 +657,7 @@ fn pet_message(embed: Embed, media: Option<OwnedPetMedia>) -> DiscordMessage {
 }
 
 fn runtime_embed(embed: Embed) -> InteractionEmbed {
-    InteractionEmbed {
-        title: Some(embed.title),
-        description: Some(embed.description),
-        color: Some(match embed.color {
-            EmbedColor::Blue => 0x34_98_DB,
-            EmbedColor::Green => 0x57_F2_87,
-            EmbedColor::Gold => 0xF1_C4_0F,
-            EmbedColor::Orange => 0xF3_9C_12,
-            EmbedColor::Red => 0xED_42_45,
-            EmbedColor::Slate => 0x5D_6D_7E,
-            EmbedColor::Custom(color) => color,
-        }),
-        image_url: embed.image,
-        footer: embed.footer,
-        fields: embed
-            .fields
-            .into_iter()
-            .map(|field| crate::registration::InteractionEmbedField {
-                name: field.name,
-                value: field.value,
-                inline: field.inline,
-            })
-            .collect(),
-        ..InteractionEmbed::default()
-    }
+    crate::pet_provider::pet_interaction_embed(embed, None)
 }
 
 fn with_flavor(mut embed: Embed, flavor: Option<String>) -> Embed {

@@ -173,10 +173,10 @@ fn overlay(base: &mut Value, incoming: &Value) {
             let Some(players) = value.as_array() else {
                 continue;
             };
-            let mut merged = base
-                .remove(key)
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default();
+            let mut merged = match base.remove(key) {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            };
             for player in players {
                 let Some(account) = player
                     .get("account_id")

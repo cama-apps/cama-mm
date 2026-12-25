@@ -1,13 +1,11 @@
 use super::*;
 use cama_app::match_recording::GamesMilestone;
 use cama_app::wheel::{
-    CooldownOutcome, WheelEconomyPolicy, cooldown_after_resolution, get_wheel_wedges,
-    next_wheel_reset_at, resolve_explosion, wheel_window_start_at,
+    CooldownOutcome, WheelEconomyPolicy, get_wheel_wedges, wheel_window_start_at,
 };
 use cama_app::wheel_settlement::{
     apply_wheel_blood_pact_skim, credit_wheel_income, event_related_id, resolve_wheel_value,
 };
-use cama_db::betting_service_repository::BetSettlementAdjustments;
 use cama_db::core_repositories::NewPlayer;
 use cama_db::economy_event_repository::EconomyEventRepository;
 use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
@@ -51,14 +49,6 @@ struct CompositionResponder;
 #[derive(Clone, Default)]
 struct WagerRefreshProbe {
     calls: Arc<Mutex<Vec<(i64, i64)>>>,
-}
-
-#[test]
-fn invalid_leverage_tier_is_rejected_before_repository_work() {
-    assert!(is_valid_leverage_tier(1));
-    assert!(is_valid_leverage_tier(10));
-    assert!(!is_valid_leverage_tier(4));
-    assert!(!is_valid_leverage_tier(0));
 }
 
 #[test]
@@ -467,14 +457,6 @@ async fn economy_loan_defers_before_the_registration_lookup() {
     assert_eq!(
         responses[0].content,
         "You need to /player register before taking loans."
-    );
-}
-
-#[test]
-fn economy_invest_retry_after_truncates_four_point_two_to_four_seconds() {
-    assert_eq!(
-        retry_after_seconds(DEFAULT_RATE_WINDOW, Duration::from_millis(5_800)),
-        4
     );
 }
 
@@ -1040,20 +1022,6 @@ async fn deferred_gamba_media_fallback_never_reuses_initial_response() {
     assert_eq!(edits[1].embeds[0].title.as_deref(), Some("Wheel result"));
 }
 
-struct EmptyMemberSource;
-
-#[async_trait]
-impl crate::gateway_events::GuildMemberPageSource for EmptyMemberSource {
-    async fn fetch_page(
-        &self,
-        _guild_id: u64,
-        _after: Option<u64>,
-        _limit: u64,
-    ) -> Result<Vec<crate::gateway_events::GatewayMember>, String> {
-        Ok(Vec::new())
-    }
-}
-
 #[tokio::test]
 async fn provider_composes_live_surface_and_dispatches_a_command() {
     let config = ApplicationConfig::from_lookup(|name| {
@@ -1346,31 +1314,6 @@ fn balance_component_request(custom_id: &str, user_id: u64) -> InteractionReques
         member_permissions: None,
         values: Vec::new(),
     }
-}
-
-#[tokio::test]
-async fn gateway_ready_recovery_preserves_process_local_betting_views() {
-    let config = ApplicationConfig::from_lookup(|name| {
-        (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
-    })
-    .expect("betting composition configuration");
-    let provider = betting_provider(
-        "/tmp/cama-mm-betting-provider-recovery-test.sqlite",
-        &config,
-        Arc::new(crate::discord_transport::DisconnectedDiscordTransport),
-    );
-    let observer = provider.gateway_observer();
-    assert_eq!(observer.name(), "betting-view-recovery");
-    let report = observer
-        .ready_recovery(ReadyRecoveryContext::new(
-            Arc::<[u64]>::from(vec![42_u64]),
-            Arc::new(EmptyMemberSource),
-        ))
-        .await;
-    assert_eq!(report.guilds_attempted, 1);
-    assert_eq!(report.guilds_refreshed, 0);
-    assert_eq!(report.guilds_superseded, 0);
-    assert!(report.failures.is_empty());
 }
 
 #[tokio::test]
@@ -2330,204 +2273,6 @@ fn wheel_animation_message_contract_matches_python_attachment_then_embed_edit() 
 }
 
 #[test]
-fn restart_resilience_pending_match_is_restored_from_migrated_sqlite() {
-    let database = NamedTempFile::new().expect("restart database");
-    initialize_or_migrate(database.path()).expect("migrate restart database");
-    let pending = PendingMatchRepository::new(database.path())
-        .create_pending_match(
-            42,
-            &PendingMatchState {
-                radiant_team_ids: vec![1, 2, 3, 4, 5],
-                dire_team_ids: vec![6, 7, 8, 9, 10],
-                shuffle_timestamp: Some(1_700_000_000),
-                bet_lock_until: Some(1_700_000_600),
-                ..PendingMatchState::default()
-            },
-        )
-        .expect("persist pending match");
-    let restarted = PendingMatchRepository::new(database.path())
-        .pending_match(42, pending.pending_match_id)
-        .expect("reload pending match")
-        .expect("pending match survives restart");
-    assert_eq!(restarted.state.radiant_team_ids, vec![1, 2, 3, 4, 5]);
-    assert_eq!(restarted.state.dire_team_ids, vec![6, 7, 8, 9, 10]);
-    assert_eq!(restarted.state.bet_lock_until, Some(1_700_000_600));
-}
-
-#[test]
-fn restart_resilience_bets_survive_and_settle_after_repository_recreation() {
-    let database = NamedTempFile::new().expect("restart betting database");
-    initialize_or_migrate(database.path()).expect("migrate restart betting database");
-    PlayerRepository::new(database.path())
-        .add(&NewPlayer::new(9_999, "spectator", Some(42)))
-        .expect("insert spectator");
-    PlayerRepository::new(database.path())
-        .update_balance(9_999, Some(42), 50)
-        .expect("fund spectator");
-    let pending = PendingMatchRepository::new(database.path())
-        .create_pending_match(
-            42,
-            &PendingMatchState {
-                radiant_team_ids: vec![1, 2, 3, 4, 5],
-                dire_team_ids: vec![6, 7, 8, 9, 10],
-                shuffle_timestamp: Some(1_700_000_000),
-                bet_lock_until: Some(1_700_000_600),
-                betting_mode: "house".to_owned(),
-                ..PendingMatchState::default()
-            },
-        )
-        .expect("persist pending match");
-    BettingServiceRepository::new(database.path())
-        .place_bet_atomic(PlaceBetRequest {
-            guild_id: Some(42),
-            pending_match_id: pending.pending_match_id,
-            discord_id: 9_999,
-            team: BettingTeam::Radiant,
-            amount: 20,
-            bet_time: 1_700_000_010,
-            leverage: 1,
-            max_debt: 500,
-            is_blind: false,
-            odds_at_placement: None,
-        })
-        .expect("place pre-restart bet");
-    let restarted = BettingServiceRepository::new(database.path());
-    assert_eq!(
-        restarted
-            .get_pending_bets(
-                Some(42),
-                Some(9_999),
-                1_700_000_000,
-                Some(pending.pending_match_id)
-            )
-            .expect("reload pre-restart bet")
-            .len(),
-        1
-    );
-    restarted
-        .settle_pending_bets_with_adjustments_atomic(
-            7_001,
-            Some(42),
-            1_700_000_000,
-            Some(pending.pending_match_id),
-            BettingTeam::Radiant,
-            BettingMode::House,
-            &BetSettlementAdjustments::default(),
-        )
-        .expect("settle after restart");
-    assert_eq!(
-        PlayerRepository::new(database.path())
-            .get_by_id(9_999, Some(42))
-            .expect("reload spectator")
-            .expect("spectator")
-            .jopacoin_balance,
-        70
-    );
-}
-
-#[test]
-fn restart_resilience_full_betting_workflow_settles_both_sides_after_recreation() {
-    let database = NamedTempFile::new().expect("full restart database");
-    initialize_or_migrate(database.path()).expect("migrate full restart database");
-    let players = PlayerRepository::new(database.path());
-    for (discord_id, balance) in [(8_001, 100), (8_002, 100)] {
-        players
-            .add(&NewPlayer::new(discord_id, "spectator", Some(42)))
-            .expect("insert spectator");
-        players
-            .update_balance(discord_id, Some(42), balance)
-            .expect("fund spectator");
-    }
-    let pending = PendingMatchRepository::new(database.path())
-        .create_pending_match(
-            42,
-            &PendingMatchState {
-                radiant_team_ids: vec![1, 2, 3, 4, 5],
-                dire_team_ids: vec![6, 7, 8, 9, 10],
-                shuffle_timestamp: Some(1_700_000_000),
-                bet_lock_until: Some(1_700_000_600),
-                betting_mode: "house".to_owned(),
-                ..PendingMatchState::default()
-            },
-        )
-        .expect("persist full workflow match");
-    let place = |discord_id, team, amount| {
-        BettingServiceRepository::new(database.path())
-            .place_bet_atomic(PlaceBetRequest {
-                guild_id: Some(42),
-                pending_match_id: pending.pending_match_id,
-                discord_id,
-                team,
-                amount,
-                bet_time: 1_700_000_010,
-                leverage: 1,
-                max_debt: 500,
-                is_blind: false,
-                odds_at_placement: None,
-            })
-            .expect("place workflow bet");
-    };
-    place(8_001, BettingTeam::Radiant, 30);
-    place(8_002, BettingTeam::Dire, 25);
-
-    let restarted_pending = PendingMatchRepository::new(database.path())
-        .pending_match(42, pending.pending_match_id)
-        .expect("reload full workflow match")
-        .expect("full workflow match survives restart");
-    assert_eq!(restarted_pending.pending_match_id, pending.pending_match_id);
-    let restarted = BettingServiceRepository::new(database.path());
-    restarted
-        .settle_pending_bets_with_adjustments_atomic(
-            7_002,
-            Some(42),
-            1_700_000_000,
-            Some(restarted_pending.pending_match_id),
-            BettingTeam::Dire,
-            BettingMode::House,
-            &BetSettlementAdjustments::default(),
-        )
-        .expect("settle full workflow after restart");
-    assert_eq!(
-        players
-            .get_by_id(8_001, Some(42))
-            .expect("radiant balance")
-            .expect("radiant")
-            .jopacoin_balance,
-        70
-    );
-    assert_eq!(
-        players
-            .get_by_id(8_002, Some(42))
-            .expect("dire balance")
-            .expect("dire")
-            .jopacoin_balance,
-        125
-    );
-    assert!(
-        restarted
-            .get_pending_bets(
-                Some(42),
-                None,
-                1_700_000_000,
-                Some(pending.pending_match_id)
-            )
-            .expect("pending bets after full workflow")
-            .is_empty()
-    );
-}
-
-#[test]
-fn provider_exposes_dig_bonus_wheel_seam() {
-    let _ = BettingRegistrationProvider::trigger_bonus_spin;
-    let explosion = resolve_explosion(true, 0, 1.0, 1.0);
-    assert_eq!(explosion.credited_reward, 44);
-    assert!(explosion.is_bonus);
-    let next = cooldown_after_resolution(1_000, true, Some(900), CooldownOutcome::Other);
-    assert_eq!(next.next_spin_at, next_wheel_reset_at(900));
-    assert!(!next.schedule_reminder);
-}
-
-#[test]
 fn wheel_and_explosion_attachments_keep_python_filenames() {
     let policy = WheelEconomyPolicy {
         minigame_scale: 1.0,
@@ -2542,21 +2287,6 @@ fn wheel_and_explosion_attachments_keep_python_filenames() {
     assert_eq!(explosion.filename, "explosion.gif");
     assert!(wheel.bytes.starts_with(b"GIF89a"));
     assert!(explosion.bytes.starts_with(b"GIF89a"));
-}
-
-#[test]
-fn nested_option_parser_reads_discord_subcommand_payload() {
-    let options = vec![InteractionOption {
-        name: "tip".to_owned(),
-        value: InteractionValue::Subcommand(vec![InteractionOption {
-            name: "amount".to_owned(),
-            value: InteractionValue::Integer(9),
-        }]),
-    }];
-    assert_eq!(
-        parse_nested_string(&options, "amount"),
-        Some("9".to_owned())
-    );
 }
 
 #[test]

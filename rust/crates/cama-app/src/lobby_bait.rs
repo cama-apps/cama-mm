@@ -15,9 +15,7 @@ use std::sync::Arc;
 use cama_domain::dota_lobby::LobbyKind;
 use cama_domain::formatting::escape_discord_text;
 
-use crate::ai_services::{
-    AIService, FlavorPersona, PlayerContext, Value, betting_personas, contains_link_or_markup,
-};
+use crate::ai_services::{AIService, FlavorPersona, PlayerContext, Value, betting_personas};
 use crate::duel_flavor::sanitize_detail;
 use crate::flavor_lines::mix;
 
@@ -522,33 +520,12 @@ fn strip_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 }
 
 fn usable_field(raw: &str, allowed_names: &[String], max_chars: usize) -> Option<String> {
-    let spaced: String = raw
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
-    let collapsed = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed
-        .trim_matches(['"', '\'', '\u{201c}', '\u{201d}'])
-        .trim()
-        .chars()
-        .take(max_chars)
-        .collect::<String>();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut names = allowed_names
-        .iter()
-        .map(|name| sanitize_detail(name))
-        .filter(|name| !name.is_empty() && !contains_link_or_markup(&name.replace('.', " ")))
-        .collect::<Vec<_>>();
-    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-    let masked = names.iter().fold(trimmed.clone(), |text, name| {
-        text.replace(name.as_str(), "name")
-    });
-    if contains_link_or_markup(&masked) {
-        return None;
-    }
-    Some(trimmed.replace('@', "\u{ff20}"))
+    crate::ai_services::sanitize_line_with_allowed_names(
+        raw,
+        allowed_names,
+        max_chars,
+        &['"', '\'', '\u{201c}', '\u{201d}'],
+    )
 }
 
 fn fallback_bait(mode: &BaitMode, facts: &BaitLobbyFacts, seed: u64) -> GeneratedBait {

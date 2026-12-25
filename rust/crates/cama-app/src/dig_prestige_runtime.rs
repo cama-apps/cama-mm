@@ -249,7 +249,7 @@ where
         if !PRESTIGE_PERKS.contains(&request.perk_choice) {
             return Err(DigPrestigeRuntimeError::InvalidPerk);
         }
-        let mut perks = prestige_perks(&snapshot)?;
+        let mut perks = prestige_perks(&snapshot);
         if perks
             .iter()
             .filter(|perk| perk.as_str() == request.perk_choice)
@@ -306,7 +306,8 @@ where
             let index = self.relic_entropy.choose_index(eligible_relics.len());
             eligible_relics[index % eligible_relics.len()]
         });
-        let boss_progress_json = active_boss_progress_json()?;
+        let boss_progress_json = active_boss_progress_json()
+            .map_err(|error| DigPrestigeRuntimeError::InvalidState(error.to_string()))?;
         let stat_boss_awards_json = serde_json::json!({
             "prestige_level": target_level,
             "awards": [],
@@ -412,7 +413,7 @@ fn preview_from_snapshot(
         None
     };
     let can_prestige = reason.is_none();
-    let perks = prestige_perks(snapshot)?;
+    let perks = prestige_perks(snapshot);
     let eligible = eligible_prestige_perks(&perks);
     let offered = prestige_perk_choices(&eligible, snapshot.key.discord_id, target_level)
         .into_iter()
@@ -442,13 +443,10 @@ fn preview_from_snapshot(
     })
 }
 
-fn prestige_perks(snapshot: &DigPrestigeSnapshot) -> Result<Vec<String>, DigPrestigeRuntimeError> {
-    match serde_json::from_str::<Vec<String>>(&snapshot.prestige_perks_json) {
-        Ok(perks) => Ok(perks),
-        // Python's `_get_prestige_perks` treats malformed/legacy values as an
-        // empty list instead of making the tunnel unusable.
-        Err(_) => Ok(Vec::new()),
-    }
+fn prestige_perks(snapshot: &DigPrestigeSnapshot) -> Vec<String> {
+    // Python's `_get_prestige_perks` treats malformed/legacy values as an
+    // empty list instead of making the tunnel unusable.
+    serde_json::from_str::<Vec<String>>(&snapshot.prestige_perks_json).unwrap_or_default()
 }
 
 fn boss_state_is_defeated(state: &Value) -> bool {
@@ -570,13 +568,12 @@ fn mutation_json(mutation: &PrestigeMutationChoice) -> Value {
     })
 }
 
-fn active_boss_progress_json() -> Result<String, DigPrestigeRuntimeError> {
+pub(crate) fn active_boss_progress_json() -> Result<String, serde_json::Error> {
     let progress = BOSS_BOUNDARIES
         .into_iter()
         .map(|boundary| (boundary.to_string(), Value::String("active".to_owned())))
         .collect::<serde_json::Map<_, _>>();
     serde_json::to_string(&progress)
-        .map_err(|error| DigPrestigeRuntimeError::InvalidState(error.to_string()))
 }
 
 #[must_use]

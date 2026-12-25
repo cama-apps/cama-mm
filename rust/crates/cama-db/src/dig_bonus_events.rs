@@ -108,21 +108,12 @@ impl DigBonusRepository {
         let guild_id = normalize_guild_id(request.guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let balance_before = transaction
-            .query_row(
-                "SELECT COALESCE(jopacoin_balance, 0)
-                   FROM players
-                  WHERE discord_id = ?1 AND guild_id = ?2",
-                params![request.discord_id, guild_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => DigBonusRepositoryError::PlayerNotFound {
+        let balance_before =
+            cama_db_core::balances::player_balance(&transaction, request.discord_id, guild_id)?
+                .ok_or(DigBonusRepositoryError::PlayerNotFound {
                     discord_id: request.discord_id,
                     guild_id,
-                },
-                other => DigBonusRepositoryError::Sqlite(other),
-            })?;
+                })?;
         let balance_after = balance_before
             .checked_add(request.delta)
             .ok_or(DigBonusRepositoryError::ArithmeticOverflow)?;

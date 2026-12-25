@@ -39,6 +39,21 @@ pub async fn followup_ephemeral<E: From<InteractionResponseError>>(
     followup(responder, private_message(content)).await
 }
 
+/// Defer an interaction, logging a warning if Discord rejects the defer.
+pub async fn try_defer(
+    responder: &Arc<dyn InteractionResponder>,
+    ephemeral: bool,
+    context: &str,
+) -> bool {
+    match responder.defer(ephemeral).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, context, "unable to defer interaction");
+            false
+        }
+    }
+}
+
 fn private_message(content: impl Into<String>) -> InteractionResponse {
     InteractionResponse::message(content)
         .ephemeral()

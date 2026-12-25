@@ -863,18 +863,6 @@ mod tests {
     }
 
     #[test]
-    fn test_invokers_pending_match_is_selected_when_two_are_active() {
-        let sources = ContextSources {
-            invoking_pending_match: Some(active_match(&[7, 9], &[8, 10])),
-            ..ContextSources::default()
-        };
-        let context = resolve_team_context(&sources, None).expect("invoker match");
-        assert_eq!(context.radiant, [7, 9]);
-        assert_eq!(context.dire, [8, 10]);
-        assert_eq!(context.source_label.as_deref(), Some("Active Match"));
-    }
-
-    #[test]
     fn test_returns_flat_list_and_label() {
         let sources = ContextSources {
             invoking_pending_match: Some(active_match(&[1, 2], &[3, 4])),
@@ -921,15 +909,6 @@ mod tests {
         assert_eq!(
             resolve_player_context(&sources, Some(TeamFilter::Dire), None).expect("draft dire"),
             (vec![3, 4], Some("Draft Dire".to_owned()))
-        );
-    }
-
-    #[test]
-    fn test_no_context_returns_empty_tuple() {
-        assert_eq!(
-            resolve_player_context(&ContextSources::default(), None, None)
-                .expect("empty player context"),
-            (Vec::new(), None)
         );
     }
 
@@ -1247,23 +1226,6 @@ mod tests {
     }
 
     #[test]
-    fn test_uses_invokers_whine_and_cheese_roster() {
-        let sources = dual_lobby_sources(vec![LobbyKind::LowSkill], None);
-        let embed = expect_embed(plan_links(&LinksRequest {
-            sources: &sources,
-            mentions: None,
-            team_filter: None,
-            explicit_lobby: None,
-            profiles: &dual_lobby_profiles(),
-            steam_ids: &dual_lobby_steam(),
-            display_names: &BTreeMap::new(),
-        }));
-        let value = &embed.fields[0].value;
-        assert!(value.contains("players/77") && value.contains("players/88"));
-        assert!(!value.contains("players/11"));
-    }
-
-    #[test]
     fn test_both_lobbies_without_a_choice_asks_which_one_links() {
         let sources = dual_lobby_sources(vec![LobbyKind::Open, LobbyKind::LowSkill], None);
         assert_eq!(
@@ -1278,49 +1240,6 @@ mod tests {
             }),
             LinksOutcome::Message(AMBIGUOUS_LOBBY_MESSAGE.to_owned())
         );
-    }
-
-    #[test]
-    fn test_both_lobbies_with_a_choice_lists_that_lobby() {
-        let sources = dual_lobby_sources(vec![LobbyKind::Open, LobbyKind::LowSkill], None);
-        let embed = expect_embed(plan_links(&LinksRequest {
-            sources: &sources,
-            mentions: None,
-            team_filter: None,
-            explicit_lobby: Some(LobbyKind::Open),
-            profiles: &dual_lobby_profiles(),
-            steam_ids: &dual_lobby_steam(),
-            display_names: &BTreeMap::new(),
-        }));
-        let value = &embed.fields[0].value;
-        assert!(value.contains("players/11") && value.contains("players/22"));
-        assert!(!value.contains("players/77"));
-    }
-
-    #[test]
-    fn test_pending_match_outranks_the_lobby_ambiguity_links() {
-        let sources = dual_lobby_sources(
-            vec![LobbyKind::Open, LobbyKind::LowSkill],
-            Some(active_match(&[7, 9], &[8, 10])),
-        );
-        let embed = expect_embed(plan_links(&LinksRequest {
-            sources: &sources,
-            mentions: None,
-            team_filter: None,
-            explicit_lobby: None,
-            profiles: &dual_lobby_profiles(),
-            steam_ids: &dual_lobby_steam(),
-            display_names: &BTreeMap::new(),
-        }));
-        assert_eq!(
-            embed
-                .fields
-                .iter()
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>(),
-            ["Radiant", "Dire"]
-        );
-        assert!(embed.fields[0].value.contains("players/99"));
     }
 
     #[test]

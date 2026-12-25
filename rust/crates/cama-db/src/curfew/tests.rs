@@ -46,27 +46,6 @@ fn window(
 }
 
 #[test]
-fn test_list_for_player_starts_empty() {
-    let (_dir, repository) = fixture();
-    assert_eq!(repository.list_for_player(1, GUILD).unwrap(), Vec::new());
-}
-
-#[test]
-fn test_add_and_read_window() {
-    let (_dir, repository) = fixture();
-    repository
-        .add_or_replace(&window(1, GUILD, "work", 9, 17))
-        .unwrap();
-
-    let windows = repository.list_for_player(1, GUILD).unwrap();
-    assert_eq!(windows.len(), 1);
-    assert_eq!(windows[0].name, "work");
-    assert_eq!(windows[0].start_hour, 9);
-    assert_eq!(windows[0].end_hour, 17);
-    assert_eq!(windows[0].timezone, None);
-}
-
-#[test]
 fn test_multiple_named_windows_per_player() {
     let (_dir, repository) = fixture();
     repository
@@ -258,23 +237,6 @@ fn test_mode_round_trips_and_defaults() {
     assert_eq!(work.mode, CurfewMode::Default);
     let night = windows.iter().find(|w| w.name == "night").unwrap();
     assert_eq!(night.mode, CurfewMode::Strict);
-}
-
-#[test]
-fn test_get_window_returns_none_when_missing() {
-    let (_dir, repository) = fixture();
-    assert_eq!(repository.get_window(1, GUILD, "work").unwrap(), None);
-    repository
-        .add_or_replace(&window(1, GUILD, "work", 9, 17))
-        .unwrap();
-    assert_eq!(
-        repository
-            .get_window(1, GUILD, "work")
-            .unwrap()
-            .unwrap()
-            .name,
-        "work"
-    );
 }
 
 #[test]

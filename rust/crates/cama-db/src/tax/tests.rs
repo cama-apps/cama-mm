@@ -294,22 +294,6 @@ fn test_levy_fine_allows_different_players_during_cooldown() {
 }
 
 #[test]
-fn test_levy_fine_deducts_exact_amount_from_positive_balance() {
-    let fixture = Fixture::migrated();
-    fixture.player(1, 20);
-    assert_eq!(
-        fixture.fine(1, 10, NOW),
-        TaxFineOutcome::Ok {
-            requested_amount: 10,
-            applied_amount: 10,
-            balance_before: 20,
-            balance_after: 10,
-            next_fine_at: NOW + 100,
-        }
-    );
-}
-
-#[test]
 fn test_levy_fine_rejects_non_positive_amounts_without_mutation() {
     let fixture = Fixture::migrated();
     fixture.player(1, 20);

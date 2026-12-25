@@ -16,15 +16,13 @@ const PORTRAIT_WIDTH: usize = 48;
 const PORTRAIT_HEIGHT: usize = 27;
 const MAX_SOURCE_PIXELS: usize = 16_777_216;
 
-const BG: Rgba = Rgba([0x36, 0x39, 0x3f, 0xff]);
-const DARKER: Rgba = Rgba([0x2f, 0x31, 0x36, 0xff]);
-const WHITE: Rgba = Rgba([0xff, 0xff, 0xff, 0xff]);
+use crate::drawing::{
+    DISCORD_ACCENT as ACCENT, DISCORD_BG as BG, DISCORD_DARKER as DARKER, DISCORD_GREEN as GREEN,
+    DISCORD_RED as RED, DISCORD_WHITE as WHITE,
+};
 const GREY: Rgba = Rgba([0x99, 0xa0, 0xaa, 0xff]);
-const ACCENT: Rgba = Rgba([0x58, 0x65, 0xf2, 0xff]);
-const GREEN: Rgba = Rgba([0x57, 0xf2, 0x87, 0xff]);
 const LIGHT_GREEN: Rgba = Rgba([0x9c, 0xe6, 0x82, 0xff]);
 const YELLOW: Rgba = Rgba([0xfe, 0xd1, 0x4b, 0xff]);
-const RED: Rgba = Rgba([0xed, 0x42, 0x45, 0xff]);
 
 #[derive(Clone, Debug, Default)]
 pub struct NativeScoutImageRenderer {
@@ -197,16 +195,7 @@ fn render_report(
 }
 
 fn truncate(value: &str, limit: usize) -> String {
-    if value.chars().count() <= limit {
-        return value.to_owned();
-    }
-    format!(
-        "{}..",
-        value
-            .chars()
-            .take(limit.saturating_sub(2))
-            .collect::<String>()
-    )
+    crate::drawing::truncate(value, limit, limit.saturating_sub(2))
 }
 
 fn contest_color(rate: f64) -> Rgba {

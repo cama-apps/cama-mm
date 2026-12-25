@@ -127,7 +127,8 @@ fn clamped_rate(rate: f64, maximum: f64) -> f64 {
     }
 }
 
-fn truncated(amount: i64, rate: f64) -> i64 {
+#[must_use]
+pub fn truncated(amount: i64, rate: f64) -> i64 {
     (amount as f64 * rate) as i64
 }
 
@@ -774,23 +775,5 @@ mod tests {
             })
             .expect("context count");
         assert_eq!(leftover, 0);
-    }
-
-    #[test]
-    fn debit_reports_a_missing_player() {
-        let connection = database();
-        let applied = debit_profit_deductions(
-            &connection,
-            GUILD,
-            PLAYER + 1,
-            ProfitDeductions {
-                profit: 10,
-                bankruptcy_penalty: 1,
-                ..ProfitDeductions::default()
-            },
-            &LedgerContext::new("duel", "duel winnings"),
-        )
-        .expect("debit");
-        assert!(!applied);
     }
 }

@@ -1,9 +1,11 @@
 //! Live `/matchup` head-to-head statistics command.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::blocking::blocking;
+use crate::embed_colors::DISCORD_ORANGE;
 use crate::replies::{followup, respond};
 use async_trait::async_trait;
 use cama_db::core_repositories::PlayerRepository;
@@ -13,8 +15,7 @@ use crate::discord_transport::{DiscordIdPlayerNameResolver, GuildPlayerNameResol
 use crate::registration::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionEmbed, InteractionHandler,
     InteractionHandlerError, InteractionOption, InteractionRequest, InteractionResponder,
-    InteractionResponse, InteractionValue, RegistrationError, RegistrationProvider,
-    RegistryBuilder,
+    InteractionResponse, RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 
 #[derive(Clone)]
@@ -100,12 +101,12 @@ impl InteractionHandler for AdvancedStatsHandler {
         };
         let guild_id = i64::try_from(guild_id)
             .map_err(|_| InteractionHandlerError::from("Discord guild ID exceeds SQLite range"))?;
-        let mut first = matchup_user(&options, "player1")?;
-        let mut second = matchup_user(&options, "player2")?;
+        let first_id = matchup_user(&options, "player1")?;
+        let second_id = matchup_user(&options, "player2")?;
         responder.defer(false).await.map_err(|error| {
             InteractionHandlerError::from(format!("matchup defer failed: {error}"))
         })?;
-        if first.id == second.id {
+        if first_id == second_id {
             return followup(
                 &responder,
                 InteractionResponse::message("Cannot compare a player with themselves!")
@@ -115,61 +116,55 @@ impl InteractionHandler for AdvancedStatsHandler {
         }
 
         let players = self.players.clone();
-        let first_id = first.id;
-        let second_id = second.id;
-        let registered = tokio::task::spawn_blocking(move || {
+        let registered = blocking("matchup player lookup", move || {
             players
                 .get_by_ids(&[first_id, second_id], Some(guild_id))
                 .map(|players| {
                     players
                         .into_iter()
-                        .filter_map(|player| {
-                            player
-                                .discord_id
-                                .map(|discord_id| (discord_id, player.name))
-                        })
-                        .collect::<BTreeMap<_, _>>()
+                        .filter_map(|player| player.discord_id)
+                        .collect::<BTreeSet<_>>()
                 })
                 .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| {
-            InteractionHandlerError::from(format!("matchup player task failed: {error}"))
-        })?
         .map_err(InteractionHandlerError::from)?;
         let names = self
             .player_names
-            .names_for_guild(guild_id, &[first.id, second.id])
+            .names_for_guild(guild_id, &[first_id, second_id])
             .unwrap_or_default();
-        first.display_name = names.resolve(first.id);
-        second.display_name = names.resolve(second.id);
-        if !registered.contains_key(&first.id) {
+        if !registered.contains(&first_id) {
+            let name = names.resolve(first_id);
             return followup(
                 &responder,
-                InteractionResponse::message(format!("{} is not registered.", first.display_name))
-                    .ephemeral(),
+                InteractionResponse::message(format!("{name} is not registered.")).ephemeral(),
             )
             .await;
         }
-        if !registered.contains_key(&second.id) {
+        if !registered.contains(&second_id) {
+            let name = names.resolve(second_id);
             return followup(
                 &responder,
-                InteractionResponse::message(format!("{} is not registered.", second.display_name))
-                    .ephemeral(),
+                InteractionResponse::message(format!("{name} is not registered.")).ephemeral(),
             )
             .await;
         }
+        let first = MatchupUser {
+            id: first_id,
+            display_name: names.resolve(first_id),
+        };
+        let second = MatchupUser {
+            id: second_id,
+            display_name: names.resolve(second_id),
+        };
 
         let pairings = self.pairings.clone();
-        let h2h = tokio::task::spawn_blocking(move || {
+        let h2h = blocking("matchup pairing lookup", move || {
             pairings
                 .get_head_to_head(first_id, second_id, Some(guild_id))
                 .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| {
-            InteractionHandlerError::from(format!("matchup pairing task failed: {error}"))
-        })?
         .map_err(InteractionHandlerError::from)?;
         followup(
             &responder,
@@ -179,29 +174,10 @@ impl InteractionHandler for AdvancedStatsHandler {
     }
 }
 
-fn matchup_user(
-    options: &[InteractionOption],
-    name: &str,
-) -> Result<MatchupUser, InteractionHandlerError> {
-    options
-        .iter()
-        .find_map(|option| {
-            (option.name == name)
-                .then_some(&option.value)
-                .and_then(|value| match value {
-                    InteractionValue::User { id, .. } => Some(*id),
-                    _ => None,
-                })
-        })
+fn matchup_user(options: &[InteractionOption], name: &str) -> Result<i64, InteractionHandlerError> {
+    crate::option_ext::user_option(options, name)?
+        .map(|user| user.id)
         .ok_or_else(|| InteractionHandlerError::from(format!("/matchup requires {name}")))
-        .and_then(|id| {
-            Ok(MatchupUser {
-                id: i64::try_from(id).map_err(|_| {
-                    InteractionHandlerError::from("Discord user ID exceeds SQLite range")
-                })?,
-                display_name: id.to_string(),
-            })
-        })
 }
 
 fn matchup_embed(
@@ -211,7 +187,7 @@ fn matchup_embed(
 ) -> InteractionEmbed {
     let mut embed =
         InteractionEmbed::titled(format!("{} vs {}", first.display_name, second.display_name))
-            .color(0xE67E22);
+            .color(DISCORD_ORANGE);
     let Some(h2h) = h2h else {
         return embed.description("No games played together or against each other yet.");
     };

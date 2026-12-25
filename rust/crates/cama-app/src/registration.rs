@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-pub const STEAM_ACCOUNT_ID_UPPER_BOUND: i64 = 1_i64 << 32;
+pub use crate::player_mmr_fallback::STEAM_ACCOUNT_ID_UPPER_BOUND;
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum SteamIdValidationError {

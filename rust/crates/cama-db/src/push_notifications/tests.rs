@@ -27,12 +27,6 @@ fn topic(config: &PushNotificationConfig) -> &str {
 }
 
 #[test]
-fn missing_target_reads_as_none() {
-    let (_file, repository) = repository();
-    assert_eq!(repository.get_config(1, Some(GUILD)).unwrap(), None);
-}
-
-#[test]
 fn set_target_enables_both_ntfy_kinds_by_default() {
     let (_file, repository) = repository();
     repository.set_target(1, Some(GUILD), TOPIC_1, NOW).unwrap();

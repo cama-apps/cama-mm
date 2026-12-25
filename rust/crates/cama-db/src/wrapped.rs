@@ -69,7 +69,7 @@ impl WrappedRepository {
                     AND wf.actions_per_min IS NOT NULL
                     AND wf.actions_per_min > 0
                GROUP BY wf.discord_id",
-                params![guild_id.unwrap_or(0), discord_id],
+                params![cama_domain::guild::normalize_guild_id(guild_id), discord_id],
                 |row| {
                     Ok(WrappedApmSummary {
                         discord_id: row.get(0)?,
@@ -114,13 +114,19 @@ impl WrappedRepository {
               LIMIT ?2",
         )?;
         statement
-            .query_map(params![guild_id.unwrap_or(0), limit.max(0)], |row| {
-                Ok(WrappedApmSummary {
-                    discord_id: row.get(0)?,
-                    average_apm: row.get(1)?,
-                    games: row.get(2)?,
-                })
-            })?
+            .query_map(
+                params![
+                    cama_domain::guild::normalize_guild_id(guild_id),
+                    limit.max(0)
+                ],
+                |row| {
+                    Ok(WrappedApmSummary {
+                        discord_id: row.get(0)?,
+                        average_apm: row.get(1)?,
+                        games: row.get(2)?,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>, _>>()
             .map_err(WrappedRepositoryError::from)
     }

@@ -496,28 +496,7 @@ fn load_operation(
     transaction: &Transaction<'_>,
     key: &str,
 ) -> Result<Option<PersistedBlameLukeOperation>, BlameLukeRepositoryError> {
-    let mut statement =
-        transaction.prepare("SELECT guild_id,value FROM app_kv WHERE key=?1 ORDER BY guild_id")?;
-    let values = statement
-        .query_map([key], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let Some((stored_guild_id, raw)) = values.first() else {
-        return Ok(None);
-    };
-    if values.len() > 1 {
-        return Err(BlameLukeRepositoryError::InvalidOperation(
-            "multiple guilds share a Blame Luke interaction key".to_owned(),
-        ));
-    }
-    let operation: PersistedBlameLukeOperation = serde_json::from_str(raw)?;
-    if *stored_guild_id != operation.guild_id {
-        return Err(BlameLukeRepositoryError::InvalidOperation(
-            "Blame Luke operation guild does not match its app_kv partition".to_owned(),
-        ));
-    }
-    Ok(Some(operation))
+    Ok(load_operation_with_raw(transaction, key)?.map(|(_, _, operation)| operation))
 }
 
 fn load_operation_with_raw(
@@ -531,17 +510,14 @@ fn load_operation_with_raw(
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let Some((guild_id, raw)) = rows.into_iter().next() else {
-        return Ok(None);
-    };
-    if transaction.query_row("SELECT COUNT(*) FROM app_kv WHERE key=?1", [key], |row| {
-        row.get::<_, i64>(0)
-    })? > 1
-    {
+    if rows.len() > 1 {
         return Err(BlameLukeRepositoryError::InvalidOperation(
             "multiple guilds share a Blame Luke interaction key".to_owned(),
         ));
     }
+    let Some((guild_id, raw)) = rows.into_iter().next() else {
+        return Ok(None);
+    };
     let operation: PersistedBlameLukeOperation = serde_json::from_str(&raw)?;
     if guild_id != operation.guild_id {
         return Err(BlameLukeRepositoryError::InvalidOperation(
@@ -561,13 +537,7 @@ pub fn validate_spend_amount(amount: i64) -> Result<(), BlameLukeRepositoryError
     Ok(())
 }
 
-fn player_exists(
-    transaction: &Transaction<'_>,
-    user_id: i64,
-    guild_id: i64,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::player_exists(transaction, user_id, guild_id)
-}
+use cama_db_core::sql::player_exists;
 
 #[cfg(test)]
 mod tests {

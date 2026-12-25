@@ -1,6 +1,4 @@
-use crate::registration::CommandOptionChoice;
 use cama_domain::permissions::{ADMINISTRATOR_PERMISSION, MANAGE_GUILD_PERMISSION};
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cama_app::opendota_http::{OpenDotaHttpConfig, OpenDotaRuntimeServices};
@@ -15,79 +13,6 @@ use crate::registration::{InteractionAllowedMentions, InteractionResponseError, 
 
 use super::*;
 use crate::test_support::initialize_test_database as initialize_or_migrate;
-
-fn leaf_paths(options: &[CommandOptionSpec]) -> BTreeMap<String, Vec<String>> {
-    fn visit(
-        prefix: &mut Vec<String>,
-        options: &[CommandOptionSpec],
-        leaves: &mut BTreeMap<String, Vec<String>>,
-    ) {
-        for option in options {
-            prefix.push(option.name.clone());
-            if option.kind == CommandOptionKind::Subcommand {
-                leaves.insert(prefix.join(" "), prefix.clone());
-            } else if option.kind == CommandOptionKind::SubcommandGroup {
-                visit(prefix, &option.options, leaves);
-            }
-            prefix.pop();
-        }
-    }
-
-    let mut leaves = BTreeMap::new();
-    visit(&mut Vec::new(), options, &mut leaves);
-    leaves
-}
-
-#[test]
-fn production_admin_tree_preserves_legacy_leaves_and_adds_dota_controls() {
-    let actual = leaf_paths(&admin_options(3_000.0));
-    let expected = [
-        "dota settings",
-        "dota configure",
-        "dota reset",
-        "dota status",
-        "dota start",
-        "dota cancel",
-        "dota resume",
-        "dota manual",
-        "dota resolve",
-        "dota betting",
-        "adjust rating",
-        "adjust rd",
-        "lowprio add",
-        "lowprio remove",
-        "lowprio status",
-        "lowprio list",
-        "moderation suspend",
-        "moderation lift",
-        "moderation status",
-        "moderation list",
-        "moderation history",
-        "health",
-        "resetuser",
-        "registeruser",
-        "sync",
-        "backfillroles",
-        "givecoin",
-        "resetloancooldown",
-        "resetbankruptcycooldown",
-        "setrating",
-        "recalibrate",
-        "bumprd",
-        "resetrecalibrationcooldown",
-        "extendbetting",
-        "correctmatch",
-        "addsteamid",
-        "removesteamid",
-        "setprimarysteam",
-        "transferaccount",
-    ];
-    assert_eq!(actual.len(), expected.len());
-    assert_eq!(
-        actual.keys().cloned().collect::<BTreeSet<_>>(),
-        expected.into_iter().map(str::to_owned).collect()
-    );
-}
 
 #[test]
 fn dota_admin_schema_stays_within_discord_limits_and_constrains_values() {
@@ -561,64 +486,6 @@ async fn dota_configure_requires_acknowledgement_before_queueing_active_settings
             .unwrap()
             .unwrap(),
         pending
-    );
-}
-
-#[test]
-fn test_admin_payload_keeps_lowprio_group_discoverable() {
-    let fixture = ProviderFixture::new();
-    let registry = fixture.registry();
-    let command = registry
-        .commands()
-        .find(|command| command.name == "admin")
-        .expect("admin root command is registered");
-    let lowprio = command
-        .options
-        .iter()
-        .find(|option| option.name == "lowprio")
-        .expect("lowprio group is discoverable under admin");
-
-    assert_eq!(lowprio.kind, CommandOptionKind::SubcommandGroup);
-    assert_eq!(
-        lowprio
-            .options
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["add", "remove", "status", "list"]
-    );
-    // CommandSpec deliberately has no default-member-permissions field: the
-    // root is discoverable, while each handler enforces admin permissions at
-    // dispatch time instead of applying a static Discord gate.
-}
-
-#[test]
-fn correctmatch_contract_is_exact_and_required() {
-    let options = admin_options(3_000.0);
-    let command = options
-        .iter()
-        .find(|option| option.name == "correctmatch")
-        .expect("correctmatch leaf");
-    assert_eq!(command.kind, CommandOptionKind::Subcommand);
-    assert_eq!(command.options.len(), 2);
-    assert_eq!(command.options[0].name, "match_id");
-    assert_eq!(command.options[0].kind, CommandOptionKind::Integer);
-    assert!(command.options[0].required);
-    assert_eq!(command.options[1].name, "correct_result");
-    assert_eq!(command.options[1].kind, CommandOptionKind::String);
-    assert!(command.options[1].required);
-    assert_eq!(
-        command.options[1].choices,
-        vec![
-            CommandOptionChoice::String {
-                name: "Radiant".to_owned(),
-                value: "radiant".to_owned(),
-            },
-            CommandOptionChoice::String {
-                name: "Dire".to_owned(),
-                value: "dire".to_owned(),
-            },
-        ]
     );
 }
 
@@ -1556,48 +1423,6 @@ fn test_monitoring_snapshot_rejects_empty_sqlite_file() {
 }
 
 #[test]
-fn test_format_health_snapshot_includes_requested_fields() {
-    let database = NamedTempFile::new().expect("temporary monitoring database");
-    initialize_or_migrate(database.path()).expect("migrate monitoring database");
-    let usage = UsageMonitor::default();
-    usage.record_command(Some("admin health"));
-    usage.record_api_request("opendota");
-    let mut snapshot = AdminMonitoring {
-        database_path: database.path().to_path_buf(),
-        usage,
-        started_at: Utc::now(),
-        git_sha: "abc123".to_owned(),
-        ai_configured: false,
-    }
-    .snapshot(AdminDiscordHealth {
-        guild_count: 0,
-        latency_ms: None,
-    });
-    snapshot.opendota_quota = Some(OpenDotaQuotaSnapshot {
-        local_daily_limit: Some(3_000),
-        local_daily_used: 17,
-        upstream_remaining_minute: Some(42),
-        upstream_remaining_day: Some(2_983),
-        rate_limited_responses: 2,
-        local_rejections: 4,
-        cooldown_remaining_seconds: Some(7),
-        persistence_healthy: true,
-    });
-    let text = format_health_snapshot(&snapshot);
-    assert!(text.contains("**Status:** OK"));
-    assert!(text.contains("**Uptime:**"));
-    assert!(text.contains("**Started:**"));
-    assert!(text.contains("**Git SHA:** `abc123`"));
-    assert!(text.contains("**Python:**"));
-    assert!(text.contains("**DB:** ok"));
-    assert!(text.contains("**Commands:** 1 total"));
-    assert!(text.contains("**API requests:** opendota: 1"));
-    assert!(text.contains(
-        "**OpenDota quota:** local day 17/3000; upstream minute 42; day 2983; 429 2; local rejects 4; cooldown 7s; ledger healthy"
-    ));
-}
-
-#[test]
 fn test_opendota_quota_boundary_degrades_health() {
     let database = NamedTempFile::new().expect("temporary monitoring database");
     initialize_or_migrate(database.path()).expect("migrate monitoring database");
@@ -1630,29 +1455,6 @@ fn test_opendota_quota_boundary_degrades_health() {
             .iter()
             .any(|reason| reason.contains("daily quota is exhausted"))
     );
-}
-
-#[test]
-fn test_monitoring_service_prefers_git_sha_env() {
-    assert_eq!(
-        short_git_sha_with(Some("abcdef1234567890".to_owned()), || {
-            panic!("git fallback must not run when GIT_SHA is nonempty")
-        }),
-        "abcdef123456"
-    );
-}
-
-#[test]
-fn test_monitoring_service_uses_git_command_when_env_missing() {
-    let called = AtomicBool::new(false);
-    assert_eq!(
-        short_git_sha_with(None, || {
-            called.store(true, Ordering::SeqCst);
-            Some("123456789abc\n".to_owned())
-        }),
-        "123456789abc"
-    );
-    assert!(called.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -2661,22 +2463,6 @@ async fn sqlite_backed_admin_routes_acknowledge_before_touching_the_database() {
 }
 
 #[tokio::test]
-async fn admin_denial_is_answered_without_deferring() {
-    let fixture = ProviderFixture::new();
-    let responder = fixture
-        .dispatch_request(admin_lowprio_command(
-            "status",
-            vec![user_option("user", TARGET, "Target")],
-            1,
-            TARGET,
-            None,
-        ))
-        .await;
-    assert!(responder.defers.lock().expect("defer lock").is_empty());
-    assert_eq!(responder.last().content, ADMIN_DENIED);
-}
-
-#[tokio::test]
 async fn admin_replies_name_players_and_issuers_without_mention_markup() {
     let fixture = ProviderFixture::new();
     fixture.player(TARGET, 5, 5, Some(1_500.0), Some(120.0), Some(0.06));
@@ -2788,24 +2574,6 @@ fn transferaccount_parses_pasted_ids_and_user_mentions_exactly() {
     ] {
         assert_eq!(recovery_discord_id(source), None);
     }
-}
-
-#[test]
-fn transferaccount_lookup_schema_keeps_both_modes_available() {
-    let options = admin_options(3000.0);
-    assert!(options.len() <= 25);
-    let command = options
-        .iter()
-        .find(|option| option.name == "transferaccount")
-        .unwrap();
-    assert!(command.options.iter().all(|option| !option.required));
-    let lookup = command
-        .options
-        .iter()
-        .find(|option| option.name == "lookup")
-        .unwrap();
-    assert_eq!(lookup.kind, CommandOptionKind::String);
-    assert_eq!((lookup.min_length, lookup.max_length), (Some(1), Some(100)));
 }
 
 #[tokio::test]

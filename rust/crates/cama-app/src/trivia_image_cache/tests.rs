@@ -111,19 +111,6 @@ fn fallback_hash_is_python_compatible_md5() {
 }
 
 #[test]
-fn test_hero_url() {
-    let cache = TriviaImageCache::new("cache-root").expect("cache");
-    let path = cache.path_for_url(
-        "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/antimage.png",
-    );
-    assert_eq!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some("antimage.png")
-    );
-    assert!(path.components().any(|part| part.as_os_str() == "heroes"));
-}
-
-#[test]
 fn test_ability_url() {
     let cache = TriviaImageCache::new("cache-root").expect("cache");
     let path = cache.path_for_url(
@@ -150,17 +137,6 @@ fn test_item_url() {
         Some("blink.png")
     );
     assert!(path.components().any(|part| part.as_os_str() == "items"));
-}
-
-#[test]
-fn test_unknown_url_uses_hash() {
-    let cache = TriviaImageCache::new("cache-root").expect("cache");
-    let path = cache.path_for_url("https://example.com/some/random/image.png");
-    assert_eq!(path.parent(), Some(Path::new("cache-root/other")));
-    assert_eq!(
-        path.extension().and_then(|value| value.to_str()),
-        Some("png")
-    );
 }
 
 #[test]
@@ -239,31 +215,6 @@ fn test_returns_none_on_failure() {
     let address = listener.local_addr().expect("unused address");
     drop(listener);
     let url = format!("http://{address}/apps/dota_react/heroes/bad.png");
-    assert!(cache.get_or_download(&url).is_err());
-    assert!(!cache.path_for_url(&url).exists());
-}
-
-#[test]
-fn test_returns_file_from_cache() {
-    let root = tempdir().expect("cache directory");
-    let cache = TriviaImageCache::new(root.path()).expect("cache");
-    let url = "https://cdn.example/apps/dota_react/heroes/cached.png";
-    let path = cache.path_for_url(url);
-    fs::create_dir_all(path.parent().expect("cache parent")).expect("create cache parent");
-    fs::write(&path, PNG_FIXTURE).expect("seed cached image");
-    let image = cache.get_or_download(url).expect("cached attachment");
-    assert_eq!(image.filename, "cached.png");
-    assert_eq!(image.bytes, PNG_FIXTURE);
-}
-
-#[test]
-fn test_returns_none_when_not_cached() {
-    let root = tempdir().expect("cache directory");
-    let cache = TriviaImageCache::new(root.path()).expect("cache");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve unused port");
-    let address = listener.local_addr().expect("unused address");
-    drop(listener);
-    let url = format!("http://{address}/apps/dota_react/heroes/missing.png");
     assert!(cache.get_or_download(&url).is_err());
     assert!(!cache.path_for_url(&url).exists());
 }

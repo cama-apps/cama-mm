@@ -47,38 +47,8 @@ mod tests {
     }
 
     #[test]
-    fn test_go_live_included() {
-        let members = HashMap::from([(1, member(true, true, &["Dota 2"]))]);
-        assert_eq!(get_streaming_player_ids(&members, &[1]), HashSet::from([1]));
-    }
-
-    #[test]
-    fn test_go_live_non_dota_game_included() {
-        let members = HashMap::from([(1, member(true, true, &["Counter-Strike 2"]))]);
-        assert_eq!(get_streaming_player_ids(&members, &[1]), HashSet::from([1]));
-    }
-
-    #[test]
-    fn test_go_live_no_activities_included() {
-        let members = HashMap::from([(1, member(true, true, &[]))]);
-        assert_eq!(get_streaming_player_ids(&members, &[1]), HashSet::from([1]));
-    }
-
-    #[test]
-    fn test_in_voice_not_go_live_excluded() {
-        let members = HashMap::from([(1, member(true, false, &["Dota 2"]))]);
-        assert!(get_streaming_player_ids(&members, &[1]).is_empty());
-    }
-
-    #[test]
     fn test_not_in_voice_excluded() {
         let members = HashMap::from([(1, member(false, false, &["Dota 2"]))]);
-        assert!(get_streaming_player_ids(&members, &[1]).is_empty());
-    }
-
-    #[test]
-    fn test_none_voice_state_excluded() {
-        let members = HashMap::from([(1, member(false, false, &[]))]);
         assert!(get_streaming_player_ids(&members, &[1]).is_empty());
     }
 

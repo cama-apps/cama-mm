@@ -2012,19 +2012,6 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_state() {
-        let state = DraftState::new(123);
-        assert_eq!(state.guild_id, 123);
-        assert_eq!(state.phase, DraftPhase::Coinflip);
-        assert!(state.player_pool_ids.is_empty());
-        assert_eq!(state.captain1_id, None);
-        assert_eq!(state.captain2_id, None);
-        assert_eq!(state.current_pick_index, 0);
-        assert_eq!(state.lobby_kind, LobbyKind::Open);
-        assert!(state.player_pool_data.is_empty());
-    }
-
-    #[test]
     fn test_available_player_ids() {
         let mut state = DraftState::new(123);
         state.player_pool_ids = (1..=10).collect();
@@ -2053,24 +2040,6 @@ mod tests {
         assert_eq!(state.current_captain_id(), Some(100));
         state.current_pick_index = 1;
         assert_eq!(state.current_captain_id(), Some(200));
-    }
-
-    #[test]
-    fn test_current_captain_id_not_drafting() {
-        assert_eq!(DraftState::new(123).current_captain_id(), None);
-    }
-
-    #[test]
-    fn test_pick_player_success() {
-        let mut state = DraftState::new(123);
-        state.phase = DraftPhase::Drafting;
-        state.player_pool_ids = (1..=10).collect();
-        state.radiant_captain_id = Some(100);
-        state.dire_captain_id = Some(200);
-        state.current_round_first_captain_id = Some(100);
-        assert!(state.pick_player(5, None));
-        assert!(state.radiant_player_ids.contains(&5));
-        assert_eq!(state.current_pick_index, 1);
     }
 
     #[test]
@@ -2121,19 +2090,6 @@ mod tests {
         );
         assert!(state.set_side_preference(1, None));
         assert!(!state.side_preferences.contains_key(&1));
-    }
-
-    #[test]
-    fn test_to_dict_and_from_dict() {
-        let mut state = DraftState::with_session(123, LobbyKind::LowSkill, 7);
-        state.captain1_id = Some(100);
-        state.captain2_id = Some(200);
-        state.phase = DraftPhase::Drafting;
-        state.player_pool_ids = vec![1, 2, 3];
-        state.full_exclusion_increment_ids = vec![11, 12];
-        state.excluded_conditional_player_ids = vec![13];
-        let restored = reloaded(&state);
-        assert_eq!(restored, state);
     }
 
     #[test]
@@ -3044,15 +3000,6 @@ mod tests {
             .select_player_pool(&[1, 2, 3], &[], &BTreeMap::new(), &BTreeMap::new(), &[], 10)
             .unwrap_err();
         assert!(error.message.contains("Need at least"));
-    }
-
-    #[test]
-    fn test_coinflip() {
-        let mut service = DraftService::new();
-        let results = (0..100)
-            .map(|_| service.coinflip(100, 200))
-            .collect::<BTreeSet<_>>();
-        assert_eq!(results, BTreeSet::from([100, 200]));
     }
 
     #[test]

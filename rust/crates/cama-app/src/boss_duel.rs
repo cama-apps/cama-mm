@@ -69,6 +69,25 @@ pub enum RiskTier {
 }
 
 impl RiskTier {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cautious => "cautious",
+            Self::Bold => "bold",
+            Self::Reckless => "reckless",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cautious" => Some(Self::Cautious),
+            "bold" => Some(Self::Bold),
+            "reckless" => Some(Self::Reckless),
+            _ => None,
+        }
+    }
+
     const fn payout_index(self) -> usize {
         match self {
             Self::Cautious => 0,

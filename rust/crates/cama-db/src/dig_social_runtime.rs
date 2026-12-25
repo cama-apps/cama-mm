@@ -256,8 +256,16 @@ impl DigSocialRuntimeRepository {
         let snapshot = DigHelpSnapshot {
             helper_key,
             target_key,
-            helper_player_exists: player_exists(&transaction, helper_key)?,
-            target_player_exists: player_exists(&transaction, target_key)?,
+            helper_player_exists: cama_db_core::sql::player_exists(
+                &transaction,
+                helper_key.discord_id,
+                helper_key.guild_id,
+            )?,
+            target_player_exists: cama_db_core::sql::player_exists(
+                &transaction,
+                target_key.discord_id,
+                target_key.guild_id,
+            )?,
             helper_tunnel: help_tunnel(&transaction, helper_key)?,
             target_tunnel: help_tunnel(&transaction, target_key)?,
             helper_equipped_relic_ids: equipped_relic_ids(&transaction, helper_key)?,
@@ -290,11 +298,19 @@ impl DigSocialRuntimeRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected = settlement.expected;
-        if !player_exists(&transaction, expected.helper_key)? {
+        if !cama_db_core::sql::player_exists(
+            &transaction,
+            expected.helper_key.discord_id,
+            expected.helper_key.guild_id,
+        )? {
             transaction.commit()?;
             return Ok(DigHelpSettlementOutcome::MissingHelperPlayer);
         }
-        if !player_exists(&transaction, expected.target_key)? {
+        if !cama_db_core::sql::player_exists(
+            &transaction,
+            expected.target_key.discord_id,
+            expected.target_key.guild_id,
+        )? {
             transaction.commit()?;
             return Ok(DigHelpSettlementOutcome::MissingTargetPlayer);
         }
@@ -441,8 +457,12 @@ impl DigSocialRuntimeRepository {
             ],
         )?;
         let action_id = transaction.last_insert_rowid();
-        let helper_balance_after = player_balance(&transaction, expected.helper_key)?
-            .expect("helper existence checked in transaction");
+        let helper_balance_after = balances::player_balance(
+            &transaction,
+            expected.helper_key.discord_id,
+            expected.helper_key.guild_id,
+        )?
+        .expect("helper existence checked in transaction");
         transaction.commit()?;
         Ok(DigHelpSettlementOutcome::Applied(
             DigHelpSettlementReceipt {
@@ -476,7 +496,7 @@ impl DigSocialRuntimeRepository {
             discord_id: target_id,
             guild_id,
         };
-        if !player_exists(&transaction, key)? {
+        if !cama_db_core::sql::player_exists(&transaction, key.discord_id, key.guild_id)? {
             transaction.commit()?;
             return Ok(None);
         }
@@ -511,7 +531,9 @@ impl DigSocialRuntimeRepository {
             };
             deductions = withheld;
         }
-        let Some(balance_after) = player_balance(&transaction, key)? else {
+        let Some(balance_after) =
+            balances::player_balance(&transaction, key.discord_id, key.guild_id)?
+        else {
             transaction.rollback()?;
             return Ok(None);
         };
@@ -542,8 +564,16 @@ impl DigSocialRuntimeRepository {
         let snapshot = DigSabotageSnapshot {
             actor_key,
             target_key,
-            actor_balance: player_balance(&transaction, actor_key)?,
-            target_balance: player_balance(&transaction, target_key)?,
+            actor_balance: balances::player_balance(
+                &transaction,
+                actor_key.discord_id,
+                actor_key.guild_id,
+            )?,
+            target_balance: balances::player_balance(
+                &transaction,
+                target_key.discord_id,
+                target_key.guild_id,
+            )?,
             actor_tunnel: sabotage_tunnel(&transaction, actor_key)?,
             target_tunnel: sabotage_tunnel(&transaction, target_key)?,
             target_equipped_relic_ids: equipped_relic_ids(&transaction, target_key)?,
@@ -578,7 +608,12 @@ impl DigSocialRuntimeRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected = settlement.expected;
-        let Some(actor_balance) = player_balance(&transaction, expected.actor_key)? else {
+        let Some(actor_balance) = balances::player_balance(
+            &transaction,
+            expected.actor_key.discord_id,
+            expected.actor_key.guild_id,
+        )?
+        else {
             transaction.commit()?;
             return Ok(DigSabotageSettlementOutcome::MissingActorPlayer);
         };
@@ -749,9 +784,17 @@ impl DigSocialRuntimeRepository {
             ],
         )?;
         let action_id = transaction.last_insert_rowid();
-        let actor_balance_after = player_balance(&transaction, expected.actor_key)?
-            .expect("actor existence checked inside sabotage transaction");
-        let target_balance_after = player_balance(&transaction, expected.target_key)?;
+        let actor_balance_after = balances::player_balance(
+            &transaction,
+            expected.actor_key.discord_id,
+            expected.actor_key.guild_id,
+        )?
+        .expect("actor existence checked inside sabotage transaction");
+        let target_balance_after = balances::player_balance(
+            &transaction,
+            expected.target_key.discord_id,
+            expected.target_key.guild_id,
+        )?;
         let actor_depth_after =
             sabotage_tunnel(&transaction, expected.actor_key)?.map(|tunnel| tunnel.depth);
         let target_depth_after = sabotage_tunnel(&transaction, expected.target_key)?
@@ -846,7 +889,12 @@ impl DigSocialRuntimeRepository {
             discord_id: settlement.target_id,
             guild_id: settlement.guild_id,
         };
-        let bonus_credited = if settlement.bonus > 0 && player_exists(&transaction, target_key)? {
+        let bonus_credited = if settlement.bonus > 0
+            && cama_db_core::sql::player_exists(
+                &transaction,
+                target_key.discord_id,
+                target_key.guild_id,
+            )? {
             LedgerContext::new("dig", "dig vendetta reflect bonus")
                 .actor(settlement.actor_id)
                 .related("vendetta_reflect", settlement.actor_id)
@@ -919,7 +967,7 @@ impl DigSocialRuntimeRepository {
             discord_id: credit.recipient_id,
             guild_id: credit.guild_id,
         };
-        if !player_exists(&transaction, key)? {
+        if !cama_db_core::sql::player_exists(&transaction, key.discord_id, key.guild_id)? {
             transaction.commit()?;
             return Ok(None);
         }
@@ -939,7 +987,7 @@ impl DigSocialRuntimeRepository {
             ledger::clear(&transaction)?;
             result?;
         }
-        let balance = player_balance(&transaction, key)?;
+        let balance = balances::player_balance(&transaction, key.discord_id, key.guild_id)?;
         transaction.commit()?;
         Ok(balance)
     }
@@ -976,12 +1024,7 @@ impl DigSocialRuntimeRepository {
         }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let receiver_has_tunnel: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tunnels WHERE discord_id=?1 AND guild_id=?2)",
-            params![receiver_id, guild_id],
-            |row| row.get(0),
-        )?;
-        if !receiver_has_tunnel {
+        if !cama_db_core::sql::tunnel_exists(&transaction, receiver_id, guild_id)? {
             transaction.commit()?;
             return Ok(DigGiftOutcome::MissingReceiverTunnel);
         }
@@ -1194,20 +1237,6 @@ fn equipped_relic_ids(
     statement
         .query_map(params![key.discord_id, key.guild_id], |row| row.get(0))?
         .collect()
-}
-
-fn player_exists(
-    transaction: &Transaction<'_>,
-    key: DigSocialKey,
-) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::player_exists(transaction, key.discord_id, key.guild_id)
-}
-
-fn player_balance(
-    transaction: &Transaction<'_>,
-    key: DigSocialKey,
-) -> Result<Option<i64>, rusqlite::Error> {
-    balances::player_balance(transaction, key.discord_id, key.guild_id)
 }
 
 #[cfg(test)]

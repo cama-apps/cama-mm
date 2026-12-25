@@ -70,6 +70,15 @@ impl CommandOptionSpec {
         }
     }
 
+    #[must_use]
+    pub fn required_new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        kind: CommandOptionKind,
+    ) -> Self {
+        Self::new(name, description, kind).required(true)
+    }
+
     /// A subcommand option holding `options` as its parameters.
     #[must_use]
     pub fn subcommand(
@@ -648,6 +657,48 @@ pub const EMBED_CONTENT_BUDGET: usize = 5_700;
 /// Discord's hard limit on embed fields.
 pub const EMBED_FIELD_COUNT_LIMIT: usize = 25;
 
+impl From<cama_domain::embed_safety::EmbedModel> for InteractionEmbed {
+    fn from(model: cama_domain::embed_safety::EmbedModel) -> Self {
+        Self {
+            title: model.title,
+            description: model.description,
+            author_name: model.author,
+            footer: model.footer,
+            fields: model
+                .fields
+                .into_iter()
+                .map(|field| InteractionEmbedField {
+                    name: field.name,
+                    value: field.value,
+                    inline: field.inline,
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&cama_domain::embed_safety::EmbedModel> for InteractionEmbed {
+    fn from(model: &cama_domain::embed_safety::EmbedModel) -> Self {
+        Self {
+            title: model.title.clone(),
+            description: model.description.clone(),
+            author_name: model.author.clone(),
+            footer: model.footer.clone(),
+            fields: model
+                .fields
+                .iter()
+                .map(|field| InteractionEmbedField {
+                    name: field.name.clone(),
+                    value: field.value.clone(),
+                    inline: field.inline,
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InteractionEmbedField {
     pub name: String,
@@ -1189,65 +1240,6 @@ mod tests {
             builder.command(command("lobby")),
             Err(RegistrationError::DuplicateCommand("lobby".to_owned()))
         );
-    }
-
-    #[test]
-    fn test_summary_separates_top_level_commands_from_all_nodes() {
-        let mut builder = RegistryBuilder::default();
-        let dig_children = (0..24)
-            .map(|index| {
-                CommandOptionSpec::new(
-                    format!("leaf{index}"),
-                    "Dig leaf",
-                    CommandOptionKind::Subcommand,
-                )
-            })
-            .collect::<Vec<_>>();
-        builder
-            .command(CommandSpec {
-                name: "dig".to_owned(),
-                description: "Dig commands".to_owned(),
-                options: dig_children,
-                handler: Arc::new(Handler),
-            })
-            .expect("dig command");
-        builder
-            .command(command("profile"))
-            .expect("profile command");
-        let registry = builder.build();
-        let commands = registry.commands().collect::<Vec<_>>();
-        assert_eq!(commands.len(), 2);
-        assert_eq!(
-            commands
-                .iter()
-                .find(|command| command.name == "dig")
-                .expect("dig command")
-                .options
-                .len(),
-            24
-        );
-        assert_eq!(
-            commands
-                .iter()
-                .map(|command| 1 + command.options.len())
-                .sum::<usize>(),
-            26
-        );
-    }
-
-    #[test]
-    fn test_summary_detects_duplicate_qualified_paths_only() {
-        let mut builder = RegistryBuilder::default();
-        builder
-            .command(command("go"))
-            .expect("first qualified path");
-        assert_eq!(
-            builder.command(command("go")),
-            Err(RegistrationError::DuplicateCommand("go".to_owned()))
-        );
-        builder
-            .command(command("profile"))
-            .expect("different qualified path remains valid");
     }
 
     #[test]

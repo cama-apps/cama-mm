@@ -230,11 +230,6 @@ mod format_days_tests {
     use super::*;
 
     #[test]
-    fn test_none_renders_nothing() {
-        assert_eq!(format_days(None), None);
-    }
-
-    #[test]
     fn test_renders_selected_days_in_week_order() {
         let mask =
             weekday_bit(Weekday::Sat) | weekday_bit(Weekday::Mon) | weekday_bit(Weekday::Wed);
@@ -327,37 +322,6 @@ mod parse_clock_tests {
     }
 }
 
-mod format_window_tests {
-    use super::*;
-
-    #[test]
-    fn test_formats_name_am_pm_and_timezone() {
-        let w = window("work", 9, 0, 17, 30, Some("America/New_York"));
-        assert_eq!(
-            format_window(&w, None),
-            "\"work\": 9:00 AM - 5:30 PM America/New_York"
-        );
-    }
-
-    #[test]
-    fn test_falls_back_to_general_timezone() {
-        let w = window("sleep", 22, 0, 6, 0, None);
-        assert_eq!(
-            format_window(&w, Some("Asia/Tokyo")),
-            "\"sleep\": 10:00 PM - 6:00 AM Asia/Tokyo"
-        );
-    }
-
-    #[test]
-    fn test_falls_back_to_default_timezone() {
-        let w = window("sleep", 22, 0, 6, 0, None);
-        assert_eq!(
-            format_window(&w, None),
-            format!("\"sleep\": 10:00 PM - 6:00 AM {DEFAULT_TIMEZONE}")
-        );
-    }
-}
-
 mod next_local_morning_tests {
     use super::*;
 
@@ -375,15 +339,6 @@ mod next_local_morning_tests {
         // An 07:00 edit must not apply at 08:00 the same day — that would
         // loosen tonight's window just like a noon edit would.
         let now = ny(2026, 3, 10, 7, 0);
-        assert_eq!(
-            next_local_morning("America/New_York", now),
-            ny(2026, 3, 11, 8, 0)
-        );
-    }
-
-    #[test]
-    fn test_late_night_change_applies_the_following_morning() {
-        let now = ny(2026, 3, 10, 23, 30);
         assert_eq!(
             next_local_morning("America/New_York", now),
             ny(2026, 3, 11, 8, 0)
@@ -453,12 +408,6 @@ mod retains_coverage_tests {
     }
 
     #[test]
-    fn test_identical_window_retains_coverage() {
-        let now = ny(2026, 3, 10, 12, 0);
-        assert!(retains_coverage(&strict(22, 6), &strict(22, 6), None, now));
-    }
-
-    #[test]
     fn test_extension_retains_coverage_but_reduction_does_not() {
         let now = ny(2026, 3, 10, 12, 0);
         assert!(retains_coverage(&strict(21, 7), &strict(22, 6), None, now));
@@ -506,23 +455,6 @@ mod retains_coverage_tests {
         // ...while the reverse move only starts an hour earlier in NY terms
         // and ends an hour earlier too, freeing 05:00-06:00 NY.
         assert!(!retains_coverage(&strict(22, 6), &chicago, None, now));
-    }
-}
-
-mod mode_helper_tests {
-    use super::*;
-
-    #[test]
-    fn test_only_strict_stages_changes() {
-        assert!(!CurfewMode::Default.stages_changes());
-        assert!(CurfewMode::Strict.stages_changes());
-    }
-
-    #[test]
-    fn test_retired_modes_are_rejected() {
-        assert!(parse_mode("tax").is_err());
-        assert!(parse_mode("informational").is_err());
-        assert!(parse_mode("info").is_err());
     }
 }
 

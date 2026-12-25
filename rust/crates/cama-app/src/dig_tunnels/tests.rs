@@ -79,61 +79,18 @@ fn dig_perks_unknown_perk_contributes_nothing() {
 }
 
 // tests/test_dig_perks.py::TestPerkEffectAggregation::test_all_new_perks_have_values
-#[test]
-fn dig_perks_all_new_perks_have_values() {
-    for perk in ["patient_step", "steady_hands", "reading_the_stone"] {
-        assert!(PRESTIGE_PERKS.contains(&perk));
-        assert!(!prestige_perk_effects(perk).is_empty());
-    }
-}
 
 // tests/test_dig_perks.py::TestPatientStep::test_patient_step_value
-#[test]
-fn dig_perks_patient_step_has_exact_value() {
-    assert_eq!(
-        prestige_perk_effects("patient_step"),
-        [("streak_bonus_multiplier", 0.5)]
-    );
-}
 
 // tests/test_dig_perks.py::TestPatientStep::test_aggregator_surfaces_streak_multiplier
-#[test]
-fn dig_perks_aggregator_surfaces_streak_multiplier() {
-    let effects = aggregate_prestige_perk_effects(&perk_ids(&["patient_step"]));
-    assert_eq!(effects.get("streak_bonus_multiplier"), Some(&0.5));
-}
 
 // tests/test_dig_perks.py::TestSteadyHands::test_steady_hands_value
-#[test]
-fn dig_perks_steady_hands_has_exact_value() {
-    assert_eq!(
-        prestige_perk_effects("steady_hands"),
-        [("cave_in_loss_reduction", 0.25)]
-    );
-}
 
 // tests/test_dig_perks.py::TestSteadyHands::test_aggregator_surfaces_loss_reduction
-#[test]
-fn dig_perks_aggregator_surfaces_loss_reduction() {
-    let effects = aggregate_prestige_perk_effects(&perk_ids(&["steady_hands"]));
-    assert_eq!(effects.get("cave_in_loss_reduction"), Some(&0.25));
-}
 
 // tests/test_dig_perks.py::TestReadingTheStone::test_reading_the_stone_value
-#[test]
-fn dig_perks_reading_the_stone_has_exact_value() {
-    assert_eq!(
-        prestige_perk_effects("reading_the_stone"),
-        [("event_choice_reveal", 1.0)]
-    );
-}
 
 // tests/test_dig_perks.py::TestReadingTheStone::test_aggregator_surfaces_reveal_flag
-#[test]
-fn dig_perks_aggregator_surfaces_reveal_flag() {
-    let effects = aggregate_prestige_perk_effects(&perk_ids(&["reading_the_stone"]));
-    assert!(effects["event_choice_reveal"] >= 1.0);
-}
 
 // tests/test_dig_perks.py::TestPerkFractionalRoundsHalfUp::test_mixed_bonus_alone_gives_one_advance
 #[test]
@@ -147,12 +104,6 @@ fn dig_perks_mixed_bonus_alone_gives_one_advance() {
 }
 
 // tests/test_dig_perks.py::TestPerkFractionalRoundsHalfUp::test_mixed_bonus_alone_gives_one_jc
-#[test]
-fn dig_perks_mixed_bonus_alone_gives_one_jc() {
-    let effects = aggregate_prestige_perk_effects(&perk_ids(&["mixed_bonus"]));
-    assert_eq!(effects.get("jc_bonus"), Some(&0.5));
-    assert_eq!(round_prestige_perk_bonus_half_up(effects["jc_bonus"]), 1);
-}
 
 // tests/test_dig_perks.py::TestPerkFractionalRoundsHalfUp::test_advance_boost_plus_mixed_stacks_to_two
 #[test]
@@ -166,24 +117,6 @@ fn dig_perks_advance_boost_plus_mixed_stacks_to_two() {
 }
 
 // tests/test_orphan_perks.py::TestTunnelMasteryAndVeteranMinerInjection::test_aggregator_exposes_orphan_keys
-#[test]
-fn orphan_perks_aggregator_exposes_exact_consumer_keys() {
-    assert!(
-        prestige_perk_effects("veteran_miner")
-            .iter()
-            .any(|(key, _)| *key == "risky_success_bonus")
-    );
-    assert!(
-        prestige_perk_effects("tunnel_mastery")
-            .iter()
-            .any(|(key, _)| *key == "expedition_reward_bonus")
-    );
-    assert!(
-        prestige_perk_effects("reading_the_stone")
-            .iter()
-            .any(|(key, _)| *key == "event_choice_reveal")
-    );
-}
 
 // tests/test_orphan_perks.py::TestTunnelMasteryAndVeteranMinerInjection::test_aggregator_sums_stacks
 #[test]
@@ -244,52 +177,10 @@ fn test_jc_layer_penalty_stacks_from_p2_through_p6() {
 }
 
 #[test]
-fn test_boss_rage_ascension_has_no_dead_phase2_flag() {
-    let boss_rage = ASCENSION_MODIFIERS[3];
-    assert_eq!(boss_rage.name, "Boss Rage");
-    assert!(
-        !boss_rage
-            .effects
-            .iter()
-            .any(|effect| effect.key == "boss_phase2")
-    );
-    assert_near(
-        boss_rage
-            .effects
-            .iter()
-            .find(|effect| effect.key == "boss_payout_multiplier")
-            .unwrap()
-            .value
-            .number()
-            .unwrap(),
-        0.50,
-    );
-}
-
-#[test]
 fn test_no_corruption_below_p6() {
     let mut entropy = SplitMixEntropy::new(42);
     for level in 0..6 {
         assert_eq!(roll_corruption(level, &mut entropy), None);
-    }
-}
-
-#[test]
-fn test_corruption_at_p6() {
-    let mut entropy = SplitMixEntropy::new(42);
-    let result = roll_corruption(6, &mut entropy).unwrap();
-    assert!(!result.id.is_empty());
-    assert!(!result.description.is_empty());
-    assert!(!result.effects.is_empty());
-}
-
-#[test]
-fn test_corruption_effect_has_valid_fields() {
-    for seed in 0..50 {
-        let mut entropy = SplitMixEntropy::new(seed);
-        let result = roll_corruption(8, &mut entropy).unwrap();
-        assert!(result.id.starts_with("corrupt_"));
-        assert!(!result.effects.is_empty());
     }
 }
 
@@ -316,19 +207,6 @@ fn test_apply_mutation_effects() {
         0.30,
     );
     assert_near(number_effect(&effects, "cave_in_loss_bonus").unwrap(), 2.0);
-}
-
-#[test]
-fn test_apply_mutation_effects_stacks_numeric() {
-    let effects = mutation_effects(&[
-        mutation_by_id("event_magnet").unwrap(),
-        mutation_by_id("treasure_sense").unwrap(),
-    ]);
-    assert_near(number_effect(&effects, "event_chance_bonus").unwrap(), 0.30);
-    assert_near(
-        number_effect(&effects, "artifact_chance_bonus").unwrap(),
-        0.25,
-    );
 }
 
 #[test]

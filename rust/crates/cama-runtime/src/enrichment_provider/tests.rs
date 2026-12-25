@@ -759,49 +759,11 @@ fn match_view_routes_round_trip_and_reject_extra_segments() {
 }
 
 #[test]
-fn registration_exposes_the_complete_python_tree() {
-    let enrich = enrich_subcommands();
-    assert_eq!(
-        enrich
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "setleague",
-            "match",
-            "backfill",
-            "drafts",
-            "config",
-            "discover",
-            "wipeall",
-            "wipematch",
-            "rebuildpairings",
-        ]
-    );
-    assert_eq!(
-        matches_subcommands()
-            .iter()
-            .map(|option| option.name.as_str())
-            .collect::<Vec<_>>(),
-        ["drafts", "history", "view", "recent"]
-    );
-}
-
-#[test]
 fn advantage_projection_preserves_integer_and_float_series() {
-    let value = EnrichmentJsonValue::Object(BTreeMap::from([
-        (
-            "radiant_gold_adv".to_owned(),
-            EnrichmentJsonValue::Array(vec![
-                EnrichmentJsonValue::Integer(-10),
-                EnrichmentJsonValue::Float(20.5),
-            ]),
-        ),
-        (
-            "radiant_xp_adv".to_owned(),
-            EnrichmentJsonValue::Array(vec![EnrichmentJsonValue::Integer(30)]),
-        ),
-    ]));
+    let value = serde_json::json!({
+        "radiant_gold_adv": [-10, 20.5],
+        "radiant_xp_adv": [30],
+    });
     assert_eq!(
         advantage_data(&value),
         AdvantageData {
@@ -1293,11 +1255,6 @@ async fn assert_production_manual_enrichment_is_atomic_and_match_view_survives_r
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn production_manual_enrichment_is_atomic_and_match_view_survives_restart() {
-    assert_production_manual_enrichment_is_atomic_and_match_view_survives_restart().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_enrichment_write_derives_compact_facts() {
     assert_production_manual_enrichment_is_atomic_and_match_view_survives_restart().await;
 }
 

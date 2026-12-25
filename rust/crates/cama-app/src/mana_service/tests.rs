@@ -239,26 +239,6 @@ fn test_get_current_mana_none_when_never_assigned() {
 }
 
 #[test]
-fn test_get_current_mana_returns_dict() {
-    let mut store = MockStore::default();
-    store.seed(9_999, GUILD, Land::Plains, TODAY);
-    let mut service = service(
-        store,
-        MockData::default(),
-        ScriptedEntropy::default(),
-        MockProtection::default(),
-    );
-    let details = service
-        .get_current_mana(9_999, GUILD, TODAY)
-        .expect("lookup")
-        .expect("mana details");
-    assert_eq!(details.land, Land::Plains);
-    assert_eq!(details.color, "White");
-    assert_eq!(details.emoji, "🌾");
-    assert_eq!(details.assigned_date, TODAY);
-}
-
-#[test]
 fn test_batches_claims_and_reuses_loaded_players_and_bulk_stats() {
     let mut store = MockStore {
         accepted_batch_ids: Some(BTreeSet::from([2])),

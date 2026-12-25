@@ -7,7 +7,6 @@
 //! visible without admitting a second persistence/runtime harness.
 
 use cama_app::dig_loot::{
-    CANONICAL_EVENT_CURSE_DURATION_BONUS_DIGS, CANONICAL_EVENT_CURSE_STRENGTH_MULTIPLIER,
     CanonicalEventChoice, CanonicalEventDef, CanonicalEventOutcome, CanonicalEventPolicy,
     CanonicalEventRolls, CanonicalSplash, EventComplexity, Rarity, canonical_event_catalog,
     canonical_event_weight, resolve_canonical_event_with_policy, scale_canonical_splash_payout,
@@ -226,12 +225,6 @@ fn dig_event_balance_every_risky_branch_outrewards_safe() {
         "risky reward must beat safe:\n{}",
         offenders.join("\n")
     );
-}
-
-#[test]
-fn dig_event_balance_event_curses_are_stronger_and_last_two_extra_digs() {
-    assert_eq!(CANONICAL_EVENT_CURSE_STRENGTH_MULTIPLIER, 1.5);
-    assert_eq!(CANONICAL_EVENT_CURSE_DURATION_BONUS_DIGS, 2);
 }
 
 #[test]

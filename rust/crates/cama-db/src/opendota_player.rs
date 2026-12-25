@@ -665,33 +665,7 @@ fn get_steam_ids(connection: &Connection, discord_id: i64) -> Result<Vec<i64>, r
         .map(|steam_id| steam_id.into_iter().collect())
 }
 
-fn other_owner(
-    connection: &Connection,
-    discord_id: i64,
-    steam_id: i64,
-) -> Result<Option<i64>, rusqlite::Error> {
-    let junction_owner = connection
-        .query_row(
-            "SELECT discord_id FROM player_steam_ids WHERE steam_id=?1",
-            [steam_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
-    if junction_owner.is_some_and(|owner| owner != discord_id) {
-        return Ok(junction_owner);
-    }
-    connection
-        .query_row(
-            "SELECT discord_id FROM (
-                 SELECT discord_id FROM players WHERE steam_id=?1 AND discord_id!=?2
-                 UNION
-                 SELECT discord_id FROM deadlock_players WHERE steam_id=?1 AND discord_id!=?2
-             ) ORDER BY discord_id ASC LIMIT 1",
-            params![steam_id, discord_id],
-            |row| row.get(0),
-        )
-        .optional()
-}
+use cama_db_core::steam_identity::steam_id_other_owner as other_owner;
 
 fn reject_other_owner(
     connection: &Connection,

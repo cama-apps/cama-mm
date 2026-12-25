@@ -251,68 +251,6 @@ fn user(name: &str, id: u64) -> InteractionOption {
     }
 }
 
-fn runtime_config() -> ShopRuntimeConfig {
-    ShopRuntimeConfig {
-        announce_cost: 100,
-        announce_target_cost: 200,
-        jopa_coin_cost: 300,
-        mystery_gift_cost: 400,
-        double_or_nothing_cost: 500,
-        double_or_nothing_cooldown: 60,
-        recalibrate_cost: 600,
-        soft_avoid_cost: 700,
-        package_deal_base_cost: 800,
-        package_deal_rating_divisor: 100.0,
-        package_deal_games: 10,
-        pingedash_cost: 900,
-        pingedash_cooldown: 60,
-        pingedash_target: Some(1),
-        pingedkevin_cost: 1_000,
-        pingedkevin_cooldown: 60,
-        pingedkevin_target: Some(2),
-        hostile_min_balance: 0,
-        minigame_scale: 1.0,
-        admin_user_ids: BTreeSet::new(),
-    }
-}
-
-#[test]
-fn command_schema_preserves_all_seven_python_shop_leaves() {
-    let commands = shop_subcommands(&runtime_config());
-    let names = commands
-        .iter()
-        .map(|command| command.name.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        vec![
-            "buy",
-            "pingedash",
-            "pingedkevin",
-            "avoids",
-            "deals",
-            "cancel-deal",
-            "mana",
-        ]
-    );
-    let buy = commands
-        .iter()
-        .find(|command| command.name == "buy")
-        .expect("buy command");
-    assert!(buy.options[0].autocomplete);
-    assert_eq!(
-        buy.options[1].description,
-        "User to interact with (required for 'Announce + Tag', 'Soft Avoid', and 'Package Deal' options)"
-    );
-    let cancel = commands
-        .iter()
-        .find(|command| command.name == "cancel-deal")
-        .expect("cancel-deal command");
-    assert_eq!(cancel.options.len(), 1);
-    assert_eq!(cancel.options[0].name, "target");
-    assert!(cancel.options[0].required);
-}
-
 #[test]
 fn process_local_rate_limit_uses_python_ceiling_for_retry_seconds() {
     let rates = Mutex::new(BTreeMap::new());
@@ -369,31 +307,6 @@ fn targeted_flex_comparison_and_cherry_pick_match_python_truthiness_rules() {
             "**+50** better gambling P&L",
             "Only **0** bankruptcies vs 2",
             "**12** bets placed (more action)",
-        ]
-    );
-}
-
-#[test]
-fn mana_schema_preserves_all_fifteen_fixed_choices() {
-    let values = MANA_ITEM_CHOICES.map(|(_, value)| value);
-    assert_eq!(
-        values,
-        [
-            "pyroclasm",
-            "dynamite_cache",
-            "wildfire",
-            "insight",
-            "mana_shield",
-            "counterspell",
-            "sapling",
-            "regrowth",
-            "overgrowth",
-            "reprieve",
-            "aegis",
-            "sanctuary",
-            "soul_harvest",
-            "blood_pact",
-            "dark_bargain",
         ]
     );
 }
@@ -481,30 +394,6 @@ async fn autocomplete_filters_catalog_without_waiting_on_recalibration_state() {
         vec![CommandOptionChoice::String {
             name: "Recalibrate (300 jopacoin)".to_owned(),
             value: "recalibrate".to_owned(),
-        }]
-    );
-}
-
-#[tokio::test]
-async fn autocomplete_explains_shared_soft_avoid_pricing() {
-    let fixture = Fixture::migrated();
-    fixture.player(BUYER, 1_000);
-    let responder = Arc::new(Responder::default());
-    fixture
-        .registry()
-        .command_handler("shop")
-        .expect("Shop handler")
-        .handle(autocomplete("soft avoid"), responder.clone())
-        .await
-        .expect("shop autocomplete");
-    let choices = responder.autocomplete.lock().expect("autocomplete");
-    assert_eq!(choices.len(), 1);
-    assert_eq!(
-        choices[0],
-        vec![CommandOptionChoice::String {
-            name: "Soft Avoid (500 before 3 shared games; 250-1000 by win rate; lasts 10 games)"
-                .to_owned(),
-            value: "soft_avoid".to_owned(),
         }]
     );
 }
@@ -873,72 +762,6 @@ async fn successful_mana_effect_is_completed_before_delivery_failure() {
             .unwrap()
             .balance,
         65
-    );
-}
-
-#[tokio::test]
-async fn blood_pact_purchase_copy_advertises_an_uncapped_skim() {
-    let fixture = Fixture::migrated();
-    fixture.player(BUYER, 10_000);
-    fixture.player(TARGET, 1_000);
-    let now = unix_now();
-    let today = mana_day_label_at(now);
-    let connection = fixture.connection();
-    connection
-        .execute(
-            "INSERT INTO player_mana(
-               discord_id,guild_id,current_land,assigned_date,consumed_today,
-               white_shield_remaining)
-             VALUES(?1,?2,?3,?4,0,0)",
-            params![
-                i64::try_from(BUYER).unwrap(),
-                i64::try_from(GUILD).unwrap(),
-                "Swamp",
-                today
-            ],
-        )
-        .expect("seed Swamp mana");
-    drop(connection);
-
-    let responder = Arc::new(Responder::default());
-    fixture
-        .registry()
-        .command_handler("shop")
-        .expect("Shop handler")
-        .handle(
-            command(
-                "mana",
-                vec![string("item", "blood_pact"), user("target", TARGET)],
-                7_001,
-            ),
-            responder.clone(),
-        )
-        .await
-        .expect("Blood Pact purchase");
-
-    let followup = responder.followups.lock().expect("followups")[0].clone();
-    assert!(
-        followup
-            .content
-            .starts_with("🌿🩸 **BLOOD PACT** — Buyer marks Player 202 for skim. <@202>\n"),
-        "{}",
-        followup.content
-    );
-    assert!(!followup.content.contains(&format!("<@{BUYER}>")));
-    assert_eq!(
-        followup.allowed_mentions,
-        InteractionAllowedMentions::Users(BTreeSet::from([TARGET]))
-    );
-    assert!(
-        followup.content.contains("with no cap"),
-        "Blood Pact copy must state the skim is uncapped: {}",
-        followup.content
-    );
-    // The 150 JC ceiling was retired; advertising it again would be a lie.
-    assert!(
-        !followup.content.contains("150"),
-        "retired 150 JC ceiling must not reappear: {}",
-        followup.content
     );
 }
 

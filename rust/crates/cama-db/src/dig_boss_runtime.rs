@@ -353,8 +353,16 @@ impl DigBossRuntimeRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = query_snapshot(&transaction, request.expected.key)?;
         let Some(current) = current else {
-            let player = player_exists(&transaction, request.expected.key)?;
-            let tunnel = tunnel_exists(&transaction, request.expected.key)?;
+            let player = cama_db_core::sql::player_exists(
+                &transaction,
+                request.expected.key.discord_id,
+                request.expected.key.guild_id,
+            )?;
+            let tunnel = cama_db_core::sql::tunnel_exists(
+                &transaction,
+                request.expected.key.discord_id,
+                request.expected.key.guild_id,
+            )?;
             transaction.rollback()?;
             return Ok(if !player {
                 DigBossRuntimeCommitOutcome::MissingPlayer
@@ -589,8 +597,16 @@ impl DigBossRuntimeRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = query_snapshot(&transaction, request.expected.key)?;
         let Some(current) = current else {
-            let player = player_exists(&transaction, request.expected.key)?;
-            let tunnel = tunnel_exists(&transaction, request.expected.key)?;
+            let player = cama_db_core::sql::player_exists(
+                &transaction,
+                request.expected.key.discord_id,
+                request.expected.key.guild_id,
+            )?;
+            let tunnel = cama_db_core::sql::tunnel_exists(
+                &transaction,
+                request.expected.key.discord_id,
+                request.expected.key.guild_id,
+            )?;
             transaction.rollback()?;
             return Ok(if !player {
                 DigBossPreparationActivationOutcome::MissingPlayer
@@ -660,7 +676,8 @@ impl DigBossRuntimeRepository {
     ) -> Result<bool, DigBossRuntimeRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !tunnel_exists(&transaction, duel.key)? {
+        if !cama_db_core::sql::tunnel_exists(&transaction, duel.key.discord_id, duel.key.guild_id)?
+        {
             transaction.rollback()?;
             return Err(DigBossRuntimeRepositoryError::InvalidState(
                 "paused duel owner has no tunnel",
@@ -816,12 +833,7 @@ impl DigBossRuntimeRepository {
         guild_id: i64,
     ) -> Result<Option<DigBossCheerSnapshot>, DigBossRuntimeRepositoryError> {
         let connection = self.connection()?;
-        let cheerer_player = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-            params![cheerer_id, guild_id],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !cheerer_player {
+        if !cama_db_core::sql::player_exists(&connection, cheerer_id, guild_id)? {
             return Ok(None);
         }
         let target = connection
@@ -867,12 +879,10 @@ impl DigBossRuntimeRepository {
     ) -> Result<DigBossCheerCommitOutcome, DigBossRuntimeRepositoryError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cheerer_exists = player_exists(
+        let cheerer_exists = cama_db_core::sql::player_exists(
             &transaction,
-            DigBossRuntimeKey {
-                discord_id: request.expected.cheerer_id,
-                guild_id: request.expected.guild_id,
-            },
+            request.expected.cheerer_id,
+            request.expected.guild_id,
         )?;
         if !cheerer_exists {
             transaction.rollback()?;
@@ -1421,14 +1431,6 @@ fn tick_one_gear(
         broken_ids.push(gear_id);
     }
     Ok(())
-}
-
-fn player_exists(connection: &Connection, key: DigBossRuntimeKey) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::player_exists(connection, key.discord_id, key.guild_id)
-}
-
-fn tunnel_exists(connection: &Connection, key: DigBossRuntimeKey) -> Result<bool, rusqlite::Error> {
-    cama_db_core::sql::tunnel_exists(connection, key.discord_id, key.guild_id)
 }
 
 #[cfg(test)]

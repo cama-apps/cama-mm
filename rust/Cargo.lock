@@ -377,7 +377,6 @@ dependencies = [
  "cama-db-gameplay",
  "cama-db-match",
  "cama-db-platform",
- "cama-domain",
  "rusqlite",
  "tempfile",
 ]

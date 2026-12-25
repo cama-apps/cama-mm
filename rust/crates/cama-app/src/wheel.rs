@@ -315,13 +315,25 @@ fn target_ev(kind: WheelKind, policy: WheelEconomyPolicy) -> f64 {
     }
 }
 
+pub(crate) fn parse_hex_rgb(color: &str) -> Option<[u8; 3]> {
+    let value = color.strip_prefix('#').unwrap_or(color);
+    if value.len() != 6 || !value.is_ascii() {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&value[0..2], 16).ok()?,
+        u8::from_str_radix(&value[2..4], 16).ok()?,
+        u8::from_str_radix(&value[4..6], 16).ok()?,
+    ])
+}
+
 fn hue_sort_key(color: &str) -> (i32, f64) {
-    let raw = color.strip_prefix('#').unwrap_or(color);
-    let component = |offset: usize| {
-        u8::from_str_radix(raw.get(offset..offset + 2).unwrap_or("00"), 16).unwrap_or(0) as f64
-            / 255.0
-    };
-    let (red, green, blue) = (component(0), component(2), component(4));
+    let [r, g, b] = parse_hex_rgb(color).unwrap_or([0, 0, 0]);
+    let (red, green, blue) = (
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+    );
     let maximum = red.max(green).max(blue);
     let minimum = red.min(green).min(blue);
     let delta = maximum - minimum;

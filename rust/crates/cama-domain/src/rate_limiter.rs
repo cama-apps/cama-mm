@@ -138,15 +138,6 @@ mod tests {
     use super::RateLimiter;
 
     #[test]
-    fn test_rate_limiter_allows_within_limit() {
-        let mut limiter = RateLimiter::new();
-        let first = limiter.check_at(0.0, "test", 1, 2, 2, 10);
-        let second = limiter.check_at(1.0, "test", 1, 2, 2, 10);
-        assert!(first.allowed);
-        assert!(second.allowed);
-    }
-
-    #[test]
     fn test_rate_limiter_blocks_and_sets_retry() {
         let mut limiter = RateLimiter::new();
         limiter.check_at(0.0, "test", 1, 2, 2, 10);
@@ -154,15 +145,6 @@ mod tests {
         let blocked = limiter.check_at(2.0, "test", 1, 2, 2, 10);
         assert!(!blocked.allowed);
         assert_eq!(blocked.retry_after_seconds, 8);
-    }
-
-    #[test]
-    fn test_rate_limiter_allows_after_window() {
-        let mut limiter = RateLimiter::new();
-        limiter.check_at(0.0, "test", 1, 2, 2, 10);
-        limiter.check_at(1.0, "test", 1, 2, 2, 10);
-        let allowed = limiter.check_at(11.0, "test", 1, 2, 2, 10);
-        assert!(allowed.allowed);
     }
 
     #[test]

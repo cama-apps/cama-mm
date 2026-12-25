@@ -48,6 +48,8 @@ const PIN_LIGHT: u8 = 9;
 const PIN_METAL: u8 = 10;
 const PAPER_LINE: u8 = 11;
 const MUTED_BLUE: u8 = 12;
+const FOOTER_RED: u8 = 13;
+const PIN_RED: u8 = 14;
 
 const PALETTE: &[u8] = &[
     13, 18, 29, // background
@@ -232,7 +234,7 @@ fn draw_frame(
     }
 
     if pin_progress_percent > 0 {
-        let pin_y = 96 - ((100 - pin_progress_percent) * 100 / 100);
+        let pin_y = pin_progress_percent - 4;
         draw_pin(&mut canvas, 360, pin_y);
     }
 
@@ -241,7 +243,7 @@ fn draw_frame(
         canvas.text_centered(
             "CASE CLOSED | EVIDENCE OPTIONAL | APPEALS DENIED",
             397,
-            13,
+            FOOTER_RED,
             1,
             false,
         );
@@ -259,7 +261,7 @@ fn draw_frame(
 
 fn draw_pin(canvas: &mut Canvas, x: i32, y: i32) {
     canvas.circle(x, y + 6, 19, PIN_DARK);
-    canvas.circle(x, y, 18, 14);
+    canvas.circle(x, y, 18, PIN_RED);
     canvas.circle(x - 5, y - 5, 7, PIN_LIGHT);
     canvas.fill_triangle((x - 5, y + 17), (x + 5, y + 17), (x, y + 51), PIN_METAL);
 }

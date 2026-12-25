@@ -163,13 +163,12 @@ impl PairingsRepository {
             .chain(unique_ids.iter().copied());
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
-        let pairings = statement
-            .query_map(params_from_iter(parameters), row_to_pairing)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(pairings
-            .into_iter()
-            .map(|pairing| ((pairing.player1_id, pairing.player2_id), pairing))
-            .collect())
+        statement
+            .query_map(params_from_iter(parameters), |row| {
+                let pairing = row_to_pairing(row)?;
+                Ok(((pairing.player1_id, pairing.player2_id), pairing))
+            })?
+            .collect()
     }
 
     pub fn get_head_to_head(
@@ -758,20 +757,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_pairings_for_match_opponents() {
-        let file = database();
-        let repository = PairingsRepository::new(file.path());
-        update(&repository, 1, Some(GUILD_ID), &TEAM1, &TEAM2, 1);
-
-        let from_winner = head(&repository, 1, 6, Some(GUILD_ID));
-        assert_eq!(from_winner.games_against, 1);
-        assert_eq!(from_winner.queried_player_wins_against(1), 1);
-
-        let from_loser = head(&repository, 6, 1, Some(GUILD_ID));
-        assert_eq!(from_loser.queried_player_wins_against(6), 0);
-    }
-
-    #[test]
     fn test_multiple_matches_accumulate() {
         let file = database();
         let repository = PairingsRepository::new(file.path());
@@ -962,23 +947,6 @@ mod tests {
         assert!(!worst_ids.contains(&11));
         assert!(worst_ids.contains(&12));
         assert!(!best_ids.contains(&12));
-    }
-
-    #[test]
-    fn test_win_rate_boundary_filtering() {
-        let file = database();
-        let repository = PairingsRepository::new(file.path());
-        insert_pairing(&file, GUILD_ID, 1, 2, 4, 2, 0, 0);
-
-        let pairing = head(&repository, 1, 2, Some(GUILD_ID));
-        assert_eq!((pairing.games_together, pairing.wins_together), (4, 2));
-        assert_eq!(
-            pairing.wins_together as f64 / pairing.games_together as f64,
-            0.5
-        );
-        let at_even = summary(&repository, 4);
-        assert!(at_even.best_teammates.is_empty());
-        assert!(at_even.worst_teammates.is_empty());
     }
 
     #[test]

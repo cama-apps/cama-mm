@@ -654,14 +654,12 @@ fn event_from_row(row: &rusqlite::Row<'_>) -> Result<ModerationEvent, rusqlite::
         reason: row.get(6)?,
         scope: scope
             .as_deref()
-            .map(SuspensionScope::parse)
-            .transpose_option()
-            .ok_or_else(|| invalid_value(7, scope.as_deref().unwrap_or("")))?,
+            .map(|raw| SuspensionScope::parse(raw).ok_or_else(|| invalid_value(7, raw)))
+            .transpose()?,
         completion: completion
             .as_deref()
-            .map(SuspensionCompletion::parse)
-            .transpose_option()
-            .ok_or_else(|| invalid_value(8, completion.as_deref().unwrap_or("")))?,
+            .map(|raw| SuspensionCompletion::parse(raw).ok_or_else(|| invalid_value(8, raw)))
+            .transpose()?,
         expires_at: row.get(9)?,
         matches_required: row.get(10)?,
         matches_remaining: row.get(11)?,
@@ -671,20 +669,6 @@ fn event_from_row(row: &rusqlite::Row<'_>) -> Result<ModerationEvent, rusqlite::
         match_id: row.get(15)?,
         created_at: row.get(16)?,
     })
-}
-
-trait TransposeOption<T> {
-    fn transpose_option(self) -> Option<Option<T>>;
-}
-
-impl<T> TransposeOption<T> for Option<Option<T>> {
-    fn transpose_option(self) -> Option<Option<T>> {
-        match self {
-            None => Some(None),
-            Some(Some(value)) => Some(Some(value)),
-            Some(None) => None,
-        }
-    }
 }
 
 fn invalid_value(index: usize, value: &str) -> rusqlite::Error {

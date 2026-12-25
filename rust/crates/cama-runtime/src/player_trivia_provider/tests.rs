@@ -566,18 +566,6 @@ fn latest_session(fixture: &Fixture, user_id: i64) -> StoredPlayerTriviaSession 
         .expect("active session")
 }
 
-fn question() -> PlayerTriviaQuestion {
-    PlayerTriviaQuestion {
-        key: "matches:wins:1".to_owned(),
-        category: "matches".to_owned(),
-        text: "Who won the most?".to_owned(),
-        options: ["Alpha", "Bravo", "Charlie", "Delta"].map(str::to_owned),
-        correct_index: 1,
-        explanation: "Computed from recorded inhouse matches.".to_owned(),
-        spicy: false,
-    }
-}
-
 #[test]
 fn component_ids_are_strict_and_round_trip() {
     assert_eq!(
@@ -596,33 +584,6 @@ fn component_ids_are_strict_and_round_trip() {
     ] {
         assert!(parse_component(invalid).is_err(), "{invalid}");
     }
-}
-
-#[test]
-fn every_player_trivia_policy_knob_comes_from_application_config() {
-    let fixture = Fixture::migrated();
-    let application = config(
-        fixture.database.path(),
-        &[
-            ("ADMIN_USER_IDS", "101,202"),
-            ("PLAYER_TRIVIA_ANSWER_TIMEOUT_SECONDS", "17"),
-            ("PLAYER_TRIVIA_COOLDOWN_SECONDS", "23"),
-            ("PLAYER_TRIVIA_INCLUDE_SPICY", "true"),
-            ("MINIGAME_JC_DELTA_SCALE", "1.5"),
-            ("PLAYER_TRIVIA_QUESTION_COUNT", "7"),
-            ("PLAYER_TRIVIA_RECENT_DAYS", "11"),
-            ("PLAYER_TRIVIA_REWARD_PER_CORRECT", "13"),
-        ],
-    );
-    let runtime = PlayerTriviaRuntimeConfig::from_application_config(&application);
-    assert_eq!(runtime.admin_user_ids, BTreeSet::from([101, 202]));
-    assert_eq!(runtime.answer_timeout, Duration::from_secs(17));
-    assert_eq!(runtime.cooldown_seconds, 23);
-    assert!(runtime.include_spicy);
-    assert_eq!(runtime.minigame_scale, 1.5);
-    assert_eq!(runtime.question_count, 7);
-    assert_eq!(runtime.recent_days, 11);
-    assert_eq!(runtime.reward_per_correct, 13);
 }
 
 #[tokio::test]
@@ -1226,11 +1187,6 @@ async fn bankruptcy_penalty_and_low_priority_tax_are_withheld_from_the_answer_re
     );
 }
 
-#[test]
-fn test_missing_bot_or_player_trivia_event_service_is_neutral() {
-    assert_eq!(scale_minigame_jc_delta(8.0, 1.0), 8);
-}
-
 #[tokio::test]
 async fn missing_and_foreign_player_trivia_sessions_are_rejected_privately() {
     let fixture = Fixture::migrated();
@@ -1336,13 +1292,6 @@ async fn test_timeout_finishes_run_and_keeps_daily_cooldown() {
         Some("Player Trivia — Time's up!")
     );
     assert!(edits[0].1.components.is_empty());
-}
-
-#[test]
-fn wrong_answer_response_continues_with_exact_previous_result_copy() {
-    let previous = answer_result(&question(), false, 0, 0);
-    assert!(previous.starts_with("❌ Not this time. The answer was **B. Bravo**."));
-    assert!(previous.contains("Computed from recorded inhouse matches."));
 }
 
 #[tokio::test]

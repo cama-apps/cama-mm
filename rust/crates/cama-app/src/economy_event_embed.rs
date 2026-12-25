@@ -2,7 +2,6 @@
 //! economy-events worker announcement path.
 
 use cama_db::economy_event_repository::EventEffects;
-use cama_domain::formatting::format_grouped;
 
 use crate::tax_commands::public_event_footer;
 
@@ -37,106 +36,20 @@ fn roman_level(level: u8) -> &'static str {
     }
 }
 
-fn relative_effect(multiplier: f64, lower: &str, higher: &str) -> Option<String> {
-    let change = (multiplier - 1.0) * 100.0;
-    if change.abs() < 0.05 {
-        return None;
-    }
-    let magnitude = (change.abs() * 10.0).round() / 10.0;
-    let formatted = if magnitude.fract() == 0.0 {
-        format!("{}%", magnitude as i64)
-    } else {
-        format!("{magnitude:.1}%")
-    };
-    Some(format!(
-        "**{formatted} {}**",
-        if change < 0.0 { lower } else { higher }
-    ))
-}
-
-fn event_effect_lines(effects: &EventEffects) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(effect) = relative_effect(effects.reward_multiplier, "lower", "higher") {
-        lines.push(format!("🎁 Generated rewards are {effect}."));
-    }
-    let mut gamba = Vec::new();
-    if let Some(effect) = relative_effect(effects.gamba_win_multiplier, "lower", "higher") {
-        gamba.push(format!("wins {effect}"));
-    }
-    if let Some(effect) = relative_effect(effects.gamba_loss_multiplier, "softer", "harsher") {
-        gamba.push(format!("losses {effect}"));
-    }
-    if !gamba.is_empty() {
-        lines.push(format!("🎰 Gamba: {}.", gamba.join(", ")));
-    }
-    if let Some(effect) = relative_effect(effects.bet_payout_multiplier, "lower", "higher") {
-        lines.push(format!("⚔️ Match-bet payouts are {effect}."));
-    }
-    let mut prediction = Vec::new();
-    if let Some(effect) = relative_effect(effects.prediction_payout_multiplier, "lower", "higher") {
-        prediction.push(format!("resolution payouts {effect}"));
-    }
-    if let Some(effect) = relative_effect(effects.prediction_depth_multiplier, "thinner", "deeper")
-    {
-        prediction.push(format!("liquidity {effect}"));
-    }
-    if effects.prediction_spread_ticks_delta != 0 {
-        prediction.push(format!(
-            "spreads **{} ticks {}**",
-            effects.prediction_spread_ticks_delta.abs(),
-            if effects.prediction_spread_ticks_delta > 0 {
-                "wider"
-            } else {
-                "tighter"
-            }
-        ));
-    }
-    if !prediction.is_empty() {
-        lines.push(format!("📈 Prediction markets: {}.", prediction.join(", ")));
-    }
-    if effects.reserve_voting_disabled {
-        lines.push("🏛️ Jopacoin Reserve allocation voting is suspended.".to_owned());
-    }
-    if lines.is_empty() {
-        lines.push("⚖️ Payouts and market conditions remain at their normal strength.".to_owned());
-    }
-    lines
-}
-
-fn immediate_effect_text(effects: &EventEffects) -> String {
-    let mut actions = Vec::new();
-    if effects.reserve_burn_jc != 0 {
-        actions.push(format!(
-            "**{} JC** burned from the Jopa Reserve",
-            format_grouped(effects.reserve_burn_jc)
-        ));
-    }
-    if effects.wallet_collection_jc != 0 {
-        actions.push(format!(
-            "**{} JC** collected from positive wallets for the Jopa Reserve",
-            format_grouped(effects.wallet_collection_jc)
-        ));
-    }
-    if effects.wallet_burn_jc != 0 {
-        actions.push(format!(
-            "**{} JC** burned from positive wallets",
-            format_grouped(effects.wallet_burn_jc)
-        ));
-    }
-    if effects.reserve_release_jc != 0 {
-        actions.push(format!(
-            "**{} JC** redistributed from the Jopa Reserve",
-            format_grouped(effects.reserve_release_jc)
-        ));
-    }
-    if actions.is_empty() {
-        concat!(
-            "No JC moved when this spell activated. Its pressure arrives through ",
-            "adjusted payouts and liquidity as activity settles."
-        )
-        .to_owned()
-    } else {
-        format!("The spell took immediate hold: {}.", actions.join("; "))
+fn effect_inputs(effects: &EventEffects) -> crate::tax_commands::PublicEconomyEffectInputs {
+    crate::tax_commands::PublicEconomyEffectInputs {
+        reward_multiplier: effects.reward_multiplier,
+        gamba_win_multiplier: effects.gamba_win_multiplier,
+        gamba_loss_multiplier: effects.gamba_loss_multiplier,
+        bet_payout_multiplier: effects.bet_payout_multiplier,
+        prediction_payout_multiplier: effects.prediction_payout_multiplier,
+        prediction_depth_multiplier: Some(effects.prediction_depth_multiplier),
+        prediction_spread_ticks_delta: effects.prediction_spread_ticks_delta,
+        reserve_voting_disabled: effects.reserve_voting_disabled,
+        reserve_burn_jc: effects.reserve_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
+        wallet_burn_jc: effects.wallet_burn_jc,
+        reserve_release_jc: effects.reserve_release_jc,
     }
 }
 
@@ -166,6 +79,7 @@ pub fn build_public_economy_event_embed(
         || "Active until the next 10 AM Pacific rollover.".to_owned(),
         |ends_at| format!("Active until <t:{ends_at}:R>."),
     );
+    let inputs = effect_inputs(&event.effects);
     PublicEconomyEventEmbed {
         title: format!("{icon} {name} — Level {}", roman_level(event.severity)),
         description: format!("*{flavor}*\n\n**{edict}** {expiry}"),
@@ -173,73 +87,14 @@ pub fn build_public_economy_event_embed(
         fields: vec![
             (
                 "The Spell Takes Effect".to_owned(),
-                event_effect_lines(&event.effects).join("\n"),
+                crate::tax_commands::format_public_event_effect_lines(inputs).join("\n"),
             ),
             (
                 "Immediate Impact".to_owned(),
-                immediate_effect_text(&event.effects),
+                crate::tax_commands::format_immediate_effect_text(inputs),
             ),
         ],
         thumbnail_url: icon_url.map(str::to_owned),
         footer: public_event_footer(target_annual_rate),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ravage_event() -> EconomyEvent {
-        EconomyEvent {
-            name: Some("Ravage".to_owned()),
-            severity: 3,
-            direction: "deflationary".to_owned(),
-            announcement: Some("A tidal shock tears through the Jopacoin economy.".to_owned()),
-            ends_at: Some(1_752_943_600),
-            effects: EventEffects {
-                reward_multiplier: 0.76,
-                reserve_burn_jc: 300,
-                ..EventEffects::default()
-            },
-        }
-    }
-
-    #[test]
-    fn collections_and_historical_burns_show_the_actual_destination() {
-        let effects = EventEffects {
-            wallet_collection_jc: 14,
-            ..Default::default()
-        };
-        assert!(
-            immediate_effect_text(&effects)
-                .contains("14 JC** collected from positive wallets for the Jopa Reserve")
-        );
-        let historical = EventEffects {
-            wallet_burn_jc: 14,
-            ..Default::default()
-        };
-        assert!(
-            immediate_effect_text(&historical).contains("14 JC** burned from positive wallets")
-        );
-    }
-
-    #[test]
-    fn test_economy_event_announcement_uses_shared_public_embed() {
-        let embed = build_public_economy_event_embed(
-            &ravage_event(),
-            0.125,
-            Some("https://cdn.example/ravage.png"),
-        );
-        assert_eq!(embed.title, "🌑 Ravage — Level III");
-        assert!(embed.fields[0].1.contains("24% lower"));
-        assert!(embed.fields[1].1.contains("300 JC"));
-        assert_eq!(
-            embed.thumbnail_url.as_deref(),
-            Some("https://cdn.example/ravage.png")
-        );
-        assert_eq!(
-            embed.footer,
-            "The treasury watches. Bands follow the rolling 7-day change around a 12.50% annual target."
-        );
     }
 }

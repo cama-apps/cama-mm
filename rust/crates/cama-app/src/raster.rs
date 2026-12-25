@@ -17,6 +17,62 @@ impl Rgba {
     pub(crate) const fn with_alpha(self, alpha: u8) -> Self {
         Self([self.0[0], self.0[1], self.0[2], alpha])
     }
+
+    pub(crate) fn scaled_alpha(self, coverage: f32) -> Self {
+        let alpha = (f32::from(self.0[3]) * coverage.clamp(0.0, 1.0)).round() as u8;
+        self.with_alpha(alpha)
+    }
+}
+
+/// Premultiplied-alpha bilinear resampling avoids dark fringes on transparent cutouts.
+pub(crate) fn resample_rgba(
+    src_width: usize,
+    src_height: usize,
+    src_pixels: &[u8],
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    if src_width == 0 || src_height == 0 || width == 0 || height == 0 {
+        return vec![0_u8; width * height * 4];
+    }
+    let mut pixels = vec![0_u8; width * height * 4];
+    for dy in 0..height {
+        let y = ((dy as f32 + 0.5) * src_height as f32 / height as f32 - 0.5)
+            .clamp(0.0, (src_height - 1) as f32);
+        let y0 = y.floor() as usize;
+        let y1 = (y0 + 1).min(src_height - 1);
+        let fy = y - y0 as f32;
+        for dx in 0..width {
+            let x = ((dx as f32 + 0.5) * src_width as f32 / width as f32 - 0.5)
+                .clamp(0.0, (src_width - 1) as f32);
+            let x0 = x.floor() as usize;
+            let x1 = (x0 + 1).min(src_width - 1);
+            let fx = x - x0 as f32;
+            let mut alpha = 0.0;
+            let mut rgb = [0.0; 3];
+            for (sx, sy, weight) in [
+                (x0, y0, (1.0 - fx) * (1.0 - fy)),
+                (x1, y0, fx * (1.0 - fy)),
+                (x0, y1, (1.0 - fx) * fy),
+                (x1, y1, fx * fy),
+            ] {
+                let pixel = &src_pixels[(sy * src_width + sx) * 4..][..4];
+                let a = f32::from(pixel[3]) * weight;
+                alpha += a;
+                for channel in 0..3 {
+                    rgb[channel] += f32::from(pixel[channel]) * a;
+                }
+            }
+            if alpha > 0.0 {
+                let output = &mut pixels[(dy * width + dx) * 4..][..4];
+                for channel in 0..3 {
+                    output[channel] = (rgb[channel] / alpha).round() as u8;
+                }
+                output[3] = alpha.round() as u8;
+            }
+        }
+    }
+    pixels
 }
 
 /// A DejaVu face at a pixel size. Without the font files, text is drawn in

@@ -16,10 +16,8 @@ use cama_db::dig_boss_runtime::{
 };
 use cama_db::dig_carry_wager::{CarryTunnelKey, DigCarryWagerRepository};
 use cama_domain::dig_economy::{DIG_POSITIVE_JC_MULTIPLIER, scale_positive_dig_jc};
-use serde_json::Value;
 use thiserror::Error;
 
-use crate::dig_bosses::BOSS_BOUNDARIES;
 use crate::dig_carry_wager::{PINNACLE_BOUNDARY, active_pinnacle_carry};
 use crate::dig_runtime::DigRuntimeConfig;
 use crate::economy_event_sqlite::{SqliteEconomyEventError, SqliteEconomyEventService};
@@ -248,11 +246,7 @@ fn preview_from_snapshot(
 }
 
 fn active_boss_progress_json() -> Result<String, DigAbandonRuntimeError> {
-    let progress = BOSS_BOUNDARIES
-        .into_iter()
-        .map(|boundary| (boundary.to_string(), Value::String("active".to_owned())))
-        .collect::<serde_json::Map<_, _>>();
-    serde_json::to_string(&progress)
+    crate::dig_prestige_runtime::active_boss_progress_json()
         .map_err(|error| DigAbandonRuntimeError::InvalidState(error.to_string()))
 }
 

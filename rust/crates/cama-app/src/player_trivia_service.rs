@@ -479,12 +479,10 @@ const fn lane_name(lane: i64) -> Option<&'static str> {
 }
 
 fn safe_market_descriptor(value: &str) -> String {
-    value
+    let cleaned = value
         .replace('@', "＠")
-        .replace(['\\', '*', '_', '`', '~', '|', '>', '[', ']'], "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .replace(['\\', '*', '_', '`', '~', '|', '>', '[', ']'], "");
+    cama_domain::formatting::collapse_whitespace(&cleaned)
         .chars()
         .take(190)
         .collect()

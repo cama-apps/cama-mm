@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::blocking::blocking_named;
 use crate::replies::{followup, followup_ephemeral, respond_ephemeral};
@@ -961,7 +961,7 @@ impl ShopInteractionHandler {
                 .embed(
                     InteractionEmbed::titled("Your Active Package Deals")
                         .description(description)
-                        .color(0x2E_CC_71),
+                        .color(crate::embed_colors::DISCORD_GREEN),
                 ),
         )
         .await
@@ -1980,7 +1980,7 @@ impl ShopInteractionHandler {
             SimpleProduct::MysteryGift => (
                 "🎁 Arcana/Immortal Gift Redeemed!",
                 format!("{user_name} has redeemed a **random Arcana or Immortal** of pf's choice!"),
-                0x9B_59_B6,
+                crate::embed_colors::DISCORD_PURPLE,
                 format!("Cost: {cost} jopacoin"),
                 None,
                 None,
@@ -2499,7 +2499,7 @@ impl ShopInteractionHandler {
                                 deal.games_remaining,
                                 purchase.cost
                             ))
-                            .color(0x2E_CC_71)
+                            .color(crate::embed_colors::DISCORD_GREEN)
                             .footer(footer),
                     )
             }
@@ -2556,7 +2556,7 @@ impl ShopInteractionHandler {
                                 "{} has recalibrated their rating!\n\nTheir rating deviation has been reset — expect bigger rating swings for the next ~20 games.",
                                 context.user_display_name
                             ))
-                            .color(0xE7_4C_3C)
+                            .color(crate::embed_colors::DISCORD_RED)
                             .thumbnail("https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/bounty_hunter.png")
                             .field("Rating", format!("{:.0} (unchanged)", success.rating), true)
                             .field("RD", format!("{:.0} → {:.0}", success.old_rd, success.new_rd), true)
@@ -2783,7 +2783,7 @@ fn required_string(options: &[InteractionOption], name: &str) -> Result<String, 
 }
 
 /// Shop names prefer the freshly rendered guild name over the payload display
-/// name, falling back to the numeric ID (intentional shop-specific behavior).
+/// name, falling back to `Unknown player`.
 fn user_option(context: &CommandContext, name: &str) -> Result<Option<UserOption>, String> {
     let Some(user) = crate::option_ext::user_option(&context.options, name)? else {
         return Ok(None);
@@ -2808,12 +2808,7 @@ fn is_admin(context: &CommandContext, config: &ShopRuntimeConfig) -> bool {
         context.member_permissions,
     )
 }
-fn shop_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0xCA5A_5A0F)
-}
+use crate::entropy_seed as shop_seed;
 
 fn check_rate_limit(
     rates: &Mutex<BTreeMap<(i64, i64), VecDeque<Instant>>>,

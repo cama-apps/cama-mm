@@ -1469,8 +1469,10 @@ impl SerenityHandler {
         )));
         if let Err(error) = handler.handle(request, Arc::clone(&responder)).await {
             warn!(%error, "autocomplete handler failed");
-            if !responder.response_is_done() {
-                let _ = responder.autocomplete(Vec::new()).await;
+            if !responder.response_is_done()
+                && let Err(fallback_error) = responder.autocomplete(Vec::new()).await
+            {
+                warn!(error = %fallback_error, "failed to send empty autocomplete fallback");
             }
         }
     }
@@ -1499,11 +1501,14 @@ impl SerenityHandler {
         )));
         let Some(handler) = self.registry.component_handler(&custom_id) else {
             warn!(%custom_id, "unregistered component received");
-            let _ = responder
+            if let Err(error) = responder
                 .respond(
                     InteractionResponse::message("This control is no longer active.").ephemeral(),
                 )
-                .await;
+                .await
+            {
+                warn!(%error, %custom_id, "failed to send unregistered component reply");
+            }
             return;
         };
         run_component_handler(handler, request, responder).await;
@@ -1543,9 +1548,12 @@ impl SerenityHandler {
         )));
         let Some(handler) = self.registry.component_handler(&custom_id) else {
             warn!(%custom_id, "unregistered modal received");
-            let _ = responder
+            if let Err(error) = responder
                 .respond(InteractionResponse::message("This form is no longer active.").ephemeral())
-                .await;
+                .await
+            {
+                warn!(%error, %custom_id, "failed to send unregistered modal reply");
+            }
             return;
         };
         run_component_handler(handler, request, responder).await;

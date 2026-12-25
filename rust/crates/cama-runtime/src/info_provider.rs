@@ -876,20 +876,10 @@ fn interaction_embed(embed: EmbedModel, tab: LeaderboardTab) -> InteractionEmbed
         LeaderboardTab::Trivia => TRIVIA_ORANGE,
         LeaderboardTab::Apm => DISCORD_BLUE,
     };
-    let mut converted = embed
-        .title
-        .map_or_else(InteractionEmbed::default, InteractionEmbed::titled)
-        .color(color);
-    if let Some(description) = embed.description {
-        converted = converted.description(description);
+    InteractionEmbed {
+        color: Some(color),
+        ..InteractionEmbed::from(embed)
     }
-    for field in embed.fields {
-        converted = converted.field(field.name, field.value, field.inline);
-    }
-    if let Some(footer) = embed.footer {
-        converted = converted.footer(footer);
-    }
-    converted
 }
 
 fn leaderboard_action_rows(

@@ -45,7 +45,7 @@ const Y_LABEL_MAGNITUDES: [i32; 16] = [
 const GAMBA_LEGEND_TYPE_MARKER_RADIUS: i32 = 5;
 
 impl Raster {
-    fn polygon(&mut self, points: &[(i32, i32)], color: Rgba) {
+    fn chart_polygon(&mut self, points: &[(i32, i32)], color: Rgba) {
         if points.len() < 3 {
             return;
         }
@@ -115,7 +115,7 @@ impl Raster {
     /// the stat strip.  Keeping this primitive in the native rasterizer makes
     /// those surfaces deterministic without introducing a font or graphics
     /// dependency into the runtime.
-    fn rounded_rect(
+    fn chart_rounded_rect(
         &mut self,
         bounds: (i32, i32, i32, i32),
         radius: i32,
@@ -312,7 +312,7 @@ pub fn draw_matches_table(
     render(raster)
 }
 
-fn truncate(value: &str, limit: usize, prefix: usize) -> String {
+pub(crate) fn truncate(value: &str, limit: usize, prefix: usize) -> String {
     if value.chars().count() <= limit {
         value.to_owned()
     } else {
@@ -367,7 +367,7 @@ pub fn draw_role_graph(values: &BTreeMap<String, f64>, title: &str) -> Cursor<Ve
     let data = radial_points(roles.len(), center, 140.0, |index| {
         values.get(&roles[index]).copied().unwrap_or(0.0) / scale_max
     });
-    raster.polygon(&data, DISCORD_ACCENT.with_alpha(100));
+    raster.chart_polygon(&data, DISCORD_ACCENT.with_alpha(100));
     raster.polygon_outline(&data, DISCORD_ACCENT);
     for point in data {
         raster.circle(point, 4, DISCORD_ACCENT);
@@ -546,7 +546,7 @@ pub fn draw_position_winrate_radar(
             (wins + won, losses + lost)
         });
     let overall = shrunk_win_rate(total_wins, total_losses).unwrap_or(50.0);
-    raster.polygon(&data, performance_colour(overall).with_alpha(90));
+    raster.chart_polygon(&data, performance_colour(overall).with_alpha(90));
     // Outlined in the accent rather than the performance colour: at an even
     // record that colour is exactly the grey of the break-even ring the
     // polygon is drawn on top of, leaving nothing to separate data from chrome.
@@ -1170,7 +1170,7 @@ fn draw_advantage_area(raster: &mut Raster, values: &[f64], projection: Advantag
             } else {
                 DISCORD_RED.with_alpha(38)
             };
-            raster.polygon(
+            raster.chart_polygon(
                 &[pair[0], pair[1], (pair[1].0, zero), (pair[0].0, zero)],
                 color,
             );
@@ -1189,11 +1189,11 @@ fn draw_advantage_area(raster: &mut Raster, values: &[f64], projection: Advantag
         } else {
             DISCORD_RED.with_alpha(38)
         };
-        raster.polygon(
+        raster.chart_polygon(
             &[pair[0], crossing, (crossing.0, zero), (pair[0].0, zero)],
             first_color,
         );
-        raster.polygon(&[crossing, pair[1], (pair[1].0, zero)], second_color);
+        raster.chart_polygon(&[crossing, pair[1], (pair[1].0, zero)], second_color);
     }
 }
 
@@ -1394,7 +1394,7 @@ fn draw_gamba_marker_with_radius(
         }
         "double_or_nothing" => {
             let points = gamba_star_points(point, radius);
-            raster.polygon(&points, color);
+            raster.chart_polygon(&points, color);
             raster.polygon_outline(&points, DISCORD_DARKER);
         }
         _ if info.normalized_leverage() > 1 => {
@@ -1404,7 +1404,7 @@ fn draw_gamba_marker_with_radius(
                 (point.0, point.1 + radius),
                 (point.0 - radius, point.1),
             ];
-            raster.polygon(&points, color);
+            raster.chart_polygon(&points, color);
             raster.polygon_outline(&points, DISCORD_DARKER);
         }
         _ => raster.circle(point, radius, color),
@@ -1557,7 +1557,7 @@ fn draw_gamba_callout(
         point.1.max(selected.1).min(selected.3),
     );
     raster.line(point, anchor, color, 1);
-    raster.rounded_rect(selected, 5, DISCORD_DARKER, Some(DISCORD_GRID));
+    raster.chart_rounded_rect(selected, 5, DISCORD_DARKER, Some(DISCORD_GRID));
     raster.text(selected.0 + 6, selected.1 + 3, text, color, 1);
     occupied.push(selected);
 }
@@ -1576,7 +1576,7 @@ fn draw_gamba_stat_strip(raster: &mut Raster, event_count: usize, stats: GambaSt
     const RIGHT: i32 = 640;
     const TOP: i32 = 346;
     const BOTTOM: i32 = 389;
-    raster.rounded_rect(
+    raster.chart_rounded_rect(
         (LEFT, TOP, RIGHT, BOTTOM),
         7,
         DISCORD_DARKER,
@@ -1784,6 +1784,107 @@ pub fn select_y_axis_ticks(
     selected
 }
 
+fn draw_signed_series_axes_and_fill(
+    raster: &mut Raster,
+    projection: ChartProjection,
+    values: &[f64],
+    series: &[(i32, i64)],
+    fill_alpha: u8,
+) -> Vec<(i32, i32)> {
+    const CHART_X: i32 = 60;
+    const CHART_Y: i32 = 88;
+    const CHART_WIDTH: i32 = 614;
+    const CHART_HEIGHT: i32 = 222;
+    let zero_y = projection.to_pixel(1, 0.0).1;
+    raster.line(
+        (CHART_X, zero_y),
+        (CHART_X + CHART_WIDTH, zero_y),
+        DISCORD_GREY,
+        1,
+    );
+    raster.text(CHART_X - 25, zero_y - 6, "0", DISCORD_GREY, 1);
+    for (value, y_pos) in select_y_axis_ticks(
+        projection,
+        values.iter().copied().fold(f64::INFINITY, f64::min),
+        values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    ) {
+        raster.line(
+            (CHART_X, y_pos),
+            (CHART_X + CHART_WIDTH, y_pos),
+            DISCORD_GRID,
+            1,
+        );
+        let label = format_compact_axis_value(value);
+        let text_width = Raster::text_width(&label, 1);
+        raster.text(CHART_X - text_width - 8, y_pos - 6, &label, DISCORD_GREY, 1);
+    }
+    let event_numbers = series
+        .iter()
+        .map(|(event_number, _)| *event_number)
+        .collect::<Vec<_>>();
+    let baseline_y = CHART_Y + CHART_HEIGHT;
+    raster.line(
+        (CHART_X, baseline_y),
+        (CHART_X + CHART_WIDTH, baseline_y),
+        DISCORD_GRID,
+        1,
+    );
+    for value in select_x_axis_ticks(&event_numbers, 5) {
+        let (x_pos, _) = projection.to_pixel(value, 0.0);
+        raster.line(
+            (x_pos, baseline_y),
+            (x_pos, baseline_y + 3),
+            DISCORD_GREY,
+            1,
+        );
+        let label = value.to_string();
+        let text_width = Raster::text_width(&label, 1);
+        raster.text(
+            x_pos - text_width / 2,
+            baseline_y + 6,
+            &label,
+            DISCORD_GREY,
+            1,
+        );
+    }
+    let pixels = series
+        .iter()
+        .map(|(event_number, cumulative)| projection.to_pixel(*event_number, *cumulative as f64))
+        .collect::<Vec<_>>();
+    if pixels.len() > 1 {
+        let mut positive = vec![(CHART_X, zero_y)];
+        let mut negative = vec![(CHART_X, zero_y)];
+        for (index, &(_, cumulative)) in series.iter().enumerate() {
+            let pixel = pixels[index];
+            if index > 0 {
+                let prev = series[index - 1].1;
+                let prev_pixel = pixels[index - 1];
+                if (prev > 0 && cumulative < 0) || (prev < 0 && cumulative > 0) {
+                    let prev_abs = (prev as f64).abs();
+                    let curr_abs = (cumulative as f64).abs();
+                    let denom = prev_abs + curr_abs;
+                    if denom > 0.0 {
+                        let fraction = prev_abs / denom;
+                        let x_cross = prev_pixel.0.saturating_add(
+                            ((pixel.0.saturating_sub(prev_pixel.0)) as f64 * fraction).round()
+                                as i32,
+                        );
+                        positive.push((x_cross, zero_y));
+                        negative.push((x_cross, zero_y));
+                    }
+                }
+            }
+            positive.push((pixel.0, if cumulative >= 0 { pixel.1 } else { zero_y }));
+            negative.push((pixel.0, if cumulative <= 0 { pixel.1 } else { zero_y }));
+        }
+        positive.push((CHART_X.saturating_add(CHART_WIDTH), zero_y));
+        negative.push((CHART_X.saturating_add(CHART_WIDTH), zero_y));
+        raster.chart_polygon(&positive, DISCORD_GREEN.with_alpha(fill_alpha));
+        raster.chart_polygon(&negative, DISCORD_RED.with_alpha(fill_alpha));
+    }
+    pixels
+}
+
 /// Render the fixed-size adaptive gamba journey chart.
 #[must_use]
 pub fn draw_gamba_chart(
@@ -1831,7 +1932,6 @@ pub fn draw_gamba_chart(
         series.len(),
         (CHART_X, CHART_Y, CHART_WIDTH, CHART_HEIGHT),
     );
-    let zero_y = projection.to_pixel(1, 0.0).1;
     draw_gamba_legend(
         &mut raster,
         CHART_X,
@@ -1841,108 +1941,12 @@ pub fn draw_gamba_chart(
             .map(|point| point.info.clone())
             .collect::<Vec<_>>(),
     );
-    raster.line(
-        (CHART_X, zero_y),
-        (CHART_X + CHART_WIDTH, zero_y),
-        DISCORD_GREY,
-        1,
-    );
-    raster.text(CHART_X - 25, zero_y - 6, "0", DISCORD_GREY, 1);
-    for (value, y_pos) in select_y_axis_ticks(
-        projection,
-        values.iter().copied().fold(f64::INFINITY, f64::min),
-        values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-    ) {
-        raster.line(
-            (CHART_X, y_pos),
-            (CHART_X + CHART_WIDTH, y_pos),
-            DISCORD_GRID,
-            1,
-        );
-        let label = format_compact_axis_value(value);
-        let text_width = Raster::text_width(&label, 1);
-        raster.text(CHART_X - text_width - 8, y_pos - 6, &label, DISCORD_GREY, 1);
-    }
-    let event_numbers = series
+    let points = series
         .iter()
-        .map(|point| point.event_number)
+        .map(|point| (point.event_number, point.cumulative))
         .collect::<Vec<_>>();
-    let baseline_y = CHART_Y + CHART_HEIGHT;
-    raster.line(
-        (CHART_X, baseline_y),
-        (CHART_X + CHART_WIDTH, baseline_y),
-        DISCORD_GRID,
-        1,
-    );
-    for value in select_x_axis_ticks(&event_numbers, 5) {
-        let (x_pos, _) = projection.to_pixel(value, 0.0);
-        raster.line(
-            (x_pos, baseline_y),
-            (x_pos, baseline_y + 3),
-            DISCORD_GREY,
-            1,
-        );
-        let label = value.to_string();
-        let text_width = Raster::text_width(&label, 1);
-        raster.text(
-            x_pos - text_width / 2,
-            baseline_y + 6,
-            &label,
-            DISCORD_GREY,
-            1,
-        );
-    }
-    let pixels = series
-        .iter()
-        .map(|point| projection.to_pixel(point.event_number, point.cumulative as f64))
-        .collect::<Vec<_>>();
+    let pixels = draw_signed_series_axes_and_fill(&mut raster, projection, &values, &points, 38);
     if pixels.len() > 1 {
-        let mut positive = vec![(CHART_X, zero_y)];
-        let mut negative = vec![(CHART_X, zero_y)];
-        for index in 0..series.len() {
-            let point = &series[index];
-            let pixel = pixels[index];
-            if index > 0 {
-                let prev = &series[index - 1];
-                let prev_pixel = pixels[index - 1];
-                if (prev.cumulative > 0 && point.cumulative < 0)
-                    || (prev.cumulative < 0 && point.cumulative > 0)
-                {
-                    let prev_abs = (prev.cumulative as f64).abs();
-                    let curr_abs = (point.cumulative as f64).abs();
-                    let denom = prev_abs + curr_abs;
-                    if denom > 0.0 {
-                        let fraction = prev_abs / denom;
-                        let x_cross = prev_pixel.0.saturating_add(
-                            ((pixel.0.saturating_sub(prev_pixel.0)) as f64 * fraction).round()
-                                as i32,
-                        );
-                        positive.push((x_cross, zero_y));
-                        negative.push((x_cross, zero_y));
-                    }
-                }
-            }
-            positive.push((
-                pixel.0,
-                if point.cumulative >= 0 {
-                    pixel.1
-                } else {
-                    zero_y
-                },
-            ));
-            negative.push((
-                pixel.0,
-                if point.cumulative <= 0 {
-                    pixel.1
-                } else {
-                    zero_y
-                },
-            ));
-        }
-        positive.push((CHART_X + CHART_WIDTH, zero_y));
-        negative.push((CHART_X + CHART_WIDTH, zero_y));
-        raster.polygon(&positive, DISCORD_GREEN.with_alpha(38));
-        raster.polygon(&negative, DISCORD_RED.with_alpha(38));
         for pair in pixels.windows(2) {
             raster.line(pair[0], pair[1], DISCORD_DARKER, 4);
         }
@@ -2114,110 +2118,12 @@ pub fn draw_balance_chart(
         series.len(),
         (CHART_X, CHART_Y, CHART_WIDTH, CHART_HEIGHT),
     );
-    let zero_y = projection.to_pixel(1, 0.0).1;
-    raster.line(
-        (CHART_X, zero_y),
-        (CHART_X + CHART_WIDTH, zero_y),
-        DISCORD_GREY,
-        1,
-    );
-    raster.text(CHART_X - 25, zero_y - 6, "0", DISCORD_GREY, 1);
-    for (value, y_pos) in select_y_axis_ticks(
-        projection,
-        values.iter().copied().fold(f64::INFINITY, f64::min),
-        values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-    ) {
-        raster.line(
-            (CHART_X, y_pos),
-            (CHART_X + CHART_WIDTH, y_pos),
-            DISCORD_GRID,
-            1,
-        );
-        let label = format_compact_axis_value(value);
-        let text_width = Raster::text_width(&label, 1);
-        raster.text(CHART_X - text_width - 8, y_pos - 6, &label, DISCORD_GREY, 1);
-    }
-    let event_numbers = series
+    let series_points = series
         .iter()
-        .map(|point| point.event_number)
+        .map(|point| (point.event_number, point.cumulative))
         .collect::<Vec<_>>();
-    let baseline_y = CHART_Y + CHART_HEIGHT;
-    raster.line(
-        (CHART_X, baseline_y),
-        (CHART_X + CHART_WIDTH, baseline_y),
-        DISCORD_GRID,
-        1,
-    );
-    for value in select_x_axis_ticks(&event_numbers, 5) {
-        let (x_pos, _) = projection.to_pixel(value, 0.0);
-        raster.line(
-            (x_pos, baseline_y),
-            (x_pos, baseline_y + 3),
-            DISCORD_GREY,
-            1,
-        );
-        let label = value.to_string();
-        let text_width = Raster::text_width(&label, 1);
-        raster.text(
-            x_pos - text_width / 2,
-            baseline_y + 6,
-            &label,
-            DISCORD_GREY,
-            1,
-        );
-    }
-    let points = series
-        .iter()
-        .map(|point| projection.to_pixel(point.event_number, point.cumulative as f64))
-        .collect::<Vec<_>>();
-    if points.len() > 1 {
-        let mut positive = vec![(CHART_X, zero_y)];
-        let mut negative = vec![(CHART_X, zero_y)];
-        for index in 0..series.len() {
-            let point = &series[index];
-            let pixel = points[index];
-            if index > 0 {
-                let prev = &series[index - 1];
-                let prev_pixel = points[index - 1];
-                if (prev.cumulative > 0 && point.cumulative < 0)
-                    || (prev.cumulative < 0 && point.cumulative > 0)
-                {
-                    let prev_abs = (prev.cumulative as f64).abs();
-                    let curr_abs = (point.cumulative as f64).abs();
-                    let denom = prev_abs + curr_abs;
-                    if denom > 0.0 {
-                        let fraction = prev_abs / denom;
-                        let x_cross = prev_pixel.0.saturating_add(
-                            ((pixel.0.saturating_sub(prev_pixel.0)) as f64 * fraction).round()
-                                as i32,
-                        );
-                        positive.push((x_cross, zero_y));
-                        negative.push((x_cross, zero_y));
-                    }
-                }
-            }
-            positive.push((
-                pixel.0,
-                if point.cumulative >= 0 {
-                    pixel.1
-                } else {
-                    zero_y
-                },
-            ));
-            negative.push((
-                pixel.0,
-                if point.cumulative <= 0 {
-                    pixel.1
-                } else {
-                    zero_y
-                },
-            ));
-        }
-        positive.push((CHART_X.saturating_add(CHART_WIDTH), zero_y));
-        negative.push((CHART_X.saturating_add(CHART_WIDTH), zero_y));
-        raster.polygon(&positive, Rgba::rgb(0x57, 0xf2, 0x87).with_alpha(60));
-        raster.polygon(&negative, Rgba::rgb(0xed, 0x42, 0x45).with_alpha(60));
-    }
+    let points =
+        draw_signed_series_axes_and_fill(&mut raster, projection, &values, &series_points, 60);
     for index in 0..points.len().saturating_sub(1) {
         let color = if series[index + 1].cumulative >= series[index].cumulative {
             DISCORD_GREEN

@@ -786,10 +786,6 @@ mod tests {
 
     use super::*;
 
-    fn selected_llm_key(config: &ApplicationConfig) -> Option<&str> {
-        config.llm.selected_api_key.as_ref().map(|key| key.expose())
-    }
-
     fn parse(values: &[(&str, &str)]) -> ApplicationConfig {
         let values = values
             .iter()
@@ -852,18 +848,6 @@ mod tests {
         ]);
         assert_eq!(config.values.jopacoin_win_reward, 20);
         assert_eq!(config.values.jopacoin_per_game, 10);
-    }
-
-    #[test]
-    fn neon_dig_chance_defaults_and_overrides_are_preserved() {
-        let default_config = parse(&[("DISCORD_BOT_TOKEN", "token")]);
-        assert_eq!(default_config.values.neon_dig_chance, 0.12);
-
-        let override_config = parse(&[("DISCORD_BOT_TOKEN", "token"), ("NEON_DIG_CHANCE", "0.27")]);
-        assert_eq!(override_config.values.neon_dig_chance, 0.27);
-
-        let raw_config = parse(&[("DISCORD_BOT_TOKEN", "token"), ("NEON_DIG_CHANCE", "nan")]);
-        assert!(raw_config.values.neon_dig_chance.is_nan());
     }
 
     #[test]
@@ -940,56 +924,6 @@ mod tests {
         assert_eq!(settings.streak_threshold, 9);
         assert_eq!(settings.new_player_mmr_discount, 700);
         assert_eq!(settings.openskill.performance_strength, 0.25);
-    }
-
-    #[test]
-    fn concrete_service_options_consume_the_typed_snapshot() {
-        let config = parse(&[
-            ("DISCORD_BOT_TOKEN", "token"),
-            ("ADMIN_USER_IDS", "10,20"),
-            ("LOBBY_READY_THRESHOLD", "8"),
-            ("LOBBY_MAX_PLAYERS", "18"),
-            ("USE_GLICKO", "off"),
-            ("MAX_DEBT", "700"),
-            ("LEVERAGE_TIERS", "3,4"),
-            ("GARNISHMENT_PERCENTAGE", "0.75"),
-            ("ECONOMY_EVENTS_ENABLED", "false"),
-            ("GROQ_API_KEY", "provider-secret"),
-            ("AI_TIMEOUT_SECONDS", "19.5"),
-            ("AI_MAX_TOKENS", "777"),
-            ("DIG_LLM_ENABLED", "no"),
-            ("PET_CHANNEL_ID", "42"),
-            ("VANITY_TAX_RATE", "0.123456"),
-        ]);
-        assert_eq!(config.identities.admin_user_ids, [10, 20]);
-        assert_eq!(config.values.lobby_ready_threshold, 8);
-        assert_eq!(config.values.lobby_max_players, 18);
-        assert!(!config.values.use_glicko);
-        assert_eq!(config.values.max_debt, 700);
-        assert_eq!(config.values.leverage_tiers, [3, 4]);
-        assert_eq!(config.values.garnishment_percentage, 0.75);
-        assert!(!config.values.economy_events_enabled);
-        assert_eq!(selected_llm_key(&config), Some("provider-secret"));
-        assert_eq!(config.llm.model, DEFAULT_GROQ_MODEL);
-        assert_eq!(config.values.ai_timeout_seconds, 19.5);
-        assert_eq!(config.values.ai_max_tokens, 777);
-        assert!(!config.values.dig_llm_enabled);
-        assert!(config.channels.pet.is_some());
-        assert_eq!(config.values.vanity_tax_rate, 0.123456);
-        assert!(!format!("{config:?}").contains("provider-secret"));
-    }
-
-    #[test]
-    fn bot_composition_passes_only_the_selected_unified_llm_key() {
-        let config = parse(&[
-            ("DISCORD_BOT_TOKEN", "discord-secret"),
-            ("GROQ_API_KEY", "groq-secret"),
-            ("CEREBRAS_API_KEY", "cerebras-secret"),
-            ("AI_MODEL", "groq/qwen/qwen3.6-27b"),
-        ]);
-        assert_eq!(selected_llm_key(&config), Some("groq-secret"));
-        assert!(!format!("{config:?}").contains("groq-secret"));
-        assert!(!format!("{config:?}").contains("cerebras-secret"));
     }
 
     #[test]

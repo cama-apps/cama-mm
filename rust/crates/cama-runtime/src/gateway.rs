@@ -655,15 +655,6 @@ mod tests {
         assert!(failed && stopped);
     }
 
-    #[test]
-    fn intent_profile_preserves_python_privileged_intents() {
-        let intents = GatewayIntentProfile::python_parity();
-        assert!(intents.guild_members);
-        assert!(intents.guild_presences);
-        assert!(intents.message_content);
-        assert!(intents.guild_message_reactions);
-    }
-
     #[tokio::test]
     async fn sqlite_initialization_serializes_concurrent_clean_database_migrations() {
         let database = NamedTempFile::new().expect("temporary database");

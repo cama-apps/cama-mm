@@ -140,24 +140,15 @@ fn dig_durations(frame_count: usize, early_ms: u32, late_ms: u32) -> Vec<u32> {
 }
 
 fn dig_scene_seed(parts: &[&str]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut hash = cama_domain::digest::FNV1A_64_OFFSET_BASIS;
     for part in parts {
-        for byte in part.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash = cama_domain::digest::fnv1a_64_update(hash, part.as_bytes());
+        hash = cama_domain::digest::fnv1a_64_update(hash, &[0xff]);
     }
     hash
 }
 
-fn dig_next_seed(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
+use crate::neon_degen::next_xorshift64;
 
 fn bounded_scene_text(value: &str, max_chars: usize) -> String {
     value
@@ -227,7 +218,7 @@ fn draw_dig_frame_grid(canvas: &mut NeonCanvas, shadow: u8, accent: u8, frame: u
 fn draw_dig_particles(canvas: &mut NeonCanvas, seed: u64, frame: usize, color: u8, count: usize) {
     let mut state = seed.wrapping_add(frame as u64 * 0x9e37_79b9);
     for index in 0..count {
-        let sample = dig_next_seed(&mut state);
+        let sample = next_xorshift64(&mut state);
         let x = 24 + (sample % 352) as i32;
         let y = 35 + ((sample >> 16) % 238) as i32;
         if !(index + frame).is_multiple_of(3) {
@@ -370,9 +361,9 @@ pub fn animate_cave_in(layer_name: &str, depth_before: i64, depth_after: i64) ->
             let mut state = seed
                 .wrapping_add(index as u64 * 0x517c_c1b7)
                 .wrapping_add(frame as u64 * 0x9e37_79b9);
-            let x = 30 + (dig_next_seed(&mut state) % 340) as i32;
-            let y = 70 + ((dig_next_seed(&mut state) >> 16) % 190) as i32;
-            let size = 2 + (dig_next_seed(&mut state) % 8) as i32;
+            let x = 30 + (next_xorshift64(&mut state) % 340) as i32;
+            let y = 70 + ((next_xorshift64(&mut state) >> 16) % 190) as i32;
+            let size = 2 + (next_xorshift64(&mut state) % 8) as i32;
             canvas.fill_rect(x, y, x + size, y + size / 2, accent);
         }
         canvas.text_centered(&format!("{before} -> {after}"), 250, highlight, 1);

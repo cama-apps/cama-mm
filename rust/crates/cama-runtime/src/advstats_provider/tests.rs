@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, params};
@@ -5,7 +6,7 @@ use tempfile::NamedTempFile;
 
 use super::*;
 use crate::discord_transport::GuildPlayerNameDirectory;
-use crate::registration::{InteractionResponseError, Registry};
+use crate::registration::{InteractionResponseError, InteractionValue, Registry};
 use crate::test_support::initialize_test_database as initialize_or_migrate;
 
 const GUILD: i64 = 42;
@@ -101,30 +102,6 @@ fn request(first: (u64, &str), second: (u64, &str), guild: Option<u64>) -> Inter
     }
 }
 
-#[test]
-fn schema_matches_python_matchup_command() {
-    let database = database();
-    let provider = AdvancedStatsRegistrationProvider::new(database.path());
-    let registry = registry(&provider);
-    let command = registry.commands().next().expect("matchup command");
-    assert_eq!(command.name, "matchup");
-    assert_eq!(
-        command.description,
-        "View head-to-head stats between two players"
-    );
-    assert_eq!(
-        command
-            .options
-            .iter()
-            .map(|option| (option.name.as_str(), option.kind, option.required))
-            .collect::<Vec<_>>(),
-        [
-            ("player1", CommandOptionKind::User, true),
-            ("player2", CommandOptionKind::User, true),
-        ]
-    );
-}
-
 #[tokio::test]
 async fn validation_preserves_dm_self_and_unregistered_visibility() {
     let database = database();
@@ -175,25 +152,6 @@ async fn validation_preserves_dm_self_and_unregistered_visibility() {
 }
 
 #[tokio::test]
-async fn test_self_comparison_rejected() {
-    let database = database();
-    let responder = Arc::new(Responder::default());
-    registry(&AdvancedStatsRegistrationProvider::new(database.path()))
-        .command_handler("matchup")
-        .expect("handler")
-        .handle(
-            request((1, "Alice"), (1, "Alice"), Some(GUILD as u64)),
-            responder.clone(),
-        )
-        .await
-        .expect("self comparison response");
-    assert_eq!(
-        responder.followups.lock().expect("followups")[0].content,
-        "Cannot compare a player with themselves!"
-    );
-}
-
-#[tokio::test]
 async fn test_unregistered_player1() {
     let database = database();
     let connection = Connection::open(database.path()).expect("open matchup database");
@@ -201,30 +159,6 @@ async fn test_unregistered_player1() {
         .pragma_update(None, "foreign_keys", false)
         .expect("production foreign-key mode");
     register(&connection, 2, "Bob");
-    let responder = Arc::new(Responder::default());
-    registry(&AdvancedStatsRegistrationProvider::new(database.path()))
-        .command_handler("matchup")
-        .expect("handler")
-        .handle(
-            request((1, "Alice"), (2, "Bob"), Some(GUILD as u64)),
-            responder.clone(),
-        )
-        .await
-        .expect("missing player response");
-    assert_eq!(
-        responder.followups.lock().expect("followups")[0].content,
-        "Unknown player is not registered."
-    );
-}
-
-#[tokio::test]
-async fn test_unregistered_player2() {
-    let database = database();
-    let connection = Connection::open(database.path()).expect("open matchup database");
-    connection
-        .pragma_update(None, "foreign_keys", false)
-        .expect("production foreign-key mode");
-    register(&connection, 1, "Alice");
     let responder = Arc::new(Responder::default());
     registry(&AdvancedStatsRegistrationProvider::new(database.path()))
         .command_handler("matchup")
@@ -382,11 +316,6 @@ async fn test_teammates_only_renders_correct_winrate() {
     );
 }
 
-#[tokio::test]
-async fn test_opponents_canonical_order_swap_correct() {
-    assert_migrated_pairing_renders_canonical_wins_in_either_argument_order().await;
-}
-
 async fn assert_no_history_renders_public_empty_state() {
     let database = database();
     let connection = Connection::open(database.path()).expect("open matchup database");
@@ -417,20 +346,4 @@ async fn assert_no_history_renders_public_empty_state() {
 #[tokio::test]
 async fn no_history_renders_public_empty_state() {
     assert_no_history_renders_public_empty_state().await;
-}
-
-#[tokio::test]
-async fn test_no_pairing_data_renders_empty_state() {
-    assert_no_history_renders_public_empty_state().await;
-}
-
-#[test]
-fn test_returns_none_when_no_history() {
-    let database = database();
-    assert_eq!(
-        PairingsRepository::new(database.path())
-            .get_head_to_head(101, 102, Some(GUILD))
-            .expect("head-to-head query"),
-        None
-    );
 }

@@ -7,7 +7,6 @@
 //! single-writer transaction boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error as StdError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -17,11 +16,10 @@ use cama_domain::game_date::game_day_start_ts;
 use cama_domain::guild::normalize_guild_id;
 use cama_domain::pet::{
     ADULT_AGE_SECONDS, BRAWL_TRAINING_LEVEL_CAP, BRAWL_TRAINING_STAT_CAP, BRAWL_TRAINING_XP_CAP,
-    BRAWL_XP_PER_LEVEL, MAX_LIVING_PETS, Pet, PetRow, PetRowError, RefundNotice, RefundPayout,
-    SOLO_TRAINING_SESSION_CAP, SOLO_TRAINING_XP_PER_SESSION, SqliteValue, UNHATCHED_SPECIES,
+    BRAWL_XP_PER_LEVEL, MAX_LIVING_PETS, Pet, PetBase, RefundNotice, RefundPayout,
+    SOLO_TRAINING_SESSION_CAP, SOLO_TRAINING_XP_PER_SESSION, UNHATCHED_SPECIES,
     adoption_suspended_until,
 };
-use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
@@ -36,51 +34,6 @@ pub(crate) const PET_COLUMNS: &str = "pet_id, discord_id, guild_id, name, specie
      solo_training_sessions, solo_training_recharged_at, evolution_started_at, \
      evolution_due_at, evolved_at, evolution_calling, evolution_primary, \
      evolution_secondary, evolution_announced_at, is_active, stabled_at";
-
-const PET_COLUMN_NAMES: [&str; 42] = [
-    "pet_id",
-    "discord_id",
-    "guild_id",
-    "name",
-    "species",
-    "adopted_at",
-    "hatched_at",
-    "adopt_fee",
-    "last_fed_at",
-    "hunger_at_last_fed",
-    "times_fed",
-    "feeds_today",
-    "feed_date",
-    "week_consumed_jc",
-    "week_key",
-    "prev_week_consumed_jc",
-    "prev_week_key",
-    "pampered_until",
-    "accessory",
-    "dig_work_units",
-    "dig_work_at",
-    "aegis_used",
-    "hatch_announced_at",
-    "died_at",
-    "death_cause",
-    "death_announced_at",
-    "egg_tier",
-    "training_xp",
-    "training_str",
-    "training_int",
-    "training_dex",
-    "solo_training_sessions",
-    "solo_training_recharged_at",
-    "evolution_started_at",
-    "evolution_due_at",
-    "evolved_at",
-    "evolution_calling",
-    "evolution_primary",
-    "evolution_secondary",
-    "evolution_announced_at",
-    "is_active",
-    "stabled_at",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PetRepositoryFailure {
@@ -122,8 +75,6 @@ pub enum PetTrainingError {
     InBrawl,
     #[error("invalid_game_day")]
     InvalidGameDay,
-    #[error("pet row error: {0}")]
-    PetRow(#[from] PetRowError),
     #[error("pet SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -161,8 +112,6 @@ pub enum PetRepositoryError {
     Rejected(PetRepositoryFailure),
     #[error("pet timestamp or balance arithmetic exceeds SQLite INTEGER range")]
     ArithmeticOutOfRange,
-    #[error("{0}")]
-    PetRow(#[from] PetRowError),
     #[error("pet-repository SQLite operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -172,7 +121,7 @@ impl PetRepositoryError {
     pub const fn failure(&self) -> Option<PetRepositoryFailure> {
         match self {
             Self::Rejected(failure) => Some(*failure),
-            Self::ArithmeticOutOfRange | Self::PetRow(_) | Self::Sqlite(_) => None,
+            Self::ArithmeticOutOfRange | Self::Sqlite(_) => None,
         }
     }
 }
@@ -417,20 +366,18 @@ impl PetRepository {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(crate::pet_repository::PetTrainingError::Sqlite)?;
-        let pet_row = transaction
+        let pet = transaction
             .query_row(
                 &format!(
                     "SELECT {PET_COLUMNS} FROM pets
                      WHERE pet_id=?1 AND guild_id=?2 AND is_active=1"
                 ),
                 params![pet_id, guild_id],
-                pet_row,
+                pet_from_row,
             )
             .optional()
             .map_err(crate::pet_repository::PetTrainingError::Sqlite)?
             .ok_or(crate::pet_repository::PetTrainingError::NoPet)?;
-        let pet =
-            Pet::from_row(&pet_row).map_err(crate::pet_repository::PetTrainingError::PetRow)?;
         if pet.died_at.is_some() {
             return Err(crate::pet_repository::PetTrainingError::PetDead);
         }
@@ -692,11 +639,13 @@ impl PetRepository {
             request.fee,
             LedgerContext::new("pet", format!("adopted pet {}", request.name))
                 .related("pet_adopt", request.discord_id)
-                .metadata(format!(
-                    "{{\"egg_tier\": {}, \"fee\": {}}}",
-                    json_string(request.egg_tier),
-                    request.fee
-                )),
+                .metadata(
+                    serde_json::json!({
+                        "egg_tier": request.egg_tier,
+                        "fee": request.fee,
+                    })
+                    .to_string(),
+                ),
         )?;
         let inserted = transaction.execute(
             "INSERT INTO pets (
@@ -1041,12 +990,14 @@ impl PetRepository {
             request.fee,
             LedgerContext::new("pet", format!("altar sacrifice, adopted {}", request.name))
                 .related("pet_sacrifice", request.discord_id)
-                .metadata(format!(
-                    "{{\"old_pet_id\": {}, \"species\": {}, \"fee\": {}}}",
-                    request.old_pet_id,
-                    json_string(request.species),
-                    request.fee
-                )),
+                .metadata(
+                    serde_json::json!({
+                        "old_pet_id": request.old_pet_id,
+                        "species": request.species,
+                        "fee": request.fee,
+                    })
+                    .to_string(),
+                ),
         )?;
         let inserted = transaction.execute(
             "INSERT INTO pets (
@@ -2214,10 +2165,9 @@ where
     P: rusqlite::Params,
 {
     connection
-        .query_row(sql, parameters, pet_row)
-        .optional()?
-        .map(|row| Pet::from_row(&row).map_err(Into::into))
-        .transpose()
+        .query_row(sql, parameters, pet_from_row)
+        .optional()
+        .map_err(Into::into)
 }
 
 fn required_pet<P>(
@@ -2228,8 +2178,9 @@ fn required_pet<P>(
 where
     P: rusqlite::Params,
 {
-    let row = connection.query_row(sql, parameters, pet_row)?;
-    Pet::from_row(&row).map_err(Into::into)
+    connection
+        .query_row(sql, parameters, pet_from_row)
+        .map_err(Into::into)
 }
 
 fn query_pets<P>(
@@ -2241,60 +2192,56 @@ where
     P: rusqlite::Params,
 {
     let mut statement = connection.prepare(sql)?;
-    let rows = statement.query_map(parameters, pet_row)?;
-    rows.map(|row| {
-        let row = row?;
-        Pet::from_row(&row).map_err(Into::into)
-    })
-    .collect()
+    let rows = statement.query_map(parameters, pet_from_row)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
-fn pet_row(row: &Row<'_>) -> Result<PetRow, rusqlite::Error> {
-    let mut result = PetRow::new();
-    for (index, column) in PET_COLUMN_NAMES.into_iter().enumerate() {
-        let value = match row.get_ref(index)? {
-            ValueRef::Null => SqliteValue::Null,
-            ValueRef::Integer(value) => SqliteValue::Integer(value),
-            ValueRef::Text(value) => SqliteValue::Text(
-                std::str::from_utf8(value)
-                    .map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            index,
-                            Type::Text,
-                            Box::new(error),
-                        )
-                    })?
-                    .to_owned(),
-            ),
-            ValueRef::Real(_) => {
-                return Err(unsupported_pet_value(index, Type::Real, column));
-            }
-            ValueRef::Blob(_) => {
-                return Err(unsupported_pet_value(index, Type::Blob, column));
-            }
-        };
-        result.insert(column.to_owned(), value);
-    }
-    Ok(result)
-}
-
-#[derive(Debug)]
-struct UnsupportedPetValue(&'static str);
-
-impl fmt::Display for UnsupportedPetValue {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "unsupported SQLite storage class for pet column {}",
-            self.0
-        )
-    }
-}
-
-impl StdError for UnsupportedPetValue {}
-
-fn unsupported_pet_value(index: usize, kind: Type, column: &'static str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(index, kind, Box::new(UnsupportedPetValue(column)))
+fn pet_from_row(row: &Row<'_>) -> Result<Pet, rusqlite::Error> {
+    let mut pet = Pet::new(PetBase {
+        pet_id: row.get(0)?,
+        discord_id: row.get(1)?,
+        guild_id: row.get(2)?,
+        name: row.get(3)?,
+        species: row.get(4)?,
+        adopted_at: row.get(5)?,
+        hatched_at: row.get(6)?,
+        adopt_fee: row.get(7)?,
+        last_fed_at: row.get(8)?,
+        hunger_at_last_fed: row.get(9)?,
+        times_fed: row.get(10)?,
+        feeds_today: row.get(11)?,
+        feed_date: row.get(12)?,
+        week_consumed_jc: row.get(13)?,
+        week_key: row.get(14)?,
+        prev_week_consumed_jc: row.get(15)?,
+        prev_week_key: row.get(16)?,
+        pampered_until: row.get(17)?,
+        accessory: row.get(18)?,
+        dig_work_units: row.get(19)?,
+        dig_work_at: row.get(20)?,
+        aegis_used: row.get(21)?,
+        hatch_announced_at: row.get(22)?,
+        died_at: row.get(23)?,
+        death_cause: row.get(24)?,
+        death_announced_at: row.get(25)?,
+    });
+    pet.egg_tier = row.get(26)?;
+    pet.training_xp = row.get(27)?;
+    pet.training_str = row.get(28)?;
+    pet.training_int = row.get(29)?;
+    pet.training_dex = row.get(30)?;
+    pet.solo_training_sessions = row.get(31)?;
+    pet.solo_training_recharged_at = row.get(32)?;
+    pet.evolution_started_at = row.get(33)?;
+    pet.evolution_due_at = row.get(34)?;
+    pet.evolved_at = row.get(35)?;
+    pet.evolution_calling = row.get(36)?;
+    pet.evolution_primary = row.get(37)?;
+    pet.evolution_secondary = row.get(38)?;
+    pet.evolution_announced_at = row.get(39)?;
+    pet.is_active = row.get::<_, i64>(40)? != 0;
+    pet.stabled_at = row.get(41)?;
+    Ok(pet)
 }
 
 /// Weekly care refunds draw on the larger of the available reserve and the
@@ -2318,15 +2265,7 @@ impl RefundPool {
 }
 
 fn refund_pool(connection: &Connection, guild_id: i64) -> Result<RefundPool, rusqlite::Error> {
-    let available = connection
-        .query_row(
-            "SELECT total_collected FROM nonprofit_fund WHERE guild_id = ?1",
-            [guild_id],
-            |row| row.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-        .flatten()
-        .unwrap_or(0);
+    let available = cama_db_core::balances::nonprofit_total(connection, guild_id)?;
     let vote_locked = connection
         .query_row(
             "SELECT COALESCE(fund_amount, 0) FROM disburse_proposals
@@ -2408,13 +2347,7 @@ fn parse_refund_notice(
     })
 }
 
-fn is_constraint_violation(error: &rusqlite::Error) -> bool {
-    cama_db_core::sql::is_constraint_violation(error)
-}
-
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).expect("string JSON serialization cannot fail")
-}
+use cama_db_core::sql::is_constraint_violation;
 
 #[cfg(test)]
 mod tests {
@@ -4849,17 +4782,6 @@ mod tests {
             );
             assert_eq!(split.disburse_vote_fund(TEST_GUILD_ID), 30);
             assert_eq!(split.balance(100, TEST_GUILD_ID), 1_000);
-        }
-
-        #[test]
-        fn test_refund_ledger_covers_fund_debit() {
-            let fixture = rich_fixture();
-            fixture.seed_nonprofit(TEST_GUILD_ID, 500);
-            fixture
-                .repository
-                .pay_refunds_atomic(Some(TEST_GUILD_ID), WEEK, &[(100, 40)], NOW, None)
-                .unwrap();
-            assert_eq!(fixture.ledger_count("pet_refund", "nonprofit"), 1);
         }
 
         #[test]

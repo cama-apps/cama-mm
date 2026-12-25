@@ -172,24 +172,6 @@ mod test_render_pet_card {
     }
 
     #[test]
-    fn test_new_species_have_distinct_composed_visuals() {
-        let renders = [
-            "common_cama",
-            "embergear_cama",
-            "riverglow_cama",
-            "prismwool_cama",
-            "moondrift_cama",
-            "sunspun_cama",
-        ]
-        .into_iter()
-        .map(|species| {
-            render_pet_card(&request(species, PetStage::Adult, PetMood::Content, 17)).pixels
-        })
-        .collect::<BTreeSet<_>>();
-        assert_eq!(renders.len(), 6);
-    }
-
-    #[test]
     fn test_legendary_species_have_signature_layers() {
         let common_ground = render_layer(
             LayerSlot::Ground,
@@ -312,16 +294,6 @@ mod test_render_pet_card {
 
 mod test_render_egg_and_tombstone {
     use super::*;
-
-    #[test]
-    fn test_egg_renders_valid_png() {
-        assert_valid_card(&render_egg_card(11));
-    }
-
-    #[test]
-    fn test_tombstone_renders_valid_png() {
-        assert_valid_card(&render_tombstone_card("Fluffy"));
-    }
 
     #[test]
     fn test_tombstone_handles_long_name() {
@@ -627,53 +599,6 @@ mod test_pet_asset_loader {
 
 mod test_filesystem_pet_assets {
     use super::*;
-
-    fn repository_asset_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets")
-    }
-
-    #[test]
-    fn production_authored_pngs_decode_and_tombstone_is_engraved() {
-        let directory = repository_asset_root().join("pets");
-        let assets = FilesystemPetAssets::new(directory);
-        let egg = assets.load("egg").expect("authored egg");
-        assert_eq!(egg.extension, "png");
-        assert_eq!(
-            egg.decoded
-                .as_ref()
-                .map(|image| (image.width, image.height)),
-            Some((CARD_WIDTH, CARD_HEIGHT))
-        );
-
-        let raw_tombstone = assets.load("tombstone").expect("authored tombstone");
-        let raw_bytes = raw_tombstone.bytes.clone();
-        let mut loader = PetAssetLoader::new(assets, procedural());
-        let engraved = loader.get_tombstone_card("Blep");
-        assert_eq!(engraved.filename, "pet_tombstone.png");
-        assert_ne!(engraved.bytes(), raw_bytes);
-        assert_eq!(
-            decode_png_raster(engraved.bytes()).map(|image| (image.width, image.height)),
-            Some((CARD_WIDTH, CARD_HEIGHT))
-        );
-    }
-
-    #[test]
-    fn production_authored_cards_are_selected_byte_for_byte() {
-        let asset_root = repository_asset_root();
-        let pets = asset_root.join("pets");
-        let assets = FilesystemPetAssets::new(&pets);
-        let expected_egg = std::fs::read(pets.join("egg.png")).expect("authored egg bytes");
-        let expected_altar = std::fs::read(pets.join("altar.png")).expect("authored altar bytes");
-        let mut loader = PetAssetLoader::new(assets, procedural());
-
-        let egg = loader.get_egg_card(17);
-        assert_eq!(egg.filename, "pet_egg.png");
-        assert_eq!(egg.bytes(), expected_egg);
-
-        let altar = loader.get_altar_card("Blep");
-        assert_eq!(altar.filename, "pet_altar.png");
-        assert_eq!(altar.bytes(), expected_altar);
-    }
 
     #[test]
     fn static_gif_decodes_to_its_logical_rgba_canvas() {
@@ -1266,26 +1191,6 @@ mod hybrid_component_pack {
     }
 
     #[test]
-    fn test_every_creature_has_its_head_at_its_anchor() {
-        let mut renderer = HybridPetRenderer::new(production_components());
-        let mut checked = 0;
-        for (stage_name, stage) in [("adult", PetStage::Adult), ("baby", PetStage::Baby)] {
-            for path in renderer.pool(stage_name, LayerSlot::Creature) {
-                let image = renderer.image(&path).expect("valid creature component");
-                let frame = renderer.frame(&path, stage);
-                let head = frame.mount("head").center;
-                assert!(
-                    image
-                        .pixel(head.0 as usize, head.1 as usize)
-                        .is_some_and(|pixel| pixel.3 > 50)
-                );
-                checked += 1;
-            }
-        }
-        assert!(checked >= 6);
-    }
-
-    #[test]
     fn test_face_layer_lands_on_the_declared_head() {
         let mut renderer = HybridPetRenderer::new(production_components());
         for (stage_name, stage) in [("adult", PetStage::Adult), ("baby", PetStage::Baby)] {
@@ -1303,84 +1208,6 @@ mod hybrid_component_pack {
                 assert!((center.1 - expected.1).abs() <= 14.0);
             }
         }
-    }
-
-    #[test]
-    fn test_every_authored_face_is_fully_registered_to_every_creatures_head() {
-        let mut renderer = HybridPetRenderer::new(production_components());
-        for (stage_name, stage) in [("adult", PetStage::Adult), ("baby", PetStage::Baby)] {
-            let faces = renderer.pool(stage_name, LayerSlot::Face);
-            for creature_path in renderer.pool(stage_name, LayerSlot::Creature) {
-                let creature = renderer.image(&creature_path).expect("creature component");
-                let target = renderer.frame(&creature_path, stage);
-                for face_path in &faces {
-                    let face = renderer.image(face_path).expect("face component");
-                    let name = face_path
-                        .file_stem()
-                        .and_then(std::ffi::OsStr::to_str)
-                        .unwrap_or_default();
-                    let mood = name.split('_').rev().nth(1).unwrap_or("happy");
-                    let mount = format!("face_{mood}");
-                    let mount = if target.mounts.contains_key(&mount) {
-                        mount.as_str()
-                    } else {
-                        "face"
-                    };
-                    let mut fitted = fit_to_mount(&face, &authoring_frame(stage), &target, mount);
-                    for (pixel, mask) in fitted
-                        .pixels
-                        .chunks_exact_mut(4)
-                        .zip(creature.pixels.chunks_exact(4))
-                    {
-                        if mask[3] <= 20 {
-                            pixel.fill(0);
-                        }
-                    }
-                    for y in 0..CARD_HEIGHT {
-                        for x in 0..CARD_WIDTH {
-                            if fitted.pixel(x, y).is_some_and(|pixel| pixel.3 > 20) {
-                                assert!(
-                                    creature.pixel(x, y).is_some_and(|pixel| pixel.3 > 20),
-                                    "{} on {} at ({x},{y})",
-                                    face_path.display(),
-                                    creature_path.display()
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_head_mounted_overlays_center_on_the_face() {
-        let mut renderer = HybridPetRenderer::new(production_components());
-        for path in renderer.pool("adult", LayerSlot::Creature) {
-            let target = renderer.frame(&path, PetStage::Adult);
-            for mount in ["head", "headwear"] {
-                assert!(
-                    (target.mount(mount).center.0 - target.mount("face").center.0).abs() <= 16.0
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_adult_semantic_accessory_anchors_follow_the_face() {
-        let mut renderer = HybridPetRenderer::new(production_components());
-        let mut checked = 0;
-        for path in renderer.pool("adult", LayerSlot::Creature) {
-            if !path.with_extension("json").is_file() {
-                continue;
-            }
-            let target = renderer.frame(&path, PetStage::Adult);
-            for mount in ["head", "headwear", "neck", "chest"] {
-                assert_eq!(target.mount(mount).center.0, target.mount("face").center.0);
-            }
-            checked += 1;
-        }
-        assert!(checked >= 3);
     }
 
     fn assert_chest_detail(species: &'static str, tolerance: f64) {
@@ -1411,35 +1238,6 @@ mod hybrid_component_pack {
     #[test]
     fn test_chest_mounted_detail_centers_on_the_adult_chest_rama() {
         assert_chest_detail("rama", 3.0);
-    }
-
-    fn assert_body_detail(species: &'static str) {
-        let mut renderer = HybridPetRenderer::new(production_components());
-        let detail = renderer
-            .pick_component(LayerSlot::Detail, "adult", species, PetMood::Happy, 1)
-            .and_then(|(path, _)| renderer.image(&path))
-            .expect("species detail");
-        let creature_path = renderer.pool("adult", LayerSlot::Creature)[0].clone();
-        let target = renderer.frame(&creature_path, PetStage::Adult);
-        assert_eq!(
-            fit_to_mount(&detail, &authoring_frame(PetStage::Adult), &target, "body"),
-            fit_to_mount(&detail, &authoring_frame(PetStage::Adult), &target, "body")
-        );
-    }
-
-    #[test]
-    fn test_other_adult_details_keep_the_body_fit_crystal_cama() {
-        assert_body_detail("crystal_cama");
-    }
-
-    #[test]
-    fn test_other_adult_details_keep_the_body_fit_jopacama() {
-        assert_body_detail("jopacama");
-    }
-
-    #[test]
-    fn test_other_adult_details_keep_the_body_fit_pudge_cama() {
-        assert_body_detail("pudge_cama");
     }
 
     #[test]

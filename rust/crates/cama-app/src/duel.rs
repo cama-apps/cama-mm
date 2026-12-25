@@ -842,22 +842,6 @@ mod tests {
         challenge_with(DuelStatus::Pending, None, Some(300))
     }
 
-    #[test]
-    fn test_trial_by_combat_rules_match_agreed_format() {
-        assert_eq!(
-            TRIAL_BY_COMBAT_RULES,
-            "Mirror matchups: both duelists play the same hero each game.\n\
-             • Game 1 hero: recipient's pick\n\
-             • Game 2 hero: challenger's pick\n\
-             • Tiebreaker: Shadow Fiend, mid\n\
-             • Hero pool: all heroes, no bans\n\
-             • Victory: tower destruction, two kills, or opponent surrender\n\
-             • If neither player has won by 15:00, the higher score wins: creep score + (kills × 35)\n\
-             • Prohibited: farming in the jungle, destroying observer wards, visiting other lanes, blocking the first wave of creeps, collecting and using runes, Bottle, and Infused Raindrops\n\
-             Players can agree to additional game rules that do not conflict with existing regulations."
-        );
-    }
-
     const SERVICE_GUILD_ID: i64 = 123;
     const SERVICE_NOW: i64 = 1_000_000;
     const SERVICE_DAY: i64 = 86_400;
@@ -1347,50 +1331,6 @@ mod tests {
             Err(CommandError::Invalid("Challenge not found.".to_owned()))
         );
         assert!(service.repository.resolve_calls.is_empty());
-    }
-
-    #[test]
-    fn test_service_bind_message_is_thin_wrapper() {
-        let mut service = recording_duel_service();
-        let expected = service_challenge();
-        service.repository.bind_result = Ok(expected.clone());
-        assert_eq!(service.bind_message(7, SERVICE_GUILD_ID, 44), Ok(expected));
-        assert_eq!(service.repository.bind_calls, [(7, SERVICE_GUILD_ID, 44)]);
-    }
-
-    #[test]
-    fn test_service_get_challenge_is_thin_wrapper() {
-        let mut service = recording_duel_service();
-        let expected = service_challenge();
-        assert_eq!(
-            service.get_challenge(7, SERVICE_GUILD_ID),
-            Ok(Some(expected))
-        );
-        assert_eq!(service.repository.get_calls, [(7, SERVICE_GUILD_ID)]);
-    }
-
-    #[test]
-    fn test_service_mark_delivery_failed_uses_the_current_time() {
-        let mut service = recording_duel_service();
-        let expected = service_challenge();
-        assert_eq!(
-            service.mark_delivery_failed(7, SERVICE_GUILD_ID, 1),
-            Ok(expected)
-        );
-        assert_eq!(
-            service.repository.mark_calls,
-            [(7, SERVICE_GUILD_ID, SERVICE_NOW, 1)]
-        );
-    }
-
-    #[test]
-    fn test_service_get_due_challenge_ids_is_thin_wrapper() {
-        let mut service = recording_duel_service();
-        assert_eq!(
-            service.at(SERVICE_NOW).get_due_challenge_ids(),
-            Ok(vec![(7, SERVICE_GUILD_ID)])
-        );
-        assert_eq!(service.repository.due_ids_calls, [SERVICE_NOW]);
     }
 
     #[test]

@@ -65,13 +65,20 @@ impl RatingHistoryRepository {
              LIMIT ?3",
         )?;
         statement
-            .query_map(params![discord_id, guild_id.unwrap_or(0), limit], |row| {
-                Ok(RatingChartEntry {
-                    rating: row.get(0)?,
-                    openskill_mu: row.get(1)?,
-                    won: row.get(2)?,
-                })
-            })?
+            .query_map(
+                params![
+                    discord_id,
+                    cama_domain::guild::normalize_guild_id(guild_id),
+                    limit
+                ],
+                |row| {
+                    Ok(RatingChartEntry {
+                        rating: row.get(0)?,
+                        openskill_mu: row.get(1)?,
+                        won: row.get(2)?,
+                    })
+                },
+            )?
             .collect()
     }
 
@@ -92,16 +99,19 @@ impl RatingHistoryRepository {
              ORDER BY discord_id",
         )?;
         statement
-            .query_map(params![match_id, guild_id.unwrap_or(0)], |row| {
-                Ok(MatchRatingHistoryEntry {
-                    discord_id: row.get(0)?,
-                    rating_before: row.get(1)?,
-                    rating_after: row.get(2)?,
-                    openskill_mu_before: row.get(3)?,
-                    openskill_mu_after: row.get(4)?,
-                    expected_team_win_prob: row.get(5)?,
-                })
-            })?
+            .query_map(
+                params![match_id, cama_domain::guild::normalize_guild_id(guild_id)],
+                |row| {
+                    Ok(MatchRatingHistoryEntry {
+                        discord_id: row.get(0)?,
+                        rating_before: row.get(1)?,
+                        rating_after: row.get(2)?,
+                        openskill_mu_before: row.get(3)?,
+                        openskill_mu_after: row.get(4)?,
+                        expected_team_win_prob: row.get(5)?,
+                    })
+                },
+            )?
             .collect()
     }
 }
@@ -372,11 +382,8 @@ fn charge_shop_price(
     )? {
         return Ok(Ok(cost));
     }
-    let balance = transaction.query_row(
-        "SELECT COALESCE(jopacoin_balance,0) FROM players WHERE discord_id=?1 AND guild_id=?2",
-        params![discord_id, guild_id],
-        |row| row.get(0),
-    )?;
+    let balance = cama_db_core::balances::player_balance(transaction, discord_id, guild_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     Ok(Err(RecalibrationRejection::InsufficientBalance {
         cost,
         balance,

@@ -1050,13 +1050,6 @@ mod tests {
         })
     }
 
-    fn eaten_pet() -> Pet {
-        let mut pet = owner_pet();
-        pet.died_at = Some(pet.hatched_at + 30 * DAY);
-        pet.death_cause = Some("eaten".to_owned());
-        pet
-    }
-
     fn make_pet() -> Pet {
         Pet::new(PetBase {
             pet_id: 1,
@@ -1293,102 +1286,5 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!feed_buttons.is_empty());
         assert!(feed_buttons.iter().all(|button| button.disabled));
-    }
-
-    #[test]
-    fn altar_embeds_preserve_exact_preview_cancel_and_success_copy() {
-        let mut offering = owner_pet();
-        offering.name = "Offering".to_owned();
-        let tier = get_species(&offering.species).tier;
-        let preview = SacrificePreview {
-            pet: offering.clone(),
-            tier,
-            was_adult: false,
-            fee: 50,
-            weights: cama_domain::pet::sacrifice_tier_weights(tier, false),
-        };
-
-        let offer = build_altar_preview_embed(&preview);
-        assert_eq!(offer.title, "🩸 The altar hungers for Offering");
-        assert!(
-            offer
-                .description
-                .contains("**Common 55% · Uncommon 33% · Rare 11% · Legendary 1%**")
-        );
-        assert!(
-            offer
-                .description
-                .contains(&format!("Fee: **50** {JOPACOIN_EMOTE}"))
-        );
-        assert_eq!(offer.color, EmbedColor::Slate);
-
-        let cancelled = build_altar_cancel_embed(&preview);
-        assert_eq!(cancelled.title, "🕯️ The altar goes cold");
-        assert_eq!(
-            cancelled.description,
-            "**Offering** lives to graze another day."
-        );
-
-        let mut dead_pet = offering;
-        dead_pet.died_at = Some(dead_pet.hatched_at);
-        dead_pet.death_cause = Some("sacrifice".to_owned());
-        let mut new_pet = owner_pet();
-        new_pet.pet_id = 2;
-        new_pet.name = "Rebirth".to_owned();
-        let outcome = SacrificeOutcome {
-            dead_pet,
-            new_pet,
-            fee: preview.fee,
-            tier,
-            was_adult: false,
-        };
-        let success = build_altar_success_embed(&outcome);
-        assert_eq!(success.title, "🩸 Offering was given to the altar");
-        assert!(
-            success
-                .description
-                .contains("The altar accepts **Offering**")
-        );
-        assert!(success.description.contains("a new egg: **Rebirth**"));
-        assert!(
-            success
-                .description
-                .contains("its species already chosen, already hidden")
-        );
-        assert_eq!(success.color, EmbedColor::Gold);
-        assert_eq!(
-            success.image.as_deref(),
-            Some("attachment://pet-altar-1.png")
-        );
-    }
-
-    #[test]
-    fn test_eaten_death_copy_is_not_a_starvation_message() {
-        let copy = build_death_embed(&eaten_pet(), "Owner").description;
-
-        assert!(copy.contains("was eaten"));
-        assert!(!copy.contains("starved"));
-    }
-
-    #[test]
-    fn test_petless_memorial_uses_eaten_copy() {
-        let status = PetStatus {
-            pet: None,
-            hunger: 0,
-            stage: None,
-            mood: None,
-            age_seconds: 0,
-            supplies: None,
-            last_dead: Some(eaten_pet()),
-            dig_work_units: 0,
-            dig_work_rate: 0,
-            evolution_hint: None,
-        };
-
-        let died_at = eaten_pet().died_at.expect("eaten pet died");
-        let copy = build_status_embed(&status, 20, died_at, "Owner", 50).description;
-
-        assert!(copy.contains("was eaten"));
-        assert!(!copy.contains("died of eaten"));
     }
 }

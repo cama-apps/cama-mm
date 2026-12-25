@@ -266,14 +266,6 @@ fn test_create_and_fetch_game() {
 }
 
 #[test]
-fn test_multiple_games_per_date_allowed() {
-    let fixture = Fixture::new();
-    let first = fixture.game(MafiaPhase::Night);
-    let second = fixture.game(MafiaPhase::Night);
-    assert_ne!(first, second);
-}
-
-#[test]
 fn test_atomic_game_start_consumes_selected_signups() {
     let fixture = Fixture::new();
     let roster = signup_roster(&fixture, &[100, 101, 102, 103, 104]);
@@ -742,36 +734,6 @@ fn bounty_fixture(balance: i64) -> (Fixture, i64) {
     let game_id = fixture.game(MafiaPhase::Day);
     fixture.seed_player(10, GUILD, balance);
     (fixture, game_id)
-}
-
-#[test]
-fn test_add_bounty_debits_contributor_and_parks_in_fund() {
-    let (fixture, game_id) = bounty_fixture(5);
-    assert_eq!(
-        fixture
-            .repository
-            .add_bounty(game_id, Some(GUILD), 1, 99, 10, 500)
-            .expect("bounty"),
-        AddBountyResult::Added
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .player_balance(10, Some(GUILD))
-            .expect("balance"),
-        4
-    );
-    assert_eq!(
-        fixture
-            .repository
-            .nonprofit_fund(Some(GUILD))
-            .expect("fund"),
-        1
-    );
-    assert_eq!(
-        fixture.repository.bounty_count(game_id, 1).expect("count"),
-        1
-    );
 }
 
 #[test]

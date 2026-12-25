@@ -834,24 +834,33 @@ pub struct CombatState {
     pub effects: CombatEffects,
 }
 
-fn combat_win_probability(combat: &CombatState) -> f64 {
-    duel_win_probability_with_damage_bonus(
+impl CombatState {
+    pub(crate) fn duel_odds_input(&self) -> DuelOddsInput {
         DuelOddsInput {
-            player_hp: combat.player_hp,
-            boss_hp: combat.boss_hp,
-            player_hit: combat.player_hit,
-            player_damage: combat.player_damage,
-            boss_hit: combat.boss_hit,
-            boss_damage: combat.boss_damage,
-            critical_chance: combat.critical_chance,
-            critical_bonus: combat.critical_bonus,
-        },
-        combat
-            .effects
-            .pet_assist
-            .as_ref()
-            .map_or(0, |assist| assist.bonus_percent),
-    )
+            player_hp: self.player_hp,
+            boss_hp: self.boss_hp,
+            player_hit: self.player_hit,
+            player_damage: self.player_damage,
+            boss_hit: self.boss_hit,
+            boss_damage: self.boss_damage,
+            critical_chance: self.critical_chance,
+            critical_bonus: self.critical_bonus,
+        }
+    }
+
+    pub(crate) fn win_probability(&self) -> f64 {
+        duel_win_probability_with_damage_bonus(
+            self.duel_odds_input(),
+            self.effects
+                .pet_assist
+                .as_ref()
+                .map_or(0, |assist| assist.bonus_percent),
+        )
+    }
+}
+
+fn combat_win_probability(combat: &CombatState) -> f64 {
+    combat.win_probability()
 }
 
 /// Calibrate the final player hit chance against the same absorbing-chain
@@ -859,16 +868,7 @@ fn combat_win_probability(combat: &CombatState) -> f64 {
 /// endpoint after all ordinary modifiers and caps have been applied.
 pub(crate) fn calibrate_combat_player_hit(combat: &CombatState, full_survival_hit: f64) -> f64 {
     calibrate_player_hit_for_survival(
-        DuelOddsInput {
-            player_hp: combat.player_hp,
-            boss_hp: combat.boss_hp,
-            player_hit: combat.player_hit,
-            player_damage: combat.player_damage,
-            boss_hit: combat.boss_hit,
-            boss_damage: combat.boss_damage,
-            critical_chance: combat.critical_chance,
-            critical_bonus: combat.critical_bonus,
-        },
+        combat.duel_odds_input(),
         full_survival_hit,
         combat
             .effects

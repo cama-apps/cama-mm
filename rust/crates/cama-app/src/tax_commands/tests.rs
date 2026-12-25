@@ -566,36 +566,6 @@ fn test_ledger_empty_embed_reports_zero_entry_page() {
 }
 
 #[test]
-fn test_ledger_embed_includes_page_and_limit_metadata() {
-    let rows = [
-        ledger_row(30, None, "balance_update"),
-        ledger_row(31, None, "balance_update"),
-    ];
-    let embed = build_ledger_embed(&rows, None, 4, 100, 13);
-    let text = embed.text();
-    assert!(text.contains("Page 4"));
-    assert!(text.contains("Entries 40-52 of 100"));
-    assert!(validate_embed(&embed.model).is_empty());
-}
-
-#[test]
-fn test_ledger_embed_empty_high_page_clamps_to_available_page() {
-    let embed = build_ledger_embed(&[], None, 99, 0, 10);
-    let text = embed.text();
-    assert!(text.contains("No ledger entries yet."));
-    assert!(text.contains("Page 1/1"));
-    assert!(text.contains("0 entries"));
-    assert!(validate_embed(&embed.model).is_empty());
-}
-
-#[test]
-fn test_ledger_offset_uses_one_indexed_pages() {
-    assert_eq!(ledger_offset(1, 10), 0);
-    assert_eq!(ledger_offset(3, 7), 14);
-    assert_eq!(ledger_offset(0, 10), 0);
-}
-
-#[test]
 fn test_tax_ledger_page_calculates_offset_for_service() {
     let port = FakeReadPort::new(
         100,

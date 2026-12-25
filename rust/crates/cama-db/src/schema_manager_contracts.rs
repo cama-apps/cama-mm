@@ -388,12 +388,7 @@ fn table_columns(
         .collect()
 }
 
-fn query_string_set(connection: &Connection, sql: &str) -> rusqlite::Result<BTreeSet<String>> {
-    connection
-        .prepare(sql)?
-        .query_map([], |row| row.get(0))?
-        .collect()
-}
+use crate::sql::query_string_set;
 
 fn query_name_counts(connection: &Connection) -> rusqlite::Result<BTreeMap<String, usize>> {
     connection

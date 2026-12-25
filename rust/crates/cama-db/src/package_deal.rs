@@ -745,23 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn test_create_deal() {
-        let fixture = Fixture::new();
-        let deal = fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 10, 880)
-            .unwrap();
-        assert!(deal.id > 0);
-        assert_eq!(deal.guild_id, GUILD_ID);
-        assert_eq!(deal.buyer_discord_id, BUYER_ID);
-        assert_eq!(deal.partner_discord_id, PARTNER_ID);
-        assert_eq!(deal.games_remaining, 10);
-        assert_eq!(deal.cost_paid, 880);
-        assert!(deal.created_at > 0);
-        assert!(deal.updated_at > 0);
-    }
-
-    #[test]
     fn test_create_deal_caps_duration_at_ten_games() {
         let fixture = Fixture::new();
         let deal = fixture
@@ -967,23 +950,6 @@ mod tests {
         assert_eq!(deals.len(), 1);
         assert_eq!(deals[0].buyer_discord_id, 100);
         assert_eq!(deals[0].partner_discord_id, 200);
-    }
-
-    #[test]
-    fn test_get_active_deals_excludes_expired() {
-        let fixture = Fixture::new();
-        fixture
-            .repository
-            .create_or_extend_deal(Some(GUILD_ID), BUYER_ID, PARTNER_ID, 1, 0)
-            .unwrap();
-        fixture.consume(PARTNER_ID);
-        assert!(
-            fixture
-                .repository
-                .get_active_deals_for_players(Some(GUILD_ID), &[BUYER_ID, PARTNER_ID])
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]

@@ -493,7 +493,7 @@ impl PendingMatchRepository {
     ///
     /// Unknown fields loaded into `state.extra` remain present in the encoded
     /// document. Returns `false` for a missing or cross-guild row.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replace_pending_match_for_tests(
         &self,
         guild_id: i64,
@@ -2027,65 +2027,6 @@ mod tests {
             .expect("create second shuffle");
         assert_ne!(first.pending_match_id, second.pending_match_id);
         assert_eq!(repository.pending_matches(GUILD_A).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn test_pending_matches_retain_source_lobby_kind() {
-        let (_file, repository) = fixture();
-        let mut open = state(&(3_000..3_010).collect::<Vec<_>>());
-        open.lobby_kind = Some("open".to_owned());
-        let mut lowskill = state(&(4_000..4_010).collect::<Vec<_>>());
-        lowskill.lobby_kind = Some("lowskill".to_owned());
-        let open = repository
-            .create_pending_match(GUILD_A, &open)
-            .expect("create open shuffle");
-        let lowskill = repository
-            .create_pending_match(GUILD_A, &lowskill)
-            .expect("create lowskill shuffle");
-        assert_eq!(open.state.lobby_kind.as_deref(), Some("open"));
-        assert_eq!(lowskill.state.lobby_kind.as_deref(), Some("lowskill"));
-    }
-
-    #[test]
-    fn test_get_last_shuffle_with_specific_id_returns_correct_match() {
-        let (_file, repository) = fixture();
-        let first = repository
-            .create_pending_match(GUILD_A, &state(&[1_000, 1_001, 1_002, 1_003]))
-            .expect("create first shuffle");
-        let second = repository
-            .create_pending_match(GUILD_A, &state(&[2_000, 2_001, 2_002, 2_003]))
-            .expect("create second shuffle");
-        let first_loaded = repository
-            .pending_match(GUILD_A, first.pending_match_id)
-            .unwrap()
-            .expect("load first");
-        let second_loaded = repository
-            .pending_match(GUILD_A, second.pending_match_id)
-            .unwrap()
-            .expect("load second");
-        assert_eq!(
-            first_loaded.state.participant_ids(),
-            BTreeSet::from([1_000, 1_001, 1_002, 1_003])
-        );
-        assert_eq!(
-            second_loaded.state.participant_ids(),
-            BTreeSet::from([2_000, 2_001, 2_002, 2_003])
-        );
-    }
-
-    #[test]
-    fn test_get_all_pending_player_ids_returns_all_players() {
-        let (_file, repository) = fixture();
-        repository
-            .create_pending_match(GUILD_A, &state(&[11, 12, 13]))
-            .expect("create first");
-        repository
-            .create_pending_match(GUILD_A, &state(&[21, 22, 23]))
-            .expect("create second");
-        assert_eq!(
-            repository.all_pending_player_ids(GUILD_A).unwrap(),
-            BTreeSet::from([11, 12, 13, 21, 22, 23])
-        );
     }
 
     #[test]

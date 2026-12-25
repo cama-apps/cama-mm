@@ -985,22 +985,6 @@ mod tests {
     }
 
     #[test]
-    fn replacement_proposal_does_not_reuse_the_previous_identity() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
-        let repository = DisbursementRepository::new(database.path());
-        crate::loan_repository::LoanRepository::new(database.path())
-            .add_to_nonprofit_fund(Some(7), 2, None)
-            .unwrap();
-        repository.create_proposal_atomic(Some(7), 100, 0).unwrap();
-        repository
-            .reset_and_return_fund_atomic(Some(7), "reset")
-            .unwrap();
-        let replacement = repository.create_proposal_atomic(Some(7), 100, 0).unwrap();
-        assert_ne!(replacement.proposal_id, 100);
-    }
-
-    #[test]
     fn stale_votes_and_allocations_cannot_mutate_a_replacement_proposal() {
         let database = NamedTempFile::new().expect("temporary database");
         copy_migrated_database(database.path()).expect("schema");

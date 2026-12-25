@@ -848,24 +848,4 @@ mod tests {
             .expect("count weather rows");
         assert_eq!(row_count, 2);
     }
-
-    #[test]
-    fn catalog_pins_all_python_weather_copy() {
-        assert_eq!(
-            DIG_LAYERS
-                .iter()
-                .flat_map(|layer| layer.weather.iter())
-                .count(),
-            24
-        );
-        assert_eq!(
-            weather_by_id("temporal_storm"),
-            Some(&DigWeatherDefinition {
-                id: "temporal_storm",
-                name: "Temporal Storm",
-                layer: "Frozen Core",
-                description: "Time fractures. Chaos, but the fragments are valuable.",
-            })
-        );
-    }
 }

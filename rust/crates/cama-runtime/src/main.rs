@@ -1016,7 +1016,6 @@ async fn run_serve() -> ExitCode {
         admin_match_correction.gateway_observer(),
         reminder_provider.gateway_observer(),
         duel_provider.gateway_observer(),
-        betting_provider.gateway_observer(),
         mafia_provider.gateway_observer(),
         trivia_provider.gateway_observer(),
         dig_provider.gateway_observer(),

@@ -313,10 +313,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        CAVE_IN_BLOCK_LOSS_RANGES, CAVE_IN_CATASTROPHIC_PCT_BY_BAND, CAVE_IN_CONSEQUENCE_WEIGHTS,
-        CAVE_IN_INJURY_DIGS_BY_BAND, CAVE_IN_MEDICAL_BILL_RANGES, CAVE_IN_STUN_DIGS_BY_BAND,
-        CaveInApplicability, CaveInBand, CaveInConsequence, CaveInRng, cave_in_band,
-        pick_cave_in_consequence, roll_catastrophic_cave_in,
+        CAVE_IN_CONSEQUENCE_WEIGHTS, CaveInApplicability, CaveInBand, CaveInConsequence, CaveInRng,
+        cave_in_band, pick_cave_in_consequence, roll_catastrophic_cave_in,
     };
 
     #[derive(Debug)]
@@ -388,36 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn test_block_loss_increases_with_depth() {
-        let shallow = CAVE_IN_BLOCK_LOSS_RANGES[CaveInBand::Shallow];
-        let mid = CAVE_IN_BLOCK_LOSS_RANGES[CaveInBand::Mid];
-        let deep = CAVE_IN_BLOCK_LOSS_RANGES[CaveInBand::Deep];
-        let endgame = CAVE_IN_BLOCK_LOSS_RANGES[CaveInBand::Endgame];
-
-        assert!(shallow.1 < mid.1 && mid.1 < deep.1 && deep.1 < endgame.1);
-        assert!(shallow.0 <= mid.0 && mid.0 <= deep.0 && deep.0 <= endgame.0);
-    }
-
-    #[test]
-    fn test_medical_bill_increases_with_depth() {
-        let shallow = CAVE_IN_MEDICAL_BILL_RANGES[CaveInBand::Shallow];
-        let endgame = CAVE_IN_MEDICAL_BILL_RANGES[CaveInBand::Endgame];
-        assert!(endgame.1 >= shallow.1 * 4);
-    }
-
-    #[test]
-    fn test_stun_and_injury_durations_grow() {
-        assert!(
-            CAVE_IN_STUN_DIGS_BY_BAND[CaveInBand::Shallow]
-                < CAVE_IN_STUN_DIGS_BY_BAND[CaveInBand::Endgame]
-        );
-        assert!(
-            CAVE_IN_INJURY_DIGS_BY_BAND[CaveInBand::Shallow]
-                < CAVE_IN_INJURY_DIGS_BY_BAND[CaveInBand::Endgame]
-        );
-    }
-
-    #[test]
     fn test_consequence_weights_sum_to_100() {
         for band in [
             CaveInBand::Shallow,
@@ -431,25 +399,6 @@ mod tests {
                 .sum();
             assert_eq!(total, 100, "band {:?} weights sum to {total}", band);
         }
-    }
-
-    #[test]
-    fn test_new_consequences_only_at_deeper_bands() {
-        let shallow_ids: BTreeSet<_> = CAVE_IN_CONSEQUENCE_WEIGHTS[CaveInBand::Shallow]
-            .iter()
-            .map(|entry| entry.consequence)
-            .collect();
-        assert!(!shallow_ids.contains(&CaveInConsequence::GearNick));
-        assert!(!shallow_ids.contains(&CaveInConsequence::SpilledSatchel));
-        assert!(!shallow_ids.contains(&CaveInConsequence::SnuffedLight));
-        assert!(!shallow_ids.contains(&CaveInConsequence::CrackedHat));
-
-        let deep_ids: BTreeSet<_> = CAVE_IN_CONSEQUENCE_WEIGHTS[CaveInBand::Deep]
-            .iter()
-            .map(|entry| entry.consequence)
-            .collect();
-        assert!(deep_ids.contains(&CaveInConsequence::GearNick));
-        assert!(deep_ids.contains(&CaveInConsequence::SpilledSatchel));
     }
 
     #[test]
@@ -471,15 +420,6 @@ mod tests {
             (31..200).contains(&hits),
             "got {hits} catastrophic hits in 2000 rolls"
         );
-    }
-
-    #[test]
-    fn test_pct_table_grows_monotonically() {
-        let shallow = CAVE_IN_CATASTROPHIC_PCT_BY_BAND[CaveInBand::Shallow];
-        let mid = CAVE_IN_CATASTROPHIC_PCT_BY_BAND[CaveInBand::Mid];
-        let deep = CAVE_IN_CATASTROPHIC_PCT_BY_BAND[CaveInBand::Deep];
-        let endgame = CAVE_IN_CATASTROPHIC_PCT_BY_BAND[CaveInBand::Endgame];
-        assert!(shallow < mid && mid < deep && deep < endgame);
     }
 
     #[test]

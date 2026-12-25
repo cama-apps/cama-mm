@@ -22,7 +22,7 @@ use crate::ids::signed_id;
 use crate::{
     CommandOptionKind, CommandOptionSpec, CommandSpec, InteractionEmbed, InteractionHandler,
     InteractionHandlerError, InteractionRequest, InteractionResponder, InteractionResponse,
-    InteractionValue, RegistrationError, RegistrationProvider, RegistryBuilder,
+    RegistrationError, RegistrationProvider, RegistryBuilder,
 };
 
 #[derive(Clone)]
@@ -129,13 +129,8 @@ impl InteractionHandler for AskHandler {
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let user_id = signed_id(user_id, "user")?;
-        let question = options
-            .iter()
-            .find(|option| option.name == "question")
-            .and_then(|option| match &option.value {
-                InteractionValue::String(value) => Some(value.clone()),
-                _ => None,
-            })
+        let question = crate::option_ext::string_option(&options, "question")
+            .map(str::to_owned)
             .ok_or_else(|| InteractionHandlerError::Handler("missing question".to_owned()))?;
 
         let decision = self.limiter.check(RateLimitRequest {

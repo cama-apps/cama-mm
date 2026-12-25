@@ -272,11 +272,9 @@ impl ShopRuntimeRepository {
             "openskill_rating_events",
             "openskill_rating_revisions",
         ] {
-            connection.query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |_| Ok(()),
-            )?;
+            if !cama_db_core::sql::table_exists(&connection, table)? {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
         }
         Ok(())
     }
@@ -1480,9 +1478,8 @@ fn details_to_json(details: &[ProtectionDetail]) -> Value {
 }
 
 fn details_from_json(raw: &str) -> Vec<ProtectionDetail> {
-    serde_json::from_str::<Value>(raw)
+    serde_json::from_str::<Vec<Value>>(raw)
         .ok()
-        .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|value| {
@@ -1576,49 +1573,7 @@ fn insert_protection_event(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-struct RetroEvent {
-    event_id: i64,
-    event_key: String,
-    kind: String,
-    applied: i64,
-    retro_covered: i64,
-}
-
-fn eligible_retro_events(
-    connection: &Connection,
-    victim_id: i64,
-    guild_id: i64,
-    since_ts: i64,
-    through_ts: i64,
-    pool_key: &str,
-) -> Result<Vec<RetroEvent>, rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT h.event_id,h.event_key,h.kind,h.applied,h.retro_covered
-         FROM hostile_loss_events h
-         WHERE h.guild_id=?1 AND h.victim_id=?2 AND h.shieldable=1
-           AND h.occurred_at>=?3 AND h.occurred_at<=?4
-           AND h.applied>h.retro_covered
-           AND NOT EXISTS (
-             SELECT 1 FROM mana_protection_events p
-             WHERE p.hostile_loss_event_id=h.event_id AND p.pool_key=?5)
-         ORDER BY h.occurred_at,h.event_id",
-    )?;
-    statement
-        .query_map(
-            params![guild_id, victim_id, since_ts, through_ts, pool_key],
-            |row| {
-                Ok(RetroEvent {
-                    event_id: row.get(0)?,
-                    event_key: row.get(1)?,
-                    kind: row.get(2)?,
-                    applied: row.get(3)?,
-                    retro_covered: row.get(4)?,
-                })
-            },
-        )?
-        .collect()
-}
+use crate::mana_protection::{RetroEvent, credit_retro_balance, eligible_retro_events};
 
 #[allow(clippy::too_many_arguments)]
 fn credit_retro_event(
@@ -1631,37 +1586,20 @@ fn credit_retro_event(
     pool_key: &str,
     now: i64,
 ) -> Result<(), ShopRuntimeRepositoryError> {
-    let metadata = json!({
-        "event_key": event.event_key,
-        "kind": event.kind,
-        "amount": amount,
-        "protection_type": detail.source,
-        "pool_key": pool_key,
-    });
-    LedgerContext::new(
-        "mana_protection",
-        format!("retroactive {} reimbursement", detail.source),
-    )
-    .related("hostile_loss_event", event.event_id)
-    .metadata(metadata.to_string())
-    .set(connection)?;
-    let changed = connection.execute(
-        "UPDATE players SET jopacoin_balance=COALESCE(jopacoin_balance,0)+?1,
-                updated_at=CURRENT_TIMESTAMP
-         WHERE discord_id=?2 AND guild_id=?3",
-        params![amount, victim_id, guild_id],
-    );
-    ledger::clear(connection)?;
-    if changed? != 1 {
+    if !credit_retro_balance(
+        connection,
+        event,
+        guild_id,
+        victim_id,
+        amount,
+        &detail.source,
+        pool_key,
+    )? {
         return Err(ShopRuntimeRepositoryError::MissingPlayer {
             discord_id: victim_id,
             guild_id,
         });
     }
-    connection.execute(
-        "UPDATE hostile_loss_events SET retro_covered=retro_covered+?1 WHERE event_id=?2",
-        params![amount, event.event_id],
-    )?;
     insert_protection_event(
         connection,
         event.event_id,

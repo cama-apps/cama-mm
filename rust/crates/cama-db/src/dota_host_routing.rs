@@ -20,13 +20,7 @@ fn invalid(message: impl ToString) -> rusqlite::Error {
     rusqlite::Error::InvalidParameterName(message.to_string())
 }
 
-fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [table],
-        |r| r.get(0),
-    )
-}
+use crate::sql::table_exists;
 
 /// Publish the enabled host before accepting Discord interactions. Unclaimed
 /// historical games and withdrawn reservations retain normal manual workflows.

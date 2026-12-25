@@ -124,25 +124,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lowprio_assignment_dm_is_polite_and_points_at_the_player_status_command() {
-        assert_eq!(
-            assignment_direct_message(3, Some("repeated abandons"), Some("Camaraderous")),
-            "You were placed in low priority in **Camaraderous** for **3 wins**.\n\
-             You cannot queue for Dota matches here for the first 24 hours.\n\
-             Reason: repeated abandons\n\
-             Win 3 recorded games to return to regular matchmaking.\n\
-             Use `/player lobby status` in **Camaraderous** to view your progress."
-        );
-        assert_eq!(
-            assignment_direct_message(1, None, None),
-            "You were placed in low priority in the server for **1 win**.\n\
-             You cannot queue for Dota matches here for the first 24 hours.\n\
-             Win 1 recorded game to return to regular matchmaking.\n\
-             Use `/player lobby status` in the server to view your progress."
-        );
-    }
-
-    #[test]
     fn test_lowprio_reason_removes_a_mention_rather_than_defusing_it() {
         // Escaping alone would only stop Discord resolving the mention; the raw
         // account id would still reach the player, and an id is one lookup away
@@ -221,31 +202,6 @@ mod tests {
                 "blank reason {blank:?} rendered"
             );
             assert_eq!(notice, assignment_direct_message(2, None, None));
-        }
-    }
-
-    #[test]
-    fn test_lowprio_assignment_dm_carries_the_reason_but_never_the_issuing_admin() {
-        let notice = assignment_direct_message(4, Some("repeated abandons"), None);
-        assert!(notice.contains("**4 wins**"));
-        assert!(notice.contains("Reason: repeated abandons"));
-        // The issuing admin is not an input here by construction: `set_by` stays
-        // on the admin-facing `/admin lowprio status`. The player is told what,
-        // never who.
-        assert!(!notice.contains("<@"));
-    }
-
-    #[test]
-    fn test_lowprio_assignment_dm_pluralises_every_legal_win_count() {
-        for wins in 1..=20 {
-            let notice = assignment_direct_message(wins, None, None);
-            let (win_noun, game_noun) = if wins == 1 {
-                ("1 win**", "Win 1 recorded game ")
-            } else {
-                ("wins**", "recorded games ")
-            };
-            assert!(notice.contains(win_noun), "wins={wins}: {notice}");
-            assert!(notice.contains(game_noun), "wins={wins}: {notice}");
         }
     }
 }

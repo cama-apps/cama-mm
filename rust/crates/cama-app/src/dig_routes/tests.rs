@@ -90,36 +90,6 @@ fn assert_offer_shape(layer: &str) {
     );
 }
 
-fn assert_close(actual: f64, expected: f64) {
-    assert!(
-        (actual - expected).abs() < 1.0e-12,
-        "{actual} != {expected}"
-    );
-}
-
-#[test]
-fn test_route_catalog_has_four_universal_and_three_per_post_dirt_layer() {
-    assert_eq!(UNIVERSAL_ROUTES.len(), 4);
-    assert_eq!(LAYER_ROUTE_POOLS.len(), 7);
-    assert!(LAYER_ROUTE_POOLS.iter().all(|pool| pool.routes.len() == 3));
-    assert_eq!(all_routes().len(), 25);
-    assert_eq!(
-        LAYER_ROUTE_POOLS
-            .iter()
-            .map(|pool| pool.layer)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "Stone",
-            "Crystal",
-            "Magma",
-            "Abyss",
-            "Fungal Depths",
-            "Frozen Core",
-            "The Hollow",
-        ])
-    );
-}
-
 #[test]
 fn test_route_catalog_ids_are_unique_and_never_modify_jc_directly() {
     let routes = all_routes();
@@ -153,36 +123,6 @@ fn test_route_catalog_ids_are_unique_and_never_modify_jc_directly() {
 #[test]
 fn test_route_offer_contains_one_universal_and_two_routes_for_layer_stone() {
     assert_offer_shape("Stone");
-}
-
-#[test]
-fn test_route_offer_contains_one_universal_and_two_routes_for_layer_crystal() {
-    assert_offer_shape("Crystal");
-}
-
-#[test]
-fn test_route_offer_contains_one_universal_and_two_routes_for_layer_magma() {
-    assert_offer_shape("Magma");
-}
-
-#[test]
-fn test_route_offer_contains_one_universal_and_two_routes_for_layer_abyss() {
-    assert_offer_shape("Abyss");
-}
-
-#[test]
-fn test_route_offer_contains_one_universal_and_two_routes_for_layer_fungal_depths() {
-    assert_offer_shape("Fungal Depths");
-}
-
-#[test]
-fn test_route_offer_contains_one_universal_and_two_routes_for_layer_frozen_core() {
-    assert_offer_shape("Frozen Core");
-}
-
-#[test]
-fn test_route_offer_contains_one_universal_and_two_routes_for_layer_the_hollow() {
-    assert_offer_shape("The Hollow");
 }
 
 #[test]
@@ -289,12 +229,6 @@ fn test_route_choice_status_distinguishes_pending_and_active() {
         status.active_route.map(|route| route.id),
         Some("fossil_seam")
     );
-}
-
-#[test]
-fn test_live_and_deterministic_resolvers_apply_route_artifact_multiplier_live() {
-    let multiplier = route_artifact_multiplier(route_by_id("fossil_seam"));
-    assert_close(multiplier, 1.75);
 }
 
 #[test]

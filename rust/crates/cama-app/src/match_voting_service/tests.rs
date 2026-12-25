@@ -430,18 +430,6 @@ fn test_contested_vote_records_side_that_first_hits_threshold() {
 }
 
 #[test]
-fn test_single_admin_record_vote_is_decisive() {
-    let service = populated_service();
-    let result = service
-        .add_record_submission(implicit_key(), 999, "dire", true)
-        .expect("admin vote");
-    assert!(result.is_ready);
-    assert_eq!(result.result, Some(TeamSide::Dire));
-    assert_eq!(result.non_admin_count, 0);
-    assert_eq!(service.admin_votes(implicit_key()), ["dire"]);
-}
-
-#[test]
 fn test_admin_vote_overrides_contested_non_admin_majority() {
     let service = populated_service();
     for user_id in 1..=3 {

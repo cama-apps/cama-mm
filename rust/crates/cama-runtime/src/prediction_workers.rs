@@ -790,7 +790,7 @@ fn market_embed(
         .map_or_else(|| "?".to_owned(), |value| format!("{value}%"));
     InteractionEmbed::titled(format!("📈 Market #{}", market.prediction_id))
         .description(format!("\"{question}\""))
-        .color(0x3498DB)
+        .color(crate::embed_colors::DISCORD_BLUE)
         .field(
             "Current",
             format!(
@@ -857,7 +857,8 @@ fn prediction_digest_message(
                 .to_owned(),
         );
     }
-    let mut embed = InteractionEmbed::titled("📈 Today in prediction markets").color(0x3498DB);
+    let mut embed = InteractionEmbed::titled("📈 Today in prediction markets")
+        .color(crate::embed_colors::DISCORD_BLUE);
     if let Some(market) = biggest {
         let current = market.current_price.unwrap_or_default();
         let previous = market.prev_price.unwrap_or_default();

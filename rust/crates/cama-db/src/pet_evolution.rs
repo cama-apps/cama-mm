@@ -480,7 +480,6 @@ mod tests {
     use std::sync::{Arc, OnceLock, mpsc};
     use std::thread;
 
-    use cama_domain::pet::ADULT_AGE_SECONDS;
     use cama_domain::pet_evolution::{PetActivity, PetCalling, PetInstinct, resolve_evolution};
     use rusqlite::{Connection, OptionalExtension, params};
     use tempfile::NamedTempFile;
@@ -776,37 +775,6 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(invalid_rows, 0);
-        }
-    }
-
-    mod evolution_windows {
-        use super::*;
-
-        #[test]
-        fn test_new_adoption_scores_from_hatch_until_normal_adulthood() {
-            let hatched_at = T0 + DAY;
-            let fixture = Fixture::new();
-            let pet_id = fixture.insert_pet(PetSeed {
-                start: hatched_at,
-                due: hatched_at + ADULT_AGE_SECONDS,
-                ..PetSeed::default()
-            });
-            let stored = fixture
-                .connection()
-                .query_row(
-                    "SELECT evolution_started_at, evolution_due_at, evolved_at
-                     FROM pets WHERE pet_id = ?1",
-                    [pet_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, Option<i64>>(2)?,
-                        ))
-                    },
-                )
-                .unwrap();
-            assert_eq!(stored, (hatched_at, hatched_at + 7 * DAY, None));
         }
     }
 

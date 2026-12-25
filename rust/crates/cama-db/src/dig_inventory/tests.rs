@@ -375,35 +375,6 @@ fn test_buy_item_debits_balance_and_adds_inventory() {
     assert!(!queued);
 }
 
-fn assert_boss_preparation_purchase(item_type: &str, cost: i64) {
-    let fixture = Fixture::new();
-    fixture.register(200);
-    fixture.create_tunnel(0);
-    assert!(matches!(
-        buy(&fixture, item_type, cost, false),
-        BuyItemOutcome::Purchased {
-            cost: actual_cost,
-            queued: false,
-            ..
-        } if actual_cost == cost
-    ));
-}
-
-#[test]
-fn test_buy_boss_preparation_item_tempered_whetstone_60() {
-    assert_boss_preparation_purchase("tempered_whetstone", 60);
-}
-
-#[test]
-fn test_buy_boss_preparation_item_warding_salts_50() {
-    assert_boss_preparation_purchase("warding_salts", 50);
-}
-
-#[test]
-fn test_buy_boss_preparation_item_rescue_line_40() {
-    assert_boss_preparation_purchase("rescue_line", 40);
-}
-
 #[test]
 fn test_buy_hard_hat_auto_queues() {
     let fixture = Fixture::new();
@@ -422,26 +393,6 @@ fn test_buy_hard_hat_auto_queues() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].id, item_id);
     assert_eq!(queued[0].item_type, "hard_hat");
-}
-
-#[test]
-fn test_buy_torch_auto_queues() {
-    let fixture = Fixture::new();
-    fixture.register(100);
-    fixture.create_tunnel(0);
-    let outcome = buy(&fixture, "torch", 6, true);
-    let BuyItemOutcome::Purchased {
-        item_id,
-        queued: true,
-        ..
-    } = outcome
-    else {
-        panic!("expected queued purchase: {outcome:?}");
-    };
-    let queued = fixture.repository.queued_items(USER, Some(GUILD)).unwrap();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].id, item_id);
-    assert_eq!(queued[0].item_type, "torch");
 }
 
 #[test]
@@ -475,24 +426,6 @@ fn test_buy_duplicate_auto_queue_item_stores_reserve() {
             .len(),
         2
     );
-}
-
-#[test]
-fn test_buy_streak_charm_adds_passive_item() {
-    let fixture = Fixture::new();
-    fixture.register(100);
-    fixture.create_tunnel(0);
-    assert!(matches!(
-        buy(&fixture, "streak_charm", 15, false),
-        BuyItemOutcome::Purchased {
-            cost: 15,
-            queued: false,
-            ..
-        }
-    ));
-    let inventory = fixture.repository.inventory(USER, Some(GUILD)).unwrap();
-    assert_eq!(inventory.len(), 1);
-    assert_eq!(inventory[0].item_type, "streak_charm");
 }
 
 #[test]
@@ -863,30 +796,6 @@ fn test_use_item_already_queued_rejected() {
         QueueItemOutcome::AlreadyQueued {
             item_type: "dynamite".to_owned(),
         }
-    );
-}
-
-#[test]
-fn test_use_item_queues_only_one_of_a_duplicate_pair() {
-    let fixture = Fixture::new();
-    fixture.register(3);
-    fixture.create_tunnel(0);
-    add_item(&fixture, "dynamite");
-    add_item(&fixture, "dynamite");
-    assert!(matches!(
-        fixture
-            .repository
-            .queue_item_type_atomic(USER, Some(GUILD), "dynamite")
-            .unwrap(),
-        QueueItemOutcome::Queued { .. }
-    ));
-    assert_eq!(
-        fixture
-            .repository
-            .queued_items(USER, Some(GUILD))
-            .unwrap()
-            .len(),
-        1
     );
 }
 

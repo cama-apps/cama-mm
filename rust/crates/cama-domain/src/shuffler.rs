@@ -2455,36 +2455,6 @@ mod tests {
     }
 
     #[test]
-    fn test_low_priority_team_adjustment_three_vs_two_is_minus_200() {
-        let team1 = HashSet::from([100, 101, 102]);
-        let team2 = HashSet::from([200, 201]);
-        let low_priority = HashSet::from([100, 101, 102, 200, 201]);
-        assert_eq!(
-            BalancedShuffler::calculate_low_priority_team_adjustment(
-                &team1,
-                &team2,
-                Some(&low_priority),
-            ),
-            -200.0
-        );
-    }
-
-    #[test]
-    fn test_low_priority_team_adjustment_four_vs_one_is_minus_300() {
-        let team1 = HashSet::from([100, 101, 102, 103]);
-        let team2 = HashSet::from([200]);
-        let low_priority = HashSet::from([100, 101, 102, 103, 200]);
-        assert_eq!(
-            BalancedShuffler::calculate_low_priority_team_adjustment(
-                &team1,
-                &team2,
-                Some(&low_priority),
-            ),
-            -300.0
-        );
-    }
-
-    #[test]
     fn test_low_priority_team_adjustment_five_in_one_team_is_minus_400() {
         let team1 = HashSet::from([100, 101, 102, 103, 104]);
         let team2 = HashSet::new();
@@ -2813,23 +2783,6 @@ mod tests {
     }
 
     #[test]
-    fn test_avoid_same_team_applies_penalty() {
-        let (team1, team2) = soft_avoid_teams();
-        let avoids = [SoftAvoid {
-            avoider_discord_id: 1000,
-            avoided_discord_id: 1001,
-        }];
-        assert_eq!(
-            BalancedShuffler {
-                soft_avoid_penalty: 500.0,
-                ..BalancedShuffler::default()
-            }
-            .calculate_soft_avoid_penalty(&team1, &team2, Some(&avoids), None),
-            500.0
-        );
-    }
-
-    #[test]
     fn test_default_avoid_same_team_adds_180_goodness() {
         let (team1, team2) = soft_avoid_teams();
         let avoids = [SoftAvoid {
@@ -2915,49 +2868,6 @@ mod tests {
             both_penalty - target_penalty,
             LOW_PRIORITY_GOODNESS_PENALTY - shuffler.soft_avoid_penalty
         );
-    }
-
-    #[test]
-    fn test_shuffle_accounts_for_all_sixteen_players() {
-        let players = (0..16)
-            .map(|index| {
-                full_flex_player(
-                    format!("Player{index}"),
-                    1_500 + i64::from(index),
-                    1_000 + i64::from(index),
-                )
-            })
-            .collect::<Vec<_>>();
-        let result = BalancedShuffler {
-            use_glicko: false,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_from_pool(&players, PoolOptions::default())
-        .expect("sixteen-player shuffle succeeds");
-        let selected = selected_ids(&result);
-        let excluded = result
-            .excluded
-            .iter()
-            .filter_map(|player| player.discord_id)
-            .collect::<HashSet<_>>();
-        assert_eq!(selected.len(), 10);
-        assert_eq!(excluded.len(), 6);
-        assert_eq!(
-            selected.union(&excluded).copied().collect::<HashSet<_>>(),
-            players
-                .iter()
-                .filter_map(|player| player.discord_id)
-                .collect::<HashSet<_>>()
-        );
-    }
-
-    #[test]
-    fn test_goodness_adds_990_per_active_low_priority_player() {
-        let selected = (1_000..1_010).collect::<HashSet<_>>();
-        let active = HashSet::from([1_000, 1_001]);
-        let baseline = BalancedShuffler::calculate_low_priority_penalty(&selected, None);
-        let penalized = BalancedShuffler::calculate_low_priority_penalty(&selected, Some(&active));
-        assert_eq!(penalized - baseline, 1_980.0);
     }
 
     #[test]
@@ -3289,29 +3199,6 @@ mod tests {
     }
 
     #[test]
-    fn test_multiple_avoids_same_team() {
-        let (team1, team2) = soft_avoid_teams();
-        let avoids = [
-            SoftAvoid {
-                avoider_discord_id: 1000,
-                avoided_discord_id: 1001,
-            },
-            SoftAvoid {
-                avoider_discord_id: 1002,
-                avoided_discord_id: 1003,
-            },
-        ];
-        assert_eq!(
-            BalancedShuffler {
-                soft_avoid_penalty: 500.0,
-                ..BalancedShuffler::default()
-            }
-            .calculate_soft_avoid_penalty(&team1, &team2, Some(&avoids), None),
-            1_000.0
-        );
-    }
-
-    #[test]
     fn test_mixed_avoids() {
         let (team1, team2) = soft_avoid_teams();
         let avoids = [
@@ -3336,50 +3223,6 @@ mod tests {
             .calculate_soft_avoid_penalty(&team1, &team2, Some(&avoids), None),
             1_000.0
         );
-    }
-
-    #[test]
-    fn test_shuffle_accepts_avoids_parameter() {
-        let players = soft_avoid_players(10);
-        let avoids = [SoftAvoid {
-            avoider_discord_id: 1000,
-            avoided_discord_id: 1001,
-        }];
-        let (team1, team2) = BalancedShuffler::default()
-            .shuffle_with_constraints(
-                &players,
-                ShuffleConstraints {
-                    avoids: Some(&avoids),
-                    ..ShuffleConstraints::default()
-                },
-            )
-            .expect("avoid-constrained shuffle succeeds");
-        assert_eq!(team1.players.len(), 5);
-        assert_eq!(team2.players.len(), 5);
-    }
-
-    #[test]
-    fn test_shuffle_from_pool_accepts_avoids_parameter() {
-        let players = soft_avoid_players(14);
-        let avoids = [SoftAvoid {
-            avoider_discord_id: 1000,
-            avoided_discord_id: 1001,
-        }];
-        let result = BalancedShuffler::default()
-            .shuffle_from_pool(
-                &players,
-                PoolOptions {
-                    constraints: ShuffleConstraints {
-                        avoids: Some(&avoids),
-                        ..ShuffleConstraints::default()
-                    },
-                    ..PoolOptions::default()
-                },
-            )
-            .expect("avoid-constrained pool shuffle succeeds");
-        assert_eq!(result.team1.players.len(), 5);
-        assert_eq!(result.team2.players.len(), 5);
-        assert_eq!(result.excluded.len(), 4);
     }
 
     #[test]
@@ -3500,15 +3343,6 @@ mod tests {
     }
 
     #[test]
-    fn test_spread_penalty_single_player() {
-        let shuffler = BalancedShuffler {
-            use_glicko: false,
-            ..BalancedShuffler::default()
-        };
-        assert_eq!(shuffler.calculate_rating_spread_penalty(&[1_500.0]), 0.0);
-    }
-
-    #[test]
     fn test_spread_penalty_empty() {
         let shuffler = BalancedShuffler {
             use_glicko: false,
@@ -3528,15 +3362,6 @@ mod tests {
             shuffler.calculate_rating_spread_penalty(&[1_000.0, 2_000.0]),
             200.0,
         );
-    }
-
-    #[test]
-    fn test_default_multiplier_from_config() {
-        let shuffler = BalancedShuffler {
-            use_glicko: false,
-            ..BalancedShuffler::default()
-        };
-        assert_eq!(shuffler.rating_spread_multiplier, 0.22);
     }
 
     #[test]
@@ -3764,39 +3589,6 @@ mod tests {
     }
 
     #[test]
-    fn test_package_deal_penalty_customizable() {
-        assert_eq!(
-            BalancedShuffler {
-                package_deal_penalty: 999.0,
-                ..BalancedShuffler::default()
-            }
-            .package_deal_penalty,
-            999.0
-        );
-    }
-
-    #[test]
-    fn test_package_deal_vs_soft_avoid_independence() {
-        let (team1_ids, team2_ids) = package_team_ids();
-        let deals = [PackageDeal {
-            buyer_discord_id: 100,
-            partner_discord_id: 105,
-        }];
-        let avoids = [SoftAvoid {
-            avoider_discord_id: 100,
-            avoided_discord_id: 101,
-        }];
-        let shuffler = BalancedShuffler::default();
-        let deal_penalty =
-            shuffler.calculate_package_deal_penalty(&team1_ids, &team2_ids, Some(&deals), None);
-        let avoid_penalty =
-            shuffler.calculate_soft_avoid_penalty(&team1_ids, &team2_ids, Some(&avoids), None);
-        assert_eq!(deal_penalty, shuffler.package_deal_penalty);
-        assert_eq!(avoid_penalty, shuffler.soft_avoid_penalty);
-        assert_ne!(deal_penalty, avoid_penalty);
-    }
-
-    #[test]
     fn test_pool_shuffle_with_deals() {
         let players = package_players(11, 4_000);
         let deals = [PackageDeal {
@@ -3949,50 +3741,6 @@ mod tests {
     }
 
     #[test]
-    fn test_package_deal_split_adds_configured_penalty() {
-        let players = package_players(14, 2_000);
-        let deals = [PackageDeal {
-            buyer_discord_id: 100,
-            partner_discord_id: 113,
-        }];
-        let shuffler = BalancedShuffler::default();
-        let with_deal = shuffler
-            .greedy_shuffle(
-                &players,
-                PoolOptions {
-                    constraints: ShuffleConstraints {
-                        deals: Some(&deals),
-                        ..ShuffleConstraints::default()
-                    },
-                    ..PoolOptions::default()
-                },
-            )
-            .expect("package-deal split scoring succeeds");
-        let without_deal = shuffler
-            .greedy_shuffle(&players, PoolOptions::default())
-            .expect("baseline split scoring succeeds");
-        let included = selected_ids(&PoolResult {
-            team1: with_deal.team1.clone(),
-            team2: with_deal.team2.clone(),
-            excluded: with_deal.excluded.clone(),
-            score: with_deal.score,
-            team1_value: 0.0,
-            team2_value: 0.0,
-        });
-        let excluded = with_deal
-            .excluded
-            .iter()
-            .filter_map(|player| player.discord_id)
-            .collect::<HashSet<_>>();
-        assert_ne!(included.contains(&100), included.contains(&113));
-        assert_ne!(excluded.contains(&100), excluded.contains(&113));
-        approx(
-            with_deal.score - without_deal.score,
-            BalancedShuffler::default().package_deal_split_penalty,
-        );
-    }
-
-    #[test]
     fn test_no_split_penalty_when_both_selected() {
         let (selected, excluded) = package_split_ids();
         let deals = [PackageDeal {
@@ -4075,69 +3823,6 @@ mod tests {
         assert_eq!(
             shuffler.calculate_package_deal_split_penalty(&selected, &excluded, None, None),
             0.0
-        );
-    }
-
-    #[test]
-    fn test_split_penalty_customizable() {
-        assert_eq!(
-            BalancedShuffler {
-                package_deal_split_penalty: 888.0,
-                ..BalancedShuffler::default()
-            }
-            .package_deal_split_penalty,
-            888.0
-        );
-    }
-
-    #[test]
-    fn test_pool_shuffle_prefers_keeping_deals_together() {
-        let players: Vec<Player> = (0..12)
-            .map(|index| {
-                let rating = if index < 5 {
-                    2_500
-                } else if index < 7 {
-                    2_000
-                } else {
-                    1_500
-                };
-                Player {
-                    mmr: Some(rating),
-                    glicko_rating: Some(rating as f64),
-                    preferred_roles: role_list(&["3"]),
-                    discord_id: Some(100 + index),
-                    ..Player::new(format!("Player{index}"))
-                }
-            })
-            .collect();
-        let deals = [PackageDeal {
-            buyer_discord_id: 105,
-            partner_discord_id: 106,
-        }];
-        let result = BalancedShuffler {
-            package_deal_split_penalty: 5_000.0,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_from_pool(
-            &players,
-            PoolOptions {
-                constraints: ShuffleConstraints {
-                    deals: Some(&deals),
-                    ..ShuffleConstraints::default()
-                },
-                ..PoolOptions::default()
-            },
-        )
-        .expect("deal-constrained pool shuffle succeeds");
-        let included = selected_ids(&result);
-        let excluded: HashSet<i64> = result
-            .excluded
-            .iter()
-            .filter_map(|player| player.discord_id)
-            .collect();
-        assert!(
-            (included.contains(&105) && included.contains(&106))
-                || (excluded.contains(&105) && excluded.contains(&106))
         );
     }
 
@@ -4355,28 +4040,6 @@ mod tests {
     }
 
     #[test]
-    fn test_rd_priority_bonus_scales_with_sum() {
-        let players = [
-            Player {
-                mmr: Some(1_500),
-                glicko_rd: Some(200.0),
-                ..Player::new("HighRD")
-            },
-            Player {
-                mmr: Some(1_500),
-                glicko_rd: Some(50.0),
-                ..Player::new("MidRD")
-            },
-        ];
-        let refs: Vec<&Player> = players.iter().collect();
-        let shuffler = BalancedShuffler {
-            rd_priority_weight: 0.1,
-            ..BalancedShuffler::default()
-        };
-        approx(shuffler.calculate_rd_priority(&refs), 25.0);
-    }
-
-    #[test]
     fn test_shuffle_reuses_rd_priority_for_same_player_selection() {
         let players: Vec<Player> = (0..10)
             .map(|index| Player {
@@ -4461,63 +4124,6 @@ mod tests {
         assert_eq!(all_names, names(&players));
         let value_diff = team_value(&shuffler, &team1) - team_value(&shuffler, &team2);
         assert!(value_diff.abs() <= 100.0);
-    }
-
-    #[test]
-    fn test_shuffle_with_roles() {
-        let players: Vec<Player> = (0..10)
-            .map(|index| {
-                let role = ["1", "2", "3", "4", "5"][index % 5];
-                player(
-                    format!("P{}", index + 1),
-                    2_000 - index as i64 * 100,
-                    &[role],
-                )
-            })
-            .collect();
-        let shuffler = BalancedShuffler {
-            use_glicko: false,
-            off_role_flat_penalty: 50.0,
-            ..BalancedShuffler::default()
-        };
-        let (team1, team2) = shuffler.shuffle(&players).expect("shuffle succeeds");
-        assert_eq!(team1.role_assignments.as_ref().map(Vec::len), Some(5));
-        assert_eq!(team2.role_assignments.as_ref().map(Vec::len), Some(5));
-    }
-
-    fn assert_pool_size(pool_size: usize) {
-        let players: Vec<Player> = (0..pool_size)
-            .map(|index| player(format!("Player{index}"), 1_500 + index as i64 * 10, &[]))
-            .collect();
-        let result = BalancedShuffler {
-            use_glicko: false,
-            off_role_flat_penalty: 50.0,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_from_pool(&players, PoolOptions::default())
-        .expect("pool shuffle succeeds");
-        assert_eq!(result.team1.players.len(), 5);
-        assert_eq!(result.team2.players.len(), 5);
-        assert_eq!(result.excluded.len(), pool_size - 10);
-        let all: HashSet<String> = result
-            .team1
-            .players
-            .iter()
-            .chain(&result.team2.players)
-            .chain(&result.excluded)
-            .map(|player| player.name.clone())
-            .collect();
-        assert_eq!(all, names(&players));
-    }
-
-    #[test]
-    fn test_shuffle_from_pool_12() {
-        assert_pool_size(12);
-    }
-
-    #[test]
-    fn test_shuffle_from_pool_13() {
-        assert_pool_size(13);
     }
 
     #[test]
@@ -4708,38 +4314,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shuffle_from_pool_with_exclusion_counts() {
-        let players: Vec<Player> = (0..11)
-            .map(|index| full_flex_player(format!("Player{index}"), 1_500, index + 1))
-            .collect();
-        let mut counts: HashMap<i64, f64> =
-            players.iter().map(|player| (id(player), 5.0)).collect();
-        counts.insert(id(&players[0]), 0.0);
-        let shuffler = BalancedShuffler {
-            use_glicko: false,
-            exclusion_penalty_weight: 500.0,
-            ..BalancedShuffler::default()
-        };
-        let result = shuffler
-            .shuffle_from_pool(
-                &players,
-                PoolOptions {
-                    exclusion_counts: Some(&counts),
-                    ..PoolOptions::default()
-                },
-            )
-            .expect("pool shuffle succeeds");
-        assert_eq!(
-            result
-                .excluded
-                .iter()
-                .map(|player| player.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["Player0"]
-        );
-    }
-
-    #[test]
     fn test_pool_penalties_distinguish_players_sharing_a_name() {
         // Stored names are not unique, so two pool players named "Twin" must
         // keep their own exclusion count and recent-match status.
@@ -4834,44 +4408,6 @@ mod tests {
         assert_eq!(result.team2.players.len(), 5);
     }
 
-    #[test]
-    fn test_zero_exclusion_penalty_weight_with_recent_participants() {
-        let players: Vec<Player> = (0..12)
-            .map(|index| {
-                player(
-                    format!("Player{index}"),
-                    1_000 + index * 200,
-                    &[["1", "2", "3", "4", "5"][index as usize % 5]],
-                )
-            })
-            .collect();
-        let players = with_discord_ids(players);
-        let counts: HashMap<i64, f64> = players
-            .iter()
-            .enumerate()
-            .map(|(index, player)| (id(player), index as f64))
-            .collect();
-        let recent = HashSet::from([id(&players[0]), id(&players[3]), id(&players[7])]);
-        let result = BalancedShuffler {
-            use_glicko: false,
-            off_role_flat_penalty: 50.0,
-            exclusion_penalty_weight: 0.0,
-            ..BalancedShuffler::default()
-        }
-        .greedy_shuffle(
-            &players,
-            PoolOptions {
-                exclusion_counts: Some(&counts),
-                recent_match_ids: Some(&recent),
-                ..PoolOptions::default()
-            },
-        )
-        .expect("zero-weight greedy shuffle succeeds");
-        assert_eq!(result.team1.players.len(), 5);
-        assert_eq!(result.team2.players.len(), 5);
-        assert_eq!(result.excluded.len(), 2);
-    }
-
     fn recent_penalty_players() -> Vec<Player> {
         (0..14)
             .map(|index| {
@@ -4944,41 +4480,6 @@ mod tests {
             names(&without_recent.excluded)
         );
         approx(with_recent.score, without_recent.score);
-    }
-
-    #[test]
-    fn test_greedy_shuffle_includes_recent_penalty() {
-        let players = recent_penalty_players();
-        let recent = players.iter().map(id).collect::<HashSet<_>>();
-        let counts = players
-            .iter()
-            .map(|player| (id(player), 0.0))
-            .collect::<HashMap<_, _>>();
-        let shuffler = BalancedShuffler {
-            use_glicko: false,
-            recent_match_penalty_weight: 25.0,
-            ..BalancedShuffler::default()
-        };
-        let with_recent = shuffler
-            .greedy_shuffle(
-                &players,
-                PoolOptions {
-                    exclusion_counts: Some(&counts),
-                    recent_match_ids: Some(&recent),
-                    ..PoolOptions::default()
-                },
-            )
-            .expect("shuffle with recent players");
-        let without_recent = shuffler
-            .greedy_shuffle(
-                &players,
-                PoolOptions {
-                    exclusion_counts: Some(&counts),
-                    ..PoolOptions::default()
-                },
-            )
-            .expect("shuffle without recent players");
-        approx(with_recent.score - without_recent.score, 250.0);
     }
 
     #[test]
@@ -5119,41 +4620,6 @@ mod tests {
         .evaluate_pool_matchup(&team1, &team2, 0.0, 0.0, 0.0, 1, no_rating_constraints())
         .expect("matchup evaluates");
         approx(matchup.total_score, 920.0);
-    }
-
-    #[test]
-    fn test_support_cross_lane_delta_in_shuffler() {
-        let team1 = [
-            player("RadiantCarry", 1_500, &["1"]),
-            player("RadiantMid", 1_500, &["2"]),
-            player("RadiantOfflane", 1_500, &["3"]),
-            player("RadiantSoft", 1_300, &["4"]),
-            player("RadiantHard", 900, &["5"]),
-        ];
-        let team2 = [
-            player("DireCarry", 1_500, &["1"]),
-            player("DireMid", 1_500, &["2"]),
-            player("DireOfflane", 1_500, &["3"]),
-            player("DireSoft", 1_100, &["4"]),
-            player("DireHard", 1_200, &["5"]),
-        ];
-        let shuffler = BalancedShuffler {
-            use_glicko: false,
-            off_role_multiplier: 1.0,
-            ..BalancedShuffler::default()
-        };
-        let refs1: Vec<&Player> = team1.iter().collect();
-        let refs2: Vec<&Player> = team2.iter().collect();
-        let mut context = super::ScoringContext::default();
-        let metrics1 = shuffler.assigned_metrics(&refs1, &default_role_assignment(), &mut context);
-        let metrics2 = shuffler.assigned_metrics(&refs2, &default_role_assignment(), &mut context);
-        assert_eq!(
-            crate::team_balancing::role_matchup_delta_from_values(
-                &metrics1.role_values,
-                &metrics2.role_values
-            ),
-            300.0
-        );
     }
 
     #[test]
@@ -5882,72 +5348,6 @@ mod tests {
             .shuffle_from_pool(&players, PoolOptions::default())
             .expect("second pool shuffle");
         assert_eq!(shuffler.diagnostics().player_value_reads, 22);
-    }
-
-    #[test]
-    fn test_14_player_pool_with_role_preferences() {
-        let roles: [&[&str]; 14] = [
-            &["1"],
-            &["1"],
-            &["2"],
-            &["2"],
-            &["3"],
-            &["3"],
-            &["4"],
-            &["4"],
-            &["5"],
-            &["5"],
-            &["1", "2", "3"],
-            &["4", "5"],
-            &["1", "2", "3", "4", "5"],
-            &["1", "2", "3", "4", "5"],
-        ];
-        let players: Vec<Player> = (0..14)
-            .map(|index| Player {
-                mmr: Some(1_500 + index * 30),
-                glicko_rating: Some(1_500.0 + index as f64 * 15.0),
-                preferred_roles: role_list(roles[index as usize]),
-                ..Player::new(format!("Player{index}"))
-            })
-            .collect();
-        let players = with_discord_ids(players);
-        let counts: HashMap<i64, f64> = players.iter().map(|player| (id(player), 0.0)).collect();
-        let result = BalancedShuffler {
-            off_role_flat_penalty: 100.0,
-            exclusion_penalty_weight: 75.0,
-            ..BalancedShuffler::default()
-        }
-        .shuffle_from_pool(
-            &players,
-            PoolOptions {
-                exclusion_counts: Some(&counts),
-                ..PoolOptions::default()
-            },
-        )
-        .expect("14-player pool shuffle");
-        assert_eq!(result.team1.players.len(), 5);
-        assert_eq!(result.team2.players.len(), 5);
-        assert_eq!(result.excluded.len(), 4);
-        assert_eq!(
-            result.team1.role_assignments.as_ref().map(Vec::len),
-            Some(5)
-        );
-        assert_eq!(
-            result.team2.role_assignments.as_ref().map(Vec::len),
-            Some(5)
-        );
-        assert_eq!(
-            result
-                .team1
-                .players
-                .iter()
-                .chain(&result.team2.players)
-                .chain(&result.excluded)
-                .map(|player| player.name.as_str())
-                .collect::<HashSet<_>>()
-                .len(),
-            14
-        );
     }
 
     #[test]

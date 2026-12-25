@@ -197,7 +197,25 @@ pub fn build_public_event_embed(status: &PolicyStatus, icon_url: Option<&str>) -
     }
 }
 
-fn relative_effect(multiplier: f64, lower: &str, higher: &str) -> Option<String> {
+/// Effect figures rendered in public economy-event announcements.
+#[derive(Clone, Copy, Debug)]
+pub struct PublicEconomyEffectInputs {
+    pub reward_multiplier: f64,
+    pub gamba_win_multiplier: f64,
+    pub gamba_loss_multiplier: f64,
+    pub bet_payout_multiplier: f64,
+    pub prediction_payout_multiplier: f64,
+    pub prediction_depth_multiplier: Option<f64>,
+    pub prediction_spread_ticks_delta: i64,
+    pub reserve_voting_disabled: bool,
+    pub reserve_burn_jc: i64,
+    pub wallet_collection_jc: i64,
+    pub wallet_burn_jc: i64,
+    pub reserve_release_jc: i64,
+}
+
+#[must_use]
+pub fn format_relative_effect(multiplier: f64, lower: &str, higher: &str) -> Option<String> {
     let change = (multiplier - 1.0) * 100.0;
     if change.abs() < 0.05 {
         return None;
@@ -214,28 +232,36 @@ fn relative_effect(multiplier: f64, lower: &str, higher: &str) -> Option<String>
     ))
 }
 
-fn event_effect_lines(event: &EconomyEvent) -> Vec<String> {
-    let effects = event.effects;
+#[must_use]
+pub fn format_public_event_effect_lines(effects: PublicEconomyEffectInputs) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Some(effect) = relative_effect(effects.reward_multiplier, "lower", "higher") {
+    if let Some(effect) = format_relative_effect(effects.reward_multiplier, "lower", "higher") {
         lines.push(format!("🎁 Generated rewards are {effect}."));
     }
     let mut gamba = Vec::new();
-    if let Some(effect) = relative_effect(effects.gamba_win_multiplier, "lower", "higher") {
+    if let Some(effect) = format_relative_effect(effects.gamba_win_multiplier, "lower", "higher") {
         gamba.push(format!("wins {effect}"));
     }
-    if let Some(effect) = relative_effect(effects.gamba_loss_multiplier, "softer", "harsher") {
+    if let Some(effect) = format_relative_effect(effects.gamba_loss_multiplier, "softer", "harsher")
+    {
         gamba.push(format!("losses {effect}"));
     }
     if !gamba.is_empty() {
         lines.push(format!("🎰 Gamba: {}.", gamba.join(", ")));
     }
-    if let Some(effect) = relative_effect(effects.bet_payout_multiplier, "lower", "higher") {
+    if let Some(effect) = format_relative_effect(effects.bet_payout_multiplier, "lower", "higher") {
         lines.push(format!("⚔️ Match-bet payouts are {effect}."));
     }
     let mut prediction = Vec::new();
-    if let Some(effect) = relative_effect(effects.prediction_payout_multiplier, "lower", "higher") {
+    if let Some(effect) =
+        format_relative_effect(effects.prediction_payout_multiplier, "lower", "higher")
+    {
         prediction.push(format!("resolution payouts {effect}"));
+    }
+    if let Some(depth) = effects.prediction_depth_multiplier
+        && let Some(effect) = format_relative_effect(depth, "thinner", "deeper")
+    {
+        prediction.push(format!("liquidity {effect}"));
     }
     let spread = effects.prediction_spread_ticks_delta;
     if spread != 0 {
@@ -248,10 +274,7 @@ fn event_effect_lines(event: &EconomyEvent) -> Vec<String> {
     if !prediction.is_empty() {
         lines.push(format!("📈 Prediction markets: {}.", prediction.join(", ")));
     }
-    let voting_disabled = effects.reserve_voting_disabled.unwrap_or(
-        event.direction == EconomyDirection::Deflationary && event.severity.clamp(1, 5) >= 3,
-    );
-    if voting_disabled {
+    if effects.reserve_voting_disabled {
         lines.push("🏛️ Jopacoin Reserve allocation voting is suspended.".to_owned());
     }
     if lines.is_empty() {
@@ -260,7 +283,8 @@ fn event_effect_lines(event: &EconomyEvent) -> Vec<String> {
     lines
 }
 
-fn immediate_effect_text(effects: &EconomyEffects) -> String {
+#[must_use]
+pub fn format_immediate_effect_text(effects: PublicEconomyEffectInputs) -> String {
     let mut actions = Vec::new();
     if effects.reserve_burn_jc != 0 {
         actions.push(format!(
@@ -292,6 +316,47 @@ fn immediate_effect_text(effects: &EconomyEffects) -> String {
     } else {
         format!("The spell took immediate hold: {}.", actions.join("; "))
     }
+}
+
+fn event_effect_inputs(event: &EconomyEvent) -> PublicEconomyEffectInputs {
+    let effects = event.effects;
+    PublicEconomyEffectInputs {
+        reward_multiplier: effects.reward_multiplier,
+        gamba_win_multiplier: effects.gamba_win_multiplier,
+        gamba_loss_multiplier: effects.gamba_loss_multiplier,
+        bet_payout_multiplier: effects.bet_payout_multiplier,
+        prediction_payout_multiplier: effects.prediction_payout_multiplier,
+        prediction_depth_multiplier: None,
+        prediction_spread_ticks_delta: i64::from(effects.prediction_spread_ticks_delta),
+        reserve_voting_disabled: effects.reserve_voting_disabled.unwrap_or(
+            event.direction == EconomyDirection::Deflationary && event.severity.clamp(1, 5) >= 3,
+        ),
+        reserve_burn_jc: effects.reserve_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
+        wallet_burn_jc: effects.wallet_burn_jc,
+        reserve_release_jc: effects.reserve_release_jc,
+    }
+}
+
+fn event_effect_lines(event: &EconomyEvent) -> Vec<String> {
+    format_public_event_effect_lines(event_effect_inputs(event))
+}
+
+fn immediate_effect_text(effects: &EconomyEffects) -> String {
+    format_immediate_effect_text(PublicEconomyEffectInputs {
+        reward_multiplier: effects.reward_multiplier,
+        gamba_win_multiplier: effects.gamba_win_multiplier,
+        gamba_loss_multiplier: effects.gamba_loss_multiplier,
+        bet_payout_multiplier: effects.bet_payout_multiplier,
+        prediction_payout_multiplier: effects.prediction_payout_multiplier,
+        prediction_depth_multiplier: None,
+        prediction_spread_ticks_delta: i64::from(effects.prediction_spread_ticks_delta),
+        reserve_voting_disabled: false,
+        reserve_burn_jc: effects.reserve_burn_jc,
+        wallet_collection_jc: effects.wallet_collection_jc,
+        wallet_burn_jc: effects.wallet_burn_jc,
+        reserve_release_jc: effects.reserve_release_jc,
+    })
 }
 
 #[must_use]

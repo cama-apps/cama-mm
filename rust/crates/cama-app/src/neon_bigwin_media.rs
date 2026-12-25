@@ -5,20 +5,16 @@
 //! palette and a bundled terminal glyph set: the runtime neither shells out to
 //! Python nor depends on font discovery to render a Discord attachment.
 
-use std::borrow::Cow;
-
 use cama_domain::pixel_font;
-use gif::{Encoder, Frame, Repeat};
 use thiserror::Error;
 
-use crate::neon_degen::GifAsset;
+use crate::neon_degen::{GifAsset, NeonCanvas, TinyRandom, apply_glitch, try_render_indexed_gif};
 
 pub const BIG_WIN_WIDTH: u16 = 400;
 pub const BIG_WIN_HEIGHT: u16 = 300;
 pub const BIG_WIN_FRAME_COUNT: usize = 40;
 pub const BIG_WIN_FINAL_HOLD_MS: u32 = 60_000;
 
-const PIXEL_COUNT: usize = BIG_WIN_WIDTH as usize * BIG_WIN_HEIGHT as usize;
 const CRT_BLACK: u8 = 0;
 const NEON_GREEN: u8 = 1;
 const NEON_CYAN: u8 = 2;
@@ -80,7 +76,7 @@ pub struct BigWinScene {
 
 impl BigWinScene {
     #[must_use]
-    pub fn new(name: &str, _payout: i64, source: BigWinSource, flavor: BigWinFlavor) -> Self {
+    pub fn new(name: &str, source: BigWinSource, flavor: BigWinFlavor) -> Self {
         let source_line = match source {
             BigWinSource::Match => "MATCH SETTLED",
             BigWinSource::Prediction => "MARKET RESOLVED",
@@ -118,38 +114,31 @@ pub fn render_big_win(
     source: BigWinSource,
     flavor: BigWinFlavor,
 ) -> Result<GifAsset, BigWinRenderError> {
-    let scene = BigWinScene::new(name, payout, source, flavor);
+    let scene = BigWinScene::new(name, source, flavor);
     let durations = frame_durations_ms();
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = Encoder::new(&mut bytes, BIG_WIN_WIDTH, BIG_WIN_HEIGHT, PALETTE)?;
-        // Pillow writes NETSCAPE loop=1 for this generator. Together with the
-        // 60-second terminal frame this preserves the production animation.
-        encoder.set_repeat(Repeat::Finite(1))?;
-        let entropy = scene_entropy(name, payout, source, flavor);
-        for (frame_index, duration_ms) in durations.iter().copied().enumerate() {
+    let entropy = scene_entropy(name, payout, source, flavor);
+    try_render_indexed_gif(
+        scene.kind,
+        BIG_WIN_WIDTH,
+        BIG_WIN_HEIGHT,
+        PALETTE,
+        &durations,
+        |frame_index| {
             let mut pixels = render_frame(&scene, payout, frame_index, entropy);
             apply_scanlines(&mut pixels);
             if frame_index == 26 {
-                apply_glitch(&mut pixels, entropy);
+                apply_glitch(
+                    &mut pixels,
+                    BIG_WIN_WIDTH,
+                    BIG_WIN_HEIGHT,
+                    entropy ^ 0xa11c_e5ed_5eed,
+                    7,
+                );
             }
-            let mut frame = Frame {
-                width: BIG_WIN_WIDTH,
-                height: BIG_WIN_HEIGHT,
-                delay: u16::try_from(duration_ms / 10)
-                    .expect("Neon GIF duration fits the GIF centisecond field"),
-                buffer: Cow::Owned(pixels),
-                ..Frame::default()
-            };
-            frame.dispose = gif::DisposalMethod::Keep;
-            encoder.write_frame(&frame)?;
-        }
-    }
-    Ok(GifAsset {
-        kind: scene.kind,
-        bytes,
-        frame_durations_ms: durations,
-    })
+            pixels
+        },
+    )
+    .map_err(BigWinRenderError::from)
 }
 
 #[must_use]
@@ -166,56 +155,89 @@ pub fn frame_durations_ms() -> Vec<u32> {
 }
 
 fn render_frame(scene: &BigWinScene, payout: i64, frame_index: usize, entropy: u64) -> Vec<u8> {
-    let mut canvas = Canvas::new();
+    let mut canvas = NeonCanvas::with_size(BIG_WIN_WIDTH, BIG_WIN_HEIGHT);
     match frame_index {
         0..=7 => render_reconciling(&mut canvas, scene, frame_index),
         8..=25 => render_count_up(&mut canvas, scene, payout, frame_index - 8),
         26..=39 => render_banner(&mut canvas, scene, payout, frame_index - 26, entropy),
         _ => unreachable!("frame index is bounded by BIG_WIN_FRAME_COUNT"),
     }
-    canvas.pixels
+    canvas.into_pixels()
 }
 
-fn render_reconciling(canvas: &mut Canvas, scene: &BigWinScene, frame: usize) {
-    canvas.text_centered("JOPA-T/v3.7 LEDGER", 24, NEON_GREEN, 2, true);
-    canvas.text_left(&scene.source_progress_line, 24, 70, DIM_GREEN, 2, false);
-    canvas.text_left(&scene.reconcile_client_line, 24, 92, DIM_GREEN, 2, false);
+fn render_reconciling(canvas: &mut NeonCanvas, scene: &BigWinScene, frame: usize) {
+    draw_glow_text_centered(canvas, "JOPA-T/v3.7 LEDGER", 24, NEON_GREEN, 2, true);
+    draw_glow_text(
+        canvas,
+        &scene.source_progress_line,
+        24,
+        70,
+        DIM_GREEN,
+        2,
+        false,
+    );
+    draw_glow_text(
+        canvas,
+        &scene.reconcile_client_line,
+        24,
+        92,
+        DIM_GREEN,
+        2,
+        false,
+    );
     if frame.is_multiple_of(2) {
-        canvas.text_left("> reconciling _", 24, 114, NEON_GREEN, 2, false);
+        draw_glow_text(canvas, "> reconciling _", 24, 114, NEON_GREEN, 2, false);
     }
 }
 
-fn render_count_up(canvas: &mut Canvas, scene: &BigWinScene, payout: i64, frame: usize) {
-    canvas.text_centered(scene.source_line, 32, DIM_GREEN, 2, false);
+fn render_count_up(canvas: &mut NeonCanvas, scene: &BigWinScene, payout: i64, frame: usize) {
+    draw_glow_text_centered(canvas, scene.source_line, 32, DIM_GREEN, 2, false);
     let shown = payout.saturating_mul(i64::try_from(frame + 1).unwrap_or(18)) / 18;
-    canvas.text_centered(
+    draw_glow_text_centered(
+        canvas,
         &cama_domain::formatting::format_grouped_signed(shown),
         128,
         scene.accent,
         4,
         true,
     );
-    canvas.text_centered("JOPACOIN", 166, DIM_CYAN, 2, false);
+    draw_glow_text_centered(canvas, "JOPACOIN", 166, DIM_CYAN, 2, false);
 }
 
 fn render_banner(
-    canvas: &mut Canvas,
+    canvas: &mut NeonCanvas,
     scene: &BigWinScene,
     payout: i64,
     frame: usize,
     entropy: u64,
 ) {
     let flash = frame.is_multiple_of(2);
-    canvas.text_centered("==============================", 40, DIM_GREEN, 1, false);
-    canvas.text_centered(
+    draw_glow_text_centered(
+        canvas,
+        "==============================",
+        40,
+        DIM_GREEN,
+        1,
+        false,
+    );
+    draw_glow_text_centered(
+        canvas,
         scene.banner,
         68,
         if flash { scene.accent } else { NEON_YELLOW },
         3,
         true,
     );
-    canvas.text_centered("==============================", 104, DIM_GREEN, 1, false);
-    canvas.text_centered(
+    draw_glow_text_centered(
+        canvas,
+        "==============================",
+        104,
+        DIM_GREEN,
+        1,
+        false,
+    );
+    draw_glow_text_centered(
+        canvas,
         &format!(
             "{} jc",
             cama_domain::formatting::format_grouped_signed(payout)
@@ -225,7 +247,7 @@ fn render_banner(
         2,
         true,
     );
-    canvas.text_centered(&scene.client_line, 165, DIM_GREEN, 2, false);
+    draw_glow_text_centered(canvas, &scene.client_line, 165, DIM_GREEN, 2, false);
     if flash {
         let mut random = TinyRandom::new(entropy ^ (frame as u64).wrapping_mul(0x9e37_79b9));
         for _ in 0..30 {
@@ -236,65 +258,45 @@ fn render_banner(
                 1 => NEON_CYAN,
                 _ => NEON_YELLOW,
             };
-            canvas.set(x, y, color);
+            canvas.pixel(x, y, color);
         }
     }
-    canvas.text_centered("JOPA-T/v3.7", 276, DIM_GREEN, 2, false);
+    draw_glow_text_centered(canvas, "JOPA-T/v3.7", 276, DIM_GREEN, 2, false);
 }
 
-struct Canvas {
-    pixels: Vec<u8>,
+fn draw_glow_text_centered(
+    canvas: &mut NeonCanvas,
+    text: &str,
+    y: i32,
+    color: u8,
+    scale: i32,
+    bold: bool,
+) {
+    let width = pixel_font::text_width(text, scale);
+    let x = (i32::from(BIG_WIN_WIDTH) - width) / 2;
+    draw_glow_text(canvas, text, x, y, color, scale, bold);
 }
 
-impl Canvas {
-    fn new() -> Self {
-        Self {
-            pixels: vec![CRT_BLACK; PIXEL_COUNT],
+fn draw_glow_text(
+    canvas: &mut NeonCanvas,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: u8,
+    scale: i32,
+    bold: bool,
+) {
+    let glow = match color {
+        NEON_GREEN | NEON_YELLOW => Some(GREEN_GLOW),
+        NEON_CYAN => Some(DIM_CYAN),
+        _ => None,
+    };
+    if let Some(glow) = glow {
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            canvas.flat_text(text, x + dx, y + dy, glow, scale, bold);
         }
     }
-
-    fn set(&mut self, x: i32, y: i32, color: u8) {
-        let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
-            return;
-        };
-        if x < BIG_WIN_WIDTH as usize && y < BIG_WIN_HEIGHT as usize {
-            self.pixels[y * BIG_WIN_WIDTH as usize + x] = color;
-        }
-    }
-
-    fn text_left(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        self.text(text, x, y, color, scale, bold);
-    }
-
-    fn text_centered(&mut self, text: &str, y: i32, color: u8, scale: i32, bold: bool) {
-        let width = pixel_font::text_width(text, scale);
-        let x = (i32::from(BIG_WIN_WIDTH) - width) / 2;
-        self.text(text, x, y, color, scale, bold);
-    }
-
-    fn text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        let glow = match color {
-            NEON_GREEN | NEON_YELLOW => Some(GREEN_GLOW),
-            NEON_CYAN => Some(DIM_CYAN),
-            _ => None,
-        };
-        if let Some(glow) = glow {
-            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                self.flat_text(text, x + dx, y + dy, glow, scale, bold);
-            }
-        }
-        self.flat_text(text, x, y, color, scale, bold);
-    }
-
-    fn flat_text(&mut self, text: &str, x: i32, y: i32, color: u8, scale: i32, bold: bool) {
-        for (left, top) in pixel_font::cells(text, x, y, scale) {
-            for y in top..top + scale {
-                for x in left..left + scale + i32::from(bold) {
-                    self.set(x, y, color);
-                }
-            }
-        }
-    }
+    canvas.flat_text(text, x, y, color, scale, bold);
 }
 
 fn apply_scanlines(pixels: &mut [u8]) {
@@ -314,53 +316,10 @@ fn apply_scanlines(pixels: &mut [u8]) {
     }
 }
 
-fn apply_glitch(pixels: &mut [u8], entropy: u64) {
-    let original = pixels.to_vec();
-    let mut random = TinyRandom::new(entropy ^ 0xa11c_e5ed_5eed);
-    for _ in 0..7 {
-        let y = random.bounded(u32::from(BIG_WIN_HEIGHT) - 10) as usize;
-        let height = 2 + random.bounded(7) as usize;
-        let offset = random.bounded(31) as isize - 15;
-        for row in y..(y + height).min(BIG_WIN_HEIGHT as usize) {
-            for x in 0..BIG_WIN_WIDTH as usize {
-                let source_x = (x as isize - offset).rem_euclid(BIG_WIN_WIDTH as isize) as usize;
-                pixels[row * BIG_WIN_WIDTH as usize + x] =
-                    original[row * BIG_WIN_WIDTH as usize + source_x];
-            }
-        }
-    }
-}
-
 fn scene_entropy(name: &str, payout: i64, source: BigWinSource, flavor: BigWinFlavor) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in name
-        .bytes()
-        .chain(payout.to_le_bytes())
-        .chain([source as u8, flavor as u8])
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-struct TinyRandom(u64);
-
-impl TinyRandom {
-    fn new(seed: u64) -> Self {
-        Self(seed.max(1))
-    }
-
-    fn next(&mut self) -> u32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 as u32
-    }
-
-    fn bounded(&mut self, bound: u32) -> u32 {
-        if bound == 0 { 0 } else { self.next() % bound }
-    }
+    let hash = cama_domain::digest::fnv1a_64(name.as_bytes());
+    let hash = cama_domain::digest::fnv1a_64_update(hash, &payout.to_le_bytes());
+    cama_domain::digest::fnv1a_64_update(hash, &[source as u8, flavor as u8])
 }
 
 #[cfg(test)]
@@ -387,17 +346,6 @@ mod tests {
             durations.push(u32::from(frame.delay) * 10);
         }
         (frames, durations)
-    }
-
-    #[test]
-    fn prediction_top_dog_scene_preserves_exact_terminal_copy() {
-        let scene = BigWinScene::new("pf", 3_200, BigWinSource::Prediction, BigWinFlavor::TopDog);
-        assert_eq!(scene.source_line, "MARKET RESOLVED");
-        assert_eq!(scene.source_progress_line, "> market resolved...");
-        assert_eq!(scene.banner, "TOP OF THE BOOK");
-        assert_eq!(scene.reconcile_client_line, "> client: pf");
-        assert_eq!(scene.client_line, "client pf");
-        assert_eq!(scene.kind, "bigwin_prediction");
     }
 
     #[test]

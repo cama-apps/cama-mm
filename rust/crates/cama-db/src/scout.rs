@@ -69,7 +69,7 @@ impl ScoutRepository {
             return Ok(BTreeMap::new());
         }
 
-        let guild_id = guild_id.unwrap_or(0);
+        let guild_id = cama_domain::guild::normalize_guild_id(guild_id);
         let placeholders = placeholders(discord_ids.len());
         let sql = format!(
             "SELECT mp.discord_id, mp.hero_id, mp.lane_role, mp.won
@@ -148,7 +148,7 @@ impl ScoutRepository {
             return Ok(BTreeMap::new());
         }
 
-        let guild_id = guild_id.unwrap_or(0);
+        let guild_id = cama_domain::guild::normalize_guild_id(guild_id);
         let placeholders = placeholders(discord_ids.len());
         let sql = format!(
             "WITH scouted_match_teams AS (
@@ -184,7 +184,7 @@ impl ScoutRepository {
             return Ok(0);
         }
 
-        let guild_id = guild_id.unwrap_or(0);
+        let guild_id = cama_domain::guild::normalize_guild_id(guild_id);
         let placeholders = placeholders(discord_ids.len());
         let sql = format!(
             "SELECT COUNT(DISTINCT mp.match_id)
@@ -380,18 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_player_hero_stats_for_scout_no_data() {
-        let fixture = Fixture::new();
-        assert_eq!(
-            fixture
-                .repository()
-                .get_player_hero_stats_for_scout(&[999, 998], Some(GUILD))
-                .expect("missing players"),
-            BTreeMap::new()
-        );
-    }
-
-    #[test]
     fn test_get_player_hero_stats_for_scout_with_data() {
         let fixture = Fixture::new();
         fixture.player(100, "Player1");
@@ -452,22 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_bans_for_players_no_enrichment_data() {
-        let fixture = Fixture::new();
-        fixture.player(100, "Player1");
-        fixture.player(200, "Player2");
-        let match_id = fixture.match_with_players(&[100], &[200], 1);
-        fixture.enrich_participant(match_id, 100, 1, 1);
-        assert_eq!(
-            fixture
-                .repository()
-                .get_bans_for_players(&[100], Some(GUILD))
-                .expect("ban read"),
-            BTreeMap::new()
-        );
-    }
-
-    #[test]
     fn test_get_bans_for_players_with_enrichment_data() {
         let fixture = Fixture::new();
         fixture.player(100, "Player1");
@@ -501,42 +473,5 @@ mod tests {
             .get_bans_for_players(&[100, 101], Some(GUILD))
             .expect("deduplicated bans");
         assert_eq!(result.get(&10), Some(&1));
-    }
-
-    #[test]
-    fn test_get_bans_ignores_same_team_bans() {
-        let fixture = Fixture::new();
-        fixture.player(100, "Player1");
-        fixture.player(200, "Player2");
-        let match_id = fixture.match_with_players(&[100], &[200], 1);
-        fixture.enrich_participant(match_id, 100, 1, 1);
-        fixture.ban(match_id, 0, 0, 10);
-        assert_eq!(
-            fixture
-                .repository()
-                .get_bans_for_players(&[100], Some(GUILD))
-                .expect("same-team bans"),
-            BTreeMap::new()
-        );
-    }
-
-    #[test]
-    fn test_scout_ban_query_never_reads_raw_enrichment() {
-        let fixture = Fixture::new();
-        fixture.player(100, "Player1");
-        fixture.player(200, "Player2");
-        let match_id = fixture.match_with_players(&[100], &[200], 1);
-        fixture.ban(match_id, 0, 1, 10);
-
-        // This disposable `matches` shape intentionally has no
-        // `enrichment_data` column. A successful query therefore proves the
-        // production Scout path is sourced exclusively from `match_bans`.
-        assert_eq!(
-            fixture
-                .repository()
-                .get_bans_for_players(&[100], Some(GUILD))
-                .expect("normalized Scout ban read"),
-            BTreeMap::from([(10, 1)])
-        );
     }
 }

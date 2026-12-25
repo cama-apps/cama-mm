@@ -42,6 +42,38 @@ pub fn steam_id_owner(
         .optional()
 }
 
+/// Resolve another Discord identity (not `discord_id`) that owns a Steam account.
+///
+/// The junction wins; otherwise the lowest other Discord id holding the account
+/// in the legacy Dota column or the Deadlock roster is returned.
+pub fn steam_id_other_owner(
+    connection: &Connection,
+    discord_id: i64,
+    steam_id: i64,
+) -> Result<Option<i64>, rusqlite::Error> {
+    let junction_owner = connection
+        .query_row(
+            "SELECT discord_id FROM player_steam_ids WHERE steam_id=?1",
+            [steam_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if junction_owner.is_some_and(|owner| owner != discord_id) {
+        return Ok(junction_owner);
+    }
+    connection
+        .query_row(
+            "SELECT discord_id FROM (
+                 SELECT discord_id FROM players WHERE steam_id=?1 AND discord_id!=?2
+                 UNION
+                 SELECT discord_id FROM deadlock_players WHERE steam_id=?1 AND discord_id!=?2
+             ) ORDER BY discord_id ASC LIMIT 1",
+            [steam_id, discord_id],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
 /// Resolve many identities with one connection and junction-first fallback.
 ///
 /// Every input id is present in the result, with its linked accounts primary
@@ -53,12 +85,7 @@ pub fn steam_ids_bulk(
     discord_ids: &[i64],
     guild_id: Option<i64>,
 ) -> Result<HashMap<i64, Vec<i64>>, rusqlite::Error> {
-    let mut seen = HashSet::new();
-    let unique_ids = discord_ids
-        .iter()
-        .copied()
-        .filter(|discord_id| seen.insert(*discord_id))
-        .collect::<Vec<_>>();
+    let unique_ids = cama_domain::guild::unique_ids(discord_ids.iter().copied());
     let mut result = unique_ids
         .iter()
         .copied()

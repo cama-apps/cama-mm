@@ -247,14 +247,7 @@ impl RegistrationRepository {
         guild_id: Option<i64>,
     ) -> Result<bool, RegistrationRepositoryError> {
         let connection = self.connection()?;
-        connection
-            .query_row(
-                "SELECT 1 FROM players WHERE discord_id = ?1 AND guild_id = ?2",
-                params![discord_id, normalize_guild_id(guild_id)],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|row| row.is_some())
+        cama_db_core::sql::player_exists(&connection, discord_id, normalize_guild_id(guild_id))
             .map_err(Into::into)
     }
 
@@ -447,7 +440,9 @@ impl RegistrationRepository {
         guild_id: Option<i64>,
         hours: Option<&[i64]>,
     ) -> Result<bool, RegistrationRepositoryError> {
-        let serialized = hours.map(|hours| serde_json::to_string(hours).unwrap_or_default());
+        let serialized = hours.map(|hours| {
+            serde_json::to_string(hours).expect("i64 slice JSON serialization cannot fail")
+        });
         let updated = self.connection()?.execute(
             "UPDATE players SET dota_play_hours=?1,updated_at=CURRENT_TIMESTAMP
              WHERE discord_id=?2 AND guild_id=?3",
