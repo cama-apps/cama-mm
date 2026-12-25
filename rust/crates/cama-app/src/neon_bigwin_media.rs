@@ -74,14 +74,13 @@ pub struct BigWinScene {
     pub banner: &'static str,
     pub reconcile_client_line: String,
     pub client_line: String,
-    pub payout_line: String,
     pub kind: &'static str,
     accent: u8,
 }
 
 impl BigWinScene {
     #[must_use]
-    pub fn new(name: &str, payout: i64, source: BigWinSource, flavor: BigWinFlavor) -> Self {
+    pub fn new(name: &str, _payout: i64, source: BigWinSource, flavor: BigWinFlavor) -> Self {
         let source_line = match source {
             BigWinSource::Match => "MATCH SETTLED",
             BigWinSource::Prediction => "MARKET RESOLVED",
@@ -100,10 +99,6 @@ impl BigWinScene {
             banner,
             reconcile_client_line: format!("> client: {name}"),
             client_line: format!("client {name}"),
-            payout_line: format!(
-                "{} jc",
-                cama_domain::formatting::format_grouped_signed(payout)
-            ),
             kind,
             accent,
         }
@@ -402,7 +397,6 @@ mod tests {
         assert_eq!(scene.banner, "TOP OF THE BOOK");
         assert_eq!(scene.reconcile_client_line, "> client: pf");
         assert_eq!(scene.client_line, "client pf");
-        assert_eq!(scene.payout_line, "+3,200 jc");
         assert_eq!(scene.kind, "bigwin_prediction");
     }
 

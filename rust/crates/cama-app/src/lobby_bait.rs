@@ -90,14 +90,6 @@ impl BaitMode {
     }
 
     #[must_use]
-    pub const fn bounty_amount(&self) -> i64 {
-        match self {
-            Self::Bounty { amount, .. } => *amount,
-            Self::Callout { .. } | Self::Trap => 0,
-        }
-    }
-
-    #[must_use]
     pub fn target(&self) -> Option<&BaitTargetFacts> {
         match self {
             Self::Bounty { target, .. } => target.as_ref(),

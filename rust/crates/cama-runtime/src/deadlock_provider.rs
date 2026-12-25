@@ -421,10 +421,7 @@ impl InteractionHandler for DeadlockHandler {
         request: InteractionRequest,
         responder: Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
-        if let InteractionRequest::Autocomplete {
-            guild_id, options, ..
-        } = &request
-        {
+        if let InteractionRequest::Autocomplete { guild_id, .. } = &request {
             let Some(guild) = guild_id
                 .and_then(|id| positive_id(id).ok())
                 .filter(|id| self.config.allows(*id))
@@ -435,7 +432,6 @@ impl InteractionHandler for DeadlockHandler {
             let matches = blocking("Deadlock", move || repo.active_matches(guild))
                 .await
                 .map_err(InteractionHandlerError::from)?;
-            let _ = options;
             return responder
                 .autocomplete(
                     matches
@@ -1538,12 +1534,7 @@ fn rating_seeds(imported: ImportedRatings) -> Vec<DeadlockSeed> {
         source: r.source,
         source_value: r.raw_value,
         provenance: Some(r.provenance.to_string()),
-        source_at: r
-            .provenance
-            .get("source_time")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-            .map(|time| time.timestamp()),
+        source_at: None,
     })
     .collect()
 }

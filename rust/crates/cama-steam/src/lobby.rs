@@ -26,17 +26,13 @@ use steam_vent_proto_dota2::dota_gcmessages_client::{
 };
 use steam_vent_proto_dota2::dota_gcmessages_client_match_management::{
     CMsgPracticeLobbyCreate, CMsgPracticeLobbyKick, CMsgPracticeLobbyKickFromTeam,
-    CMsgPracticeLobbyLaunch, CMsgPracticeLobbyLeave, CMsgPracticeLobbySetDetails,
-    CMsgPracticeLobbySetTeamSlot,
+    CMsgPracticeLobbyLaunch, CMsgPracticeLobbySetDetails, CMsgPracticeLobbySetTeamSlot,
 };
 use steam_vent_proto_dota2::dota_gcmessages_common::CMsgDOTAMatch;
 use steam_vent_proto_dota2::dota_gcmessages_common_lobby::{
     CSODOTALobby, CSODOTALobbyMember, csodotalobby,
 };
 use steam_vent_proto_dota2::dota_gcmessages_msgid::EDOTAGCMsg;
-use steam_vent_proto_dota2::dota_gcmessages_server::{
-    CMsgDOTALiveScoreboardUpdate, cmsg_dotalive_scoreboard_update,
-};
 use steam_vent_proto_dota2::dota_shared_enums::{
     DOTA_CM_PICK, DOTA_GC_TEAM, DOTALobbyVisibility, EMatchOutcome,
 };
@@ -185,19 +181,6 @@ pub enum LobbyState {
 }
 
 impl LobbyState {
-    pub const fn as_raw(self) -> i32 {
-        match self {
-            Self::Ui => 0,
-            Self::ReadyUp => 4,
-            Self::ServerSetup => 1,
-            Self::Run => 2,
-            Self::PostGame => 3,
-            Self::NotReady => 5,
-            Self::ServerAssign => 6,
-            Self::Unknown(value) => value,
-        }
-    }
-
     fn from_raw(value: i32) -> Self {
         match value {
             0 => Self::Ui,
@@ -226,18 +209,6 @@ pub enum LobbyOutcome {
 }
 
 impl LobbyOutcome {
-    pub const fn as_raw(self) -> i32 {
-        match self {
-            Self::Unknown => 0,
-            Self::RadiantVictory => 2,
-            Self::DireVictory => 3,
-            Self::NeutralVictory => 4,
-            Self::NoTeamWinner => 5,
-            Self::Custom(value) => 5 + value as i32,
-            Self::NotScored(value) | Self::UnknownValue(value) => value,
-        }
-    }
-
     fn from_raw(value: i32) -> Self {
         match value {
             0 => Self::Unknown,
@@ -424,51 +395,6 @@ impl LobbySnapshot {
     }
 }
 
-/// A player entry in the live server scoreboard.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LivePlayer {
-    pub player_slot: u32,
-    pub player_name: String,
-    pub hero_name: String,
-    pub hero_id: i32,
-    pub kills: u32,
-    pub deaths: u32,
-    pub assists: u32,
-    pub last_hits: u32,
-    pub denies: u32,
-    pub gold: u32,
-    pub level: u32,
-    pub gold_per_min: f32,
-    pub xp_per_min: f32,
-    pub account_id: u32,
-    pub net_worth: u32,
-}
-
-/// Team scores and players from a live scoreboard update.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LiveTeam {
-    pub score: u32,
-    pub tower_state: u32,
-    pub barracks_state: u32,
-    pub hero_picks: Vec<i32>,
-    pub hero_bans: Vec<i32>,
-    pub players: Vec<LivePlayer>,
-}
-
-/// Live scoreboard data sent by a Dota game server through the GC.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LiveScoreboard {
-    pub tournament_id: u32,
-    pub tournament_game_id: u32,
-    pub duration: f32,
-    pub hltv_delay: i32,
-    pub roshan_respawn_timer: u32,
-    pub league_id: Option<u32>,
-    pub match_id: Option<u64>,
-    pub radiant: LiveTeam,
-    pub dire: LiveTeam,
-}
-
 /// A match player returned by the GC match-details endpoint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchPlayer {
@@ -592,9 +518,8 @@ pub struct MatchDetails {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DotaSteamEvent {
     CacheHydrated,
-    LobbyUpdated(LobbySnapshot),
+    LobbyUpdated(Box<LobbySnapshot>),
     LobbyCleared { lobby_id: Option<u64> },
-    LiveScoreboard(LiveScoreboard),
     TransportDisconnected { reason: String },
 }
 
@@ -732,16 +657,9 @@ impl Debug for DotaSteamClient {
 
 impl DotaSteamClient {
     /// Connect using a persisted refresh token.  This path is strictly
-    /// non-interactive; use [`Self::bootstrap`] for the first login.
+    /// non-interactive; use [`SteamAuth::bootstrap_login`] for the first login.
     pub async fn connect(config: &SteamAuthConfig) -> Result<Self, DotaSteamError> {
         let auth = SteamAuth::connect(config).await?;
-        Self::from_authenticated(auth).await
-    }
-
-    /// Bootstrap an account with a password/Steam Guard handler and persist
-    /// the resulting session before starting the GC transport.
-    pub async fn bootstrap(config: &SteamAuthConfig) -> Result<Self, DotaSteamError> {
-        let auth = SteamAuth::bootstrap_login(config).await?;
         Self::from_authenticated(auth).await
     }
 
@@ -866,15 +784,6 @@ impl DotaSteamClient {
             warn!(%error, lobby_id, "Dota lobby cache refresh failed");
         }
         self.lobby_observation_is_fresh(max_age).await
-    }
-
-    /// Return the current game-server SteamID used by server-side realtime
-    /// stats APIs, if the lobby has already been assigned a server.
-    pub async fn server_steam_id(&self) -> Result<Option<u64>, DotaSteamError> {
-        Ok(self
-            .snapshot()
-            .await?
-            .and_then(|snapshot| snapshot.server_steam_id))
     }
 
     /// Revalidate the GC session before persisting an intent to create a lobby.
@@ -1051,12 +960,6 @@ impl DotaSteamClient {
             .map_err(DotaSteamError::from)?;
         drop(state);
         Ok(true)
-    }
-
-    /// Leave the current lobby as the authenticated account.
-    pub async fn leave_lobby(&self, lobby_id: u64) -> Result<(), DotaSteamError> {
-        self.require_lobby(lobby_id).await?;
-        self.send(CMsgPracticeLobbyLeave::new()).await
     }
 
     /// Destroy the current lobby using the dedicated destroy-lobby message.
@@ -1397,7 +1300,6 @@ fn applies_gc_kind(kind: MsgKind) -> bool {
         SOSingleObjectUpdateWire::KIND.into(),
         SOSingleObjectDestroyWire::KIND.into(),
         CMsgSOCacheUnsubscribed::KIND.into(),
-        LiveScoreboardWire::KIND.into(),
     ]
     .contains(&kind)
 }
@@ -1450,10 +1352,6 @@ async fn apply_gc_message(
         if apply_unsubscribed(decode!(CMsgSOCacheUnsubscribed), state, events).await {
             return Err("Dota account SOCache unsubscribed".to_owned());
         }
-        true
-    } else if kind == LiveScoreboardWire::KIND {
-        let scoreboard = map_live_scoreboard(&decode!(LiveScoreboardWire).0);
-        let _ = events.send(DotaSteamEvent::LiveScoreboard(scoreboard));
         true
     } else {
         debug_assert!(!applies_gc_kind(kind), "applies_gc_kind is out of sync");
@@ -1547,7 +1445,7 @@ async fn apply_subscribed(
     if contains_lobby_type {
         match lobby {
             Some(lobby) => {
-                let _ = events.send(DotaSteamEvent::LobbyUpdated(lobby));
+                let _ = events.send(DotaSteamEvent::LobbyUpdated(Box::new(lobby)));
             }
             None if previous.is_some() => {
                 let _ = events.send(DotaSteamEvent::LobbyCleared { lobby_id: previous });
@@ -1813,7 +1711,7 @@ async fn apply_lobby(
         state.lobby = Some(lobby.clone());
         state.lobby_observed_at = Some(Instant::now());
     }
-    let _ = events.send(DotaSteamEvent::LobbyUpdated(lobby));
+    let _ = events.send(DotaSteamEvent::LobbyUpdated(Box::new(lobby)));
 }
 
 #[cfg(test)]
@@ -1915,59 +1813,6 @@ where
 impl From<i32> for Team {
     fn from(value: i32) -> Self {
         Team::from_raw(value)
-    }
-}
-
-fn map_live_scoreboard(message: &CMsgDOTALiveScoreboardUpdate) -> LiveScoreboard {
-    LiveScoreboard {
-        tournament_id: message.tournament_id(),
-        tournament_game_id: message.tournament_game_id(),
-        duration: message.duration(),
-        hltv_delay: message.hltv_delay(),
-        roshan_respawn_timer: message.roshan_respawn_timer(),
-        league_id: message.league_id,
-        match_id: message.match_id,
-        radiant: message
-            .team_good
-            .as_ref()
-            .map(map_live_team)
-            .unwrap_or_default(),
-        dire: message
-            .team_bad
-            .as_ref()
-            .map(map_live_team)
-            .unwrap_or_default(),
-    }
-}
-
-fn map_live_team(team: &cmsg_dotalive_scoreboard_update::Team) -> LiveTeam {
-    LiveTeam {
-        score: team.score(),
-        tower_state: team.tower_state(),
-        barracks_state: team.barracks_state(),
-        hero_picks: team.hero_picks.clone(),
-        hero_bans: team.hero_bans.clone(),
-        players: team.players.iter().map(map_live_player).collect(),
-    }
-}
-
-fn map_live_player(player: &cmsg_dotalive_scoreboard_update::team::Player) -> LivePlayer {
-    LivePlayer {
-        player_slot: player.player_slot(),
-        player_name: player.player_name().to_owned(),
-        hero_name: player.hero_name().to_owned(),
-        hero_id: player.hero_id(),
-        kills: player.kills(),
-        deaths: player.deaths(),
-        assists: player.assists(),
-        last_hits: player.last_hits(),
-        denies: player.denies(),
-        gold: player.gold(),
-        level: player.level(),
-        gold_per_min: player.gold_per_min(),
-        xp_per_min: player.xp_per_min(),
-        account_id: player.account_id(),
-        net_worth: player.net_worth(),
     }
 }
 
@@ -2273,13 +2118,6 @@ proto_wire!(
     CMsgConnectionStatus,
     EGCBaseClientMsg,
     EGCBaseClientMsg::k_EMsgGCClientConnectionStatus
-);
-
-proto_wire!(
-    LiveScoreboardWire,
-    CMsgDOTALiveScoreboardUpdate,
-    EDOTAGCMsg,
-    EDOTAGCMsg::k_EMsgGCLiveScoreboardUpdate
 );
 
 proto_wire!(
@@ -3459,24 +3297,6 @@ mod tests {
                 }) if value == wire_value
             ));
         }
-    }
-
-    #[test]
-    fn maps_live_scoreboard_fixture() {
-        let mut player = cmsg_dotalive_scoreboard_update::team::Player::new();
-        player.set_account_id(123);
-        player.set_kills(4);
-        player.set_player_name("carry".to_owned());
-        let mut team = cmsg_dotalive_scoreboard_update::Team::new();
-        team.set_score(18);
-        team.players.push(player);
-        let mut message = CMsgDOTALiveScoreboardUpdate::new();
-        message.set_match_id(987);
-        message.team_good = MessageField::some(team);
-        let mapped = map_live_scoreboard(&message);
-        assert_eq!(mapped.match_id, Some(987));
-        assert_eq!(mapped.radiant.score, 18);
-        assert_eq!(mapped.radiant.players[0].kills, 4);
     }
 
     #[tokio::test]

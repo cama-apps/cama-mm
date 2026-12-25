@@ -522,7 +522,6 @@ fn title_case(value: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserRef {
     pub id: u64,
-    pub name: String,
     pub display_name: String,
 }
 

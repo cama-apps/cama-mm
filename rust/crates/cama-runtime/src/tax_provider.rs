@@ -580,7 +580,6 @@ impl TaxHandler {
         self.render_command_names(&mut command).await?;
         let target = user_option(&command.options, "user")?.unwrap_or_else(|| UserRef {
             id: command.actor_id,
-            name: command.actor_display_name.to_lowercase(),
             display_name: command.actor_display_name.clone(),
         });
         let vanity = Arc::clone(&self.vanity);
@@ -1639,7 +1638,6 @@ fn user_option(
         let display_name = user.readable_display_name();
         UserRef {
             id: user.raw_id,
-            name: display_name.to_lowercase(),
             display_name,
         }
     }))

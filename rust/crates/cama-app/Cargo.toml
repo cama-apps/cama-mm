@@ -17,7 +17,6 @@ chrono.workspace = true
 chrono-tz.workspace = true
 color_quant.workspace = true
 fontdue.workspace = true
-flate2.workspace = true
 fastrand.workspace = true
 gif.workspace = true
 reqwest.workspace = true
@@ -30,7 +29,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 cama-db = { path = "../cama-db", features = ["test-support"] }
-cama-db-core = { path = "../cama-db-core" }
 cama-app-dig = { path = "../cama-app-dig", features = ["test-support"] }
 cama-app-platform = { path = "../cama-app-platform", features = ["test-support"] }
 tempfile.workspace = true

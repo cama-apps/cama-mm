@@ -56,7 +56,6 @@ fn last_daily_reset(now: DateTime<Utc>) -> DateTime<Utc> {
 #[must_use]
 pub fn is_left_over_from_last_night(lobby: &LobbySnapshot, now: DateTime<Utc>) -> bool {
     let reset = last_daily_reset(now);
-    #[allow(clippy::cast_precision_loss)]
     let reset_seconds = reset.timestamp() as f64;
     DateTime::from_timestamp_nanos(lobby.created_at_ns) < reset
         && lobby

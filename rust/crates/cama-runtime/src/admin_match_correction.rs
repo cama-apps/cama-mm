@@ -85,6 +85,7 @@ impl AdminMatchCorrectionRuntime {
             low_priority_tax_rate: config.values.low_priority_profit_tax_rate,
             rewards,
             vanity_tax,
+            #[cfg(test)]
             replay_gate: Arc::new(AllowReplay),
         });
         let observer = Arc::new(AdminMatchCorrectionRecoveryObserver {
@@ -105,14 +106,17 @@ impl AdminMatchCorrectionRuntime {
     }
 }
 
+#[cfg(test)]
 trait ReplayGate: Send + Sync {
     fn before_replay(&self, _guild_id: i64, _match_id: i64) -> Result<(), String> {
         Ok(())
     }
 }
 
+#[cfg(test)]
 struct AllowReplay;
 
+#[cfg(test)]
 impl ReplayGate for AllowReplay {}
 
 struct ProductionAdminMatchCorrectionControl {
@@ -127,6 +131,7 @@ struct ProductionAdminMatchCorrectionControl {
     low_priority_tax_rate: f64,
     rewards: Arc<dyn CorrectionWinRewardControl>,
     vanity_tax: Arc<VanityTaxService>,
+    #[cfg(test)]
     replay_gate: Arc<dyn ReplayGate>,
 }
 
@@ -144,6 +149,7 @@ impl Clone for ProductionAdminMatchCorrectionControl {
             low_priority_tax_rate: self.low_priority_tax_rate,
             rewards: Arc::clone(&self.rewards),
             vanity_tax: Arc::clone(&self.vanity_tax),
+            #[cfg(test)]
             replay_gate: Arc::clone(&self.replay_gate),
         }
     }
@@ -443,9 +449,12 @@ impl ProductionAdminMatchCorrectionControl {
     }
 
     fn replay(&self, guild_id: i64, match_id: i64) -> Result<usize, AdminCorrectMatchError> {
+        #[cfg(test)]
         self.replay_gate
             .before_replay(guild_id, match_id)
             .map_err(AdminCorrectMatchError::Unexpected)?;
+        #[cfg(not(test))]
+        let _ = (guild_id, match_id);
         let (summary, _) = self
             .repository
             .replay_openskill_atomic_configured(

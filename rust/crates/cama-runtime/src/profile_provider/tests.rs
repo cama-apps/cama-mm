@@ -277,7 +277,6 @@ fn offline_services() -> Arc<OpenDotaRuntimeServices> {
     Arc::new(OpenDotaRuntimeServices::with_config(config).expect("offline OpenDota services"))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_profile_pairing(
     database: &NamedTempFile,
     peer_id: i64,

@@ -62,7 +62,7 @@ fn render_with_cache(frame: &LiveMapFrame, cache: &Path) -> Result<Vec<u8>, Stri
     canvas.fitted_text(790, 17, &text, 240.0, 14.0, color);
     let (roshan, roshan_color) = roshan_label(frame.roshan_respawn_seconds);
     canvas.fitted_text(1042, 17, &roshan, 165.0, 11.0, roshan_color);
-    canvas.blit(map, MAP_X, MAP_Y, MAP_SIZE, MAP_SIZE, false);
+    canvas.blit(map, MAP_X, MAP_Y, MAP_SIZE, MAP_SIZE);
     canvas.outline_rect(MAP_X - 1, MAP_Y - 1, MAP_SIZE + 2, MAP_SIZE + 2, MAP_EDGE);
     canvas.outline_rect(MAP_X - 2, MAP_Y - 2, MAP_SIZE + 4, MAP_SIZE + 4, PANEL_EDGE);
     canvas.rect(672, MAP_Y, 552, MAP_SIZE, PANEL);
@@ -231,7 +231,7 @@ fn render_with_cache(frame: &LiveMapFrame, cache: &Path) -> Result<Vec<u8>, Stri
                 match hero.items.get(slot) {
                     Some(Some(id)) => {
                         if let Some(image) = items.get(id).and_then(Option::as_ref) {
-                            canvas.blit(image, x + 1, y + 8, 41, 31, false);
+                            canvas.blit(image, x + 1, y + 8, 41, 31);
                         } else {
                             canvas.text(x + 17, y + 17, "?", 10.0, MUTED);
                         }
@@ -601,25 +601,11 @@ impl Canvas {
             }
         }
     }
-    fn blit(&mut self, image: &RasterImage, x: i32, y: i32, width: i32, height: i32, circle: bool) {
+    fn blit(&mut self, image: &RasterImage, x: i32, y: i32, width: i32, height: i32) {
         for dy in 0..height {
             for dx in 0..width {
-                if circle && (dx - width / 2).pow(2) + (dy - height / 2).pow(2) > (width / 2).pow(2)
-                {
-                    continue;
-                }
-                let (source_x, source_y) = if circle {
-                    let crop = image.width.min(image.height);
-                    (
-                        (image.width - crop) / 2 + dx as usize * crop / width as usize,
-                        (image.height - crop) / 2 + dy as usize * crop / height as usize,
-                    )
-                } else {
-                    (
-                        dx as usize * image.width / width as usize,
-                        dy as usize * image.height / height as usize,
-                    )
-                };
+                let source_x = dx as usize * image.width / width as usize;
+                let source_y = dy as usize * image.height / height as usize;
                 if let Some(pixel) = image.pixel(source_x, source_y) {
                     self.pixel(x + dx, y + dy, pixel);
                 }

@@ -150,7 +150,6 @@ pub struct SqliteBossRepository {
     repository: DigBossRuntimeRepository,
     now: i64,
     cache: RefCell<BossSnapshotCache>,
-    audits: Vec<BossAuditRecord>,
     last_error: RefCell<Option<String>>,
     last_action_id: Option<i64>,
     stat_point_awarded: bool,
@@ -166,7 +165,6 @@ impl SqliteBossRepository {
             repository: DigBossRuntimeRepository::new(database_path),
             now,
             cache: RefCell::new(BossSnapshotCache::default()),
-            audits: Vec::new(),
             last_error: RefCell::new(None),
             last_action_id: None,
             stat_point_awarded: false,
@@ -389,9 +387,6 @@ impl BossRepositoryPort for SqliteBossRepository {
                             .map_or("rare", |artifact| artifact.rarity.as_str())
                             .to_owned(),
                     });
-                }
-                if let Some(audit) = commit.audit {
-                    self.audits.push(audit);
                 }
                 self.cache.borrow_mut().invalidate(key);
                 Ok(())

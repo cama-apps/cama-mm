@@ -104,7 +104,6 @@ impl Fixture {
             .unwrap();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn mafia_action(&self, game: i64, actor: i64, target: i64, kind: &str, phase: &str, day: i64) {
         self.connection
             .execute(

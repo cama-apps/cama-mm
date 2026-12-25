@@ -2597,7 +2597,6 @@ impl DigInteractionHandler {
         expired_dig_component(&responder).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_paid_component(
         &self,
         action: &str,
@@ -3304,7 +3303,6 @@ impl DigInteractionHandler {
             .map_err(Into::into)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_boss_selection(
         &self,
         raw: &str,
@@ -3623,15 +3621,7 @@ impl DigInteractionHandler {
         };
         let guild_id = signed_id(guild_id, "guild")?;
         let channel_id = channel_id.map(|id| signed_id(id, "channel")).transpose()?;
-        let (raw_owner, wager_allowed) =
-            if let Some(raw) = custom_id.strip_prefix("dig:boss:wager:") {
-                (Some(raw), true)
-            } else if let Some(raw) = custom_id.strip_prefix("dig:boss:risk:") {
-                (Some(raw), false)
-            } else {
-                (None, false)
-            };
-        if let Some(raw_owner) = raw_owner {
+        if let Some(raw_owner) = custom_id.strip_prefix("dig:boss:wager:") {
             let (raw_owner, selected_risk) = match raw_owner.rsplit_once(':') {
                 Some((owner, risk)) if owner.matches(':').count() == 1 => (owner, Some(risk)),
                 _ => (raw_owner, None),
@@ -3657,38 +3647,29 @@ impl DigInteractionHandler {
                 )
                 .await;
             };
-            let wager = if wager_allowed {
-                let Some(raw) = fields.get("wager") else {
-                    return respond(
-                        &responder,
-                        InteractionResponse::message(
-                            "Invalid wager amount. Please enter a number.",
-                        )
+            let Some(raw) = fields.get("wager") else {
+                return respond(
+                    &responder,
+                    InteractionResponse::message("Invalid wager amount. Please enter a number.")
                         .ephemeral(),
-                    )
-                    .await;
-                };
-                let Ok(wager) = raw.trim().parse::<i64>() else {
-                    return respond(
-                        &responder,
-                        InteractionResponse::message(
-                            "Invalid wager amount. Please enter a number.",
-                        )
-                        .ephemeral(),
-                    )
-                    .await;
-                };
-                if wager < 0 {
-                    return respond(
-                        &responder,
-                        InteractionResponse::message("Wager must be non-negative.").ephemeral(),
-                    )
-                    .await;
-                }
-                wager
-            } else {
-                0
+                )
+                .await;
             };
+            let Ok(wager) = raw.trim().parse::<i64>() else {
+                return respond(
+                    &responder,
+                    InteractionResponse::message("Invalid wager amount. Please enter a number.")
+                        .ephemeral(),
+                )
+                .await;
+            };
+            if wager < 0 {
+                return respond(
+                    &responder,
+                    InteractionResponse::message("Wager must be non-negative.").ephemeral(),
+                )
+                .await;
+            }
             return self
                 .submit_boss_fight(user_id, guild_id, channel_id, risk_tier, wager, responder)
                 .await;
@@ -3701,7 +3682,6 @@ impl DigInteractionHandler {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn submit_boss_fight(
         &self,
         user_id: i64,

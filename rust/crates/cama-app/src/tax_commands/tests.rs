@@ -52,7 +52,6 @@ impl EconomyEffects {
 fn user(id: u64, display_name: &str) -> UserRef {
     UserRef {
         id,
-        name: display_name.to_lowercase(),
         display_name: display_name.to_owned(),
     }
 }

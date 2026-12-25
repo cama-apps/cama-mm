@@ -1125,7 +1125,6 @@ fn read_living_hunger(
     Ok((hunger > 0).then_some(hunger))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_winner_gain(
     transaction: &Transaction<'_>,
     pet_id: i64,
@@ -1162,7 +1161,6 @@ fn apply_winner_gain(
     Ok(new_hunger - hunger)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_loser_loss(
     transaction: &Transaction<'_>,
     pet_id: i64,

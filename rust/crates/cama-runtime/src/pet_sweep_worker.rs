@@ -142,7 +142,6 @@ pub struct PetSweepWorker {
 
 impl PetSweepWorker {
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         database_path: impl AsRef<Path>,
         configured_channel_id: i64,
@@ -266,7 +265,6 @@ impl PetSweepWorker {
     async fn render_media(&self, pet: &Pet, kind: PetMediaKind) -> Result<OwnedPetMedia, String> {
         let pet = pet.clone();
         let media = Arc::clone(&self.media);
-        let decay_per_day = self.decay_per_day;
         offload("pet media", move || {
             let mut loader = media
                 .lock()
@@ -288,15 +286,7 @@ impl PetSweepWorker {
                     accessory: pet.accessory.as_deref(),
                     evolution: evolution_visual(&pet),
                 }),
-                PetMediaKind::Death => {
-                    // Keep calculation on the blocking pool even though the
-                    // tombstone renderer only needs the durable name/seed.
-                    let _mood = pet.mood(
-                        pet.died_at.unwrap_or_else(|| Utc::now().timestamp()),
-                        decay_per_day,
-                    );
-                    loader.get_tombstone_card(&pet.name)
-                }
+                PetMediaKind::Death => loader.get_tombstone_card(&pet.name),
             };
             let bytes = file.bytes().to_vec();
             Ok(OwnedPetMedia {

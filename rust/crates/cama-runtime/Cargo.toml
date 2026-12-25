@@ -13,7 +13,6 @@ default = ["runtime-test-all"]
 runtime-test-all = [
     "runtime-test-core",
     "runtime-test-dig",
-    "runtime-test-dota",
     "runtime-test-draft",
     "runtime-test-match",
 ]
@@ -24,10 +23,6 @@ runtime-test-core = [
 runtime-test-dig = [
     "cama-runtime-commands/runtime-test-dig",
     "cama-runtime-engine/runtime-test-dig",
-]
-runtime-test-dota = [
-    "cama-runtime-commands/runtime-test-dota",
-    "cama-runtime-engine/runtime-test-dota",
 ]
 runtime-test-draft = [
     "cama-runtime-commands/runtime-test-draft",
@@ -64,19 +59,12 @@ cama-runtime-social = { path = "../cama-runtime-social", default-features = fals
 cama-runtime-spectator = { path = "../cama-runtime-spectator", default-features = false }
 cama-runtime-steam = { path = "../cama-runtime-steam", default-features = false }
 async-trait.workspace = true
-chrono.workspace = true
-fastrand.workspace = true
-gif.workspace = true
 rusqlite.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

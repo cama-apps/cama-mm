@@ -1,7 +1,5 @@
 //! Neon desks for the feature tests.
 
-#![allow(dead_code)]
-
 use std::path::Path;
 use std::sync::Arc;
 

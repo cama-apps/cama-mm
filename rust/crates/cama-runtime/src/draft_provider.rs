@@ -928,37 +928,18 @@ impl DraftHandler {
         let response = match state.phase {
             DraftPhase::WinnerChoice => InteractionResponse::message("")
                 .embed(opening_embed(state, "Recovered after restart"))
-                .action_rows(pre_choice_view(
-                    state.session_id,
-                    state.coinflip_winner_id.unwrap_or_default(),
-                    false,
-                    true,
-                )),
+                .action_rows(pre_choice_view(state.session_id, false, true)),
             DraftPhase::WinnerSideChoice => {
-                choice_embed(state, "Choose Your Side", "Pick Radiant or Dire.").action_rows(
-                    pre_choice_view(
-                        state.session_id,
-                        state.coinflip_winner_id.unwrap_or_default(),
-                        true,
-                        false,
-                    ),
-                )
+                choice_embed(state, "Choose Your Side", "Pick Radiant or Dire.")
+                    .action_rows(pre_choice_view(state.session_id, true, false))
             }
             DraftPhase::WinnerHeroChoice => choice_embed(
                 state,
                 "Choose Hero Pick Order",
                 "Pick First or Second hero pick (in-game).",
             )
-            .action_rows(pre_choice_view(
-                state.session_id,
-                other_captain(state, state.coinflip_winner_id.unwrap_or_default())
-                    .unwrap_or_default(),
-                false,
-                false,
-            )),
+            .action_rows(pre_choice_view(state.session_id, false, false)),
             DraftPhase::LoserChoice => {
-                let loser = other_captain(state, state.coinflip_winner_id.unwrap_or_default())
-                    .unwrap_or_default();
                 let side_choice = state.winner_choice_type.as_deref() == Some("hero_pick");
                 (if side_choice {
                     choice_embed(state, "Choose Your Side", "Pick Radiant or Dire.")
@@ -971,7 +952,6 @@ impl DraftHandler {
                 })
                 .action_rows(pre_choice_view(
                     state.session_id,
-                    loser,
                     side_choice,
                     false,
                 ))
@@ -2765,7 +2745,7 @@ impl DraftHandler {
                 return Err(error);
             }
         }
-        let opening_view = pre_choice_view(session_id, coinflip_winner, false, true);
+        let opening_view = pre_choice_view(session_id, false, true);
         let opening_receipt = self
             .discord
             .send_message(
@@ -3075,7 +3055,7 @@ impl DraftHandler {
         self.cancel_timeout(guild_id);
         self.schedule_timeout(guild_id, session, PRE_DRAFT_TIMEOUT_SECONDS);
         responder
-            .update(embed.action_rows(pre_choice_view(session, user_id, true, false)))
+            .update(embed.action_rows(pre_choice_view(session, true, false)))
             .await
             .map_err(Into::into)
     }
@@ -3098,7 +3078,7 @@ impl DraftHandler {
             let response = "Only the coinflip winner can make this choice.";
             return respond_ephemeral(responder, response).await;
         }
-        let (session, loser, embed, ping) = {
+        let (session, embed, ping) = {
             let mut state = lock_state(&handle);
             let ping = state
                 .captain_ping_message_id
@@ -3107,10 +3087,8 @@ impl DraftHandler {
             state.captain_ping_message_id = None;
             state.winner_choice_type = Some("hero_pick".to_owned());
             state.phase = DraftPhase::WinnerHeroChoice;
-            let loser = other_captain(&state, user_id).unwrap_or_default();
             (
                 state.session_id,
-                loser,
                 self.render_choice(
                     &state,
                     "Choose Hero Pick Order",
@@ -3137,7 +3115,7 @@ impl DraftHandler {
         self.cancel_timeout(guild_id);
         self.schedule_timeout(guild_id, session, PRE_DRAFT_TIMEOUT_SECONDS);
         responder
-            .update(embed.action_rows(pre_choice_view(session, loser, false, false)))
+            .update(embed.action_rows(pre_choice_view(session, false, false)))
             .await
             .map_err(Into::into)
     }
@@ -3185,7 +3163,7 @@ impl DraftHandler {
                     "The other captain picks First or Second hero pick (in-game).",
                 );
                 Ok((
-                    embed.action_rows(pre_choice_view(session, loser, false, false)),
+                    embed.action_rows(pre_choice_view(session, false, false)),
                     None,
                 ))
             } else {
@@ -3273,11 +3251,10 @@ impl DraftHandler {
             } else if winner_choice {
                 state.winner_choice_value = Some(order.as_str().to_owned());
                 state.phase = DraftPhase::LoserChoice;
-                let loser = other_captain(&state, user_id).unwrap_or_default();
                 let session = state.session_id;
                 let embed = self.render_choice(&state, "Choose Your Side", "Pick Radiant or Dire.");
                 Ok((
-                    embed.action_rows(pre_choice_view(session, loser, true, false)),
+                    embed.action_rows(pre_choice_view(session, true, false)),
                     None,
                 ))
             } else {
@@ -4011,7 +3988,6 @@ fn parse_component(custom_id: &str) -> Option<(u64, DraftComponent)> {
 
 fn pre_choice_view(
     session: u64,
-    chooser_id: i64,
     side_choice: bool,
     winner_choice: bool,
 ) -> Vec<InteractionActionRow> {
@@ -4036,7 +4012,6 @@ fn pre_choice_view(
                 .emoji("🔴"),
         ])]
     } else {
-        let _ = chooser_id;
         vec![InteractionActionRow::buttons(vec![
             InteractionButton::new(format!("draft:{session}:hero:first"), "First Pick").emoji("1️⃣"),
             InteractionButton::new(format!("draft:{session}:hero:second"), "Second Pick")
@@ -4047,13 +4022,7 @@ fn pre_choice_view(
 }
 
 fn drafting_view(state: &DraftState) -> Vec<InteractionActionRow> {
-    drafting_view_with_session(state, Some(state.session_id))
-}
-
-fn drafting_view_with_session(
-    state: &DraftState,
-    session: Option<u64>,
-) -> Vec<InteractionActionRow> {
+    let session = state.session_id;
     let mut available = state
         .available_player_ids()
         .into_iter()
@@ -4077,43 +4046,22 @@ fn drafting_view_with_session(
                         player.rating,
                         format_roles(&player.roles)
                     );
-                    let custom_id = session.map_or_else(
-                        || format!("draft_pick_{id}"),
-                        |session| format!("draft:{session}:pick:{id}"),
-                    );
+                    let custom_id = format!("draft:{session}:pick:{id}");
                     InteractionButton::new(custom_id, label.chars().take(80).collect::<String>())
                 })
                 .collect(),
         ));
     }
     rows.push(InteractionActionRow::buttons(vec![
-        InteractionButton::new(
-            session.map_or_else(
-                || "draft_pref_radiant".to_owned(),
-                |session| format!("draft:{session}:pref:radiant"),
-            ),
-            "Prefer Radiant",
-        )
-        .style(InteractionButtonStyle::Success)
-        .emoji("🟢"),
-        InteractionButton::new(
-            session.map_or_else(
-                || "draft_pref_dire".to_owned(),
-                |session| format!("draft:{session}:pref:dire"),
-            ),
-            "Prefer Dire",
-        )
-        .style(InteractionButtonStyle::Danger)
-        .emoji("🔴"),
-        InteractionButton::new(
-            session.map_or_else(
-                || "draft_pref_clear".to_owned(),
-                |session| format!("draft:{session}:pref:clear"),
-            ),
-            "Clear Preference",
-        )
-        .style(InteractionButtonStyle::Secondary)
-        .emoji("❌"),
+        InteractionButton::new(format!("draft:{session}:pref:radiant"), "Prefer Radiant")
+            .style(InteractionButtonStyle::Success)
+            .emoji("🟢"),
+        InteractionButton::new(format!("draft:{session}:pref:dire"), "Prefer Dire")
+            .style(InteractionButtonStyle::Danger)
+            .emoji("🔴"),
+        InteractionButton::new(format!("draft:{session}:pref:clear"), "Clear Preference")
+            .style(InteractionButtonStyle::Secondary)
+            .emoji("❌"),
     ]));
     rows
 }

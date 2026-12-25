@@ -77,7 +77,6 @@ pub const RENAME_COST: i64 = 10;
 pub const SUPPLY_STACK_CAP: i64 = 99;
 pub const MAX_BUY_QTY: i64 = 25;
 pub const FEED_CAP_PER_DAY: i64 = 4;
-pub const MATCH_WIN_HUNGER: i64 = 10;
 pub const AEGIS_REVIVE_HUNGER: i64 = 10;
 pub const SALT_LICK_DURATION_SECONDS: i64 = 12 * 3_600;
 pub const REFUND_MULT_MIN: i64 = 50;

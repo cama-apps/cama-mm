@@ -1808,7 +1808,6 @@ impl DraftService {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn select_player_pool(
         &self,
         regular_player_ids: &[i64],

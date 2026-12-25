@@ -488,7 +488,6 @@ impl SurveyRepository {
         Ok(question)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn edit_question(
         &self,
         guild_id: i64,
