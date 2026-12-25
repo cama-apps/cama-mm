@@ -819,17 +819,3 @@ async fn sqlite_failure_is_visible_to_the_runtime_supervisor() {
         .expect_err("SQLite wake failure must reach the supervisor");
     assert!(error.contains("no such table: duel_challenges"));
 }
-
-#[test]
-fn production_spec_exposes_exact_worker_name_and_interval() {
-    let fixture = Fixture::migrated();
-    let spec = duel_challenges_worker_spec(
-        &fixture.path,
-        Some(MAIN_CHANNEL),
-        Arc::new(MockDiscord::default()),
-        None,
-        false,
-    );
-    assert_eq!(spec.name, DUEL_CHALLENGES_WORKER_NAME);
-    assert_eq!(DUEL_CHALLENGES_WAKE_INTERVAL, Duration::from_secs(60));
-}

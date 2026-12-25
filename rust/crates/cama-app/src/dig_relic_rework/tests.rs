@@ -96,6 +96,25 @@ fn test_total_artifact_count_matches_expected() {
 }
 
 #[test]
+fn test_post_pinnacle_decay_factor_boundaries() {
+    let relics = RelicSet::default();
+    let pinnacle = i64::from(PINNACLE_DEPTH);
+    for (depth, expected) in [
+        (0, 1.0),
+        (pinnacle - 1, 1.0),
+        (pinnacle, 1.0),
+        (pinnacle + 24, 1.0),
+        (pinnacle + 25, 0.95),
+        (pinnacle + 26, 0.95),
+        (pinnacle + 100, 0.80),
+        (pinnacle + 200, 0.60),
+        (pinnacle + 1_000, 0.0),
+    ] {
+        close(post_pinnacle_decay_factor(depth, &relics), expected);
+    }
+}
+
+#[test]
 fn test_post_pinnacle_decay_factor_root_network_slows_decay() {
     let depth = i64::from(PINNACLE_DEPTH) + 100;
     let base = post_pinnacle_decay_factor(depth, &RelicSet::default());

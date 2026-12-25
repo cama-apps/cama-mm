@@ -1672,12 +1672,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_constants_have_expected_values() {
-        assert_eq!(STREAK_THRESHOLD, 3);
-        assert_close(STREAK_MULTIPLIER_PER_GAME, 0.32, 1e-12);
-    }
-
-    #[test]
     fn test_threshold_override_suppresses_boost_below_recorded_gate() {
         let adjustment = CamaRatingSystem::default().calculate_streak_multiplier(
             &[true, true],

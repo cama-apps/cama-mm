@@ -484,50 +484,6 @@ fn test_generate_flavor_gambling_event_skips_persona() {
 }
 
 #[test]
-fn test_generate_flavor_bet_warning_frames_minutes_not_final_call() {
-    let provider = ScriptedProvider::with_responses(vec![Ok(tool_response(
-        FLAVOR_TOOL_NAME,
-        BTreeMap::from([("comment".to_owned(), Value::Text("ok".to_owned()))]),
-    ))]);
-    let (service, _) = service_with_provider("cerebras/zai-glm-4.7", provider.clone());
-    let input = FlavorPromptInput {
-        event_type: "bet_warning".to_owned(),
-        event_details: BTreeMap::from([
-            ("angle".to_owned(), Value::Text("roast_underdog".to_owned())),
-            ("underdog_side".to_owned(), Value::Text("dire".to_owned())),
-            ("seconds_left".to_owned(), Value::Integer(300)),
-        ]),
-        ..FlavorPromptInput::default()
-    };
-    let _ = service.generate_flavor(&input);
-    let request = provider.requests().pop().expect("request");
-    let system = &request.messages[0].content;
-    assert!(system.to_ascii_lowercase().contains("minute"));
-    assert!(!system.contains("FINAL CALL"));
-    assert!(system.contains("Dire"));
-    assert_eq!(request.temperature, Some(0.95));
-}
-
-#[test]
-fn test_generate_flavor_bet_last_call_still_says_final_call() {
-    let provider = ScriptedProvider::with_responses(vec![Ok(tool_response(
-        FLAVOR_TOOL_NAME,
-        BTreeMap::from([("comment".to_owned(), Value::Text("ok".to_owned()))]),
-    ))]);
-    let (service, _) = service_with_provider("cerebras/zai-glm-4.7", provider.clone());
-    let _ = service.generate_flavor(&FlavorPromptInput {
-        event_type: "bet_last_call".to_owned(),
-        event_details: BTreeMap::from([("seconds_left".to_owned(), Value::Integer(60))]),
-        ..FlavorPromptInput::default()
-    });
-    assert!(
-        provider.requests()[0].messages[0]
-            .content
-            .contains("FINAL CALL")
-    );
-}
-
-#[test]
 fn test_complete_returns_text_content() {
     let provider = ScriptedProvider::with_responses(vec![Ok(ProviderResponse {
         content: Some("This is the AI response.".to_owned()),

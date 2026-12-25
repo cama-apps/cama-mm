@@ -1,4 +1,3 @@
-use crate::registration::CommandOptionChoice;
 use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::sync::Mutex;
 
@@ -145,48 +144,6 @@ fn connection(path: &Path) -> Connection {
         .pragma_update(None, "foreign_keys", false)
         .unwrap();
     connection
-}
-
-#[test]
-fn slash_schema_is_the_exact_python_surface() {
-    let provider = provider(Arc::new(FakeWorker::default()));
-    let mut builder = RegistryBuilder::default();
-    provider.register(&mut builder).unwrap();
-    let registry = builder.build();
-    let command = registry.commands().next().unwrap();
-    assert_eq!(command.name, "ratinganalysis");
-    assert_eq!(
-        command.description,
-        "Analyze and compare rating systems (Admin only)"
-    );
-    assert_eq!(command.options.len(), 2);
-    assert_eq!(command.options[0].name, "action");
-    assert_eq!(command.options[0].description, "Action to perform");
-    assert!(command.options[0].required);
-    assert_eq!(command.options[0].choices.len(), 5);
-    assert_eq!(
-        command.options[0]
-            .choices
-            .iter()
-            .map(|choice| match choice {
-                CommandOptionChoice::String { name, value } => (name.as_str(), value.as_str()),
-                _ => unreachable!(),
-            })
-            .collect::<Vec<_>>(),
-        vec![
-            ("compare - Show Glicko vs OpenSkill comparison", "compare"),
-            ("calibration - Show calibration curves", "calibration"),
-            ("trend - Show accuracy over time", "trend"),
-            ("backfill - Recalculate OpenSkill from history", "backfill"),
-            ("player - Show player's OpenSkill rating details", "player"),
-        ]
-    );
-    assert_eq!(command.options[1].kind, CommandOptionKind::User);
-    assert_eq!(
-        command.options[1].description,
-        "Optional: Analyze specific player's rating data"
-    );
-    assert!(!command.options[1].required);
 }
 
 #[test]

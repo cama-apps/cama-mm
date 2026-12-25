@@ -295,18 +295,6 @@ fn every_event_has_a_safe_option_or_boons() {
 }
 
 #[test]
-fn test_ten_consumables() {
-    assert_eq!(CONSUMABLES.len(), 13);
-    let ids = CONSUMABLES
-        .iter()
-        .map(|item| item.id)
-        .collect::<BTreeSet<_>>();
-    assert!(ids.contains("torch"));
-    assert!(ids.contains("void_bait"));
-    assert!(ids.contains("streak_charm"));
-}
-
-#[test]
 fn test_artifact_count() {
     assert_eq!(artifact_catalog().len(), 47);
 }

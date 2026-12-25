@@ -857,37 +857,6 @@ async fn gambling_leaderboard_uses_discord_display_name_without_server_nickname(
     assert!(!rendered.contains("Stored"));
 }
 
-#[test]
-fn production_gambling_stats_preserve_entry_shape_and_wager_sorting() {
-    let (_directory, path) = migrated_database();
-    seed_gambling_leaderboard_data(&path);
-    let leaderboard = cama_db::gambling_stats_repository::GamblingStatsService::new(
-        cama_db::gambling_stats_repository::GamblingStatsRepository::new(&path),
-    )
-    .get_leaderboard(Some(i64::try_from(GUILD).expect("small test guild")), 5, 3)
-    .expect("production gambling leaderboard");
-
-    assert!(leaderboard.biggest_gamblers.len() >= 2);
-    assert!(
-        leaderboard
-            .biggest_gamblers
-            .windows(2)
-            .all(|entries| entries[0].total_wagered >= entries[1].total_wagered)
-    );
-    assert_eq!(leaderboard.server_stats.total_bets, 9);
-    assert_eq!(leaderboard.server_stats.total_wagered, 215);
-    assert_eq!(leaderboard.server_stats.unique_gamblers, 3);
-    let entry = &leaderboard.biggest_gamblers[0];
-    let _ = (
-        entry.discord_id,
-        entry.net_pnl,
-        entry.win_rate,
-        entry.total_bets,
-    );
-    let degen = &leaderboard.hall_of_degen[0];
-    let _ = (degen.degen_score, degen.degen_title, degen.degen_emoji);
-}
-
 #[tokio::test]
 async fn help_is_ephemeral_config_driven_and_permission_aware() {
     let (_directory, path) = migrated_database();

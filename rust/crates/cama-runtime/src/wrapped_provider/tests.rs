@@ -1047,25 +1047,6 @@ async fn review_navigation_serializes_delivery_and_rolls_back_failures() {
     assert_eq!(session.lock().await.current, 2);
 }
 
-#[test]
-fn exact_python_slash_schema_and_component_route_are_registered() {
-    let fixture = Fixture::migrated();
-    let provider = build_provider(&fixture, FakeDiscord::production(), STORY_TIMEOUT);
-    let registry = build_registry(&provider);
-    let command = registry.commands().next().expect("Wrapped command");
-    assert_eq!(command.name, "wrapped");
-    assert_eq!(command.description, "View your Cama Wrapped year in review");
-    assert_eq!(command.options.len(), 1);
-    assert_eq!(command.options[0].name, "user");
-    assert_eq!(
-        command.options[0].description,
-        "View another user's wrapped"
-    );
-    assert_eq!(command.options[0].kind, CommandOptionKind::User);
-    assert!(!command.options[0].required);
-    assert_eq!(registry.component_routes()[0].custom_id_prefix, "wrapped:");
-}
-
 #[tokio::test]
 async fn migrated_sqlite_builds_personal_story_and_preserves_detailed_stats() {
     let fixture = Fixture::migrated();

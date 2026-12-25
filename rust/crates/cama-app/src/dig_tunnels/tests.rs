@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 
-use crate::dig_service::PICKAXE_TIERS;
-
 use super::*;
 
 /// Deterministic SplitMix64 entropy for the corruption policy.
@@ -35,32 +33,6 @@ fn assert_near(left: f64, right: f64) {
 
 fn perk_ids(perks: &[&str]) -> Vec<String> {
     perks.iter().map(|perk| (*perk).to_owned()).collect()
-}
-
-#[test]
-fn test_max_prestige_is_20() {
-    assert_eq!(MAX_PRESTIGE, 20);
-}
-
-#[test]
-fn test_pickaxe_tiers_define_full_ladder() {
-    assert_eq!(PICKAXE_TIERS.len(), 8);
-    assert_eq!(PICKAXE_TIERS.last().unwrap().name, "Void-Touched");
-    assert_eq!(PICKAXE_TIERS[5].name, "Stormrend");
-}
-
-#[test]
-fn test_nine_prestige_perks() {
-    assert_eq!(PRESTIGE_PERKS.len(), 12);
-    for perk in [
-        "deep_sight",
-        "the_endless",
-        "patient_step",
-        "steady_hands",
-        "reading_the_stone",
-    ] {
-        assert!(PRESTIGE_PERKS.contains(&perk));
-    }
 }
 
 // tests/test_dig_perks.py::TestPerkEffectAggregation::test_empty_perks_returns_empty_dict

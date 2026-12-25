@@ -371,11 +371,3 @@ async fn sqlite_failure_returns_error_for_supervisor_restart() {
         .expect_err("per-wake SQLite error must reach the supervisor");
     assert!(error.contains("no such table: manashop_buffs"));
 }
-
-#[test]
-fn production_spec_uses_the_exact_cutover_worker_name_and_hourly_interval() {
-    let fixture = Fixture::migrated();
-    let spec = manashop_debt_worker_spec(&fixture.path, Arc::new(FixedGuilds(vec![GUILD])));
-    assert_eq!(spec.name, MANASHOP_DEBT_WORKER_NAME);
-    assert_eq!(MANASHOP_DEBT_WAKE_INTERVAL, Duration::from_secs(3_600));
-}

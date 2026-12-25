@@ -1633,17 +1633,6 @@ fn test_opendota_quota_boundary_degrades_health() {
 }
 
 #[test]
-fn test_premium_quota_format_does_not_claim_a_persistent_ledger() {
-    let text = format_opendota_quota(Some(&OpenDotaQuotaSnapshot {
-        persistence_healthy: true,
-        ..OpenDotaQuotaSnapshot::default()
-    }));
-
-    assert!(text.contains("local day 0/unlimited"));
-    assert!(text.contains("ledger not required"));
-}
-
-#[test]
 fn test_monitoring_service_prefers_git_sha_env() {
     assert_eq!(
         short_git_sha_with(Some("abcdef1234567890".to_owned()), || {

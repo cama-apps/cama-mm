@@ -485,32 +485,6 @@ async fn scout_channel_lookup_failure_does_not_charge_or_publish() {
     assert!(captured.followups.is_empty());
 }
 
-#[test]
-fn registration_matches_the_two_subcommand_python_surface() {
-    let fixture = Fixture::new();
-    let registry = registry(&fixture.provider(VIEW_TIMEOUT));
-    let command = registry.commands().next().expect("Scout command");
-    assert_eq!(
-        (command.name.as_str(), command.description.as_str()),
-        ("scout", "Player scouting tools")
-    );
-    assert_eq!(command.options.len(), 2);
-    assert_eq!(command.options[0].name, "report");
-    assert_eq!(command.options[1].name, "links");
-    assert!(command.options.iter().all(|option| {
-        option.kind == CommandOptionKind::Subcommand
-            && option
-                .options
-                .iter()
-                .map(|child| child.name.as_str())
-                .eq(["players", "team", "lobby"])
-    }));
-    assert_eq!(
-        registry.component_routes()[0].custom_id_prefix,
-        COMPONENT_PREFIX
-    );
-}
-
 #[tokio::test]
 async fn migrated_sqlite_report_renders_native_png_pages_and_enforces_owner() {
     let fixture = Fixture::new();

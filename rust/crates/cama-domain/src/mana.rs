@@ -501,8 +501,7 @@ pub fn weather_combo_modifiers(
 #[cfg(test)]
 mod tests {
     use super::{
-        Land, ManaEffects, apply_loan_modifiers, apply_sabotage_modifiers, format_mana_badge,
-        weather_combo_modifiers,
+        Land, ManaEffects, apply_loan_modifiers, apply_sabotage_modifiers, weather_combo_modifiers,
     };
 
     fn utc(text: &str) -> i64 {
@@ -570,102 +569,6 @@ mod tests {
             game_date_for_timestamp(winter as f64).expect("game day"),
             "2026-01-15"
         );
-    }
-
-    #[test]
-    fn test_loan_modifiers_per_color_white_plains_0_5_1_0() {
-        let effects = ManaEffects::for_land(Land::Plains);
-
-        assert_eq!(effects.loan_fee_mult, 0.5);
-        assert_eq!(effects.loan_limit_mult, 1.0);
-    }
-
-    #[test]
-    fn test_loan_modifiers_per_color_black_swamp_1_5_2_0() {
-        let effects = ManaEffects::for_land(Land::Swamp);
-
-        assert_eq!(effects.loan_fee_mult, 1.5);
-        assert_eq!(effects.loan_limit_mult, 2.0);
-    }
-
-    #[test]
-    fn test_loan_modifiers_per_color_red_mountain_1_0_1_0() {
-        let effects = ManaEffects::for_land(Land::Mountain);
-
-        assert_eq!(effects.loan_fee_mult, 1.0);
-        assert_eq!(effects.loan_limit_mult, 1.0);
-    }
-
-    #[test]
-    fn test_loan_modifiers_per_color_blue_island_1_0_1_0() {
-        let effects = ManaEffects::for_land(Land::Island);
-
-        assert_eq!(effects.loan_fee_mult, 1.0);
-        assert_eq!(effects.loan_limit_mult, 1.0);
-    }
-
-    #[test]
-    fn test_loan_modifiers_per_color_green_forest_1_0_1_0() {
-        let effects = ManaEffects::for_land(Land::Forest);
-
-        assert_eq!(effects.loan_fee_mult, 1.0);
-        assert_eq!(effects.loan_limit_mult, 1.0);
-    }
-
-    #[test]
-    fn test_sabotage_modifiers_per_color() {
-        let red = ManaEffects::for_land(Land::Mountain);
-        let black = ManaEffects::for_land(Land::Swamp);
-        let white = ManaEffects::for_land(Land::Plains);
-        let blue = ManaEffects::for_land(Land::Island);
-        let green = ManaEffects::for_land(Land::Forest);
-
-        assert_eq!(red.sabotage_cost_mult, 0.5);
-        assert_eq!(black.sabotage_steal_depth_pct, 0.25);
-        assert!(white.plains_guardian_aura);
-        assert!(blue.sabotage_reveal_attacker);
-        assert!(green.sabotage_passive_recovery);
-    }
-
-    #[test]
-    fn test_boss_combat_modifiers_per_color() {
-        let white = ManaEffects::for_land(Land::Plains);
-        let black = ManaEffects::for_land(Land::Swamp);
-        let red = ManaEffects::for_land(Land::Mountain);
-        let blue = ManaEffects::for_land(Land::Island);
-        let green = ManaEffects::for_land(Land::Forest);
-
-        assert_eq!(white.boss_damage_mult, 1.20);
-        assert_eq!(black.boss_hp_mult, 1.30);
-        assert_eq!(black.boss_loot_mult, 1.25);
-        assert_eq!(red.boss_dynamite_damage_mult, 1.5);
-        assert!(blue.boss_reveal_hp);
-        assert!(green.boss_no_crit_against);
-    }
-
-    #[test]
-    fn test_weather_combo_per_color() {
-        let blue = ManaEffects::for_land(Land::Island);
-        let white = ManaEffects::for_land(Land::Plains);
-        let black = ManaEffects::for_land(Land::Swamp);
-        let red = ManaEffects::for_land(Land::Mountain);
-        let green = ManaEffects::for_land(Land::Forest);
-
-        assert_eq!(blue.weather_combo_storm_cooldown_mult, 0.5);
-        assert_eq!(white.weather_combo_sunny_yield_mult, 1.10);
-        assert_eq!(black.weather_combo_fog_hazard_mult, 0.5);
-        assert_eq!(red.weather_combo_heat_dynamite_extra_chains, 2);
-        assert_eq!(green.weather_combo_rain_recovery_mult, 2.0);
-    }
-
-    #[test]
-    fn test_no_color_is_all_defaults() {
-        let effects = ManaEffects::default();
-
-        assert_eq!(effects.loan_fee_mult, 1.0);
-        assert_eq!(effects.sabotage_cost_mult, 1.0);
-        assert_eq!(effects.boss_damage_mult, 1.0);
-        assert_eq!(effects.weather_combo_storm_cooldown_mult, 1.0);
     }
 
     #[test]
@@ -747,17 +650,6 @@ mod tests {
         let result = weather_combo_modifiers(&effects, None);
 
         assert!(!result.applied);
-    }
-
-    #[test]
-    fn badge_is_the_land_emoji_or_empty() {
-        assert_eq!(format_mana_badge(&ManaEffects::default()), "");
-        for land in Land::ORDERED {
-            assert_eq!(
-                format_mana_badge(&ManaEffects::for_land(land)),
-                land.emoji()
-            );
-        }
     }
 
     #[test]

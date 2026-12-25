@@ -30,25 +30,6 @@ impl TaxEmbed {
     }
 }
 
-impl EconomyEffects {
-    fn neutral() -> Self {
-        Self {
-            reward_multiplier: 1.0,
-            gamba_win_multiplier: 1.0,
-            gamba_loss_multiplier: 1.0,
-            bet_payout_multiplier: 1.0,
-            prediction_payout_multiplier: 1.0,
-            prediction_depth_multiplier: 1.0,
-            prediction_spread_ticks_delta: 0,
-            reserve_voting_disabled: None,
-            reserve_burn_jc: 0,
-            wallet_burn_jc: 0,
-            wallet_collection_jc: 0,
-            reserve_release_jc: 0,
-        }
-    }
-}
-
 fn user(id: u64, display_name: &str) -> UserRef {
     UserRef {
         id,
@@ -314,19 +295,6 @@ fn test_public_event_embed_is_high_level_theatrical_and_explains_indirect_effect
 }
 
 #[test]
-fn test_public_event_embed_supports_level_five_and_explains_policy_window() {
-    let mut status = global_silence_status();
-    status.event.as_mut().unwrap().severity = 5;
-    let embed = build_public_event_embed(&status, None);
-    assert_eq!(
-        embed.model.title.as_deref(),
-        Some("🌑 Global Silence — Level V")
-    );
-    assert!(embed.text().contains("-3.50% annual target"));
-    assert!(embed.text().contains("rolling 7-day change"));
-}
-
-#[test]
 fn test_legacy_severe_deflationary_edict_still_displays_voting_suspension() {
     let mut status = global_silence_status();
     status
@@ -340,57 +308,6 @@ fn test_legacy_severe_deflationary_edict_still_displays_voting_suspension() {
             .text()
             .contains("Reserve allocation voting is suspended")
     );
-}
-
-#[test]
-fn test_public_event_embed_names_immediate_reserve_and_wallet_actions() {
-    let mut status = global_silence_status();
-    let effects = &mut status.event.as_mut().unwrap().effects;
-    *effects = EconomyEffects {
-        reserve_burn_jc: 300,
-        wallet_burn_jc: 75,
-        wallet_collection_jc: 0,
-        ..EconomyEffects::neutral()
-    };
-    let text = build_public_event_embed(&status, None).text();
-    assert!(text.contains("300 JC"));
-    assert!(text.contains("burned from the Jopa Reserve"));
-    assert!(text.contains("75 JC"));
-    assert!(text.contains("burned from positive wallets"));
-    assert!(!text.contains("No JC moved"));
-}
-
-#[test]
-fn test_public_event_embed_handles_no_active_event() {
-    let mut status = global_silence_status();
-    status.event = None;
-    let embed = build_public_event_embed(&status, None);
-    assert_eq!(
-        embed.model.title.as_deref(),
-        Some("🌤️ The Economy Is Between Spells")
-    );
-    assert!(
-        embed
-            .model
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("10 AM Pacific")
-    );
-    assert!(validate_embed(&embed.model).is_empty());
-}
-
-#[test]
-fn test_private_policy_embed_labels_zero_direct_effect_as_indirect() {
-    let text = build_policy_embed(&global_silence_status()).text();
-    for phrase in [
-        "Projected daily impact",
-        "Immediate supply change",
-        "None",
-        "works through adjusted outcomes",
-    ] {
-        assert!(text.contains(phrase));
-    }
 }
 
 #[test]

@@ -503,11 +503,6 @@ mod tests {
     fn test_repository_connection_reuses_schema_sqlite_configuration() {
         assert_runtime_connection_reuses_schema_sqlite_configuration();
     }
-
-    #[test]
-    fn test_database_connection_reuses_schema_sqlite_configuration() {
-        assert_runtime_connection_reuses_schema_sqlite_configuration();
-    }
 }
 
 pub mod dota_host_routing;

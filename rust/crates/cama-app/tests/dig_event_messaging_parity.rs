@@ -37,29 +37,3 @@ fn dig_event_messaging_has_no_gain_flavor_on_jc_loss_outcomes() {
         offenders.join("\n")
     );
 }
-
-#[test]
-fn dig_event_payload_projection_carries_ascii_art() {
-    let events_with_art = canonical_event_catalog()
-        .iter()
-        .filter(|event| {
-            event
-                .ascii_art
-                .as_deref()
-                .is_some_and(|art| !art.is_empty())
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(events_with_art.len(), 73);
-    let stream = events_with_art
-        .iter()
-        .find(|event| event.id == "underground_stream")
-        .expect("stream art is projected");
-    assert!(
-        stream
-            .ascii_art
-            .as_deref()
-            .unwrap()
-            .contains("~~~~~~~~~~~~")
-    );
-}

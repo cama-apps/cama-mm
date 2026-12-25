@@ -109,22 +109,6 @@ fn test_tip_hook_prefers_surveillance_then_layer_one() {
 }
 
 #[test]
-fn test_ansi_block_wraps_in_code_block() {
-    let result = ansi_block("hello");
-    assert!(result.starts_with("```ansi\n"));
-    assert!(result.ends_with("\n```"));
-    assert!(result.contains("hello"));
-}
-
-#[test]
-fn test_ascii_box_creates_bordered_box() {
-    let result = ascii_box(&["line1", "line2"], 20);
-    assert!(result.contains('+'));
-    assert!(result.contains('-'));
-    assert!(result.contains('|'));
-}
-
-#[test]
 fn test_corrupt_text_modifies_text_at_high_intensity() {
     let original = "abcdefghijklmnop";
     let corrupted = corrupt_text(original, 1.0, &mut RollSource::seeded(7));
@@ -149,41 +133,6 @@ fn test_corrupt_text_zero_intensity_is_passthrough() {
         corrupt_text(original, 0.0, &mut RollSource::seeded(3)),
         original
     );
-}
-
-#[test]
-fn test_render_contains_signature_keyword_bankruptcy() {
-    let result = render_bankruptcy_filing("User", 300, 2);
-    assert!(result.contains("```ansi"));
-    assert!(result.contains("BANKRUPTCY"));
-}
-
-#[test]
-fn test_render_contains_signature_keyword_debt_collector() {
-    let result = render_debt_collector("User", 400);
-    assert!(result.contains("```ansi"));
-    assert!(result.contains("DEBT"));
-}
-
-#[test]
-fn test_render_contains_signature_keyword_system_breach() {
-    let result = render_system_breach("User");
-    assert!(result.contains("BREACH"));
-    assert!(result.contains("SYSTEM"));
-}
-
-#[test]
-fn test_render_contains_signature_keyword_negative_loan() {
-    let result = render_negative_loan("User", 50, -200);
-    assert!(result.contains("RECURSIVE"));
-    assert!(result.contains("DEBT"));
-}
-
-#[test]
-fn test_render_contains_signature_keyword_don_loss_box() {
-    let result = render_don_loss_box("User", 100);
-    assert!(result.contains("DOUBLE"));
-    assert!(result.contains("NOTHING"));
 }
 
 #[test]

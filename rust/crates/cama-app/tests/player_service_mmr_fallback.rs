@@ -240,129 +240,93 @@ fn test_register_player_requires_mmr_if_no_override() {
 }
 
 #[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data0_5200() {
-    let player_data = OpenDotaPlayerData {
-        mmr_estimate: Some(text("5200")),
-        computed_mmr: Some(mmr(4_800)),
-        solo_competitive_rank: Some(mmr(4_200)),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(5_200));
+fn test_get_player_mmr_from_data_preserves_fallback_chain() {
+    let cases = [
+        (
+            Some(OpenDotaPlayerData {
+                mmr_estimate: Some(text("5200")),
+                computed_mmr: Some(mmr(4_800)),
+                solo_competitive_rank: Some(mmr(4_200)),
+                ..data()
+            }),
+            Some(5_200),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                computed_mmr: Some(text("4800")),
+                ..data()
+            }),
+            Some(4_800),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                rank_tier: Some(80),
+                leaderboard_rank: Some(500),
+                computed_mmr: Some(mmr(4_000)),
+                ..data()
+            }),
+            Some(8_431),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                rank_tier: Some(80),
+                leaderboard_rank: Some(1_000),
+                mmr_estimate: Some(mmr(6_200)),
+                ..data()
+            }),
+            Some(8_000),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                rank_tier: Some(80),
+                leaderboard_rank: Some(5_000),
+                mmr_estimate: Some(mmr(6_800)),
+                ..data()
+            }),
+            Some(7_000),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                rank_tier: Some(80),
+                leaderboard_rank: Some(200),
+                mmr_estimate: Some(mmr(9_500)),
+                ..data()
+            }),
+            Some(9_500),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                solo_competitive_rank: Some(text("4200")),
+                ..data()
+            }),
+            Some(4_200),
+        ),
+        (
+            Some(OpenDotaPlayerData {
+                rank_tier: Some(80),
+                ..data()
+            }),
+            Some(6_000),
+        ),
+        (Some(OpenDotaPlayerData::default()), None),
+        (None, None),
+    ];
+    for (player_data, expected) in cases {
+        assert_payload_mmr(player_data.as_ref(), expected);
+    }
 }
 
 #[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data1_4800() {
-    let player_data = OpenDotaPlayerData {
-        computed_mmr: Some(text("4800")),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(4_800));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data2_8431() {
-    let player_data = OpenDotaPlayerData {
-        rank_tier: Some(80),
-        leaderboard_rank: Some(500),
-        computed_mmr: Some(mmr(4_000)),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(8_431));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data3_8000() {
-    let player_data = OpenDotaPlayerData {
-        rank_tier: Some(80),
-        leaderboard_rank: Some(1_000),
-        mmr_estimate: Some(mmr(6_200)),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(8_000));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data4_7000() {
-    let player_data = OpenDotaPlayerData {
-        rank_tier: Some(80),
-        leaderboard_rank: Some(5_000),
-        mmr_estimate: Some(mmr(6_800)),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(7_000));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data5_9500() {
-    let player_data = OpenDotaPlayerData {
-        rank_tier: Some(80),
-        leaderboard_rank: Some(200),
-        mmr_estimate: Some(mmr(9_500)),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(9_500));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data6_4200() {
-    let player_data = OpenDotaPlayerData {
-        solo_competitive_rank: Some(text("4200")),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(4_200));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data7_6000() {
-    let player_data = OpenDotaPlayerData {
-        rank_tier: Some(80),
-        ..data()
-    };
-    assert_payload_mmr(Some(&player_data), Some(6_000));
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_player_data8_none() {
-    let player_data = OpenDotaPlayerData::default();
-    assert_payload_mmr(Some(&player_data), None);
-}
-
-#[test]
-fn test_get_player_mmr_from_data_preserves_fallback_chain_none_none() {
-    assert_payload_mmr(None, None);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_none_6000() {
-    assert_eq!(estimate_immortal_mmr(None), 6_000);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_5000_7000() {
-    assert_eq!(estimate_immortal_mmr(Some(5_000)), 7_000);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_1000_8000() {
-    assert_eq!(estimate_immortal_mmr(Some(1_000)), 8_000);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_200_9000() {
-    assert_eq!(estimate_immortal_mmr(Some(200)), 9_000);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_40_10000() {
-    assert_eq!(estimate_immortal_mmr(Some(40)), 10_000);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_8_11000() {
-    assert_eq!(estimate_immortal_mmr(Some(8)), 11_000);
-}
-
-#[test]
-fn test_immortal_mmr_floor_follows_approved_curve_1_12000() {
-    assert_eq!(estimate_immortal_mmr(Some(1)), 12_000);
+fn test_immortal_mmr_floor_follows_approved_curve() {
+    for (rank, expected) in [
+        (None, 6_000),
+        (Some(5_000), 7_000),
+        (Some(1_000), 8_000),
+        (Some(200), 9_000),
+        (Some(40), 10_000),
+        (Some(8), 11_000),
+        (Some(1), 12_000),
+    ] {
+        assert_eq!(estimate_immortal_mmr(rank), expected, "rank={rank:?}");
+    }
 }

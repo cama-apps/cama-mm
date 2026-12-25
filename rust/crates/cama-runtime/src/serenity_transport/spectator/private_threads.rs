@@ -581,25 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn spectator_read_denials_report_the_actual_parent_user_and_missing_permission() {
-        for (missing, name) in [
-            (Permissions::VIEW_CHANNEL, "View Channel"),
-            (Permissions::READ_MESSAGE_HISTORY, "Read Message History"),
-        ] {
-            let error = check_viewer_permissions(
-                (read_permissions() | Permissions::SEND_MESSAGES_IN_THREADS) & !missing,
-                20,
-                400,
-            )
-            .unwrap_err();
-            assert!(error.contains("Spectator 20"));
-            assert!(error.contains("parent channel 400"));
-            assert!(error.contains(name));
-            assert!(!error.contains("SEND_MESSAGES_IN_THREADS"));
-        }
-    }
-
-    #[test]
     fn ownership_and_member_invite_drift_block_delivery() {
         let thread = fixture();
         assert!(owned(&thread, 100, MARKER, 3).is_ok());

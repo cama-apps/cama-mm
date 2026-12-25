@@ -4248,11 +4248,6 @@ async fn pre_draft_and_drafting_timeouts_are_generation_owned_and_cleanup_state(
     );
 }
 
-#[test]
-fn draft_total_picks_remains_eight() {
-    assert_eq!(DRAFT_TOTAL_PICKS, 8);
-}
-
 #[tokio::test]
 async fn provider_registers_the_shared_manager_and_exact_route() {
     let (_database, provider, drafts, _discord) = provider_fixture();

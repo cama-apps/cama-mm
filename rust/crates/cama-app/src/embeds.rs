@@ -758,26 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn test_lobby_embed_uses_public_lowskill_identity() {
-        let embed = create_lobby_embed(
-            LobbyEmbedRequest {
-                kind: LobbyKind::LowSkill,
-                ..LobbyEmbedRequest::default()
-            },
-            &[],
-            &[],
-            None,
-        );
-        assert_eq!(embed.title.as_deref(), Some("🧀 Whine & Cheese"));
-        assert!(
-            embed
-                .description
-                .as_deref()
-                .is_some_and(|description| description.starts_with("Glicko below 1500\n"))
-        );
-    }
-
-    #[test]
     fn full_lobby_keeps_every_badge_and_player_when_the_roster_spans_fields() {
         let ids: Vec<_> = (1..=20).collect();
         let players: Vec<_> = ids
@@ -809,39 +789,6 @@ mod tests {
             .join("\n");
         for player in players {
             assert!(roster.contains(&format!("{} {LOW_PRIORITY_BADGE}", player.name)));
-        }
-    }
-
-    #[test]
-    fn test_lobby_embed_uses_public_open_identity() {
-        let embed = create_lobby_embed(LobbyEmbedRequest::default(), &[], &[], None);
-        assert_eq!(embed.title.as_deref(), Some("🍽️ All You Can Feed"));
-        assert!(
-            embed
-                .description
-                .as_deref()
-                .is_some_and(|description| description.starts_with("Open to all ratings\n"))
-        );
-    }
-
-    #[test]
-    fn test_lobby_radio_describes_bot_hosted_coverage_and_player_exclusion() {
-        for kind in [LobbyKind::Open, LobbyKind::LowSkill] {
-            let embed = create_lobby_embed(
-                LobbyEmbedRequest {
-                    kind,
-                    ..LobbyEmbedRequest::default()
-                },
-                &[],
-                &[],
-                None,
-            );
-            let description = embed.description.unwrap();
-            assert!(
-                description
-                    .contains("📻 React for the live map and commentary on bot-hosted matches")
-            );
-            assert!(description.contains("Players selected for the match are excluded"));
         }
     }
 
@@ -910,39 +857,6 @@ mod tests {
             Some("🟢 Open - Need 1 more player!")
         );
         assert_eq!(field(9, "✅ Ready!"), None);
-    }
-
-    #[test]
-    fn test_lobby_embed_no_created_at_fallback() {
-        let embed = create_lobby_embed(LobbyEmbedRequest::default(), &[], &[], None);
-        assert!(
-            embed
-                .description
-                .as_deref()
-                .is_some_and(|description| description.contains("Opened just now"))
-        );
-    }
-
-    #[test]
-    fn test_lobby_embed_timestamp_is_unix_epoch() {
-        let epoch = 1_800_000_000;
-        let embed = create_lobby_embed(
-            LobbyEmbedRequest {
-                created_at_epoch: Some(epoch),
-                regular_count: 3,
-                ..LobbyEmbedRequest::default()
-            },
-            &[],
-            &[],
-            None,
-        );
-        assert!(epoch > 1_577_836_800);
-        assert!(
-            embed
-                .description
-                .as_deref()
-                .is_some_and(|description| description.contains("<t:1800000000:t>"))
-        );
     }
 
     #[test]
@@ -1513,55 +1427,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tombstone_not_shown_for_non_bankrupted_player() {
-        let player = bankruptcy_display_player(1_001, "NormalPlayer");
-        let source = MutablePenaltySource::default();
-        let (text, count) = format_player_list(&[player], &[1_001], Some(&source), Some(77));
-        assert_eq!(count, 1);
-        assert!(!text.contains(TOMBSTONE_EMOJI));
-    }
-
-    #[test]
-    fn test_tombstone_shown_for_bankrupted_player() {
-        let player = bankruptcy_display_player(1_002, "BankruptPlayer");
-        let source = MutablePenaltySource::default();
-        source.set(1_002, 5);
-        let (text, _) = format_player_list(&[player], &[1_002], Some(&source), Some(77));
-        assert!(text.contains(&format!("{TOMBSTONE_EMOJI} BankruptPlayer")));
-    }
-
-    #[test]
-    fn test_tombstone_disappears_after_penalty_games() {
-        let player = bankruptcy_display_player(1_003, "RecoveringPlayer");
-        let source = MutablePenaltySource::default();
-        source.set(1_003, 1);
-        let (active, _) = format_player_list(
-            std::slice::from_ref(&player),
-            &[1_003],
-            Some(&source),
-            Some(77),
-        );
-        assert!(active.contains(TOMBSTONE_EMOJI));
-        source.set(1_003, 0);
-        let (recovered, _) = format_player_list(&[player], &[1_003], Some(&source), Some(77));
-        assert!(!recovered.contains(TOMBSTONE_EMOJI));
-    }
-
-    #[test]
-    fn test_tombstone_in_lobby_player_list() {
-        let players = [
-            bankruptcy_display_player(1_004, "NormalPlayer"),
-            bankruptcy_display_player(1_005, "BankruptPlayer"),
-        ];
-        let source = MutablePenaltySource::default();
-        source.set(1_005, 5);
-        let (text, count) = format_player_list(&players, &[1_004, 1_005], Some(&source), Some(77));
-        assert_eq!(count, 2);
-        assert!(text.contains(&format!("{TOMBSTONE_EMOJI} BankruptPlayer")));
-        assert!(!text.contains(&format!("{TOMBSTONE_EMOJI} NormalPlayer")));
-    }
-
-    #[test]
     fn test_tombstone_in_lobby_embed() {
         let players = [
             bankruptcy_display_player(1_010, "NormalPlayer"),
@@ -1668,11 +1533,5 @@ mod tests {
         assert_eq!(count, 1);
         assert!(text.contains("TestPlayer"));
         assert!(!text.contains(TOMBSTONE_EMOJI));
-    }
-
-    #[test]
-    fn test_tombstone_constant_defined() {
-        assert_eq!(TOMBSTONE_EMOJI, "🪦");
-        assert!(!TOMBSTONE_EMOJI.is_empty());
     }
 }

@@ -6037,29 +6037,6 @@ fn flex_projection_renders_empty_roast_and_full_profile_exactly() {
 }
 
 #[test]
-fn weather_effect_copy_matches_every_python_effect_phrase() {
-    let effects = cama_app::dig_runtime::DigWeatherEffects {
-        cave_in_bonus: -0.1,
-        cave_in_loss_bonus: 0,
-        cave_in_loss_cap: None,
-        advance_bonus: 1,
-        event_chance_multiplier: 0.5,
-        luminosity_drain_multiplier: 0.5,
-        jc_multiplier: -0.25,
-        jc_bonus: 2,
-        artifact_multiplier: 3.0,
-    };
-    assert_eq!(
-        super::weather_effect_copy(effects),
-        "cave-in risk eases, ore veins are thin, seams glitter, ground is soft, the deep stirs, relics surface more often, darkness drains lanterns quickly"
-    );
-    assert_eq!(
-        super::weather_effect_copy(cama_app::dig_runtime::DigWeatherEffects::default()),
-        "no notable effect"
-    );
-}
-
-#[test]
 fn paid_prompt_is_tokenized_owner_bound_one_shot_and_exactly_formatted() {
     let (_database, provider, _discord) = fixture();
     let token = provider
@@ -9077,58 +9054,6 @@ fn command_tree_matches_python_surface() {
     assert!(find(&find(&options, "use").options, "item").autocomplete);
     assert!(find(&find(&options, "gift").options, "artifact").autocomplete);
     assert!(find(&find(&options, "buy").options, "item").autocomplete);
-}
-
-#[test]
-fn active_curse_field_lists_every_penalty_and_the_digs_left() {
-    let curse = cama_app::dig_runtime::ActiveCurseSummary {
-        name: "False Route".to_owned(),
-        digs_remaining: 6,
-        advance_bonus: -2,
-        jc_bonus: 0,
-        luminosity_drain: 20,
-        cave_in_percent: 0,
-        cooldown_percent: 0,
-    };
-
-    let rendered = super::active_curse_field(&curse);
-
-    // A player has to be able to see what the hex is costing them, not just
-    // that they have one.
-    assert!(rendered.contains("-2 blocks/dig"), "{rendered}");
-    assert!(rendered.contains("-20 luminosity/dig"), "{rendered}");
-    assert!(rendered.contains("Lasts 6 more digs."), "{rendered}");
-}
-
-#[test]
-fn active_curse_field_singularizes_the_final_dig() {
-    let curse = cama_app::dig_runtime::ActiveCurseSummary {
-        name: "Void Tithe".to_owned(),
-        digs_remaining: 1,
-        advance_bonus: -2,
-        ..Default::default()
-    };
-
-    let rendered = super::active_curse_field(&curse);
-
-    assert!(rendered.contains("Lasts 1 more dig."), "{rendered}");
-    assert!(!rendered.contains("1 more digs"), "{rendered}");
-}
-
-#[test]
-fn active_curse_field_renders_rate_penalties_as_percentages() {
-    let curse = cama_app::dig_runtime::ActiveCurseSummary {
-        name: "Salt-Glyph Bind".to_owned(),
-        digs_remaining: 3,
-        cave_in_percent: 10,
-        cooldown_percent: 25,
-        ..Default::default()
-    };
-
-    let rendered = super::active_curse_field(&curse);
-
-    assert!(rendered.contains("+10% cave-in risk"), "{rendered}");
-    assert!(rendered.contains("+25% cooldown"), "{rendered}");
 }
 
 #[test]

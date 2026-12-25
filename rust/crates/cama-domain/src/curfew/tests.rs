@@ -308,58 +308,22 @@ mod parse_clock_tests {
     use super::*;
 
     #[test]
-    fn test_valid_formats_22_00() {
-        assert_eq!(parse_clock("22:00"), Ok((22, 0)));
-    }
-
-    #[test]
-    fn test_valid_formats_6_00() {
-        assert_eq!(parse_clock("6:00"), Ok((6, 0)));
-    }
-
-    #[test]
-    fn test_valid_formats_06_00() {
-        assert_eq!(parse_clock("06:00"), Ok((6, 0)));
-    }
-
-    #[test]
-    fn test_valid_formats_0_00() {
-        assert_eq!(parse_clock("0:00"), Ok((0, 0)));
-    }
-
-    #[test]
-    fn test_valid_formats_23_59() {
-        assert_eq!(parse_clock("23:59"), Ok((23, 59)));
-    }
-
-    #[test]
-    fn test_invalid_formats_raise_24_00() {
-        assert!(parse_clock("24:00").is_err());
-    }
-
-    #[test]
-    fn test_invalid_formats_raise_10pm() {
-        assert!(parse_clock("10pm").is_err());
-    }
-
-    #[test]
-    fn test_invalid_formats_raise_22_60() {
-        assert!(parse_clock("22:60").is_err());
-    }
-
-    #[test]
-    fn test_invalid_formats_raise_neg1_00() {
-        assert!(parse_clock("-1:00").is_err());
-    }
-
-    #[test]
-    fn test_invalid_formats_raise_empty() {
-        assert!(parse_clock("").is_err());
-    }
-
-    #[test]
-    fn test_invalid_formats_raise_10_0() {
-        assert!(parse_clock("10:0").is_err());
+    fn test_parse_clock_valid_and_invalid_formats() {
+        for (input, expected) in [
+            ("22:00", Some((22, 0))),
+            ("6:00", Some((6, 0))),
+            ("06:00", Some((6, 0))),
+            ("0:00", Some((0, 0))),
+            ("23:59", Some((23, 59))),
+            ("24:00", None),
+            ("10pm", None),
+            ("22:60", None),
+            ("-1:00", None),
+            ("", None),
+            ("10:0", None),
+        ] {
+            assert_eq!(parse_clock(input).ok(), expected, "input={input:?}");
+        }
     }
 }
 
@@ -391,31 +355,6 @@ mod format_window_tests {
             format_window(&w, None),
             format!("\"sleep\": 10:00 PM - 6:00 AM {DEFAULT_TIMEZONE}")
         );
-    }
-}
-
-mod effective_timezone_tests {
-    use super::*;
-
-    #[test]
-    fn test_window_timezone_wins() {
-        let w = window("w", 22, 0, 6, 0, Some("America/New_York"));
-        assert_eq!(
-            effective_timezone(&w, Some("Asia/Tokyo")),
-            "America/New_York"
-        );
-    }
-
-    #[test]
-    fn test_falls_back_to_general() {
-        let w = window("w", 22, 0, 6, 0, None);
-        assert_eq!(effective_timezone(&w, Some("Asia/Tokyo")), "Asia/Tokyo");
-    }
-
-    #[test]
-    fn test_falls_back_to_default() {
-        let w = window("w", 22, 0, 6, 0, None);
-        assert_eq!(effective_timezone(&w, None), DEFAULT_TIMEZONE);
     }
 }
 

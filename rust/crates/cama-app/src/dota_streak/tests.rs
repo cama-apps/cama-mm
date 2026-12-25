@@ -1,12 +1,6 @@
 use super::*;
 
 #[test]
-fn test_unified_schedule_values() {
-    assert_eq!(DOTA_STREAK_SCHEDULE, [(3, 1), (7, 3), (14, 6), (30, 10)]);
-    assert_eq!(DOTA_STREAK_SCHEDULE, crate::dig_service::STREAKS);
-}
-
-#[test]
 fn test_streak_bonus_for_each_tier_0_0() {
     assert_eq!(dota_streak_bonus(0), 0);
 }

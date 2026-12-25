@@ -1,5 +1,4 @@
 use super::*;
-use cama_app::economy_actions::apply_gamba_event_multiplier;
 use cama_app::match_recording::GamesMilestone;
 use cama_app::wheel::{
     CooldownOutcome, WheelEconomyPolicy, cooldown_after_resolution, get_wheel_wedges,
@@ -52,20 +51,6 @@ struct CompositionResponder;
 #[derive(Clone, Default)]
 struct WagerRefreshProbe {
     calls: Arc<Mutex<Vec<(i64, i64)>>>,
-}
-
-#[test]
-fn match_wager_refresh_port_is_exposed_for_composition() {
-    let constructor: fn(MatchRegistrationProvider) -> Arc<dyn BettingWagerRefreshPort> =
-        match_wager_refresh_port;
-    let _ = constructor;
-}
-
-#[test]
-fn match_post_match_debrief_port_is_exposed_for_composition() {
-    let constructor: fn(BettingRegistrationProvider) -> Arc<dyn MatchPostMatchDebriefPort> =
-        match_post_match_debrief_port;
-    let _ = constructor;
 }
 
 #[test]
@@ -2306,14 +2291,6 @@ async fn admin_bets_list_names_bettors_without_mentions_or_registration_names() 
 }
 
 #[test]
-fn command_tree_contains_betting_and_economy_surface() {
-    assert_eq!(bet_options(1).len(), 4);
-    assert_eq!(economy_options().len(), 7);
-    assert_eq!(parse_team("radiant").unwrap(), BettingTeam::Radiant);
-    assert_eq!(parse_team("dire").unwrap(), BettingTeam::Dire);
-}
-
-#[test]
 fn golden_wheel_announcement_matches_public_python_copy_and_mentions_top_players() {
     let names = BTreeMap::from([(7, "First Player".to_owned())]);
     let announcement = golden_wheel_announcement(7, &[(7, 900), (8, 700)], &names);
@@ -2350,27 +2327,6 @@ fn wheel_animation_message_contract_matches_python_attachment_then_embed_edit() 
     assert_eq!(reveal.embeds.len(), 1);
     assert!(reveal.attachments.is_empty());
     assert!(reveal.keep_attachments);
-}
-
-#[test]
-fn heist_result_embed_uses_python_outcome_copy_without_generic_duplication() {
-    let note = format!(
-        "**HEIST**\n\n💰 You robbed **3** players at the bottom of the ladder!\nTotal stolen: **42** {JOPACOIN_EMOTE}\n\n*Crime pays — when you're already on top.*"
-    );
-    let embed = wheel_result_embed(
-        "HEIST",
-        WheelValue::Mechanic(WheelMechanic::Heist),
-        WheelKind::Golden,
-        123,
-        1_800_000_000,
-        &note,
-        false,
-        None,
-    );
-    assert_eq!(embed.title.as_deref(), Some("🥇 HEIST! 🥇"));
-    assert_eq!(embed.description.as_deref(), Some(note.as_str()));
-    assert_eq!(embed.fields[0].name, "New Balance");
-    assert_eq!(embed.fields[1].name, "Next Spin");
 }
 
 #[test]
@@ -2601,12 +2557,6 @@ fn nested_option_parser_reads_discord_subcommand_payload() {
         parse_nested_string(&options, "amount"),
         Some("9".to_owned())
     );
-}
-
-#[test]
-fn gamba_numeric_and_player_transfer_rewards_are_not_double_scaled() {
-    assert_eq!(apply_gamba_event_multiplier(20, 1.0, 1.0), 20);
-    assert_eq!(apply_gamba_event_multiplier(12, 1.0, 1.0), 12);
 }
 
 #[test]

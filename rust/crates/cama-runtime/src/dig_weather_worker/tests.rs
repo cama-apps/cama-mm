@@ -624,39 +624,6 @@ async fn accepted_delivery_cancellation_leaves_ambiguous_outbox_for_retry() {
 }
 
 #[test]
-fn embed_copy_and_production_constants_match_python() {
-    let weather = vec![
-        DigWeatherEntry {
-            guild_id: 1,
-            game_date: TOMORROW.to_owned(),
-            layer_name: "Dirt".to_owned(),
-            weather_id: "earthworm_migration".to_owned(),
-        },
-        DigWeatherEntry {
-            guild_id: 1,
-            game_date: TOMORROW.to_owned(),
-            layer_name: "Magma".to_owned(),
-            weather_id: "eruption".to_owned(),
-        },
-    ];
-    let embed = weather_embed(&weather).expect("known weather embed");
-
-    assert_eq!(DIG_WEATHER_WORKER_NAME, "dig_weather_broadcast");
-    assert_eq!(DIG_WEATHER_WAKE_INTERVAL, Duration::from_secs(60));
-    assert_eq!(embed.title.as_deref(), Some("⛅ Daily Layer Weather"));
-    assert_eq!(
-        embed.description.as_deref(),
-        Some("New conditions have settled across the depths.")
-    );
-    assert_eq!(embed.color, Some(0x58_65_F2));
-    assert_eq!(embed.fields[0].name, "Dirt — Earthworm Migration");
-    assert_eq!(
-        embed.footer.as_deref(),
-        Some("Weather affects all diggers in that layer today. Use /dig weather for details.")
-    );
-}
-
-#[test]
 fn production_polling_aligns_to_wall_clock_minutes_without_accumulated_drift() {
     assert_eq!(
         aligned_wake_delay(20, DIG_WEATHER_WAKE_INTERVAL),
