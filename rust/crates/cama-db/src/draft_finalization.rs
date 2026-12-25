@@ -1487,7 +1487,11 @@ mod tests {
     use super::*;
     use crate::draft_state::DraftStateRepository;
 
-    fn fixture() -> NamedTempFile {
+    fn fixture() -> crate::test_support::FastTestDatabase {
+        crate::test_support::fast_migrated_database()
+    }
+
+    fn disk_fixture() -> NamedTempFile {
         let file = NamedTempFile::new().expect("create migrated fixture");
         crate::test_support::copy_migrated_database(file.path()).expect("copy migrated fixture");
         file
@@ -1948,7 +1952,7 @@ mod tests {
 
     #[test]
     fn concurrent_link_calls_return_one_pending_match() {
-        let file = fixture();
+        let file = disk_fixture();
         let drafts = DraftStateRepository::new(file.path());
         let draft = fenced(&drafts, 42);
         let repository = Arc::new(DraftFinalizationRepository::new(file.path()));
@@ -2880,7 +2884,7 @@ mod tests {
 
     #[test]
     fn concurrent_lease_claim_has_one_revision_cas_winner() {
-        let file = fixture();
+        let file = disk_fixture();
         let drafts = DraftStateRepository::new(file.path());
         let draft = fenced(&drafts, 42);
         let repository = Arc::new(DraftFinalizationRepository::new(file.path()));

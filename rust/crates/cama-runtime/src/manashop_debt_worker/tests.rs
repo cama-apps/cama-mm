@@ -3,10 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use cama_domain::clock::Clock;
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 use tokio::sync::watch;
 
 use super::*;
@@ -37,18 +35,16 @@ impl Clock for FixedClock {
 }
 
 struct Fixture {
-    _directory: TempDir,
+    _database: crate::test_support::FastTestDatabase,
     path: PathBuf,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary database directory");
-        let path = directory.path().join("cama.db");
-        initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-            .expect("migrate temporary database");
+        let database = crate::test_support::fast_database();
+        let path = database.path().to_path_buf();
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }

@@ -5,16 +5,17 @@ use rusqlite::Connection;
 use serde_json::json;
 use tempfile::NamedTempFile;
 
+use crate::test_support::{FastTestDatabase, fast_migrated_database};
+
 use super::*;
 
 const GUILD_A: i64 = 7;
 const GUILD_B: i64 = 8;
 const ACCOUNT: &str = "steam-bot-main";
 
-fn manual_override_fixture() -> (NamedTempFile, DotaSessionRepository, DotaSessionRecord) {
-    let file = NamedTempFile::new().unwrap();
-    crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
-    let repository = DotaSessionRepository::new(file.path());
+fn manual_override_fixture() -> (FastTestDatabase, DotaSessionRepository, DotaSessionRecord) {
+    let db = fast_migrated_database();
+    let repository = DotaSessionRepository::new(db.path());
     let mut session = claim_created(&repository, GUILD_A, 604, ACCOUNT, 10);
     session.phase = DotaSessionPhase::Running;
     session.lobby_id = Some("old-lobby".into());
@@ -28,7 +29,7 @@ fn manual_override_fixture() -> (NamedTempFile, DotaSessionRepository, DotaSessi
         "manual_record_override":null
     });
     let session = repository.update(&session, session.revision, 20).unwrap();
-    let connection = open_runtime_connection(file.path()).unwrap();
+    let connection = open_runtime_connection(db.path()).unwrap();
     connection
         .execute(
             "INSERT INTO pending_matches(pending_match_id,guild_id,payload) VALUES (604,?1,?2)",
@@ -56,7 +57,7 @@ fn manual_override_fixture() -> (NamedTempFile, DotaSessionRepository, DotaSessi
             [GUILD_A],
         )
         .unwrap();
-    (file, repository, session)
+    (db, repository, session)
 }
 
 fn override_pending(connection: &Connection) -> Value {
@@ -456,12 +457,7 @@ fn guild_history_filters_before_limit_and_orders_only_its_own_rows() {
     ));
 }
 
-fn fixture() -> (NamedTempFile, DotaSessionRepository) {
-    let file = NamedTempFile::new().expect("temporary database");
-    let connection = Connection::open(file.path()).expect("open fixture");
-    connection
-        .execute_batch(
-            "CREATE TABLE dota_sessions (
+const FIXTURE_DDL: &str = "CREATE TABLE dota_sessions (
                 guild_id INTEGER NOT NULL,
                 pending_match_id INTEGER NOT NULL,
                 account_key TEXT NOT NULL,
@@ -481,10 +477,20 @@ fn fixture() -> (NamedTempFile, DotaSessionRepository) {
                                  'finishing','needs_review');
              CREATE UNIQUE INDEX uq_dota_sessions_valve_match
                  ON dota_sessions(valve_match_id)
-                 WHERE valve_match_id IS NOT NULL;",
-        )
+                 WHERE valve_match_id IS NOT NULL;";
+
+fn fixture() -> (FastTestDatabase, DotaSessionRepository) {
+    let db = FastTestDatabase::from_sql(FIXTURE_DDL);
+    let path = db.path().to_owned();
+    (db, DotaSessionRepository::new(path))
+}
+
+fn disk_fixture() -> (NamedTempFile, DotaSessionRepository) {
+    let file = NamedTempFile::new().expect("temporary database");
+    Connection::open(file.path())
+        .expect("open fixture")
+        .execute_batch(FIXTURE_DDL)
         .expect("create fixture schema");
-    drop(connection);
     let path = file.path().to_owned();
     (file, DotaSessionRepository::new(path))
 }
@@ -658,7 +664,7 @@ fn stale_update_and_duplicate_valve_ids_fail_closed() {
 
 #[test]
 fn concurrent_claims_allow_only_one_active_host_lease() {
-    let (_file, repository) = fixture();
+    let (_file, repository) = disk_fixture();
     let barrier = Arc::new(Barrier::new(3));
     let workers = [(GUILD_A, 100), (GUILD_B, 200)]
         .into_iter()

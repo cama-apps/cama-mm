@@ -11,7 +11,6 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug, PartialEq)]
 struct ChannelPolicy {
@@ -473,7 +472,7 @@ impl DiscordTransport for FakeDiscord {
 }
 
 struct Fixture {
-    db: NamedTempFile,
+    db: crate::test_support::FastTestDatabase,
     pending: i64,
     discord: Arc<FakeDiscord>,
     live: Arc<DotaLiveFeed>,
@@ -481,17 +480,19 @@ struct Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.db.path().with_extension("spectator-recaps"));
+        let _ = std::fs::remove_dir_all(self.recap_root());
     }
 }
 
 impl Fixture {
+    fn recap_root(&self) -> PathBuf {
+        crate::dota_spectator_recap::recap_root(self.db.path())
+    }
     fn new() -> Self {
         Self::with_upstream(None)
     }
     fn with_upstream(upstream: Option<&str>) -> Self {
-        let db = NamedTempFile::new().unwrap();
-        crate::test_support::initialize_test_database(db.path()).unwrap();
+        let db = crate::test_support::fast_database();
         let state = PendingMatchState {
             radiant_team_ids: (1..=5).collect(),
             dire_team_ids: (6..=10).collect(),
@@ -1201,11 +1202,10 @@ async fn five_second_maps_preserve_commentary_and_postgame_capture_cadence() {
             Some(if step < 3 { 1000 } else { 1015 })
         );
     }
-    let manifest =
-        f.db.path()
-            .with_extension("spectator-recaps")
-            .join(format!("1-{}", f.pending))
-            .join("manifest.json");
+    let manifest = f
+        .recap_root()
+        .join(format!("1-{}", f.pending))
+        .join("manifest.json");
     let archive: serde_json::Value =
         serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
     assert_eq!(
@@ -1993,11 +1993,10 @@ async fn recap_captures_without_viewers_or_discord_and_survives_restart() {
         }
         poll_frame_with_map(&f, &listener, &frame(100, 0, 0), true).await;
         f.worker.tick(1000).await.unwrap();
-        let manifest =
-            f.db.path()
-                .with_extension("spectator-recaps")
-                .join(format!("1-{}", f.pending))
-                .join("manifest.json");
+        let manifest = f
+            .recap_root()
+            .join(format!("1-{}", f.pending))
+            .join("manifest.json");
         let first = std::fs::read(&manifest).unwrap();
         // Duplicate samples, including after restart, do not render/rewrite frames.
         let restarted =
@@ -2068,10 +2067,7 @@ async fn recap_capture_requires_bot_match_closed_betting_valid_roster_and_fresh_
             _ => {}
         }
         f.worker.tick(1000).await.unwrap();
-        assert!(
-            !f.db.path().with_extension("spectator-recaps").exists(),
-            "{scenario}"
-        );
+        assert!(!f.recap_root().exists(), "{scenario}");
     }
 }
 

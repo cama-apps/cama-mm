@@ -2,9 +2,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
-fn fixture() -> (tempfile::TempDir, SurveyRepository, Arc<AtomicI64>) {
+#[allow(dead_code)]
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Durable(tempfile::TempDir),
+}
+
+fn fixture() -> (FixtureDatabase, SurveyRepository, Arc<AtomicI64>) {
+    let database = fast_migrated_database();
+    let clock = Arc::new(AtomicI64::new(1_800_000_000));
+    let repository = SurveyRepository::with_clock(database.path(), {
+        let clock = Arc::clone(&clock);
+        move || clock.load(Ordering::SeqCst)
+    });
+    (FixtureDatabase::Fast(database), repository, clock)
+}
+
+fn disk_fixture() -> (FixtureDatabase, SurveyRepository, Arc<AtomicI64>) {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("survey.db");
     copy_migrated_database(&path).expect("migrate");
@@ -13,7 +29,7 @@ fn fixture() -> (tempfile::TempDir, SurveyRepository, Arc<AtomicI64>) {
         let clock = Arc::clone(&clock);
         move || clock.load(Ordering::SeqCst)
     });
-    (directory, repository, clock)
+    (FixtureDatabase::Durable(directory), repository, clock)
 }
 
 #[test]
@@ -276,7 +292,7 @@ fn test_atomic_progress_submission_and_anonymous_submitted_only_results() {
 
 #[test]
 fn test_submit_is_atomic_under_duplicate_concurrent_interactions() {
-    let (_directory, repository, _clock) = fixture();
+    let (_directory, repository, _clock) = disk_fixture();
     let survey = repository.create_survey(10, "Atomic submit").unwrap();
     let question = repository
         .add_question(
@@ -416,7 +432,7 @@ fn test_target_shape_and_recipient_validation() {
 
 fn answer_validation_fixture(
     question_type: SurveyQuestionType,
-) -> (tempfile::TempDir, SurveyRepository, Survey, SurveyQuestion) {
+) -> (FixtureDatabase, SurveyRepository, Survey, SurveyQuestion) {
     let (directory, repository, _clock) = fixture();
     let survey = repository
         .create_survey(10, &format!("Validation {}", question_type.as_str()))
@@ -874,7 +890,7 @@ fn test_closed_survey_recovers_a_dm_receipt_before_finalizing_controls() {
 
 #[test]
 fn test_answer_is_idempotent_under_duplicate_concurrent_interactions() {
-    let (_directory, repository, _clock) = fixture();
+    let (_directory, repository, _clock) = disk_fixture();
     let survey = repository.create_survey(10, "Atomic answer").unwrap();
     let question = repository
         .add_question(
@@ -1089,7 +1105,7 @@ fn test_answer_membership_is_checked_in_the_atomic_repository_write() {
 
 #[test]
 fn test_response_session_reads_recipient_and_answers_from_one_snapshot() {
-    let (_directory, repository, _clock) = fixture();
+    let (_directory, repository, _clock) = disk_fixture();
     let survey = repository.create_survey(10, "Session snapshot").unwrap();
     let first = repository
         .add_question(10, survey.survey_id, "First", SurveyQuestionType::Nps, true)
@@ -1142,7 +1158,7 @@ fn test_response_session_reads_recipient_and_answers_from_one_snapshot() {
 
 #[test]
 fn test_open_results_metrics_and_answers_share_one_snapshot() {
-    let (_directory, repository, _clock) = fixture();
+    let (_directory, repository, _clock) = disk_fixture();
     let survey = repository.create_survey(10, "Results snapshot").unwrap();
     let question = repository
         .add_question(

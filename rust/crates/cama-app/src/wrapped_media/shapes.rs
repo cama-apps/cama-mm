@@ -8,8 +8,19 @@ fn coverage_span(left: f32, right: f32, x: i32) -> f32 {
 
 impl Canvas {
     pub(super) fn clear(&mut self, color: Rgba) {
-        for pixel in self.pixels.chunks_exact_mut(4) {
+        if self.pixels.is_empty() {
+            return;
+        }
+        let row_bytes = self.width * 4;
+        if row_bytes == 0 {
+            return;
+        }
+        for pixel in self.pixels[..row_bytes].chunks_exact_mut(4) {
             pixel.copy_from_slice(&color.0);
+        }
+        for y in 1..self.height {
+            let dst = y * row_bytes;
+            self.pixels.copy_within(0..row_bytes, dst);
         }
     }
 
@@ -27,6 +38,8 @@ impl Canvas {
         let outer_solid = (radius - 1.0).max(0.0).powi(2);
         let top = (cy - radius - 1.0).floor().max(0.0) as i32;
         let bottom = (cy + radius + 1.0).ceil().min(self.height as f32) as i32;
+        let opaque = color.0[3] == 0xff;
+        let width = self.width;
         for y in top..bottom {
             let dy = y as f32 + 0.5 - cy;
             let reach_squared = (radius + 1.0).powi(2) - dy * dy;
@@ -35,12 +48,18 @@ impl Canvas {
             }
             let reach = reach_squared.sqrt();
             let left = (cx - reach).floor().max(0.0) as i32;
-            let right = (cx + reach).ceil().min(self.width as f32) as i32;
+            let right = (cx + reach).ceil().min(width as f32) as i32;
+            let row_offset = y as usize * width;
             for x in left..right {
                 let dx = x as f32 + 0.5 - cx;
                 let squared = dx * dx + dy * dy;
                 if squared >= inner_solid && squared <= outer_solid {
-                    self.set_pixel(x, y, color);
+                    if opaque {
+                        let offset = (row_offset + x as usize) * 4;
+                        self.pixels[offset..offset + 4].copy_from_slice(&color.0);
+                    } else {
+                        self.set_pixel(x, y, color);
+                    }
                     continue;
                 }
                 let distance = squared.sqrt();
@@ -60,7 +79,10 @@ impl Canvas {
             return;
         }
         let radius = radius.min((right - left) / 2.0).min((bottom - top) / 2.0);
-        for y in (top.floor().max(0.0) as i32)..(bottom.ceil().min(self.height as f32) as i32) {
+        let width = self.width;
+        let y_start = top.floor().max(0.0) as i32;
+        let y_end = bottom.ceil().min(self.height as f32) as i32;
+        for y in y_start..y_end {
             let row = y as f32 + 0.5;
             let vertical = (row - top + 0.5)
                 .clamp(0.0, 1.0)
@@ -78,12 +100,60 @@ impl Canvas {
                 0.0
             };
             let (span_left, span_right) = (left + inset, right - inset);
-            for x in (span_left.floor().max(0.0) as i32)
-                ..(span_right.ceil().min(self.width as f32) as i32)
-            {
-                let coverage = coverage_span(span_left, span_right, x) * vertical;
-                if coverage > 0.0 {
-                    self.set_pixel(x, y, color.scaled_alpha(coverage));
+            let x_start = span_left.floor().max(0.0) as i32;
+            let x_end = span_right.ceil().min(width as f32) as i32;
+            if x_start >= x_end {
+                continue;
+            }
+            let solid_left = span_left.ceil().max(x_start as f32) as i32;
+            let solid_right = span_right.floor().min(x_end as f32) as i32;
+            if vertical > 0.0 && solid_left < solid_right {
+                for x in x_start..solid_left {
+                    let coverage = coverage_span(span_left, span_right, x) * vertical;
+                    if coverage > 0.0 {
+                        self.set_pixel(x, y, color.scaled_alpha(coverage));
+                    }
+                }
+                let row_color = if vertical >= 1.0 {
+                    color
+                } else {
+                    color.scaled_alpha(vertical)
+                };
+                let row_offset = y as usize * width;
+                if row_color.0[3] == 0xff {
+                    for x in solid_left as usize..solid_right as usize {
+                        let offset = (row_offset + x) * 4;
+                        self.pixels[offset..offset + 4].copy_from_slice(&row_color.0);
+                    }
+                } else if row_color.0[3] > 0 {
+                    let alpha = u16::from(row_color.0[3]);
+                    let inverse = 255_u16 - alpha;
+                    let (sr, sg, sb) = (
+                        u16::from(row_color.0[0]) * alpha,
+                        u16::from(row_color.0[1]) * alpha,
+                        u16::from(row_color.0[2]) * alpha,
+                    );
+                    for x in solid_left as usize..solid_right as usize {
+                        let offset = (row_offset + x) * 4;
+                        let dst = &mut self.pixels[offset..offset + 4];
+                        dst[0] = ((sr + u16::from(dst[0]) * inverse + 127) / 255) as u8;
+                        dst[1] = ((sg + u16::from(dst[1]) * inverse + 127) / 255) as u8;
+                        dst[2] = ((sb + u16::from(dst[2]) * inverse + 127) / 255) as u8;
+                        dst[3] = 0xff;
+                    }
+                }
+                for x in solid_right..x_end {
+                    let coverage = coverage_span(span_left, span_right, x) * vertical;
+                    if coverage > 0.0 {
+                        self.set_pixel(x, y, color.scaled_alpha(coverage));
+                    }
+                }
+            } else {
+                for x in x_start..x_end {
+                    let coverage = coverage_span(span_left, span_right, x) * vertical;
+                    if coverage > 0.0 {
+                        self.set_pixel(x, y, color.scaled_alpha(coverage));
+                    }
                 }
             }
         }

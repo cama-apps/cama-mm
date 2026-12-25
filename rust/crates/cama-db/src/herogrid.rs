@@ -309,24 +309,24 @@ mod tests {
     use std::collections::BTreeSet;
 
     use rusqlite::{Connection, params};
-    use tempfile::NamedTempFile;
 
     use super::*;
 
     const GUILD: i64 = 12_345;
     const OTHER_GUILD: i64 = 67_890;
 
+    static FIXTURE_TEMPLATE: std::sync::OnceLock<std::sync::Mutex<Connection>> =
+        std::sync::OnceLock::new();
+
     struct Fixture {
-        file: NamedTempFile,
+        file: crate::test_support::FastTestDatabase,
         connection: Connection,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let file = NamedTempFile::new().expect("temporary database");
-            let connection = Connection::open(file.path()).expect("open disposable database");
-            connection
-                .execute_batch(
+            let template = FIXTURE_TEMPLATE.get_or_init(|| {
+                crate::test_support::memory_template_from_sql(
                     "CREATE TABLE players (
                          discord_id INTEGER NOT NULL,
                          guild_id INTEGER NOT NULL,
@@ -347,7 +347,9 @@ mod tests {
                          PRIMARY KEY (match_id, discord_id)
                      );",
                 )
-                .expect("create test-owned schema");
+            });
+            let file = crate::test_support::FastTestDatabase::from_memory_template(template);
+            let connection = Connection::open(file.path()).expect("open disposable database");
             Self { file, connection }
         }
 

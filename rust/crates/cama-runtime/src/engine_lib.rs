@@ -18,6 +18,10 @@ mod runtime_lifecycle_tests;
 #[cfg(all(test, feature = "runtime-test-match"))]
 mod architecture_tests;
 
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod test_support;
+
 pub mod dig_weather_worker;
 pub mod serenity_transport;
 

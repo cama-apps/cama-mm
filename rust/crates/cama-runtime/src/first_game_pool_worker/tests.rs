@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use cama_db::dota_bet_seed_repository::{DotaBetSeedRepository, FirstGamePoolBalances};
 use cama_db::loan_repository::LoanRepository;
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 use tokio::sync::{Notify, watch};
 
 use super::*;
@@ -82,18 +80,16 @@ impl FirstGamePoolDisplayPort for BlockingDisplay {
 }
 
 struct Fixture {
-    _directory: TempDir,
+    _database: crate::test_support::FastTestDatabase,
     path: PathBuf,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary database directory");
-        let path = directory.path().join("cama.db");
-        initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-            .expect("migrate temporary database");
+        let database = crate::test_support::fast_database();
+        let path = database.path().to_path_buf();
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }

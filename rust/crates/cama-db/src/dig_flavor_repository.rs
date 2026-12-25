@@ -1091,26 +1091,24 @@ fn flavor_bonus_ledger(actor_id: i64, source_action_id: i64, delta: i64) -> Ledg
 mod tests {
     use super::*;
     use rusqlite::Connection;
-    use tempfile::NamedTempFile;
-
     const ACTOR: i64 = -91_001;
     const OTHER: i64 = -91_002;
     const GUILD: i64 = 91_000;
     const NOW: i64 = 2_000_000_000;
 
+    static FIXTURE_TEMPLATE: std::sync::OnceLock<std::sync::Mutex<Connection>> =
+        std::sync::OnceLock::new();
+
     struct Fixture {
-        database: NamedTempFile,
+        database: crate::test_support::FastTestDatabase,
         repository: DigFlavorRepository,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let database = NamedTempFile::new().expect("temporary flavor database");
-            Connection::open(database.path())
-                .expect("open flavor database")
-                .execute_batch(
-                    "PRAGMA journal_mode=WAL;
-                     CREATE TABLE nonprofit_fund (
+            let template = FIXTURE_TEMPLATE.get_or_init(|| {
+                crate::test_support::memory_template_from_sql(
+                    "CREATE TABLE nonprofit_fund (
                     guild_id INTEGER PRIMARY KEY,
                     total_collected INTEGER DEFAULT 0,
                     updated_at TIMESTAMP
@@ -1242,7 +1240,8 @@ mod tests {
                          );
                      END;",
                 )
-                .expect("create flavor fixture schema");
+            });
+            let database = crate::test_support::FastTestDatabase::from_memory_template(template);
             let repository = DigFlavorRepository::new(database.path());
             let fixture = Self {
                 database,

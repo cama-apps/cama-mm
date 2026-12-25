@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::discord_transport::DiscordMessageReceipt;
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 use super::*;
 
@@ -78,17 +78,15 @@ impl SurveyDiscordPort for RecordingDiscord {
 }
 
 fn fixture() -> (
-    tempfile::TempDir,
+    FastTestDatabase,
     SurveyRegistrationProvider,
     Arc<RecordingDiscord>,
 ) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("survey.db");
-    initialize_or_migrate(&path).unwrap();
+    let database = fast_database();
     let discord = Arc::new(RecordingDiscord::default());
-    let provider = SurveyRegistrationProvider::new(&path, discord.clone()).unwrap();
+    let provider = SurveyRegistrationProvider::new(database.path(), discord.clone()).unwrap();
     provider.state.replace_active_guilds(&[22]);
-    (directory, provider, discord)
+    (database, provider, discord)
 }
 
 #[test]

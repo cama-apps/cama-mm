@@ -28,10 +28,7 @@ use crate::registration::{InteractionAllowedMentions, InteractionResponseError, 
 use cama_db::push_notifications::PushNotificationRepository;
 
 use super::*;
-use crate::test_support::{
-    FastTestDatabase, fast_database, initialize_test_database as initialize_or_migrate,
-    migrated_database,
-};
+use crate::test_support::{FastTestDatabase, fast_database, migrated_database};
 use cama_app::economy_event_service::EconomyEventConfig;
 use cama_domain::dota_hosting::{FirstPick, HostingMode, StartMode};
 
@@ -52,9 +49,8 @@ impl MatchHandler {
     }
 }
 
-fn reward_fixture() -> (NamedTempFile, ProductionMatchRewardControl) {
-    let database = NamedTempFile::new().expect("temporary match reward database");
-    initialize_or_migrate(database.path()).expect("migrate canonical schema");
+fn reward_fixture() -> (FastTestDatabase, ProductionMatchRewardControl) {
+    let database = fast_database();
     let connection = Connection::open(database.path()).expect("open reward database");
     connection
         .execute_batch("PRAGMA foreign_keys=OFF")
@@ -130,13 +126,12 @@ fn reward_fixture() -> (NamedTempFile, ProductionMatchRewardControl) {
     (database, control)
 }
 
-fn blood_pact_cap_fixture(
+fn seed_blood_pact_cap_fixture(
+    path: &Path,
     minigame_scale: f64,
     skimmed_total: i64,
-) -> (NamedTempFile, ProductionMatchRewardControl) {
-    let database = NamedTempFile::new().expect("temporary Blood Pact cap database");
-    initialize_or_migrate(database.path()).expect("migrate canonical schema");
-    let connection = Connection::open(database.path()).expect("open Blood Pact cap database");
+) -> ProductionMatchRewardControl {
+    let connection = Connection::open(path).expect("open Blood Pact cap database");
     connection
         .execute_batch("PRAGMA foreign_keys=OFF")
         .expect("use migrated legacy foreign-key policy");
@@ -171,22 +166,39 @@ fn blood_pact_cap_fixture(
         enabled: false,
         ..EconomyEventConfig::default()
     };
-    let control = ProductionMatchRewardControl {
-        database_path: database.path().to_path_buf(),
+    ProductionMatchRewardControl {
+        database_path: path.to_path_buf(),
         garnishment_rate: 0.5,
         bankruptcy_penalty_rate_per_game: 0.05,
         vanity_tax_rate: 0.10,
         low_priority_tax_rate: 0.10,
         minigame_scale,
-        vanity_tax: Arc::new(VanityTaxService::new(database.path(), 0.10)),
+        vanity_tax: Arc::new(VanityTaxService::new(path, 0.10)),
         saved_vanity_taxable_ids: None,
-        economy: Arc::new(SqliteEconomyEventService::new(database.path(), economy)),
-    };
+        economy: Arc::new(SqliteEconomyEventService::new(path, economy)),
+    }
+}
+
+fn blood_pact_cap_fixture(
+    minigame_scale: f64,
+    skimmed_total: i64,
+) -> (FastTestDatabase, ProductionMatchRewardControl) {
+    let database = fast_database();
+    let control = seed_blood_pact_cap_fixture(database.path(), minigame_scale, skimmed_total);
     (database, control)
 }
 
-fn blood_pact_cap_state(database: &NamedTempFile) -> (i64, i64, i64) {
-    Connection::open(database.path())
+fn disk_blood_pact_cap_fixture(
+    minigame_scale: f64,
+    skimmed_total: i64,
+) -> (NamedTempFile, ProductionMatchRewardControl) {
+    let database = migrated_database();
+    let control = seed_blood_pact_cap_fixture(database.path(), minigame_scale, skimmed_total);
+    (database, control)
+}
+
+fn blood_pact_cap_state_at(path: &Path) -> (i64, i64, i64) {
+    Connection::open(path)
         .expect("inspect Blood Pact cap state")
         .query_row(
             "SELECT
@@ -202,6 +214,10 @@ fn blood_pact_cap_state(database: &NamedTempFile) -> (i64, i64, i64) {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("read Blood Pact cap state")
+}
+
+fn blood_pact_cap_state(database: &FastTestDatabase) -> (i64, i64, i64) {
+    blood_pact_cap_state_at(database.path())
 }
 
 #[test]
@@ -291,7 +307,7 @@ fn test_unscaled_skim_accounting_unchanged() {
 
 #[test]
 fn test_concurrent_same_key_blood_pact_consumes_cap_once() {
-    let (database, control) = blood_pact_cap_fixture(1.0, 0);
+    let (database, control) = disk_blood_pact_cap_fixture(1.0, 0);
     let barrier = std::sync::Barrier::new(8);
     let skims = std::thread::scope(|scope| {
         let handles = (0..8)
@@ -318,7 +334,7 @@ fn test_concurrent_same_key_blood_pact_consumes_cap_once() {
     for skim in skims {
         assert_eq!(skim.expect("apply concurrent Blood Pact"), 25);
     }
-    assert_eq!(blood_pact_cap_state(&database), (475, 25, 25));
+    assert_eq!(blood_pact_cap_state_at(database.path()), (475, 25, 25));
 }
 
 #[test]
@@ -8863,7 +8879,7 @@ async fn recorded_spectator_recap_requires_published_summary_and_matching_valve_
     }
 }
 
-fn activate_low_priority(database: &NamedTempFile, discord_id: i64) {
+fn activate_low_priority(database: &FastTestDatabase, discord_id: i64) {
     Connection::open(database.path())
         .expect("open low priority state")
         .execute(
@@ -8875,7 +8891,7 @@ fn activate_low_priority(database: &NamedTempFile, discord_id: i64) {
         .expect("insert active low priority state");
 }
 
-fn ledger_total(database: &NamedTempFile, discord_id: i64, source: &str) -> (i64, i64) {
+fn ledger_total(database: &FastTestDatabase, discord_id: i64, source: &str) -> (i64, i64) {
     Connection::open(database.path())
         .expect("open reward ledger")
         .query_row(

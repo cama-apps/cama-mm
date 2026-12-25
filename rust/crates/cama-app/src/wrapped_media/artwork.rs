@@ -53,17 +53,49 @@ fn character(kind: WrappedArtwork) -> Option<&'static DecodedPng> {
     }
 }
 
+fn patch_courier_art() -> Option<PreparedArt> {
+    static ART: OnceLock<Option<PreparedArt>> = OnceLock::new();
+    ART.get_or_init(|| {
+        patch_courier().map(|image| resample(image, WIDTH as usize, COVER_ART_HEIGHT))
+    })
+    .clone()
+}
+
+fn battlefield_art() -> Option<PreparedArt> {
+    static ART: OnceLock<Option<PreparedArt>> = OnceLock::new();
+    ART.get_or_init(|| {
+        battlefield().map(|image| {
+            let scale = WIDTH as f32 / image.width as f32;
+            let height = ((image.height as f32 * scale) as usize).max(COVER_ART_HEIGHT);
+            resample(image, WIDTH as usize, height)
+        })
+    })
+    .clone()
+}
+
+fn character_art(kind: WrappedArtwork) -> Option<PreparedArt> {
+    static WARD_ART: OnceLock<Option<PreparedArt>> = OnceLock::new();
+    static COURIER_ART: OnceLock<Option<PreparedArt>> = OnceLock::new();
+    match kind {
+        WrappedArtwork::Ward => WARD_ART
+            .get_or_init(|| {
+                character(kind).map(|image| resample(image, CHARACTER_FRAME.0, CHARACTER_FRAME.1))
+            })
+            .clone(),
+        WrappedArtwork::Courier => COURIER_ART
+            .get_or_init(|| {
+                character(kind).map(|image| resample(image, CHARACTER_FRAME.0, CHARACTER_FRAME.1))
+            })
+            .clone(),
+        WrappedArtwork::None => None,
+    }
+}
+
 /// Resample whichever art this card shows, once, before its frames are painted.
 pub(super) fn prepare(slide: &WrappedSlideData) -> Option<PreparedArt> {
     match slide.layout {
-        WrappedLayout::Cover if slide.theme == WrappedTheme::Patch => {
-            patch_courier().map(|image| resample(image, WIDTH as usize, COVER_ART_HEIGHT))
-        }
-        WrappedLayout::Cover => battlefield().map(|image| {
-            let scale = WIDTH as f32 / image.width as f32;
-            let height = ((image.height as f32 * scale) as usize).max(COVER_ART_HEIGHT);
-            duotone(resample(image, WIDTH as usize, height), slide)
-        }),
+        WrappedLayout::Cover if slide.theme == WrappedTheme::Patch => patch_courier_art(),
+        WrappedLayout::Cover => battlefield_art().map(|art| duotone(art, slide)),
         WrappedLayout::Spotlight => slide.art_png.as_deref().and_then(decode_png).map(|image| {
             let (width, height) = fit_within(&image, SPOTLIGHT_FRAME);
             resample(&image, width, height)
@@ -75,10 +107,7 @@ pub(super) fn prepare(slide: &WrappedSlideData) -> Option<PreparedArt> {
             .and_then(decode_png)
             .or_else(|| slide.art_png.as_deref().and_then(decode_art_png))
             .map(|image| fitted(&image, TOP_HERO_FRAME)),
-        WrappedLayout::BigNumber => {
-            let kind = character(slide.artwork)?;
-            Some(resample(kind, CHARACTER_FRAME.0, CHARACTER_FRAME.1))
-        }
+        WrappedLayout::BigNumber => character_art(slide.artwork),
         // A patch superlative's medal shows the item it is named for.
         WrappedLayout::Award if super::patches::is_patch_award(slide) => slide
             .art_png
@@ -318,6 +347,26 @@ pub(super) fn draw(
     stage.art = Some(art);
 }
 
+#[inline]
+fn blend_art_pixel(dst: &mut [u8], src: &[u8], alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    if alpha == 0xff {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = 0xff;
+        return;
+    }
+    let a = u16::from(alpha);
+    let inverse = 255_u16 - a;
+    dst[0] = ((u16::from(src[0]) * a + u16::from(dst[0]) * inverse + 127) / 255) as u8;
+    dst[1] = ((u16::from(src[1]) * a + u16::from(dst[1]) * inverse + 127) / 255) as u8;
+    dst[2] = ((u16::from(src[2]) * a + u16::from(dst[2]) * inverse + 127) / 255) as u8;
+    dst[3] = 0xff;
+}
+
 /// Copy prepared art onto the canvas inside `reveal`, rounding its corners.
 pub(super) fn paint(
     canvas: &mut Canvas,
@@ -329,33 +378,105 @@ pub(super) fn paint(
 ) {
     let (reveal_left, reveal_top, reveal_right, reveal_bottom) = reveal;
     let (art_width, art_height) = (art.width as i32, art.height as i32);
-    for y in reveal_top.max(top).max(0)..reveal_bottom.min(top + art_height).min(HEIGHT) {
+    let y_start = reveal_top.max(top).max(0);
+    let y_end = reveal_bottom.min(top + art_height).min(HEIGHT);
+    let x_start = reveal_left.max(left).max(0);
+    let x_end = reveal_right.min(left + art_width).min(WIDTH);
+    if y_start >= y_end || x_start >= x_end {
+        return;
+    }
+    let canvas_width = canvas.width;
+    let art_row_width = art.width;
+    let rounded = radius > 0.0;
+    let (solid_x_start, solid_x_end, solid_y_start, solid_y_end) = if radius >= 0.5 {
+        (
+            (reveal_left as f32 + radius - 0.5)
+                .ceil()
+                .max(x_start as f32) as i32,
+            (reveal_right as f32 - radius - 0.5)
+                .floor()
+                .min(x_end as f32) as i32,
+            (reveal_top as f32 + radius - 0.5)
+                .ceil()
+                .max(y_start as f32) as i32,
+            (reveal_bottom as f32 - radius - 0.5)
+                .floor()
+                .min(y_end as f32) as i32,
+        )
+    } else if rounded {
+        (x_end, x_start, y_end, y_start)
+    } else {
+        (x_start, x_end, y_start, y_end)
+    };
+    let corner_pixel = |x: i32, y: i32, src: &[u8], dst: &mut [u8]| {
+        let mut alpha = f32::from(src[3]) / 255.0;
+        if alpha <= 0.0 {
+            return;
+        }
+        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+        let dx = (reveal_left as f32 + radius - fx)
+            .max(fx - (reveal_right as f32 - radius))
+            .max(0.0);
+        let dy = (reveal_top as f32 + radius - fy)
+            .max(fy - (reveal_bottom as f32 - radius))
+            .max(0.0);
+        alpha *= (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+        let a = (255.0 * alpha.clamp(0.0, 1.0)).round() as u8;
+        blend_art_pixel(dst, src, a);
+    };
+    for y in y_start..y_end {
         let row = (y - top) as usize;
-        for x in reveal_left.max(left).max(0)..reveal_right.min(left + art_width).min(WIDTH) {
-            let column = (x - left) as usize;
-            let offset = (row * art.width + column) * 4;
-            let mut alpha = f32::from(art.pixels[offset + 3]) / 255.0;
-            if alpha <= 0.0 {
-                continue;
+        let dst_row_base = y as usize * canvas_width;
+        let src_row_base = row * art_row_width;
+        let in_solid_y = !rounded || (y >= solid_y_start && y < solid_y_end);
+        if in_solid_y || solid_x_start >= solid_x_end {
+            if in_solid_y {
+                for x in x_start..x_end {
+                    let src_off = (src_row_base + (x - left) as usize) * 4;
+                    let dst_off = (dst_row_base + x as usize) * 4;
+                    let src = &art.pixels[src_off..src_off + 4];
+                    let dst = &mut canvas.pixels[dst_off..dst_off + 4];
+                    blend_art_pixel(dst, src, src[3]);
+                }
+            } else {
+                for x in x_start..x_end {
+                    let src_off = (src_row_base + (x - left) as usize) * 4;
+                    let dst_off = (dst_row_base + x as usize) * 4;
+                    corner_pixel(
+                        x,
+                        y,
+                        &art.pixels[src_off..src_off + 4],
+                        &mut canvas.pixels[dst_off..dst_off + 4],
+                    );
+                }
             }
-            if radius > 0.0 {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let dx = (reveal_left as f32 + radius - fx)
-                    .max(fx - (reveal_right as f32 - radius))
-                    .max(0.0);
-                let dy = (reveal_top as f32 + radius - fy)
-                    .max(fy - (reveal_bottom as f32 - radius))
-                    .max(0.0);
-                alpha *= (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+        } else {
+            for x in x_start..solid_x_start {
+                let src_off = (src_row_base + (x - left) as usize) * 4;
+                let dst_off = (dst_row_base + x as usize) * 4;
+                corner_pixel(
+                    x,
+                    y,
+                    &art.pixels[src_off..src_off + 4],
+                    &mut canvas.pixels[dst_off..dst_off + 4],
+                );
             }
-            if alpha > 0.0 {
-                let color = Rgba([
-                    art.pixels[offset],
-                    art.pixels[offset + 1],
-                    art.pixels[offset + 2],
-                    255,
-                ]);
-                canvas.set_pixel(x, y, color.scaled_alpha(alpha));
+            for x in solid_x_start..solid_x_end {
+                let src_off = (src_row_base + (x - left) as usize) * 4;
+                let dst_off = (dst_row_base + x as usize) * 4;
+                let src = &art.pixels[src_off..src_off + 4];
+                let dst = &mut canvas.pixels[dst_off..dst_off + 4];
+                blend_art_pixel(dst, src, src[3]);
+            }
+            for x in solid_x_end..x_end {
+                let src_off = (src_row_base + (x - left) as usize) * 4;
+                let dst_off = (dst_row_base + x as usize) * 4;
+                corner_pixel(
+                    x,
+                    y,
+                    &art.pixels[src_off..src_off + 4],
+                    &mut canvas.pixels[dst_off..dst_off + 4],
+                );
             }
         }
     }

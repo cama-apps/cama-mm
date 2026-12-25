@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
@@ -192,6 +192,24 @@ impl GuildMemberPageSource for EmptyMembers {
 }
 
 fn fixture() -> (
+    FastTestDatabase,
+    std::path::PathBuf,
+    SurveyRegistrationProvider,
+    Arc<RecoveryDiscord>,
+    Registry,
+) {
+    let database = fast_database();
+    let path = database.path().to_path_buf();
+    let discord = Arc::new(RecoveryDiscord::default());
+    let provider = SurveyRegistrationProvider::new(&path, discord.clone()).unwrap();
+    provider.state.replace_active_guilds(&[22]);
+    let mut builder = RegistryBuilder::default();
+    provider.register(&mut builder).unwrap();
+    let registry = builder.build();
+    (database, path, provider, discord, registry)
+}
+
+fn disk_fixture() -> (
     tempfile::TempDir,
     std::path::PathBuf,
     SurveyRegistrationProvider,
@@ -200,7 +218,7 @@ fn fixture() -> (
 ) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("survey.db");
-    initialize_or_migrate(&path).unwrap();
+    crate::test_support::initialize_test_database(&path).unwrap();
     let discord = Arc::new(RecoveryDiscord::default());
     let provider = SurveyRegistrationProvider::new(&path, discord.clone()).unwrap();
     provider.state.replace_active_guilds(&[22]);
@@ -213,17 +231,16 @@ fn fixture() -> (
 fn pager_fixture(
     timeout: Duration,
 ) -> (
-    tempfile::TempDir,
+    FastTestDatabase,
     SurveyRegistrationProvider,
     Arc<RecordingResponder>,
     SurveyPagerHandle,
 ) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("survey.db");
-    initialize_or_migrate(&path).unwrap();
+    let database = fast_database();
     let discord = Arc::new(RecoveryDiscord::default());
     let provider =
-        SurveyRegistrationProvider::new_with_results_timeout(&path, discord, timeout).unwrap();
+        SurveyRegistrationProvider::new_with_results_timeout(database.path(), discord, timeout)
+            .unwrap();
     let responder = Arc::new(RecordingResponder::default());
     let pages = (1..=3)
         .map(|index| policy::Embed {
@@ -237,7 +254,7 @@ fn pager_fixture(
         .state
         .register_pager(9, pages, responder.clone())
         .unwrap();
-    (directory, provider, responder, pager)
+    (database, provider, responder, pager)
 }
 
 #[tokio::test]
@@ -419,7 +436,7 @@ async fn unknown_pager_after_restart_is_acknowledged_and_disabled() {
     drop(provider);
     drop(initial);
 
-    let path = directory.path().join("survey.db");
+    let path = directory.path().to_path_buf();
     let restarted = SurveyRegistrationProvider::new_with_results_timeout(
         &path,
         Arc::new(RecoveryDiscord::default()),
@@ -770,7 +787,7 @@ async fn joined_guild_recovery_adds_to_session_guilds_and_keeps_their_retries() 
 
 #[tokio::test]
 async fn ambiguous_history_receipt_is_recovered_without_resending() {
-    let (directory, path, provider, discord, _registry) = fixture();
+    let (_directory, path, provider, discord, _registry) = fixture();
     let repository = db::SurveyRepository::new(&path);
     let survey = open_survey(&repository, &[44]);
     let question = repository.get_questions(22, survey.survey_id).unwrap()[0].clone();
@@ -778,7 +795,7 @@ async fn ambiguous_history_receipt_is_recovered_without_resending() {
         .claim_deliveries(22, None, 1, 300)
         .unwrap()
         .remove(0);
-    rusqlite::Connection::open(directory.path().join("survey.db"))
+    rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
             "UPDATE survey_recipients SET claimed_at=1,updated_at=1 WHERE recipient_id=?1",
@@ -824,7 +841,7 @@ async fn ambiguous_history_receipt_is_recovered_without_resending() {
 
 #[tokio::test]
 async fn supervised_worker_delivery_is_bounded_to_python_limit_of_five() {
-    let (_directory, path, provider, discord, _registry) = fixture();
+    let (_directory, path, provider, discord, _registry) = disk_fixture();
     let repository = db::SurveyRepository::new(&path);
     open_survey(&repository, &(40..48).collect::<Vec<_>>());
     let gate = Arc::new(Semaphore::new(0));

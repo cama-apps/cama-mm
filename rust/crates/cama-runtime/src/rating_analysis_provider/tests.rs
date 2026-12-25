@@ -1,10 +1,8 @@
 use cama_domain::permissions::MANAGE_GUILD_PERMISSION;
 use std::sync::Mutex;
 
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use cama_domain::embed_safety::EmbedModel;
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 
 use super::*;
 use crate::registration::{
@@ -131,11 +129,10 @@ fn config() -> ApplicationConfig {
     .unwrap()
 }
 
-fn migrated() -> (TempDir, std::path::PathBuf) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("cama.sqlite3");
-    initialize_or_migrate_with_settings(&path, &MigrationSettings::default()).unwrap();
-    (directory, path)
+fn migrated() -> (crate::test_support::FastTestDatabase, std::path::PathBuf) {
+    let database = crate::test_support::fast_database();
+    let path = database.path().to_path_buf();
+    (database, path)
 }
 
 fn connection(path: &Path) -> Connection {

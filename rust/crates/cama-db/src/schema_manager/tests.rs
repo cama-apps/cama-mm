@@ -27,7 +27,7 @@ fn lobby_role_preferences_inherit_legacy_roles_and_keep_overrides_on_retry() {
     use cama_domain::dota_lobby::LobbyKind;
 
     let db = empty_database();
-    initialize_or_migrate(db.path()).unwrap();
+    crate::test_support::copy_migrated_database(db.path()).unwrap();
     let conn = open_runtime_connection(db.path()).unwrap();
     conn.execute_batch(
         r#"ALTER TABLE players DROP COLUMN open_preferred_roles;
@@ -66,7 +66,7 @@ fn lobby_role_preferences_inherit_legacy_roles_and_keep_overrides_on_retry() {
 #[test]
 fn rating_cap_migration_preserves_historical_model_rules_on_restart() {
     let db = empty_database();
-    initialize_or_migrate(db.path()).unwrap();
+    crate::test_support::copy_migrated_database(db.path()).unwrap();
     let connection = open_runtime_connection(db.path()).unwrap();
     connection
         .execute_batch(
@@ -92,7 +92,7 @@ fn rating_cap_migration_preserves_historical_model_rules_on_restart() {
 #[test]
 fn loan_match_watermark_migrates_outstanding_loans_and_preserves_it_on_retry() {
     let db = empty_database();
-    initialize_or_migrate(db.path()).unwrap();
+    crate::test_support::copy_migrated_database(db.path()).unwrap();
     let conn = open_runtime_connection(db.path()).unwrap();
     if table_columns(&conn, "loan_state")
         .unwrap()
@@ -142,7 +142,7 @@ fn pet_keepsakes_support_fresh_upgrade_and_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             open_runtime_connection(database.path()).unwrap().execute_batch(
                 "DROP TABLE pet_keepsakes; DELETE FROM schema_migrations WHERE name='create_pet_keepsakes';"
             ).unwrap();
@@ -185,7 +185,7 @@ fn pet_keepsakes_support_fresh_upgrade_and_retry() {
 #[test]
 fn pet_diary_hatches_backfill_once_without_recording_eggs() {
     let database = empty_database();
-    initialize_or_migrate(database.path()).unwrap();
+    crate::test_support::copy_migrated_database(database.path()).unwrap();
     let conn = open_runtime_connection(database.path()).unwrap();
     conn.execute_batch("DROP TABLE pet_diary_hatches;
         DELETE FROM schema_migrations WHERE name='create_pet_diary_hatches';
@@ -255,7 +255,7 @@ fn deadlock_lobby_publications_support_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             open_runtime_connection(database.path())
                 .unwrap()
                 .execute_batch(
@@ -292,7 +292,7 @@ fn player_display_names_support_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             open_runtime_connection(database.path())
                 .unwrap()
                 .execute_batch(
@@ -340,7 +340,7 @@ fn spectator_schema_supports_fresh_upgrade_and_retry_with_durable_cleanup_intent
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             open_runtime_connection(database.path())
                 .unwrap()
                 .execute_batch(
@@ -386,7 +386,7 @@ fn gc_statistics_schema_supports_fresh_upgrade_and_retry_without_losing_matches(
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             let connection = open_runtime_connection(database.path()).unwrap();
             connection.execute_batch(
                 "DROP TABLE match_gc_statistics;
@@ -435,7 +435,7 @@ fn guild_dota_hosting_options_supports_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             let connection = open_runtime_connection(database.path()).unwrap();
             connection.execute_batch(
                 "ALTER TABLE guild_config DROP COLUMN dota_hosting_options;
@@ -488,7 +488,7 @@ fn match_draft_analysis_schema_supports_fresh_and_upgraded_databases() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             let connection = open_runtime_connection(database.path()).unwrap();
             connection
                 .execute_batch(
@@ -540,7 +540,8 @@ fn dota_session_schema_supports_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).expect("initialize legacy schema");
+            crate::test_support::copy_migrated_database(database.path())
+                .expect("initialize legacy schema");
             let connection = open_runtime_connection(database.path()).expect("open legacy schema");
             connection
                 .execute_batch(
@@ -904,7 +905,8 @@ fn clean_database_is_initialized_without_python() {
 #[test]
 fn survival_stat_migration_adds_default_and_preserves_existing_tunnel_stats() {
     let file = empty_database();
-    initialize_or_migrate(file.path()).expect("initialize legacy-shaped fixture");
+    crate::test_support::copy_migrated_database(file.path())
+        .expect("initialize legacy-shaped fixture");
     let connection = open_runtime_connection(file.path()).expect("open fixture");
     connection
         .execute_batch(
@@ -1772,7 +1774,7 @@ fn discovery_diagnostics_are_append_only_and_valve_ids_are_unique_per_guild() {
 #[test]
 fn discovery_unique_valve_migration_reports_legacy_duplicates() {
     let file = empty_database();
-    initialize_or_migrate(file.path()).expect("initialize duplicate fixture");
+    crate::test_support::copy_migrated_database(file.path()).expect("initialize duplicate fixture");
     // Named rather than positional: this guard is not tied to being the last
     // ledger entry, and appending a later migration must not silently disarm
     // the duplicate check this test exercises.
@@ -1923,7 +1925,7 @@ fn push_notification_rows(path: &Path) -> Vec<(i64, Option<String>, i64, i64, i6
 fn push_notification_converge_nulls_free_form_topics_and_preserves_preferences() {
     const SURVIVOR_TOPIC: &str = "cama-000000000000000000000000000000000000000000000002";
     let file = empty_database();
-    initialize_or_migrate(file.path()).expect("initialize current schema");
+    crate::test_support::copy_migrated_database(file.path()).expect("initialize current schema");
     let connection = Connection::open(file.path()).expect("open legacy push fixture");
     connection
         .execute_batch(&format!(
@@ -2024,7 +2026,7 @@ fn push_notification_converge_repairs_databases_migrated_without_conversion() {
 #[test]
 fn push_notification_migrations_apply_from_pre_push_notification_snapshot() {
     let file = empty_database();
-    initialize_or_migrate(file.path()).expect("initialize current schema");
+    crate::test_support::copy_migrated_database(file.path()).expect("initialize current schema");
     let connection = Connection::open(file.path()).expect("open pre-push snapshot fixture");
     connection
         .execute_batch(
@@ -2288,7 +2290,8 @@ fn death_activated_pet_id_column_upgrades_existing_pets_and_defaults_null() {
     }
 
     let file = empty_database();
-    initialize_or_migrate(file.path()).expect("initialize death-activation fixture");
+    crate::test_support::copy_migrated_database(file.path())
+        .expect("initialize death-activation fixture");
     let connection = Connection::open(file.path()).expect("open death-activation fixture");
     assert!(
         has_activation_column(&connection),
@@ -2438,7 +2441,7 @@ fn default_boss_risk_supports_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             let connection = Connection::open(database.path()).unwrap();
             connection
                 .execute_batch(
@@ -2841,7 +2844,7 @@ fn rebuilding_deadlock_matches_keeps_the_dota_reservation_guards() {
 #[test]
 fn canonical_constraint_changes_reach_tables_that_keep_extra_columns() {
     let database = empty_database();
-    initialize_or_migrate(database.path()).unwrap();
+    crate::test_support::copy_migrated_database(database.path()).unwrap();
     let connection = open_runtime_connection(database.path()).unwrap();
     connection
         .execute_batch(
@@ -2915,7 +2918,7 @@ fn canonical_constraint_changes_reach_tables_that_keep_extra_columns() {
 #[test]
 fn extra_columns_alone_do_not_rebuild_an_otherwise_canonical_table() {
     let database = empty_database();
-    initialize_or_migrate(database.path()).unwrap();
+    crate::test_support::copy_migrated_database(database.path()).unwrap();
     let connection = open_runtime_connection(database.path()).unwrap();
     connection
         .execute_batch(
@@ -2989,7 +2992,7 @@ fn ledger_marker_index_supports_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             open_runtime_connection(database.path())
                 .unwrap()
                 .execute_batch(
@@ -3027,7 +3030,7 @@ fn pending_dig_delivery_index_supports_fresh_upgrade_and_idempotent_retry() {
     for upgrade in [false, true] {
         let database = empty_database();
         if upgrade {
-            initialize_or_migrate(database.path()).unwrap();
+            crate::test_support::copy_migrated_database(database.path()).unwrap();
             open_runtime_connection(database.path())
                 .unwrap()
                 .execute_batch(
@@ -3180,7 +3183,7 @@ fn wrapped_item_facts_backfill_from_enrichment_data() {
 #[test]
 fn player_trivia_publication_migration_preserves_existing_questions() {
     let file = empty_database();
-    initialize_or_migrate(file.path()).unwrap();
+    crate::test_support::copy_migrated_database(file.path()).unwrap();
     let connection = Connection::open(file.path()).unwrap();
     connection.execute_batch(
         "INSERT INTO player_trivia_sessions(session_id,discord_id,started_at) VALUES (1,42,100);
@@ -3365,7 +3368,8 @@ fn inflation_target_override_column_supports_fresh_upgrade_and_idempotent_retry(
     }
 
     let file = empty_database();
-    initialize_or_migrate(file.path()).expect("initialize fresh policy schema");
+    crate::test_support::copy_migrated_database(file.path())
+        .expect("initialize fresh policy schema");
     let connection = Connection::open(file.path()).expect("open fresh policy fixture");
     connection
         .execute(

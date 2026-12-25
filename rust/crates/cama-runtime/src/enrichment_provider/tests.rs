@@ -11,9 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cama_app::opendota_http::OpenDotaHttpConfig;
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 
 use crate::registration::{
     InteractionMessageDelivery, InteractionMessageReceipt, InteractionResponseError, Registry,
@@ -257,12 +256,10 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn migrated() -> (TempDir, PathBuf) {
-    let directory = tempfile::tempdir().expect("temporary enrichment database");
-    let path = directory.path().join("cama.sqlite3");
-    initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-        .expect("migrate enrichment database");
-    (directory, path)
+fn migrated() -> (crate::test_support::FastTestDatabase, PathBuf) {
+    let database = crate::test_support::fast_database();
+    let path = database.path().to_path_buf();
+    (database, path)
 }
 
 fn dotabase() -> NamedTempFile {

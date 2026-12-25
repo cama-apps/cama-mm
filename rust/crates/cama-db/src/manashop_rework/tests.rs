@@ -126,15 +126,38 @@ const GUILD: i64 = 9_001;
 const NOW: i64 = 2_000_000_000;
 const TODAY: &str = "2026-05-09";
 
+enum FixtureDatabase {
+    Fast(crate::test_support::FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Fast(database) => database.path(),
+            Self::Durable(database) => database.path(),
+        }
+    }
+}
+
 struct Fixture {
-    file: NamedTempFile,
+    file: FixtureDatabase,
     repository: ManashopRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let file = FixtureDatabase::Fast(crate::test_support::fast_migrated_database());
+        Self {
+            repository: ManashopRepository::new(file.path()),
+            file,
+        }
+    }
+
+    fn disk_new() -> Self {
         let file = NamedTempFile::new().expect("temporary SQLite file");
         copy_migrated_database(file.path()).expect("copy the migrated schema");
+        let file = FixtureDatabase::Durable(file);
         Self {
             repository: ManashopRepository::new(file.path()),
             file,
@@ -532,7 +555,7 @@ fn test_manashop_purchase_rolls_back_claim_and_tap_on_debit_error() {
 
 #[test]
 fn test_concurrent_manashop_purchases_cannot_overdraw_or_leak_claims() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.register(USER, GUILD, 100);
     fixture
         .repository

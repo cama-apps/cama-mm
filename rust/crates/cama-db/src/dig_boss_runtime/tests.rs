@@ -6,7 +6,7 @@ use tempfile::NamedTempFile;
 
 use super::*;
 use crate::core_repositories::{NewPlayer, PlayerRepository};
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 const PLAYER: i64 = 83_001;
 const GUILD: i64 = 83_002;
@@ -15,13 +15,11 @@ const KEY: DigBossRuntimeKey = DigBossRuntimeKey {
     guild_id: GUILD,
 };
 
-fn fixture() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("boss runtime database");
-    copy_migrated_database(database.path()).expect("canonical schema");
-    PlayerRepository::new(database.path())
+fn seed_fixture(path: &std::path::Path) {
+    PlayerRepository::new(path)
         .add(&NewPlayer::new(PLAYER, "boss-runtime", Some(GUILD)))
         .expect("player");
-    let connection = Connection::open(database.path()).expect("open fixture");
+    let connection = Connection::open(path).expect("open fixture");
     connection
         .execute(
             "UPDATE players SET jopacoin_balance=100
@@ -43,6 +41,18 @@ fn fixture() -> NamedTempFile {
             ],
         )
         .expect("tunnel");
+}
+
+fn fixture() -> FastTestDatabase {
+    let database = fast_migrated_database();
+    seed_fixture(database.path());
+    database
+}
+
+fn disk_fixture() -> NamedTempFile {
+    let database = NamedTempFile::new().expect("boss runtime database");
+    copy_migrated_database(database.path()).expect("canonical schema");
+    seed_fixture(database.path());
     database
 }
 
@@ -89,7 +99,7 @@ fn victory_commit<'a>(
     }
 }
 
-fn seed_queued_preparation(database: &NamedTempFile, item_type: &str) -> i64 {
+fn seed_queued_preparation(database: &FastTestDatabase, item_type: &str) -> i64 {
     let connection = Connection::open(database.path()).expect("inventory DB");
     connection
         .execute(
@@ -627,7 +637,7 @@ fn stale_actor_snapshot_rolls_back_every_boss_side_effect() {
 
 #[test]
 fn concurrent_victory_and_loss_from_one_snapshot_commit_exactly_one_outcome() {
-    let database = fixture();
+    let database = disk_fixture();
     let repository = DigBossRuntimeRepository::new(database.path());
     let snapshot = repository.snapshot(KEY).expect("snapshot").expect("player");
     let victory = victory_state(&snapshot);
@@ -853,7 +863,7 @@ fn stake_commit<'a>(
     }
 }
 
-fn balance(database: &NamedTempFile) -> i64 {
+fn balance(database: &FastTestDatabase) -> i64 {
     Connection::open(database.path())
         .expect("balance DB")
         .query_row(

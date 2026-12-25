@@ -429,27 +429,9 @@ fn still_through_palette(gif_bytes: &[u8], slide: &WrappedSlideData) -> Vec<u8> 
     // The final slot means "unchanged" and is never drawn.
     let colors = &palette[..palette.len() - 3];
     let still = stage::render_still(slide);
-    let mut nearest = std::collections::HashMap::new();
-    still
-        .pixels
-        .chunks_exact(4)
-        .map(|pixel| {
-            *nearest
-                .entry([pixel[0], pixel[1], pixel[2]])
-                .or_insert_with(|| {
-                    colors
-                        .chunks_exact(3)
-                        .enumerate()
-                        .min_by_key(|(_, entry)| {
-                            (0..3)
-                                .map(|c| (i32::from(entry[c]) - i32::from(pixel[c])).pow(2))
-                                .sum::<i32>()
-                        })
-                        .map(|(index, _)| index as u8)
-                        .unwrap()
-                })
-        })
-        .collect()
+    let mut output = vec![0_u8; still.pixels.len() / 4];
+    motion::ColorMapper::new(colors).map(&still.pixels, &mut output);
+    output
 }
 
 fn two_beat(treatment: WrappedPunch) -> WrappedSlideData {
@@ -477,23 +459,27 @@ fn two_beat(treatment: WrappedPunch) -> WrappedSlideData {
 
 /// A 1440x1440 render-sized RGBA image: a gradient figure on transparency.
 fn full_render() -> Vec<u8> {
-    const SIDE: usize = 1440;
-    let mut image = Canvas::new(SIDE, SIDE, Rgba([0, 0, 0, 0]));
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            let (dx, dy) = (x as f32 - 720.0, y as f32 - 760.0);
-            if (dx / 520.0).powi(2) + (dy / 640.0).powi(2) <= 1.0 {
-                let offset = (y * SIDE + x) * 4;
-                image.pixels[offset..offset + 4].copy_from_slice(&[
-                    (x * 255 / SIDE) as u8,
-                    (y * 255 / SIDE) as u8,
-                    ((x + y) * 255 / (SIDE * 2)) as u8,
-                    255,
-                ]);
+    static PNG: OnceLock<Vec<u8>> = OnceLock::new();
+    PNG.get_or_init(|| {
+        const SIDE: usize = 1440;
+        let mut image = Canvas::new(SIDE, SIDE, Rgba([0, 0, 0, 0]));
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let (dx, dy) = (x as f32 - 720.0, y as f32 - 760.0);
+                if (dx / 520.0).powi(2) + (dy / 640.0).powi(2) <= 1.0 {
+                    let offset = (y * SIDE + x) * 4;
+                    image.pixels[offset..offset + 4].copy_from_slice(&[
+                        (x * 255 / SIDE) as u8,
+                        (y * 255 / SIDE) as u8,
+                        ((x + y) * 255 / (SIDE * 2)) as u8,
+                        255,
+                    ]);
+                }
             }
         }
-    }
-    encode_png(&image)
+        encode_png(&image)
+    })
+    .clone()
 }
 
 #[test]
@@ -612,7 +598,9 @@ fn two_beat_with_full_render_stays_under_cap() {
 
 /// A 256x144 opaque portrait, the art a card wears before a render is cached.
 fn portrait() -> Vec<u8> {
-    encode_png(&Canvas::new(256, 144, Rgba::rgb(160, 40, 60)))
+    static PNG: OnceLock<Vec<u8>> = OnceLock::new();
+    PNG.get_or_init(|| encode_png(&Canvas::new(256, 144, Rgba::rgb(160, 40, 60))))
+        .clone()
 }
 
 #[test]

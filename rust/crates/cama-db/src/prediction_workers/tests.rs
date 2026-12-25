@@ -4,26 +4,24 @@ use crate::prediction_worker_repository::{
     PredictionRefreshPublicationKind, PredictionRefreshSettings, PredictionWorkerRepository,
 };
 use crate::predictions_repository::{NewLevel, PredictionRepository};
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, fast_migrated_database};
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 
 use super::{RefreshRequest, refresh_levels};
 
 const GUILD: i64 = 42;
 
 struct Fixture {
-    _directory: TempDir,
+    _database: FastTestDatabase,
     path: PathBuf,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary database directory");
-        let path = directory.path().join("cama.db");
-        copy_migrated_database(&path).expect("copy migrated temporary database");
+        let database = fast_migrated_database();
+        let path = database.path().to_path_buf();
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }

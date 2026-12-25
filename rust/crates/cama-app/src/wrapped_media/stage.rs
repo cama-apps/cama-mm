@@ -501,6 +501,7 @@ pub(super) enum Align {
 }
 
 /// Bundled art resampled once, so each frame only has to copy it.
+#[derive(Clone)]
 pub(super) struct PreparedArt {
     pub(super) width: usize,
     pub(super) height: usize,

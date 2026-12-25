@@ -1,10 +1,11 @@
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread;
 
-use tempfile::{NamedTempFile, TempDir};
+use rusqlite::backup::Backup;
+use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, fast_migrated_database, memory_template_from_sql};
 
 const GUILD: i64 = 42;
 
@@ -109,26 +110,33 @@ impl DotaBetSeedRepository {
     }
 }
 
+static FIXTURE_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+
+#[allow(dead_code)]
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
 struct Fixture {
-    _file: NamedTempFile,
+    _file: FixtureDatabase,
     repository: DotaBetSeedRepository,
     path: PathBuf,
 }
 
 struct MigratedFixture {
-    _directory: TempDir,
+    _database: FastTestDatabase,
     repository: DotaBetSeedRepository,
     path: PathBuf,
 }
 
 impl MigratedFixture {
     fn new() -> Self {
-        let directory = tempfile::tempdir().expect("temporary migrated database");
-        let path = directory.path().join("cama.db");
-        copy_migrated_database(&path).expect("copy migrated temporary database");
+        let database = fast_migrated_database();
+        let path = database.path().to_path_buf();
         Self {
             repository: DotaBetSeedRepository::new(&path),
-            _directory: directory,
+            _database: database,
             path,
         }
     }
@@ -176,14 +184,10 @@ impl MigratedFixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let file = NamedTempFile::new().expect("create disposable database");
-        let path = file.path().to_path_buf();
-        let connection = Connection::open(&path).expect("open disposable database");
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 CREATE TABLE nonprofit_fund (
+    fn template() -> &'static Mutex<Connection> {
+        FIXTURE_TEMPLATE.get_or_init(|| {
+            memory_template_from_sql(
+                "CREATE TABLE nonprofit_fund (
                      guild_id INTEGER PRIMARY KEY,
                      total_collected INTEGER NOT NULL DEFAULT 0,
                      next_match_pot INTEGER NOT NULL DEFAULT 0,
@@ -238,11 +242,35 @@ impl Fixture {
                      metadata TEXT
                  );",
             )
-            .expect("create Python-shaped fixture schema");
+        })
+    }
+
+    fn new() -> Self {
+        let file = FastTestDatabase::from_memory_template(Self::template());
+        let path = file.path().to_path_buf();
+        Self {
+            repository: DotaBetSeedRepository::new(&path),
+            _file: FixtureDatabase::Fast(file),
+            path,
+        }
+    }
+
+    fn disk_new() -> Self {
+        let file = NamedTempFile::new().expect("create disposable database");
+        let path = file.path().to_path_buf();
+        let mut connection = Connection::open(&path).expect("open disposable database");
+        {
+            let source = Self::template().lock().expect("bet seed template lock");
+            let backup = Backup::new(&source, &mut connection).expect("start backup");
+            backup.step(-1).expect("copy bet seed template to disk");
+        }
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("configure disk WAL");
         drop(connection);
         Self {
             repository: DotaBetSeedRepository::new(&path),
-            _file: file,
+            _file: FixtureDatabase::Durable(file),
             path,
         }
     }
@@ -1303,7 +1331,7 @@ fn test_house_settlement_returns_legacy_split_seed_when_no_winners() {
 
 #[test]
 fn stronger_reservation_is_atomic_under_concurrent_retries() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.fund(GUILD, 100);
     fixture.pending(GUILD, 200);
     let repository = Arc::new(fixture.repository.clone());

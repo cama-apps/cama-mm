@@ -5,27 +5,30 @@ use std::thread;
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
 
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 use super::*;
 
 const GUILD: i64 = 77;
 const USER: i64 = 101;
 
+#[allow(dead_code)]
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Durable(TempDir),
+}
+
 struct Fixture {
-    _directory: TempDir,
+    _database: FixtureDatabase,
     path: PathBuf,
     repository: PlayerTriviaRepository,
 }
 
 impl Fixture {
-    fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary database directory");
-        let path = directory.path().join("cama.db");
-        copy_migrated_database(&path).expect("copy canonical schema");
+    fn from_database(database: FixtureDatabase, path: PathBuf) -> Self {
         let repository = PlayerTriviaRepository::new(&path);
         let fixture = Self {
-            _directory: directory,
+            _database: database,
             path,
             repository,
         };
@@ -38,6 +41,19 @@ impl Fixture {
             )
             .expect("register player");
         fixture
+    }
+
+    fn migrated() -> Self {
+        let database = fast_migrated_database();
+        let path = database.path().to_path_buf();
+        Self::from_database(FixtureDatabase::Fast(database), path)
+    }
+
+    fn disk_migrated() -> Self {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let path = directory.path().join("cama.db");
+        copy_migrated_database(&path).expect("copy canonical schema");
+        Self::from_database(FixtureDatabase::Durable(directory), path)
     }
 
     fn connection(&self) -> Connection {
@@ -502,7 +518,7 @@ fn cancellation_only_releases_an_unanswered_session() {
 
 #[test]
 fn atomic_cooldown_allows_only_one_concurrent_start() {
-    let fixture = Fixture::migrated();
+    let fixture = Fixture::disk_migrated();
     let path = fixture.path.clone();
     let barrier = Arc::new(Barrier::new(2));
     let workers = (0..2)
@@ -527,7 +543,7 @@ fn atomic_cooldown_allows_only_one_concurrent_start() {
 
 #[test]
 fn concurrent_answer_settlement_credits_exactly_once() {
-    let fixture = Fixture::migrated();
+    let fixture = Fixture::disk_migrated();
     let session_id = fixture
         .repository
         .try_start_session(USER, GUILD, &questions(), 60_000, 3_600, false)

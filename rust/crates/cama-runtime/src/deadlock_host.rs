@@ -1148,9 +1148,12 @@ mod tests {
     fn fixture(
         lose_launch_reply: bool,
         future_window: bool,
-    ) -> (tempfile::NamedTempFile, DeadlockHostWorker, FakeHost) {
-        let db = tempfile::NamedTempFile::new().unwrap();
-        crate::test_support::initialize_test_database(db.path()).unwrap();
+    ) -> (
+        crate::test_support::FastTestDatabase,
+        DeadlockHostWorker,
+        FakeHost,
+    ) {
+        let db = crate::test_support::fast_database();
         let connection = cama_db::open_runtime_connection(db.path()).unwrap();
         let players: Vec<_> = (1..=8)
             .map(|id| cama_domain::deadlock::DeadlockPlayer {

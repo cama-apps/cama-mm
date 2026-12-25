@@ -1,15 +1,13 @@
 use rusqlite::Connection;
-use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, fast_migrated_database};
 
 const USER: i64 = 91_001;
 const GUILD: i64 = 91_002;
 
-fn fixture() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary database");
-    copy_migrated_database(database.path()).expect("migrated schema");
+fn fixture() -> FastTestDatabase {
+    let database = fast_migrated_database();
     let connection = Connection::open(database.path()).expect("fixture connection");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -25,7 +23,7 @@ fn fixture() -> NamedTempFile {
     database
 }
 
-fn open(database: &NamedTempFile) -> Connection {
+fn open(database: &FastTestDatabase) -> Connection {
     let connection = Connection::open(database.path()).expect("connection");
     connection
         .pragma_update(None, "foreign_keys", false)

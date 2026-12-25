@@ -5,7 +5,6 @@
 //! pixels that did not change inside that region are transparent.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use super::stage::Stage;
 use super::*;
@@ -139,6 +138,16 @@ pub(super) fn animate(slide: &WrappedSlideData) -> Result<Vec<u8>, gif::Encoding
     Ok(bytes)
 }
 
+#[inline]
+fn rgb_key(r: u8, g: u8, b: u8) -> u32 {
+    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+}
+
+#[inline]
+fn rgb_slot(key: u32, mask: usize) -> usize {
+    (key.wrapping_mul(0x9E37_79B1) >> 18) as usize & mask
+}
+
 /// Exact colors when a card has few enough, otherwise a quantized palette drawn
 /// from across the timeline so transient colors still have a home. A longer
 /// timeline is sampled more often, so both beats of a two-beat card count.
@@ -149,22 +158,38 @@ fn shared_palette(stage: &mut Stage<'_>, frames: usize) -> Vec<u8> {
     for t in samples {
         stacked.extend_from_slice(&stage.paint(t).pixels);
     }
-    let mut unique = HashSet::new();
+    // Open-addressed RGB24 table (`u32::MAX` empty sentinel) for up to 256 colors.
+    const TABLE_SIZE: usize = 1024;
+    const TABLE_MASK: usize = TABLE_SIZE - 1;
+    let mut seen = [u32::MAX; TABLE_SIZE];
+    let mut unique = Vec::with_capacity(257);
     let mut last = [0_u8; 4];
     for pixel in stacked.chunks_exact(4) {
         if pixel != last {
-            unique.insert([pixel[0], pixel[1], pixel[2]]);
+            last.copy_from_slice(pixel);
+            let key = rgb_key(pixel[0], pixel[1], pixel[2]);
+            let mut slot = rgb_slot(key, TABLE_MASK);
+            loop {
+                let existing = seen[slot];
+                if existing == key {
+                    break;
+                }
+                if existing == u32::MAX {
+                    seen[slot] = key;
+                    unique.push([pixel[0], pixel[1], pixel[2]]);
+                    break;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            }
             if unique.len() > 256 {
                 break;
             }
-            last.copy_from_slice(pixel);
         }
     }
     let mut palette = if unique.len() <= 256 {
-        let mut colors = unique.into_iter().collect::<Vec<_>>();
         // Sorting keeps output reproducible.
-        colors.sort_unstable();
-        colors.concat()
+        unique.sort_unstable();
+        unique.concat()
     } else {
         // Only the RGB table is needed here. Indexing the sample as a GIF
         // frame would remap every pixel before the animation even starts.
@@ -186,49 +211,135 @@ fn shared_palette(stage: &mut Stage<'_>, frames: usize) -> Vec<u8> {
     palette
 }
 
-struct ColorMapper<'a> {
-    palette: &'a [u8],
-    known: HashMap<[u8; 3], u8>,
+const CACHE_SIZE: usize = 16_384;
+const CACHE_MASK: usize = CACHE_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct PaletteEntry {
+    sum: i32,
+    r: i32,
+    g: i32,
+    b: i32,
+    orig_idx: u8,
 }
 
-impl<'a> ColorMapper<'a> {
-    fn new(palette: &'a [u8]) -> Self {
+pub(super) struct ColorMapper {
+    entries: Vec<PaletteEntry>,
+    cache_key: Box<[u32; CACHE_SIZE]>,
+    cache_val: Box<[u8; CACHE_SIZE]>,
+}
+
+impl ColorMapper {
+    pub(super) fn new(palette: &[u8]) -> Self {
+        let mut cache_key = Box::new([u32::MAX; CACHE_SIZE]);
+        let mut cache_val = Box::new([0_u8; CACHE_SIZE]);
+        let mut entries = Vec::with_capacity(palette.len() / 3);
+        for (idx, chunk) in palette.chunks_exact(3).enumerate() {
+            let (r, g, b) = (
+                i32::from(chunk[0]),
+                i32::from(chunk[1]),
+                i32::from(chunk[2]),
+            );
+            let orig_idx = idx as u8;
+            entries.push(PaletteEntry {
+                sum: r + g + b,
+                r,
+                g,
+                b,
+                orig_idx,
+            });
+            let key = rgb_key(chunk[0], chunk[1], chunk[2]);
+            let slot = rgb_slot(key, CACHE_MASK);
+            // First occurrence wins for duplicate palette entries, matching `min_by_key`.
+            if cache_key[slot] != key {
+                cache_key[slot] = key;
+                cache_val[slot] = orig_idx;
+            }
+        }
+        entries.sort_unstable_by_key(|e| (e.sum, e.orig_idx));
         Self {
-            palette,
-            known: HashMap::new(),
+            entries,
+            cache_key,
+            cache_val,
         }
     }
 
-    fn map(&mut self, pixels: &[u8], output: &mut [u8]) {
+    pub(super) fn map(&mut self, pixels: &[u8], output: &mut [u8]) {
+        if pixels.is_empty() {
+            return;
+        }
         // Flat cards are long runs of one color; remembering the last pixel
         // skips almost every lookup.
-        let mut last = [pixels[0], pixels[1], pixels[2]];
-        let mut last_index = self.lookup(last);
+        let mut last = rgb_key(pixels[0], pixels[1], pixels[2]);
+        let mut last_index = self.lookup(pixels[0], pixels[1], pixels[2], last);
         for (pixel, index) in pixels.chunks_exact(4).zip(output) {
-            let color = [pixel[0], pixel[1], pixel[2]];
-            if color != last {
-                last = color;
-                last_index = self.lookup(color);
+            let key = rgb_key(pixel[0], pixel[1], pixel[2]);
+            if key != last {
+                last = key;
+                last_index = self.lookup(pixel[0], pixel[1], pixel[2], key);
             }
             *index = last_index;
         }
     }
 
-    fn lookup(&mut self, color: [u8; 3]) -> u8 {
-        let palette = self.palette;
-        *self.known.entry(color).or_insert_with(|| {
-            palette
-                .chunks_exact(3)
-                .enumerate()
-                .min_by_key(|(_, entry)| {
-                    (0..3)
-                        .map(|channel| {
-                            (i32::from(entry[channel]) - i32::from(color[channel])).pow(2)
-                        })
-                        .sum::<i32>()
-                })
-                .map_or(0, |(index, _)| index as u8)
-        })
+    #[inline]
+    fn lookup(&mut self, r: u8, g: u8, b: u8, key: u32) -> u8 {
+        let slot = rgb_slot(key, CACHE_MASK);
+        if self.cache_key[slot] == key {
+            return self.cache_val[slot];
+        }
+        let idx = self.search(i32::from(r), i32::from(g), i32::from(b));
+        self.cache_key[slot] = key;
+        self.cache_val[slot] = idx;
+        idx
+    }
+
+    fn search(&self, r: i32, g: i32, b: i32) -> u8 {
+        let entries = &self.entries;
+        if entries.is_empty() {
+            return 0;
+        }
+        let target_sum = r + g + b;
+        let mid = entries.partition_point(|e| e.sum < target_sum);
+        let mut best_dist = 3 * 255 * 255 + 1;
+        let mut best_idx = u8::MAX;
+
+        // Expand outward from `target_sum`; Cauchy-Schwarz gives `(Δsum)^2 <= 3 * Δrgb^2`.
+        let mut left = mid;
+        while left > 0 {
+            left -= 1;
+            let e = entries[left];
+            let ds = target_sum - e.sum;
+            if ds * ds > 3 * best_dist {
+                break;
+            }
+            let dr = e.r - r;
+            let dg = e.g - g;
+            let db = e.b - b;
+            let dist = dr * dr + dg * dg + db * db;
+            if dist < best_dist || (dist == best_dist && e.orig_idx < best_idx) {
+                best_dist = dist;
+                best_idx = e.orig_idx;
+            }
+        }
+        let mut right = mid;
+        while right < entries.len() {
+            let e = entries[right];
+            let ds = e.sum - target_sum;
+            if ds * ds > 3 * best_dist {
+                break;
+            }
+            let dr = e.r - r;
+            let dg = e.g - g;
+            let db = e.b - b;
+            let dist = dr * dr + dg * dg + db * db;
+            if dist < best_dist || (dist == best_dist && e.orig_idx < best_idx) {
+                best_dist = dist;
+                best_idx = e.orig_idx;
+            }
+            right += 1;
+        }
+        best_idx
     }
 }
 
@@ -287,5 +398,65 @@ fn sub_frame(
         transparent: before.map(|_| transparent),
         buffer: Cow::Owned(buffer),
         ..gif::Frame::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ColorMapper;
+
+    #[test]
+    fn color_mapper_matches_brute_force_including_ties_and_duplicates() {
+        let mut palette = Vec::new();
+        // Deliberately include duplicate entries and symmetric tie candidates.
+        for rgb in [
+            [0, 0, 0],
+            [255, 255, 255],
+            [100, 100, 100],
+            [100, 100, 100],
+            [80, 120, 100],
+            [120, 80, 100],
+            [100, 80, 120],
+            [15, 200, 45],
+            [210, 30, 190],
+        ] {
+            palette.extend_from_slice(&rgb);
+        }
+        let mut state = 0x1234_5678_u32;
+        for _ in 0..200 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (state >> 16) as u8;
+            let g = (state >> 8) as u8;
+            let b = state as u8;
+            palette.extend_from_slice(&[r, g, b]);
+        }
+        let mut pixels = Vec::with_capacity(4 * 400);
+        for rgb in [
+            [100, 100, 100],
+            [90, 90, 90],
+            [100, 90, 110],
+            [0, 0, 0],
+            [255, 255, 255],
+        ] {
+            pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        for _ in 0..395 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pixels.extend_from_slice(&[(state >> 16) as u8, (state >> 8) as u8, state as u8, 255]);
+        }
+        let mut got = vec![0_u8; pixels.len() / 4];
+        ColorMapper::new(&palette).map(&pixels, &mut got);
+        for (px, got_idx) in pixels.chunks_exact(4).zip(got) {
+            let expected = palette
+                .chunks_exact(3)
+                .enumerate()
+                .min_by_key(|(_, entry)| {
+                    (0..3)
+                        .map(|c| (i32::from(entry[c]) - i32::from(px[c])).pow(2))
+                        .sum::<i32>()
+                })
+                .map_or(0, |(idx, _)| idx as u8);
+            assert_eq!(got_idx, expected, "rgb={:?}", &px[..3]);
+        }
     }
 }

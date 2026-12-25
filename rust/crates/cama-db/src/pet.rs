@@ -2353,8 +2353,7 @@ use cama_db_core::sql::is_constraint_violation;
 mod tests {
     use std::collections::BTreeMap;
     use std::fmt;
-    use std::io::Write;
-    use std::sync::{Arc, Barrier, OnceLock};
+    use std::sync::{Arc, Barrier, Mutex, OnceLock};
     use std::thread;
 
     use cama_domain::guild::normalize_guild_id;
@@ -2405,10 +2404,24 @@ mod tests {
         }
     }
 
-    static FIXTURE_DATABASE_TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+    static FIXTURE_DATABASE_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+
+    enum FixtureDatabase {
+        Fast(crate::test_support::FastTestDatabase),
+        Durable(NamedTempFile),
+    }
+
+    impl FixtureDatabase {
+        fn path(&self) -> &std::path::Path {
+            match self {
+                Self::Fast(database) => database.path(),
+                Self::Durable(database) => database.path(),
+            }
+        }
+    }
 
     struct Fixture {
-        file: NamedTempFile,
+        file: FixtureDatabase,
         repository: PetRepository,
     }
 
@@ -2471,15 +2484,10 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
-            let template = FIXTURE_DATABASE_TEMPLATE.get_or_init(|| {
-                let file = NamedTempFile::new().expect("create temporary SQLite template");
-                let connection =
-                    Connection::open(file.path()).expect("open temporary SQLite template");
-                connection
-                    .execute_batch(
-                        "PRAGMA journal_mode=WAL;
-                     CREATE TABLE players (
+        fn template() -> &'static Mutex<Connection> {
+            FIXTURE_DATABASE_TEMPLATE.get_or_init(|| {
+                crate::test_support::memory_template_from_sql(
+                    "CREATE TABLE players (
                          discord_id       INTEGER NOT NULL,
                          guild_id         INTEGER NOT NULL DEFAULT 0,
                          discord_username TEXT NOT NULL,
@@ -2671,15 +2679,32 @@ mod tests {
                          quorum_required INTEGER NOT NULL DEFAULT 0,
                          status          TEXT NOT NULL DEFAULT 'active'
                      );",
-                    )
-                    .expect("create Python-compatible pet repository schema template");
-                drop(connection);
-                std::fs::read(file.path()).expect("read pet repository schema template")
-            });
-            let mut file = NamedTempFile::new().expect("create temporary SQLite file");
-            file.as_file_mut()
-                .write_all(template)
-                .expect("copy pet repository schema template");
+                )
+            })
+        }
+
+        fn new() -> Self {
+            let file = FixtureDatabase::Fast(
+                crate::test_support::FastTestDatabase::from_memory_template(Self::template()),
+            );
+            let repository = PetRepository::new(file.path());
+            Self { file, repository }
+        }
+
+        fn disk_new() -> Self {
+            let file = NamedTempFile::new().expect("create temporary SQLite file");
+            let mut connection = Connection::open(file.path()).expect("open temporary SQLite file");
+            {
+                let source = Self::template().lock().expect("pet template lock");
+                let backup = rusqlite::backup::Backup::new(&source, &mut connection)
+                    .expect("start pet backup");
+                backup.step(-1).expect("copy pet template to disk");
+            }
+            connection
+                .pragma_update(None, "journal_mode", "WAL")
+                .expect("enable WAL for concurrent pet test");
+            drop(connection);
+            let file = FixtureDatabase::Durable(file);
             let repository = PetRepository::new(file.path());
             Self { file, repository }
         }
@@ -4890,7 +4915,9 @@ mod tests {
 
     #[test]
     fn concurrent_adoptions_both_succeed_with_one_active() {
-        let fixture = Arc::new(rich_fixture());
+        let fixture = Fixture::disk_new();
+        fixture.seed_player(100, TEST_GUILD_ID, 1_000);
+        let fixture = Arc::new(fixture);
         let barrier = Arc::new(Barrier::new(2));
         let handles = (0..2)
             .map(|_| {

@@ -13,13 +13,13 @@ use cama_db::pet_eating_repository::{EatAdultPetRequest, PetEatingRepository};
 use cama_db::pet_repository::PetRepository;
 use cama_domain::pet::{ADULT_AGE_SECONDS, EGG_HATCH_SECONDS, Pet};
 use rusqlite::{Connection, params};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use tokio::sync::{Notify, watch};
 
 use crate::pet_death_delivery::DirectDeathDeliveryGuard;
 
 use super::*;
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 const GUILD: i64 = 70_701;
 const OTHER_GUILD: i64 = 70_702;
@@ -305,10 +305,8 @@ impl PetSweepDiscordPort for FakeDiscord {
     }
 }
 
-fn migrated_database() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary SQLite database");
-    initialize_or_migrate(database.path()).expect("migrate canonical SQLite schema");
-    database
+fn migrated_database() -> FastTestDatabase {
+    fast_database()
 }
 
 fn add_player(path: &Path, user_id: i64) {

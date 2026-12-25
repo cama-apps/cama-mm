@@ -1,34 +1,32 @@
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
 use cama_domain::pet::{ADULT_AGE_SECONDS, Pet};
 use rusqlite::{Connection, OptionalExtension, params};
-use tempfile::NamedTempFile;
 
 use crate::pet_brawl_repository::{PetBrawlRepository, PetBrawlRepositoryError};
 use crate::pet_repository::PetRepository;
+use crate::test_support::{FastTestDatabase, memory_template_from_sql};
 
 use super::*;
 
 const GUILD_ID: i64 = 123_456;
 const T0: i64 = 1_800_000_000;
 
+static FIXTURE_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+
 struct Fixture {
-    file: NamedTempFile,
+    file: FastTestDatabase,
     repository: PetEatingRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let file = NamedTempFile::new().expect("create disposable SQLite fixture");
-        let connection = Connection::open(file.path()).expect("open disposable SQLite fixture");
-        // Fixture-only DDL mirrors the relevant Python-created schema. The
-        // production adapter above never creates or migrates tables.
-        connection
-            .execute_batch(
+        let template = FIXTURE_TEMPLATE.get_or_init(|| {
+            let template = memory_template_from_sql(
                 r#"
-                PRAGMA journal_mode=WAL;
                 CREATE TABLE players (
                     discord_id INTEGER NOT NULL,
                     guild_id INTEGER NOT NULL DEFAULT 0,
@@ -176,10 +174,13 @@ impl Fixture {
                     personality_event_key TEXT
                 );
                 "#,
-            )
-            .expect("create Python-compatible disposable schema");
-        crate::test_support::install_nonprofit_schema(&connection);
-        drop(connection);
+            );
+            crate::test_support::install_nonprofit_schema(
+                &template.lock().expect("pet eating template lock"),
+            );
+            template
+        });
+        let file = FastTestDatabase::from_memory_template(template);
         let repository = PetEatingRepository::new(file.path());
         Self { file, repository }
     }

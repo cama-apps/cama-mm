@@ -206,19 +206,25 @@ impl PetKeepsakeRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
     use rusqlite::Connection;
+    use std::path::Path;
     use tempfile::NamedTempFile;
 
     const NOW: i64 = 1_800_000_000;
 
-    fn database() -> NamedTempFile {
+    fn database() -> FastTestDatabase {
+        fast_migrated_database()
+    }
+
+    fn disk_database() -> NamedTempFile {
         let file = NamedTempFile::new().unwrap();
-        crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        copy_migrated_database(file.path()).unwrap();
         file
     }
 
-    fn pet(db: &NamedTempFile, owner: i64, guild: i64, name: &str) -> i64 {
-        let conn = Connection::open(db.path()).unwrap();
+    fn pet(path: &Path, owner: i64, guild: i64, name: &str) -> i64 {
+        let conn = Connection::open(path).unwrap();
         conn.execute("INSERT INTO pets(discord_id,guild_id,name,species,adopted_at,hatched_at,adopt_fee,last_fed_at,hunger_at_last_fed) VALUES (?1,?2,?3,'common_cama',?4,?4,0,?5,100)", params![owner,guild,name,NOW-100,NOW]).unwrap();
         conn.last_insert_rowid()
     }
@@ -226,7 +232,7 @@ mod tests {
     #[test]
     fn daily_receipt_retries_survive_switches_and_preserve_donor() {
         let db = database();
-        let first = pet(&db, 1, 2, "Pip");
+        let first = pet(db.path(), 1, 2, "Pip");
         let repo = PetKeepsakeRepository::new(db.path());
         let receipt = repo.check_in(1, 2, NOW, 20, 0).unwrap().unwrap();
         Connection::open(db.path())
@@ -236,7 +242,7 @@ mod tests {
                 params![NOW, first],
             )
             .unwrap();
-        pet(&db, 1, 2, "Pop");
+        pet(db.path(), 1, 2, "Pop");
         assert_eq!(
             repo.check_in(1, 2, NOW + 1, 20, 999).unwrap(),
             Some(receipt)
@@ -264,7 +270,7 @@ mod tests {
     #[test]
     fn gifts_reset_at_the_game_day_boundary() {
         let db = database();
-        pet(&db, 1, 2, "Pip");
+        pet(db.path(), 1, 2, "Pip");
         let repo = PetKeepsakeRepository::new(db.path());
         let boundary = game_day_start_ts(NOW).unwrap() + 86400;
         let before = repo.check_in(1, 2, boundary - 1, 20, 0).unwrap().unwrap();
@@ -280,7 +286,7 @@ mod tests {
     #[test]
     fn hatch_diary_timestamp_and_name_survive_stabling() {
         let db = database();
-        let id = pet(&db, 1, 2, "Pip");
+        let id = pet(db.path(), 1, 2, "Pip");
         let mut conn = Connection::open(db.path()).unwrap();
         conn.execute("UPDATE pets SET species='unhatched' WHERE pet_id=?1", [id])
             .unwrap();
@@ -321,7 +327,7 @@ mod tests {
             "last_fed_at=1700000000",
         ] {
             let db = database();
-            pet(&db, 1, 2, "Pip");
+            pet(db.path(), 1, 2, "Pip");
             Connection::open(db.path())
                 .unwrap()
                 .execute(&format!("UPDATE pets SET {update}"), [])
@@ -335,8 +341,8 @@ mod tests {
             );
         }
         let db = database();
-        pet(&db, 1, 2, "Pip");
-        pet(&db, 1, 3, "Pop");
+        pet(db.path(), 1, 2, "Pip");
+        pet(db.path(), 1, 3, "Pop");
         let repo = PetKeepsakeRepository::new(db.path());
         assert!(repo.check_in(1, 2, NOW, 20, 0).unwrap().is_some());
         assert!(repo.check_in(1, 3, NOW, 20, 0).unwrap().is_some());
@@ -345,8 +351,8 @@ mod tests {
 
     #[test]
     fn concurrent_checks_return_one_identical_receipt() {
-        let db = database();
-        pet(&db, 1, 2, "Pip");
+        let db = disk_database();
+        pet(db.path(), 1, 2, "Pip");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
         let handles: Vec<_> = (0..4)
             .map(|roll| {
@@ -369,7 +375,7 @@ mod tests {
     #[test]
     fn diary_projects_milestones_orders_pages_and_excludes_future_eggs() {
         let db = database();
-        let id = pet(&db, 1, 2, "Pip");
+        let id = pet(db.path(), 1, 2, "Pip");
         let conn = Connection::open(db.path()).unwrap();
         conn.execute(
             "UPDATE pets SET evolved_at=?1,evolution_calling='delver' WHERE pet_id=?2",
@@ -386,14 +392,14 @@ mod tests {
             params![NOW, id],
         )
         .unwrap();
-        let egg = pet(&db, 1, 2, "Egg");
+        let egg = pet(db.path(), 1, 2, "Egg");
         conn.execute(
             "UPDATE pets SET species='unhatched',hatched_at=?1 WHERE pet_id=?2",
             params![NOW + 100, egg],
         )
         .unwrap();
-        pet(&db, 1, 3, "Other guild");
-        pet(&db, 2, 2, "Other owner");
+        pet(db.path(), 1, 3, "Other guild");
+        pet(db.path(), 2, 2, "Other owner");
         let diary = repo.diary(1, 2, NOW, 15, 0).unwrap();
         assert_eq!(diary.len(), 4);
         assert!(matches!(diary[0].kind, DiaryKind::Gift(_)));
@@ -415,7 +421,7 @@ mod tests {
             (ADULT_AGE_SECONDS, Some(NOW - 1), true),
         ] {
             let db = database();
-            pet(&db, 1, 2, "Pip");
+            pet(db.path(), 1, 2, "Pip");
             Connection::open(db.path()).unwrap().execute("UPDATE pets SET adopted_at=?1,hatched_at=?1,evolved_at=?2,evolution_calling='delver'",params![NOW-age,evolved]).unwrap();
             let gift = PetKeepsakeRepository::new(db.path())
                 .check_in(1, 2, NOW, 20, 6)

@@ -51,6 +51,31 @@ struct Archive {
     frames: Vec<Screenshot>,
     job: Option<Job>,
 }
+#[cfg(test)]
+pub(crate) fn recap_root(database: &Path) -> PathBuf {
+    if let Some(raw) = database.to_str().filter(|raw| raw.starts_with("file:")) {
+        let sanitized: String = raw
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        std::env::temp_dir().join(format!("{sanitized}.spectator-recaps"))
+    } else {
+        database.with_extension("spectator-recaps")
+    }
+}
+
+#[cfg(test)]
+fn root(database: &Path) -> PathBuf {
+    recap_root(database)
+}
+
+#[cfg(not(test))]
 fn root(database: &Path) -> PathBuf {
     database.with_extension("spectator-recaps")
 }

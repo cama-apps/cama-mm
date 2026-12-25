@@ -141,9 +141,19 @@ opt-level = 2
 [profile.test.package.weezl]
 opt-level = 2
 
-# `cama-app` owns the Wrapped/Dig/chart pixel renderers used by runtime tests.
+# `cama-app`, `cama-app-gameplay`, `cama-domain`, and `cama-runtime-spectator`
+# own the hot pixel/GIF renderers and shuffler search loops exercised by tests.
 [profile.test.package.cama-app]
-opt-level = 1
+opt-level = 2
+
+[profile.test.package.cama-app-gameplay]
+opt-level = 2
+
+[profile.test.package.cama-domain]
+opt-level = 2
+
+[profile.test.package.cama-runtime-spectator]
+opt-level = 2
 
 [profile.release]
 # Disable ThinLocal LTO across CGUs (saves ~35% of release LLVM time and peak

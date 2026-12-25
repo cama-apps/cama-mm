@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread;
 
+use rusqlite::backup::Backup;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, params};
 use serde_json::Value as JsonValue;
@@ -12,20 +13,32 @@ use super::*;
 const ACTOR: i64 = -81_001;
 const GUILD: i64 = 12_345;
 
+static FIXTURE_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+
+enum FixtureDatabase {
+    Fast(crate::test_support::FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Fast(database) => database.path(),
+            Self::Durable(database) => database.path(),
+        }
+    }
+}
+
 struct Fixture {
-    database: NamedTempFile,
+    database: FixtureDatabase,
     repository: DigEventRuntimeRepository,
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let database = NamedTempFile::new().expect("temporary SQLite database");
-        let connection = Connection::open(database.path()).expect("fixture connection");
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA busy_timeout = 5000;
-                 CREATE TABLE nonprofit_fund (
+    fn template() -> &'static Mutex<Connection> {
+        FIXTURE_TEMPLATE.get_or_init(|| {
+            crate::test_support::memory_template_from_sql(
+                "CREATE TABLE nonprofit_fund (
                     guild_id INTEGER PRIMARY KEY,
                     total_collected INTEGER DEFAULT 0,
                     updated_at TIMESTAMP
@@ -164,8 +177,33 @@ impl Fixture {
                      );
                  END;",
             )
-            .expect("fixture schema");
+        })
+    }
+
+    fn new() -> Self {
+        let database = FixtureDatabase::Fast(
+            crate::test_support::FastTestDatabase::from_memory_template(Self::template()),
+        );
+        let repository = DigEventRuntimeRepository::new(database.path());
+        Self {
+            database,
+            repository,
+        }
+    }
+
+    fn disk_new() -> Self {
+        let database = NamedTempFile::new().expect("temporary SQLite database");
+        let mut connection = Connection::open(database.path()).expect("fixture connection");
+        {
+            let source = Self::template().lock().expect("dig event template lock");
+            let backup = Backup::new(&source, &mut connection).expect("start backup");
+            backup.step(-1).expect("copy dig event template to disk");
+        }
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
+            .expect("configure disk WAL");
         drop(connection);
+        let database = FixtureDatabase::Durable(database);
         let repository = DigEventRuntimeRepository::new(database.path());
         Self {
             database,
@@ -709,7 +747,7 @@ fn atomic_unique_gear_grant_rolls_back_with_event_failure() {
 
 #[test]
 fn concurrent_duplicate_event_key_commits_once() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.seed(ACTOR, GUILD, 20);
     let expected = Arc::new(
         fixture
