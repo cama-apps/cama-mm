@@ -61,6 +61,7 @@ pub struct MatchRatingUpdates {
 pub enum MatchRatingError {
     Glicko(RatingError),
     OpenSkill(OpenSkillError),
+    DuplicateDiscordId(i64),
 }
 
 impl fmt::Display for MatchRatingError {
@@ -68,6 +69,7 @@ impl fmt::Display for MatchRatingError {
         match self {
             Self::Glicko(error) => error.fmt(formatter),
             Self::OpenSkill(error) => error.fmt(formatter),
+            Self::DuplicateDiscordId(id) => write!(formatter, "duplicate discord id {id}"),
         }
     }
 }
@@ -81,6 +83,12 @@ pub fn rate_match(
     request: &MatchRatingRequest<'_>,
 ) -> Result<MatchRatingUpdates, MatchRatingError> {
     let participants = || request.radiant.iter().chain(request.dire);
+    let mut seen_ids = std::collections::HashSet::new();
+    for participant in participants() {
+        if !seen_ids.insert(participant.discord_id) {
+            return Err(MatchRatingError::DuplicateDiscordId(participant.discord_id));
+        }
+    }
     let glicko_team = |side: &[MatchRatingParticipant]| {
         side.iter()
             .map(|participant| TeamPlayer::new(participant.glicko, participant.discord_id))
@@ -284,5 +292,26 @@ mod tests {
         .expect("match rates");
         assert_eq!(updates.glicko.len(), 10);
         assert!(updates.openskill.is_empty());
+    }
+
+    #[test]
+    fn rate_match_rejects_duplicate_discord_id() {
+        let radiant = [1, 2, 3, 4, 5].map(|id| participant(id, 1_500.0, 25.0));
+        let dire = [5, 7, 8, 9, 10].map(|id| participant(id, 1_500.0, 25.0));
+        let result = rate_match(
+            &CamaRatingSystem::default(),
+            &CamaOpenSkillSystem::new(),
+            &MatchRatingRequest {
+                radiant: &radiant,
+                dire: &dire,
+                winning_team: 1,
+                base_rating_delta_multiplier: None,
+                rate_openskill: true,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(MatchRatingError::DuplicateDiscordId(5))
+        ));
     }
 }

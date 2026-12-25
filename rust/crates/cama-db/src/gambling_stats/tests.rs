@@ -391,6 +391,10 @@ impl GamblingStatsPort for CountingPort {
         self.inner.bulk_bankruptcy_counts(discord_ids, guild_id)
     }
 
+    fn total_bankruptcies(&self, guild_id: Option<i64>) -> Result<i64, GamblingStatsError> {
+        self.inner.total_bankruptcies(guild_id)
+    }
+
     fn total_settled_matches(&self, guild_id: Option<i64>) -> Result<i64, GamblingStatsError> {
         self.inner.total_settled_matches(guild_id)
     }

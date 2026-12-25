@@ -44,7 +44,7 @@ pub fn build_levels(
     size_per_level: i64,
     outer_level_sizes: &[i64],
 ) -> Vec<LadderLevel> {
-    if size_per_level <= 0 {
+    if size_per_level <= 0 || spread_ticks < 1 || tick_size < 1 {
         return Vec::new();
     }
     let sizes = std::iter::repeat_n(size_per_level, normal_levels)

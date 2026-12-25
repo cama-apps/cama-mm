@@ -433,6 +433,12 @@ impl MafiaRepository {
         {
             return Err(MafiaRepositoryError::Invalid("invalid_roster"));
         }
+        if entry_fee < 0 || max_debt < 0 {
+            return Err(MafiaRepositoryError::Invalid("invalid_fee"));
+        }
+        let min_balance = max_debt
+            .checked_neg()
+            .ok_or(MafiaRepositoryError::Invalid("invalid_fee"))?;
         let guild_id = normalize_guild_id(guild_id);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -464,7 +470,7 @@ impl MafiaRepository {
                         SIGNUP_BUCKET,
                         player.discord_id,
                         entry_fee,
-                        -max_debt
+                        min_balance
                     ],
                     |_| Ok(()),
                 )
@@ -500,7 +506,7 @@ impl MafiaRepository {
                      updated_at=CURRENT_TIMESTAMP
                  WHERE discord_id=?2 AND guild_id=?3
                    AND COALESCE(jopacoin_balance,0)-?1 >= ?4",
-                params![entry_fee, player.discord_id, guild_id, -max_debt],
+                params![entry_fee, player.discord_id, guild_id, min_balance],
             )?;
             if changed != 1 {
                 return Err(MafiaRepositoryError::Invalid("entry_fee_debit_failed"));
@@ -658,8 +664,8 @@ impl MafiaRepository {
             "UPDATE mafia_games
              SET phase='NIGHT', day_ended_at=?1, phase_started_at=?1,
                  day_number=day_number+1
-             WHERE game_id=?2 AND phase='DAY'",
-            params![ended_at, game_id],
+             WHERE game_id=?2 AND guild_id=?3 AND phase='DAY'",
+            params![ended_at, game_id, guild_id],
         )?;
         if changed != 1 {
             return Ok(MafiaPhaseCommit {
@@ -1279,7 +1285,7 @@ impl MafiaRepository {
                     payout_per_winner
                 ))
                 .set(&transaction)?;
-            let payout_result: Result<(), MafiaRepositoryError> = (|| {
+            let mut payout_result: Result<(), MafiaRepositoryError> = (|| {
                 for (&discord_id, &amount) in payout_deltas {
                     if amount <= 0 {
                         continue;
@@ -1295,11 +1301,18 @@ impl MafiaRepository {
                 }
                 Ok(())
             })();
+            if payout_result.is_ok() && nonprofit_overflow > 0 {
+                payout_result =
+                    balances::credit_nonprofit(&transaction, guild_id, nonprofit_overflow)
+                        .map_err(Into::into);
+            }
             ledger::clear(&transaction)?;
             payout_result?;
-        }
-        if nonprofit_overflow > 0 {
-            balances::credit_nonprofit(&transaction, guild_id, nonprofit_overflow)?;
+        } else if nonprofit_overflow > 0 {
+            game_ledger("mafia_payout", "mafia nonprofit overflow", game_id)
+                .during(&transaction, || {
+                    balances::credit_nonprofit(&transaction, guild_id, nonprofit_overflow)
+                })?;
         }
         let deduction_policy = ProfitDeductionPolicy {
             bankruptcy: bankruptcy_penalty,
@@ -1410,6 +1423,7 @@ impl MafiaRepository {
                     p.hero_name,p.is_alive,p.eliminated_phase,p.acted
              FROM mafia_players p JOIN mafia_games g ON g.game_id=p.game_id
              WHERE p.discord_id=?1 AND p.guild_id=?2 AND g.phase='RESOLVED'
+               AND g.status != 'CANCELLED'
              ORDER BY g.game_id DESC LIMIT ?3",
         )?;
         Ok(statement
@@ -1470,11 +1484,12 @@ impl MafiaRepository {
                AND COALESCE(jopacoin_balance,0)-1 >= ?3",
             params![contributor_id, guild_id, -max_debt],
         )?;
-        ledger::clear(&transaction)?;
         if debited != 1 {
+            ledger::clear(&transaction)?;
             return Ok(AddBountyResult::InsufficientFunds);
         }
         balances::credit_nonprofit(&transaction, guild_id, 1)?;
+        ledger::clear(&transaction)?;
         transaction.execute(
             "INSERT INTO mafia_bounties
              (game_id,guild_id,day_number,target_id,contributor_id,amount,created_at)
@@ -1674,11 +1689,14 @@ fn resolve_bounties(
         return Ok(BountyResolution::default());
     };
     let mut statement = transaction.prepare(
-        "SELECT contributor_id,amount FROM mafia_bounties
-         WHERE game_id=?1 AND day_number=?2 AND target_id=?3 ORDER BY rowid",
+        "SELECT b.contributor_id, b.amount
+         FROM mafia_bounties b
+         JOIN players p ON p.discord_id=b.contributor_id AND p.guild_id=b.guild_id
+         WHERE b.game_id=?1 AND b.guild_id=?2 AND b.day_number=?3 AND b.target_id=?4
+         ORDER BY b.rowid",
     )?;
     let rows = statement
-        .query_map(params![game_id, day_number, lynched_id], |row| {
+        .query_map(params![game_id, guild_id, day_number, lynched_id], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1699,6 +1717,7 @@ fn resolve_bounties(
     if reward == 0 {
         return Ok(BountyResolution::default());
     }
+    game_ledger("mafia_bounty_payout", "mafia town bounty payout", game_id).set(transaction)?;
     transaction.execute(
         "UPDATE nonprofit_fund SET total_collected=total_collected-?1,
              updated_at=CURRENT_TIMESTAMP WHERE guild_id=?2",
@@ -1706,7 +1725,6 @@ fn resolve_bounties(
     )?;
     let base = reward / i64::try_from(rows.len()).unwrap_or(1);
     let dust = reward - base * i64::try_from(rows.len()).unwrap_or(1);
-    game_ledger("mafia_bounty_payout", "mafia town bounty payout", game_id).set(transaction)?;
     let mut paid = BTreeMap::new();
     for (index, (contributor_id, _)) in rows.into_iter().enumerate() {
         let amount = base + if index == 0 { dust } else { 0 };
@@ -1743,7 +1761,7 @@ SELECT p.discord_id,COUNT(*) AS games_played,
  SUM(CASE WHEN g.winner='JESTER' AND p.role='JESTER' THEN 1 ELSE 0 END),
  SUM(CASE WHEN g.mvp_id=p.discord_id THEN 1 ELSE 0 END)
 FROM mafia_players p JOIN mafia_games g ON g.game_id=p.game_id
-WHERE p.guild_id=?1 AND g.phase='RESOLVED'
+WHERE p.guild_id=?1 AND g.phase='RESOLVED' AND g.status != 'CANCELLED'
 GROUP BY p.discord_id ORDER BY wins DESC,games_played DESC LIMIT ?2";
 
 const PLAYER_STATS_SQL: &str = "
@@ -1755,27 +1773,28 @@ SELECT COUNT(*),
  COALESCE(SUM(CASE WHEN g.winner='TOWN' AND p.role IN ('TOWNIE','DOCTOR','DETECTIVE','VIGILANTE') THEN 1 ELSE 0 END),0),
  COALESCE(SUM(CASE WHEN g.winner='JESTER' AND p.role='JESTER' THEN 1 ELSE 0 END),0)
 FROM mafia_players p JOIN mafia_games g ON g.game_id=p.game_id
-WHERE p.discord_id=?1 AND p.guild_id=?2 AND g.phase='RESOLVED'";
+WHERE p.discord_id=?1 AND p.guild_id=?2 AND g.phase='RESOLVED' AND g.status != 'CANCELLED'";
 
 const MAFIA_KILLS_SQL: &str = "SELECT COUNT(*) FROM mafia_actions a
  JOIN mafia_players victim ON victim.game_id=a.game_id AND victim.discord_id=a.target_id
  JOIN mafia_games g ON g.game_id=a.game_id
  WHERE a.actor_id=?1 AND g.guild_id=?2 AND a.action_type='KILL'
-   AND victim.eliminated_phase='NIGHT' AND g.phase='RESOLVED'";
+   AND victim.eliminated_phase='NIGHT' AND g.phase='RESOLVED' AND g.status != 'CANCELLED'";
 const DOCTOR_SAVES_SQL: &str = "SELECT COUNT(*) FROM mafia_actions s
  JOIN mafia_players target ON target.game_id=s.game_id AND target.discord_id=s.target_id
  JOIN mafia_games g ON g.game_id=s.game_id
  WHERE s.actor_id=?1 AND g.guild_id=?2 AND s.action_type='SAVE'
-   AND target.eliminated_phase IS NULL AND EXISTS (
+   AND EXISTS (
      SELECT 1 FROM mafia_actions k WHERE k.game_id=s.game_id
+       AND k.day_number=s.day_number
        AND k.action_type='KILL' AND k.target_id=s.target_id)
-   AND g.phase='RESOLVED'";
+   AND g.phase='RESOLVED' AND g.status != 'CANCELLED'";
 const CORRECT_READS_SQL: &str = "SELECT COUNT(*) FROM mafia_actions i
  JOIN mafia_players target ON target.game_id=i.game_id AND target.discord_id=i.target_id
  JOIN mafia_games g ON g.game_id=i.game_id
  WHERE i.actor_id=?1 AND g.guild_id=?2 AND i.action_type='INVESTIGATE'
    AND target.role='MAFIA' AND target.is_godfather=0
-   AND target.eliminated_phase='DAY' AND g.phase='RESOLVED'";
+   AND target.eliminated_phase='DAY' AND g.phase='RESOLVED' AND g.status != 'CANCELLED'";
 
 #[cfg(test)]
 #[path = "mafia_repository/tests.rs"]

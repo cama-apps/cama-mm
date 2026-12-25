@@ -113,6 +113,9 @@ impl PackageDealRepository {
         cost: i64,
     ) -> Result<PackageDeal, PackageDealRepositoryError> {
         validate_pair_and_games(buyer_id, partner_id, games)?;
+        if cost < 0 {
+            return Err(PackageDealRepositoryError::NegativeCost);
+        }
         let guild_id = normalize_guild_id(guild_id);
         let now = unix_now();
         let mut connection = self.connection()?;

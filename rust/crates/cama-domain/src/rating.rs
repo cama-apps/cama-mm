@@ -32,6 +32,10 @@ pub(crate) fn cap_rating_update(
     display_origin: f64,
     display_scale: f64,
 ) -> f64 {
+    if !cap.is_finite() || !display_scale.is_finite() || display_scale <= 0.0 {
+        return adjusted;
+    }
+    let cap = cap.max(0.0);
     let bounded = adjusted.clamp(old - cap / display_scale, old + cap / display_scale);
     let display = |value: f64| {
         ((value - display_origin) * display_scale)
@@ -215,10 +219,14 @@ impl CamaRatingSystem {
 
     #[must_use]
     pub fn new(initial_rd: f64, initial_volatility: f64) -> Self {
+        let initial_rd = cap_glicko_rd(initial_rd);
         Self {
-            initial_rd: cap_glicko_rd(initial_rd),
+            initial_rd,
             initial_volatility,
-            config: RatingConfig::default(),
+            config: RatingConfig {
+                initial_rd,
+                ..RatingConfig::default()
+            },
         }
     }
 
@@ -228,10 +236,14 @@ impl CamaRatingSystem {
         initial_volatility: f64,
         config: RatingConfig,
     ) -> Self {
+        let initial_rd = cap_glicko_rd(initial_rd);
         Self {
-            initial_rd: cap_glicko_rd(initial_rd),
+            initial_rd,
             initial_volatility,
-            config,
+            config: RatingConfig {
+                initial_rd,
+                ..config
+            },
         }
     }
 
@@ -245,7 +257,7 @@ impl CamaRatingSystem {
         if players.is_empty() {
             return TeamStats {
                 rating: 0.0,
-                rd: INITIAL_GLICKO_RD,
+                rd: self.initial_rd,
                 volatility: self.initial_volatility,
             };
         }

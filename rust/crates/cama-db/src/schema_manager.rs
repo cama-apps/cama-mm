@@ -22,7 +22,7 @@ use cama_domain::rating::{
     MAX_RATING_SWING_PER_GAME, NEW_PLAYER_MMR_DISCOUNT, STREAK_MULTIPLIER_PER_GAME,
     STREAK_THRESHOLD,
 };
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use thiserror::Error;
@@ -1563,15 +1563,14 @@ fn run_consolidated_backfills(
     ) {
         restore_pending_match_high_water_mark(transaction)?;
     }
-    let openskill_replay_count = [
+    let needs_openskill_replay = [
         "openskill_v3_durable_native_replay",
         "openskill_v4_streak_replay",
         "openskill_v5_gain_multiplier_replay",
     ]
     .into_iter()
-    .filter(|migration| pending(pending_migrations, migration))
-    .count();
-    for _ in 0..openskill_replay_count {
+    .any(|migration| pending(pending_migrations, migration));
+    if needs_openskill_replay {
         replay_openskill(transaction, settings)?;
     }
     Ok(())
@@ -2329,9 +2328,14 @@ fn parse_datetime_timestamp(value: Option<&str>) -> Option<i64> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(&raw.replace(' ', "T")) {
         return Some(parsed.timestamp());
     }
-    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d"]
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
         .into_iter()
         .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
+        .or_else(|| {
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .ok()?
+                .and_hms_opt(0, 0, 0)
+        })
         .map(|parsed| DateTime::<Utc>::from_naive_utc_and_offset(parsed, Utc).timestamp())
 }
 

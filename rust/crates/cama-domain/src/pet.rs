@@ -933,6 +933,9 @@ impl Pet {
         if self.died_at.is_some() {
             return 0;
         }
+        if decay_per_day <= 0 {
+            return self.hunger_at_last_fed.clamp(0, 100);
+        }
 
         let elapsed = (i128::from(now) - i128::from(self.last_fed_at)).max(0);
         let numerator =
@@ -948,7 +951,7 @@ impl Pet {
         if rate <= 0 {
             return Err(PetError::InvalidDecayRate);
         }
-        let points = i128::from(self.hunger_at_last_fed) * i128::from(SECONDS_PER_DAY) * 100;
+        let points = i128::from(self.hunger_at_last_fed.max(0)) * i128::from(SECONDS_PER_DAY) * 100;
         narrow(i128::from(self.last_fed_at) + ceil_div(points, rate))
     }
 
@@ -1057,10 +1060,11 @@ impl Pet {
 
     #[must_use]
     pub fn restored_hunger(&self, now: i64, decay_per_day: i64, restore: i64) -> i64 {
-        let boosted = (i128::from(restore) * i128::from(get_species(&self.species).restore_pct))
-            .div_euclid(100);
-        narrow((i128::from(self.current_hunger(now, decay_per_day)) + boosted).min(100))
-            .unwrap_or(if boosted.is_negative() { i64::MIN } else { 100 })
+        let boosted = (i128::from(restore.max(0))
+            * i128::from(get_species(&self.species).restore_pct))
+        .div_euclid(100);
+        narrow((i128::from(self.current_hunger(now, decay_per_day)) + boosted).clamp(0, 100))
+            .unwrap_or(100)
     }
 
     #[must_use]
@@ -1272,7 +1276,11 @@ pub struct PetDigWorkClaim {
 impl PetDigWork {
     #[must_use]
     pub fn available_blocks(&self) -> i64 {
-        (self.accrued_units.div_euclid(DIG_WORK_UNITS_PER_BLOCK)).min(DIG_WORK_PER_DIG_CAP_BLOCKS)
+        (self
+            .accrued_units
+            .max(0)
+            .div_euclid(DIG_WORK_UNITS_PER_BLOCK))
+        .min(DIG_WORK_PER_DIG_CAP_BLOCKS)
     }
 
     pub fn claim(&self, applied_blocks: i64) -> Result<PetDigWorkClaim, PetError> {

@@ -701,7 +701,7 @@ impl DigEventRuntimeRepository {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
             "SELECT key,value FROM app_kv WHERE guild_id=?1 AND key GLOB ?2 AND key>?3
-               AND json_type(value,'$.effect_plan.delivery')='object'
+               AND json_valid(value) AND json_type(value,'$.effect_plan.delivery')='object'
              ORDER BY key LIMIT ?4",
         )?;
         Ok(statement
@@ -1021,10 +1021,13 @@ impl DigEventRuntimeRepository {
                              active_quest_step, completed_quests, last_updated_at
                          ) VALUES (?1, ?2, NULL, NULL, ?3, ?4)
                          ON CONFLICT(discord_id, guild_id) DO UPDATE SET
-                             active_quest_id=NULL, active_quest_step=NULL,
+                             active_quest_id=CASE
+                                 WHEN active_quest_id=?5 THEN NULL ELSE active_quest_id END,
+                             active_quest_step=CASE
+                                 WHEN active_quest_id=?5 THEN NULL ELSE active_quest_step END,
                              completed_quests=excluded.completed_quests,
                              last_updated_at=excluded.last_updated_at",
-                        params![key.discord_id, guild_id, completed_json, now],
+                        params![key.discord_id, guild_id, completed_json, now, quest_id],
                     )?;
                     true
                 }
@@ -1157,6 +1160,7 @@ impl DigEventRuntimeRepository {
             request.key.discord_id,
             request.event_key,
             "quest_finale_jc",
+            request.quest_id,
         )? {
             transaction.commit()?;
             return Ok(receipt);
@@ -1255,6 +1259,7 @@ impl DigEventRuntimeRepository {
             request.key.discord_id,
             request.event_key,
             "quest_finale_relic",
+            request.quest_id,
         )? {
             transaction.commit()?;
             return Ok(receipt);
@@ -1422,8 +1427,8 @@ impl DigEventRuntimeRepository {
 
         let tunnel_changed = transaction.execute(
             "UPDATE tunnels
-                SET depth = ?1, streak_days = ?2, temp_buffs = ?3,
-                    temp_curses = ?4
+                SET depth = ?1, max_depth = MAX(COALESCE(max_depth, 0), ?1),
+                    streak_days = ?2, temp_buffs = ?3, temp_curses = ?4
               WHERE discord_id = ?5 AND guild_id = ?6",
             params![
                 request.depth_after,
@@ -1625,7 +1630,7 @@ impl DigEventRuntimeRepository {
         )?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(action_id) = find_splash_action(
+        if let Some((action_id, stored_jc_delta)) = find_splash_action_with_delta(
             &transaction,
             guild_id,
             request.victim_id,
@@ -1645,7 +1650,7 @@ impl DigEventRuntimeRepository {
             };
             transaction.commit()?;
             return Ok(DigSplashVictimReceipt {
-                amount: request.amount,
+                amount: (-stored_jc_delta).max(0),
                 victim_balance_after: None,
                 victim_action_id: action_id,
                 digger_action_id,
@@ -1962,6 +1967,7 @@ fn duplicate_finale_receipt(
     actor_id: i64,
     event_key: &str,
     action_type: &str,
+    quest_id: &str,
 ) -> Result<Option<DigEventFinaleReceipt>, DigEventRuntimeRepositoryError> {
     let row = transaction
         .query_row(
@@ -1978,6 +1984,9 @@ fn duplicate_finale_receipt(
         return Ok(None);
     };
     let detail = serde_json::from_str::<JsonValue>(&detail_json)?;
+    if detail.get("quest_id").and_then(JsonValue::as_str) != Some(quest_id) {
+        return Err(DigEventRuntimeRepositoryError::IdempotencyConflict);
+    }
     let balance_after = detail.get("balance_after").and_then(JsonValue::as_i64);
     Ok(Some(DigEventFinaleReceipt {
         balance_after,
@@ -2017,15 +2026,28 @@ fn find_splash_action(
     action_type: &str,
     event_key: &str,
 ) -> Result<Option<i64>, rusqlite::Error> {
+    Ok(
+        find_splash_action_with_delta(connection, guild_id, actor_id, action_type, event_key)?
+            .map(|(id, _)| id),
+    )
+}
+
+fn find_splash_action_with_delta(
+    connection: &Connection,
+    guild_id: i64,
+    actor_id: i64,
+    action_type: &str,
+    event_key: &str,
+) -> Result<Option<(i64, i64)>, rusqlite::Error> {
     connection
         .query_row(
-            "SELECT id FROM dig_actions
+            "SELECT id, jc_delta FROM dig_actions
               WHERE guild_id = ?1 AND actor_id = ?2 AND action_type = ?3
                 AND json_valid(detail)
                 AND json_extract(detail, '$.event_key') = ?4
               ORDER BY id LIMIT 1",
             params![guild_id, actor_id, action_type, event_key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
 }
@@ -2243,7 +2265,11 @@ fn duplicate_receipt(
     };
     let detail = serde_json::from_str::<JsonValue>(&detail_raw)?;
     if detail.get("event_id").and_then(JsonValue::as_str) != Some(event_id)
-        || detail.get("choice").and_then(JsonValue::as_str) != Some(choice)
+        || detail
+            .get("choice")
+            .or_else(|| detail.get("requested_choice"))
+            .and_then(JsonValue::as_str)
+            != Some(choice)
     {
         return Err(DigEventRuntimeRepositoryError::IdempotencyConflict);
     }
@@ -2595,16 +2621,22 @@ fn query_quest_snapshot(
             },
         )
         .optional()?;
-    let (active_quest_id, active_quest_step, completed_quest_ids) = state.map_or_else(
-        || (None, None, BTreeSet::new()),
-        |(active, step, completed_json)| {
+    let (active_quest_id, active_quest_step, completed_quest_ids) = match state {
+        None => (None, None, BTreeSet::new()),
+        Some((active, step, completed_json)) => {
             let completed = serde_json::from_str::<Vec<String>>(&completed_json)
-                .unwrap_or_default()
+                .map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })?
                 .into_iter()
                 .collect();
             (active, step, completed)
-        },
-    );
+        }
+    };
     let recent_since = now.saturating_sub(BET_QUEST_LOOKBACK_SECONDS);
     let recent_bet = connection.query_row(
         "SELECT EXISTS(

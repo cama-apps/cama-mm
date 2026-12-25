@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use thiserror::Error;
 
 use crate::open_runtime_connection;
+use cama_db_core::ledger::LedgerContext;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BettingMode {
@@ -205,14 +206,19 @@ impl DotaBetSeedRepository {
         )?;
         let mut outcome = FundingOutcome::default();
         for date_text in unprocessed_dates(last_processed.as_deref(), game_date)? {
-            let funded = transaction.execute(
-                "UPDATE nonprofit_fund
-                    SET total_collected = total_collected - ?1,
-                        first_game_open_pool = first_game_open_pool + ?2,
-                        first_game_lowskill_pool = first_game_lowskill_pool + ?2,
-                        updated_at = CURRENT_TIMESTAMP
-                  WHERE guild_id = ?3 AND total_collected >= ?1",
-                params![pair_cost, daily_amount, guild_id],
+            let funded = LedgerContext::new("nonprofit_fund", "fund first-game pools").during(
+                &transaction,
+                || {
+                    transaction.execute(
+                        "UPDATE nonprofit_fund
+                            SET total_collected = total_collected - ?1,
+                                first_game_open_pool = first_game_open_pool + ?2,
+                                first_game_lowskill_pool = first_game_lowskill_pool + ?2,
+                                updated_at = CURRENT_TIMESTAMP
+                          WHERE guild_id = ?3 AND total_collected >= ?1",
+                        params![pair_cost, daily_amount, guild_id],
+                    )
+                },
             )? == 1;
             transaction.execute(
                 "UPDATE nonprofit_fund
@@ -473,13 +479,16 @@ impl DotaBetSeedRepository {
                 .max(0);
             let deduction = max_seed_amount.max(0).min(available);
             if deduction > 0 {
-                let changed = transaction.execute(
-                    "UPDATE nonprofit_fund
-                        SET total_collected = total_collected - ?1,
-                            updated_at = CURRENT_TIMESTAMP
-                      WHERE guild_id = ?2 AND total_collected >= ?1",
-                    params![deduction, guild_id],
-                )?;
+                let changed = LedgerContext::new("nonprofit_fund", "reserve match bet seed")
+                    .during(&transaction, || {
+                        transaction.execute(
+                            "UPDATE nonprofit_fund
+                                SET total_collected = total_collected - ?1,
+                                    updated_at = CURRENT_TIMESTAMP
+                              WHERE guild_id = ?2 AND total_collected >= ?1",
+                            params![deduction, guild_id],
+                        )
+                    })?;
                 if changed != 1 {
                     return Err(rusqlite::Error::ExecuteReturnedResults.into());
                 }
@@ -825,7 +834,7 @@ fn settle_first_game_claim(
     guild_id: i64,
     pending_match_id: i64,
 ) -> Result<i64, rusqlite::Error> {
-    let amount = transaction
+    let Some(raw_amount) = transaction
         .query_row(
             "SELECT amount FROM first_game_pool_claims
               WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
@@ -833,16 +842,15 @@ fn settle_first_game_claim(
             |row| row.get::<_, i64>(0),
         )
         .optional()?
-        .unwrap_or(0)
-        .max(0);
-    if amount > 0 {
-        transaction.execute(
-            "UPDATE first_game_pool_claims SET settled = 1
-              WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
-            params![guild_id, pending_match_id],
-        )?;
-    }
-    Ok(amount)
+    else {
+        return Ok(0);
+    };
+    transaction.execute(
+        "UPDATE first_game_pool_claims SET settled = 1
+          WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
+        params![guild_id, pending_match_id],
+    )?;
+    Ok(raw_amount.max(0))
 }
 
 fn release_first_game_claim(
@@ -888,7 +896,7 @@ fn settle_wednesday_claim(
     guild_id: i64,
     pending_match_id: i64,
 ) -> Result<i64, rusqlite::Error> {
-    let amount = transaction
+    let Some(raw_amount) = transaction
         .query_row(
             "SELECT amount FROM wednesday_pool_claims
               WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
@@ -896,16 +904,15 @@ fn settle_wednesday_claim(
             |row| row.get::<_, i64>(0),
         )
         .optional()?
-        .unwrap_or(0)
-        .max(0);
-    if amount > 0 {
-        transaction.execute(
-            "UPDATE wednesday_pool_claims SET settled = 1
-              WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
-            params![guild_id, pending_match_id],
-        )?;
-    }
-    Ok(amount)
+    else {
+        return Ok(0);
+    };
+    transaction.execute(
+        "UPDATE wednesday_pool_claims SET settled = 1
+          WHERE guild_id = ?1 AND pending_match_id = ?2 AND settled = 0",
+        params![guild_id, pending_match_id],
+    )?;
+    Ok(raw_amount.max(0))
 }
 
 fn release_wednesday_claim(
@@ -941,13 +948,15 @@ fn credit_fund(
         return Ok(());
     }
     ensure_fund_row(transaction, guild_id)?;
-    transaction.execute(
-        "UPDATE nonprofit_fund
-            SET total_collected = total_collected + ?1,
-                updated_at = CURRENT_TIMESTAMP
-          WHERE guild_id = ?2",
-        params![amount, guild_id],
-    )?;
+    LedgerContext::new("nonprofit_fund", "credit nonprofit fund").during(transaction, || {
+        transaction.execute(
+            "UPDATE nonprofit_fund
+                    SET total_collected = total_collected + ?1,
+                        updated_at = CURRENT_TIMESTAMP
+                  WHERE guild_id = ?2",
+            params![amount, guild_id],
+        )
+    })?;
     Ok(())
 }
 

@@ -329,7 +329,8 @@ impl ShopRuntimeRepository {
             return Err(ShopRuntimeRepositoryError::NegativeCost);
         }
         if amount == 0 {
-            return Ok(true);
+            let connection = self.connection()?;
+            return Ok(balances::player_balance(&connection, discord_id, guild_id)?.is_some());
         }
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -470,7 +471,7 @@ impl ShopRuntimeRepository {
         };
         if !request.bypass_cooldown
             && last_spin
-                .is_some_and(|last| last >= request.now.saturating_sub(request.cooldown_seconds))
+                .is_some_and(|last| last > request.now.saturating_sub(request.cooldown_seconds))
         {
             let mut rejected =
                 rejected_double(PurchaseFailureReason::OnCooldown, balance, request.won);
@@ -493,26 +494,32 @@ impl ShopRuntimeRepository {
             return Ok(rejected_double(reason, balance, request.won));
         }
         let at_risk = balance - request.cost;
-        transaction.execute(
-            "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
-             WHERE discord_id=?2 AND guild_id=?3",
-            params![at_risk, request.discord_id, request.guild_id],
-        )?;
-        update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
         let after = if request.won {
-            at_risk.saturating_mul(2)
+            at_risk
+                .checked_mul(2)
+                .ok_or(ShopRuntimeRepositoryError::HostileBalanceOverflow)?
         } else {
             0
         };
-        transaction.execute(
-            "UPDATE players SET jopacoin_balance=?1,last_double_or_nothing=?2,
-                    updated_at=CURRENT_TIMESTAMP
-             WHERE discord_id=?3 AND guild_id=?4",
-            params![after, request.now, request.discord_id, request.guild_id],
-        )?;
-        update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
         let collected = if request.won { request.cost } else { balance };
-        balances::credit_nonprofit(&transaction, request.guild_id, collected)?;
+        LedgerContext::new("double_or_nothing", "double or nothing settlement")
+            .actor(request.discord_id)
+            .during(&transaction, || {
+                transaction.execute(
+                    "UPDATE players SET jopacoin_balance=?1,updated_at=CURRENT_TIMESTAMP
+                     WHERE discord_id=?2 AND guild_id=?3",
+                    params![at_risk, request.discord_id, request.guild_id],
+                )?;
+                update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
+                transaction.execute(
+                    "UPDATE players SET jopacoin_balance=?1,last_double_or_nothing=?2,
+                            updated_at=CURRENT_TIMESTAMP
+                     WHERE discord_id=?3 AND guild_id=?4",
+                    params![after, request.now, request.discord_id, request.guild_id],
+                )?;
+                update_lowest_balance(&transaction, request.discord_id, request.guild_id)?;
+                balances::credit_nonprofit(&transaction, request.guild_id, collected)
+            })?;
         transaction.execute(
             "INSERT INTO double_or_nothing_spins
                  (guild_id,discord_id,cost,balance_before,balance_after,won,spin_time)
@@ -549,9 +556,11 @@ impl ShopRuntimeRepository {
             .query_row(
                 "WITH losses(loss) AS (
                      SELECT b.amount*COALESCE(b.leverage,1)
-                     FROM bets b JOIN matches m ON m.match_id=b.match_id
+                     FROM bets b JOIN matches m
+                       ON m.match_id=b.match_id AND m.guild_id=b.guild_id
                      WHERE b.guild_id=?1 AND b.discord_id=?2
-                       AND b.match_id IS NOT NULL AND b.bet_time>=?3
+                       AND b.match_id IS NOT NULL AND m.winning_team IS NOT NULL
+                       AND b.bet_time>=?3
                        AND CASE
                          WHEN m.winning_team=1 AND b.team_bet_on='radiant' THEN 0
                          WHEN m.winning_team=2 AND b.team_bet_on='dire' THEN 0
@@ -656,6 +665,14 @@ impl ShopRuntimeRepository {
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(existing) = find_hostile_event(&transaction, guild_id, victim_id, event_key)? {
+            let (kind, destination, requested): (String, String, i64) = transaction.query_row(
+                "SELECT kind, destination, requested FROM hostile_loss_events WHERE event_id=?1",
+                [existing.event_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            if kind != "sabotage" || destination != "burn" || requested != 0 {
+                return Err(ShopRuntimeRepositoryError::EventPayloadConflict);
+            }
             let detail = existing.details.first();
             transaction.commit()?;
             return Ok(NonJcProtectionResult {

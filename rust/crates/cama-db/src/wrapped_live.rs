@@ -366,7 +366,7 @@ impl WrappedLiveRepository {
                     first_rating,
                     last_rating,
                     rating_change: last_rating - first_rating,
-                    rating_variance: row.get(4)?,
+                    rating_variance: row.get::<_, Option<f64>>(4)?.map(|value| value.max(0.0)),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()
@@ -421,8 +421,8 @@ impl WrappedLiveRepository {
                JOIN matches AS m ON m.match_id = mp.match_id AND m.guild_id = mp.guild_id
                JOIN bets AS b ON b.match_id = m.match_id AND b.guild_id = m.guild_id
                  AND b.discord_id != mp.discord_id
-                 AND ((mp.side = 'radiant' AND b.team_bet_on = 'dire')
-                   OR (mp.side = 'dire' AND b.team_bet_on = 'radiant'))
+                 AND (((mp.side = 'radiant' OR (mp.side IS NULL AND mp.team_number = 1)) AND b.team_bet_on = 'dire')
+                   OR ((mp.side = 'dire' OR (mp.side IS NULL AND mp.team_number = 2)) AND b.team_bet_on = 'radiant'))
                JOIN players AS p ON p.discord_id = mp.discord_id AND p.guild_id = ?1
               WHERE m.winning_team IS NOT NULL AND b.guild_id = ?1
                 AND b.bet_time >= ?2 AND b.bet_time < ?3

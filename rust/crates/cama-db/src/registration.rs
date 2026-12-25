@@ -352,11 +352,30 @@ impl RegistrationRepository {
         guild_id: i64,
         nonce: u64,
     ) -> Result<bool, RegistrationRepositoryError> {
-        let Some(mut state) = self.mmr_prompt(guild_id, nonce)? else {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(value) = transaction
+            .query_row(
+                "SELECT value FROM app_kv WHERE guild_id=?1 AND key=?2",
+                params![guild_id, mmr_prompt_key(nonce)],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            transaction.commit()?;
             return Ok(false);
         };
+        let mut state = decode_mmr_prompt(nonce, guild_id, &value)?;
+        if state.completed {
+            transaction.commit()?;
+            return Ok(false);
+        }
         state.completed = true;
-        self.save_mmr_prompt(&state)?;
+        transaction.execute(
+            "UPDATE app_kv SET value=?1 WHERE guild_id=?2 AND key=?3",
+            params![encode_mmr_prompt(&state), guild_id, mmr_prompt_key(nonce)],
+        )?;
+        transaction.commit()?;
         Ok(true)
     }
 

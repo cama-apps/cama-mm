@@ -273,7 +273,9 @@ impl RecalibrationRepository {
                     guild_id,
                     discord_id,
                     new_os_sigma,
-                    Utc::now().to_rfc3339(),
+                    chrono::DateTime::from_timestamp(now, 0)
+                        .unwrap_or_else(Utc::now)
+                        .to_rfc3339(),
                     OPENSKILL_ALGORITHM_VERSION,
                     fingerprint,
                 ],

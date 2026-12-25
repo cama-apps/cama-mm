@@ -583,3 +583,45 @@ fn pending_match_exposure_includes_deadlock_until_settlement_or_refund() {
         0
     );
 }
+
+#[test]
+fn test_prediction_exposure_excludes_zero_positions_and_uses_binary_max_payout() {
+    let fixture = Fixture::migrated();
+    fixture.player(1, 10);
+    fixture.player(2, 10);
+    let connection = fixture.connection();
+    connection
+        .execute(
+            "INSERT INTO predictions(
+                 prediction_id,guild_id,creator_id,question,status,created_at,closes_at,
+                 current_price,initial_fair
+             ) VALUES (11,?1,1,'Binary market?','open',?2,?3,55,50)",
+            params![GUILD, NOW - 10, NOW + 10],
+        )
+        .expect("seed market");
+    connection
+        .execute(
+            "INSERT INTO prediction_positions(
+                 prediction_id,discord_id,yes_contracts,yes_cost_basis_total,
+                 no_contracts,no_cost_basis_total
+             ) VALUES (11,1,3,15,2,9),(11,2,0,0,0,0)",
+            [],
+        )
+        .expect("seed positions");
+    let guild = fixture
+        .repository
+        .guild_snapshot(GUILD, NOW)
+        .expect("guild snapshot");
+    assert_eq!(guild.prediction_exposure.summary.holder_count, 1);
+
+    let player = fixture
+        .repository
+        .player_snapshot(1, GUILD, 8, 0, NOW)
+        .expect("player snapshot")
+        .expect("registered player");
+    let position = &player.prediction_exposure.positions[0];
+    assert_eq!(position.yes_max_payout, 30);
+    assert_eq!(position.no_max_payout, 20);
+    assert_eq!(position.max_payout, 30);
+    assert_eq!(player.prediction_exposure.summary.max_payout, 30);
+}

@@ -227,6 +227,15 @@ impl Fixture {
                      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                      PRIMARY KEY (guild_id, lobby_kind, game_date),
                      UNIQUE (guild_id, pending_match_id)
+                 );
+                 CREATE TABLE economy_ledger_context (
+                     id INTEGER PRIMARY KEY CHECK(id = 1),
+                     source TEXT,
+                     actor_id INTEGER,
+                     related_type TEXT,
+                     related_id TEXT,
+                     reason TEXT,
+                     metadata TEXT
                  );",
             )
             .expect("create Python-shaped fixture schema");

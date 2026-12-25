@@ -293,6 +293,7 @@ impl DigFlavorRepository {
         if exclude_id.is_some() {
             sql.push_str(" AND actor_id<>?3");
         }
+        sql.push_str(" ORDER BY actor_id");
         let connection = self.connection()?;
         let mut statement = connection.prepare(&sql)?;
         let rows = if let Some(exclude_id) = exclude_id {
@@ -328,11 +329,6 @@ impl DigFlavorRepository {
     }
 
     /// Render the one-line summary used by the Dig DM context bundle.
-    ///
-    /// The Python `get_player_matches` projection calls this column
-    /// `player_won`, while `_summarize_last_match` currently looks up `won`;
-    /// preserving that existing key mismatch is intentional for cutover
-    /// parity, so the summary is loss-biased and only includes the side.
     pub fn recent_match_summary(
         &self,
         discord_id: i64,
@@ -341,20 +337,27 @@ impl DigFlavorRepository {
         let row = self
             .connection()?
             .query_row(
-                "SELECT mp.side
+                "SELECT mp.won, mp.side
                  FROM matches AS m
                  JOIN match_participants AS mp ON mp.match_id=m.match_id
                  WHERE mp.discord_id=?1 AND mp.guild_id=?2 AND m.guild_id=?2
-                 ORDER BY m.match_date DESC, m.match_id DESC
+                   AND m.winning_team IS NOT NULL
+                 ORDER BY datetime(m.match_date, 'auto') DESC, m.match_id DESC
                  LIMIT 1",
                 params![discord_id, guild_id],
-                |row| row.get::<_, Option<String>>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some(side) = row else {
+        let Some((won, side)) = row else {
             return Ok("No recent inhouse matches.".to_owned());
         };
-        let mut summary = "Most recent inhouse: lost".to_owned();
+        let outcome = if won.unwrap_or(0) != 0 { "won" } else { "lost" };
+        let mut summary = format!("Most recent inhouse: {outcome}");
         if let Some(side) = side.filter(|side| !side.is_empty()) {
             summary.push_str(&format!(", on {side}"));
         }
@@ -737,16 +740,16 @@ fn query_actions(
         "SELECT guild_id,actor_id,target_id,action_type,depth_before,depth_after,
                 COALESCE(jc_delta,0),detail,created_at
          FROM (
-           SELECT guild_id,actor_id,target_id,action_type,depth_before,depth_after,jc_delta,detail,created_at
+           SELECT id,guild_id,actor_id,target_id,action_type,depth_before,depth_after,jc_delta,detail,created_at
            FROM dig_actions
            WHERE guild_id=?1 AND actor_id=?2
              AND action_type <> 'dig_flavor_bonus'{type_filter}{since_filter}
            UNION ALL
-           SELECT guild_id,actor_id,target_id,action_type,depth_before,depth_after,jc_delta,detail,created_at
+           SELECT id,guild_id,actor_id,target_id,action_type,depth_before,depth_after,jc_delta,detail,created_at
            FROM dig_actions
            WHERE guild_id=?1 AND target_id=?2 AND actor_id<>?2
              AND action_type <> 'dig_flavor_bonus'{type_filter}{since_filter}
-         ) AS player_actions ORDER BY created_at DESC LIMIT ?4",
+         ) AS player_actions ORDER BY created_at DESC, id DESC LIMIT ?4",
         type_filter = type_filter.unwrap_or(""),
         since_filter = since_filter,
     );
@@ -1040,22 +1043,23 @@ fn load_flavor_receipt(
     actor_id: i64,
     guild_id: i64,
 ) -> Result<Option<DigFlavorReceipt>, DigFlavorRepositoryError> {
-    let mut statement = connection.prepare(
-        "SELECT detail FROM dig_actions
-         WHERE guild_id=?1 AND actor_id=?2 AND action_type=?3",
-    )?;
-    for row in statement.query_map(
-        params![guild_id, actor_id, FLAVOR_BONUS_ACTION_TYPE],
-        |row| row.get::<_, Option<String>>(0),
-    )? {
-        let Some(detail) = row? else { continue };
-        if let Some(receipt) = parse_flavor_receipt(&detail)
-            && receipt.source_action_id == source_action_id
-        {
-            return Ok(Some(receipt));
-        }
-    }
-    Ok(None)
+    let detail: Option<String> = connection
+        .query_row(
+            "SELECT detail FROM dig_actions
+             WHERE guild_id=?1 AND actor_id=?2 AND action_type=?3
+               AND json_valid(detail)
+               AND json_extract(detail, '$.source_action_id')=?4
+             ORDER BY id ASC LIMIT 1",
+            params![
+                guild_id,
+                actor_id,
+                FLAVOR_BONUS_ACTION_TYPE,
+                source_action_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(detail.and_then(|detail| parse_flavor_receipt(&detail)))
 }
 
 fn flavor_bonus_marker_delta(
@@ -1342,7 +1346,7 @@ mod tests {
                 .repository
                 .recent_diggers(GUILD, NOW - 10, None)
                 .unwrap(),
-            vec![ACTOR, OTHER]
+            vec![OTHER, ACTOR]
         );
         assert_eq!(
             fixture
@@ -1375,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_match_summary_preserves_python_projection_and_side() {
+    fn recent_match_summary_reports_outcome_and_side() {
         let fixture = Fixture::new();
         assert_eq!(
             fixture
@@ -1385,17 +1389,13 @@ mod tests {
             "No recent inhouse matches."
         );
 
-        // Python's MatchRepository calls this field `player_won`, while the
-        // summary currently reads `won`; even a persisted win therefore
-        // intentionally renders as a loss until that upstream projection is
-        // changed in both implementations.
         fixture.seed_match(1, GUILD, ACTOR, 1, Some("radiant"), "2026-01-01 12:00:00");
         assert_eq!(
             fixture
                 .repository
                 .recent_match_summary(ACTOR, GUILD)
                 .unwrap(),
-            "Most recent inhouse: lost, on radiant."
+            "Most recent inhouse: won, on radiant."
         );
 
         fixture.seed_match(2, GUILD, ACTOR, 0, Some("dire"), "2026-01-02 12:00:00");
@@ -1438,14 +1438,14 @@ mod tests {
                 .repository
                 .recent_match_summary(ACTOR, GUILD)
                 .unwrap(),
-            "Most recent inhouse: lost, on same-date-high-id."
+            "Most recent inhouse: won, on same-date-high-id."
         );
         assert_eq!(
             fixture
                 .repository
                 .recent_match_summary(ACTOR, other_guild)
                 .unwrap(),
-            "Most recent inhouse: lost, on foreign-guild."
+            "Most recent inhouse: won, on foreign-guild."
         );
     }
 

@@ -249,12 +249,14 @@ impl CurfewRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let due = {
             let mut statement = transaction.prepare(&format!(
-                "SELECT {PENDING_CHANGE_COLUMNS} FROM player_curfew_pending_changes
-                 WHERE effective_at <= ?1"
+                "SELECT {PENDING_CHANGE_COLUMNS} FROM player_curfew_pending_changes"
             ))?;
             statement
-                .query_map(params![now.to_rfc3339()], row_to_pending_row)?
+                .query_map([], row_to_pending_row)?
                 .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|row| row.change.effective_at <= now)
+                .collect::<Vec<_>>()
         };
         let mut applied = Vec::with_capacity(due.len());
         for row in due {
@@ -420,6 +422,14 @@ fn upsert_window(connection: &Connection, window: &CurfewWindow) -> Result<(), r
 }
 
 fn row_to_window(row: &rusqlite::Row<'_>) -> Result<CurfewWindow, rusqlite::Error> {
+    let raw_mode: String = row.get(9)?;
+    let mode = parse_mode(&raw_mode).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            9,
+            rusqlite::types::Type::Text,
+            format!("invalid curfew mode: {raw_mode}").into(),
+        )
+    })?;
     Ok(CurfewWindow {
         discord_id: row.get(0)?,
         guild_id: row.get(1)?,
@@ -430,11 +440,7 @@ fn row_to_window(row: &rusqlite::Row<'_>) -> Result<CurfewWindow, rusqlite::Erro
         end_minute: row.get(6)?,
         timezone: row.get(7)?,
         days: row.get::<_, Option<i64>>(8)?.and_then(valid_day_mask),
-        mode: row
-            .get::<_, String>(9)
-            .ok()
-            .and_then(|value| parse_mode(&value).ok())
-            .unwrap_or_default(),
+        mode,
     })
 }
 
@@ -457,28 +463,56 @@ fn row_to_pending_row(row: &rusqlite::Row<'_>) -> Result<PendingRow, rusqlite::E
     let guild_id: i64 = row.get("guild_id")?;
     let name: String = row.get("name")?;
     let action: String = row.get("action")?;
-    let effective_at: String = row.get("effective_at")?;
-    let effective_at = DateTime::parse_from_rfc3339(&effective_at)
+    let raw_effective_at: String = row.get("effective_at")?;
+    let effective_at = DateTime::parse_from_rfc3339(&raw_effective_at)
         .map(|parsed| parsed.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    let window = if action == "delete" {
-        None
-    } else {
-        Some(CurfewWindow {
-            discord_id,
-            guild_id,
-            name: name.clone(),
-            start_hour: row.get::<_, Option<u32>>("start_hour")?.unwrap_or(0),
-            start_minute: row.get::<_, Option<u32>>("start_minute")?.unwrap_or(0),
-            end_hour: row.get::<_, Option<u32>>("end_hour")?.unwrap_or(0),
-            end_minute: row.get::<_, Option<u32>>("end_minute")?.unwrap_or(0),
-            timezone: row.get("timezone")?,
-            days: row.get::<_, Option<i64>>("days")?.and_then(valid_day_mask),
-            mode: row
-                .get::<_, Option<String>>("mode")?
-                .and_then(|value| parse_mode(&value).ok())
-                .unwrap_or_default(),
-        })
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                11,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let window = match action.as_str() {
+        "delete" => None,
+        "upsert" => {
+            let raw_mode: Option<String> = row.get("mode")?;
+            let mode = match raw_mode {
+                Some(value) => parse_mode(&value).map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        10,
+                        rusqlite::types::Type::Text,
+                        format!("invalid pending curfew mode: {value}").into(),
+                    )
+                })?,
+                None => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        10,
+                        rusqlite::types::Type::Null,
+                        "missing pending curfew mode".into(),
+                    ));
+                }
+            };
+            Some(CurfewWindow {
+                discord_id,
+                guild_id,
+                name: name.clone(),
+                start_hour: row.get::<_, u32>("start_hour")?,
+                start_minute: row.get::<_, u32>("start_minute")?,
+                end_hour: row.get::<_, u32>("end_hour")?,
+                end_minute: row.get::<_, u32>("end_minute")?,
+                timezone: row.get("timezone")?,
+                days: row.get::<_, Option<i64>>("days")?.and_then(valid_day_mask),
+                mode,
+            })
+        }
+        other => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                format!("invalid pending curfew action: {other}").into(),
+            ));
+        }
     };
     Ok(PendingRow {
         discord_id,

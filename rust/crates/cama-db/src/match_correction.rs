@@ -278,7 +278,7 @@ impl MatchCorrectionRepository {
                 params![match_id, guild_id],
                 |row| {
                     Ok((
-                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(0)?,
                         row.get::<_, Option<i64>>(1)?,
                         row.get::<_, Option<String>>(2)?,
                     ))
@@ -286,6 +286,9 @@ impl MatchCorrectionRepository {
             )
             .optional()?
             .ok_or(MatchCorrectionError::MatchNotFound(match_id))?;
+        let winning_team = match_row
+            .0
+            .ok_or(MatchCorrectionError::InvalidWinningTeam(0))?;
         let mut statement = connection.prepare(
             "SELECT discord_id,team_number,win_bonus_jc
              FROM match_participants
@@ -312,7 +315,7 @@ impl MatchCorrectionRepository {
         Ok(CorrectionMatchContext {
             match_id,
             guild_id,
-            winning_team: MatchSide::try_from(match_row.0)?,
+            winning_team: MatchSide::try_from(winning_team)?,
             recorded_win_reward_jc: recorded_win_reward_jc(match_row.1),
             pool_betting_mode: matches!(match_row.2.as_deref(), None | Some("") | Some("pool")),
             participants,
@@ -529,10 +532,11 @@ impl MatchCorrectionRepository {
             .query_row(
                 "SELECT winning_team FROM matches WHERE match_id=?1 AND guild_id=?2",
                 params![match_id, guild_id],
-                |row| row.get::<_, i64>(0),
+                |row| row.get::<_, Option<i64>>(0),
             )
             .optional()?
-            .ok_or(MatchCorrectionError::MatchNotFound(match_id))?;
+            .ok_or(MatchCorrectionError::MatchNotFound(match_id))?
+            .unwrap_or(0);
         let current_winner = MatchSide::try_from(current_winner)?;
         let existing = transaction
             .query_row(
@@ -907,7 +911,7 @@ impl MatchCorrectionRepository {
         };
         for &discord_id in old_winners {
             transaction.execute(
-                "UPDATE players SET wins=wins-1,losses=losses+1,
+                "UPDATE players SET wins=MAX(0,COALESCE(wins,0)-1),losses=COALESCE(losses,0)+1,
                                     updated_at=CURRENT_TIMESTAMP
                  WHERE discord_id=?1 AND guild_id=?2",
                 params![discord_id, guild_id],
@@ -915,7 +919,7 @@ impl MatchCorrectionRepository {
         }
         for &discord_id in old_losers {
             transaction.execute(
-                "UPDATE players SET losses=losses-1,wins=wins+1,
+                "UPDATE players SET losses=MAX(0,COALESCE(losses,0)-1),wins=COALESCE(wins,0)+1,
                                     updated_at=CURRENT_TIMESTAMP
                  WHERE discord_id=?1 AND guild_id=?2",
                 params![discord_id, guild_id],
@@ -1410,10 +1414,11 @@ impl MatchCorrectionRepository {
             .query_row(
                 "SELECT winning_team FROM matches WHERE match_id=?1 AND guild_id=?2",
                 params![match_id, guild_id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<i64>>(0),
             )
             .optional()?
-            .ok_or(MatchCorrectionError::MatchNotFound(match_id))?;
+            .ok_or(MatchCorrectionError::MatchNotFound(match_id))?
+            .unwrap_or(0);
         MatchSide::try_from(value)
     }
 
@@ -2890,7 +2895,8 @@ fn apply_pairing_win_deltas(
                 let (player1, player2) = canonical_pair(first, second);
                 transaction.execute(
                     "UPDATE player_pairings
-                     SET wins_together=wins_together+?1,updated_at=CURRENT_TIMESTAMP
+                     SET wins_together=MAX(0,COALESCE(wins_together,0)+?1),
+                         updated_at=CURRENT_TIMESTAMP
                      WHERE guild_id=?2 AND player1_id=?3 AND player2_id=?4",
                     params![delta, guild_id, player1, player2],
                 )?;
@@ -2914,7 +2920,7 @@ fn apply_pairing_win_deltas(
             let delta = i64::from(player1_new_won) - i64::from(player1_old_won);
             transaction.execute(
                 "UPDATE player_pairings
-                 SET player1_wins_against=player1_wins_against+?1,
+                 SET player1_wins_against=MAX(0,COALESCE(player1_wins_against,0)+?1),
                      updated_at=CURRENT_TIMESTAMP
                  WHERE guild_id=?2 AND player1_id=?3 AND player2_id=?4",
                 params![delta, guild_id, player1, player2],

@@ -133,6 +133,7 @@ pub struct DigSabotageSnapshot {
     pub target_tunnel: Option<DigSabotageTunnelSnapshot>,
     pub target_equipped_relic_ids: Vec<String>,
     pub recent_sabotages: Vec<DigRecentSabotage>,
+    pub recent_sabotages_since: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -312,13 +313,16 @@ impl DigSocialRuntimeRepository {
             return Ok(DigHelpSettlementOutcome::Conflict);
         }
         let current_helper = help_tunnel(&transaction, expected.helper_key)?;
-        if !same_helper_revision(current_helper.as_ref(), expected.helper_tunnel.as_ref()) {
+        let current_helper_relics = equipped_relic_ids(&transaction, expected.helper_key)?;
+        if !same_helper_revision(current_helper.as_ref(), expected.helper_tunnel.as_ref())
+            || current_helper_relics != expected.helper_equipped_relic_ids
+        {
             transaction.commit()?;
             return Ok(DigHelpSettlementOutcome::Conflict);
         }
 
         let target_changed = transaction.execute(
-            "UPDATE tunnels SET depth=?1
+            "UPDATE tunnels SET depth=?1, max_depth=MAX(COALESCE(max_depth,0),?1)
              WHERE discord_id=?2 AND guild_id=?3 AND depth=?4
                AND COALESCE(boss_progress,'')=COALESCE(?5,'')",
             params![
@@ -544,6 +548,7 @@ impl DigSocialRuntimeRepository {
             target_tunnel: sabotage_tunnel(&transaction, target_key)?,
             target_equipped_relic_ids: equipped_relic_ids(&transaction, target_key)?,
             recent_sabotages: recent_sabotages(&transaction, actor_key, since)?,
+            recent_sabotages_since: since,
         };
         transaction.commit()?;
         Ok(snapshot)
@@ -596,6 +601,13 @@ impl DigSocialRuntimeRepository {
                 current_actor.as_ref(),
                 expected.actor_tunnel.as_ref(),
             )
+            || equipped_relic_ids(&transaction, expected.target_key)?
+                != expected.target_equipped_relic_ids
+            || recent_sabotages(
+                &transaction,
+                expected.actor_key,
+                expected.recent_sabotages_since,
+            )? != expected.recent_sabotages
         {
             transaction.commit()?;
             return Ok(DigSabotageSettlementOutcome::Conflict);

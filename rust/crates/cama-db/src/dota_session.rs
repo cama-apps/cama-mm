@@ -451,6 +451,7 @@ impl DotaSessionRepository {
                 "guild, pending match, and actor IDs must be positive",
             ));
         }
+        i64::try_from(actor_id).map_err(|_| invalid("actor ID exceeds SQLite INTEGER range"))?;
         if replacement_match_id <= 0 {
             return Err(invalid("replacement Valve match ID must be positive"));
         }

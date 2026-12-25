@@ -29,12 +29,26 @@ pub struct TipVolume {
 /// at least one coin.
 #[must_use]
 pub fn tip_fee_and_tithe(amount: i64, fee_rate: f64, effects: &ManaEffects) -> (i64, i64) {
-    let fee = if effects.land == Some(Land::Plains) && effects.plains_tip_fee_rate.is_some() {
-        0
+    if amount <= 0 {
+        return (0, 0);
+    }
+    let fee = if effects.land == Some(Land::Plains)
+        && let Some(plains_rate) = effects.plains_tip_fee_rate
+    {
+        if plains_rate.is_finite() && plains_rate > 0.0 {
+            ((amount as f64 * plains_rate).ceil() as i64).max(1)
+        } else {
+            0
+        }
     } else {
-        ((amount as f64 * fee_rate).ceil() as i64).max(1)
+        let rate = if fee_rate.is_finite() && fee_rate > 0.0 {
+            fee_rate
+        } else {
+            0.0
+        };
+        ((amount as f64 * rate).ceil() as i64).max(1)
     };
-    let tithe = if effects.plains_tithe_rate > 0.0 {
+    let tithe = if effects.plains_tithe_rate.is_finite() && effects.plains_tithe_rate > 0.0 {
         ((amount as f64 * effects.plains_tithe_rate) as i64).max(1)
     } else {
         0

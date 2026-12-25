@@ -137,8 +137,8 @@ impl PetEvolutionRepository {
             transaction.execute(
                 "UPDATE pet_evolution_daily
                  SET score = score + ?1,
-                     second_activity = ?2,
-                     second_source_key = ?3
+                     second_activity = COALESCE(second_activity, ?2),
+                     second_source_key = COALESCE(second_source_key, ?3)
                  WHERE pet_id = ?4 AND upbringing_day = ?5 AND instinct = ?6",
                 params![
                     awarded,
@@ -206,9 +206,9 @@ impl PetEvolutionRepository {
                 "SELECT pet_id
                  FROM pets
                  WHERE pet_id = ?1 AND guild_id = ?2
-                   AND is_active=1 AND evolved_at IS NULL
+                   AND stabled_at IS NULL AND evolved_at IS NULL
                    AND evolution_due_at = ?3
-                   AND (died_at IS NULL OR died_at > evolution_due_at)",
+                   AND ((died_at IS NULL AND is_active=1) OR died_at > evolution_due_at)",
                 params![pet_id, guild_id, expected_due_at],
                 |row| row.get::<_, i64>(0),
             )
@@ -226,9 +226,9 @@ impl PetEvolutionRepository {
                  evolution_primary = ?2,
                  evolution_secondary = ?3
              WHERE pet_id = ?4 AND guild_id = ?5
-               AND is_active=1 AND evolved_at IS NULL
+               AND stabled_at IS NULL AND evolved_at IS NULL
                AND evolution_due_at = ?6
-               AND (died_at IS NULL OR died_at > evolution_due_at)",
+               AND ((died_at IS NULL AND is_active=1) OR died_at > evolution_due_at)",
             params![
                 decision.calling.as_str(),
                 decision.primary.map(PetInstinct::as_str),

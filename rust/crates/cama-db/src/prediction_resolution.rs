@@ -734,6 +734,7 @@ pub(crate) const PNL_HISTORY_SQL: &str = "
            pp.yes_contracts,pp.no_contracts,
            pp.yes_cost_basis_total+pp.no_cost_basis_total,
            COALESCE(pp.bankruptcy_penalty,0),COALESCE(pp.vanity_tax,0),
+           COALESCE(pp.low_priority_tax,0),
            (SELECT COUNT(*) FROM economy_ledger_entries e
             WHERE e.guild_id=p.guild_id AND e.source='prediction_resolution'
               AND e.related_type='prediction'
@@ -1044,7 +1045,7 @@ fn settlement_metadata(
 fn validate_adjustments(
     adjustments: &SettlementAdjustments,
 ) -> Result<(), PredictionResolutionError> {
-    if adjustments.contract_value < 0
+    if adjustments.contract_value <= 0
         || adjustments.payout_multiplier_bps < 0
         || adjustments.vanity_tax_bps < 0
         || adjustments.low_priority_tax_bps < 0
@@ -1058,7 +1059,10 @@ fn validate_adjustments(
 }
 
 fn validate_levels(levels: &[NewLevel]) -> Result<(), PredictionResolutionError> {
-    if levels.iter().any(|level| level.price < 0 || level.size < 0) {
+    if levels
+        .iter()
+        .any(|level| !(1..=99).contains(&level.price) || level.size < 0)
+    {
         return Err(PredictionResolutionError::InvalidLevel);
     }
     Ok(())

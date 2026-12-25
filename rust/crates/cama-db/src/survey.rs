@@ -1081,9 +1081,9 @@ impl SurveyRepository {
         survey_id: i64,
         discord_id: i64,
     ) -> Result<Option<SurveySession>, SurveyRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute_batch("BEGIN")?;
-        query_session(&connection, survey_id, discord_id)
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        query_session(&transaction, survey_id, discord_id)
     }
 
     /// Delivered sessions whose DM controls still need a final edit, for one survey or the
@@ -1093,9 +1093,9 @@ impl SurveyRepository {
         guild_id: i64,
         survey_id: Option<i64>,
     ) -> Result<Vec<SurveySession>, SurveyRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute_batch("BEGIN")?;
-        let mut statement = connection.prepare(
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let mut statement = transaction.prepare(
             "SELECT recipients.survey_id,recipients.discord_id
              FROM survey_recipients recipients
              JOIN surveys ON surveys.survey_id=recipients.survey_id
@@ -1115,7 +1115,7 @@ impl SurveyRepository {
         drop(statement);
         let mut sessions = Vec::new();
         for (survey_id, discord_id) in keys {
-            if let Some(session) = query_session(&connection, survey_id, discord_id)? {
+            if let Some(session) = query_session(&transaction, survey_id, discord_id)? {
                 sessions.push(session);
             }
         }
@@ -1417,10 +1417,10 @@ impl SurveyRepository {
         survey_id: i64,
         after_question_snapshot: impl FnOnce(),
     ) -> Result<SurveyResults, SurveyRepositoryError> {
-        let connection = self.connection()?;
-        connection.execute_batch("BEGIN")?;
-        let survey = require_survey(&connection, guild_id, survey_id)?;
-        let metrics = connection.query_row(
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let survey = require_survey(&transaction, guild_id, survey_id)?;
+        let metrics = transaction.query_row(
             "SELECT COUNT(*),
              SUM(CASE WHEN delivery_status='sent' THEN 1 ELSE 0 END),
              SUM(CASE WHEN started_at IS NOT NULL THEN 1 ELSE 0 END),
@@ -1436,11 +1436,11 @@ impl SurveyRepository {
                 ))
             },
         )?;
-        let questions = query_questions(&connection, guild_id, survey_id)?;
+        let questions = query_questions(&transaction, guild_id, survey_id)?;
         after_question_snapshot();
         let mut results = Vec::new();
         for question in questions {
-            let mut statement = connection.prepare(
+            let mut statement = transaction.prepare(
                 "SELECT answers.numeric_value,answers.text_value,answers.skipped
                  FROM survey_answers answers JOIN survey_recipients recipients
                    ON recipients.recipient_id=answers.recipient_id

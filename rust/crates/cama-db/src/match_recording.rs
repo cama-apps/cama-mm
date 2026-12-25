@@ -474,6 +474,15 @@ impl MatchRecordingRepository {
             if compensation.amount <= 0 {
                 continue;
             }
+            if !standing_award_exists(
+                &transaction,
+                guild_id,
+                compensation.discord_id,
+                compensation.source,
+                compensation.related_id,
+            )? {
+                continue;
+            }
             let penalty_game_consumed = standing_award_consumed_penalty_game(
                 &transaction,
                 guild_id,
@@ -827,15 +836,46 @@ fn replace_match_bans(
 }
 
 fn normalized_rate(rate: f64, maximum: f64) -> f64 {
-    if rate.is_nan() {
-        maximum
-    } else {
+    if rate.is_finite() {
         rate.clamp(0.0, maximum)
+    } else {
+        0.0
     }
 }
 
 fn truncated_rate(amount: i64, rate: f64) -> i64 {
     (amount as f64 * rate) as i64
+}
+
+fn standing_award_exists(
+    transaction: &rusqlite::Transaction<'_>,
+    guild_id: i64,
+    discord_id: i64,
+    source: &str,
+    related_id: i64,
+) -> Result<bool, rusqlite::Error> {
+    let related_id = related_id.to_string();
+    transaction
+        .query_row(
+            "SELECT 1 FROM economy_ledger_entries
+             WHERE guild_id=?1 AND account_type='player' AND account_id=?2
+               AND source=?3 AND related_id=?4
+               AND ledger_id > COALESCE((
+                   SELECT MAX(compensation.ledger_id)
+                   FROM economy_ledger_entries compensation
+                   WHERE compensation.guild_id=?1
+                     AND compensation.account_type='player'
+                     AND compensation.account_id=?2
+                     AND compensation.source='match_bonus_rollback'
+                     AND compensation.related_type=?3
+                     AND compensation.related_id=?4
+               ), 0)
+             LIMIT 1",
+            params![guild_id, discord_id, source, related_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|row| row.is_some())
 }
 
 /// Whether the standing (not yet rolled back) award for one source consumed a
@@ -1020,7 +1060,14 @@ fn store_derived_roles(
     guild_id: i64,
 ) -> Result<(), rusqlite::Error> {
     // (discord_id, team_number, lane_role, last_hits_at_10, obs_placed, sen_placed)
-    type DerivedRoleParticipantRow = (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+    type DerivedRoleParticipantRow = (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
     let participants: Vec<DerivedRoleParticipantRow> = transaction
         .prepare(
             "SELECT discord_id, team_number, lane_role, last_hits_at_10,
@@ -1043,7 +1090,7 @@ fn store_derived_roles(
     for team_number in [1_i64, 2] {
         let team: Vec<&DerivedRoleParticipantRow> = participants
             .iter()
-            .filter(|(_, number, ..)| *number == team_number)
+            .filter(|(_, number, ..)| *number == Some(team_number))
             .collect();
         if team.len() != 5 {
             continue;

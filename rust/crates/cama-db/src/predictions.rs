@@ -283,11 +283,15 @@ pub enum PredictionRepositoryError {
 }
 
 /// Python's 10:1-split quote rounding. Ties favor the house.
-fn quote_total(raw_jopa_x10: i64) -> i64 {
+fn quote_total(raw_jopa_x10: i64) -> Result<i64, PredictionRepositoryError> {
     if raw_jopa_x10 <= 0 {
-        return 0;
+        return Ok(0);
     }
-    ((raw_jopa_x10 + 5) / 10).max(1)
+    Ok((raw_jopa_x10
+        .checked_add(5)
+        .ok_or(PredictionRepositoryError::ArithmeticOverflow)?
+        / 10)
+        .max(1))
 }
 
 #[derive(Clone, Debug)]
@@ -359,25 +363,23 @@ impl PredictionRepository {
         embed_message_id: Option<i64>,
         channel_message_id: Option<i64>,
     ) -> Result<(), PredictionRepositoryError> {
+        if thread_id.is_none() && embed_message_id.is_none() && channel_message_id.is_none() {
+            return Ok(());
+        }
         let connection = self.connection()?;
-        if let Some(value) = thread_id {
-            connection.execute(
-                "UPDATE predictions SET thread_id=?1 WHERE prediction_id=?2",
-                params![value, prediction_id],
-            )?;
-        }
-        if let Some(value) = embed_message_id {
-            connection.execute(
-                "UPDATE predictions SET embed_message_id=?1 WHERE prediction_id=?2",
-                params![value, prediction_id],
-            )?;
-        }
-        if let Some(value) = channel_message_id {
-            connection.execute(
-                "UPDATE predictions SET channel_message_id=?1 WHERE prediction_id=?2",
-                params![value, prediction_id],
-            )?;
-        }
+        connection.execute(
+            "UPDATE predictions
+             SET thread_id=COALESCE(?1,thread_id),
+                 embed_message_id=COALESCE(?2,embed_message_id),
+                 channel_message_id=COALESCE(?3,channel_message_id)
+             WHERE prediction_id=?4",
+            params![
+                thread_id,
+                embed_message_id,
+                channel_message_id,
+                prediction_id
+            ],
+        )?;
         Ok(())
     }
 
@@ -464,7 +466,7 @@ impl PredictionRepository {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let guild_id = open_market_guild(&transaction, prediction_id)?;
         let fills = plan_fills(&transaction, prediction_id, side.buy_book(), contracts)?;
-        let quote = quote_from_fills(side, contracts, &fills);
+        let (quote, weighted) = quote_from_fills(side, contracts, &fills)?;
         let balance = player_balance(&transaction, discord_id, guild_id)?;
         if balance < 0 {
             return Err(PredictionRepositoryError::InDebt);
@@ -497,17 +499,32 @@ impl PredictionRepository {
             });
         match side {
             ContractSide::Yes => {
-                position.yes_contracts += contracts;
-                position.yes_cost_basis_total += quote.total;
+                position.yes_contracts = position
+                    .yes_contracts
+                    .checked_add(contracts)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                position.yes_cost_basis_total = position
+                    .yes_cost_basis_total
+                    .checked_add(quote.total)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
             }
             ContractSide::No => {
-                position.no_contracts += contracts;
-                position.no_cost_basis_total += quote.total;
+                position.no_contracts = position
+                    .no_contracts
+                    .checked_add(contracts)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                position.no_cost_basis_total = position
+                    .no_cost_basis_total
+                    .checked_add(quote.total)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
             }
         }
         write_position(&transaction, position)?;
-        let weighted = weighted_pct(side, &fills)?;
-        let vwap_x100 = (weighted * 100 + contracts / 2) / contracts;
+        let vwap_x100 = weighted
+            .checked_mul(100)
+            .and_then(|value| value.checked_add(contracts / 2))
+            .ok_or(PredictionRepositoryError::ArithmeticOverflow)?
+            / contracts;
         let last_fill_price = fills.last().map_or(0, |fill| fill.price);
         transaction.execute(
             "INSERT INTO prediction_trades (
@@ -531,6 +548,9 @@ impl PredictionRepository {
             params![quote.total, prediction_id],
         )?;
         transaction.commit()?;
+        let new_balance = balance
+            .checked_sub(quote.total)
+            .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
         Ok(TradeReceipt {
             guild_id,
             trade_id,
@@ -540,7 +560,7 @@ impl PredictionRepository {
             total: quote.total,
             vwap_x100,
             fills: quote.fills,
-            new_balance: balance - quote.total,
+            new_balance,
             yes_contracts: position.yes_contracts,
             no_contracts: position.no_contracts,
         })
@@ -599,7 +619,8 @@ impl PredictionRepository {
         let moved_basis = if moved == held {
             basis
         } else {
-            basis * moved / held
+            i64::try_from(i128::from(basis) * i128::from(moved) / i128::from(held))
+                .map_err(|_| PredictionRepositoryError::ArithmeticOverflow)?
         };
         let mut target =
             read_position(&transaction, prediction_id, to_discord_id)?.unwrap_or(Position {
@@ -609,16 +630,40 @@ impl PredictionRepository {
             });
         match side {
             ContractSide::Yes => {
-                source.yes_contracts -= moved;
-                source.yes_cost_basis_total -= moved_basis;
-                target.yes_contracts += moved;
-                target.yes_cost_basis_total += moved_basis;
+                source.yes_contracts = source
+                    .yes_contracts
+                    .checked_sub(moved)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                source.yes_cost_basis_total = source
+                    .yes_cost_basis_total
+                    .checked_sub(moved_basis)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                target.yes_contracts = target
+                    .yes_contracts
+                    .checked_add(moved)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                target.yes_cost_basis_total = target
+                    .yes_cost_basis_total
+                    .checked_add(moved_basis)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
             }
             ContractSide::No => {
-                source.no_contracts -= moved;
-                source.no_cost_basis_total -= moved_basis;
-                target.no_contracts += moved;
-                target.no_cost_basis_total += moved_basis;
+                source.no_contracts = source
+                    .no_contracts
+                    .checked_sub(moved)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                source.no_cost_basis_total = source
+                    .no_cost_basis_total
+                    .checked_sub(moved_basis)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                target.no_contracts = target
+                    .no_contracts
+                    .checked_add(moved)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+                target.no_cost_basis_total = target
+                    .no_cost_basis_total
+                    .checked_add(moved_basis)
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
             }
         }
         write_position(&transaction, source)?;
@@ -644,9 +689,15 @@ impl PredictionRepository {
             Some(discord_id) => read_position(&transaction, prediction_id, discord_id)?,
             None => None,
         };
-        let volume_since_refresh = transaction.query_row(
+        let volume_sql = if market.last_refresh_at.is_some() {
             "SELECT COALESCE(SUM(contracts),0) FROM prediction_trades
-             WHERE prediction_id=?1 AND trade_time>=?2",
+             WHERE prediction_id=?1 AND trade_time>?2"
+        } else {
+            "SELECT COALESCE(SUM(contracts),0) FROM prediction_trades
+             WHERE prediction_id=?1 AND trade_time>=?2"
+        };
+        let volume_since_refresh = transaction.query_row(
+            volume_sql,
             params![prediction_id, market.last_refresh_at.unwrap_or(0)],
             |row| row.get(0),
         )?;
@@ -922,7 +973,10 @@ impl PredictionRepository {
             ..UserOrderbookStats::default()
         };
         for point in history {
-            result.realized_pnl += point.delta;
+            result.realized_pnl = result
+                .realized_pnl
+                .checked_add(point.delta)
+                .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
             if point.delta > 0 {
                 result.wins += 1;
             } else if point.delta < 0 {
@@ -934,9 +988,9 @@ impl PredictionRepository {
 
     /// Python parity (`prediction_repository.py::get_player_pnl_history`):
     /// realized P&L is the settlement ledger's actual net credit (after
-    /// bankruptcy penalty and vanity tax) whenever ledger rows exist; the
-    /// face-value calculation is only the legacy fallback for settlements
-    /// predating the central ledger.
+    /// bankruptcy penalty, vanity tax, and low-priority tax) whenever ledger
+    /// rows exist; the face-value calculation is only the legacy fallback for
+    /// settlements predating the central ledger.
     pub fn player_pnl_history(
         &self,
         discord_id: i64,
@@ -947,31 +1001,59 @@ impl PredictionRepository {
             connection.prepare(crate::prediction_resolution_repository::PNL_HISTORY_SQL)?;
         let rows =
             statement.query_map(params![discord_id, normalize_guild_id(guild_id)], |row| {
-                let outcome: String = row.get(2)?;
-                let yes_contracts: i64 = row.get(3)?;
-                let no_contracts: i64 = row.get(4)?;
-                let cost: i64 = row.get(5)?;
-                let penalty: i64 = row.get(6)?;
-                let vanity_tax: i64 = row.get(7)?;
-                let settlement_count: i64 = row.get(8)?;
-                let credited: i64 = row.get(9)?;
-                let won = if outcome == "yes" {
-                    yes_contracts
-                } else {
-                    no_contracts
-                };
-                let payout = if settlement_count > 0 {
-                    credited
-                } else {
-                    won * CONTRACT_VALUE - penalty - vanity_tax
-                };
-                Ok(PnlHistoryPoint {
-                    prediction_id: row.get(0)?,
-                    settle_time: row.get(1)?,
-                    delta: payout - cost,
-                })
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                ))
             })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut history = Vec::new();
+        for row in rows {
+            let (
+                prediction_id,
+                settle_time,
+                outcome,
+                yes_contracts,
+                no_contracts,
+                cost,
+                penalty,
+                vanity_tax,
+                low_priority_tax,
+                settlement_count,
+                credited,
+            ) = row?;
+            let won = if outcome == "yes" {
+                yes_contracts
+            } else {
+                no_contracts
+            };
+            let payout = if settlement_count > 0 {
+                credited
+            } else {
+                won.checked_mul(CONTRACT_VALUE)
+                    .and_then(|gross| gross.checked_sub(penalty))
+                    .and_then(|after_penalty| after_penalty.checked_sub(vanity_tax))
+                    .and_then(|after_vanity| after_vanity.checked_sub(low_priority_tax))
+                    .ok_or(PredictionRepositoryError::ArithmeticOverflow)?
+            };
+            let delta = payout
+                .checked_sub(cost)
+                .ok_or(PredictionRepositoryError::ArithmeticOverflow)?;
+            history.push(PnlHistoryPoint {
+                prediction_id,
+                settle_time,
+                delta,
+            });
+        }
+        Ok(history)
     }
 }
 
@@ -1054,7 +1136,7 @@ pub(crate) fn write_refresh(
 fn validate_levels(levels: &[NewLevel]) -> Result<(), PredictionRepositoryError> {
     if levels
         .iter()
-        .any(|level| !(0..=99).contains(&level.price) || level.size < 0)
+        .any(|level| !(1..=99).contains(&level.price) || level.size < 0)
     {
         Err(PredictionRepositoryError::InvalidLevel)
     } else {
@@ -1172,13 +1254,20 @@ fn weighted_pct(side: ContractSide, fills: &[Fill]) -> Result<i64, PredictionRep
     })
 }
 
-fn quote_from_fills(side: ContractSide, contracts: i64, fills: &[Fill]) -> TradeQuote {
-    let weighted = weighted_pct(side, fills).expect("validated market arithmetic");
-    TradeQuote {
-        contracts,
-        total: quote_total(weighted),
-        fills: fills.iter().map(|fill| (fill.price, fill.size)).collect(),
-    }
+fn quote_from_fills(
+    side: ContractSide,
+    contracts: i64,
+    fills: &[Fill],
+) -> Result<(TradeQuote, i64), PredictionRepositoryError> {
+    let weighted = weighted_pct(side, fills)?;
+    Ok((
+        TradeQuote {
+            contracts,
+            total: quote_total(weighted)?,
+            fills: fills.iter().map(|fill| (fill.price, fill.size)).collect(),
+        },
+        weighted,
+    ))
 }
 
 fn consume_fills(
@@ -1998,7 +2087,7 @@ mod tests {
             .buy_contracts_atomic(market, 1, ContractSide::Yes, 3)
             .expect("buy yes");
         assert_eq!(receipt.fills, vec![(52, 3)]);
-        assert_eq!(receipt.total, quote_total(3 * 52));
+        assert_eq!(receipt.total, quote_total(3 * 52).unwrap());
         assert_eq!(
             fixture
                 .repository
@@ -2064,7 +2153,7 @@ mod tests {
             .repository
             .buy_contracts_atomic(market, 1, ContractSide::No, 3)
             .expect("buy no");
-        assert_eq!(receipt.total, quote_total(3 * (100 - 48)));
+        assert_eq!(receipt.total, quote_total(3 * (100 - 48)).unwrap());
         assert_eq!(receipt.fills, vec![(48, 3)]);
     }
 
@@ -2278,7 +2367,10 @@ mod tests {
             fixture.balance(1, GUILD) + fixture.balance(2, GUILD),
             before + refunded
         );
-        assert_eq!(refunded, quote_total(3 * 52) + quote_total(2 * 52));
+        assert_eq!(
+            refunded,
+            quote_total(3 * 52).unwrap() + quote_total(2 * 52).unwrap()
+        );
     }
 
     #[test]
@@ -2580,9 +2672,9 @@ mod tests {
 
     #[test]
     fn test_quote_total_rounding_core_boundaries() {
-        assert_eq!(quote_total(205), 21);
-        assert_eq!(quote_total(4), 1);
-        assert_eq!(quote_total(0), 0);
+        assert_eq!(quote_total(205).unwrap(), 21);
+        assert_eq!(quote_total(4).unwrap(), 1);
+        assert_eq!(quote_total(0).unwrap(), 0);
     }
 
     #[test]

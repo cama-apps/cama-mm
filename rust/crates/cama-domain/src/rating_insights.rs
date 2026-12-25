@@ -280,7 +280,7 @@ pub fn get_rd_tier_name(rd: f64) -> &'static str {
 /// Compute adaptive-binned expected calibration error.
 #[must_use]
 pub fn compute_ece(prob_actual_pairs: &[(f64, i32)], max_bins: usize) -> Option<f64> {
-    if prob_actual_pairs.is_empty() {
+    if prob_actual_pairs.is_empty() || max_bins == 0 {
         return None;
     }
 
@@ -557,7 +557,7 @@ pub fn gini_coefficient(values: &[f64]) -> f64 {
 /// Compute Pearson's correlation, requiring at least three non-constant points.
 #[must_use]
 pub fn pearson_r(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    if xs.len() < 3 {
+    if xs.len() != ys.len() || xs.len() < 3 {
         return None;
     }
     let mean_x = xs.iter().sum::<f64>() / xs.len() as f64;
@@ -960,7 +960,7 @@ pub fn compute_player_calibration(
         .filter_map(|entry| {
             let probability = entry.expected_team_win_prob?;
             let python_truthy_probability = if probability == 0.0 { 0.5 } else { probability };
-            (entry.won != Some(true) && python_truthy_probability > 0.55)
+            (entry.won == Some(false) && python_truthy_probability > 0.55)
                 .then(|| (entry.clone(), probability))
         })
         .collect();

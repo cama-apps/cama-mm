@@ -80,6 +80,8 @@ pub enum AdminRepositoryError {
     PlayerNotFound,
     #[error("integer arithmetic overflow")]
     ArithmeticOverflow,
+    #[error("invalid admin input: {0}")]
+    InvalidInput(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +222,11 @@ impl AdminRepository {
         actor_id: i64,
         openskill_algorithm_fingerprint: &str,
     ) -> Result<Option<UncertaintyBumpSummary>, AdminRepositoryError> {
+        if !rd_amount.is_finite() || rd_amount < 0.0 {
+            return Err(AdminRepositoryError::InvalidInput(
+                "rd_amount must be finite and non-negative",
+            ));
+        }
         let mut connection = open_runtime_connection(&self.path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut statement = transaction.prepare(
@@ -232,7 +239,7 @@ impl AdminRepository {
             .query_map([guild_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, f64>(1)?,
+                    row.get::<_, Option<f64>>(1)?.unwrap_or(MAX_GLICKO_RD),
                     row.get::<_, Option<f64>>(2)?,
                 ))
             })?

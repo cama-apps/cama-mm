@@ -551,18 +551,20 @@ impl DeadlockRepository {
         guild: i64,
         limit: usize,
     ) -> Result<Vec<DeadlockMatch>, DeadlockError> {
-        let conn = open_runtime_connection(&self.path)?;
-        let limit = limit.min(100) as i64;
-        let ids=conn.prepare("SELECT match_id FROM deadlock_matches WHERE guild_id=?1 ORDER BY match_id DESC LIMIT ?2")?.query_map(params![guild,limit],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
+        let mut conn = open_runtime_connection(&self.path)?;
+        let tx = conn.transaction()?;
+        let limit = i64::try_from(limit.min(100)).unwrap_or(100);
+        let ids=tx.prepare("SELECT match_id FROM deadlock_matches WHERE guild_id=?1 ORDER BY match_id DESC LIMIT ?2")?.query_map(params![guild,limit],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
         ids.into_iter()
-            .map(|id| read_match(&conn, guild, id)?.ok_or_else(|| invalid("match disappeared")))
+            .map(|id| read_match(&tx, guild, id)?.ok_or_else(|| invalid("match disappeared")))
             .collect()
     }
     /// Recovery never drops an active match or an incomplete publication because
     /// newer games exist. Recent completed matches remain refreshable as well.
     pub fn publication_candidates(&self, guild: i64) -> Result<Vec<DeadlockMatch>, DeadlockError> {
-        let connection = open_runtime_connection(&self.path)?;
-        let ids = connection
+        let mut connection = open_runtime_connection(&self.path)?;
+        let tx = connection.transaction()?;
+        let ids = tx
             .prepare(
                 "SELECT match_id FROM deadlock_matches WHERE guild_id=?1 AND (
                 status NOT IN ('settled','aborted')
@@ -576,16 +578,15 @@ impl DeadlockRepository {
             .query_map([guild], |row| row.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         ids.into_iter()
-            .map(|id| {
-                read_match(&connection, guild, id)?.ok_or_else(|| invalid("match disappeared"))
-            })
+            .map(|id| read_match(&tx, guild, id)?.ok_or_else(|| invalid("match disappeared")))
             .collect()
     }
     pub fn active_matches(&self, guild: i64) -> Result<Vec<DeadlockMatch>, DeadlockError> {
-        let conn = open_runtime_connection(&self.path)?;
-        let ids=conn.prepare("SELECT match_id FROM deadlock_matches WHERE guild_id=?1 AND status NOT IN('settled','aborted') ORDER BY match_id")?.query_map([guild],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
+        let mut conn = open_runtime_connection(&self.path)?;
+        let tx = conn.transaction()?;
+        let ids=tx.prepare("SELECT match_id FROM deadlock_matches WHERE guild_id=?1 AND status NOT IN('settled','aborted') ORDER BY match_id")?.query_map([guild],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
         ids.into_iter()
-            .map(|id| read_match(&conn, guild, id)?.ok_or_else(|| invalid("match disappeared")))
+            .map(|id| read_match(&tx, guild, id)?.ok_or_else(|| invalid("match disappeared")))
             .collect()
     }
     /// Durable result precedes recoverable economy settlement. Duplicate identical reports are safe.

@@ -205,10 +205,12 @@ fn decode_snapshot(
     pending_match_id: i64,
     payload: String,
 ) -> Result<PendingVoteSnapshot, MatchVotingRepositoryError> {
-    let valid = connection.query_row("SELECT json_valid(?1)", params![payload], |row| {
-        row.get::<_, bool>(0)
-    })?;
-    if !valid {
+    let is_object = connection.query_row(
+        "SELECT CASE WHEN json_valid(?1) THEN json_type(?1) = 'object' ELSE 0 END",
+        params![payload],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !is_object {
         return Err(MatchVotingRepositoryError::MalformedPayload(
             pending_match_id,
         ));
@@ -251,6 +253,14 @@ fn read_submissions(
     connection: &Connection,
     payload: &str,
 ) -> Result<Vec<PersistedVoteSubmission>, rusqlite::Error> {
+    let submissions_type: Option<String> = connection.query_row(
+        "SELECT json_type(?1, '$.record_submissions')",
+        params![payload],
+        |row| row.get(0),
+    )?;
+    if submissions_type.as_deref() != Some("object") {
+        return Ok(Vec::new());
+    }
     let mut statement = connection.prepare(
         "SELECT key, json_extract(value, '$.result'),
                 json_extract(value, '$.is_admin')

@@ -382,6 +382,33 @@ impl PetBrawlRepository {
         let brawl = get_brawl_in_transaction(&transaction, brawl_id, guild_id)?
             .ok_or(PetBrawlRepositoryError::NoBrawl)?;
         validate_recipient_transition(&brawl, recipient_id, now)?;
+        let recipient_pet_ok = transaction
+            .query_row(
+                "SELECT 1 FROM pets
+                 WHERE pet_id = ?1 AND guild_id = ?2 AND discord_id = ?3
+                   AND died_at IS NULL AND is_active = 1
+                   AND species != 'unhatched' AND hatched_at <= ?4",
+                params![recipient_pet_id, guild_id, recipient_id, now],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !recipient_pet_ok {
+            return Err(PetBrawlRepositoryError::RecipientPetUnavailable);
+        }
+        let challenger_pet_ok = transaction
+            .query_row(
+                "SELECT 1 FROM pets
+                 WHERE pet_id = ?1 AND guild_id = ?2 AND discord_id = ?3
+                   AND died_at IS NULL AND is_active = 1",
+                params![brawl.challenger_pet_id, guild_id, brawl.challenger_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !challenger_pet_ok {
+            return Err(PetBrawlRepositoryError::ChallengerPetUnavailable);
+        }
         if brawl.wager != 0 {
             update_player_balance(
                 &transaction,
@@ -420,8 +447,8 @@ impl PetBrawlRepository {
         let changed = transaction.execute(
             "UPDATE pet_brawls SET status = 'declined', resolved_at = ?1
              WHERE brawl_id = ?2 AND guild_id = ?3 AND recipient_id = ?4
-               AND status = 'pending'",
-            params![now, brawl_id, guild_id, recipient_id],
+               AND status = 'pending' AND expires_at > ?5",
+            params![now, brawl_id, guild_id, recipient_id, now],
         )?;
         if changed != 1 {
             raise_transition_error(&transaction, brawl_id, guild_id, recipient_id, now)?;
@@ -978,7 +1005,8 @@ fn apply_training_xp(
     let row = transaction
         .query_row(
             "SELECT training_xp, training_str, training_int, training_dex
-             FROM pets WHERE pet_id = ?1 AND guild_id = ?2",
+             FROM pets WHERE pet_id = ?1 AND guild_id = ?2
+               AND died_at IS NULL AND is_active = 1",
             params![pet_id, guild_id],
             |row| {
                 Ok((
@@ -1040,7 +1068,8 @@ fn apply_training_xp(
     transaction.execute(
         "UPDATE pets SET training_xp = ?1, training_str = ?2,
              training_int = ?3, training_dex = ?4
-         WHERE pet_id = ?5 AND guild_id = ?6",
+         WHERE pet_id = ?5 AND guild_id = ?6
+           AND died_at IS NULL AND is_active = 1",
         params![new_xp, stats[0].1, stats[1].1, stats[2].1, pet_id, guild_id],
     )?;
     Ok(TrainingResult {

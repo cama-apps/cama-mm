@@ -22,8 +22,7 @@ struct RateLimitKey {
 /// Process-local rate limiter. Restarts deliberately reset all state.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    hits: HashMap<RateLimitKey, Vec<f64>>,
-    max_window_seen: f64,
+    hits: HashMap<RateLimitKey, (Vec<f64>, f64)>,
     next_purge_at: f64,
 }
 
@@ -46,10 +45,15 @@ impl RateLimiter {
         limit: usize,
         per_seconds: u64,
     ) -> RateLimitResult {
-        let per_seconds = per_seconds as f64;
-        let window_start = now - per_seconds;
+        if !now.is_finite() || limit == 0 {
+            return RateLimitResult {
+                allowed: false,
+                retry_after_seconds: per_seconds,
+            };
+        }
+        let window_seconds = per_seconds as f64;
+        let window_start = now - window_seconds;
 
-        self.max_window_seen = self.max_window_seen.max(per_seconds);
         self.maybe_purge(now);
 
         let key = RateLimitKey {
@@ -57,12 +61,16 @@ impl RateLimiter {
             guild_id,
             user_id,
         };
-        let hits = self.hits.entry(key).or_default();
-        hits.retain(|timestamp| *timestamp >= window_start);
+        let (hits, stored_window) = self
+            .hits
+            .entry(key)
+            .or_insert_with(|| (Vec::new(), window_seconds));
+        *stored_window = (*stored_window).max(window_seconds);
+        hits.retain(|timestamp| *timestamp > window_start);
 
         if hits.len() >= limit {
             let oldest = hits.iter().copied().fold(f64::INFINITY, f64::min);
-            let retry_after_seconds = ((oldest + per_seconds) - now).max(0.0).ceil() as u64;
+            let retry_after_seconds = ((oldest + window_seconds) - now).max(0.0).ceil() as u64;
             return RateLimitResult {
                 allowed: false,
                 retry_after_seconds,
@@ -95,7 +103,7 @@ impl RateLimiter {
             guild_id,
             user_id,
         };
-        let Some(hits) = self.hits.get_mut(&key) else {
+        let Some((hits, _)) = self.hits.get_mut(&key) else {
             return false;
         };
         let Some(index) = hits.iter().rposition(|timestamp| *timestamp == now) else {
@@ -109,7 +117,7 @@ impl RateLimiter {
     }
 
     fn maybe_purge(&mut self, now: f64) {
-        if now < self.next_purge_at {
+        if !now.is_finite() || now < self.next_purge_at {
             return;
         }
         self.next_purge_at = now + PURGE_INTERVAL_SECONDS;
@@ -117,10 +125,10 @@ impl RateLimiter {
             return;
         }
 
-        let cutoff = now - self.max_window_seen;
-        self.hits.retain(|_, hits| {
+        self.hits.retain(|_, (hits, window_seconds)| {
+            let cutoff = now - *window_seconds;
             hits.last()
-                .is_some_and(|newest_timestamp| *newest_timestamp >= cutoff)
+                .is_some_and(|newest_timestamp| *newest_timestamp > cutoff)
         });
     }
 }
@@ -180,5 +188,19 @@ mod tests {
         assert!(limiter.check_at(3.0, "lobby", 10, 21, 3, 30).allowed);
         assert!(limiter.check_at(3.0, "lobby", 11, 20, 3, 30).allowed);
         assert!(limiter.check_at(31.0, "lobby", 10, 20, 3, 30).allowed);
+    }
+
+    #[test]
+    fn test_rate_limiter_uses_per_key_window_and_ignores_non_finite_purge() {
+        let mut limiter = RateLimiter::new();
+        assert!(limiter.check_at(0.0, "long", 1, 1, 1, 600).allowed);
+        assert!(limiter.check_at(0.0, "short", 1, 2, 1, 10).allowed);
+        // Non-finite now must fail closed without poisoning purge scheduling or evicting entries.
+        let nan_result = limiter.check_at(f64::NAN, "nan", 1, 3, 1, 10);
+        assert!(!nan_result.allowed);
+        assert_eq!(nan_result.retry_after_seconds, 10);
+        // Advancing past the purge interval and short window must drop only the short key.
+        assert!(limiter.check_at(400.0, "short", 1, 2, 1, 10).allowed);
+        assert!(!limiter.check_at(400.0, "long", 1, 1, 1, 600).allowed);
     }
 }

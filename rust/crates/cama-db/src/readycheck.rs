@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cama_domain::guild::normalize_guild_id;
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -120,6 +120,11 @@ impl ReadycheckRepository {
                 "player list is empty".to_owned(),
             ));
         }
+        if !matches!(state.lobby_id, 1 | 2) {
+            return Err(ReadycheckRepositoryError::InvalidPrunedNotice(
+                "lobby id must be 1 or 2".to_owned(),
+            ));
+        }
         let payload = ReadycheckPrunedNoticePayload {
             lobby_id: state.lobby_id,
             channel_id,
@@ -133,7 +138,7 @@ impl ReadycheckRepository {
         );
         let value = serde_json::to_string(&payload)?;
         let mut connection = open_runtime_connection(&self.path)?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         save_lobby_state(&transaction, state)?;
         transaction.execute(
             "INSERT INTO app_kv(guild_id,key,value) VALUES (?1,?2,?3)",
@@ -359,9 +364,9 @@ fn persisted_lobby_from_row(
         guild_id: row.get(1)?,
         players: decode_i64_array_or_default(&players),
         conditional_players: decode_i64_array_or_default(&conditional_players),
-        status: row.get(4)?,
-        created_by: row.get(5)?,
-        created_at: row.get(6)?,
+        status: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        created_by: row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
+        created_at: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
         message_id: row.get(7)?,
         channel_id: row.get(8)?,
         thread_id: row.get(9)?,

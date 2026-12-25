@@ -290,6 +290,8 @@ pub trait GamblingStatsPort {
         guild_id: Option<i64>,
     ) -> Result<BTreeMap<i64, i64>, GamblingStatsError>;
 
+    fn total_bankruptcies(&self, guild_id: Option<i64>) -> Result<i64, GamblingStatsError>;
+
     fn total_settled_matches(&self, guild_id: Option<i64>) -> Result<i64, GamblingStatsError>;
 
     fn lowest_balance(
@@ -495,9 +497,9 @@ impl GamblingStatsPort for GamblingStatsRepository {
              SELECT b.wager_id,b.amount,b.leverage,b.effective_stake,
                     CASE WHEN b.side=1 THEN 'team_one' ELSE 'team_two' END,
                     b.kind<>'manual',NULL,NULL,b.created_at,m.match_id,b.payout,
-                    COALESCE((SELECT amount FROM deadlock_economic_receipts r WHERE r.market_id=b.market_id AND r.discord_id=b.discord_id AND r.kind='vanity_tax'),0),
-                    COALESCE((SELECT amount FROM deadlock_economic_receipts r WHERE r.market_id=b.market_id AND r.discord_id=b.discord_id AND r.kind='low_priority_tax'),0),
-                    COALESCE((SELECT amount FROM deadlock_economic_receipts r WHERE r.market_id=b.market_id AND r.discord_id=b.discord_id AND r.kind='bankruptcy'),0),
+                    COALESCE((SELECT amount FROM deadlock_economic_receipts r WHERE r.guild_id=b.guild_id AND r.market_id=b.market_id AND r.discord_id=b.discord_id AND r.kind='vanity_tax'),0),
+                    COALESCE((SELECT amount FROM deadlock_economic_receipts r WHERE r.guild_id=b.guild_id AND r.market_id=b.market_id AND r.discord_id=b.discord_id AND r.kind='low_priority_tax'),0),
+                    COALESCE((SELECT amount FROM deadlock_economic_receipts r WHERE r.guild_id=b.guild_id AND r.market_id=b.market_id AND r.discord_id=b.discord_id AND r.kind='bankruptcy'),0),
                     m.winner,'deadlock'
              FROM deadlock_wagers b JOIN deadlock_matches m
                ON b.market_id='deadlock:' || m.match_id AND b.guild_id=m.guild_id
@@ -613,6 +615,7 @@ impl GamblingStatsPort for GamblingStatsRepository {
              LEFT JOIN bets b ON b.match_id = mp.match_id
                  AND b.guild_id = mp.guild_id AND b.discord_id = mp.discord_id
              WHERE mp.discord_id = ?1 AND mp.guild_id = ?2
+               AND mp.team_number IN (1, 2)
              ORDER BY mp.match_id, b.bet_id",
         )?;
         let rows = statement
@@ -624,24 +627,17 @@ impl GamblingStatsPort for GamblingStatsRepository {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut matches = BTreeMap::<i64, (i64, Option<String>)>::new();
+        let mut matches = BTreeMap::<i64, bool>::new();
         for (match_id, team_number, bet_side) in rows {
+            let bet_on_self =
+                bet_side.as_deref() == Some(if team_number == 1 { "radiant" } else { "dire" });
             matches
                 .entry(match_id)
-                .and_modify(|entry| {
-                    if bet_side.is_some() {
-                        entry.1 = bet_side.clone();
-                    }
-                })
-                .or_insert((team_number, bet_side));
+                .and_modify(|seen| *seen |= bet_on_self)
+                .or_insert(bet_on_self);
         }
         let matches_played = matches.len() as i64;
-        let matches_bet_on_self = matches
-            .values()
-            .filter(|(team_number, side)| {
-                side.as_deref() == Some(if *team_number == 1 { "radiant" } else { "dire" })
-            })
-            .count() as i64;
+        let matches_bet_on_self = matches.values().filter(|seen| **seen).count() as i64;
         Ok(PaperHands {
             matches_played,
             matches_bet_on_self,
@@ -697,6 +693,18 @@ impl GamblingStatsPort for GamblingStatsRepository {
             }
         }
         Ok(result)
+    }
+
+    fn total_bankruptcies(&self, guild_id: Option<i64>) -> Result<i64, GamblingStatsError> {
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT COALESCE(SUM(bankruptcy_count), 0)
+                 FROM bankruptcy_state WHERE guild_id = ?1",
+                [normalize_guild_id(guild_id)],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     fn total_settled_matches(&self, guild_id: Option<i64>) -> Result<i64, GamblingStatsError> {
@@ -821,13 +829,14 @@ impl GamblingStatsPort for GamblingStatsRepository {
             let dota_bets = include_str!("gambling_stats/settled_dota_bets.sql");
             let sql = format!(
                 "WITH all_bets AS (
-                     {dota_bets}
+                     SELECT d.*, 'dota' AS game FROM ({dota_bets}) AS d
                      UNION ALL
                      SELECT b.discord_id,b.guild_id,b.wager_id,b.market_id,b.created_at,
                             b.effective_stake,b.leverage,
                             CASE WHEN b.side=m.winner THEN 1 ELSE 0 END,
                             CASE WHEN b.side=m.winner THEN COALESCE(b.payout, b.effective_stake * 2) - b.effective_stake
-                                 ELSE -b.effective_stake END
+                                 ELSE -b.effective_stake END,
+                            'deadlock' AS game
                      FROM deadlock_wagers b JOIN deadlock_matches m
                        ON b.market_id='deadlock:' || m.match_id AND b.guild_id=m.guild_id
                      WHERE m.status='settled'
@@ -835,10 +844,10 @@ impl GamblingStatsPort for GamblingStatsRepository {
                      SELECT * FROM all_bets b WHERE b.guild_id=? {player_clause}
                  ), ordered AS (
                      SELECT *,
-                            LAG(won) OVER (PARTITION BY discord_id ORDER BY bet_time, bet_id)
+                            LAG(won) OVER (PARTITION BY discord_id ORDER BY bet_time, game, bet_id)
                                 AS previous_won,
                             LAG(effective_bet) OVER (
-                                PARTITION BY discord_id ORDER BY bet_time, bet_id
+                                PARTITION BY discord_id ORDER BY bet_time, game, bet_id
                             ) AS previous_effective_bet
                      FROM base
                  )
@@ -1156,7 +1165,7 @@ where
         biggest_gamblers.truncate(limit);
         let total_wagered = metrics.values().map(|metric| metric.total_wagered).sum();
         let total_bets = metrics.values().map(|metric| metric.total_bets).sum();
-        let total_bankruptcies = bankruptcies.values().sum();
+        let total_bankruptcies = self.port.total_bankruptcies(guild_id)?;
         let avg_degen_score = if entries.is_empty() {
             0.0
         } else {

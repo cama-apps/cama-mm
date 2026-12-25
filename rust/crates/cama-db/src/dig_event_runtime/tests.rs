@@ -42,6 +42,7 @@ impl Fixture {
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL DEFAULT 0,
                      depth INTEGER NOT NULL DEFAULT 0,
+                     max_depth INTEGER NOT NULL DEFAULT 0,
                      luminosity INTEGER NOT NULL DEFAULT 100,
                      prestige_level INTEGER NOT NULL DEFAULT 0,
                      prestige_perks TEXT NOT NULL DEFAULT '[]',
