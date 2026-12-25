@@ -898,7 +898,7 @@ fn value(name: &str, value: InteractionValue) -> InteractionOption {
 
 #[tokio::test]
 async fn migrated_interaction_campaign_runs_create_dm_select_text_and_ready_finalization() {
-    let (_directory, path, provider, discord, registry) = fixture();
+    let (_directory, path, provider, discord, registry) = disk_fixture();
     *discord.guild.lock().unwrap() = Some(policy::GuildSnapshot {
         guild_id: 22,
         members: vec![policy::MemberSnapshot {
@@ -986,6 +986,7 @@ async fn migrated_interaction_campaign_runs_create_dm_select_text_and_ready_fina
     // dispatch has finished, and it then finds nothing left to do. Polling for
     // the first DM instead would let the dispatcher keep mutating the response
     // session while the assertions below drive it.
+    tokio::task::yield_now().await;
     provider
         .state
         .recover(None)
