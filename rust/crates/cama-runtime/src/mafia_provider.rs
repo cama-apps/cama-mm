@@ -588,13 +588,15 @@ impl MafiaInteractionHandler {
         if !channel_allowed {
             let repository = self.repository.clone();
             let actor = context.actor_id;
-            let _ = blocking("Mafia", move || {
+            if let Err(error) = blocking("Mafia", move || {
                 repository
                     .charge_channel_penalty(Some(guild_id), actor)
                     .map_err(to_string)
             })
             .await
-            .map_err(InteractionHandlerError::from)?;
+            {
+                warn!(guild_id, actor_id = actor, %error, "failed to charge mafia wrong-channel penalty");
+            }
             let text = routed_channel
                 .filter(|channel_id| {
                     self.channel_id != 0 && *channel_id == self.channel_id

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::blocking::blocking;
-use crate::replies::{followup_ephemeral, respond, respond_ephemeral};
+use crate::replies::{followup_ephemeral, respond_ephemeral};
 use async_trait::async_trait;
 use cama_app::draft::{
     DRAFT_FINALIZATION_PUBLICATION_COMPLETE_STAGE, DRAFT_FINANCIAL_SETUP_COMPLETE_STAGE,
@@ -30,7 +30,6 @@ use cama_domain::clock::unix_now;
 use cama_domain::discord_content::{UNKNOWN_PLAYER, readable_player_name};
 use cama_domain::dota_lobby::{AMBIGUOUS_LOBBY_MESSAGE, LobbyKind};
 use cama_domain::formatting::{JOPACOIN_EMOTE, capitalize, escape_discord_text};
-use cama_domain::permissions::manages_guild;
 use cama_domain::player::Player;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -2928,7 +2927,7 @@ impl DraftHandler {
             .resolve_player_names(guild_id, &[user_id])
             .await
             .resolve(user_id);
-        respond(&responder, InteractionResponse::message(format!(
+        crate::replies::followup(&responder, InteractionResponse::message(format!(
                 "🔄 **Draft Restarted** by {user_name}\n\nThe lobby has been preserved. Use `/draft start` to start a new draft."
             ))).await
     }
@@ -4358,44 +4357,7 @@ fn completion_embed(
     })
 }
 
-fn blind_bet_display(
-    blind: &Value,
-    is_bomb_pot: bool,
-    ante: i64,
-    participation_bonus: i64,
-) -> String {
-    let created = blind
-        .get("created")
-        .and_then(Value::as_i64)
-        .unwrap_or_default();
-    let radiant = blind
-        .get("total_radiant")
-        .and_then(Value::as_i64)
-        .unwrap_or_default();
-    let dire = blind
-        .get("total_dire")
-        .and_then(Value::as_i64)
-        .unwrap_or_default();
-    if is_bomb_pot {
-        let percentage = blind
-            .get("percentage")
-            .and_then(Value::as_f64)
-            .unwrap_or_default()
-            * 100.0;
-        let percentage = if (percentage - percentage.round()).abs() < 1e-6 {
-            format!("{:.0}", percentage.round())
-        } else {
-            format!("{percentage:.1}")
-        };
-        format!(
-            "💣 **BOMB POT:** All 10 players ante'd in! ({percentage}% + {ante} {JOPACOIN_EMOTE} ante)\n🟢 Radiant: {radiant} {JOPACOIN_EMOTE} | 🔴 Dire: {dire} {JOPACOIN_EMOTE}\n_+{participation_bonus} bonus {JOPACOIN_EMOTE} for ALL players this match!_"
-        )
-    } else {
-        format!(
-            "**Auto-liquidity:** {created} players contributed blind bets\n🟢 Radiant: {radiant} {JOPACOIN_EMOTE} | 🔴 Dire: {dire} {JOPACOIN_EMOTE}"
-        )
-    }
-}
+use crate::match_provider::blind_bet_display;
 
 fn spectator_bet_display(spectator: &Value) -> String {
     let created = spectator
@@ -4662,7 +4624,7 @@ fn other_captain(state: &DraftState, captain: i64) -> Option<i64> {
 }
 
 fn is_admin(config: &DraftConfig, user_id: i64, permissions: Option<u64>) -> bool {
-    config.admin_user_ids.contains(&user_id) || manages_guild(permissions)
+    cama_domain::permissions::is_admin(&config.admin_user_ids, user_id, permissions)
 }
 
 fn f64_bits(value: f64) -> String {

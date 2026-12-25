@@ -2573,11 +2573,7 @@ async fn respond_ephemeral(
     responder: &Arc<dyn InteractionResponder>,
     content: impl Into<String>,
 ) -> Result<(), InteractionHandlerError> {
-    send_response(
-        responder,
-        InteractionResponse::message(content.into()).ephemeral(),
-    )
-    .await
+    crate::replies::respond_ephemeral(responder, &content.into()).await
 }
 
 fn required_user(

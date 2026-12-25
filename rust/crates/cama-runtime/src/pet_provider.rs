@@ -2762,7 +2762,9 @@ impl PetInteractionHandler {
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let _ = Self::expire_challenge_once(state, brawl_id).await;
+            if let Err(error) = Self::expire_challenge_once(state, brawl_id).await {
+                tracing::warn!(brawl_id, %error, "failed to expire pet brawl challenge");
+            }
         });
     }
 
@@ -3579,7 +3581,7 @@ fn eating_warning_embed(pet: &Pet) -> Embed {
     )
 }
 
-fn entropy_seed() -> u64 {
+pub(crate) fn entropy_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos() as u64);
@@ -3885,13 +3887,12 @@ impl PetEvolutionPort for RuntimeEvolutionPort {
         source_key: &str,
         occurred_at: i64,
     ) {
-        let _ = self.repository.record_activity(
-            discord_id,
-            guild_id,
-            activity,
-            source_key,
-            occurred_at,
-        );
+        if let Err(error) =
+            self.repository
+                .record_activity(discord_id, guild_id, activity, source_key, occurred_at)
+        {
+            tracing::warn!(discord_id, ?guild_id, source_key, %error, "failed to record pet activity");
+        }
     }
 }
 

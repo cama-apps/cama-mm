@@ -540,8 +540,10 @@ impl SurveyRuntimeState {
             repository.mark_delivery_sent(recipient_id, attempt_count, channel_id, message_id)
         })
         .await;
-        if marked.is_ok() {
-            self.record_fingerprint(&session, message_id);
+        if let Ok(updated_recipient) = marked {
+            let mut updated_session = session;
+            updated_session.recipient = updated_recipient;
+            self.record_fingerprint(&updated_session, message_id);
         } else {
             let repository = self.repository.clone();
             blocking("reconcile survey delivery receipt", move || {

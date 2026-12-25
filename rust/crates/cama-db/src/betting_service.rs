@@ -2561,11 +2561,7 @@ fn normalized_house_multiplier(multiplier: f64) -> f64 {
 }
 
 fn normalized_rate(rate: f64, maximum: f64) -> f64 {
-    if rate.is_finite() {
-        rate.clamp(0.0, maximum)
-    } else {
-        0.0
-    }
+    cama_db_core::profit_deductions::normalized_rate(rate, maximum)
 }
 
 fn normalized_payout_multiplier(multiplier: f64) -> f64 {

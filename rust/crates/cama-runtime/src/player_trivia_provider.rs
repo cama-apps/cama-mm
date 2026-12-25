@@ -899,9 +899,12 @@ impl PlayerTriviaRuntimeState {
     }
 
     async fn finish_interrupted(&self, session_id: i64, now: i64) {
-        let _ = self
+        if let Err(error) = self
             .stored(move |repository| repository.finish_session(session_id, "error", now))
-            .await;
+            .await
+        {
+            warn!(session_id, %error, "failed to mark interrupted player-trivia session");
+        }
     }
 }
 

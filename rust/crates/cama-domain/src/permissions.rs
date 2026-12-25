@@ -4,6 +4,8 @@
 //! Administrator or Manage Server, read from the permission bits Discord sends
 //! with an interaction.
 
+use std::collections::BTreeSet;
+
 /// Discord's Administrator permission.
 pub const ADMINISTRATOR_PERMISSION: u64 = 1 << 3;
 /// Discord's Manage Server permission.
@@ -17,6 +19,12 @@ pub const fn manages_guild(permissions: Option<u64>) -> bool {
         Some(bits) => bits & (ADMINISTRATOR_PERMISSION | MANAGE_GUILD_PERMISSION) != 0,
         None => false,
     }
+}
+
+/// Whether `user_id` is on `admin_user_ids` or holds guild-management permissions.
+#[must_use]
+pub fn is_admin(admin_user_ids: &BTreeSet<i64>, user_id: i64, permissions: Option<u64>) -> bool {
+    admin_user_ids.contains(&user_id) || manages_guild(permissions)
 }
 
 /// Who ran a command, as far as permissions go.

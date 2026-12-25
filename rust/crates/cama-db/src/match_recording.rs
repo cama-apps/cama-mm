@@ -836,11 +836,7 @@ fn replace_match_bans(
 }
 
 fn normalized_rate(rate: f64, maximum: f64) -> f64 {
-    if rate.is_finite() {
-        rate.clamp(0.0, maximum)
-    } else {
-        0.0
-    }
+    cama_db_core::profit_deductions::normalized_rate(rate, maximum)
 }
 
 fn truncated_rate(amount: i64, rate: f64) -> i64 {

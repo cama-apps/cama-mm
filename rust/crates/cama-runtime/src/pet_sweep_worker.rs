@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::blocking::{blocking, offload};
 use async_trait::async_trait;
@@ -713,14 +713,7 @@ fn fallback_lifecycle_flavor(event: PetFlavorEvent, pet: &Pet) -> String {
     options[(pet_id + event_offset) % options.len()].to_owned()
 }
 
-fn entropy_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            duration.as_secs() ^ u64::from(duration.subsec_nanos())
-        })
-        ^ u64::from(std::process::id())
-}
+use crate::pet_provider::entropy_seed;
 
 fn report_notice_failure(kind: &'static str, id: i64, failure: NoticeFailure) -> bool {
     match failure {

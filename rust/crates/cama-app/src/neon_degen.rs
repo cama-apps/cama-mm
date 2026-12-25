@@ -2274,7 +2274,7 @@ pub fn sanitize_llm_terminal_text(text: &str, max_chars: usize) -> String {
     truncate_chars(&protected, max_chars)
 }
 
-fn skip_control_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+pub(crate) fn skip_control_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     for character in chars.by_ref() {
         if ('@'..='~').contains(&character) {
             break;
@@ -2282,9 +2282,9 @@ fn skip_control_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-fn skip_osc_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+pub(crate) fn skip_osc_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     while let Some(character) = chars.next() {
-        if character == '\u{7}' {
+        if character == '\u{7}' || character == '\u{9c}' {
             break;
         }
         if character == '\u{1b}' && chars.peek() == Some(&'\\') {

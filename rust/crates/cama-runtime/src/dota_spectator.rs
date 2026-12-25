@@ -1452,8 +1452,6 @@ impl SpectatorWorker {
                         DiscordMessage::silent(InteractionResponse::message(&queued.content)),
                     )
                     .await?;
-            }
-            if publish {
                 self.log_status(
                     (record.guild_id, record.pending_match_id),
                     "commentary",

@@ -635,11 +635,7 @@ fn player_exists(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2)",
-        params![discord_id, guild_id],
-        |row| row.get(0),
-    )
+    cama_db_core::sql::player_exists(connection, discord_id, guild_id)
 }
 
 fn tunnel_exists(
@@ -647,11 +643,7 @@ fn tunnel_exists(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<bool, rusqlite::Error> {
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tunnels WHERE discord_id=?1 AND guild_id=?2)",
-        params![discord_id, guild_id],
-        |row| row.get(0),
-    )
+    cama_db_core::sql::tunnel_exists(connection, discord_id, guild_id)
 }
 
 #[cfg(test)]

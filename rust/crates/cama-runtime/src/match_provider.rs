@@ -5997,7 +5997,8 @@ fn off_role_count(player_ids: &[i64], roles: &[String], players: &BTreeMap<i64, 
         .count()
 }
 
-fn blind_bet_display(
+#[doc(hidden)]
+pub fn blind_bet_display(
     blind: &serde_json::Value,
     is_bomb_pot: bool,
     ante: i64,

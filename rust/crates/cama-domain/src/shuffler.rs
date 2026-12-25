@@ -1578,7 +1578,10 @@ impl BalancedShuffler {
             .filter(|(_, player)| {
                 low_priority_nonempty
                     && player.discord_id.filter(|id| *id != 0).is_some_and(|id| {
-                        options.constraints.low_priority_ids.unwrap().contains(&id)
+                        options
+                            .constraints
+                            .low_priority_ids
+                            .is_some_and(|ids| ids.contains(&id))
                     })
             })
             .fold(0_usize, |mask, (index, _)| mask | (1_usize << index));

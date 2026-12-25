@@ -496,14 +496,7 @@ fn player_exists(
     discord_id: i64,
     guild_id: i64,
 ) -> Result<bool, rusqlite::Error> {
-    connection
-        .query_row(
-            "SELECT 1 FROM players WHERE discord_id=?1 AND guild_id=?2",
-            params![discord_id, guild_id],
-            |_| Ok(()),
-        )
-        .optional()
-        .map(|row| row.is_some())
+    cama_db_core::sql::player_exists(connection, discord_id, guild_id)
 }
 
 fn tunnel_in(
