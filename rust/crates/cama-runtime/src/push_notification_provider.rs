@@ -95,7 +95,6 @@ impl PushNotificationRegistrationProvider {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code)]
     pub fn with_test_publisher(
         database_path: impl AsRef<Path>,
         discord: Arc<dyn DiscordTransport>,

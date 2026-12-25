@@ -335,10 +335,6 @@ pub fn draw_role_graph(values: &BTreeMap<String, f64>, title: &str) -> Cursor<Ve
             roles.push(role.clone());
         }
     }
-    if roles.len() < 3 {
-        raster.text(100, 200, "Not enough data", DISCORD_GREY, 2);
-        return render(raster);
-    }
     let maximum = roles
         .iter()
         .filter_map(|role| values.get(role))

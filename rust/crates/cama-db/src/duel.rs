@@ -532,7 +532,6 @@ impl DuelChallengeRepository {
         Ok(failed)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn accept_atomic(
         &self,
         challenge_id: i64,

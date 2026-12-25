@@ -105,12 +105,6 @@ pub fn round_prestige_perk_bonus_half_up(value: f64) -> i64 {
     (value.max(0.0) + 0.5) as i64
 }
 
-#[cfg(test)]
-pub const PRESTIGE_CROWNS: [&str; 21] = [
-    "", "⛏️", "💎", "👑", "💠", "⭐", "🔱", "♾️", "🔥", "🌌", "🖤", "🖤", "🖤", "🖤", "🖤", "🖤",
-    "🖤", "🖤", "🖤", "🖤", "🖤",
-];
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EffectValue {
     Number(f64),

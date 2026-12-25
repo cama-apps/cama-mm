@@ -3664,13 +3664,13 @@ fn component_parser_reads_only_buttons_with_a_session() {
 
 #[test]
 fn pre_choice_views_encode_the_designated_flow() {
-    let winner = pre_choice_view(9, 1, false, true);
+    let winner = pre_choice_view(9, false, true);
     assert_eq!(winner[0].buttons[0].custom_id, "draft:9:choice_side");
     assert_eq!(winner[0].buttons[1].custom_id, "draft:9:choice_hero");
-    let side = pre_choice_view(9, 1, true, false);
+    let side = pre_choice_view(9, true, false);
     assert_eq!(side[0].buttons[0].custom_id, "draft:9:side:radiant");
     assert_eq!(side[0].buttons[1].custom_id, "draft:9:side:dire");
-    let hero = pre_choice_view(9, 2, false, false);
+    let hero = pre_choice_view(9, false, false);
     assert_eq!(hero[0].buttons[0].custom_id, "draft:9:hero:first");
     assert_eq!(hero[0].buttons[1].custom_id, "draft:9:hero:second");
 }

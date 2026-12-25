@@ -21,10 +21,8 @@ use cama_domain::pet::{
     SOLO_TRAINING_SESSION_CAP, SOLO_TRAINING_XP_PER_SESSION, SqliteValue, UNHATCHED_SPECIES,
     adoption_suspended_until,
 };
-use rusqlite::types::{Type, Value, ValueRef};
-use rusqlite::{
-    Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
-};
+use rusqlite::types::{Type, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::open_runtime_connection;
@@ -263,15 +261,6 @@ pub struct AnchorGuard {
     pub expected_dig_work_at: Option<i64>,
     pub new_dig_work_units: Option<i64>,
     pub new_dig_work_at: Option<i64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HungerTopUpRequest {
-    pub pet_id: i64,
-    pub guild_id: Option<i64>,
-    pub anchor: AnchorGuard,
-    pub new_last_fed_at: i64,
-    pub new_hunger: i64,
 }
 
 /// Result of Python's atomic solo-training write.  The runtime brawl adapter
@@ -635,30 +624,6 @@ impl PetRepository {
             ),
             params![normalize_guild_id(guild_id), limit],
         )
-    }
-
-    pub fn get_active_pets_for(
-        &self,
-        discord_ids: &[i64],
-        guild_id: Option<i64>,
-    ) -> Result<Vec<Pet>, PetRepositoryError> {
-        let unique = discord_ids.iter().copied().collect::<BTreeSet<_>>();
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = (1..=unique.len())
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT {PET_COLUMNS} FROM pets
-             WHERE guild_id = ? AND died_at IS NULL AND is_active = 1
-               AND discord_id IN ({placeholders})
-             ORDER BY pet_id"
-        );
-        let mut bindings = vec![Value::Integer(normalize_guild_id(guild_id))];
-        bindings.extend(unique.into_iter().map(Value::Integer));
-        query_pets(&*self.connection()?, &sql, params_from_iter(bindings))
     }
 
     pub fn get_supplies(
@@ -1700,39 +1665,6 @@ impl PetRepository {
         }
     }
 
-    /// Move the hunger anchor after a match reward while rejecting a stale
-    /// snapshot. A concurrent feed/evolution/death wins cleanly and returns
-    /// `false`, matching Python's optimistic update contract.
-    pub fn apply_hunger_top_up(
-        &self,
-        request: HungerTopUpRequest,
-    ) -> Result<bool, PetRepositoryError> {
-        let anchor = request.anchor;
-        Ok(self.connection()?.execute(
-            "UPDATE pets SET
-                 last_fed_at=?1,
-                 hunger_at_last_fed=?2,
-                 dig_work_units=COALESCE(?3,dig_work_units),
-                 dig_work_at=COALESCE(?4,dig_work_at)
-             WHERE pet_id=?5 AND guild_id=?6 AND died_at IS NULL AND is_active=1
-               AND last_fed_at=?7 AND hunger_at_last_fed=?8
-               AND (?9 IS NULL OR dig_work_units=?9)
-               AND (?10 IS NULL OR dig_work_at=?10)",
-            params![
-                request.new_last_fed_at,
-                request.new_hunger,
-                anchor.new_dig_work_units,
-                anchor.new_dig_work_at,
-                request.pet_id,
-                normalize_guild_id(request.guild_id),
-                anchor.expected_last_fed_at,
-                anchor.expected_hunger,
-                anchor.expected_dig_work_units,
-                anchor.expected_dig_work_at,
-            ],
-        )? == 1)
-    }
-
     pub fn revive_with_aegis(
         &self,
         request: AegisReviveRequest,
@@ -2499,9 +2431,9 @@ mod tests {
 
     use super::{
         ActivatePetRequest, AdoptPetRequest, AegisReviveRequest, AnchorGuard, BuySuppliesRequest,
-        DeathClaimOutcome, DeathClaimRequest, FeedPetRequest, HungerTopUpRequest, PetRepository,
-        PetRepositoryError, PetRepositoryFailure, SacrificePetRequest, SaltLickRequest,
-        TrinketPurchaseOutcome, TrinketPurchaseRequest, UpgradeEggRequest,
+        DeathClaimOutcome, DeathClaimRequest, FeedPetRequest, PetRepository, PetRepositoryError,
+        PetRepositoryFailure, SacrificePetRequest, SaltLickRequest, TrinketPurchaseOutcome,
+        TrinketPurchaseRequest, UpgradeEggRequest,
     };
 
     const NOW: i64 = 1_800_000_000;
@@ -5000,13 +4932,6 @@ mod tests {
                     params![NOW + 30, second.pet_id],
                 )
                 .unwrap();
-            let active_other = fixture.adopt(AdoptOptions {
-                discord_id: 200,
-                name: "Other",
-                now: NOW + 40,
-                ..AdoptOptions::default()
-            });
-
             assert_eq!(
                 fixture
                     .repository
@@ -5038,47 +4963,6 @@ mod tests {
                 ["common_cama"],
                 "an egg is not raised until it hatches"
             );
-            assert_eq!(
-                fixture
-                    .repository
-                    .get_active_pets_for(&[200, 999, 200], Some(TEST_GUILD_ID))
-                    .unwrap()
-                    .into_iter()
-                    .map(|pet| pet.pet_id)
-                    .collect::<Vec<_>>(),
-                [active_other.pet_id]
-            );
-        }
-
-        #[test]
-        fn hunger_top_up_is_optimistic_and_moves_dig_snapshot_atomically() {
-            let fixture = rich_fixture();
-            let pet = fixture.hatch(&fixture.adopt_standard(), "common_cama");
-            let request = HungerTopUpRequest {
-                pet_id: pet.pet_id,
-                guild_id: Some(TEST_GUILD_ID),
-                anchor: AnchorGuard {
-                    expected_last_fed_at: pet.last_fed_at,
-                    expected_hunger: pet.hunger_at_last_fed,
-                    expected_dig_work_units: Some(pet.dig_work_units),
-                    expected_dig_work_at: Some(pet.dig_work_at),
-                    new_dig_work_units: Some(12),
-                    new_dig_work_at: Some(NOW + 9),
-                },
-                new_last_fed_at: NOW + 10,
-                new_hunger: 90,
-            };
-            assert!(fixture.repository.apply_hunger_top_up(request).unwrap());
-            assert!(!fixture.repository.apply_hunger_top_up(request).unwrap());
-            let fresh = fixture
-                .repository
-                .get_pet_by_id(pet.pet_id, Some(TEST_GUILD_ID))
-                .unwrap()
-                .unwrap();
-            assert_eq!(fresh.last_fed_at, NOW + 10);
-            assert_eq!(fresh.hunger_at_last_fed, 90);
-            assert_eq!(fresh.dig_work_units, 12);
-            assert_eq!(fresh.dig_work_at, NOW + 9);
         }
     }
 

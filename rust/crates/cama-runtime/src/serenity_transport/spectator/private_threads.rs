@@ -280,7 +280,6 @@ async fn discover_archived_in_parent(
     Err("Private spectator thread recovery scan is incomplete.".into())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn ensure(
     http: &Arc<Http>,
     guild: u64,

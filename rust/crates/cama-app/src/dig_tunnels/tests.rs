@@ -223,13 +223,6 @@ fn orphan_perks_aggregator_sums_duplicate_stacks() {
 }
 
 #[test]
-fn test_crowns_for_all_levels() {
-    assert_eq!(PRESTIGE_CROWNS.len(), MAX_PRESTIGE as usize + 1);
-    assert!(PRESTIGE_CROWNS[0].is_empty());
-    assert!(PRESTIGE_CROWNS[1..].iter().all(|crown| !crown.is_empty()));
-}
-
-#[test]
 fn test_get_ascension_effects_level_0() {
     assert!(ascension_effects(0).is_empty());
 }

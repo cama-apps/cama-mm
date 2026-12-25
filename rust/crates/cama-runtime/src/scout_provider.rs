@@ -408,7 +408,6 @@ impl ScoutHandler {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_links(
         &self,
         guild_id: i64,

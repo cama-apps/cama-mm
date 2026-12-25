@@ -93,7 +93,6 @@ const RATE_LIMIT: usize = 6;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(180);
 const CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(60);
-const PET_FLAVOR_AI_DEFAULT: bool = false;
 /// Shown privately when a move button outlives its battle: the fight already
 /// ended, or a restart dropped the process-local battle view.
 const BATTLE_INACTIVE_MESSAGE: &str = "This brawl is no longer active.";
@@ -136,7 +135,7 @@ impl PetRegistrationProvider {
         let flavor = Arc::new(ProductionPetFlavorRuntime::new(
             &database_path,
             ai_service,
-            config.values.ai_features_enabled || PET_FLAVOR_AI_DEFAULT,
+            config.values.ai_features_enabled,
         ));
         let profit_deductions =
             ProfitDeductionSource::from_config(config, database_path.clone(), vanity_tax);

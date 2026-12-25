@@ -20,9 +20,9 @@ pub use auth::{
     AuthError, AuthenticatedSteam, GuardConfirmation, SteamAuth, SteamAuthConfig, SteamSession,
 };
 pub use lobby::{
-    DotaSteamClient, DotaSteamError, DotaSteamEvent, LivePlayer, LiveScoreboard, LiveTeam,
-    LobbyConfig, LobbyLaunchHistory, LobbyMember, LobbyOutcome, LobbySnapshot, LobbyState,
-    MatchDetails, MatchMetadataLocation, MatchPlayer, MatchReplay, MatchTeam, Team,
+    DotaSteamClient, DotaSteamError, DotaSteamEvent, LobbyConfig, LobbyLaunchHistory, LobbyMember,
+    LobbyOutcome, LobbySnapshot, LobbyState, MatchDetails, MatchMetadataLocation, MatchPlayer,
+    MatchReplay, MatchTeam, Team,
 };
 
 /// Dota 2's Steam app ID.

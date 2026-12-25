@@ -1075,7 +1075,6 @@ async fn test_multiple_concurrent_calls_only_one_creates() {
 fn queued_lobby(created_at: &str, joined_at: &[&str]) -> LobbySnapshot {
     let instant = |value: &str| value.parse::<DateTime<Utc>>().expect("RFC 3339 instant");
     let players = users(1..=i64::try_from(joined_at.len()).expect("small roster"));
-    #[allow(clippy::cast_precision_loss)]
     let player_join_times = players
         .iter()
         .copied()

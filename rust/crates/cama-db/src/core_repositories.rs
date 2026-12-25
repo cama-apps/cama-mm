@@ -626,6 +626,7 @@ impl PlayerRepository {
         Ok(ordered)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_balance(
         &self,
         discord_id: i64,

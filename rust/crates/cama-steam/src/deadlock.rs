@@ -217,13 +217,6 @@ impl fmt::Debug for DeadlockSteamClient {
     }
 }
 impl DeadlockSteamClient {
-    pub async fn connect(
-        config: &SteamAuthConfig,
-        cache_types: DeadlockCacheTypes,
-    ) -> Result<Self, DeadlockSteamError> {
-        cache_types.validate()?;
-        Self::from_authenticated(SteamAuth::connect(config).await?, cache_types).await
-    }
     /// Verify the dedicated account before announcing Deadlock game presence.
     /// A mistaken username/session must never displace a running Dota host.
     pub async fn connect_for_account(

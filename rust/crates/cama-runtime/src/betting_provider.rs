@@ -562,8 +562,8 @@ pub struct BettingRegistrationProvider {
     handler: Arc<BettingInteractionHandler>,
 }
 
-pub const BETTING_VIEW_TIMEOUT_WORKER_NAME: &str = "betting-view-timeouts";
-pub const BETTING_VIEW_TIMEOUT_WAKE_INTERVAL: Duration = Duration::from_secs(1);
+const BETTING_VIEW_TIMEOUT_WORKER_NAME: &str = "betting-view-timeouts";
+const BETTING_VIEW_TIMEOUT_WAKE_INTERVAL: Duration = Duration::from_secs(1);
 
 impl BettingRegistrationProvider {
     #[must_use]
@@ -3144,7 +3144,6 @@ impl BettingInteractionHandler {
             .await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn gamba(
         &self,
         user_id: i64,

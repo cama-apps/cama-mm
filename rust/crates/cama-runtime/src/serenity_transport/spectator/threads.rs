@@ -56,7 +56,6 @@ fn check_active(thread: &GuildChannel) -> Result<(), String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn audit_parent_and_starter(
     http: &Arc<Http>,
     guild: u64,

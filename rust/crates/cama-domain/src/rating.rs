@@ -489,13 +489,8 @@ impl CamaRatingSystem {
     }
 
     #[must_use]
-    pub fn rating_uncertainty_percentage(&self, rd: f64) -> f64 {
-        crate::formatting::python_round_decimals((rd / MAX_GLICKO_RD * 100.0).min(100.0), 1)
-    }
-
-    #[must_use]
     pub fn get_rating_uncertainty_percentage(&self, rd: f64) -> f64 {
-        self.rating_uncertainty_percentage(rd)
+        crate::formatting::python_round_decimals((rd / MAX_GLICKO_RD * 100.0).min(100.0), 1)
     }
 }
 
@@ -885,8 +880,8 @@ mod tests {
     #[test]
     fn test_rating_uncertainty_percentage() {
         let system = CamaRatingSystem::default();
-        let low = system.rating_uncertainty_percentage(30.0);
-        let high = system.rating_uncertainty_percentage(350.0);
+        let low = system.get_rating_uncertainty_percentage(30.0);
+        let high = system.get_rating_uncertainty_percentage(350.0);
         assert!((0.0..=100.0).contains(&low) && low < 50.0);
         assert!((0.0..=100.0).contains(&high) && high > 50.0);
         assert!(high > low);

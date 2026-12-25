@@ -1068,7 +1068,6 @@ where
         summary
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn discover_loaded(
         &self,
         internal_match: &InternalMatch,

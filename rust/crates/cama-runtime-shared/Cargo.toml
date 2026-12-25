@@ -13,13 +13,11 @@ default = ["runtime-test-all"]
 runtime-test-all = [
     "runtime-test-core",
     "runtime-test-dig",
-    "runtime-test-dota",
     "runtime-test-draft",
     "runtime-test-match",
 ]
 runtime-test-core = []
 runtime-test-dig = []
-runtime-test-dota = []
 runtime-test-draft = []
 runtime-test-match = []
 test-support = ["cama-runtime-core/test-support"]
@@ -32,7 +30,6 @@ cama-domain = { path = "../cama-domain" }
 cama-runtime-core = { path = "../cama-runtime-core", default-features = false }
 fs2.workspace = true
 getrandom.workspace = true
-gif.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -42,7 +39,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 cama-app = { path = "../cama-app", features = ["test-support"] }
-cama-app-dig = { path = "../cama-app-dig", features = ["test-support"] }
 cama-db = { path = "../cama-db", features = ["test-support"] }
 cama-runtime-core = { path = "../cama-runtime-core", default-features = false, features = ["test-support"] }
 fastrand.workspace = true

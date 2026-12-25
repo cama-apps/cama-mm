@@ -786,20 +786,6 @@ mod passive_dig_work {
     }
 
     #[test]
-    fn match_top_up_settles_before_moving_the_hunger_anchor() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_common(&mut service, "Blep");
-        clock.set(pet.hatched_at + 2 * DAY);
-
-        let fed = service.on_match_win(&[OWNER], Some(GUILD));
-
-        assert_eq!(fed.len(), 1);
-        let settled = stored(&mut service, pet.pet_id);
-        assert_eq!(settled.dig_work_units, 22 * DAY + DAY / 5);
-        assert_eq!(settled.dig_work_at, clock.now());
-    }
-
-    #[test]
     fn starvation_settles_only_the_productive_lifetime() {
         let (mut service, clock) = fixture();
         let pet = adopt_common(&mut service, "Blep");
@@ -1177,57 +1163,6 @@ mod gacha {
             stored(&mut service, pet.pet_id).accessory.as_deref(),
             Some("red_bow")
         );
-    }
-}
-
-mod match_hook {
-    use super::*;
-
-    #[test]
-    fn win_feeds_living_pets_and_skips_eggs() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_common(&mut service, "Blep");
-        clock.set(pet.hatched_at + 2 * DAY);
-
-        let fed = service.on_match_win(&[OWNER, 555], Some(GUILD));
-
-        assert_eq!(fed.len(), 1);
-        assert_eq!(fed[0].0.pet_id, pet.pet_id);
-        assert_eq!(fed[0].1, 10);
-        assert_eq!(fed[0].0.last_fed_at, clock.now());
-        assert_eq!(fed[0].0.hunger_at_last_fed, 70);
-        assert_eq!(service.status(OWNER, Some(GUILD)).unwrap().hunger, 70);
-    }
-
-    #[test]
-    fn win_reports_only_fullness_actually_applied() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_common(&mut service, "Blep");
-        clock.set(pet.hatched_at + DAY / 4);
-
-        let fed = service.on_match_win(&[OWNER], Some(GUILD));
-
-        assert_eq!(fed[0].1, 5);
-        assert_eq!(service.status(OWNER, Some(GUILD)).unwrap().hunger, 100);
-    }
-
-    #[test]
-    fn pack_cama_gets_bonus() {
-        let (mut service, clock) = fixture();
-        let pet = adopt_species(&mut service, "Donkey", "courier_cama", "standard");
-        clock.set(pet.hatched_at + 2 * DAY);
-
-        let fed = service.on_match_win(&[OWNER], Some(GUILD));
-
-        assert_eq!(fed[0].1, 15);
-        assert_eq!(fed[0].0.hunger_at_last_fed, 75);
-    }
-
-    #[test]
-    fn hook_never_raises() {
-        let (mut service, _clock) = fixture();
-        service.execute("DROP TABLE pets", []);
-        assert!(service.on_match_win(&[OWNER], Some(GUILD)).is_empty());
     }
 }
 

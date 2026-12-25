@@ -158,7 +158,6 @@ pub(crate) async fn capture_map(
 
 /// Store fresh, policy-qualified PNGs for postgame publication.
 #[cfg(any(feature = "test-support", all(test, feature = "runtime-test-match")))]
-#[allow(clippy::too_many_arguments)]
 pub async fn capture(
     database: PathBuf,
     guild: i64,
@@ -173,7 +172,6 @@ pub async fn capture(
     })
     .await?
 }
-#[allow(clippy::too_many_arguments)]
 fn capture_sync(
     database: &Path,
     guild: i64,
@@ -244,7 +242,6 @@ fn capture_sync(
 }
 
 /// Called only after the enriched summary message was acknowledged by Discord.
-#[allow(clippy::too_many_arguments)]
 pub async fn queue_after_summary(
     database: PathBuf,
     guild: i64,

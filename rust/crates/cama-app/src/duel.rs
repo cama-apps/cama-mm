@@ -482,7 +482,6 @@ where
     R: DuelRepositoryPort,
     E: DuelEvolutionPort,
 {
-    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &mut self,
         guild_id: i64,

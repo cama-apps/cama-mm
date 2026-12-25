@@ -697,7 +697,6 @@ where
             }
         }
         candidate.players.insert(player_id);
-        #[allow(clippy::cast_precision_loss)]
         candidate
             .player_join_times
             .insert(player_id, joined_at_ns as f64 / 1_000_000_000.0);

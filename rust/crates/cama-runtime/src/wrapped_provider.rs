@@ -984,7 +984,6 @@ fn prefetch_ids(raw: &WrappedRawData, target_id: i64, awards: &[StoryAward]) -> 
 #[derive(Clone, Debug)]
 struct StoryAward {
     discord_id: i64,
-    username: String,
     title: &'static str,
     stat: String,
     flavor: String,
@@ -1069,7 +1068,7 @@ fn assemble_slides(
     let target_display_name = readable_player_name(target_display_name).unwrap_or(UNKNOWN_PLAYER);
     let year_label = format!("Cama Wrapped {year}");
     let mut slides = Vec::new();
-    let display_name = |id: i64, _fallback: &str| {
+    let display_name = |id: i64| {
         profiles
             .get(&id)
             .map(|profile| profile.display_name.as_str())
@@ -1122,7 +1121,7 @@ fn assemble_slides(
     {
         server.lines.push(format!(
             "MOST GAMES - {} - {}W {}L ({})",
-            display_name(player.discord_id, &player.discord_username),
+            display_name(player.discord_id),
             player.wins,
             player.losses,
             win_rate(player).map_or_else(
@@ -1178,7 +1177,7 @@ fn assemble_slides(
             .map(|award| {
                 format!(
                     "{} - {} - {} - {}",
-                    display_name(award.discord_id, &award.username),
+                    display_name(award.discord_id),
                     award.title,
                     award.stat,
                     award.flavor,
@@ -2437,7 +2436,6 @@ fn generate_awards(
     #[derive(Clone)]
     struct HeroAwardCandidate {
         discord_id: i64,
-        username: String,
         hero_id: i64,
         picks: i64,
         one_trick_percent: f64,
@@ -2456,19 +2454,18 @@ fn generate_awards(
             continue;
         };
         let total_games = heroes.iter().map(|hero| hero.picks).sum::<i64>();
-        let Some(player) = raw
+        if !raw
             .player_stats
             .iter()
-            .find(|player| player.discord_id == discord_id)
-        else {
+            .any(|player| player.discord_id == discord_id)
+        {
             continue;
-        };
+        }
         if total_games < minimum_games as i64 {
             continue;
         }
         hero_candidates.push(HeroAwardCandidate {
             discord_id,
-            username: player.discord_username.clone(),
             hero_id: top_hero.hero_id,
             picks: top_hero.picks,
             one_trick_percent: if total_games > 0 {
@@ -2484,7 +2481,6 @@ fn generate_awards(
     {
         awards.push(StoryAward {
             discord_id: candidate.discord_id,
-            username: candidate.username.clone(),
             title: "Most focused hero pool",
             stat: format!(
                 "{} on {}",
@@ -2499,7 +2495,6 @@ fn generate_awards(
     {
         awards.push(StoryAward {
             discord_id: candidate.discord_id,
-            username: candidate.username.clone(),
             title: "Most heroes played",
             stat: count_noun(candidate.unique_heroes as i64, "hero", "heroes"),
             flavor: random_flavor("award_jack_of_all_trades"),
@@ -2532,7 +2527,6 @@ fn generate_awards(
     {
         awards.push(StoryAward {
             discord_id: row.discord_id,
-            username: row.discord_username.clone(),
             title: "Most bets against",
             stat: format!("{} bets", row.bets_against),
             flavor: random_flavor("award_punching_bag"),
@@ -2567,7 +2561,6 @@ fn push_award(
 ) {
     awards.push(StoryAward {
         discord_id: row.discord_id,
-        username: row.discord_username.clone(),
         title,
         stat,
         flavor: random_flavor(flavor_key),
@@ -2581,7 +2574,6 @@ fn rating_award(
 ) -> StoryAward {
     StoryAward {
         discord_id: row.discord_id,
-        username: row.discord_username.clone(),
         title,
         stat,
         flavor: random_flavor(flavor_key),
@@ -2595,7 +2587,6 @@ fn betting_award(
 ) -> StoryAward {
     StoryAward {
         discord_id: row.discord_id,
-        username: row.discord_username.clone(),
         title,
         stat,
         flavor: random_flavor(flavor_key),
@@ -2604,7 +2595,6 @@ fn betting_award(
 fn bankruptcy_award(row: &WrappedBankruptcy) -> StoryAward {
     StoryAward {
         discord_id: row.discord_id,
-        username: row.discord_username.clone(),
         title: "Most bankruptcies",
         stat: format!(
             "{} bankruptcies all-time; active this year",

@@ -456,7 +456,6 @@ struct Planner<'transaction, 'connection> {
 
 /// Freeze all Draft financial intents while the pending-link transaction owns
 /// SQLite's writer lock.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn freeze_financial_setup_plan(
     transaction: &Transaction<'_>,
     completion_key: &str,
@@ -560,7 +559,6 @@ pub(crate) fn freeze_financial_setup_plan(
 
 /// Expand a schema-v2 top-level plan seed into its complete frozen plan while
 /// preserving every unknown top-level field semantically.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn freeze_finalization_plan_json(
     transaction: &Transaction<'_>,
     completion_key: &str,

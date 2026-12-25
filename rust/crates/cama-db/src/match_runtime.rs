@@ -763,7 +763,6 @@ impl PendingMatchRepository {
     }
 
     /// Apply and journal an operator betting control in one writer transaction.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_betting_suspended_audited(
         &self,
         guild_id: i64,

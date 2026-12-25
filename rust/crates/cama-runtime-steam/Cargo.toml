@@ -11,13 +11,11 @@ path = "../cama-runtime/src/steam_lib.rs"
 [features]
 default = ["runtime-test-all"]
 runtime-test-all = [
-    "runtime-test-core",
     "runtime-test-dig",
     "runtime-test-dota",
     "runtime-test-draft",
     "runtime-test-match",
 ]
-runtime-test-core = []
 runtime-test-dig = []
 runtime-test-dota = []
 runtime-test-draft = []
@@ -46,7 +44,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 cama-app = { path = "../cama-app", features = ["test-support"] }
-cama-app-dig = { path = "../cama-app-dig", features = ["test-support"] }
 cama-db = { path = "../cama-db", features = ["test-support"] }
 cama-runtime-core = { path = "../cama-runtime-core", default-features = false, features = ["test-support"] }
 cama-runtime-shared = { path = "../cama-runtime-shared", default-features = false, features = ["test-support"] }

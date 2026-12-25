@@ -145,7 +145,6 @@ impl PackageDealRepository {
     }
 
     /// Atomically choose introductory/active pricing, debit, and top up a deal.
-    #[allow(clippy::too_many_arguments)]
     pub fn purchase_deal(
         &self,
         guild_id: Option<i64>,

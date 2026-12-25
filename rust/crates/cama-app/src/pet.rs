@@ -14,9 +14,9 @@ use cama_db::pet_evolution_repository::{PetEvolutionRepository, PetEvolutionRepo
 use cama_db::pet_keepsake_repository::{PetKeepsakeRepository, PetKeepsakeRepositoryError};
 use cama_db::pet_repository::{
     ActivatePetOutcome, ActivatePetRequest, AdoptPetRequest, AegisReviveRequest, AnchorGuard,
-    BuySuppliesRequest, DeathClaimRequest, FeedPetRequest, HungerTopUpRequest, PetRepository,
-    PetRepositoryError, PetRepositoryFailure, SacrificePetRequest, SaltLickRequest,
-    TrinketPurchaseRequest, UpgradeEggRequest,
+    BuySuppliesRequest, DeathClaimRequest, FeedPetRequest, PetRepository, PetRepositoryError,
+    PetRepositoryFailure, SacrificePetRequest, SaltLickRequest, TrinketPurchaseRequest,
+    UpgradeEggRequest,
 };
 use cama_domain::clock::Clock;
 use cama_domain::game_date::{GameDateError, game_date_for_timestamp};
@@ -24,13 +24,13 @@ use cama_domain::pet::{
     ACCESSORIES, AEGIS_REVIVE_HUNGER, DIG_WORK_CAP_BLOCKS, DIG_WORK_RATE_CONTENT,
     DIG_WORK_RATE_HAPPY, DIG_WORK_RATE_HUNGRY, DIG_WORK_UNITS_PER_BLOCK, EGG_HATCH_SECONDS,
     EvolutionNotice, FEED_CAP_PER_DAY, FOOD_ITEMS, FeedOutcome, GILDED_EGG_PREMIUM,
-    GILDED_TIER_WEIGHTS, HatchNotice, MATCH_WIN_HUNGER, MAX_BUY_QTY, MAX_HUNGER, MAX_LIVING_PETS,
-    PET_NAME_MAX_LEN, PET_SWITCH_COOLDOWN_SECONDS, PET_SWITCH_COST, PITY_THRESHOLD,
-    PITY_TIER_WEIGHTS, Pet, PetDigWork, PetError, PetMood, PetStage, PetStatus, REFUND_MULT_MAX,
-    REFUND_MULT_MIN, RENAME_COST, RefundNotice, RefundPayout, SALT_LICK,
-    SALT_LICK_DURATION_SECONDS, SPECIES, SUPPLY_STACK_CAP, SpeciesTier, TRINKET_COST,
-    TRINKET_DUPE_REFUND, TierWeights, TrinketOutcome, UNHATCHED_SPECIES, adoption_fee, food_cost,
-    get_species, sacrifice_tier_weights, species_ids_by_tier,
+    GILDED_TIER_WEIGHTS, HatchNotice, MAX_BUY_QTY, MAX_HUNGER, MAX_LIVING_PETS, PET_NAME_MAX_LEN,
+    PET_SWITCH_COOLDOWN_SECONDS, PET_SWITCH_COST, PITY_THRESHOLD, PITY_TIER_WEIGHTS, Pet,
+    PetDigWork, PetError, PetMood, PetStage, PetStatus, REFUND_MULT_MAX, REFUND_MULT_MIN,
+    RENAME_COST, RefundNotice, RefundPayout, SALT_LICK, SALT_LICK_DURATION_SECONDS, SPECIES,
+    SUPPLY_STACK_CAP, SpeciesTier, TRINKET_COST, TRINKET_DUPE_REFUND, TierWeights, TrinketOutcome,
+    UNHATCHED_SPECIES, adoption_fee, food_cost, get_species, sacrifice_tier_weights,
+    species_ids_by_tier,
 };
 use cama_domain::pet_keepsakes::{AlbumEntry, DiaryEntry, GiftReceipt};
 use chrono::{Datelike, NaiveDate};
@@ -951,52 +951,6 @@ where
             DIARY_PAGE_SIZE + 1,
             (page - 1) * DIARY_PAGE_SIZE,
         )?)
-    }
-
-    pub fn on_match_win(&mut self, winner_ids: &[i64], guild_id: Option<i64>) -> Vec<(Pet, i64)> {
-        let Ok(pets) = self.store.get_active_pets_for(winner_ids, guild_id) else {
-            return Vec::new();
-        };
-        let now = self.clock.now();
-        let mut results = Vec::new();
-        for pet in pets {
-            let Ok(Some(living)) = self.resolve_starvation(pet, now) else {
-                continue;
-            };
-            if now < living.hatched_at {
-                continue;
-            }
-            let amount = MATCH_WIN_HUNGER + get_species(&living.species).match_feed_bonus;
-            let current = living.current_hunger(now, self.decay_per_day);
-            let new_hunger = (current + amount).min(MAX_HUNGER);
-            let applied_amount = new_hunger - current;
-            let Ok((work_units, work_at)) = self.dig_work_settlement(&living, now) else {
-                continue;
-            };
-            let request = HungerTopUpRequest {
-                pet_id: living.pet_id,
-                guild_id: Some(living.guild_id),
-                anchor: AnchorGuard {
-                    expected_last_fed_at: living.last_fed_at,
-                    expected_hunger: living.hunger_at_last_fed,
-                    expected_dig_work_units: Some(living.dig_work_units),
-                    expected_dig_work_at: Some(living.dig_work_at),
-                    new_dig_work_units: Some(work_units),
-                    new_dig_work_at: Some(work_at),
-                },
-                new_last_fed_at: now,
-                new_hunger,
-            };
-            if self.store.apply_hunger_top_up(request).unwrap_or(false) {
-                let mut fresh = living;
-                fresh.last_fed_at = now;
-                fresh.hunger_at_last_fed = new_hunger;
-                fresh.dig_work_units = work_units;
-                fresh.dig_work_at = work_at;
-                results.push((fresh, applied_amount));
-            }
-        }
-        results
     }
 
     /// Settle every lapsed pet and unpaid refund week, then return all that

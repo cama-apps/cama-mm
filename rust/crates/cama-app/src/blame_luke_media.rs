@@ -319,7 +319,6 @@ impl Canvas {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn outline_rect(
         &mut self,
         left: i32,
