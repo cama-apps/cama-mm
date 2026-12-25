@@ -443,6 +443,8 @@ fn hero_stats(hero: &LiveMapHero) -> String {
 }
 
 fn cached_item(cache: &Path, item_id: u32) -> Option<RasterImage> {
+    // Note: OnceLock permanently caches an empty map for the process lifetime
+    // if dotabase fails to open on the first render.
     static ITEM_URLS: OnceLock<BTreeMap<u32, String>> = OnceLock::new();
     let urls = ITEM_URLS.get_or_init(|| {
         DotabaseSqliteSource::production()

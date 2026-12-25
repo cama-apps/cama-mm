@@ -1081,6 +1081,9 @@ impl SpectatorWorker {
         map: &PendingMap,
         now: i64,
     ) -> Option<&'static str> {
+        // `created_at` uses the injected `now` while `source_fetched_at` uses
+        // wall-clock `Utc::now()` so synthetic test clocks remain compatible
+        // with live observation timestamps.
         if now.saturating_sub(map.created_at) > 90
             || map
                 .source_fetched_at

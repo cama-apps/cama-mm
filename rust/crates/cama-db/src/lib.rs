@@ -3,6 +3,13 @@
 //! The startup schema manager owns creation and migration before repository
 //! construction. Repository slices depend on this crate so Cargo can compile
 //! them independently while retaining one schema authority.
+//!
+//! # Storage conventions
+//!
+//! - Legacy and DM-safe tables normalize `Option<i64>` `guild_id` to `0`, while
+//!   guild-only repositories require positive `guild_id` values directly.
+//! - Discord-account queries generally assume real snowflakes (`discord_id > 0`);
+//!   callers must not pass sentinel zero IDs into guild-scoped tables.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

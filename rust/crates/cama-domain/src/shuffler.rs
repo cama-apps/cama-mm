@@ -1728,6 +1728,8 @@ impl BalancedShuffler {
                 };
                 count!(self.branch_matchups_evaluated);
                 let total_score = best.score + recent_penalty + combo_penalty;
+                // Intentionally keep the first-seen assignment on exact ties;
+                // empty assignments arrive as `score = f64::INFINITY, pair = None`.
                 if total_score >= best_score {
                     continue;
                 }

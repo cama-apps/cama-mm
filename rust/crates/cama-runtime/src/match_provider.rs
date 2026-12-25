@@ -265,6 +265,7 @@ pub struct HostedMatchFinalizationGuard {
 }
 
 struct HostedFinalizationLease {
+    /// Process-local guard assuming single-process (`process_lock`) ownership.
     finalizing_matches: Arc<Mutex<BTreeSet<(i64, i64)>>>,
     key: (i64, i64),
 }

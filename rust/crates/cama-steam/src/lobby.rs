@@ -1011,7 +1011,9 @@ impl DotaSteamClient {
 
     /// Send a launch only while the exact authorized observation remains fresh.
     /// Hold the cache read lock through enqueueing so an update cannot replace
-    /// the checked state between validation and the command send.
+    /// the checked state between validation and the command send. There is no
+    /// send timeout here; callers rely on `steam-vent`'s bounded outbound
+    /// channel not stalling and heartbeat shutdown closing it on failure.
     pub async fn launch_lobby_checked(
         &self,
         lobby_id: u64,

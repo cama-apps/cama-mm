@@ -115,6 +115,10 @@ struct SessionFile {
 /// store, but with private atomic writes.  Steam Guard machine tokens are
 /// bearer credentials and must not be exposed through a default 0644 file or a
 /// predictable temporary file.
+///
+/// Multiple accounts sharing one directory share `machine_tokens.json` with
+/// unlocked read-modify-write, assuming single-writer process ownership per
+/// directory.
 struct SecureFileGuardDataStore {
     path: PathBuf,
 }

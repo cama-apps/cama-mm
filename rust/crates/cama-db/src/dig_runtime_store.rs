@@ -58,6 +58,7 @@ pub struct DigRuntimeTunnel {
     pub prestige_level: i64,
     pub prestige_perks: String,
     pub boss_progress: String,
+    /// JSON object tracking per-boss attempt counts (`"{}"` when empty).
     pub boss_attempts: String,
     pub route_state: Option<String>,
     pub injury_state: Option<String>,
@@ -86,6 +87,7 @@ pub struct DigRuntimeTunnel {
     pub auto_buy_hard_hat: bool,
     pub auto_buy_grappling_hook: bool,
     pub trap_active: bool,
+    /// Stored in SQLite as integer `0` (used) / `1` (available); mapped to `bool` here.
     pub trap_free_today: bool,
     pub trap_date: Option<String>,
     pub insured_until: Option<i64>,

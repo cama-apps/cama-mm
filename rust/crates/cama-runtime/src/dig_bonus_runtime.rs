@@ -150,6 +150,8 @@ impl DigBonusWheelPort for BettingDigBonusWheelPort {
                 responder,
             )
             .await
+            // Map all wheel errors conservatively to Ambiguous so callers do not
+            // blindly retry a spin that may already have committed.
             .map_err(DigBonusWheelFailure::Ambiguous)
     }
 }
@@ -357,6 +359,8 @@ impl DigBonusRuntime {
         }
     }
 
+    /// Replace the player-name resolver. Must be called before cloning;
+    /// panics via `Arc::get_mut` if already shared.
     #[must_use]
     pub fn with_player_names(mut self, player_names: Arc<dyn GuildPlayerNameResolver>) -> Self {
         Arc::get_mut(&mut self.state)

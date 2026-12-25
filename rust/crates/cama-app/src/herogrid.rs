@@ -728,6 +728,7 @@ impl<P: HeroGridDataPort> HeroGridCommandService<P> {
             title,
             description: format!(
                 "{} players | min {min_games} games per hero",
+                // Uses deduplicated display-name entries as pinned by tests.
                 player_names.len()
             ),
             footer:

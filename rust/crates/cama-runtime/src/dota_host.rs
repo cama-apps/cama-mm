@@ -67,6 +67,10 @@ const PUBLIC_LOBBY_VISIBILITY: i32 = 0;
 // newer than the launch timeout. Keep the observation window strictly shorter.
 const GC_OBSERVATION_MAX_AGE: Duration = Duration::from_secs(45);
 const LAUNCH_CONFIRMATION_TIMEOUT_SECONDS: i64 = 90;
+const _: () = assert!(
+    GC_OBSERVATION_MAX_AGE.as_secs() < LAUNCH_CONFIRMATION_TIMEOUT_SECONDS as u64,
+    "GC observation freshness window must be shorter than the launch confirmation timeout"
+);
 /// Same bound as server allocation: a launch never identified by Valve
 /// after this long needs an operator.
 const UNIDENTIFIED_LAUNCH_REVIEW_SECONDS: i64 = 300;
@@ -253,6 +257,11 @@ struct OperatorResolution {
     requested_at: i64,
 }
 
+/// Full-payload JSON state persisted in `dota_sessions.state_json`.
+///
+/// Writers must round-trip DB-injected `$.manual_record_override` and
+/// `$.betting_control_audit` fields intact and keep `skip_serializing_if` on
+/// optional keys because SQL/runtime checks test key presence directly.
 #[derive(Clone, Serialize, Deserialize)]
 struct SessionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]

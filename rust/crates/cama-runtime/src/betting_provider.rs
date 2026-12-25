@@ -682,6 +682,9 @@ struct BettingViewTimeoutWorker {
     handler: Arc<BettingInteractionHandler>,
 }
 
+/// Reconciles active disbursement ballots strictly at each daily game-day reset.
+/// Starting this worker between resets intentionally leaves open ballots
+/// untouched until the next reset boundary.
 struct DisbursementQuorumWorker(Arc<BettingInteractionHandler>);
 
 #[async_trait]

@@ -394,6 +394,8 @@ impl DigRegistrationProvider {
         })
     }
 
+    /// Replace the player-name resolver. Must be called before cloning the
+    /// provider; panics via `Arc::get_mut` if already shared.
     #[must_use]
     pub fn with_player_names(mut self, player_names: Arc<dyn GuildPlayerNameResolver>) -> Self {
         let handler = Arc::get_mut(&mut self.handler).expect("new Dig provider owns its handler");
@@ -8947,6 +8949,9 @@ fn relic_recycle_response(
     // Copies of an unequipped relic are interchangeable. Three of a kind is
     // the most a single recipe can consume; one menu per rarity keeps all
     // recipes selectable even when a player owns hundreds of copies.
+    // Note: Discord caps select menus at 25 options; Uncommon/Rare currently
+    // emit 24/25 (8 relics × 3 recipes), so adding another relic requires
+    // pagination or splitting before hitting 27 options.
     let mut copies = BTreeMap::new();
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for relic in panel.relics.iter().filter(|relic| !relic.equipped) {

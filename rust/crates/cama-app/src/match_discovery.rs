@@ -2350,6 +2350,7 @@ where
             Err(error) => return MatchEnrichmentServiceResult::failed(error.to_string()),
         };
         let fetched = match request.opendota_match_data {
+            // Caller-supplied match details intentionally do not trigger OpenDota parse requests.
             Some(details) => Ok(Some(details)),
             None => {
                 let fetched = self.opendota.match_details(request.valve_match_id);

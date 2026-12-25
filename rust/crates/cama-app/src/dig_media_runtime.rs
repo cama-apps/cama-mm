@@ -30,6 +30,8 @@ const SHOP_ICON_SIZE: usize = 80;
 const SHOP_ICON_GAP: usize = 6;
 const SHOP_COLUMNS: usize = 3;
 
+/// Pickaxe tier slugs aligned with tier index; 7 PNG assets exist on disk, so
+/// `"stormrend"` intentionally falls back to `"obsidian"` when loading art.
 pub const PICKAXE_SLUGS: [&str; 8] = [
     "wooden",
     "stone",

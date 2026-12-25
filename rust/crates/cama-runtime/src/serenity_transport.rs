@@ -2070,8 +2070,10 @@ impl InteractionResponder for DiscordResponder {
         .await
     }
 
-    /// A slash command shows "thinking". A control or form instead leaves its
-    /// message as it is, unless a form's answer is private.
+    /// A slash command shows "thinking" (type 5). A control always sends a
+    /// silent type-6 update ack regardless of `ephemeral` (call
+    /// `defer_thinking` explicitly when a component needs a visible thinking
+    /// reply); a modal sends type-6 unless `ephemeral` is `true`.
     async fn defer(&self, ephemeral: bool) -> Result<(), InteractionResponseError> {
         match self.origin {
             InteractionOrigin::Component(_) => {
@@ -2238,8 +2240,9 @@ enum InitialResponseClaim {
 /// acknowledgement watchdog.
 ///
 /// Every initial callback claims the single slot first, with an explicit
-/// in-flight state so two concurrent callbacks can never be sent; a response
-/// sent after the slot is taken becomes a follow-up or an original edit.
+/// in-flight state so two concurrent callbacks can never be sent. Once the slot
+/// is accepted, `respond` is silently rerouted to `followup` and `update` is
+/// silently rerouted to `edit_original`, which can mask handler ack bugs.
 struct CoordinatedResponder {
     inner: Arc<dyn InteractionResponder>,
     initial_state: AtomicU8,

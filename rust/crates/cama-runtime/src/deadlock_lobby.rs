@@ -20,6 +20,8 @@ impl DeadlockHandler {
         Ok(channel)
     }
 
+    /// Acquires the non-reentrant per-guild `lobby_lock`; helpers called under
+    /// this guard must not call back into `lobby_channel` or `publish`.
     pub(super) async fn lobby_channel(&self, guild: i64) -> Result<u64, String> {
         let lobby_lock = self.lobby_lock(guild);
         let _guard = lobby_lock.lock().await;

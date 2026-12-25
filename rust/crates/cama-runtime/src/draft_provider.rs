@@ -3756,9 +3756,11 @@ impl DraftHandler {
                 .entry((guild_id, session_id))
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone();
-            // Components hold this fence across their CAS and Discord
-            // publication.  Acquire it before the lobby lock so completion
-            // (which takes the reverse order) cannot deadlock at expiry.
+            // Components and completion share the same lock order:
+            // `draft_operation_lock` -> `lobbies.operation_lock` ->
+            // `lobby_provider::display_lock`. `lobbies.operation_lock` must be
+            // dropped before `refresh_first_game_pool_lobbies` to avoid
+            // self-deadlock.
             let _draft_operation_guard = draft_operation_lock.lock().await;
             let kind = snapshot.lobby_kind;
             let operation_lock = lobbies.operation_lock(guild_id, kind);

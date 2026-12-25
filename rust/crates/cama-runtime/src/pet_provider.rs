@@ -86,6 +86,7 @@ use crate::registration::{
 };
 use crate::reminder_provider::ReminderHooks;
 
+/// Deliberately omits a trailing colon so it routes both `pet:` and `pet_brawl:` components.
 const COMPONENT_PREFIX: &str = "pet";
 const GUILD_ONLY_MESSAGE: &str = "This command can only be used in a server.";
 const RATE_LIMIT: usize = 6;
@@ -195,6 +196,8 @@ impl PetRegistrationProvider {
         Self::new(database_path, config, discord, reminders, None, None)
     }
 
+    /// Replace the player-name resolver. Must be called before cloning the
+    /// provider; panics via `Arc::get_mut` if already shared.
     #[must_use]
     pub fn with_player_names(mut self, player_names: Arc<dyn GuildPlayerNameResolver>) -> Self {
         let handler = Arc::get_mut(&mut self.handler).expect("new pet provider owns its handler");

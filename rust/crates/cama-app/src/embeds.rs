@@ -1,4 +1,7 @@
 //! Discord-independent embed presentation models and builders.
+//!
+//! Callers are expected to supply resolved, sanitized player display names
+//! (never raw Discord IDs or unescaped user mentions) across app renderers.
 
 use std::collections::{BTreeMap, BTreeSet};
 

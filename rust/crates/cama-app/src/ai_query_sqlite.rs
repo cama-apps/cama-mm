@@ -1,10 +1,10 @@
 //! Existing-schema SQLite adapter for the natural-language `/ask` service.
 //!
-//! Generated SQL is validated by [`crate::ai_services::SQLQueryService`]. This
-//! adapter supplies the second safety boundary used by the Python runtime: the
-//! main database is opened read-only, `query_only` is enabled, result counts
-//! are bounded, and every guild-scoped table is shadowed by a filtered TEMP
-//! view before a generated query runs.
+//! Generated SQL is validated first by [`crate::ai_services::SQLQueryService`]
+//! (`validate_sql`). This adapter supplies defense-in-depth as a second safety
+//! boundary: the main database is opened read-only, `query_only` is enabled,
+//! result counts are bounded, and every guild-scoped table is shadowed by a
+//! filtered TEMP view before a generated query runs.
 //!
 //! The adapter is synchronous by design; runtime callers must invoke it on
 //! Tokio's blocking pool so SQLite work never runs on the async executor.
