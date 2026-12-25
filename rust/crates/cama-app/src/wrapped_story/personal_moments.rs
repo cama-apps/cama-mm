@@ -71,7 +71,7 @@ pub fn personal_moments(matches: &[PersonalMomentMatch]) -> PersonalStory {
                 key: "pings",
                 title: "Pings",
                 headline: "You had a lot to say.",
-                value: number(pings),
+                value: cama_domain::formatting::format_grouped(pings),
                 label: "recorded pings",
                 detail: format!(
                     "{:.1} pings per recorded game.",
@@ -106,7 +106,7 @@ pub fn personal_moments(matches: &[PersonalMomentMatch]) -> PersonalStory {
                 key: "comeback",
                 title: "Biggest comeback",
                 headline: "Your team won from behind.",
-                value: number(deficit as i64),
+                value: cama_domain::formatting::format_grouped(deficit as i64),
                 label: "team gold deficit overcome",
                 detail: "Your largest recorded team gold deficit in a win.".to_owned(),
                 coverage: coverage(comeback_games),
@@ -143,7 +143,7 @@ pub fn personal_moments(matches: &[PersonalMomentMatch]) -> PersonalStory {
                 key: "couriers",
                 title: "Courier kills",
                 headline: "Someone's items were late.",
-                value: number(couriers),
+                value: cama_domain::formatting::format_grouped(couriers),
                 label: "recorded courier kills",
                 detail: "Total enemy couriers killed.".to_owned(),
                 coverage: coverage(courier_games),
@@ -191,7 +191,7 @@ pub fn personal_moments(matches: &[PersonalMomentMatch]) -> PersonalStory {
                     key,
                     title,
                     headline,
-                    value: number(total),
+                    value: cama_domain::formatting::format_grouped(total),
                     label,
                     detail: format!("{detail} {:.0} per recorded game.", average),
                     coverage: coverage(count),
@@ -251,7 +251,7 @@ pub fn personal_moments(matches: &[PersonalMomentMatch]) -> PersonalStory {
                 } else {
                     "You bought Divine Rapiers."
                 },
-                value: number(rapiers),
+                value: cama_domain::formatting::format_grouped(rapiers),
                 label: if rapiers == 1 {
                     "Divine Rapier"
                 } else {
@@ -291,7 +291,7 @@ pub fn personal_moments(matches: &[PersonalMomentMatch]) -> PersonalStory {
                 key: "throw",
                 title: "Biggest lost lead",
                 headline: "Your team lost from ahead.",
-                value: number(lead as i64),
+                value: cama_domain::formatting::format_grouped(lead as i64),
                 label: "team gold lead, then a loss",
                 detail: "Your largest recorded team gold lead in a loss.".to_owned(),
                 coverage: coverage(throw_games),
@@ -367,7 +367,7 @@ pub fn personal_superlatives(matches: &[PersonalMomentMatch]) -> Vec<PersonalMom
                 key: "supporting_cast",
                 title: "Assist machine",
                 headline: "Your best game for assists.",
-                value: number(*peak),
+                value: cama_domain::formatting::format_grouped(*peak),
                 label: "assists in one game",
                 detail: "Your highest recorded assist total.".to_owned(),
                 coverage: coverage(assists.len()),
@@ -578,18 +578,6 @@ fn identity(matches: &[PersonalMomentMatch]) -> Option<PersonalMoment> {
         })
     });
     candidates.into_iter().next().map(|(_, moment)| moment)
-}
-
-fn number(value: i64) -> String {
-    let digits = value.to_string();
-    let mut output = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index != 0 && (digits.len() - index).is_multiple_of(3) {
-            output.push(',');
-        }
-        output.push(digit);
-    }
-    output
 }
 
 #[cfg(test)]

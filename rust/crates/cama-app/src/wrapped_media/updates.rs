@@ -224,18 +224,20 @@ fn bulleted(
         rise,
     );
     let advance = fitted * Face::Medium.leading();
+    let max_y = top as f32 + height as f32;
     let mut row = 0;
     for line in text.split('\n') {
-        let (_, rows) = stage.fit(line, Face::Medium, fitted, column, HEIGHT);
+        let (_, rows) = stage.fit(line, Face::Medium, fitted, column, height);
         if rows.is_empty() {
             continue;
         }
+        let center_y = top as f32 + fitted * 0.57 + row as f32 * advance;
+        if center_y > max_y {
+            break;
+        }
         let stagger = row as f32 * 0.05;
         if stage.ease(rise.0 + stagger, rise.1 + stagger) > 0.5 {
-            let center = (
-                left as f32 + 9.0,
-                top as f32 + fitted * 0.57 + row as f32 * advance,
-            );
+            let center = (left as f32 + 9.0, center_y);
             let half = fitted * 0.2;
             stage.canvas.polygon(
                 &[

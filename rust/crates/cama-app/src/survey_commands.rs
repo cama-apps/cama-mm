@@ -726,13 +726,16 @@ pub fn resolve_recipients(
             if role.guild_id != guild.guild_id {
                 return Err(RecipientError("That role is not in this server"));
             }
+            let mut seen = BTreeSet::new();
             role.members
                 .iter()
                 .filter(|member| {
-                    current
-                        .get(&member.discord_id)
-                        .is_some_and(|current_member| !member.bot && !current_member.bot)
+                    member.guild_id == guild.guild_id
+                        && current
+                            .get(&member.discord_id)
+                            .is_some_and(|current_member| !member.bot && !current_member.bot)
                         && (!registered_only || registered.contains(&member.discord_id))
+                        && seen.insert(member.discord_id)
                 })
                 .map(|member| member.discord_id)
                 .collect()

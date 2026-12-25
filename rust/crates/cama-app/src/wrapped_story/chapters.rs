@@ -339,7 +339,7 @@ pub fn gamba_cards(
     } else if summary.trough < 0 && summary.net > 0 {
         curve.lines.push(format!(
             "Largest net loss: {} JC.",
-            format_grouped(-summary.trough)
+            format_grouped(summary.trough.saturating_abs())
         ));
     }
     curve.series = summary.curve.clone();

@@ -528,7 +528,7 @@ pub fn hostile_percentage_loss(balance: i64, roll: f64, scale: f64) -> i64 {
 /// hostile losses scale first, then clamp to the victim's balance.
 #[must_use]
 pub fn hostile_flat_loss(amount: i64, balance: i64, scale: f64) -> i64 {
-    scale_minigame_jc_delta(amount as f64, scale).min(balance)
+    scale_minigame_jc_delta(amount as f64, scale).min(balance.max(0))
 }
 
 #[must_use]

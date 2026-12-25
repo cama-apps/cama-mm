@@ -236,7 +236,10 @@ pub(super) fn resample_region(
 /// Settle the still onto the black screen and darken its edges, as a film
 /// frame falls off toward its corners.
 fn vignette(mut art: PreparedArt) -> PreparedArt {
-    let (half_width, half_height) = (art.width as f32 / 2.0, art.width as f32 * 9.0 / 32.0);
+    let (half_width, half_height) = (
+        (art.width as f32 / 2.0).max(1.0),
+        (art.height as f32 / 2.0).max(1.0),
+    );
     for y in 0..art.height {
         for x in 0..art.width {
             let dx = (x as f32 + 0.5 - half_width) / half_width;

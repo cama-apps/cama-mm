@@ -733,8 +733,11 @@ impl DigSocialRuntimeService {
             .any(|relic| relic == "vendetta_coin")
         {
             let bonus_gross = 5;
-            let bonus =
-                scale_positive_dig_jc(economy.adjust_reward_at(guild_id, bonus_gross, now)?);
+            let bonus = economy
+                .adjust_reward_at(guild_id, bonus_gross, now)
+                .ok()
+                .map(scale_positive_dig_jc)
+                .unwrap_or(0);
             let reflect = ((damage as f64 * 0.5) as i64).max(1);
             self.apply_vendetta_side_effects(VendettaSideEffectRequest {
                 actor_id,
@@ -760,7 +763,7 @@ impl DigSocialRuntimeService {
             sabotage_hit: true,
             clue: Some(clue),
             is_reveal,
-            insurance_applied: reduction > 0.0,
+            insurance_applied: target.insured_until.is_some_and(|until| now < until),
             damage_reduced: reduction > 0.0,
             absorbed_by_aegis: false,
             protection_source: None,

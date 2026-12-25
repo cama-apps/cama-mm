@@ -222,12 +222,17 @@ impl<Matches: RatingComparisonMatchPort> RatingComparisonService<Matches> {
         let mut brier_sum = 0.0;
         let mut correct_count = 0;
         let mut log_loss_sum = 0.0;
+        let mut valid_count = 0_usize;
 
         for datum in match_data {
             let probability = match prediction_system {
                 PredictionSystem::Glicko => datum.glicko_radiant_prob,
                 PredictionSystem::OpenSkill => datum.openskill_radiant_prob,
             };
+            if !probability.is_finite() {
+                continue;
+            }
+            valid_count += 1;
             let outcome = f64::from(datum.radiant_won);
             brier_sum += (probability - outcome).powi(2);
             correct_count += usize::from((probability >= 0.5) == datum.radiant_won);
@@ -254,20 +259,29 @@ impl<Matches: RatingComparisonMatchPort> RatingComparisonService<Matches> {
             }
         }
 
-        let total_predictions = match_data.len();
+        let (brier_score, accuracy, log_loss) = if valid_count == 0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let divisor = valid_count as f64;
+            (
+                brier_sum / divisor,
+                correct_count as f64 / divisor,
+                log_loss_sum / divisor,
+            )
+        };
         RatingSystemStats {
             name,
-            total_predictions,
-            brier_score: brier_sum / total_predictions as f64,
-            accuracy: correct_count as f64 / total_predictions as f64,
+            total_predictions: valid_count,
+            brier_score,
+            accuracy,
             calibration_buckets: buckets,
-            log_loss: log_loss_sum / total_predictions as f64,
+            log_loss,
         }
     }
 
     #[must_use]
     pub const fn bucket_key(probability: f64) -> &'static str {
-        if probability < 0.1 {
+        if !probability.is_finite() || probability < 0.1 {
             "0-10%"
         } else if probability < 0.2 {
             "10-20%"

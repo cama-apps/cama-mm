@@ -1,4 +1,5 @@
 use cama_db::core_repositories::NewPlayer;
+use cama_db::loan_repository::LoanRepository;
 use tempfile::NamedTempFile;
 
 use super::*;

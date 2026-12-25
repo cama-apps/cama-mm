@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 
-use cama_domain::formatting::format_grouped;
 use cama_domain::pixel_font;
 use gif::{Encoder, Frame, Repeat};
 use thiserror::Error;
@@ -101,7 +100,10 @@ impl BigWinScene {
             banner,
             reconcile_client_line: format!("> client: {name}"),
             client_line: format!("client {name}"),
-            payout_line: format!("+{} jc", format_grouped(payout)),
+            payout_line: format!(
+                "{} jc",
+                cama_domain::formatting::format_grouped_signed(payout)
+            ),
             kind,
             accent,
         }
@@ -192,7 +194,7 @@ fn render_count_up(canvas: &mut Canvas, scene: &BigWinScene, payout: i64, frame:
     canvas.text_centered(scene.source_line, 32, DIM_GREEN, 2, false);
     let shown = payout.saturating_mul(i64::try_from(frame + 1).unwrap_or(18)) / 18;
     canvas.text_centered(
-        &format!("+{}", format_grouped(shown)),
+        &cama_domain::formatting::format_grouped_signed(shown),
         128,
         scene.accent,
         4,
@@ -219,7 +221,10 @@ fn render_banner(
     );
     canvas.text_centered("==============================", 104, DIM_GREEN, 1, false);
     canvas.text_centered(
-        &format!("+{} jc", format_grouped(payout)),
+        &format!(
+            "{} jc",
+            cama_domain::formatting::format_grouped_signed(payout)
+        ),
         135,
         NEON_GREEN,
         2,

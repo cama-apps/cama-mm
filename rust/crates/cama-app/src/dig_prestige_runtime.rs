@@ -346,7 +346,7 @@ where
             "perk": request.perk_choice,
             "run_score": preview.run_score,
             "mutations": mutation_result,
-            "gross_jc": PRESTIGE_GROSS_JC,
+            "gross_jc": event_adjusted,
             "reward_multiplier": DIG_POSITIVE_JC_MULTIPLIER,
         })
         .to_string();

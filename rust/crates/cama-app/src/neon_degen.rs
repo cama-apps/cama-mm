@@ -287,7 +287,7 @@ pub fn render_wheel_bankrupt(name: &str, loss: i64) -> String {
     terminal_lines(&[
         "WHEEL BANKRUPT OUTCOME".into(),
         format!("Client: {name}"),
-        format!("Loss: {} JC", loss.abs()),
+        format!("Loss: {} JC", loss.saturating_abs()),
     ])
 }
 
@@ -961,7 +961,9 @@ pub fn create_freefall_gif(name: &str, start_balance: i64, end_balance: i64) -> 
         scene_seed(&(name, start_balance, end_balance)),
         |frame, canvas| {
             let progress = frame as i64 * 1_000 / 44;
-            let current = start_balance + (end_balance - start_balance) * progress / 1_000;
+            let delta = i128::from(end_balance) - i128::from(start_balance);
+            let current = (i128::from(start_balance) + delta * i128::from(progress) / 1_000)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
             canvas.text_centered("BALANCE UPDATE", 15, COLOR_RED, 1);
             canvas.text_left(&format!("CLIENT: {name}"), 20, 40, COLOR_DIM_GREEN, 1);
             let color = if progress < 500 {
@@ -972,8 +974,10 @@ pub fn create_freefall_gif(name: &str, start_balance: i64, end_balance: i64) -> 
             canvas.text_centered(&current.to_string(), 120, color, 4);
             canvas.text_centered("JC", 175, COLOR_DIM_GREEN, 2);
             for trail in 1..=frame.min(8) {
-                let value = start_balance
-                    + (end_balance - start_balance) * (progress - trail as i64 * 20).max(0) / 1_000;
+                let trail_progress = (progress - trail as i64 * 20).max(0);
+                let value = (i128::from(start_balance) + delta * i128::from(trail_progress) / 1_000)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
                 canvas.text_centered(
                     &value.to_string(),
                     175 + trail as i32 * 18,
@@ -1132,7 +1136,7 @@ pub fn create_bomb_pot_gif(pool: i64, contributors: i64) -> GifAsset {
                     5,
                 );
                 canvas.text_centered(
-                    &format!("POOL: {} JC", pool * frame as i64 / 14),
+                    &format!("POOL: {} JC", pool.saturating_mul(frame as i64) / 14),
                     175,
                     COLOR_DIM_GREEN,
                     1,
@@ -1378,7 +1382,7 @@ impl NeonDegenService {
     fn player_label(&self, discord_id: i64, guild_id: i64) -> String {
         self.player_names
             .cached_display_name(guild_id, discord_id)
-            .and_then(|name| readable_player_name(&name).map(str::to_owned))
+            .map(|name| sanitize_terminal_name(&name))
             .unwrap_or_else(|| UNKNOWN_PLAYER.to_owned())
     }
 
@@ -1584,12 +1588,13 @@ impl NeonDegenService {
         if !self.config.enabled {
             return None;
         }
-        let text = render_bankruptcy_filing(display_name, debt_cleared, filing_number);
+        let display_name = sanitize_terminal_name(display_name);
+        let text = render_bankruptcy_filing(&display_name, debt_cleared, filing_number);
         self.mark_fired(discord_id, guild_id);
         let result = if filing_number == 1 {
-            NeonResult::text(text).with_gif(create_void_welcome_gif(display_name))
+            NeonResult::text(text).with_gif(create_void_welcome_gif(&display_name))
         } else if filing_number >= 3 {
-            NeonResult::text(text).with_gif(GifAsset::terminal_crash(display_name, filing_number))
+            NeonResult::text(text).with_gif(GifAsset::terminal_crash(&display_name, filing_number))
         } else {
             NeonResult::text(text)
         };
@@ -1719,15 +1724,17 @@ impl NeonDegenService {
         if !self.ready(discord_id, guild_id) {
             return None;
         }
+        let sender = sanitize_terminal_name(sender);
+        let recipient = sanitize_terminal_name(recipient);
         if self.rolls.roll(0.05) {
             self.mark_fired(discord_id, guild_id);
             return Some(NeonResult::text(render_tip_surveillance(
-                sender, recipient, amount, fee,
+                &sender, &recipient, amount, fee,
             )));
         }
         if self.rolls.roll(0.20) {
             self.mark_fired(discord_id, guild_id);
-            return Some(NeonResult::text(render_tip(sender, recipient, amount)));
+            return Some(NeonResult::text(render_tip(&sender, &recipient, amount)));
         }
         None
     }
@@ -1751,7 +1758,7 @@ impl NeonDegenService {
             NeonResult::text(render_negative_loan(
                 &self.player_label(discord_id, guild_id),
                 amount,
-                -total_owed.abs(),
+                -total_owed.saturating_abs(),
             ))
         } else {
             if !self.ready(discord_id, guild_id) || !self.rolls.roll(0.50) {
@@ -1789,7 +1796,7 @@ impl NeonDegenService {
                 .as_ref()
                 .and_then(|value| value.as_str().parse::<f64>().ok())
                 .is_some_and(|probability| probability <= 0.30)
-            || context.streak.abs() >= 7;
+            || context.streak.saturating_abs() >= 7;
         let notable = context.payout >= 500
             || context.loss >= 200
             || context.leverage >= 3
@@ -1809,7 +1816,7 @@ impl NeonDegenService {
                 .as_ref()
                 .and_then(|value| value.as_str().parse::<f64>().ok())
                 .is_some_and(|probability| probability < 0.45)
-            || context.streak.abs() >= 4;
+            || context.streak.saturating_abs() >= 4;
         let chance = if extreme {
             0.75
         } else if notable {
@@ -1932,7 +1939,7 @@ impl NeonDegenService {
     ) -> Option<NeonResult> {
         if !self.config.enabled
             || games_against < 10
-            || !winrate_vs.is_finite()
+            || !(0.0..=100.0).contains(&winrate_vs)
             || (30.0 < winrate_vs && winrate_vs < 70.0)
             || !self.rolls.roll(0.01)
         {
@@ -2035,7 +2042,9 @@ impl NeonDegenService {
             return None;
         }
         self.mark_fired(discord_id, guild_id);
-        Some(NeonResult::text(render_registration(player_name)))
+        Some(NeonResult::text(render_registration(
+            &sanitize_terminal_name(player_name),
+        )))
     }
 
     /// A player who typed `/join`.
@@ -2052,7 +2061,7 @@ impl NeonDegenService {
         }
         self.mark_fired(discord_id, guild_id);
         Some(NeonResult::text(render_lobby_join(
-            player_name,
+            &sanitize_terminal_name(player_name),
             queue_position,
             &mut self.rolls,
         )))
@@ -2070,7 +2079,9 @@ impl NeonDegenService {
             return None;
         }
         self.mark_fired(discord_id, guild_id);
-        Some(NeonResult::text(render_gamba_spectator(display_name)))
+        Some(NeonResult::text(render_gamba_spectator(
+            &sanitize_terminal_name(display_name),
+        )))
     }
 }
 
@@ -2159,14 +2170,23 @@ pub fn choose_notable_winner(
         let Some(best) = best else {
             return Some(candidate);
         };
-        let candidate_probability = candidate.expected_team_win_prob.unwrap_or(0.5);
-        let best_probability = best.expected_team_win_prob.unwrap_or(0.5);
+        let candidate_probability = candidate
+            .expected_team_win_prob
+            .filter(|probability| probability.is_finite())
+            .unwrap_or(0.5);
+        let best_probability = best
+            .expected_team_win_prob
+            .filter(|probability| probability.is_finite())
+            .unwrap_or(0.5);
         (candidate_probability < best_probability)
             .then_some(candidate)
             .or(Some(best))
     });
     if let Some(underdog) = underdog {
-        let probability = underdog.expected_team_win_prob.unwrap_or(0.5);
+        let probability = underdog
+            .expected_team_win_prob
+            .filter(|probability| probability.is_finite())
+            .unwrap_or(0.5);
         if probability < 0.45 {
             return Some((
                 underdog.discord_id,
@@ -2188,12 +2208,29 @@ pub fn choose_notable_winner(
             .then_some((candidate, candidate_score))
             .or(Some((best, best_score)))
     });
-    best.map(|(winner, _)| {
+    best.map(|(winner, best_score)| {
         (
             winner.discord_id,
-            notable_details(winner, openskill, false, true),
+            notable_details(winner, openskill, false, best_score.is_finite()),
         )
     })
+}
+
+fn sanitize_terminal_name(name: &str) -> String {
+    let base = readable_player_name(name).unwrap_or(UNKNOWN_PLAYER);
+    let cleaned = base
+        .chars()
+        .filter_map(|character| match character {
+            '`' => Some('\''),
+            character if forbidden_format_character(character) || character.is_control() => None,
+            character => Some(character),
+        })
+        .collect::<String>();
+    if cleaned.trim().is_empty() {
+        UNKNOWN_PLAYER.to_owned()
+    } else {
+        cleaned
+    }
 }
 
 #[must_use]
@@ -2229,7 +2266,11 @@ pub fn sanitize_llm_terminal_text(text: &str, max_chars: usize) -> String {
         .take(4)
         .collect::<Vec<_>>()
         .join("\n");
-    let protected = protect_mentions(&compact);
+    let bounded = compact
+        .chars()
+        .take(max_chars.saturating_add(16))
+        .collect::<String>();
+    let protected = protect_mentions(&bounded);
     truncate_chars(&protected, max_chars)
 }
 
@@ -2270,12 +2311,17 @@ fn protect_mentions(text: &str) -> String {
     let mut index = 0;
     while index < text.len() {
         let remainder = &text[index..];
-        let lower = remainder.to_ascii_lowercase();
-        if lower.starts_with("@everyone") {
+        if remainder
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("@everyone"))
+        {
             protected.push_str("@\u{200b}");
             protected.push_str(&remainder[1..9]);
             index += 9;
-        } else if lower.starts_with("@here") {
+        } else if remainder
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("@here"))
+        {
             protected.push_str("@\u{200b}");
             protected.push_str(&remainder[1..5]);
             index += 5;

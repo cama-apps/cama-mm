@@ -30,9 +30,18 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 }
 
 fn encode(width: usize, height: usize, color_type: u8, channels: usize, pixels: &[u8]) -> Vec<u8> {
-    let row_bytes = width * channels;
-    debug_assert_eq!(pixels.len(), row_bytes * height, "PNG pixel buffer size");
-    let mut filtered = Vec::with_capacity((row_bytes + 1) * height);
+    let width_u32 = u32::try_from(width).expect("PNG width fits u32");
+    let height_u32 = u32::try_from(height).expect("PNG height fits u32");
+    let row_bytes = width.checked_mul(channels).expect("PNG row size overflow");
+    let expected_len = row_bytes
+        .checked_mul(height)
+        .expect("PNG buffer size overflow");
+    assert_eq!(pixels.len(), expected_len, "PNG pixel buffer size");
+    let filtered_capacity = row_bytes
+        .checked_add(1)
+        .and_then(|stride| stride.checked_mul(height))
+        .expect("PNG filtered buffer size overflow");
+    let mut filtered = Vec::with_capacity(filtered_capacity);
     if row_bytes > 0 {
         for row in pixels.chunks_exact(row_bytes) {
             filtered.push(0);
@@ -50,8 +59,8 @@ fn encode(width: usize, height: usize, color_type: u8, channels: usize, pixels: 
     let mut png = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + zlib.len() + 24);
     png.extend_from_slice(PNG_SIGNATURE);
     let mut header = Vec::with_capacity(13);
-    header.extend_from_slice(&(width as u32).to_be_bytes());
-    header.extend_from_slice(&(height as u32).to_be_bytes());
+    header.extend_from_slice(&width_u32.to_be_bytes());
+    header.extend_from_slice(&height_u32.to_be_bytes());
     header.extend_from_slice(&[8, color_type, 0, 0, 0]);
     append_chunk(&mut png, b"IHDR", &header);
     append_chunk(&mut png, b"IDAT", &zlib);
@@ -86,20 +95,60 @@ pub fn decode_png(bytes: &[u8], max_pixels: usize) -> Option<DecodedPng> {
     let mut palette = Vec::new();
     let mut transparency = Vec::new();
     let mut compressed = Vec::new();
+    let mut seen_ihdr = false;
+    let mut seen_plte = false;
+    let mut seen_trns = false;
+    let mut seen_iend = false;
     while let Some((length, rest)) = chunks.split_first_chunk() {
         let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
         let (kind, rest) = rest.split_first_chunk::<4>()?;
         let (data, rest) = rest.split_at_checked(length)?;
+        let (expected_crc, rest) = rest.split_first_chunk::<4>()?;
+        let mut crc = Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        if crc.sum() != u32::from_be_bytes(*expected_crc) {
+            return None;
+        }
         match kind {
-            b"IHDR" => header = data.try_into().ok()?,
-            b"PLTE" => palette.extend_from_slice(data),
-            b"tRNS" => transparency.extend_from_slice(data),
+            b"IHDR" => {
+                if seen_ihdr {
+                    return None;
+                }
+                header = data.try_into().ok()?;
+                seen_ihdr = true;
+            }
+            b"PLTE" => {
+                if seen_plte {
+                    return None;
+                }
+                palette.extend_from_slice(data);
+                seen_plte = true;
+            }
+            b"tRNS" => {
+                if seen_trns {
+                    return None;
+                }
+                transparency.extend_from_slice(data);
+                seen_trns = true;
+            }
             b"IDAT" => compressed.extend_from_slice(data),
-            b"IEND" => break,
+            b"IEND" => {
+                if !data.is_empty() {
+                    return None;
+                }
+                seen_iend = true;
+                break;
+            }
             _ => {}
         }
-        let (_crc, rest) = rest.split_at_checked(4)?;
         chunks = rest;
+    }
+    if !seen_ihdr || !seen_iend {
+        return None;
+    }
+    if seen_plte && !palette.len().is_multiple_of(3) {
+        return None;
     }
     let side = |at: usize| {
         let bytes = [header[at], header[at + 1], header[at + 2], header[at + 3]];
@@ -116,6 +165,46 @@ pub fn decode_png(bytes: &[u8], max_pixels: usize) -> Option<DecodedPng> {
     {
         return None;
     }
+    let (grey_trns, rgb_trns) = match color_type {
+        0 => {
+            if seen_trns {
+                if transparency.len() != 2 {
+                    return None;
+                }
+                (
+                    Some(u16::from_be_bytes([transparency[0], transparency[1]])),
+                    None,
+                )
+            } else {
+                (None, None)
+            }
+        }
+        2 => {
+            if seen_trns {
+                if transparency.len() != 6 {
+                    return None;
+                }
+                (
+                    None,
+                    Some((
+                        u16::from_be_bytes([transparency[0], transparency[1]]),
+                        u16::from_be_bytes([transparency[2], transparency[3]]),
+                        u16::from_be_bytes([transparency[4], transparency[5]]),
+                    )),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        3 => {
+            if palette.is_empty() || !palette.len().is_multiple_of(3) {
+                return None;
+            }
+            (None, None)
+        }
+        4 | 6 => (None, None),
+        _ => return None,
+    };
     let channels = match color_type {
         0 | 3 => 1,
         2 => 3,
@@ -133,7 +222,8 @@ pub fn decode_png(bytes: &[u8], max_pixels: usize) -> Option<DecodedPng> {
     if filtered.len() != expected {
         return None;
     }
-    let mut pixels = Vec::with_capacity(width * height * 4);
+    let pixel_bytes = width.checked_mul(height)?.checked_mul(4)?;
+    let mut pixels = Vec::with_capacity(pixel_bytes);
     let mut above = vec![0; row_bytes];
     for line in filtered.chunks_exact_mut(row_bytes + 1) {
         let (filter, row) = line.split_first_mut()?;
@@ -146,9 +236,24 @@ pub fn decode_png(bytes: &[u8], max_pixels: usize) -> Option<DecodedPng> {
                     let alpha = transparency.get(index).copied().unwrap_or(u8::MAX);
                     [color[0], color[1], color[2], alpha]
                 }
-                [grey] => [grey, grey, grey, u8::MAX],
+                [grey] => {
+                    let alpha = if grey_trns == Some(u16::from(grey)) {
+                        0
+                    } else {
+                        u8::MAX
+                    };
+                    [grey, grey, grey, alpha]
+                }
                 [grey, alpha] => [grey, grey, grey, alpha],
-                [red, green, blue] => [red, green, blue, u8::MAX],
+                [red, green, blue] => {
+                    let alpha =
+                        if rgb_trns == Some((u16::from(red), u16::from(green), u16::from(blue))) {
+                            0
+                        } else {
+                            u8::MAX
+                        };
+                    [red, green, blue, alpha]
+                }
                 [red, green, blue, alpha] => [red, green, blue, alpha],
                 _ => return None,
             });
@@ -328,6 +433,49 @@ mod tests {
             "missing rows"
         );
         assert!(decode_png(b"\xff\xd8\xff not a png", 8).is_none());
+    }
+
+    #[test]
+    fn decoding_verifies_crc_chunk_uniqueness_and_trns() {
+        let mut bad_crc = encode_rgb_png(1, 1, &[1, 2, 3]);
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        assert!(decode_png(&bad_crc, 1).is_none(), "bad IEND CRC");
+
+        let grey = png((2, 1), 0, &[(b"tRNS", &[0, 42])], &[0, 42, 99]);
+        let decoded_grey = decode_png(&grey, 2).unwrap();
+        assert_eq!(decoded_grey.pixels, [42, 42, 42, 0, 99, 99, 99, 255]);
+
+        let rgb = png(
+            (2, 1),
+            2,
+            &[(b"tRNS", &[0, 1, 0, 2, 0, 3])],
+            &[0, 1, 2, 3, 4, 5, 6],
+        );
+        let decoded_rgb = decode_png(&rgb, 2).unwrap();
+        assert_eq!(decoded_rgb.pixels, [1, 2, 3, 0, 4, 5, 6, 255]);
+
+        let malformed_plte = png((1, 1), 3, &[(b"PLTE", &[1, 2])], &[0, 0]);
+        assert!(
+            decode_png(&malformed_plte, 1).is_none(),
+            "PLTE len % 3 != 0"
+        );
+
+        let dup_plte = png(
+            (1, 1),
+            3,
+            &[(b"PLTE", &[1, 2, 3]), (b"PLTE", &[4, 5, 6])],
+            &[0, 0],
+        );
+        assert!(decode_png(&dup_plte, 1).is_none(), "duplicate PLTE");
+
+        let dup_trns = png(
+            (1, 1),
+            3,
+            &[(b"PLTE", &[1, 2, 3]), (b"tRNS", &[10]), (b"tRNS", &[20])],
+            &[0, 0],
+        );
+        assert!(decode_png(&dup_trns, 1).is_none(), "duplicate tRNS");
     }
 
     #[test]

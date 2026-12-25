@@ -975,14 +975,22 @@ fn offset_options(
     let mut shuffled = offsets.to_vec();
     shuffle(&mut shuffled, random);
     let mut wrong = Vec::new();
+    let mut wrong_values = Vec::<f64>::new();
     for offset in shuffled {
-        let value = correct_value + offset;
-        if value <= 0.0 {
+        let value = ((correct_value + offset) * 1_000_000.0).round() / 1_000_000.0;
+        if !value.is_finite() || value <= 0.0 || (value - correct_value).abs() < 1e-6 {
+            continue;
+        }
+        if wrong_values
+            .iter()
+            .any(|existing| (existing - value).abs() < 1e-6)
+        {
             continue;
         }
         let formatted = format_number(value);
         if formatted != correct_text && !wrong.contains(&formatted) {
             wrong.push(formatted);
+            wrong_values.push(value);
         }
         if wrong.len() == 3 {
             return Some(wrong);
@@ -1060,7 +1068,11 @@ pub fn gen_ability_lore(
     }
     let ability = pick(&abilities, random)?;
     let hero = ability.hero_name.as_deref()?;
-    let lore = redact_hero_name(&truncate(ability.lore.as_deref()?, 150), hero);
+    let lore = replace_case_insensitive(
+        &redact_hero_name(&truncate(ability.lore.as_deref()?, 150), hero),
+        &ability.localized_name,
+        false,
+    );
     let distractors = sample_strings(
         &ability.localized_name,
         abilities.iter().map(|item| item.localized_name.clone()),
@@ -1099,6 +1111,11 @@ pub fn gen_item_lore(
         return None;
     }
     let item = pick(&items, random)?;
+    let lore = replace_case_insensitive(
+        &truncate(item.lore.as_deref()?, 150),
+        &item.localized_name,
+        false,
+    );
     let distractors = sample_strings(
         &item.localized_name,
         items.iter().map(|other| other.localized_name.clone()),
@@ -1106,10 +1123,7 @@ pub fn gen_item_lore(
         random,
     )?;
     question(
-        format!(
-            "Which item has this lore?\n\"{}\"",
-            truncate(item.lore.as_deref()?, 150)
-        ),
+        format!("Which item has this lore?\n\"{lore}\""),
         item.localized_name.clone(),
         distractors,
         Difficulty::Hard,
@@ -1535,14 +1549,19 @@ pub fn gen_base_attack_time(
                 .unwrap_or_default()
                 .total_cmp(&right.attack_rate.unwrap_or_default())
         });
-        selected = eligible
+        let valid_windows: Vec<_> = eligible
             .windows(4)
-            .find(|window| {
-                window[3].attack_rate.unwrap_or_default()
-                    - window[0].attack_rate.unwrap_or_default()
-                    <= 0.3
-            })?
-            .to_vec();
+            .filter(|window| {
+                let first = window[0].attack_rate.unwrap_or_default();
+                let second = window[1].attack_rate.unwrap_or_default();
+                let last = window[3].attack_rate.unwrap_or_default();
+                last - first <= 0.3 && first < second
+            })
+            .collect();
+        if valid_windows.is_empty() {
+            return None;
+        }
+        selected = valid_windows[random.next_index(valid_windows.len())].to_vec();
         shuffle(&mut selected, random);
     }
     let lowest = selected.iter().min_by(|left, right| {

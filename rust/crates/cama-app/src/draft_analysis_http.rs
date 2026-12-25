@@ -156,7 +156,14 @@ impl BatruDraftClient {
         admit(&self.budget)?;
         // Keep creation and destruction of reqwest's blocking runtime on this
         // blocking worker too; construction of the adapter itself is async-safe.
-        let client = client("cama-mm/1.0 (post-match draft analysis)")?;
+        static CLIENT: OnceLock<Client> = OnceLock::new();
+        let client = match CLIENT.get() {
+            Some(existing) => existing,
+            None => {
+                let created = client("cama-mm/1.0 (post-match draft analysis)")?;
+                CLIENT.get_or_init(|| created)
+            }
+        };
         let response = client.post(&self.endpoint).json(&payload).send()?;
         parse_prediction(response_json(response, &self.budget)?)
     }

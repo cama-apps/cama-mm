@@ -1709,7 +1709,7 @@ fn disbursement_outcome_counts_proposals_not_ballots() {
             disbursement_votes: rows,
             ..PlayerTriviaSnapshot::default()
         },
-        ["disburse:most_common_final_outcome"],
+        ["disburse:most_finalized_ballots"],
         50,
         false,
         None,

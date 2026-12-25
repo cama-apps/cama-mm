@@ -533,7 +533,7 @@ where
             player.discord_id.is_some()
                 && same_guild(player.guild_id, self.guild_id)
                 && self.is_visible_member(player.discord_id.unwrap_or_default())
-                && rating_value(player, kind).is_some()
+                && rating_value(player, kind).is_some_and(f64::is_finite)
         });
         players.sort_by(|left, right| compare_rating_players(left, right, kind));
         let filtered_total = players.len();
@@ -638,7 +638,12 @@ where
                 .then_with(|| left.discord_id.cmp(&right.discord_id))
         });
 
-        let mut hall_of_degen = snapshot.entries.clone();
+        let mut hall_of_degen = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.degen_score.is_some())
+            .cloned()
+            .collect::<Vec<_>>();
         hall_of_degen.sort_by(|left, right| {
             right
                 .degen_score
@@ -800,10 +805,9 @@ where
         self.members
             .as_ref()
             .and_then(|members| members.display_name(discord_id))
-            .map_or_else(
-                || cama_domain::discord_content::UNKNOWN_PLAYER.to_owned(),
-                str::to_owned,
-            )
+            .and_then(cama_domain::discord_content::readable_player_name)
+            .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
+            .to_owned()
     }
 
     #[must_use]
@@ -839,7 +843,9 @@ where
                 let name = if entry.discord_id > 0 {
                     self.display_name(entry.discord_id)
                 } else {
-                    entry.username.clone()
+                    cama_domain::discord_content::readable_player_name(&entry.username)
+                        .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
+                        .to_owned()
                 };
                 let games = entry.wins.saturating_add(entry.losses);
                 let record = if games > 0 {
@@ -868,7 +874,9 @@ where
                     let name = if debtor.discord_id > 0 {
                         self.display_name(debtor.discord_id)
                     } else {
-                        debtor.username.clone()
+                        cama_domain::discord_content::readable_player_name(&debtor.username)
+                            .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
+                            .to_owned()
                     };
                     format!(
                         "{}. {name} - {} {JOPACOIN_EMOTE}",
@@ -1042,7 +1050,9 @@ where
                 let name = if entry.discord_id > 0 {
                     self.display_name(entry.discord_id)
                 } else {
-                    entry.username.clone()
+                    cama_domain::discord_content::readable_player_name(&entry.username)
+                        .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER)
+                        .to_owned()
                 };
                 format_rating_entry(entry, &name)
             })

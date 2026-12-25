@@ -966,3 +966,27 @@ fn test_neon_big_win_gif_is_rendered_for_the_resolved_name() {
     .expect("reference GIF");
     assert_eq!(unnamed_gif.bytes, neutral.bytes);
 }
+
+#[test]
+fn rivalry_rejects_out_of_range_winrate_and_ansi_hooks_sanitize_names() {
+    let mut neon = service();
+    for bad in [-0.1, 100.1, f64::NAN, f64::INFINITY] {
+        neon.queue_rolls([0.0]);
+        assert!(
+            neon.on_rivalry_detected(2, 1, 3, 20, bad).is_none(),
+            "bad winrate {bad:?} must be rejected"
+        );
+    }
+
+    let hostile = "Alice```evil\n\u{1b}[31m";
+    let bankrupt = neon
+        .on_bankruptcy(1, 2, hostile, 100, 2)
+        .expect("bankruptcy output");
+    assert_eq!(text(&bankrupt).matches("```").count(), 2);
+    assert!(!text(&bankrupt).contains("\u{1b}[31m"));
+
+    let large = "@everyone ".repeat(4_000);
+    let protected = protect_mentions(&large);
+    assert!(protected.contains("@\u{200b}everyone"));
+    assert!(!protected.contains("@everyone"));
+}

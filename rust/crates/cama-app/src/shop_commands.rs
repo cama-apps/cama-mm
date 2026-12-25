@@ -326,6 +326,9 @@ pub fn pyroclasm_requests(
 /// The buyer's share of what Pyroclasm actually burned.
 #[must_use]
 pub const fn pyroclasm_bounty(burned: i64) -> i64 {
+    if burned <= 0 {
+        return 0;
+    }
     let half = burned / 2;
     if half < PYROCLASM_MAX_BOUNTY {
         half
@@ -364,12 +367,13 @@ pub fn soul_harvest_requests(
     );
     victims
         .iter()
-        .zip(bonus_drains)
-        .map(|(victim, bonus)| {
+        .enumerate()
+        .map(|(index, victim)| {
+            let bonus = bonus_drains.get(index).copied().unwrap_or(false);
             hostile_effect_request(
                 context,
                 victim.discord_id,
-                (base + i64::from(*bonus)).min(victim.balance),
+                (base + i64::from(bonus)).min(victim.balance.max(0)),
                 "soul_harvest",
                 HostileDestination::Player,
                 Some(context.buyer_id),

@@ -886,7 +886,15 @@ impl DigEventRuntimeService {
         if resolution.jc < 0 {
             resolution.jc = resolution.jc.max(-expected.balance.max(0));
         }
-        let depth_after = expected.depth.saturating_add(resolution.advance).max(0);
+        let depth_after = if resolution.advance > 0 {
+            expected
+                .depth
+                .saturating_add(resolution.advance)
+                .min(i64::from(crate::dig_bosses::PRESTIGE_HARD_CAP))
+                .max(expected.depth)
+        } else {
+            expected.depth.saturating_add(resolution.advance).max(0)
+        };
         let streak_after = resolution.streak_days_after.unwrap_or(expected.streak_days);
         let buff_json = resolution.buff.as_ref().map(persisted_buff_json);
         let curse_json = event_curse_replacement(&expected, &resolution);
@@ -1697,19 +1705,20 @@ fn event_policy(snapshot: &DigEventActorSnapshot, chained: bool) -> CanonicalEve
             .count()
             .min(crate::dig_tunnels::prestige_perk_stack_cap(perk)) as f64
     };
+    let active_curse_remaining = active_curse_remaining(snapshot.temp_curse_json.as_deref());
     CanonicalEventPolicy {
         luminosity: snapshot.luminosity,
         current_streak: snapshot.streak_days,
         current_depth: snapshot.depth,
         prestige_level: snapshot.prestige_level,
         next_boss_boundary: next_boss_boundary(&snapshot.boss_progress_json),
-        active_curse_remaining: active_curse_remaining(snapshot.temp_curse_json.as_deref()),
+        active_curse_remaining,
         chained,
         diviners_knot: snapshot.equipped_relics.contains("diviners_knot"),
         surveyors_loop: snapshot.equipped_gear.contains("surveyors_loop"),
         ruinwager_edge: snapshot.equipped_gear.contains("ruinwager_signet"),
         black_wax_seal: snapshot.equipped_relics.contains("black_wax_seal"),
-        active_temp_curse: snapshot.temp_curse_json.is_some(),
+        active_temp_curse: active_curse_remaining.is_some_and(|remaining| remaining > 0),
         cruel_safe_failure: number("cruel_safe_fail"),
         burning_ledger: snapshot.equipped_relics.contains("burning_ledger"),
         chain_jc_multiplier: number("chain_jc_multiplier").max(1.0),

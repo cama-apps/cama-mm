@@ -377,3 +377,27 @@ fn production_tree_covers_every_layer_and_pickaxe_within_the_size_limit() {
         assert!(attachment.bytes.len() <= MAX_FILE_SIZE);
     }
 }
+
+#[test]
+fn decode_gif_rejects_oversized_canvas_and_truncated_frame() {
+    let mut oversized = b"GIF89a".to_vec();
+    oversized.extend_from_slice(&4096_u16.to_le_bytes());
+    oversized.extend_from_slice(&4096_u16.to_le_bytes());
+    oversized.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+    assert!(matches!(
+        decode_gif(&oversized),
+        Err(DigMediaRuntimeError::Decode)
+    ));
+
+    // Valid 4x4 logical screen with a truncated image descriptor/LZW stream.
+    let mut truncated = b"GIF89a".to_vec();
+    truncated.extend_from_slice(&4_u16.to_le_bytes());
+    truncated.extend_from_slice(&4_u16.to_le_bytes());
+    truncated.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag, 2 colors
+    truncated.extend_from_slice(&[0, 0, 0, 255, 255, 255]); // 2-entry GCT
+    truncated.extend_from_slice(&[0x2c, 0, 0, 0, 0, 4, 0, 4, 0, 0, 0x02, 0x01, 0x00, 0x3b]);
+    assert!(matches!(
+        decode_gif(&truncated),
+        Err(DigMediaRuntimeError::Decode)
+    ));
+}

@@ -278,26 +278,29 @@ impl<P: ModerationPort> ModerationService<P> {
                 ModerationPolicyError::ReasonRequired,
             ));
         }
-        let Some(active) = self.get_active_suspension(discord_id, guild_id, None, now)? else {
-            return Ok(None);
-        };
-        let outcome = self
-            .port
-            .close_suspension(CloseSuspensionRequest {
-                discord_id,
-                guild_id,
-                event_type: ModerationEventType::Lift,
-                source: ModerationSource::Admin,
-                actor_id: Some(actor_id),
-                reason: Some(reason.trim()),
-                expected_revision: active.revision,
-                now,
-            })
-            .map_err(ModerationServiceError::Port)?;
-        Ok(match outcome {
-            CloseSuspensionOutcome::Closed(closed) => Some(closed),
-            CloseSuspensionOutcome::ConflictOrMissing => None,
-        })
+        for _ in 0..4 {
+            let Some(active) = self.get_active_suspension(discord_id, guild_id, None, now)? else {
+                return Ok(None);
+            };
+            let outcome = self
+                .port
+                .close_suspension(CloseSuspensionRequest {
+                    discord_id,
+                    guild_id,
+                    event_type: ModerationEventType::Lift,
+                    source: ModerationSource::Admin,
+                    actor_id: Some(actor_id),
+                    reason: Some(reason.trim()),
+                    expected_revision: active.revision,
+                    now,
+                })
+                .map_err(ModerationServiceError::Port)?;
+            match outcome {
+                CloseSuspensionOutcome::Closed(closed) => return Ok(Some(closed)),
+                CloseSuspensionOutcome::ConflictOrMissing => continue,
+            }
+        }
+        Ok(None)
     }
 
     pub fn list_active_suspensions(

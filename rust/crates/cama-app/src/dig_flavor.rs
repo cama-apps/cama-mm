@@ -337,7 +337,7 @@ pub fn validate_flavor_args(
 #[must_use]
 pub fn layer_name(depth: i64) -> &'static str {
     match depth {
-        0..=25 => "Dirt",
+        ..=25 => "Dirt",
         26..=50 => "Stone",
         51..=75 => "Crystal",
         76..=100 => "Magma",
@@ -588,7 +588,7 @@ pub struct DigFlavorOutcome {
 #[must_use]
 pub fn build_dig_outcome_context(result: &DigFlavorOutcome) -> String {
     let mut lines = Vec::new();
-    if result.depth_before != 0 && result.depth_after != 0 {
+    if result.depth_before != 0 || result.depth_after != 0 {
         lines.push(format!(
             "Depth: {} → {}",
             result.depth_before, result.depth_after
@@ -713,6 +713,8 @@ pub fn build_boss_outcome_context(result: &DigFlavorOutcome) -> String {
     }
     if result.phase == 2 {
         lines.push("This was the PHASE 2 (harder) form of the boss!".to_owned());
+    } else if result.phase == 3 {
+        lines.push("This was the PHASE 3 (final) form of the boss!".to_owned());
     }
     lines.join("\n")
 }
@@ -979,6 +981,7 @@ pub fn build_dig_history_context(
             match status {
                 "defeated" => boss_parts.push(format!("{name} ✓")),
                 "phase1_defeated" => boss_parts.push(format!("{name} (phase 2)")),
+                "phase2_defeated" => boss_parts.push(format!("{name} (phase 3)")),
                 _ if attempts != 0 => {
                     boss_parts.push(format!("{name} ({attempts} attempts)"));
                     attempts = 0;
@@ -1740,11 +1743,7 @@ fn map_db_tunnel(tunnel: cama_db::dig_flavor_repository::DigFlavorTunnel) -> Tun
         best_run_score: tunnel.best_run_score,
         cheer_data: tunnel.cheer_data,
         revenge_until: tunnel.revenge_until,
-        revenge_type: if tunnel.revenge_type.is_empty() {
-            "None".to_owned()
-        } else {
-            tunnel.revenge_type
-        },
+        revenge_type: tunnel.revenge_type,
         trap_active: tunnel.trap_active,
         insured_until: tunnel.insured_until,
         reinforced_until: tunnel.reinforced_until,

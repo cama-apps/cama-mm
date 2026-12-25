@@ -82,3 +82,11 @@ fn test_mvp_bonus_clamped_to_small_faction_pot() {
         60
     );
 }
+
+#[test]
+fn test_negative_pot_produces_zero_payouts() {
+    let plan = compute_payouts(-50, &[1, 2, 3], Some(1), Some(9));
+    assert!(plan.deltas.values().all(|amount| *amount == 0));
+    assert_eq!(plan.payout_per_winner, 0);
+    assert_eq!(plan.nonprofit_overflow, 0);
+}

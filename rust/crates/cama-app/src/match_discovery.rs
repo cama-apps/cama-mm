@@ -967,18 +967,65 @@ where
 
         let mut cache = BatchCache::for_batch();
         for (match_index, internal_match) in matches.iter().enumerate() {
-            let participants = participants_by_match
-                .get(&internal_match.match_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let result = self.discover_loaded(
-                internal_match,
-                participants,
-                &steam_ids,
+            let key = DiscoveryKey {
                 guild_id,
-                dry_run,
-                &mut cache,
-            );
+                match_id: internal_match.match_id,
+            };
+            let result = if !dry_run {
+                let cached = {
+                    let mut runs = self.lock_runs();
+                    match runs.get(&key) {
+                        Some(RunState::Running) => Some(DiscoveryResult::status(
+                            internal_match.match_id,
+                            DiscoveryStatus::InProgress,
+                        )),
+                        Some(RunState::Completed(result)) => Some(result.clone()),
+                        None => {
+                            runs.insert(key, RunState::Running);
+                            None
+                        }
+                    }
+                };
+                if let Some(result) = cached {
+                    result
+                } else {
+                    let participants = participants_by_match
+                        .get(&internal_match.match_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let result = self.discover_loaded(
+                        internal_match,
+                        participants,
+                        &steam_ids,
+                        guild_id,
+                        dry_run,
+                        &mut cache,
+                    );
+                    let mut runs = self.lock_runs();
+                    if result.status == DiscoveryStatus::Discovered {
+                        if runs.len() >= 2_048 {
+                            runs.retain(|_, state| matches!(state, RunState::Running));
+                        }
+                        runs.insert(key, RunState::Completed(result.clone()));
+                    } else {
+                        runs.remove(&key);
+                    }
+                    result
+                }
+            } else {
+                let participants = participants_by_match
+                    .get(&internal_match.match_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                self.discover_loaded(
+                    internal_match,
+                    participants,
+                    &steam_ids,
+                    guild_id,
+                    dry_run,
+                    &mut cache,
+                )
+            };
             match result.status {
                 DiscoveryStatus::Discovered => summary.discovered += 1,
                 DiscoveryStatus::LowConfidence => summary.skipped_low_confidence += 1,
@@ -1548,6 +1595,8 @@ pub enum EnrichmentValidationError {
         internal: TeamSide,
         opendota: TeamSide,
     },
+    #[error("Enrichment persistence failed: {0}")]
+    PersistenceFailed(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1611,7 +1660,10 @@ pub fn validate_enrichment(
         let Some(player) = by_account.get(steam_id) else {
             continue;
         };
-        let opendota_side = if player.player_slot.unwrap_or(0) < 128 {
+        let Some(slot) = player.player_slot else {
+            continue;
+        };
+        let opendota_side = if slot < 128 {
             TeamSide::Radiant
         } else {
             TeamSide::Dire
@@ -1993,7 +2045,7 @@ impl<W: EnrichmentWritePort> MatchEnrichmentPolicy<W> {
             participant_updates: updates,
             wrapped_facts,
         };
-        if self.writer.apply_enrichment_atomic(write).is_err() {
+        if let Err(error) = self.writer.apply_enrichment_atomic(write) {
             return EnrichmentResult {
                 success: false,
                 players_enriched: 0,
@@ -2002,7 +2054,9 @@ impl<W: EnrichmentWritePort> MatchEnrichmentPolicy<W> {
                 radiant_win: input.details.radiant_win,
                 radiant_fantasy: 0.0,
                 dire_fantasy: 0.0,
-                validation_error: None,
+                validation_error: Some(EnrichmentValidationError::PersistenceFailed(
+                    error.to_string(),
+                )),
             };
         }
         EnrichmentResult {
@@ -2240,21 +2294,24 @@ where
     /// [`PARSE_REQUEST_COOLDOWN`]. Best effort: the fetch that follows a later
     /// retry or refresh is what picks the parsed data up.
     fn request_parse_once(&self, match_id: ValveMatchId) {
+        let now = Instant::now();
         {
             let mut requests = self
                 .parse_requests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = Instant::now();
-            if requests
-                .get(&match_id)
-                .is_some_and(|requested| now.duration_since(*requested) < PARSE_REQUEST_COOLDOWN)
-            {
+            requests.retain(|_, requested| now.duration_since(*requested) < PARSE_REQUEST_COOLDOWN);
+            if requests.contains_key(&match_id) {
                 return;
             }
+        }
+        if self.opendota.request_parse(match_id).is_ok() {
+            let mut requests = self
+                .parse_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             requests.insert(match_id, now);
         }
-        let _ = self.opendota.request_parse(match_id);
     }
 
     pub fn enrich_match(&self, request: EnrichMatchRequest) -> MatchEnrichmentServiceResult {

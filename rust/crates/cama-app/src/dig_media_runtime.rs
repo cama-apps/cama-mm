@@ -965,6 +965,9 @@ impl RgbaImage {
 
     fn resize(&self, width: usize, height: usize) -> Self {
         let mut resized = Self::new(width, height, [0, 0, 0, 0]).expect("bounded resize");
+        if self.width == 0 || self.height == 0 || width == 0 || height == 0 {
+            return resized;
+        }
         for y in 0..height {
             for x in 0..width {
                 let source_x = x.saturating_mul(self.width) / width.max(1);
@@ -1137,6 +1140,14 @@ fn decode_gif(bytes: &[u8]) -> Result<RgbaImage, DigMediaRuntimeError> {
         .map_err(|_| DigMediaRuntimeError::Decode)?;
     let width = usize::from(decoder.width());
     let height = usize::from(decoder.height());
+    if width == 0
+        || height == 0
+        || width
+            .checked_mul(height)
+            .is_none_or(|pixels| pixels > MAX_SOURCE_PIXELS)
+    {
+        return Err(DigMediaRuntimeError::Decode);
+    }
     let frame = decoder
         .read_next_frame()
         .map_err(|_| DigMediaRuntimeError::Decode)?
@@ -1147,12 +1158,14 @@ fn decode_gif(bytes: &[u8]) -> Result<RgbaImage, DigMediaRuntimeError> {
     for y in 0..frame_height {
         for x in 0..frame_width {
             let source = (y * frame_width + x) * 4;
+            let pixel = frame
+                .buffer
+                .get(source..source + 4)
+                .ok_or(DigMediaRuntimeError::Decode)?;
             image.set(
                 usize::from(frame.left) + x,
                 usize::from(frame.top) + y,
-                frame.buffer[source..source + 4]
-                    .try_into()
-                    .map_err(|_| DigMediaRuntimeError::Decode)?,
+                pixel.try_into().map_err(|_| DigMediaRuntimeError::Decode)?,
             );
         }
     }

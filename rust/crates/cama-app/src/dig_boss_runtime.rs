@@ -6,6 +6,8 @@
 //! delegates guarded settlement, durable duel recovery, inventory claims, and
 //! post-resolution gear wear to `cama-db`.
 
+const MAX_CONFLICT_RETRIES: usize = 16;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -587,7 +589,7 @@ impl BossPreparationActivationPort for SqliteBossPreparationActivation {
     fn activate(&self, key: PlayerKey, boundary: i32) -> Result<(), RepositoryError> {
         let repository = DigBossRuntimeRepository::new(&self.database_path);
         let inventory = DigInventoryRepository::new(&self.database_path);
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let snapshot = repository
                 .snapshot(database_key(key))
                 .map_err(|error| self.fail(error))?
@@ -654,6 +656,7 @@ impl BossPreparationActivationPort for SqliteBossPreparationActivation {
                 }
             }
         }
+        Err(RepositoryError::Conflict)
     }
 
     fn take_error(&self) -> Option<String> {
@@ -2618,7 +2621,7 @@ impl DigBossRuntimeService {
         mut entropy: E,
     ) -> Result<DigBossRuntimeResult<DigBossRetreatOutcome>, DigBossRuntimeError> {
         let repository = DigBossRuntimeRepository::new(&self.config.database_path);
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let expected = repository
                 .snapshot(database_key(request.player_key()))
                 .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
@@ -2749,6 +2752,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     pub fn cheer(
@@ -2765,7 +2769,7 @@ impl DigBossRuntimeService {
             return Err(DigBossRuntimeError::SelfCheer);
         }
         let repository = DigBossRuntimeRepository::new(&self.config.database_path);
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let snapshot = repository
                 .cheer_snapshot(cheerer_id, target_id, guild_id)
                 .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
@@ -2823,6 +2827,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     pub fn start_regular<E: EntropyPort>(
@@ -3214,7 +3219,16 @@ impl DigBossRuntimeService {
         });
         let mut won = (paused.combat.boss_hp <= 0).then_some(true);
         if won.is_none() && paused.combat.player_hp <= 0 {
-            won = Some(false);
+            if paused.combat.effects.relic_deaths_door && entropy.next_unit() < 0.40 {
+                paused.combat.player_hp = 1;
+                paused.combat.effects.relic_deaths_door = false;
+                if let Some(last) = paused.round_log.last_mut() {
+                    last.player_hp = 1;
+                    last.effect_log.deaths_door = true;
+                }
+            } else {
+                won = Some(false);
+            }
         }
         if won.is_none() {
             for round in paused.round_num.saturating_add(1)..=BOSS_ROUND_CAP {
@@ -3333,7 +3347,7 @@ impl DigBossRuntimeService {
             discord_id: request.discord_id,
             guild_id: Some(request.guild_id),
         };
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let carry_repository = DigCarryWagerRepository::new(&self.config.database_path);
             let snapshot = carry_repository
                 .snapshot(key)
@@ -3389,6 +3403,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     fn ensure_pinnacle_locked<E: EntropyPort>(
@@ -3398,7 +3413,7 @@ impl DigBossRuntimeService {
     ) -> Result<String, DigBossRuntimeError> {
         let selected = PINNACLE_POOL_IDS[entropy.choose_index(PINNACLE_POOL_IDS.len())];
         let repository = DigBossRuntimeRepository::new(&self.config.database_path);
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let snapshot = self.pinnacle_snapshot(request)?;
             if let Some(existing) = snapshot
                 .pinnacle_boss_id
@@ -3434,13 +3449,14 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     fn mark_pinnacle_preparation_used(
         &self,
         request: DigBossRuntimeRequest,
     ) -> Result<(), DigBossRuntimeError> {
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let mut repository = SqliteBossRepository::new(&self.config.database_path, request.now);
             let tunnel = repository
                 .load_tunnel(request.player_key())
@@ -3465,6 +3481,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     fn prepare_pinnacle_attempt<E: EntropyPort>(
@@ -3742,7 +3759,7 @@ impl DigBossRuntimeService {
         escrow: WagerEscrow,
         paused: &PausedBossDuel,
     ) -> Result<(), DigBossRuntimeError> {
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let mut repository = SqliteBossRepository::new(&self.config.database_path, request.now);
             let tunnel = repository
                 .load_tunnel(request.player_key())
@@ -3784,6 +3801,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     fn run_pinnacle_attempt<E: EntropyPort>(
@@ -3937,18 +3955,18 @@ impl DigBossRuntimeService {
         entropy: &mut E,
     ) -> Result<DigBossRuntimeResult<DigPinnacleResolved>, DigBossRuntimeError> {
         let repository = DigBossRuntimeRepository::new(&self.config.database_path);
-        let mut profit_policy = SqliteBossProfitPolicy::new(
-            &self.config.database_path,
-            self.config.bankruptcy,
-            Arc::clone(&self.vanity_tax),
-            Arc::clone(&self.low_priority_tax),
-        );
-        let mut economy_event = SqliteBossEconomyEvent::new(
-            &self.config.database_path,
-            self.config.economy_event.clone(),
-            request.now,
-        );
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
+            let mut profit_policy = SqliteBossProfitPolicy::new(
+                &self.config.database_path,
+                self.config.bankruptcy,
+                Arc::clone(&self.vanity_tax),
+                Arc::clone(&self.low_priority_tax),
+            );
+            let mut economy_event = SqliteBossEconomyEvent::new(
+                &self.config.database_path,
+                self.config.economy_event.clone(),
+                request.now,
+            );
             let expected = repository
                 .snapshot(database_key(request.player_key()))
                 .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
@@ -4056,6 +4074,7 @@ impl DigBossRuntimeService {
                     (proposed.luminosity + i64::from(phase_event.luminosity_delta)).clamp(0, 100);
                 proposed.last_lum_update_at = Some(request.now);
                 proposed.boss_attempts = i64::from(input.attempts.max(0));
+                proposed.cheer_data_json = None;
                 proposed.last_dig_at = Some(request.now);
             } else if input.won {
                 progress.remove(&phase_key);
@@ -4071,15 +4090,28 @@ impl DigBossRuntimeService {
                         "last_engaged_at":request.now,
                     }),
                 );
+                let mut curse = parse_stinger_curse(proposed.stinger_curse_json.as_deref());
+                let drain_next_reward =
+                    curse.contains(crate::boss_multi_tier::CurseKind::DrainNextReward);
                 let base_reward = PINNACLE_BASE_JC_REWARD.saturating_add(
                     PINNACLE_JC_PER_PRESTIGE.saturating_mul(expected.prestige_level.max(0)),
                 );
                 let gross_base =
                     economy_event.adjust_reward(GuildId(request.guild_id), base_reward);
                 let scaled_base = scale_positive_dig_jc(gross_base);
-                let wager_profit =
+                let mut wager_profit =
                     pinnacle_wager_profit(input.wager, input.risk_tier, input.win_chance)
                         .map_err(|error| DigBossRuntimeError::InvalidPinnacle(error.to_string()))?;
+                if drain_next_reward && wager_profit > 0 {
+                    let settled = pinnacle_total_multiplier(input.risk_tier, input.win_chance)?;
+                    let drain = ((input.wager as f64) * settled * 0.25).round() as i64;
+                    wager_profit = (wager_profit - drain).max(0);
+                }
+                if drain_next_reward {
+                    curse.consume(crate::boss_multi_tier::CurseKind::DrainNextReward);
+                    proposed.stinger_curse_json =
+                        merge_stinger_curse(proposed.stinger_curse_json.as_deref(), &curse);
+                }
                 let event_wager =
                     economy_event.adjust_reward(GuildId(request.guild_id), wager_profit);
                 gross_payout = gross_base.saturating_add(event_wager);
@@ -4316,6 +4348,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     fn scout_pinnacle_with_entropy<E: EntropyPort>(
@@ -4324,6 +4357,56 @@ impl DigBossRuntimeService {
         enhanced: bool,
         entropy: &mut E,
     ) -> Result<DigBossRuntimeResult<DigPinnacleScoutResult>, DigBossRuntimeError> {
+        let repository = DigBossRuntimeRepository::new(&self.config.database_path);
+        let mut scout_allowed = false;
+        for _ in 0..MAX_CONFLICT_RETRIES {
+            let pre_snapshot = self.pinnacle_snapshot(request)?;
+            let (lantern_ids, has_great_lantern) = repository
+                .lantern_state(database_key(request.player_key()))
+                .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?;
+            let free_scout = has_free_scout(&repository, database_key(request.player_key()))
+                .map_err(DigBossRuntimeError::Infrastructure)?;
+            if !has_great_lantern && !free_scout && lantern_ids.is_empty() {
+                return Err(BossServiceError::LanternRequired.into());
+            }
+            let mut curse = parse_stinger_curse(pre_snapshot.stinger_curse_json.as_deref());
+            if !curse.contains(crate::boss_multi_tier::CurseKind::NoScoutNextDig) {
+                scout_allowed = true;
+                break;
+            }
+            curse.consume(crate::boss_multi_tier::CurseKind::NoScoutNextDig);
+            let mut proposed = DigBossRuntimeState::from(&pre_snapshot);
+            proposed.stinger_curse_json =
+                merge_stinger_curse(pre_snapshot.stinger_curse_json.as_deref(), &curse);
+            match repository
+                .commit(DigBossRuntimeCommit {
+                    expected: &pre_snapshot,
+                    proposed: &proposed,
+                    audit: None,
+                    echo: None,
+                    artifact: None,
+                    bankruptcy_penalty: 0,
+                    vanity_tax: 0,
+                    low_priority_tax: 0,
+                    consume_lantern_id: None,
+                    save_duel: None,
+                    abandon_duel: None,
+                })
+                .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
+            {
+                DigBossRuntimeCommitOutcome::Applied(_) => {
+                    return Err(BossServiceError::ScoutCurseBlocked.into());
+                }
+                DigBossRuntimeCommitOutcome::Conflict => continue,
+                DigBossRuntimeCommitOutcome::MissingPlayer
+                | DigBossRuntimeCommitOutcome::MissingTunnel => {
+                    return Err(BossServiceError::MissingTunnel.into());
+                }
+            }
+        }
+        if !scout_allowed {
+            return Err(BossServiceError::Repository(RepositoryError::Conflict).into());
+        }
         let boss_id = self.ensure_pinnacle_locked(request, entropy)?;
         let pinnacle = pinnacle_by_id(&boss_id)
             .ok_or_else(|| DigBossRuntimeError::InvalidPinnacle(boss_id.clone()))?;
@@ -4331,7 +4414,6 @@ impl DigBossRuntimeService {
         let phase = u8::try_from(snapshot.pinnacle_phase.clamp(1, 3))
             .map_err(|_| DigBossRuntimeError::InvalidPinnacle("invalid phase".to_owned()))?;
         let phase_definition = pinnacle.phases[usize::from(phase - 1)];
-        let repository = DigBossRuntimeRepository::new(&self.config.database_path);
         let (lantern_ids, has_great_lantern) = repository
             .lantern_state(database_key(request.player_key()))
             .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?;
@@ -4666,7 +4748,7 @@ impl DigBossRuntimeService {
         // forfeiting it moves nothing more. Only a legacy pause still debits
         // what the balance holds.
         let escrowed = row.wager_escrowed();
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let expected = repository
                 .snapshot(database_key(request.player_key()))
                 .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
@@ -4721,6 +4803,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     /// Validate a new regular wager before any start side effect. The stake is
@@ -4807,7 +4890,7 @@ impl DigBossRuntimeService {
         boss_id: &str,
     ) -> Result<(), DigBossRuntimeError> {
         let repository = DigBossRuntimeRepository::new(&self.config.database_path);
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let expected = repository
                 .snapshot(database_key(request.player_key()))
                 .map_err(|error| DigBossRuntimeError::Infrastructure(error.to_string()))?
@@ -4872,6 +4955,7 @@ impl DigBossRuntimeService {
                 }
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict).into())
     }
 
     fn compose<E: EntropyPort>(&self, now: i64, entropy: E) -> ComposedBossService<E> {

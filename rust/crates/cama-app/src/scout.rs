@@ -304,12 +304,17 @@ pub fn build_link_lines(
         .iter()
         .map(|discord_id| {
             let Some(name) = name_map.get(discord_id) else {
-                let name = display_names
-                    .get(discord_id)
-                    .and_then(|name| readable_player_name(name))
-                    .unwrap_or(UNKNOWN_PLAYER);
+                let name = cama_domain::formatting::escape_discord_text(
+                    display_names
+                        .get(discord_id)
+                        .and_then(|name| readable_player_name(name))
+                        .unwrap_or(UNKNOWN_PLAYER),
+                );
                 return format!("**{name}** — not registered in this server");
             };
+            let name = cama_domain::formatting::escape_discord_text(
+                readable_player_name(name).unwrap_or(UNKNOWN_PLAYER),
+            );
             let Some(steam_ids) = steam_map.get(discord_id).filter(|ids| !ids.is_empty()) else {
                 return format!("**{name}** — no linked Steam account");
             };
@@ -332,9 +337,29 @@ pub fn build_link_lines(
 }
 
 pub fn add_player_fields(embed: &mut ScoutEmbed, name: &str, lines: &[String]) {
+    const MAX_EMBED_FIELDS: usize = 25;
+    const MAX_EMBED_CHARS: usize = 6_000;
+    let remaining_total = |embed: &ScoutEmbed| {
+        let used = embed.title.chars().count()
+            + embed
+                .fields
+                .iter()
+                .map(|field| field.name.chars().count() + field.value.chars().count())
+                .sum::<usize>();
+        MAX_EMBED_CHARS.saturating_sub(used)
+    };
+    if embed.fields.len() >= MAX_EMBED_FIELDS {
+        return;
+    }
     if lines.is_empty() {
+        let budget = remaining_total(embed);
+        let field_name = cama_domain::embed_safety::truncate_field(name, budget);
+        let field_budget = budget.saturating_sub(field_name.chars().count());
+        if field_budget == 0 {
+            return;
+        }
         embed.fields.push(ScoutEmbedField {
-            name: name.to_owned(),
+            name: field_name,
             value: "—".to_owned(),
         });
         return;
@@ -343,7 +368,11 @@ pub fn add_player_fields(embed: &mut ScoutEmbed, name: &str, lines: &[String]) {
     let mut chunks = vec![Vec::<String>::new()];
     for line in lines {
         let current = chunks.last_mut().expect("initial field chunk");
-        let joined_len = current.iter().map(|item| item.len() + 1).sum::<usize>() + line.len();
+        let joined_len = current
+            .iter()
+            .map(|item| item.chars().count() + 1)
+            .sum::<usize>()
+            + line.chars().count();
         if !current.is_empty() && joined_len > EMBED_FIELD_LIMIT {
             chunks.push(vec![line.clone()]);
         } else {
@@ -351,16 +380,26 @@ pub fn add_player_fields(embed: &mut ScoutEmbed, name: &str, lines: &[String]) {
         }
     }
     for (index, chunk) in chunks.into_iter().enumerate() {
+        if embed.fields.len() >= MAX_EMBED_FIELDS {
+            break;
+        }
+        let field_name = if index == 0 {
+            name.to_owned()
+        } else {
+            format!("{name} ({})", index + 1)
+        };
+        let budget = remaining_total(embed);
+        let name_len = field_name.chars().count();
+        if budget <= name_len {
+            break;
+        }
+        let value_limit = EMBED_FIELD_LIMIT.min(budget - name_len);
         embed.fields.push(ScoutEmbedField {
-            name: if index == 0 {
-                name.to_owned()
-            } else {
-                format!("{name} ({})", index + 1)
-            },
+            name: field_name,
             // A single line longer than the limit is emitted alone, so the
             // chunk still needs truncating -- the domain helper this loop
             // mirrors guards the same way.
-            value: cama_domain::embed_safety::truncate_field(&chunk.join("\n"), EMBED_FIELD_LIMIT),
+            value: cama_domain::embed_safety::truncate_field(&chunk.join("\n"), value_limit),
         });
     }
 }

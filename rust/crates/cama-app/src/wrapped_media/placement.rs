@@ -90,18 +90,20 @@ fn clear_of(
     (left, top): (i32, i32),
     taken: &[(i32, i32, i32, i32)],
 ) -> bool {
+    if figure.height == 0 || !scale.is_finite() || scale <= 0.0 {
+        return true;
+    }
     let height = (figure.height as f32 * scale).round() as i32;
     for y in top.max(0)..(top + height).min(HEIGHT) {
         // Every source row this card row covers, so thin details count.
-        let from = ((y - top) as f32 / scale) as usize;
+        let from = (((y - top) as f32 / scale) as usize).min(figure.height - 1);
         let to = (((y - top + 1) as f32 / scale).ceil() as usize).clamp(from + 1, figure.height);
-        let Some((first, last)) = figure.rows[from.min(figure.height - 1)..to]
-            .iter()
-            .flatten()
-            .fold(None, |span: Option<(usize, usize)>, row| {
+        let Some((first, last)) = figure.rows[from..to].iter().flatten().fold(
+            None,
+            |span: Option<(usize, usize)>, row| {
                 Some(span.map_or(*row, |(a, b)| (a.min(row.0), b.max(row.1))))
-            })
-        else {
+            },
+        ) else {
             continue;
         };
         let x0 = left + (first as f32 * scale).floor() as i32;

@@ -373,11 +373,7 @@ fn buy_pickaxe(
     let Some(tunnel) = service.store.tunnel(discord_id, guild_id).cloned() else {
         return Ok(ActionResult::error("You don't have a tunnel."));
     };
-    let owned_tier = service
-        .store
-        .equipped_gear(discord_id, guild_id)
-        .get(&GearSlot::Weapon)
-        .map_or(tunnel.pickaxe_tier, |weapon| weapon.tier);
+    let owned_tier = tunnel.pickaxe_tier;
     let target = u8::try_from(target_tier).ok();
     if target != owned_tier.checked_add(1) {
         if target.is_some_and(|tier| tier <= owned_tier) {

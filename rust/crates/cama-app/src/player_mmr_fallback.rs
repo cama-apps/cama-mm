@@ -346,10 +346,11 @@ where
 }
 
 fn registration_payload_fallback(player_data: &OpenDotaPlayerData) -> Option<i64> {
-    player_data
-        .mmr_estimate
-        .as_ref()
-        .or(player_data.solo_competitive_rank.as_ref())
-        .and_then(|candidate| candidate.parse().ok())
-        .filter(|mmr| *mmr > 0)
+    let parse_positive = |candidate: Option<&OpenDotaMmrValue>| {
+        candidate
+            .and_then(|value| value.parse().ok())
+            .filter(|mmr| *mmr > 0)
+    };
+    parse_positive(player_data.mmr_estimate.as_ref())
+        .or_else(|| parse_positive(player_data.solo_competitive_rank.as_ref()))
 }

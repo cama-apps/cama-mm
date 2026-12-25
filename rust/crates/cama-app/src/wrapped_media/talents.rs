@@ -93,7 +93,9 @@ pub(super) fn paint(stage: &mut Stage<'_>) {
     let beat = beat(count);
     let lights_at = |index: usize| lights_at(index, count);
     // The tree is lit from its root to the highest level with a pick.
-    let highest = rows.iter().position(|row| row.value != 0.0);
+    let highest = rows
+        .iter()
+        .position(|row| row.value.is_finite() && row.value != 0.0);
 
     // The unlit tree stands first: trunk, then each level from the root up.
     let grown = stage.ease(0.02, 0.18);

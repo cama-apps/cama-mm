@@ -9,7 +9,7 @@
 
 use super::stage::{
     Align, DESCENT, FIRST_BASELINE, FOOTER_NAME, Face, HEIGHT, PILL_HEIGHT, Stage, WIDTH,
-    block_height, count_up, fit_text, fit_text_within, pill_extent, text_width, whole_word_size,
+    block_height, count_up, fit_text_within, pill_extent, text_width, whole_word_size,
 };
 use super::*;
 
@@ -338,14 +338,7 @@ pub(super) fn punch_art_clearance(slide: &WrappedSlideData) -> Option<Vec<(i32, 
         return None;
     }
     let style = punch_type(WrappedPunch::Plain);
-    let text = style.apply(&beat.punch);
-    let (size, rows) = fit_text(
-        &text,
-        style.face,
-        style.size_for(&text),
-        COLUMN,
-        style.height,
-    );
+    let (size, rows) = fitted(&beat.punch, style);
     let advance = size * style.face.leading();
     let mut boxes = rows
         .iter()
