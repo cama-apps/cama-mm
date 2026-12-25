@@ -300,6 +300,7 @@ impl PackageDealSession {
         if self.resolved {
             return None;
         }
+        self.resolved = true;
         self.choices_disabled = true;
         Some(MessageUpdate {
             content: Some(

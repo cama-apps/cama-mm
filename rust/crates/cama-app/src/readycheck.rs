@@ -362,7 +362,7 @@ impl ReadycheckService {
         }
         if let Some(last_command_at) = scoped.last_command_at {
             let elapsed = request.now - last_command_at;
-            if elapsed < READYCHECK_COOLDOWN_SECONDS {
+            if (0.0..READYCHECK_COOLDOWN_SECONDS).contains(&elapsed) {
                 let remaining = (READYCHECK_COOLDOWN_SECONDS - elapsed).ceil().max(1.0) as u64;
                 return Err(ReadycheckCommandFailure::Cooldown {
                     retry_after_seconds: remaining,

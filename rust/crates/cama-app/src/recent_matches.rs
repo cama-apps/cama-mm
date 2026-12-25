@@ -65,10 +65,14 @@ pub fn parse_steam_identifier(raw: &str) -> Option<i64> {
     if let Some(rest) = upper.strip_prefix("STEAM_") {
         let parts: Vec<&str> = rest.split(':').collect();
         if parts.len() == 3 {
+            let x = parts[0].parse::<i64>().ok()?;
             let y = parts[1].parse::<i64>().ok()?;
             let z = parts[2].parse::<i64>().ok()?;
-            if (y == 0 || y == 1) && z >= 0 {
-                return z.checked_mul(2)?.checked_add(y).filter(|id| *id > 0);
+            if (x == 0 || x == 1) && (y == 0 || y == 1) && z >= 0 {
+                return z
+                    .checked_mul(2)?
+                    .checked_add(y)
+                    .filter(|id| *id > 0 && *id <= i64::from(u32::MAX));
             }
         }
         return None;
@@ -705,7 +709,8 @@ pub fn render_recent_matches_card(
         let gpm_xpm = match (m.gpm, m.xpm) {
             (Some(g), Some(x)) => format!("{g} / {x}"),
             (Some(g), None) => format!("{g} / -"),
-            _ => "-".to_owned(),
+            (None, Some(x)) => format!("- / {x}"),
+            (None, None) => "-".to_owned(),
         };
         canvas.styled_text(
             col_gpm,

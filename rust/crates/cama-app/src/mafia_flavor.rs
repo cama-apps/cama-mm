@@ -189,9 +189,13 @@ impl MafiaFlavorService {
 }
 
 fn render_player(template: &str, victim: &Player, name: &str) -> String {
+    let safe_name = cama_domain::formatting::escape_discord_text(
+        cama_domain::discord_content::readable_player_name(name)
+            .unwrap_or(cama_domain::discord_content::UNKNOWN_PLAYER),
+    );
     template
         .replace("{hero}", &victim.hero_name)
-        .replace("{name}", name)
+        .replace("{name}", &safe_name)
         .replace("{role}", role_label(victim.role))
 }
 

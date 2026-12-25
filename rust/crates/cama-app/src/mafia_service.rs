@@ -130,6 +130,7 @@ pub fn compute_payouts(
     mvp_id: Option<PlayerId>,
     bookie_id: Option<PlayerId>,
 ) -> PayoutPlan {
+    let pot_total = pot_total.max(0);
     let mut deltas = BTreeMap::new();
     let mut faction_pot = pot_total;
     if let Some(bookie) = bookie_id {

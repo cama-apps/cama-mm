@@ -13,8 +13,6 @@ use cama_db::bankruptcy_repository::BankruptcyRepository;
 use cama_db::core_repositories::{MatchRepository, PlayerRepository, WheelSpinClaim};
 use cama_db::dig_blood_pact::{DigBloodPactRepository, DigBloodPactSettlementRequest};
 use cama_db::golden_wheel_repository::GoldenWheelRepository;
-use cama_db::ledger::LedgerContext;
-use cama_db::loan_repository::LoanRepository;
 use cama_db::mana_service_repository::{BankruptBuff, ManaRepository};
 use cama_db::match_recording_repository::{
     IncomeAwardReceipt, IncomeAwardRequest, MatchRecordingRepository,
@@ -558,18 +556,13 @@ fn overgrowth_reward(
     user_id: i64,
     effects: &ManaEffects,
     minigame_scale: f64,
+    now: i64,
 ) -> Result<i64, String> {
-    let since = Utc::now() - chrono::Duration::days(7);
-    let matches = match MatchRepository::new(path).get_player_matches(user_id, Some(guild_id), 100)
-    {
-        Ok(matches) => matches,
-        Err(_) => {
-            return Ok(cama_domain::economy_scaling::scale_minigame_jc_delta(
-                10.0,
-                minigame_scale,
-            ));
-        }
-    };
+    let since = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(Utc::now)
+        - chrono::Duration::days(7);
+    let matches = MatchRepository::new(path)
+        .get_player_matches(user_id, Some(guild_id), 100)
+        .map_err(|error| error.to_string())?;
     let games_this_week = matches
         .iter()
         .filter(|player_match| match &player_match.match_date {
@@ -864,16 +857,17 @@ pub fn resolve_wheel_value(
             let last_spin = WheelSpinRepository::new(path)
                 .get_last_normal_wheel_spin(Some(guild_id))
                 .map_err(|error| error.to_string())?;
-            let base_reward = last_spin
+            let reward = match last_spin
                 .map(|spin| spin.result.saturating_abs().saturating_mul(2))
                 .filter(|reward| *reward > 0)
-                .unwrap_or_else(|| {
-                    cama_domain::economy_scaling::scale_minigame_jc_delta(
-                        50.0,
-                        config.minigame_jc_delta_scale,
-                    )
-                });
-            let reward = minted_reward(base_reward);
+            {
+                Some(doubled) if bonus_spin => scale_minted_gamba_reward(doubled, 1.0, 1.0, true),
+                Some(doubled) => doubled,
+                None => minted_reward(cama_domain::economy_scaling::scale_minigame_jc_delta(
+                    50.0,
+                    config.minigame_jc_delta_scale,
+                )),
+            };
             let receipt = credit_wheel_income(
                 path,
                 guild_id,
@@ -900,6 +894,7 @@ pub fn resolve_wheel_value(
                 user_id,
                 effects,
                 config.minigame_jc_delta_scale,
+                now,
             )?);
             let receipt = credit_wheel_income(
                 path,
@@ -1084,7 +1079,11 @@ pub fn resolve_wheel_value(
                 )
             };
             if previous.result > 0 {
-                let reward = minted_reward(previous.result);
+                let reward = if bonus_spin {
+                    scale_minted_gamba_reward(previous.result, 1.0, 1.0, true)
+                } else {
+                    previous.result
+                };
                 let receipt = credit_wheel_income(
                     path,
                     guild_id,
@@ -1104,28 +1103,38 @@ pub fn resolve_wheel_value(
                 )
                 .with_income(receipt))
             } else if previous.result < 0 {
-                // The spin's event id is the transfer's exact-once identity,
-                // so a retried settlement cannot debit the copied loss twice.
-                let transfer = LoanRepository::new(path)
-                    .transfer_balance_to_nonprofit_once_atomic(
-                        user_id,
-                        Some(guild_id),
-                        previous.result.saturating_abs(),
-                        &LedgerContext::new("gamba", "gamba chain reaction loss reserve credit")
-                            .actor(user_id)
-                            .related("wheel_spin", event_id)
-                            .metadata(
-                                json!({"copied_spin_user_id": previous.discord_id}).to_string(),
-                            ),
-                    )
-                    .map_err(|error| error.to_string())?;
+                // Route copied losses through the same shield/event-aware helper
+                // used for direct negative numeric spins.
+                let settlement = apply_hostile_wheel_loss(
+                    path,
+                    guild_id,
+                    user_id,
+                    user_id,
+                    previous.result.saturating_abs(),
+                    "wheel_loss",
+                    event_id,
+                    DbHostileDestination::Reserve,
+                    None,
+                    None,
+                    false,
+                    true,
+                    now,
+                )?;
+                let mut note = copied_note();
+                if settlement.absorbed > 0 {
+                    note.push_str(&format!(
+                        "\n🌾 White Mana Shields: **1** shield activation(s) absorbed **{}** {}.",
+                        settlement.absorbed, JOPACOIN_EMOTE,
+                    ));
+                }
                 Ok(WheelResolution::new(
                     WheelValue::Mechanic(mechanic),
                     0,
                     CooldownOutcome::Other,
-                    copied_note(),
+                    note,
                 )
-                .with_earning(-transfer.amount))
+                .with_direct_loss_settled()
+                .with_earning(-settlement.applied))
             } else {
                 Ok(WheelResolution::new(
                     WheelValue::Mechanic(mechanic),
@@ -2517,9 +2526,7 @@ pub fn spin_wheel(request: &WheelSpinRequest<'_>) -> Result<WheelSpinOutcome, St
         )?;
         receipt.balance_after = tail.balance;
         receipt.net = receipt.net.saturating_sub(tail.blood_pact_skim);
-        receipt.balance_delta = receipt
-            .balance_after
-            .saturating_sub(player.jopacoin_balance);
+        receipt.balance_delta = receipt.balance_delta.saturating_sub(tail.blood_pact_skim);
         return Ok(WheelSpinOutcome::Exploded(Box::new(ExplodedWheelSpin {
             receipt,
             blood_pact_skim: tail.blood_pact_skim,

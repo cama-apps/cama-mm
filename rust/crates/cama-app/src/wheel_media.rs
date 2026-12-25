@@ -179,6 +179,9 @@ fn render_wheel_gif_uncached(
     if wedges.is_empty() {
         return Err("cannot render an empty wheel".to_owned());
     }
+    if target_index >= wedges.len() {
+        return Err("target_index out of bounds".to_owned());
+    }
     let mut palette = vec![
         [30, 30, 35],                                    // Python wheel background
         [255, 215, 0],                                   // gold outline/glow
@@ -351,7 +354,7 @@ fn explosion_palette_sample_size(frame_size: (usize, usize), frame_count: usize)
 
 fn parse_hex_rgb(color: &str) -> Option<[u8; 3]> {
     let value = color.strip_prefix('#').unwrap_or(color);
-    if value.len() != 6 {
+    if value.len() != 6 || !value.is_ascii() {
         return None;
     }
     Some([
@@ -738,6 +741,7 @@ fn draw_matrix_background(pixels: &mut [u8], frame_index: usize) {
 
 fn draw_terminal_status(pixels: &mut [u8], frame_index: usize, display_name: &str) {
     let y = i32::from(WHEEL_MEDIA_SIZE) - 15;
+    let display_name = display_name.chars().take(32).collect::<String>();
     let session = display_name.bytes().fold(0x811c_u32, |hash, byte| {
         hash.wrapping_mul(0x0100_0193) ^ u32::from(byte)
     }) & 0xffff;
@@ -749,17 +753,19 @@ fn draw_terminal_status(pixels: &mut [u8], frame_index: usize, display_name: &st
     }
     if frame_index < 31 {
         let progress = frame_index - 27;
-        let width = old_text.chars().count().max(prompt.chars().count());
+        let old_chars = old_text.chars().collect::<Vec<_>>();
+        let prompt_chars = prompt.chars().collect::<Vec<_>>();
+        let width = old_chars.len().max(prompt_chars.len());
         let mut transition = String::with_capacity(width);
         for index in 0..width {
             let edge_distance = index.min(width.saturating_sub(index + 1));
             let reveal = progress * width / 4;
             let character = if edge_distance <= reveal {
-                prompt.chars().nth(index).unwrap_or(' ')
+                prompt_chars.get(index).copied().unwrap_or(' ')
             } else if (index + frame_index).is_multiple_of(5) {
                 ['█', '▓', '▒', '░'][(index + frame_index) % 4]
             } else {
-                old_text.chars().nth(index).unwrap_or(' ')
+                old_chars.get(index).copied().unwrap_or(' ')
             };
             transition.push(character);
         }

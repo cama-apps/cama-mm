@@ -1933,7 +1933,7 @@ where
         key: PlayerKey,
         boundary: i32,
     ) -> Result<&'static BossDefinition, BossServiceError> {
-        loop {
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let tunnel = self
                 .repository
                 .load_tunnel(key)
@@ -1965,6 +1965,7 @@ where
                 Err(error) => return Err(error.into()),
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict))
     }
 
     /// Save a freshly paused duel in the same guarded commit that escrows its
@@ -2001,6 +2002,20 @@ where
     }
 
     fn build_combat(&mut self, request: BuildCombatRequest<'_>) -> (CombatState, i32, bool, bool) {
+        Self::build_combat_with_entropy(
+            self.combat_preparation.as_ref(),
+            self.now,
+            &mut self.entropy,
+            request,
+        )
+    }
+
+    fn build_combat_with_entropy(
+        combat_preparation: &dyn BossCombatPreparationPort,
+        now: i64,
+        entropy: &mut impl EntropyPort,
+        request: BuildCombatRequest<'_>,
+    ) -> (CombatState, i32, bool, bool) {
         let BuildCombatRequest {
             key,
             tunnel,
@@ -2011,12 +2026,12 @@ where
             echo_applied,
             consume_phase_event,
         } = request;
-        let preparation = self.combat_preparation.prepare(
+        let preparation = combat_preparation.prepare(
             BossCombatPreparationRequest {
                 key,
                 tunnel,
                 boundary,
-                now: self.now,
+                now,
             },
             base_combat(risk),
         );
@@ -2104,7 +2119,7 @@ where
             .max(1);
         fresh_boss_hp = ((f64::from(fresh_boss_hp) * preparation.boss_hp_multiplier) as i32).max(1);
         let (boss_hp, boss_hp_max) =
-            resolve_persisted_hp(&tunnel.boss_progress, boundary, fresh_boss_hp, self.now);
+            resolve_persisted_hp(&tunnel.boss_progress, boundary, fresh_boss_hp, now);
         let luminosity_damage = if preparation.boss_no_crit_against {
             0
         } else {
@@ -2117,7 +2132,7 @@ where
             .max(1);
         let mut player_damage =
             ((f64::from(base.player_damage) * preparation.player_damage_multiplier) as i32).max(1);
-        if preparation.damage_variance_modifier != 0.0 && self.entropy.next_unit() < 0.5 {
+        if preparation.damage_variance_modifier != 0.0 && entropy.next_unit() < 0.5 {
             let multiplier = 1.0 + preparation.damage_variance_modifier;
             player_damage = ((f64::from(player_damage) * multiplier) as i32).max(1);
             boss_damage = ((f64::from(boss_damage) * multiplier) as i32).max(1);
@@ -2135,7 +2150,7 @@ where
             player_hp,
             player_hit,
             base.critical_chance,
-            &mut self.entropy,
+            entropy,
         );
         player_hp = i32::try_from(shifting_idol.player_hp).unwrap_or(i32::MAX);
         player_hit = shifting_idol.player_hit;
@@ -2831,7 +2846,17 @@ where
         let mut won = if paused.combat.boss_hp <= 0 {
             Some(true)
         } else if paused.combat.player_hp <= 0 {
-            Some(false)
+            if paused.combat.effects.relic_deaths_door && self.entropy.next_unit() < 0.40 {
+                paused.combat.player_hp = 1;
+                paused.combat.effects.relic_deaths_door = false;
+                if let Some(last) = paused.round_log.last_mut() {
+                    last.player_hp = 1;
+                    last.effect_log.deaths_door = true;
+                }
+                None
+            } else {
+                Some(false)
+            }
         } else {
             None
         };
@@ -2869,7 +2894,31 @@ where
     }
 
     pub fn scout_boss(&mut self, key: PlayerKey) -> Result<ScoutResult, BossServiceError> {
-        loop {
+        struct SharedScoutEntropy<'a, E> {
+            inner: &'a mut E,
+            variance_unit: Option<f64>,
+            idol_index: Option<usize>,
+        }
+
+        impl<E: EntropyPort> EntropyPort for SharedScoutEntropy<'_, E> {
+            fn next_unit(&mut self) -> f64 {
+                *self
+                    .variance_unit
+                    .get_or_insert_with(|| self.inner.next_unit())
+            }
+
+            fn choose_index(&mut self, upper_bound: usize) -> usize {
+                *self
+                    .idol_index
+                    .get_or_insert_with(|| self.inner.choose_index(upper_bound))
+            }
+
+            fn inclusive_i32(&mut self, minimum: i32, maximum: i32) -> i32 {
+                self.inner.inclusive_i32(minimum, maximum)
+            }
+        }
+
+        for _ in 0..MAX_CONFLICT_RETRIES {
             let tunnel = self
                 .repository
                 .load_tunnel(key)
@@ -2900,54 +2949,98 @@ where
                 .repository
                 .load_tunnel(key)
                 .ok_or(BossServiceError::MissingTunnel)?;
+            if !fresh.has_great_lantern && !fresh.has_free_scout && fresh.lanterns == 0 {
+                return Err(BossServiceError::LanternRequired);
+            }
+            if fresh.stinger_curse.contains(CurseKind::NoScoutNextDig) {
+                let mut next = fresh.clone();
+                next.stinger_curse.consume(CurseKind::NoScoutNextDig);
+                match self.repository.commit(
+                    key,
+                    fresh.revision,
+                    RepositoryCommit {
+                        next_tunnel: next,
+                        ..RepositoryCommit::default()
+                    },
+                ) {
+                    Ok(()) => return Err(BossServiceError::ScoutCurseBlocked),
+                    Err(RepositoryError::Conflict) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let echo = self
                 .repository
                 .active_echo(key.guild_id, boss.boss_id, self.now);
             let echo_applied = echo
                 .as_ref()
                 .is_some_and(|record| record.killer_id != key.player_id);
-            let (cautious, _, _, _) = self.build_combat(BuildCombatRequest {
-                key,
-                tunnel: &mut fresh.clone(),
-                boss,
-                boundary,
-                risk: RiskTier::Cautious,
-                wager: 1,
-                echo_applied,
-                consume_phase_event: false,
-            });
-            let (bold, _, _, _) = self.build_combat(BuildCombatRequest {
-                key,
-                tunnel: &mut fresh.clone(),
-                boss,
-                boundary,
-                risk: RiskTier::Bold,
-                wager: 1,
-                echo_applied,
-                consume_phase_event: false,
-            });
-            let (reckless, _, _, _) = self.build_combat(BuildCombatRequest {
-                key,
-                tunnel: &mut fresh.clone(),
-                boss,
-                boundary,
-                risk: RiskTier::Reckless,
-                wager: 1,
-                echo_applied,
-                consume_phase_event: false,
-            });
-            let mut details = |combat: &CombatState, risk: RiskTier| {
-                let win_chance = combat_win_probability(combat);
-                let (free, _, _, _) = self.build_combat(BuildCombatRequest {
+            let mut scout_entropy = SharedScoutEntropy {
+                inner: &mut self.entropy,
+                variance_unit: None,
+                idol_index: None,
+            };
+            let (cautious, _, _, _) = Self::build_combat_with_entropy(
+                self.combat_preparation.as_ref(),
+                self.now,
+                &mut scout_entropy,
+                BuildCombatRequest {
                     key,
                     tunnel: &mut fresh.clone(),
                     boss,
                     boundary,
-                    risk,
-                    wager: 0,
+                    risk: RiskTier::Cautious,
+                    wager: 1,
                     echo_applied,
                     consume_phase_event: false,
-                });
+                },
+            );
+            let (bold, _, _, _) = Self::build_combat_with_entropy(
+                self.combat_preparation.as_ref(),
+                self.now,
+                &mut scout_entropy,
+                BuildCombatRequest {
+                    key,
+                    tunnel: &mut fresh.clone(),
+                    boss,
+                    boundary,
+                    risk: RiskTier::Bold,
+                    wager: 1,
+                    echo_applied,
+                    consume_phase_event: false,
+                },
+            );
+            let (reckless, _, _, _) = Self::build_combat_with_entropy(
+                self.combat_preparation.as_ref(),
+                self.now,
+                &mut scout_entropy,
+                BuildCombatRequest {
+                    key,
+                    tunnel: &mut fresh.clone(),
+                    boss,
+                    boundary,
+                    risk: RiskTier::Reckless,
+                    wager: 1,
+                    echo_applied,
+                    consume_phase_event: false,
+                },
+            );
+            let mut details = |combat: &CombatState, risk: RiskTier| {
+                let win_chance = combat_win_probability(combat);
+                let (free, _, _, _) = Self::build_combat_with_entropy(
+                    self.combat_preparation.as_ref(),
+                    self.now,
+                    &mut scout_entropy,
+                    BuildCombatRequest {
+                        key,
+                        tunnel: &mut fresh.clone(),
+                        boss,
+                        boundary,
+                        risk,
+                        wager: 0,
+                        echo_applied,
+                        consume_phase_event: false,
+                    },
+                );
                 ScoutRiskDetails {
                     win_chance,
                     free_fight_chance: combat_win_probability(&free),
@@ -3019,6 +3112,7 @@ where
                 Err(error) => return Err(error.into()),
             }
         }
+        Err(BossServiceError::Repository(RepositoryError::Conflict))
     }
 }
 
@@ -3047,6 +3141,7 @@ struct VictoryEconomyInput {
 /// Bounded retries for the settlement commit, so a pathological writer cannot
 /// spin here forever.
 const RESOLVE_FIGHT_COMMIT_ATTEMPTS: usize = 8;
+const MAX_CONFLICT_RETRIES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq)]
 struct ResolveFightInput {

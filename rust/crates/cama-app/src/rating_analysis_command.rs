@@ -609,13 +609,17 @@ fn comparison_embed(comparison: &RatingComparisonResult) -> EmbedModel {
     let openskill = &comparison.openskill;
     let brier_winner = if glicko.brier_score < openskill.brier_score {
         "Glicko-2"
-    } else {
+    } else if openskill.brier_score < glicko.brier_score {
         "OpenSkill"
+    } else {
+        "Tie"
     };
     let accuracy_winner = if glicko.accuracy > openskill.accuracy {
         "Glicko-2"
-    } else {
+    } else if openskill.accuracy > glicko.accuracy {
         "OpenSkill"
+    } else {
+        "Tie"
     };
 
     let mut embed = EmbedModel {
@@ -652,7 +656,9 @@ fn comparison_embed(comparison: &RatingComparisonResult) -> EmbedModel {
         true,
     );
 
-    let overall = if brier_winner == accuracy_winner {
+    let overall = if brier_winner == "Tie" && accuracy_winner == "Tie" {
+        "Both systems are tied overall".to_owned()
+    } else if brier_winner == accuracy_winner {
         format!("**{brier_winner}** performs better overall")
     } else {
         "Mixed results - neither system clearly dominates".to_owned()

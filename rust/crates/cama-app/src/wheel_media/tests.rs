@@ -458,3 +458,14 @@ fn media_delay_contract_matches_python_frame_tables() {
     );
     assert_eq!(gif_delay_centiseconds(60_000), 6_000);
 }
+
+#[test]
+fn wheel_media_rejects_oob_target_and_non_ascii_hex() {
+    let wedges = vec![WheelWedge {
+        label: "A".to_owned(),
+        value: WheelValue::Numeric(5),
+        color: "#ff0000",
+    }];
+    assert!(render_wheel_gif(&wedges, 1, false, None).is_err());
+    assert_eq!(parse_hex_rgb("ééé"), None);
+}

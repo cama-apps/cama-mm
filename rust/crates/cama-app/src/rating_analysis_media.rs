@@ -80,7 +80,20 @@ pub fn draw_rating_comparison_chart(comparison: &RatingComparisonResult) -> Vec<
             true,
         ),
     ];
-    for (index, (label, glicko, openskill, lower_is_better)) in metrics.into_iter().enumerate() {
+    for (index, (label, raw_glicko, raw_openskill, lower_is_better)) in
+        metrics.into_iter().enumerate()
+    {
+        let both_finite = raw_glicko.is_finite() && raw_openskill.is_finite();
+        let glicko = if raw_glicko.is_finite() {
+            raw_glicko
+        } else {
+            0.0
+        };
+        let openskill = if raw_openskill.is_finite() {
+            raw_openskill
+        } else {
+            0.0
+        };
         // These match the three axes of the legacy Python chart after its
         // tight layout: 275x275 panels with 48px gaps.
         let left = 58 + i32::try_from(index).unwrap_or_default() * 323;
@@ -116,22 +129,24 @@ pub fn draw_rating_comparison_chart(comparison: &RatingComparisonResult) -> Vec<
             baseline,
             DISCORD_GREEN,
         );
-        let glicko_wins = if lower_is_better {
-            glicko < openskill
-        } else {
-            glicko > openskill
-        };
-        let winner = if glicko_wins {
-            (left + 9, baseline - g_height - 2, left + 126, baseline + 2)
-        } else {
-            (
-                left + 149,
-                baseline - o_height - 2,
-                left + 266,
-                baseline + 2,
-            )
-        };
-        canvas.outline_rect(winner.0, winner.1, winner.2, winner.3, DISCORD_YELLOW, 2);
+        if both_finite && glicko != openskill {
+            let glicko_wins = if lower_is_better {
+                glicko < openskill
+            } else {
+                glicko > openskill
+            };
+            let winner = if glicko_wins {
+                (left + 9, baseline - g_height - 2, left + 126, baseline + 2)
+            } else {
+                (
+                    left + 149,
+                    baseline - o_height - 2,
+                    left + 266,
+                    baseline + 2,
+                )
+            };
+            canvas.outline_rect(winner.0, winner.1, winner.2, winner.3, DISCORD_YELLOW, 2);
+        }
         canvas.text_centered_in("GLICKO-2", left + 11, left + 124, 389, DISCORD_GREY, 1);
         canvas.text_centered_in("OPENSKILL", left + 151, left + 264, 389, DISCORD_GREY, 1);
         canvas.text_centered_in(
@@ -190,7 +205,10 @@ pub fn draw_prediction_over_time(
     comparison: &RatingComparisonResult,
     window: usize,
 ) -> Result<Vec<u8>, String> {
-    if window == 0 || comparison.match_data.len() < window {
+    if window == 0 {
+        return Err("Trend window must be at least 1 match".to_owned());
+    }
+    if comparison.match_data.len() < window {
         return Err(format!("Need at least {window} matches for trend analysis"));
     }
     let mut glicko = Vec::new();
@@ -236,7 +254,11 @@ fn draw_curve(
     color: Rgba,
     squares: bool,
 ) {
-    for pair in points.windows(2) {
+    let finite_points = points
+        .iter()
+        .filter(|point| point.predicted.is_finite() && point.actual_rate.is_finite())
+        .collect::<Vec<_>>();
+    for pair in finite_points.windows(2) {
         canvas.line(
             plot.point(pair[0].predicted, pair[0].actual_rate),
             plot.point(pair[1].predicted, pair[1].actual_rate),
@@ -244,7 +266,7 @@ fn draw_curve(
             2,
         );
     }
-    for point in points {
+    for point in finite_points {
         let center = plot.point(point.predicted, point.actual_rate);
         let radius = (3.0 + (point.count as f64).sqrt()).min(10.0).round() as i32;
         if squares {

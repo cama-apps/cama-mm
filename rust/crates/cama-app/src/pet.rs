@@ -333,7 +333,7 @@ where
             }
             current = self.store.get_pet_by_id(pet.pet_id, Some(pet.guild_id))?;
         }
-        Ok(None)
+        Ok(current.filter(|pet| pet.died_at.is_none()))
     }
 
     pub fn living_pet(

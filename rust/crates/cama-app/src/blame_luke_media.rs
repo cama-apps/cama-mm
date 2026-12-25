@@ -162,7 +162,8 @@ fn write_frame(
 pub fn frame_durations_ms(reason_count: usize) -> Vec<u32> {
     let mut durations = Vec::with_capacity(reason_count + 4);
     for index in 0..reason_count {
-        let source_ms = 170_u32.saturating_sub(u32::try_from(index).unwrap_or(u32::MAX) * 7);
+        let source_ms =
+            170_u32.saturating_sub(u32::try_from(index).unwrap_or(u32::MAX).saturating_mul(7));
         durations.push((source_ms.max(75) / 10) * 10);
     }
     durations.extend([90, 110, 160, BLAME_LUKE_FINAL_HOLD_MS]);

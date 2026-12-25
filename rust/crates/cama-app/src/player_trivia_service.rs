@@ -921,11 +921,17 @@ fn build_rating_questions(
     let ranked = |values: &BTreeMap<DiscordId, f64>| {
         let mut ordered = values.iter().collect::<Vec<_>>();
         ordered.sort_by(|left, right| right.1.total_cmp(left.1).then(left.0.cmp(right.0)));
-        ordered
-            .into_iter()
-            .enumerate()
-            .map(|(index, (player_id, _))| (*player_id, index + 1))
-            .collect::<BTreeMap<_, _>>()
+        let mut ranks = BTreeMap::new();
+        let mut previous: Option<(f64, usize)> = None;
+        for (index, (player_id, value)) in ordered.into_iter().enumerate() {
+            let rank = match previous {
+                Some((prev_value, prev_rank)) if prev_value.total_cmp(value).is_eq() => prev_rank,
+                _ => index + 1,
+            };
+            previous = Some((*value, rank));
+            ranks.insert(*player_id, rank);
+        }
+        ranks
     };
     let glicko_rank = ranked(&glicko);
     let openskill_rank = ranked(&openskill);
@@ -968,10 +974,17 @@ fn build_rating_questions(
         random,
     );
 
+    let mut glicko_rank_counts = BTreeMap::<usize, usize>::new();
+    for rank in glicko_rank.values() {
+        *glicko_rank_counts.entry(*rank).or_default() += 1;
+    }
     let rank_options = (1..=glicko.len())
         .map(|rank| format!("#{rank}"))
         .collect::<Vec<_>>();
     for (player_id, rank) in &glicko_rank {
+        if glicko_rank_counts.get(rank).copied().unwrap_or(0) > 1 {
+            continue;
+        }
         let correct = format!("#{rank}");
         add_value_question(
             candidates,

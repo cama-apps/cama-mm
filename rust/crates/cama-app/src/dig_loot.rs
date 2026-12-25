@@ -729,8 +729,26 @@ pub fn resolve_canonical_event_with_policy(
     {
         return Err("Invalid event roll.".to_owned());
     }
-    if requested_choice.starts_with("boon_") || event.complexity == EventComplexity::Puzzle {
+    if requested_choice.starts_with("boon_") {
         return resolve_canonical_event(event_id, requested_choice, rolls.success_roll);
+    }
+    if event.complexity == EventComplexity::Puzzle {
+        let mut resolution =
+            resolve_canonical_event(event_id, requested_choice, rolls.success_roll)?;
+        let (capped, boss_encounter) = cap_event_advance_at_boss_boundary(
+            policy.next_boss_boundary,
+            policy.current_depth.max(0),
+            resolution.advance,
+        );
+        let hard_cap_remaining =
+            (i64::from(crate::dig_bosses::PRESTIGE_HARD_CAP) - policy.current_depth.max(0)).max(0);
+        resolution.advance = if capped > 0 {
+            capped.min(hard_cap_remaining)
+        } else {
+            capped
+        };
+        resolution.boss_encounter = boss_encounter;
+        return Ok(resolution);
     }
 
     let choice =
@@ -808,6 +826,11 @@ pub fn resolve_canonical_event_with_policy(
         policy.current_depth.max(0),
         advance,
     );
+    if advance > 0 {
+        let hard_cap_remaining =
+            (i64::from(crate::dig_bosses::PRESTIGE_HARD_CAP) - policy.current_depth.max(0)).max(0);
+        advance = advance.min(hard_cap_remaining);
+    }
 
     let mut jc = outcome.jc;
     if jc < 0 {
@@ -1415,6 +1438,7 @@ pub fn roll_canonical_event(
     if total <= 0.0 {
         return None;
     }
+    let fallback = weighted.last().map(|(event, _)| *event);
     let mut threshold = selection_roll.clamp(0.0, 1.0 - f64::EPSILON) * total;
     for (event, weight) in weighted {
         if threshold < weight {
@@ -1422,7 +1446,7 @@ pub fn roll_canonical_event(
         }
         threshold -= weight;
     }
-    None
+    fallback
 }
 
 const CANONICAL_EVENT_UNIQUE_GEAR_IDS: &[&str] = &[

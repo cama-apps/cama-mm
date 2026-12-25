@@ -1323,16 +1323,16 @@ pub fn select_marker_indices(
         .collect::<Vec<_>>();
     candidates.sort_by_key(|index| {
         (
-            -marker_priority(&infos[*index]),
-            -infos[*index].profit.abs(),
+            std::cmp::Reverse(marker_priority(&infos[*index])),
+            std::cmp::Reverse(infos[*index].profit.unsigned_abs()),
             *index,
         )
     });
     for index in candidates {
         let clear = selected.iter().all(|other| {
-            let dx = points[index].0 - points[*other].0;
-            let dy = points[index].1 - points[*other].1;
-            let required = radii[index] + radii[*other] + 3;
+            let dx = i64::from(points[index].0) - i64::from(points[*other].0);
+            let dy = i64::from(points[index].1) - i64::from(points[*other].1);
+            let required = i64::from(radii[index]) + i64::from(radii[*other]) + 3;
             dx * dx + dy * dy >= required * required
         });
         if clear {
@@ -1903,7 +1903,29 @@ pub fn draw_gamba_chart(
     if pixels.len() > 1 {
         let mut positive = vec![(CHART_X, zero_y)];
         let mut negative = vec![(CHART_X, zero_y)];
-        for (point, pixel) in series.iter().zip(&pixels) {
+        for index in 0..series.len() {
+            let point = &series[index];
+            let pixel = pixels[index];
+            if index > 0 {
+                let prev = &series[index - 1];
+                let prev_pixel = pixels[index - 1];
+                if (prev.cumulative > 0 && point.cumulative < 0)
+                    || (prev.cumulative < 0 && point.cumulative > 0)
+                {
+                    let prev_abs = (prev.cumulative as f64).abs();
+                    let curr_abs = (point.cumulative as f64).abs();
+                    let denom = prev_abs + curr_abs;
+                    if denom > 0.0 {
+                        let fraction = prev_abs / denom;
+                        let x_cross = prev_pixel.0.saturating_add(
+                            ((pixel.0.saturating_sub(prev_pixel.0)) as f64 * fraction).round()
+                                as i32,
+                        );
+                        positive.push((x_cross, zero_y));
+                        negative.push((x_cross, zero_y));
+                    }
+                }
+            }
             positive.push((
                 pixel.0,
                 if point.cumulative >= 0 {
@@ -1930,7 +1952,9 @@ pub fn draw_gamba_chart(
         }
     }
     for index in 0..pixels.len().saturating_sub(1) {
-        let change = series[index + 1].cumulative - series[index].cumulative;
+        let change = series[index + 1]
+            .cumulative
+            .saturating_sub(series[index].cumulative);
         let color = if change > 0 {
             DISCORD_GREEN
         } else if change < 0 {
@@ -2153,7 +2177,29 @@ pub fn draw_balance_chart(
     if points.len() > 1 {
         let mut positive = vec![(CHART_X, zero_y)];
         let mut negative = vec![(CHART_X, zero_y)];
-        for (point, pixel) in series.iter().zip(&points) {
+        for index in 0..series.len() {
+            let point = &series[index];
+            let pixel = points[index];
+            if index > 0 {
+                let prev = &series[index - 1];
+                let prev_pixel = points[index - 1];
+                if (prev.cumulative > 0 && point.cumulative < 0)
+                    || (prev.cumulative < 0 && point.cumulative > 0)
+                {
+                    let prev_abs = (prev.cumulative as f64).abs();
+                    let curr_abs = (point.cumulative as f64).abs();
+                    let denom = prev_abs + curr_abs;
+                    if denom > 0.0 {
+                        let fraction = prev_abs / denom;
+                        let x_cross = prev_pixel.0.saturating_add(
+                            ((pixel.0.saturating_sub(prev_pixel.0)) as f64 * fraction).round()
+                                as i32,
+                        );
+                        positive.push((x_cross, zero_y));
+                        negative.push((x_cross, zero_y));
+                    }
+                }
+            }
             positive.push((
                 pixel.0,
                 if point.cumulative >= 0 {
@@ -2171,8 +2217,8 @@ pub fn draw_balance_chart(
                 },
             ));
         }
-        positive.push((CHART_X + CHART_WIDTH, zero_y));
-        negative.push((CHART_X + CHART_WIDTH, zero_y));
+        positive.push((CHART_X.saturating_add(CHART_WIDTH), zero_y));
+        negative.push((CHART_X.saturating_add(CHART_WIDTH), zero_y));
         raster.polygon(&positive, Rgba::rgb(0x57, 0xf2, 0x87).with_alpha(60));
         raster.polygon(&negative, Rgba::rgb(0xed, 0x42, 0x45).with_alpha(60));
     }

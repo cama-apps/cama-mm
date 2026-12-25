@@ -106,13 +106,18 @@ impl Theme {
     }
 
     fn value_line(self, value: i64) -> String {
-        let value = cama_domain::formatting::format_grouped(value);
+        let grouped = cama_domain::formatting::format_grouped(value);
         match self {
-            Self::DivineRapierPosition => format!("+{value} RATING"),
-            Self::BuybackDenied => format!("{value} JC LOST"),
-            Self::AncientLiquidated => format!("{value} JC PAID"),
-            Self::BeyondGodlike => format!("{value} MATCH STREAK"),
-            Self::OddsAnomaly => format!("{value}% IMPLIED ODDS"),
+            Self::DivineRapierPosition => {
+                format!(
+                    "{} RATING",
+                    cama_domain::formatting::format_grouped_signed(value)
+                )
+            }
+            Self::BuybackDenied => format!("{grouped} JC LOST"),
+            Self::AncientLiquidated => format!("{grouped} JC PAID"),
+            Self::BeyondGodlike => format!("{grouped} MATCH STREAK"),
+            Self::OddsAnomaly => format!("{grouped}% IMPLIED ODDS"),
         }
     }
 }

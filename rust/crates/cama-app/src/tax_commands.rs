@@ -299,13 +299,20 @@ pub fn build_policy_embed(status: &PolicyStatus) -> TaxEmbed {
     let policy = &status.policy;
     let sheet = &status.balance_sheet;
     let mode = title_case(&policy.mode.replace('_', " "));
+    let voting_disabled = mode == "Recovery"
+        || status.event.as_ref().is_some_and(|event| {
+            event.effects.reserve_voting_disabled.unwrap_or(
+                event.direction == EconomyDirection::Deflationary
+                    && event.severity.clamp(1, 5) >= 3,
+            )
+        });
     let mut model = EmbedModel {
         title: Some("Jopacoin Monetary Policy".to_owned()),
         description: Some(format!(
             "**Mode:** {mode}\n**Annual target:** {:+.2}%\n**Generated payout baseline:** {:.0}%\n**Reserve voting:** {}",
             policy.target_annual_rate * 100.0,
             DEFAULT_MINIGAME_JC_DELTA_SCALE * 100.0,
-            if mode == "Recovery" { "Paused" } else { "Enabled" }
+            if voting_disabled { "Paused" } else { "Enabled" }
         )),
         footer: Some(
             "Supply growth is a best-effort inflation proxy, not a price index. Windows use the nearest daily stock snapshot; turnover is gross ledger balance movement."
@@ -829,11 +836,10 @@ fn short_text(value: &str, limit: usize) -> String {
     let value = collapse_whitespace(value);
     if value.chars().count() <= limit {
         value
+    } else if limit <= 3 {
+        value.chars().take(limit).collect()
     } else {
-        let mut result = value
-            .chars()
-            .take(limit.saturating_sub(1))
-            .collect::<String>();
+        let mut result = value.chars().take(limit - 3).collect::<String>();
         result.push_str("...");
         result
     }

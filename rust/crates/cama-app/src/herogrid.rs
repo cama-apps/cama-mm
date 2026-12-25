@@ -354,7 +354,7 @@ pub fn draw_hero_grid(
         if let Some(hero_index) = hero_indices.get(hero_id).copied() {
             let aggregate = &mut hero_aggregates[hero_index];
             aggregate.max_games = aggregate.max_games.max(*games);
-            aggregate.total_games += *games;
+            aggregate.total_games = aggregate.total_games.saturating_add(*games);
         } else {
             hero_indices.insert(*hero_id, hero_aggregates.len());
             hero_aggregates.push(HeroAggregate {
@@ -728,7 +728,7 @@ impl<P: HeroGridDataPort> HeroGridCommandService<P> {
             title,
             description: format!(
                 "{} players | min {min_games} games per hero",
-                player_ids.len()
+                player_names.len()
             ),
             footer:
                 "Circle size = games played | Color = win rate (green ≥60%, yellow ≥40%, red <40%)"

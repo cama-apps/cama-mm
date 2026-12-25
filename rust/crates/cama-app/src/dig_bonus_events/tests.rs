@@ -430,3 +430,27 @@ fn test_send_dig_trivia_freezes_active_edict_reward_for_display_and_settlement()
     );
     assert_eq!(economy.settlements.borrow()[0].delta, 20);
 }
+
+#[test]
+fn test_package_deal_timeout_blocks_late_selection_and_duplicate_timeout() {
+    let port = FakePackagePort::success(3, 5);
+    let mut session = PackageDealSession::new(
+        1,
+        99,
+        vec![GuildMember {
+            id: 3,
+            display_name: "Alice".to_owned(),
+            bot: false,
+        }],
+    );
+    let timed_out = session.on_timeout().expect("first timeout produces update");
+    assert!(timed_out.content.is_some());
+    assert!(session.resolved);
+    assert!(session.choices_disabled);
+    assert!(session.on_timeout().is_none(), "second timeout is ignored");
+    let _late = session.select_partner(3, &port);
+    assert!(
+        port.request.borrow().is_none(),
+        "late selection must not activate a free package"
+    );
+}

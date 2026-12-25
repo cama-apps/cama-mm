@@ -62,6 +62,7 @@ impl PythonRandom {
     }
 
     fn init_by_array(key: &[u32]) -> Self {
+        let key = if key.is_empty() { &[0_u32][..] } else { key };
         let mut twister = Self::init_genrand(19_650_218);
         let mut i = 1_usize;
         let mut j = 0_usize;
@@ -166,5 +167,13 @@ mod tests {
         assert_eq!(rng.randbelow(0), 0);
         // n == 1 still consumes bits exactly like CPython's rejection loop.
         assert_eq!(rng.randbelow(1), 0);
+    }
+
+    #[test]
+    fn from_u32_key_empty_matches_single_zero() {
+        let mut empty = PythonRandom::from_u32_key(&[]);
+        let mut zero = PythonRandom::from_u32_key(&[0]);
+        assert_eq!(empty.getrandbits_u32(32), zero.getrandbits_u32(32));
+        assert_eq!(empty.randbelow(1_000_000), zero.randbelow(1_000_000));
     }
 }
