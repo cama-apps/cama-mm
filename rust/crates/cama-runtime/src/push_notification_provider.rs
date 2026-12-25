@@ -89,6 +89,7 @@ impl PushNotificationRegistrationProvider {
                 discord,
                 delivery_semaphore: Arc::new(Semaphore::new(DELIVERY_CONCURRENCY)),
                 test_cooldowns: Mutex::new(BTreeMap::new()),
+                toggle_locks: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -185,12 +186,15 @@ impl PushNotificationHooks {
     }
 }
 
+type ToggleLockMap = BTreeMap<(i64, i64), Arc<tokio::sync::Mutex<()>>>;
+
 struct PushNotificationHandler {
     repository: PushNotificationRepository,
     publisher: Arc<dyn PushPublisher>,
     discord: Arc<dyn DiscordTransport>,
     delivery_semaphore: Arc<Semaphore>,
     test_cooldowns: Mutex<BTreeMap<(i64, i64), Instant>>,
+    toggle_locks: Mutex<ToggleLockMap>,
 }
 
 #[async_trait]
@@ -270,18 +274,19 @@ impl PushNotificationHandler {
         let handler = Arc::clone(handler);
         tokio::spawn(async move {
             let jump_url = jump_url.map(Arc::<str>::from);
-            Self::deliver_ntfy(
-                &handler,
-                guild_id,
-                &discord_ids,
-                kind,
-                title,
-                message,
-                jump_url.clone(),
-            )
-            .await;
             let dm = dm_message(title, message, jump_url.as_deref());
-            Self::deliver_dm(&handler, guild_id, &discord_ids, kind, dm).await;
+            tokio::join!(
+                Self::deliver_ntfy(
+                    &handler,
+                    guild_id,
+                    &discord_ids,
+                    kind,
+                    title,
+                    message,
+                    jump_url.clone(),
+                ),
+                Self::deliver_dm(&handler, guild_id, &discord_ids, kind, dm),
+            );
         });
     }
 
@@ -449,6 +454,14 @@ impl PushNotificationHandler {
         channel: PushNotificationChannel,
         responder: &Arc<dyn InteractionResponder>,
     ) -> Result<(), InteractionHandlerError> {
+        let toggle_lock = self
+            .toggle_locks
+            .lock()
+            .map_err(|_| "push notification toggle lock poisoned".to_owned())?
+            .entry((discord_id, guild_id))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = toggle_lock.lock_owned().await;
         let repository = self.repository.clone();
         let updated_at = unix_now();
         let existing_config = self.config(discord_id, guild_id).await?;

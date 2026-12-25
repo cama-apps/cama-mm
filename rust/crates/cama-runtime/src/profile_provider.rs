@@ -259,13 +259,14 @@ impl ProfileHandler {
             None => signed_id(user_id, "target user")?,
         };
         let guild_id = signed_optional_discord_id(guild_id, "guild")?;
-        let names = guild_id
-            .and_then(|guild_id| {
+        let names = match guild_id {
+            Some(guild_id) => {
                 self.player_names
-                    .names_for_guild(guild_id, &[target_id])
-                    .ok()
-            })
-            .unwrap_or_default();
+                    .resolve_names(guild_id, &[target_id])
+                    .await
+            }
+            None => Default::default(),
+        };
         let sources = self.sources.clone();
         let registered_name = offload("profile player lookup", move || {
             sources.registered_name(target_id, guild_id)

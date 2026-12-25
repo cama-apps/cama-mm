@@ -540,7 +540,9 @@ impl SurveyRuntimeState {
             repository.mark_delivery_sent(recipient_id, attempt_count, channel_id, message_id)
         })
         .await;
-        if marked.is_err() {
+        if marked.is_ok() {
+            self.record_fingerprint(&session, message_id);
+        } else {
             let repository = self.repository.clone();
             blocking("reconcile survey delivery receipt", move || {
                 repository
@@ -786,6 +788,18 @@ impl SurveyRuntimeState {
                 .remove(&key);
         }
         Ok(())
+    }
+
+    fn record_fingerprint(&self, session: &db::SurveySession, message_id: i64) {
+        let app = app_session(session);
+        let fingerprint = policy::response_state_fingerprint(&app, message_id);
+        self.fingerprints
+            .lock()
+            .expect("survey fingerprint lock poisoned")
+            .insert(
+                (session.survey.survey_id, session.recipient.discord_id),
+                fingerprint,
+            );
     }
 
     async fn finalize_if_terminal(&self, session: &db::SurveySession) -> Result<(), String> {
@@ -1464,6 +1478,7 @@ impl SurveyInteractionHandler {
                 .await
                 .map_err(Into::into);
         }
+        responder.defer(false).await.map_err(|e| e.to_string())?;
         let repository = self.state.repository.clone();
         let session = blocking("load survey interaction session", move || {
             repository.get_response_session(action.survey_id, discord_id)
@@ -1473,7 +1488,6 @@ impl SurveyInteractionHandler {
         if session.recipient.discord_id != discord_id {
             return Err("This survey response isn't yours.".to_owned());
         }
-        responder.defer(false).await?;
         let response_lock = self.state.response_lock(action.survey_id, discord_id);
         let _response = response_lock.lock().await;
         let next = match action.kind {
@@ -1537,20 +1551,32 @@ impl SurveyInteractionHandler {
             }
             ResponseActionKind::Text => unreachable!(),
         };
+        let scope = Some((next.survey.guild_id, next.survey.survey_id));
         let response = match interaction_response(&next) {
             Ok(response) => response,
             Err(message) => {
                 warn!(error = %message, "survey mutation committed but response render failed");
-                self.state.start_dispatch(None);
+                self.state.start_dispatch(scope);
                 return Ok(());
             }
         };
         if let Err(error) = responder.edit_original(response).await {
             warn!(%error, "survey mutation committed but DM edit was deferred");
-            self.state.start_dispatch(None);
-        } else if let Err(message) = self.state.finalize_if_terminal(&next).await {
-            warn!(error = %message, "survey terminal UI was edited but finalization was deferred");
-            self.state.start_dispatch(None);
+            self.state.start_dispatch(scope);
+        } else {
+            if next.recipient.submitted_at.is_none()
+                && next.survey.status != db::SurveyStatus::Closed
+                && let Some(message_id) = next
+                    .recipient
+                    .ui_message_id
+                    .or(next.recipient.dm_message_id)
+            {
+                self.state.record_fingerprint(&next, message_id);
+            }
+            if let Err(message) = self.state.finalize_if_terminal(&next).await {
+                warn!(error = %message, "survey terminal UI was edited but finalization was deferred");
+                self.state.start_dispatch(scope);
+            }
         }
         Ok(())
     }
@@ -1592,17 +1618,26 @@ impl SurveyInteractionHandler {
             )
         })
         .await?;
+        let scope = Some((session.survey.guild_id, session.survey.survey_id));
         let response = match interaction_response(&session) {
             Ok(response) => response,
             Err(message) => {
                 warn!(error = %message, "survey text answer committed but response render failed");
-                self.state.start_dispatch(None);
+                self.state.start_dispatch(scope);
                 return Ok(());
             }
         };
         if let Err(error) = responder.edit_original(response).await {
             warn!(%error, "survey text answer committed but DM edit was deferred");
-            self.state.start_dispatch(None);
+            self.state.start_dispatch(scope);
+        } else if session.recipient.submitted_at.is_none()
+            && session.survey.status != db::SurveyStatus::Closed
+            && let Some(message_id) = session
+                .recipient
+                .ui_message_id
+                .or(session.recipient.dm_message_id)
+        {
+            self.state.record_fingerprint(&session, message_id);
         }
         Ok(())
     }

@@ -4809,7 +4809,7 @@ fn busy_bot_draft_result_explains_manual_creation_and_recording() {
             ..Default::default()
         },
     };
-    let embed = completion_embed(&state, &pending);
+    let embed = completion_embed(&state, &pending, 10, 1);
     let text = &embed
         .fields
         .iter()

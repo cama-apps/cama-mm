@@ -135,10 +135,12 @@ pub fn decode_final_result(
     let decoded = if bytes.starts_with(b"BZh") {
         bounded_read(bzip2::read::BzDecoder::new(bytes))?
     } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        bounded_read(
-            zstd::stream::read::Decoder::new(bytes)
-                .map_err(|_| DeadlockMetadataError::Compression)?,
-        )?
+        let mut decoder = zstd::stream::read::Decoder::new(bytes)
+            .map_err(|_| DeadlockMetadataError::Compression)?;
+        decoder
+            .window_log_max(26)
+            .map_err(|_| DeadlockMetadataError::Compression)?;
+        bounded_read(decoder.single_frame())?
     } else {
         return Err(DeadlockMetadataError::Compression);
     };

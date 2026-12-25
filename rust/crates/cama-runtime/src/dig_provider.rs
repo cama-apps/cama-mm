@@ -356,6 +356,7 @@ impl DigRegistrationProvider {
                     admin_user_ids: config.identities.admin_user_ids.iter().copied().collect(),
                     pet_hunger_decay_per_day: config.values.pet_hunger_decay_per_day,
                     dig_config,
+                    entropy_secret,
                     discord,
                     reminder_hooks,
                     media,
@@ -1028,6 +1029,7 @@ struct DigRuntimeState {
     admin_user_ids: BTreeSet<i64>,
     pet_hunger_decay_per_day: i64,
     dig_config: DigRuntimeConfig,
+    entropy_secret: u64,
     discord: Arc<dyn DigDiscordPort>,
     reminder_hooks: Option<ReminderHooks>,
     media: Arc<DigMediaRuntime>,
@@ -2725,6 +2727,8 @@ impl DigInteractionHandler {
                 None => None,
             };
             let bonus_outcome = result.outcome.clone();
+            self.post_result_hooks(&bonus_outcome, user_id, guild_id, delivery_channel)
+                .await;
             let (stats, event) = if let Some(delivery) = delivery.as_ref() {
                 self.render_delivery_responses(delivery).await?
             } else if result.boss_boundary.is_some() {
@@ -2743,7 +2747,69 @@ impl DigInteractionHandler {
                 )
                 .await?
             };
-            responder.edit_original(stats).await?;
+            let target = self.public_channel(guild_id, channel_id).await?;
+            if target.is_some_and(|target| Some(target) != channel_id)
+                && let Some(delivery) = delivery.as_ref()
+            {
+                let actual_channel = match self.deliver_to_channel_with_failure(delivery).await {
+                    Ok(()) => delivery_channel,
+                    Err(DigDeliveryFailure::SafeFallback { part, error }) => {
+                        let Some(interaction_channel) = channel_id else {
+                            return Err(error);
+                        };
+                        let fallback = self
+                            .rebind_delivery_channel(
+                                delivery,
+                                part,
+                                delivery.context.channel_id,
+                                interaction_channel,
+                            )
+                            .await
+                            .map_err(|rebind_error| {
+                                format!(
+                                    "{error}; fallback delivery channel could not be persisted: {rebind_error}"
+                                )
+                            })?;
+                        self.deliver_to_channel_with_failure(&fallback)
+                            .await
+                            .map_err(|failure| match failure {
+                                DigDeliveryFailure::SafeFallback { error, .. }
+                                | DigDeliveryFailure::Ambiguous(error) => error,
+                            })?;
+                        interaction_channel
+                    }
+                    Err(DigDeliveryFailure::Ambiguous(error)) => {
+                        return Err(error);
+                    }
+                };
+                let _ = responder
+                    .edit_original(
+                        InteractionResponse::message(format!(
+                            "Dig result posted in <#{actual_channel}>."
+                        ))
+                        .action_rows(Vec::new()),
+                    )
+                    .await;
+                self.maybe_send_dig_bonus(
+                    &bonus_outcome,
+                    user_id,
+                    guild_id,
+                    actual_channel,
+                    Arc::clone(&responder),
+                )
+                .await;
+                return Ok(());
+            }
+            let _ = responder
+                .edit_original(
+                    InteractionResponse::message("Paid dig confirmed!").action_rows(Vec::new()),
+                )
+                .await;
+            let main_receipt = responder.followup_with_receipt(stats).await?;
+            if let Some(receipt) = main_receipt.as_ref() {
+                self.add_result_reactions(receipt, delivery.as_ref(), &bonus_outcome)
+                    .await;
+            }
             if let Some(delivery) = delivery.as_ref() {
                 self.mark_delivery_part(delivery, DigRuntimeDeliveryPart::Main, unix_now())
                     .await?;
@@ -2759,7 +2825,7 @@ impl DigInteractionHandler {
                 &bonus_outcome,
                 user_id,
                 guild_id,
-                delivery_channel,
+                channel_id.unwrap_or(delivery_channel),
                 Arc::clone(&responder),
             )
             .await;
@@ -3347,6 +3413,7 @@ impl DigInteractionHandler {
                 let action_id = result.action_id;
                 let neon_victory = boss_start_neon_victory(&result);
                 let boss_defeated = neon_victory.is_some();
+                let next_phase = boss_start_has_next_phase(&result);
                 let media = Arc::clone(&self.state.media);
                 let response = blocking("Dig", move || {
                     Ok::<_, String>(boss_start_response(&result, user_id, guild_id, &media))
@@ -3361,6 +3428,14 @@ impl DigInteractionHandler {
                 }
                 self.post_boss_neon(action_id, user_id, guild_id, channel_id, neon_victory)
                     .await;
+                if next_phase {
+                    responder
+                        .followup(
+                            self.render_boss_encounter(user_id, guild_id, unix_now())
+                                .await?,
+                        )
+                        .await?;
+                }
                 return Ok(());
             }
             if mode == Some("carried") {
@@ -3450,7 +3525,10 @@ impl DigInteractionHandler {
                 .await;
             }
             responder.defer(true).await?;
-            let result = self.scout_boss(user_id, guild_id, unix_now()).await?;
+            let result = match self.scout_boss(user_id, guild_id, unix_now()).await {
+                Ok(result) => result,
+                Err(error) => return followup(&responder, boss_error_response(error)).await,
+            };
             let names = self
                 .state
                 .player_names
@@ -3468,7 +3546,10 @@ impl DigInteractionHandler {
                 .await;
             }
             responder.defer(false).await?;
-            let result = self.retreat_boss(user_id, guild_id, unix_now()).await?;
+            let result = match self.retreat_boss(user_id, guild_id, unix_now()).await {
+                Ok(result) => result,
+                Err(error) => return followup(&responder, boss_error_response(error)).await,
+            };
             let mut content = format!(
                 "You retreated safely, losing {} blocks. Now at depth {}.",
                 result.outcome.block_loss, result.outcome.new_depth
@@ -3498,9 +3579,13 @@ impl DigInteractionHandler {
                 .await;
             }
             responder.defer(false).await?;
-            let result = self
+            let result = match self
                 .cheer_boss(user_id, target_id, guild_id, unix_now())
-                .await?;
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => return followup(&responder, boss_error_response(error)).await,
+            };
             let user_display_name = self.render_player_name(user_id, guild_id).await;
             return followup(&responder, InteractionResponse::message(format!(
                     "{user_display_name} cheers for the fighter! Boss odds boosted by +{}% ({}/3 cheers)",
@@ -5212,9 +5297,10 @@ impl DigInteractionHandler {
         let Some(dispatcher) = &self.state.bonus_dispatcher else {
             return;
         };
-        let Some(bonus) =
-            cama_app::dig_bonus_events::pick_dig_bonus(deterministic_dig_bonus_roll(action_id))
-        else {
+        let Some(bonus) = cama_app::dig_bonus_events::pick_dig_bonus(deterministic_dig_bonus_roll(
+            action_id,
+            self.state.entropy_secret,
+        )) else {
             return;
         };
         if !self
@@ -6725,7 +6811,7 @@ impl DigInteractionHandler {
         if items.is_empty() {
             embed = embed.description("Your inventory is empty. Visit `/dig shop` to buy items.");
         } else {
-            for item in items.iter().take(5) {
+            for item in items.iter().take(INVENTORY_LIMIT) {
                 let status = if item.queued { " [QUEUED]" } else { "" };
                 embed = embed.field(
                     format!("{}{status}", item.name),
@@ -7986,10 +8072,14 @@ fn dig_result_reactions(
 }
 
 #[must_use]
-fn deterministic_dig_bonus_roll(action_id: i64) -> f64 {
-    // The action id is already durable. Deriving the roll from it avoids a
-    // second RNG draw when a delivery is retried after a process restart.
-    let mut state = action_id.unsigned_abs().wrapping_add(0x9E37_79B9_7F4A_7C15);
+fn deterministic_dig_bonus_roll(action_id: i64, entropy_secret: u64) -> f64 {
+    // The action id is already durable. Mixing in the server entropy secret
+    // keeps rolls unguessable while preserving determinism across retries
+    // within the same process lifetime.
+    let mut state = action_id.unsigned_abs().wrapping_add(0x9E37_79B9_7F4A_7C15)
+        ^ entropy_secret
+            .rotate_left(17)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     state ^= state >> 31;

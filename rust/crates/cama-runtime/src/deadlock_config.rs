@@ -67,6 +67,7 @@ impl DeadlockConfig {
                 return Err("DEADLOCK_CHANNEL_ID requires exactly one DEADLOCK_GUILD_IDS entry; use DEADLOCK_CHANNELS for multiple guilds".into());
             }
             let channel = channel
+                .trim()
                 .parse::<u64>()
                 .ok()
                 .filter(|id| *id > 0 && i64::try_from(*id).is_ok())
@@ -85,6 +86,8 @@ impl DeadlockConfig {
             return Err("DEADLOCK_CHANNELS must name enabled DEADLOCK_GUILD_IDS".into());
         }
         let betting_window_seconds = lookup("DEADLOCK_BET_WINDOW_SECONDS")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .map(|s| {
                 s.parse::<i64>()
                     .map_err(|_| "DEADLOCK_BET_WINDOW_SECONDS must be an integer".to_owned())
@@ -95,6 +98,8 @@ impl DeadlockConfig {
             return Err("DEADLOCK_BET_WINDOW_SECONDS must be between 30 and 3600".to_owned());
         }
         let seed_amount = lookup("DEADLOCK_BET_SEED_AMOUNT")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
             .map(|s| {
                 s.parse::<i64>().map_err(|_| {
                     "DEADLOCK_BET_SEED_AMOUNT must be a nonnegative integer".to_owned()

@@ -454,7 +454,7 @@ async fn recreated_provider_ready_recovers_once_and_rejects_stale_routes_without
     assert_eq!(discord.sent.lock().unwrap().len(), 1);
     assert_eq!(discord.sent.lock().unwrap()[0].1, policy::delivery_nonce(1));
     let delivery_edit_count = discord.edits.lock().unwrap().len();
-    assert_eq!(delivery_edit_count, 1);
+    assert_eq!(delivery_edit_count, 0);
 
     // Model a response mutation that committed immediately before restart,
     // while the terminal Discord edit/finalization did not. READY must recover

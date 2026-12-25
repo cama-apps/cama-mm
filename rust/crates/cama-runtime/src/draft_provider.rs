@@ -520,6 +520,7 @@ struct DraftConfig {
     bet_lock_seconds: i64,
     bomb_pot_chance: f64,
     bomb_pot_ante: i64,
+    bomb_pot_participation_bonus: i64,
     bomb_pot_blind_percentage: f64,
     auto_blind_enabled: bool,
     auto_blind_threshold: i64,
@@ -542,6 +543,7 @@ impl DraftConfig {
             bet_lock_seconds: config.values.bet_lock_seconds,
             bomb_pot_chance: config.values.bomb_pot_chance,
             bomb_pot_ante: config.values.bomb_pot_ante,
+            bomb_pot_participation_bonus: config.values.bomb_pot_participation_bonus,
             bomb_pot_blind_percentage: config.values.bomb_pot_blind_percentage,
             auto_blind_enabled: config.values.auto_blind_enabled,
             auto_blind_threshold: config.values.auto_blind_threshold,
@@ -729,6 +731,26 @@ impl DraftHandler {
         )
     }
 
+    async fn resolve_player_names(
+        &self,
+        guild_id: i64,
+        player_ids: &[i64],
+    ) -> GuildPlayerNameDirectory {
+        resolve_guild_player_names(
+            self.discord.as_ref(),
+            u64::try_from(guild_id).ok(),
+            player_ids,
+        )
+        .await
+    }
+
+    async fn render_state_async(&self, state: &DraftState) -> DraftState {
+        let names = self
+            .resolve_player_names(state.guild_id, &state.player_pool_ids)
+            .await;
+        draft_render_state(state, &names)
+    }
+
     fn render_choice(
         &self,
         state: &DraftState,
@@ -743,12 +765,18 @@ impl DraftHandler {
         (live_embed(&state), drafting_view(&state))
     }
 
-    fn render_completion(
+    async fn render_completion(
         &self,
         state: &DraftState,
         pending: &PendingMatchRecord,
     ) -> InteractionEmbed {
-        completion_embed(&self.render_state(state), pending)
+        let rendered = self.render_state_async(state).await;
+        completion_embed(
+            &rendered,
+            pending,
+            self.config.bomb_pot_ante,
+            self.config.bomb_pot_participation_bonus,
+        )
     }
 
     fn draft_operation_lock(&self, guild_id: i64, session_id: u64) -> Arc<tokio::sync::Mutex<()>> {
@@ -896,7 +924,7 @@ impl DraftHandler {
         let (Ok(channel_id), Ok(message_id)) = (to_u64(channel_id), to_u64(message_id)) else {
             return Err("durable draft has an invalid Discord message identity".to_owned());
         };
-        let rendered_state = self.render_state(state);
+        let rendered_state = self.render_state_async(state).await;
         let state = &rendered_state;
         let response = match state.phase {
             DraftPhase::WinnerChoice => InteractionResponse::message("")
@@ -1484,7 +1512,7 @@ impl DraftHandler {
             return Ok(());
         }
 
-        let embed = self.render_completion(&state, &pending);
+        let embed = self.render_completion(&state, &pending).await;
         let source_receipt = self
             .reconcile_source_delivery(&mut job, &owner, &plan, &state, &embed, false)
             .await?;
@@ -1732,7 +1760,7 @@ impl DraftHandler {
             })
             .await?;
         }
-        let embed = self.render_completion(state, pending);
+        let embed = self.render_completion(state, pending).await;
         let source_receipt = self
             .reconcile_source_delivery(&mut job, &owner, plan, state, &embed, source_edited_ok)
             .await?;
@@ -1975,6 +2003,7 @@ impl DraftHandler {
     /// Perform one plan-frozen delivery, without deciding what a failure means.
     async fn attempt_delivery(
         &self,
+        guild_id: i64,
         channel_id: u64,
         delivery: &cama_app::draft::DraftFinalizationDeliveryPlan,
         message: DiscordMessage,
@@ -1982,7 +2011,8 @@ impl DraftHandler {
         after_unix_seconds: i64,
     ) -> Result<DiscordMessageReceipt, String> {
         if let Some(message_id) = delivery.message_id.and_then(|id| u64::try_from(id).ok()) {
-            self.discord
+            let existing = self
+                .discord
                 .fetch_message(channel_id, message_id)
                 .await?
                 .ok_or_else(|| {
@@ -1993,11 +2023,11 @@ impl DraftHandler {
             self.discord
                 .edit_message(channel_id, message_id, message)
                 .await?;
-            return Ok(DiscordMessageReceipt {
-                channel_id,
-                message_id,
-                jump_url: discord_jump_url(0, channel_id, message_id),
-            });
+            let mut receipt = existing.receipt;
+            if receipt.jump_url.is_empty() {
+                receipt.jump_url = discord_jump_url(guild_id, channel_id, message_id);
+            }
+            return Ok(receipt);
         }
         if let Some(receipt) = self
             .discord
@@ -2049,7 +2079,14 @@ impl DraftHandler {
             return Ok(None);
         };
         let receipt = match self
-            .attempt_delivery(channel_id, delivery, message, name, after_unix_seconds)
+            .attempt_delivery(
+                job.guild_id,
+                channel_id,
+                delivery,
+                message,
+                name,
+                after_unix_seconds,
+            )
             .await
         {
             Ok(receipt) => receipt,
@@ -2631,7 +2668,7 @@ impl DraftHandler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .coinflip(captain_pair.captain1_id, captain_pair.captain2_id);
-        let opening = {
+        let opening_state = {
             let mut current = lock_state(&state);
             current.player_pool_ids = pool.selected_ids.clone();
             current.excluded_player_ids = pool.excluded_ids.clone();
@@ -2664,12 +2701,14 @@ impl DraftHandler {
                 .collect();
             current.coinflip_winner_id = Some(coinflip_winner);
             current.phase = DraftPhase::WinnerChoice;
-            let rendered = self.render_state(&current);
-            let starter = self
-                .player_names(context.guild_id, &[context.user_id])
-                .resolve(context.user_id);
-            opening_embed(&rendered, &starter)
+            current.clone()
         };
+        let rendered = self.render_state_async(&opening_state).await;
+        let starter = self
+            .resolve_player_names(context.guild_id, &[context.user_id])
+            .await
+            .resolve(context.user_id);
+        let opening = opening_embed(&rendered, &starter);
 
         // Persist the complete setup before deleting the progress response or
         // publishing a component-bearing Discord message.  The database may
@@ -2885,7 +2924,10 @@ impl DraftHandler {
                 .delete_message(to_u64(channel_id)?, to_u64(message_id)?)
                 .await;
         }
-        let user_name = self.player_names(guild_id, &[user_id]).resolve(user_id);
+        let user_name = self
+            .resolve_player_names(guild_id, &[user_id])
+            .await
+            .resolve(user_id);
         respond(&responder, InteractionResponse::message(format!(
                 "🔄 **Draft Restarted** by {user_name}\n\nThe lobby has been preserved. Use `/draft start` to start a new draft."
             ))).await
@@ -3582,7 +3624,7 @@ impl DraftHandler {
             &state.player_pool_ids.iter().copied().collect(),
         );
 
-        let embed = self.render_completion(&state, &pending);
+        let embed = self.render_completion(&state, &pending).await;
         let completion_message = InteractionResponse::message("").embed(embed);
         let edit_result = if deferred {
             responder.edit_original(completion_message).await
@@ -4078,7 +4120,14 @@ fn drafting_view_with_session(
 fn draft_render_state(state: &DraftState, player_names: &GuildPlayerNameDirectory) -> DraftState {
     let mut rendered = state.clone();
     for (discord_id, player) in &mut rendered.player_pool_data {
-        player.name = player_names.resolve(*discord_id);
+        let resolved = player_names.resolve(*discord_id);
+        if resolved != UNKNOWN_PLAYER {
+            player.name = resolved;
+        } else if let Some(existing) = readable_player_name(&player.name) {
+            player.name = existing.to_owned();
+        } else {
+            player.name = resolved;
+        }
     }
     rendered
 }
@@ -4211,7 +4260,12 @@ fn live_embed(state: &DraftState) -> InteractionEmbed {
     })
 }
 
-fn completion_embed(state: &DraftState, pending: &PendingMatchRecord) -> InteractionEmbed {
+fn completion_embed(
+    state: &DraftState,
+    pending: &PendingMatchRecord,
+    ante: i64,
+    participation_bonus: i64,
+) -> InteractionEmbed {
     let first_team = if state.radiant_hero_pick_order == Some(1) {
         "Radiant"
     } else {
@@ -4264,7 +4318,7 @@ fn completion_embed(state: &DraftState, pending: &PendingMatchRecord) -> Interac
             } else {
                 "🎲 Blind Bets".to_owned()
             },
-            value: blind_bet_display(blind, pending.state.is_bomb_pot),
+            value: blind_bet_display(blind, pending.state.is_bomb_pot, ante, participation_bonus),
             inline: false,
         });
     }
@@ -4302,7 +4356,12 @@ fn completion_embed(state: &DraftState, pending: &PendingMatchRecord) -> Interac
     })
 }
 
-fn blind_bet_display(blind: &Value, is_bomb_pot: bool) -> String {
+fn blind_bet_display(
+    blind: &Value,
+    is_bomb_pot: bool,
+    ante: i64,
+    participation_bonus: i64,
+) -> String {
     let created = blind
         .get("created")
         .and_then(Value::as_i64)
@@ -4321,8 +4380,13 @@ fn blind_bet_display(blind: &Value, is_bomb_pot: bool) -> String {
             .and_then(Value::as_f64)
             .unwrap_or_default()
             * 100.0;
+        let percentage = if (percentage - percentage.round()).abs() < 1e-6 {
+            format!("{:.0}", percentage.round())
+        } else {
+            format!("{percentage:.1}")
+        };
         format!(
-            "💣 **BOMB POT:** All 10 players ante'd in! ({percentage}% + 10 {JOPACOIN_EMOTE} ante)\n🟢 Radiant: {radiant} {JOPACOIN_EMOTE} | 🔴 Dire: {dire} {JOPACOIN_EMOTE}\n_+1 bonus {JOPACOIN_EMOTE} for ALL players this match!_"
+            "💣 **BOMB POT:** All 10 players ante'd in! ({percentage}% + {ante} {JOPACOIN_EMOTE} ante)\n🟢 Radiant: {radiant} {JOPACOIN_EMOTE} | 🔴 Dire: {dire} {JOPACOIN_EMOTE}\n_+{participation_bonus} bonus {JOPACOIN_EMOTE} for ALL players this match!_"
         )
     } else {
         format!(

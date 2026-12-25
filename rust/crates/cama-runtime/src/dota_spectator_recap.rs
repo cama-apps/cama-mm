@@ -519,11 +519,9 @@ async fn deliver(
         let embed = InteractionEmbed::titled(format!("Match #{} · Map recap", job.match_id))
             .image(format!("attachment://{filename}"));
         let content = format!(
-            "Captured {}:{:02}–{}:{:02} · {:.1}s recap",
-            first.div_euclid(60),
-            first.rem_euclid(60),
-            last.div_euclid(60),
-            last.rem_euclid(60),
+            "Captured {}–{} · {:.1}s recap",
+            format_recap_clock(first),
+            format_recap_clock(last),
             f64::from(info.duration_cs) / 100.0
         );
         // Encoding can be slow. Recheck the recorded identity and completion
@@ -570,6 +568,12 @@ async fn deliver(
         "map recap delivered"
     );
     Ok(())
+}
+
+fn format_recap_clock(clock: i64) -> String {
+    let sign = if clock < 0 { "-" } else { "" };
+    let abs = clock.unsigned_abs();
+    format!("{sign}{}:{:02}", abs / 60, abs % 60)
 }
 
 #[cfg(all(test, feature = "runtime-test-match"))]

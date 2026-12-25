@@ -187,8 +187,8 @@ impl InteractionHandler for RatingAnalysisHandler {
         requested_ids.extend(selected_option);
         let names = self
             .player_names
-            .names_for_guild(guild_id, &requested_ids)
-            .unwrap_or_default();
+            .resolve_names(guild_id, &requested_ids)
+            .await;
         let selected_user = selected_option.map(|id| MemberTarget::new(id, names.resolve(id)));
         let input = RatingAnalysisInput {
             admin_allowed: true,

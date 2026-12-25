@@ -99,14 +99,19 @@ impl DeadlockRatingClient {
     }
 
     pub async fn fetch(&self, account: u32, now: i64) -> ImportedRatings {
+        let url = format!("https://api.deadlock-api.com/v1/players/{account}/rank");
+        self.fetch_from_url(account, &url, now).await
+    }
+
+    async fn fetch_from_url(&self, account: u32, url: &str, now: i64) -> ImportedRatings {
         if let Ok(cache) = self.cache.lock()
             && let Some((at, ratings)) = cache.get(&account)
             && at.elapsed() < Duration::from_secs(300)
         {
             return ratings.clone();
         }
-        let ratings = self.fetch_uncached(account, now).await;
-        if let Ok(mut cache) = self.cache.lock() {
+        let (ratings, cacheable) = self.fetch_uncached_from_url(account, url, now).await;
+        if cacheable && let Ok(mut cache) = self.cache.lock() {
             // Bound memory and don't retain an unbounded directory of account lookups.
             cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
             if cache.len() >= 2048 {
@@ -125,26 +130,39 @@ impl DeadlockRatingClient {
             .insert(account, (Instant::now(), ratings));
     }
 
-    async fn fetch_uncached(&self, account: u32, now: i64) -> ImportedRatings {
-        let reason = match response_json(self.rank_request(account)).await {
+    async fn fetch_uncached_from_url(
+        &self,
+        account: u32,
+        url: &str,
+        now: i64,
+    ) -> (ImportedRatings, bool) {
+        let (reason, cacheable) = match response_json(self.rank_request_url(url)).await {
             Ok(body) => {
                 if let Some(rating) = valve_rating(&body, account, now) {
-                    return ImportedRatings::from_standard(rating);
+                    return (ImportedRatings::from_standard(rating), true);
                 }
-                "No usable published ranked badge for this account".to_owned()
+                (
+                    "No usable published ranked badge for this account".to_owned(),
+                    true,
+                )
             }
-            Err(reason) => format!("Rank lookup: {reason}"),
+            Err(reason) => (format!("Rank lookup: {reason}"), false),
         };
         // These reasons contain only fixed messages and HTTP status codes,
         // never request URLs, response bodies, or credentials.
         tracing::warn!(%reason, "Deadlock initial rating import used a neutral prior");
-        ImportedRatings::provisional(&reason)
+        (ImportedRatings::provisional(&reason), cacheable)
     }
 
+    #[cfg(all(test, feature = "runtime-test-draft"))]
     fn rank_request(&self, account: u32) -> reqwest::RequestBuilder {
-        let request = self.client.get(format!(
+        self.rank_request_url(&format!(
             "https://api.deadlock-api.com/v1/players/{account}/rank"
-        ));
+        ))
+    }
+
+    fn rank_request_url(&self, url: &str) -> reqwest::RequestBuilder {
+        let request = self.client.get(url);
         match &self.api_key {
             Some(key) => request.header("X-API-Key", key.expose()),
             None => request,
@@ -323,5 +341,41 @@ mod tests {
             assert!(!reason.contains("secret response body"));
             server.join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn transient_http_errors_are_not_negative_cached() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in [
+                (503, "unavailable"),
+                (
+                    200,
+                    r#"{"badge":84,"rank":8,"subrank":4,"last_match":{"match_id":2}}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 4096];
+                let _received = socket.read(&mut request).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = DeadlockRatingClient::new(None).unwrap();
+        let url = format!("http://{addr}/rank");
+        let first = client.fetch_from_url(7, &url, 100).await;
+        assert_eq!(first.standard.source, "provisional-v1");
+        assert!(client.cache.lock().unwrap().is_empty());
+
+        let second = client.fetch_from_url(7, &url, 100).await;
+        assert_eq!(second.standard.source, "valve-rank-weak-prior-v1");
+        assert!(client.cache.lock().unwrap().contains_key(&7));
+        server.join().unwrap();
     }
 }

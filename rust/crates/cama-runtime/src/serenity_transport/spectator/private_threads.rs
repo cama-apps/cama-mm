@@ -239,6 +239,20 @@ async fn discover(
         .into_iter()
         .filter(|t| t.parent_id == Some(parent) && owned(t, guild, marker, bot).is_ok())
         .collect();
+    found.extend(discover_archived_in_parent(http, guild, parent, marker, bot).await?);
+    found.sort_by_key(|t| t.id);
+    found.dedup_by_key(|t| t.id);
+    Ok(found)
+}
+
+async fn discover_archived_in_parent(
+    http: &Http,
+    guild: u64,
+    parent: ChannelId,
+    marker: &str,
+    bot: u64,
+) -> Result<Vec<GuildChannel>, String> {
+    let mut found = Vec::new();
     let mut before = None;
     // Includes archived creates after a restart; bounded scans never authorize
     // a replacement when discovery is incomplete.
@@ -399,6 +413,30 @@ pub(super) async fn delete_by_marker(
         .get_member(GuildId::new(guild), UserId::new(bot))
         .await
         .map_err(|e| e.to_string())?;
+    let mut deleted = BTreeSet::new();
+    let mut first_error = None;
+    match GuildId::new(guild).get_active_threads(http).await {
+        Ok(active) => {
+            for thread in active
+                .threads
+                .into_iter()
+                .filter(|t| owned(t, guild, marker, bot).is_ok())
+            {
+                let id = thread.id.get();
+                if deleted.insert(id)
+                    && let Err(error) = super::delete(http, guild, id, marker).await
+                {
+                    tracing::warn!(guild, thread_id = id, %error, "failed to delete active spectator thread");
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(error) => {
+            let error = error.to_string();
+            tracing::warn!(guild, %error, "failed to list active spectator threads during cleanup");
+            first_error.get_or_insert(error);
+        }
+    }
     for parent in http
         .get_channels(GuildId::new(guild))
         .await
@@ -411,9 +449,27 @@ pub(super) async fn delete_by_marker(
         {
             continue;
         }
-        for thread in discover(http, guild, parent.id, marker, bot).await? {
-            super::delete(http, guild, thread.id.get(), marker).await?;
+        let archived = match discover_archived_in_parent(http, guild, parent.id, marker, bot).await
+        {
+            Ok(threads) => threads,
+            Err(error) => {
+                tracing::warn!(guild, parent_id = parent.id.get(), %error, "failed to scan archived spectator threads during cleanup");
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        for thread in archived {
+            let id = thread.id.get();
+            if deleted.insert(id)
+                && let Err(error) = super::delete(http, guild, id, marker).await
+            {
+                tracing::warn!(guild, thread_id = id, %error, "failed to delete archived spectator thread");
+                first_error.get_or_insert(error);
+            }
         }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(())
 }

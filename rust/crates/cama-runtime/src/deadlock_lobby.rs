@@ -91,16 +91,51 @@ impl DeadlockHandler {
         if let Some(previous) = &previous
             && previous.channel_id as u64 != channel
         {
-            if let Some(message) = previous.message_id
-                && self
+            let old_channel = previous.channel_id as u64;
+            if let Some(message) = previous.message_id {
+                match self
                     .discord
-                    .fetch_message(previous.channel_id as u64, message as u64)
-                    .await?
-                    .is_some()
-            {
-                self.discord
-                    .delete_message(previous.channel_id as u64, message as u64)
-                    .await?;
+                    .fetch_message(old_channel, message as u64)
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        if let Err(error) = self
+                            .discord
+                            .delete_message(old_channel, message as u64)
+                            .await
+                        {
+                            if self.discord.destination_status(old_channel).await
+                                == crate::discord_transport::DiscordDestinationStatus::Undeliverable
+                            {
+                                tracing::warn!(
+                                    guild,
+                                    old_channel,
+                                    message,
+                                    %error,
+                                    "ignoring undeliverable old Deadlock lobby panel during channel migration"
+                                );
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if self.discord.destination_status(old_channel).await
+                            == crate::discord_transport::DiscordDestinationStatus::Undeliverable
+                        {
+                            tracing::warn!(
+                                guild,
+                                old_channel,
+                                message,
+                                %error,
+                                "ignoring undeliverable old Deadlock lobby channel during channel migration"
+                            );
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
             }
             self.lobby_rendered
                 .lock()

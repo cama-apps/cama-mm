@@ -1445,7 +1445,9 @@ async fn apply_gc_message(
     } else if kind == SOSingleObjectDestroyWire::KIND {
         apply_single_destroy(decode!(SOSingleObjectDestroyWire).0, state, events).await
     } else if kind == CMsgSOCacheUnsubscribed::KIND {
-        apply_unsubscribed(decode!(CMsgSOCacheUnsubscribed), state, events).await;
+        if apply_unsubscribed(decode!(CMsgSOCacheUnsubscribed), state, events).await {
+            return Err("Dota account SOCache unsubscribed".to_owned());
+        }
         true
     } else if kind == LiveScoreboardWire::KIND {
         let scoreboard = map_live_scoreboard(&decode!(LiveScoreboardWire).0);
@@ -1483,7 +1485,13 @@ async fn emit_disconnect(
 ) {
     // Stream EOF is a disconnect too. Invalidate before notifying waiters;
     // leaving a Ready cache behind can authorize commands on a dead socket.
-    state.write().await.status = CacheStatus::Disconnected;
+    {
+        let mut state = state.write().await;
+        if state.status == CacheStatus::Disconnected {
+            return;
+        }
+        state.status = CacheStatus::Disconnected;
+    }
     warn!(%reason, "Dota coordinator connection invalidated");
     let _ = events.send(DotaSteamEvent::TransportDisconnected { reason });
 }
@@ -1753,11 +1761,11 @@ async fn apply_unsubscribed(
     message: CMsgSOCacheUnsubscribed,
     state: &Arc<RwLock<ClientState>>,
     events: &broadcast::Sender<DotaSteamEvent>,
-) {
+) -> bool {
     let Some(owner) = message.owner_soid.as_ref() else {
-        return;
+        return false;
     };
-    let (previous, account_unsubscribed) = {
+    let (previous, account_unsubscribed, already_disconnected) = {
         let mut state = state.write().await;
         let account_unsubscribed =
             owner.type_ == Some(SO_OWNER_ACCOUNT) && owner.id == Some(state.own_steam_id);
@@ -1765,8 +1773,9 @@ async fn apply_unsubscribed(
             && owner.id.is_some()
             && owner.id == state.lobby.as_ref().map(|lobby| lobby.lobby_id);
         if !account_unsubscribed && !lobby_unsubscribed {
-            return;
+            return false;
         }
+        let already_disconnected = state.status == CacheStatus::Disconnected;
         // Leaving or destroying a lobby unsubscribes its separate cache;
         // the authenticated account cache and GC session remain available.
         if account_unsubscribed {
@@ -1776,16 +1785,18 @@ async fn apply_unsubscribed(
         (
             state.lobby.take().map(|lobby| lobby.lobby_id),
             account_unsubscribed,
+            already_disconnected,
         )
     };
     if previous.is_some() {
         let _ = events.send(DotaSteamEvent::LobbyCleared { lobby_id: previous });
     }
-    if account_unsubscribed {
+    if account_unsubscribed && !already_disconnected {
         let _ = events.send(DotaSteamEvent::TransportDisconnected {
             reason: "Dota account SOCache unsubscribed".to_owned(),
         });
     }
+    account_unsubscribed
 }
 
 async fn apply_lobby(
@@ -3134,6 +3145,37 @@ mod tests {
         assert!(matches!(
             received.try_recv(),
             Ok(DotaSteamEvent::TransportDisconnected { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn account_unsubscribe_errors_apply_gc_message_and_disconnect_is_idempotent() {
+        let state = ready_lobby_state();
+        let (events, mut received) = broadcast::channel(EVENT_BUFFER);
+        let payload = unsubscribe(1, TEST_STEAM_ID).write_to_bytes().unwrap();
+        let mut framed = Vec::with_capacity(8 + payload.len());
+        let kind: steam_vent_proto_common::MsgKind = CMsgSOCacheUnsubscribed::KIND.into();
+        framed.extend_from_slice(&(kind.0 as u32 | 0x8000_0000).to_le_bytes());
+        framed.extend_from_slice(&0u32.to_le_bytes());
+        framed.extend_from_slice(&payload);
+        let raw = RawNetMessage::read(framed).unwrap();
+
+        assert!(apply_gc_message(raw, &state, &events).await.is_err());
+        assert_eq!(state.read().await.status, CacheStatus::Disconnected);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(DotaSteamEvent::LobbyCleared {
+                lobby_id: Some(7001)
+            })
+        ));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(DotaSteamEvent::TransportDisconnected { .. })
+        ));
+        emit_disconnect(&state, &events, "EOF".into()).await;
+        assert!(matches!(
+            received.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
         ));
     }
 

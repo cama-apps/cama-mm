@@ -3002,8 +3002,9 @@ fn post_result_policy_reuses_authored_flame_copy_and_stable_bonus_roll() {
         super::catastrophic_flame_line(11)
     );
     assert!(super::CATASTROPHIC_LINES.contains(&super::catastrophic_flame_line(11)));
-    let roll = super::deterministic_dig_bonus_roll(11);
+    let roll = super::deterministic_dig_bonus_roll(11, 0);
     assert!((0.0..=1.0).contains(&roll));
+    assert_ne!(roll, super::deterministic_dig_bonus_roll(11, 1));
     assert_eq!(
         cama_app::dig_bonus_events::pick_dig_bonus(roll),
         cama_app::dig_bonus_events::pick_dig_bonus(roll)
@@ -3102,7 +3103,7 @@ async fn dig_bonus_roll_and_dispatch_are_stable_across_provider_retry() {
     let action_id = (1_i64..10_000)
         .find(|action_id| {
             cama_app::dig_bonus_events::pick_dig_bonus(super::deterministic_dig_bonus_roll(
-                *action_id,
+                *action_id, 0,
             ))
             .is_some()
         })
@@ -3141,7 +3142,7 @@ async fn ambiguous_bonus_dispatch_keeps_claim_terminal_across_retry() {
     let action_id = (1_i64..10_000)
         .find(|action_id| {
             cama_app::dig_bonus_events::pick_dig_bonus(super::deterministic_dig_bonus_roll(
-                *action_id,
+                *action_id, 0,
             ))
             .is_some()
         })
@@ -10250,7 +10251,7 @@ fn bonus_selecting_action_id(from: i64) -> i64 {
     (from..from + 10_000)
         .find(|action_id| {
             cama_app::dig_bonus_events::pick_dig_bonus(super::deterministic_dig_bonus_roll(
-                *action_id,
+                *action_id, 0,
             ))
             .is_some()
         })

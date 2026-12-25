@@ -107,7 +107,6 @@ impl ScoutRegistrationProvider {
                 draft_states,
                 hero_urls: Arc::new(hero_urls),
                 portrait_cache_root: cache_path.as_ref().to_path_buf(),
-                portrait_batch_lock: Arc::new(Mutex::new(())),
                 views: Arc::new(Mutex::new(BTreeMap::new())),
                 view_timeout,
             }),
@@ -167,7 +166,6 @@ struct ScoutHandler {
     draft_states: Arc<DraftStateManager>,
     hero_urls: Arc<BTreeMap<i64, String>>,
     portrait_cache_root: std::path::PathBuf,
-    portrait_batch_lock: Arc<Mutex<()>>,
     views: Arc<Mutex<BTreeMap<u64, Arc<tokio::sync::Mutex<ScoutViewState>>>>>,
     view_timeout: Duration,
 }
@@ -529,7 +527,7 @@ impl ScoutHandler {
         let guild_id = guild_id
             .map(|guild_id| signed_id(guild_id, "guild"))
             .transpose()?;
-        let snapshot = {
+        let (expected_generation, snapshot) = {
             let view = match view {
                 Some(view) => Some(view.lock_owned().await),
                 None => None,
@@ -556,16 +554,19 @@ impl ScoutHandler {
             if next == state.page {
                 return responder.defer(false).await.map_err(Into::into);
             }
-            state.page = next;
             state.expiry_generation = state.expiry_generation.wrapping_add(1);
+            let expected_generation = state.expiry_generation;
             // Restart the deletion timer from this interaction, before any
             // await, so a timer that would otherwise fire mid-handler does not
             // delete a report the owner is actively paging.
             if let Some(owner) = state.owner.clone() {
-                self.schedule_expiry(view_id, state.expiry_generation, owner);
+                self.schedule_expiry(view_id, expected_generation, owner);
             }
-            state.clone()
+            let mut snapshot = state.clone();
+            snapshot.page = next;
+            (expected_generation, snapshot)
         };
+        let next_page = snapshot.page;
         let response = self
             .render_page(view_id, snapshot)
             .await
@@ -573,7 +574,19 @@ impl ScoutHandler {
                 error!(%message, view_id, "Scout page rendering failed");
                 InteractionHandlerError::from(message)
             })?;
-        responder.update(response).await.map_err(Into::into)
+        responder.update(response).await?;
+        if let Some(view) = self
+            .views
+            .lock()
+            .ok()
+            .and_then(|views| views.get(&view_id).cloned())
+        {
+            let mut state = view.lock().await;
+            if state.expiry_generation == expected_generation {
+                state.page = next_page;
+            }
+        }
+        Ok(())
     }
 
     async fn render_page(
@@ -583,16 +596,12 @@ impl ScoutHandler {
     ) -> Result<InteractionResponse, String> {
         let hero_urls = Arc::clone(&self.hero_urls);
         let portrait_cache_root = self.portrait_cache_root.clone();
-        let portrait_batch_lock = Arc::clone(&self.portrait_batch_lock);
         offload("Scout render", move || {
             let start = state.page.saturating_mul(HEROES_PER_PAGE);
             let end = start
                 .saturating_add(HEROES_PER_PAGE)
                 .min(state.scout_data.heroes.len());
             let heroes = state.scout_data.heroes[start..end].to_vec();
-            let _cache_guard = portrait_batch_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let portraits = load_portraits(&heroes, &hero_urls, &portrait_cache_root);
             let page_data = ScoutData {
                 player_count: state.scout_data.player_count,
@@ -788,7 +797,16 @@ fn fetch_portrait(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, &bytes);
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{hero_id}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
     Some(bytes)
 }
 

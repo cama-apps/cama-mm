@@ -1975,7 +1975,7 @@ impl MafiaInteractionHandler {
             .filter_map(|player| u64::try_from(player.discord_id).ok())
             .collect::<BTreeSet<_>>();
         let description = lines.join("\n");
-        let content = with_ping_line(&description, &living_mentions, summary.revived_id);
+        let content = ping_line(&living_mentions, summary.revived_id);
         let public_channel = self.public_channel_id(current_game.guild_id).await?;
         let response = InteractionResponse::message(content)
             .with_user_mentions(living_mentions.iter().copied());
@@ -2199,8 +2199,7 @@ impl MafiaInteractionHandler {
             .filter(|player| player.is_alive)
             .filter_map(|player| u64::try_from(player.discord_id).ok())
             .collect::<BTreeSet<_>>();
-        let content = with_ping_line(
-            &lines.join("\n"),
+        let content = ping_line(
             &living_mentions,
             summary
                 .vote_detail
@@ -2231,6 +2230,8 @@ impl MafiaInteractionHandler {
             )
             .await
             .map(|_| ())?;
+        self.sync_graveyard(&current_game, public_channel, &players)
+            .await?;
         self.post_standings(&current_game).await
     }
 
@@ -2385,8 +2386,7 @@ impl MafiaInteractionHandler {
             .iter()
             .filter_map(|id| u64::try_from(*id).ok())
             .collect::<BTreeSet<_>>();
-        let content = with_ping_line(
-            &description,
+        let content = ping_line(
             &winning_mentions,
             summary
                 .winning_ids
@@ -2786,24 +2786,30 @@ fn mafia_name(names: &GuildPlayerNameDirectory, discord_id: i64) -> String {
     escape_discord_text(&names.resolve(discord_id))
 }
 
+fn ping_line(allowed: &BTreeSet<u64>, referenced: impl IntoIterator<Item = i64>) -> String {
+    let mut seen = BTreeSet::new();
+    referenced
+        .into_iter()
+        .filter_map(|id| u64::try_from(id).ok())
+        .filter(|id| allowed.contains(id) && seen.insert(*id))
+        .map(|id| format!("<@{id}>"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Append mentions for the referenced players this message may ping. Names
 /// carry the readable text; the mention line only preserves intended pings.
+#[cfg_attr(not(test), allow(dead_code))]
 fn with_ping_line(
     text: &str,
     allowed: &BTreeSet<u64>,
     referenced: impl IntoIterator<Item = i64>,
 ) -> String {
-    let mut seen = BTreeSet::new();
-    let mentions = referenced
-        .into_iter()
-        .filter_map(|id| u64::try_from(id).ok())
-        .filter(|id| allowed.contains(id) && seen.insert(*id))
-        .map(|id| format!("<@{id}>"))
-        .collect::<Vec<_>>();
+    let mentions = ping_line(allowed, referenced);
     if mentions.is_empty() {
         text.to_owned()
     } else {
-        format!("{text}\n{}", mentions.join(" "))
+        format!("{text}\n{mentions}")
     }
 }
 
@@ -4141,12 +4147,6 @@ fn force_finalize(
     } else {
         MafiaWinner::Town
     };
-    if !repository
-        .try_reopen_for_finalize(game.game_id)
-        .map_err(to_string)?
-    {
-        return Ok(DaySummary::default());
-    }
     let entry_fee = game.entry_fee.max(ENTRY_FEE);
     let pot_total = game.roster_size * entry_fee;
     let winning_ids = players
@@ -4203,7 +4203,7 @@ fn force_finalize(
             .map_err(|_| MafiaRepositoryError::Invalid("resolution_receipt_serialize"))
     };
     let result = repository
-        .finalize_day_resolution_with_receipt(
+        .force_finalize_resolution_with_receipt(
             game.game_id,
             winner,
             payout_per_winner,
