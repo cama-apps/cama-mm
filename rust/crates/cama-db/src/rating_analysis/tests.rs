@@ -1,19 +1,17 @@
 use cama_domain::openskill::{CamaOpenSkillSystem, OpenSkillConfig};
 use rusqlite::{Connection, OptionalExtension, params};
-use tempfile::TempDir;
 
 use super::*;
 use crate::match_correction_repository::{MatchCorrectionError, MatchCorrectionRepository};
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, fast_migrated_database};
 use cama_domain::rating::CamaRatingSystem;
 
 const GUILD: i64 = 4242;
 
-fn migrated() -> (TempDir, PathBuf) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("cama.sqlite3");
-    copy_migrated_database(&path).unwrap();
-    (directory, path)
+fn migrated() -> (FastTestDatabase, PathBuf) {
+    let database = fast_migrated_database();
+    let path = database.path().to_path_buf();
+    (database, path)
 }
 
 fn connection(path: &Path) -> Connection {

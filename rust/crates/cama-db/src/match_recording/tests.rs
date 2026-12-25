@@ -5,22 +5,20 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::schema_manager::initialize_or_migrate;
-use crate::test_support::FastTestDatabase;
+use crate::test_support::{FastTestDatabase, fast_migrated_database};
 
 const GUILD: i64 = 9_001;
 
-fn gc_statistics_fixture() -> (NamedTempFile, MatchRecordingRepository) {
-    let file = NamedTempFile::new().unwrap();
-    initialize_or_migrate(file.path()).unwrap();
-    let connection = Connection::open(file.path()).unwrap();
+fn gc_statistics_fixture() -> (FastTestDatabase, MatchRecordingRepository) {
+    let db = fast_migrated_database();
+    let connection = Connection::open(db.path()).unwrap();
     connection.execute("INSERT INTO matches(match_id,guild_id,valve_match_id,winning_team,team1_players,team2_players,enrichment_data) VALUES(1,9001,900,1,'[]','[]','{\"duration\":20}'),(2,0,901,2,'[]','[]',NULL)", []).unwrap();
-    let repository = MatchRecordingRepository::new(file.path());
-    (file, repository)
+    let repository = MatchRecordingRepository::new(db.path());
+    (db, repository)
 }
 
-fn saved_statistics(file: &NamedTempFile, match_id: i64, guild_id: Option<i64>) -> Option<String> {
-    crate::core_repositories::MatchRepository::new(file.path())
+fn saved_statistics(db: &FastTestDatabase, match_id: i64, guild_id: Option<i64>) -> Option<String> {
+    crate::core_repositories::MatchRepository::new(db.path())
         .gc_statistics(match_id, guild_id)
         .unwrap()
 }
@@ -1062,10 +1060,8 @@ fn test_enrichment_replay_reason_names_a_match_only_when_it_is_the_sole_change()
     assert_eq!(reason(), "enrichment_wipe:all");
 }
 
-fn migrated_award_database() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary migrated award database");
-    initialize_or_migrate(database.path()).expect("initialize Python-compatible schema");
-    database
+fn migrated_award_database() -> FastTestDatabase {
+    fast_migrated_database()
 }
 
 fn insert_award_player(connection: &Connection, discord_id: i64, balance: i64) {
@@ -1618,7 +1614,7 @@ fn ordinary_garnishment_receipt(
     gross: i64,
     rate: f64,
     guild_id: i64,
-) -> (NamedTempFile, IncomeAwardReceipt) {
+) -> (FastTestDatabase, IncomeAwardReceipt) {
     let database = migrated_award_database();
     let connection = Connection::open(database.path()).expect("open garnishment database");
     insert_award_player(&connection, 71_001, balance);

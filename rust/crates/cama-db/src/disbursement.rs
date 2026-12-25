@@ -789,13 +789,11 @@ fn archive_votes(
 mod tests {
     use super::*;
     use crate::core_repositories::{NewPlayer, PlayerRepository};
-    use crate::test_support::copy_migrated_database;
-    use tempfile::NamedTempFile;
+    use crate::test_support::fast_migrated_database;
 
     #[test]
     fn ballot_audit_distinguishes_empty_votes_and_preserves_tie_order() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         assert!(repository.ballot_audit(Some(7)).unwrap().is_none());
         crate::loan_repository::LoanRepository::new(database.path())
@@ -818,8 +816,7 @@ mod tests {
 
     #[test]
     fn proposal_reserves_ninety_percent_and_leaves_later_income_available() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         let loans = crate::loan_repository::LoanRepository::new(database.path());
         loans.add_to_nonprofit_fund(Some(7), 251, None).unwrap();
@@ -841,8 +838,7 @@ mod tests {
 
     #[test]
     fn proposal_requires_a_positive_lock_even_when_the_configured_minimum_is_zero() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         let loans = crate::loan_repository::LoanRepository::new(database.path());
         loans.add_to_nonprofit_fund(Some(7), 1, None).unwrap();
@@ -867,8 +863,7 @@ mod tests {
 
     #[test]
     fn legacy_burn_votes_count_toward_cancel_and_return_funds_once() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         repository.connection().unwrap().execute_batch(
             "INSERT INTO disburse_proposals(guild_id,proposal_id,fund_amount,quorum_required,status)
@@ -907,8 +902,7 @@ mod tests {
 
     #[test]
     fn open_quorum_tracks_recent_match_participants_and_ignores_legacy_target() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         let db = repository.connection().unwrap();
         db.execute_batch(
@@ -957,8 +951,7 @@ mod tests {
 
     #[test]
     fn allocation_rejects_a_method_superseded_by_the_current_ballot() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         crate::loan_repository::LoanRepository::new(database.path())
             .add_to_nonprofit_fund(Some(7), 50, None)
@@ -986,8 +979,7 @@ mod tests {
 
     #[test]
     fn stale_votes_and_allocations_cannot_mutate_a_replacement_proposal() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         let loans = crate::loan_repository::LoanRepository::new(database.path());
         loans.add_to_nonprofit_fund(Some(7), 50, None).unwrap();
@@ -1031,8 +1023,7 @@ mod tests {
 
     #[test]
     fn automatic_allocation_requires_quorum_but_admin_execution_can_override_it() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         repository.connection().unwrap().execute_batch(
             "INSERT INTO nonprofit_fund(guild_id,total_collected) VALUES(7,2);
@@ -1056,8 +1047,7 @@ mod tests {
 
     #[test]
     fn stale_message_publication_cannot_replace_the_new_proposals_message() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         crate::loan_repository::LoanRepository::new(database.path())
             .add_to_nonprofit_fund(Some(7), 2, None)
@@ -1077,8 +1067,7 @@ mod tests {
 
     #[test]
     fn proposal_vote_reset_and_completion_are_durable_and_idempotent() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let players = PlayerRepository::new(database.path());
         players
             .add(&NewPlayer::new(1, "one", Some(7)))
@@ -1134,8 +1123,7 @@ mod tests {
 
     #[test]
     fn settlement_reads_lottery_eligibility_from_the_current_guild_roster() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         repository
             .connection()
@@ -1176,8 +1164,7 @@ mod tests {
 
     #[test]
     fn settlement_uses_current_guild_balances_wins_and_losses() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         repository.connection().unwrap().execute_batch(
             "INSERT INTO players(guild_id,discord_id,discord_username,jopacoin_balance,wins,losses)
@@ -1207,8 +1194,7 @@ mod tests {
 
     #[test]
     fn settlement_uses_balance_after_the_ballot_was_cast() {
-        let database = NamedTempFile::new().unwrap();
-        copy_migrated_database(database.path()).unwrap();
+        let database = fast_migrated_database();
         let repository = DisbursementRepository::new(database.path());
         let players = PlayerRepository::new(database.path());
         players.add(&NewPlayer::new(1, "one", Some(7))).unwrap();
@@ -1237,8 +1223,7 @@ mod tests {
 
     #[test]
     fn create_proposal_succeeds_after_completed_row_still_occupies_guild() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let players = PlayerRepository::new(database.path());
         players
             .add(&NewPlayer::new(1, "one", Some(7)))
@@ -1284,8 +1269,7 @@ mod tests {
 
     #[test]
     fn create_proposal_succeeds_after_reset_row_still_occupies_guild() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let loans = crate::loan_repository::LoanRepository::new(database.path());
         loans
             .add_to_nonprofit_fund(Some(7), 50, None)
@@ -1316,8 +1300,7 @@ mod tests {
 
     #[test]
     fn create_proposal_still_rejects_an_active_vote() {
-        let database = NamedTempFile::new().expect("temporary database");
-        copy_migrated_database(database.path()).expect("schema");
+        let database = fast_migrated_database();
         let loans = crate::loan_repository::LoanRepository::new(database.path());
         loans
             .add_to_nonprofit_fund(Some(7), 50, None)

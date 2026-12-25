@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::neon::NeonDesk;
 use crate::neon::test_desk::{queue_neon_rolls, quiet_neon};
-use crate::test_support::{RecordingDiscord, initialize_test_database as initialize_or_migrate};
+use crate::test_support::{FastTestDatabase, RecordingDiscord, fast_database};
 use async_trait::async_trait;
 use cama_app::dig_media_runtime::DigMediaRuntime;
 use cama_app::dig_runtime::{DEFAULT_DIG_ASSET_ROOT, DigRuntimeService};
@@ -13,7 +13,7 @@ use cama_app::neon_degen::NeonConfig;
 use cama_app::vanity_tax_service::VanityTaxService;
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
 use rusqlite::{Connection, params};
-use tempfile::{NamedTempFile, tempdir};
+use tempfile::tempdir;
 
 use super::{
     DigAbandonViewAdmission, DigBonusDispatchPort, DigBossNeonVictory, DigChannelSnapshot,
@@ -385,8 +385,7 @@ fn persistent_vanity_tax(database_path: impl AsRef<std::path::Path>) -> Arc<Vani
 
 #[test]
 fn production_constructor_owns_media_and_fails_closed_on_schema_admission() {
-    let admitted = NamedTempFile::new().expect("admitted provider database");
-    initialize_or_migrate(admitted.path()).expect("admit canonical schema");
+    let admitted = crate::test_support::migrated_database();
     let vanity_tax = persistent_vanity_tax(admitted.path());
     let ports = |vanity_tax| DigRuntimePorts {
         discord: Arc::new(TestDiscord::default()),
@@ -2501,20 +2500,20 @@ fn config() -> ApplicationConfig {
     .expect("provider test config")
 }
 
-fn fixture() -> (NamedTempFile, DigRegistrationProvider, Arc<TestDiscord>) {
+fn fixture() -> (FastTestDatabase, DigRegistrationProvider, Arc<TestDiscord>) {
     fixture_with_discord(Arc::new(TestDiscord::default()))
 }
 
 fn fixture_with_discord(
     discord: Arc<TestDiscord>,
-) -> (NamedTempFile, DigRegistrationProvider, Arc<TestDiscord>) {
+) -> (FastTestDatabase, DigRegistrationProvider, Arc<TestDiscord>) {
     fixture_with_discord_and_config(discord, config())
 }
 
 fn fixture_with_discord_and_config(
     discord: Arc<TestDiscord>,
     config: ApplicationConfig,
-) -> (NamedTempFile, DigRegistrationProvider, Arc<TestDiscord>) {
+) -> (FastTestDatabase, DigRegistrationProvider, Arc<TestDiscord>) {
     let database = fixture_database();
     let provider = DigRegistrationProvider::with_media(
         database.path(),
@@ -2529,7 +2528,7 @@ fn fixture_with_discord_and_config(
 /// A fixture whose Neon desk is on, has no cooldown and posts to the returned
 /// channel double.
 fn fixture_with_neon() -> (
-    NamedTempFile,
+    FastTestDatabase,
     DigRegistrationProvider,
     Arc<NeonDesk>,
     Arc<RecordingDiscord>,
@@ -2564,9 +2563,8 @@ fn fixture_with_neon() -> (
 }
 
 /// A migrated database with one registered player.
-fn fixture_database() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("canonical schema");
+fn fixture_database() -> FastTestDatabase {
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(
             USER as i64,
@@ -3486,7 +3484,7 @@ fn configured_channel_config() -> ApplicationConfig {
 /// CAS never ran: the crash window recovery exists to repair.
 async fn crash_window_row(
     discord: Arc<TestDiscord>,
-) -> (NamedTempFile, DigRegistrationProvider, Arc<TestDiscord>) {
+) -> (FastTestDatabase, DigRegistrationProvider, Arc<TestDiscord>) {
     discord.arm_accept_then_fail_nonce_send();
     discord.reject_un_nonnced_public_send();
     let (database, provider, discord) =
@@ -3504,7 +3502,7 @@ async fn crash_window_row(
 }
 
 fn restarted_provider(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     provider: &DigRegistrationProvider,
     discord: &Arc<TestDiscord>,
 ) -> DigRegistrationProvider {
@@ -3519,7 +3517,7 @@ fn restarted_provider(
 
 /// Age every outbox row by `seconds`, in the column the scan orders by and
 /// in the projection recovery compares against its floor.
-fn backdate_outbox(database: &NamedTempFile, seconds: i64) {
+fn backdate_outbox(database: &FastTestDatabase, seconds: i64) {
     Connection::open(database.path())
         .expect("backdate connection")
         .execute(
@@ -3539,7 +3537,7 @@ fn backdate_outbox(database: &NamedTempFile, seconds: i64) {
         .expect("backdate outbox rows");
 }
 
-fn stored_deliveries(database: &NamedTempFile) -> Vec<DigRuntimeDeliverySnapshot> {
+fn stored_deliveries(database: &FastTestDatabase) -> Vec<DigRuntimeDeliverySnapshot> {
     let connection = Connection::open(database.path()).expect("stored delivery connection");
     let mut statement = connection
         .prepare(
@@ -3934,7 +3932,7 @@ fn direct_messages(discord: &TestDiscord, user_id: u64) -> Vec<String> {
 /// Clone the guild's newest pending Dig row `copies` times, each copy keyed
 /// to its own id so the outbox treats it as a distinct committed dig. Copies
 /// share the original's second and sort after it by id.
-fn clone_pending_rows(database: &NamedTempFile, copies: usize) {
+fn clone_pending_rows(database: &FastTestDatabase, copies: usize) {
     let connection = Connection::open(database.path()).expect("clone connection");
     for _ in 0..copies {
         connection
@@ -5916,7 +5914,7 @@ async fn unresolved_paid_prompt_is_actively_cancelled_at_timeout() {
 }
 
 /// Seed a one-HP Grothak encounter whose duel prompt was saved at `paused_at`.
-fn seed_paused_grothak_duel(database: &NamedTempFile, paused_at: i64) {
+fn seed_paused_grothak_duel(database: &FastTestDatabase, paused_at: i64) {
     use cama_app::boss_duel::RiskTier;
     use cama_app::boss_multi_tier::{
         BossRepositoryPort, CombatEffects, CombatState, GearSnapshot, PausedBossDuel,
@@ -5975,7 +5973,7 @@ fn seed_paused_grothak_duel(database: &NamedTempFile, paused_at: i64) {
         .expect("paused duel");
 }
 
-fn boss_duel_counts(database: &NamedTempFile) -> (i64, i64) {
+fn boss_duel_counts(database: &FastTestDatabase) -> (i64, i64) {
     let connection = Connection::open(database.path()).expect("timeout verify DB");
     let count = |sql: &str| {
         connection
@@ -8597,7 +8595,7 @@ fn dig_result_embed_omits_streak_charm_and_auto_buy_when_unused() {
 /// Commit a real Dig that parks on the boss 25 gate and return its
 /// still-pending Boss-kind delivery row.
 async fn committed_boss_delivery(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     provider: &DigRegistrationProvider,
     now: i64,
 ) -> cama_app::dig_runtime::DigRuntimeDeliverySnapshot {
@@ -9289,7 +9287,7 @@ async fn artifacts_command_shows_names_lore_and_effects_instead_of_ids() {
 
 const PENDING_STONE_ROUTE: &str = r#"{"layer":"Stone","start_depth":25,"end_depth":50,"offered":["shored_passage","old_supports","fossil_seam"],"selected":null}"#;
 
-fn set_route_state(database: &NamedTempFile, route_state: Option<&str>) {
+fn set_route_state(database: &FastTestDatabase, route_state: Option<&str>) {
     Connection::open(database.path())
         .expect("open route fixture")
         .execute(
@@ -9299,7 +9297,7 @@ fn set_route_state(database: &NamedTempFile, route_state: Option<&str>) {
         .expect("seed route state");
 }
 
-fn selected_route(database: &NamedTempFile) -> Option<String> {
+fn selected_route(database: &FastTestDatabase) -> Option<String> {
     let raw: Option<String> = Connection::open(database.path())
         .expect("open route state")
         .query_row(

@@ -4,10 +4,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cama_db::economy_event_repository::EconomyEventRepository;
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use cama_domain::clock::Clock;
 use rusqlite::{Connection, OptionalExtension, params};
-use tempfile::TempDir;
 use tokio::sync::watch;
 
 use super::*;
@@ -95,18 +93,16 @@ impl EconomyEventAnnouncementPort for MockDiscordAnnouncements {
 }
 
 struct Fixture {
-    _directory: TempDir,
+    _database: crate::test_support::FastTestDatabase,
     path: PathBuf,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary database directory");
-        let path = directory.path().join("cama.db");
-        initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-            .expect("migrate temporary database");
+        let database = crate::test_support::fast_database();
+        let path = database.path().to_path_buf();
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }

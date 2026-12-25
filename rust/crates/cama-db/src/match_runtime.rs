@@ -1128,10 +1128,13 @@ mod tests {
     const GUILD_A: i64 = 7;
     const GUILD_B: i64 = 8;
 
-    fn dota_manual_fixture() -> (NamedTempFile, PendingMatchRepository, PendingMatchRecord) {
-        let file = NamedTempFile::new().unwrap();
-        crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
-        let repository = PendingMatchRepository::new(file.path());
+    fn dota_manual_fixture() -> (
+        crate::test_support::FastTestDatabase,
+        PendingMatchRepository,
+        PendingMatchRecord,
+    ) {
+        let db = crate::test_support::fast_migrated_database();
+        let repository = PendingMatchRepository::new(db.path());
         let pending = repository
             .create_pending_match(
                 GUILD_A,
@@ -1147,17 +1150,17 @@ mod tests {
                 },
             )
             .unwrap();
-        (file, repository, pending)
+        (db, repository, pending)
     }
 
     fn insert_dota_session(
-        file: &NamedTempFile,
+        db: &crate::test_support::FastTestDatabase,
         pending: &PendingMatchRecord,
         phase: &str,
         valve_match_id: Option<&str>,
         payload: Value,
     ) {
-        Connection::open(file.path()).unwrap().execute(
+        Connection::open(db.path()).unwrap().execute(
             "INSERT INTO dota_sessions(guild_id,pending_match_id,account_key,phase,valve_match_id,payload,revision,created_at,updated_at)
              VALUES(?1,?2,'test-host',?3,?4,?5,4,1,1)",
             params![pending.guild_id, pending.pending_match_id, phase, valve_match_id, payload.to_string()],
@@ -1167,7 +1170,7 @@ mod tests {
     #[test]
     fn managed_shuffle_creation_serializes_participant_exclusivity_and_recovery_queue() {
         use std::sync::{Arc, Barrier};
-        let (file, repository) = fixture();
+        let (file, repository) = disk_fixture();
         Connection::open(file.path()).unwrap().execute_batch(
             "CREATE TABLE IF NOT EXISTS matches(match_id INTEGER PRIMARY KEY,guild_id INTEGER,pending_match_id INTEGER)"
         ).unwrap();
@@ -1387,12 +1390,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> (NamedTempFile, PendingMatchRepository) {
-        let file = NamedTempFile::new().expect("temporary database");
-        let connection = Connection::open(file.path()).expect("open fixture");
-        connection
-            .execute_batch(
-                "CREATE TABLE pending_matches (
+    const FIXTURE_DDL: &str = "CREATE TABLE pending_matches (
                     pending_match_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     guild_id INTEGER NOT NULL,
                     payload TEXT NOT NULL,
@@ -1402,10 +1400,23 @@ mod tests {
                  CREATE TABLE IF NOT EXISTS matches(match_id INTEGER PRIMARY KEY,guild_id INTEGER,pending_match_id INTEGER);
                  CREATE TABLE app_kv(guild_id INTEGER,key TEXT,value TEXT,PRIMARY KEY(guild_id,key));
                  CREATE INDEX idx_pending_matches_guild
-                    ON pending_matches(guild_id);",
-            )
+                    ON pending_matches(guild_id);";
+
+    fn fixture() -> (
+        crate::test_support::FastTestDatabase,
+        PendingMatchRepository,
+    ) {
+        let db = crate::test_support::FastTestDatabase::from_sql(FIXTURE_DDL);
+        let repository = PendingMatchRepository::new(db.path());
+        (db, repository)
+    }
+
+    fn disk_fixture() -> (NamedTempFile, PendingMatchRepository) {
+        let file = NamedTempFile::new().expect("temporary database");
+        Connection::open(file.path())
+            .expect("open fixture")
+            .execute_batch(FIXTURE_DDL)
             .expect("create fixture schema");
-        drop(connection);
         let repository = PendingMatchRepository::new(file.path());
         (file, repository)
     }
@@ -1476,8 +1487,7 @@ mod tests {
 
     #[test]
     fn audited_betting_stop_preserves_session_evidence_and_invalidates_stale_worker_revision() {
-        let file = NamedTempFile::new().unwrap();
-        crate::test_support::copy_migrated_database(file.path()).unwrap();
+        let file = crate::test_support::fast_migrated_database();
         let repository = PendingMatchRepository::new(file.path());
         let pending = repository
             .create_pending_match(GUILD_A, &state(&[11, 12]))

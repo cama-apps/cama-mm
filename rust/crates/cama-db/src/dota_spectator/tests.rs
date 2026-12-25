@@ -4,11 +4,19 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::NamedTempFile;
 
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
+
 use super::*;
 
-fn fixture() -> (NamedTempFile, DotaSpectatorRepository) {
+fn fixture() -> (FastTestDatabase, DotaSpectatorRepository) {
+    let db = fast_migrated_database();
+    let repository = DotaSpectatorRepository::new(db.path());
+    (db, repository)
+}
+
+fn disk_fixture() -> (NamedTempFile, DotaSpectatorRepository) {
     let file = NamedTempFile::new().unwrap();
-    crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+    copy_migrated_database(file.path()).unwrap();
     let repository = DotaSpectatorRepository::new(file.path());
     (file, repository)
 }
@@ -126,7 +134,7 @@ fn optimistic_updates_and_cleanup_reject_stale_revisions_and_changed_ownership()
 
 #[test]
 fn concurrent_creators_observe_the_same_committed_ownership_marker() {
-    let (_file, repository) = fixture();
+    let (_file, repository) = disk_fixture();
     let barrier = Arc::new(Barrier::new(2));
     let handles = (0..2)
         .map(|index| {

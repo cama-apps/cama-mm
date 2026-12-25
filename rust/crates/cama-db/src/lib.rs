@@ -415,13 +415,19 @@ mod tests {
                  );",
             )
             .expect("create compatibility migration table");
+        let ddl_tx = connection
+            .transaction()
+            .expect("start compatibility schema transaction");
         for table in REQUIRED_TABLES {
             if *table != "schema_migrations" {
-                connection
+                ddl_tx
                     .execute_batch(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY);"))
                     .expect("create required compatibility table");
             }
         }
+        ddl_tx
+            .commit()
+            .expect("commit compatibility schema transaction");
         let transaction = connection
             .transaction()
             .expect("seed compatibility migration ledger");

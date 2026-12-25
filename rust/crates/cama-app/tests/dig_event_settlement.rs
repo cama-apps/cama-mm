@@ -1,5 +1,9 @@
 //! What a dig event pays, takes and grants, settled against a real database.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
 use cama_app::dig_event_runtime::{
     DigEventDeliveryContext, DigEventRuntimeOutcome, DigEventRuntimeService,
 };
@@ -8,7 +12,8 @@ use cama_app::dig_runtime::{DigRuntimeConfig, DigRuntimeEventRequest};
 use cama_db::schema_manager::initialize_or_migrate;
 use cama_domain::dig_splash::{HOSTILE_LOSS_MIN_BALANCE, strengthen_dig_event_penalty};
 use cama_domain::economy_scaling::{scale_deflationary_minigame_jc_delta, scale_minigame_jc_delta};
-use rusqlite::{Connection, params};
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, MAIN_DB, params};
 use tempfile::NamedTempFile;
 
 const ACTOR: i64 = 10_001;
@@ -16,15 +21,63 @@ const GUILD: i64 = 12_345;
 const NOW: i64 = 2_000_000_000;
 const RECENT_ISO: &str = "2033-05-18T03:33:20+00:00";
 
+static MIGRATED_MEMORY_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+static NEXT_FAST_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn migrated_memory_template() -> &'static Mutex<Connection> {
+    MIGRATED_MEMORY_TEMPLATE.get_or_init(|| {
+        let template_file = NamedTempFile::new().expect("temporary SQLite template");
+        initialize_or_migrate(template_file.path()).expect("migrated template database");
+        let mut memory = Connection::open_in_memory().expect("open in-memory template");
+        memory
+            .restore(
+                MAIN_DB,
+                template_file.path(),
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .expect("restore migrated template into memory");
+        Mutex::new(memory)
+    })
+}
+
+struct FastTestDatabase {
+    path: PathBuf,
+    _keeper: Connection,
+}
+
+impl FastTestDatabase {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 struct Fixture {
-    database: NamedTempFile,
+    database: FastTestDatabase,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let database = NamedTempFile::new().expect("temporary SQLite database");
-        initialize_or_migrate(database.path()).expect("migrated database");
-        Self { database }
+        let id = NEXT_FAST_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!(
+            "file:cama-app-it-dig-event-{}-{id}?mode=memory&cache=shared",
+            std::process::id()
+        ));
+        let mut keeper = Connection::open(&path).expect("open shared-memory test database");
+        {
+            let source = migrated_memory_template()
+                .lock()
+                .expect("migrated template lock");
+            let backup = Backup::new(&source, &mut keeper).expect("start in-memory backup");
+            backup
+                .step(-1)
+                .expect("copy migrated template into shared-memory DB");
+        }
+        Self {
+            database: FastTestDatabase {
+                path,
+                _keeper: keeper,
+            },
+        }
     }
 
     fn connection(&self) -> Connection {

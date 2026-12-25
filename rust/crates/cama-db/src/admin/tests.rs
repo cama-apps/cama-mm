@@ -1,7 +1,7 @@
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 use super::*;
 
@@ -9,15 +9,39 @@ const GUILD: i64 = 84_001;
 /// A configured OpenSkill system's fingerprint, distinct from the default.
 const CONFIGURED_FINGERPRINT: &str = "0123456789abcdef";
 
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Fast(database) => database.path(),
+            Self::Durable(database) => database.path(),
+        }
+    }
+}
+
 struct Fixture {
-    database: NamedTempFile,
+    database: FixtureDatabase,
     repository: AdminRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let database = FixtureDatabase::Fast(fast_migrated_database());
+        let repository = AdminRepository::new(database.path());
+        Self {
+            database,
+            repository,
+        }
+    }
+
+    fn disk_new() -> Self {
         let database = NamedTempFile::new().expect("temporary Admin repository database");
         copy_migrated_database(database.path()).expect("migrate Python-compatible schema");
+        let database = FixtureDatabase::Durable(database);
         let repository = AdminRepository::new(database.path());
         Self {
             database,
@@ -467,7 +491,7 @@ fn transfer_account_rolls_back_every_change_on_late_failure() {
 fn concurrent_transfers_can_only_move_the_source_once() {
     use std::sync::{Arc, Barrier};
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     let old = 123456789012345670_i64;
     let destinations = [old + 1, old + 2];
     fixture.player(old, GUILD, Some(1430.0), 40.0, 0.06);

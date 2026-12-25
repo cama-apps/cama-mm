@@ -39,15 +39,13 @@ fn role_assignment_uses_unique_bundled_dota_names() {
 }
 
 struct EconomyFixture {
-    database: NamedTempFile,
+    database: crate::test_support::FastTestDatabase,
     repository: MafiaRepository,
 }
 
 impl EconomyFixture {
     fn new() -> Self {
-        let database = NamedTempFile::new().expect("temporary migrated Mafia database");
-        crate::test_support::initialize_test_database(database.path())
-            .expect("initialize full migrated SQLite schema");
+        let database = crate::test_support::fast_database();
         Self {
             repository: MafiaRepository::new(database.path()),
             database,
@@ -952,7 +950,7 @@ impl MafiaDiscordPort for RecordingMafiaPort {
 }
 
 struct MediaFixture {
-    _database: NamedTempFile,
+    _database: crate::test_support::FastTestDatabase,
     repository: MafiaRepository,
     provider: MafiaRegistrationProvider,
     discord: Arc<RecordingDiscord>,
@@ -961,9 +959,7 @@ struct MediaFixture {
 }
 
 fn media_fixture() -> MediaFixture {
-    let database = NamedTempFile::new().expect("media database");
-    crate::test_support::initialize_test_database(database.path())
-        .expect("initialize media schema");
+    let database = crate::test_support::fast_database();
     let connection = Connection::open(database.path()).expect("open media schema");
     connection
         .pragma_update(None, "foreign_keys", false)
@@ -2022,9 +2018,7 @@ fn economy_config() -> ApplicationConfig {
 
 #[tokio::test]
 async fn provider_composes_registration_ready_observer_worker_and_live_info_command() {
-    let database = NamedTempFile::new().expect("composition database");
-    crate::test_support::initialize_test_database(database.path())
-        .expect("initialize composition schema");
+    let database = crate::test_support::fast_database();
     let vanity_tax = Arc::new(VanityTaxService::new(
         database.path(),
         DEFAULT_VANITY_TAX_RATE,
@@ -2120,8 +2114,7 @@ async fn provider_composes_registration_ready_observer_worker_and_live_info_comm
 
 #[test]
 fn mafia_bookie_self_wager_blood_moon_runner_up_and_town_mvp_filter() {
-    let database = NamedTempFile::new().expect("mafia db");
-    cama_db::schema_manager::initialize_or_migrate(database.path()).expect("schema");
+    let database = crate::test_support::fast_database();
     let repository = MafiaRepository::new(database.path());
     let game_id = repository
         .create_game(

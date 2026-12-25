@@ -11,22 +11,48 @@ use super::{ReferralRepository, ReferralRepositoryError};
 use crate::core_repositories::{
     CoreMatchRecord, CoreRepositoryError, MatchRecord, MatchRepository,
 };
-use crate::test_support::{copy_migrated_database, open_test_database};
+use crate::test_support::{
+    FastTestDatabase, copy_migrated_database, fast_migrated_database, open_test_database,
+};
 
 const GUILD: i64 = 7_001;
 const OTHER_GUILD: i64 = 7_002;
 const NOW: i64 = 1_786_051_200;
 
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Fast(database) => database.path(),
+            Self::Durable(database) => database.path(),
+        }
+    }
+}
+
 struct Fixture {
-    database: NamedTempFile,
+    database: FixtureDatabase,
     repository: ReferralRepository,
     matches: MatchRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let database = FixtureDatabase::Fast(fast_migrated_database());
+        Self {
+            repository: ReferralRepository::new(database.path()),
+            matches: MatchRepository::new(database.path()),
+            database,
+        }
+    }
+
+    fn disk_new() -> Self {
         let database = NamedTempFile::new().expect("temporary referral database");
         copy_migrated_database(database.path()).expect("copy migrated database");
+        let database = FixtureDatabase::Durable(database);
         Self {
             repository: ReferralRepository::new(database.path()),
             matches: MatchRepository::new(database.path()),
@@ -229,7 +255,7 @@ fn enrollment_is_isolated_by_guild() {
 
 #[test]
 fn exactly_one_concurrent_enrollment_succeeds() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.add_player(10, GUILD);
     let barrier = Barrier::new(2);
     let outcomes = thread::scope(|scope| {
@@ -417,7 +443,7 @@ fn settlement_ignores_referrals_of_other_guilds() {
 
 #[test]
 fn concurrent_recordings_credit_each_beneficiary_once() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.enroll_then_register(200, 201);
     fixture.add_player(202, GUILD);
     let barrier = Barrier::new(2);

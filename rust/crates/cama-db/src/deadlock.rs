@@ -858,9 +858,14 @@ mod tests {
         }
     }
 
-    fn fixture() -> (NamedTempFile, DeadlockRepository) {
+    fn fixture() -> (crate::test_support::FastTestDatabase, DeadlockRepository) {
+        let db = crate::test_support::fast_migrated_database();
+        let repo = DeadlockRepository::new(db.path());
+        (db, repo)
+    }
+    fn disk_fixture() -> (NamedTempFile, DeadlockRepository) {
         let file = NamedTempFile::new().unwrap();
-        crate::schema_manager::initialize_or_migrate(file.path()).unwrap();
+        crate::test_support::copy_migrated_database(file.path()).unwrap();
         let repo = DeadlockRepository::new(file.path());
         (file, repo)
     }
@@ -1285,7 +1290,7 @@ mod tests {
     }
     #[test]
     fn existing_database_upgrade_is_retry_safe() {
-        let (file, _) = fixture();
+        let (file, _) = disk_fixture();
         let conn = Connection::open(file.path()).unwrap();
         conn.execute(
             "DELETE FROM schema_migrations WHERE name='create_deadlock_lobbies_and_betting'",
@@ -1306,7 +1311,7 @@ mod tests {
     }
     #[test]
     fn simultaneous_dota_and_deadlock_claims_have_one_winner() {
-        let (file, repo) = fixture();
+        let (file, repo) = disk_fixture();
         for user in 1..=8 {
             enroll(&repo, user);
         }

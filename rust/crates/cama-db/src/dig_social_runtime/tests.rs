@@ -7,17 +7,15 @@ use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
 use super::*;
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
 
 const HELPER: i64 = -81_001;
 const TARGET: i64 = -81_002;
 const GUILD: i64 = 81_003;
 const NOW: i64 = 1_900_000_000;
 
-fn fixture() -> NamedTempFile {
-    let database = NamedTempFile::new().expect("social database");
-    copy_migrated_database(database.path()).expect("migrated social schema");
-    let connection = Connection::open(database.path()).expect("social fixture DB");
+fn seed_fixture(path: &std::path::Path) {
+    let connection = Connection::open(path).expect("social fixture DB");
     connection
         .pragma_update(None, "foreign_keys", false)
         .expect("disable legacy single-column foreign keys");
@@ -41,6 +39,18 @@ fn fixture() -> NamedTempFile {
             params![TARGET, GUILD],
         )
         .expect("target tunnel");
+}
+
+fn fixture() -> FastTestDatabase {
+    let database = fast_migrated_database();
+    seed_fixture(database.path());
+    database
+}
+
+fn disk_fixture() -> NamedTempFile {
+    let database = NamedTempFile::new().expect("social database");
+    copy_migrated_database(database.path()).expect("migrated social schema");
+    seed_fixture(database.path());
     database
 }
 
@@ -56,9 +66,8 @@ fn help_request<'a>(snapshot: &'a DigHelpSnapshot) -> AtomicDigHelpSettlement<'a
     }
 }
 
-fn sabotage_fixture() -> NamedTempFile {
-    let database = fixture();
-    let connection = Connection::open(database.path()).expect("sabotage fixture DB");
+fn seed_sabotage_fixture(path: &std::path::Path) {
+    let connection = Connection::open(path).expect("sabotage fixture DB");
     connection
         .execute(
             "INSERT INTO tunnels
@@ -76,6 +85,17 @@ fn sabotage_fixture() -> NamedTempFile {
             params![NOW + 60, NOW + 60, TARGET, GUILD],
         )
         .expect("target sabotage state");
+}
+
+fn sabotage_fixture() -> FastTestDatabase {
+    let database = fixture();
+    seed_sabotage_fixture(database.path());
+    database
+}
+
+fn disk_sabotage_fixture() -> NamedTempFile {
+    let database = disk_fixture();
+    seed_sabotage_fixture(database.path());
     database
 }
 
@@ -343,7 +363,7 @@ fn stale_and_injected_sabotage_settlements_leave_no_partial_writes() {
 
 #[test]
 fn concurrent_sabotage_delivery_commits_exactly_once() {
-    let database = sabotage_fixture();
+    let database = disk_sabotage_fixture();
     let path = database.path().to_path_buf();
     let snapshot = Arc::new(
         DigSocialRuntimeRepository::new(&path)
@@ -743,7 +763,7 @@ fn stale_help_revision_rolls_back_target_and_wallet() {
 
 #[test]
 fn concurrent_help_delivery_commits_exactly_once() {
-    let database = fixture();
+    let database = disk_fixture();
     let path = database.path().to_path_buf();
     let snapshot = Arc::new(
         DigSocialRuntimeRepository::new(&path)
@@ -840,8 +860,8 @@ fn injected_help_failure_rolls_back_every_write() {
     );
 }
 
-fn add_artifact(database: &NamedTempFile, artifact_id: &str, is_relic: bool) -> i64 {
-    let connection = Connection::open(database.path()).expect("artifact fixture");
+fn add_artifact(path: &std::path::Path, artifact_id: &str, is_relic: bool) -> i64 {
+    let connection = Connection::open(path).expect("artifact fixture");
     connection
         .execute(
             "INSERT INTO dig_artifacts
@@ -856,8 +876,8 @@ fn add_artifact(database: &NamedTempFile, artifact_id: &str, is_relic: bool) -> 
 #[test]
 fn gift_transfers_an_unequipped_copy_and_keeps_the_equipped_one() {
     let database = fixture();
-    let equipped_id = add_artifact(&database, "mole_claws", true);
-    let spare_id = add_artifact(&database, "mole_claws", true);
+    let equipped_id = add_artifact(database.path(), "mole_claws", true);
+    let spare_id = add_artifact(database.path(), "mole_claws", true);
     let connection = Connection::open(database.path()).expect("unequip spare");
     connection
         .execute(
@@ -900,8 +920,8 @@ fn gift_transfers_an_unequipped_copy_and_keeps_the_equipped_one() {
 #[test]
 fn gift_of_one_equipped_duplicate_leaves_the_kept_copy_equipped() {
     let database = fixture();
-    let source_id = add_artifact(&database, "mole_claws", true);
-    let kept_id = add_artifact(&database, "mole_claws", true);
+    let source_id = add_artifact(database.path(), "mole_claws", true);
+    let kept_id = add_artifact(database.path(), "mole_claws", true);
     let outcome = DigSocialRuntimeRepository::new(database.path())
         .gift_relic(HELPER, TARGET, GUILD, "mole_claws", NOW)
         .expect("gift relic");
@@ -949,7 +969,7 @@ fn gift_validates_self_nonrelic_missing_and_receiver_tunnel() {
             .unwrap(),
         DigGiftOutcome::MissingRelic
     );
-    add_artifact(&database, "plain_rock", false);
+    add_artifact(database.path(), "plain_rock", false);
     assert_eq!(
         repository
             .gift_relic(HELPER, TARGET, GUILD, "plain_rock", NOW)
@@ -963,7 +983,7 @@ fn gift_validates_self_nonrelic_missing_and_receiver_tunnel() {
             params![TARGET, GUILD],
         )
         .unwrap();
-    add_artifact(&database, "mole_claws", true);
+    add_artifact(database.path(), "mole_claws", true);
     assert_eq!(
         repository
             .gift_relic(HELPER, TARGET, GUILD, "mole_claws", NOW)
@@ -974,8 +994,8 @@ fn gift_validates_self_nonrelic_missing_and_receiver_tunnel() {
 
 #[test]
 fn concurrent_gift_delivery_transfers_exactly_once() {
-    let database = fixture();
-    add_artifact(&database, "mole_claws", true);
+    let database = disk_fixture();
+    add_artifact(database.path(), "mole_claws", true);
     let path = database.path().to_path_buf();
     let barrier = Arc::new(Barrier::new(3));
     let handles = (0..2)
@@ -1029,7 +1049,7 @@ fn concurrent_gift_delivery_transfers_exactly_once() {
 #[test]
 fn injected_gift_failure_preserves_source_and_creates_no_receiver_copy() {
     let database = fixture();
-    add_artifact(&database, "mole_claws", true);
+    add_artifact(database.path(), "mole_claws", true);
     let repository = DigSocialRuntimeRepository::new(database.path());
     assert!(matches!(
         repository.gift_relic_inner(HELPER, TARGET, GUILD, "mole_claws", NOW, true),
@@ -1055,7 +1075,7 @@ static NO_ROSTER: BTreeSet<i64> = BTreeSet::new();
 const WITHHOLDING_CASES: [(i64, bool, i64); 4] =
     [(1, false, 6), (6, false, 36), (0, true, 12), (0, false, 0)];
 
-fn penalized(database: &NamedTempFile, discord_id: i64, remaining: i64) {
+fn penalized(database: &FastTestDatabase, discord_id: i64, remaining: i64) {
     Connection::open(database.path())
         .expect("penalty DB")
         .execute(

@@ -3,9 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cama_app::neon_degen::NeonConfig;
 use cama_db::low_priority_repository::SetLowPriorityInput;
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 
 use super::*;
 use crate::discord_transport::{
@@ -429,7 +427,7 @@ impl DiscordTransport for FakeDiscordTransport {
 }
 
 struct Fixture {
-    _directory: TempDir,
+    _database: crate::test_support::FastTestDatabase,
     path: PathBuf,
     command: Arc<FakeCommandDiscord>,
     market: Arc<FakeMarketDiscord>,
@@ -439,13 +437,11 @@ struct Fixture {
 
 impl Fixture {
     fn migrated() -> Self {
-        let directory = tempfile::tempdir().expect("temporary database directory");
-        let path = directory.path().join("cama.db");
-        initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-            .expect("migrate temporary database");
+        let database = crate::test_support::fast_database();
+        let path = database.path().to_path_buf();
         let neon = quiet_neon(&path);
         Self {
-            _directory: directory,
+            _database: database,
             path,
             command: Arc::new(FakeCommandDiscord::accepting_gamba()),
             market: Arc::new(FakeMarketDiscord::default()),

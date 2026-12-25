@@ -14,11 +14,10 @@ use cama_db::match_runtime::{PendingMatchRepository, PendingMatchState};
 use cama_db::wheel_spin_repository::{NewWheelSpin, WheelSpinRepository};
 use cama_domain::permissions::{ADMINISTRATOR_PERMISSION, MANAGE_GUILD_PERMISSION};
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use crate::neon::test_desk::{neon_chances, queue_neon_rolls, quiet_neon};
 use crate::registration::InteractionAllowedMentions;
-use crate::test_support::{RecordingDiscord, initialize_test_database as initialize_or_migrate};
+use crate::test_support::{FastTestDatabase, RecordingDiscord, fast_database};
 
 /// A provider without vanity-taxed players or Neon lines.
 fn betting_provider(
@@ -154,8 +153,7 @@ fn invest_subcommand(action: &str, children: Vec<InteractionOption>) -> Vec<Inte
 
 #[tokio::test]
 async fn economy_invest_command_sets_lists_and_removes_positions() {
-    let database = NamedTempFile::new().expect("investment command database");
-    initialize_or_migrate(database.path()).expect("investment command schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(1, "investor", Some(42)))
@@ -264,8 +262,7 @@ async fn economy_invest_command_sets_lists_and_removes_positions() {
 
 #[tokio::test]
 async fn economy_invest_position_removal_survives_departed_target() {
-    let database = NamedTempFile::new().expect("departed investment database");
-    initialize_or_migrate(database.path()).expect("departed investment schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(1, "investor", Some(42)))
@@ -321,8 +318,7 @@ async fn economy_invest_position_removal_survives_departed_target() {
 
 #[test]
 fn economy_invest_rate_limit_is_five_calls_per_ten_seconds() {
-    let database = NamedTempFile::new().expect("investment rate database");
-    initialize_or_migrate(database.path()).expect("investment rate schema");
+    let database = fast_database();
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
@@ -356,8 +352,7 @@ fn economy_invest_rate_limit_is_five_calls_per_ten_seconds() {
 
 #[tokio::test]
 async fn economy_invest_rate_limit_returns_ephemeral_retry_copy() {
-    let database = NamedTempFile::new().expect("investment retry database");
-    initialize_or_migrate(database.path()).expect("investment retry schema");
+    let database = fast_database();
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
@@ -420,7 +415,7 @@ async fn economy_loan_defers_before_the_registration_lookup() {
 
     // An unmigrated database makes the registration lookup fail, so only an
     // acknowledgement sent before that SQLite work can appear here.
-    let unmigrated = NamedTempFile::new().expect("unmigrated loan database");
+    let unmigrated = tempfile::NamedTempFile::new().expect("unmigrated loan database");
     let provider = betting_provider(
         unmigrated.path(),
         &config,
@@ -437,8 +432,7 @@ async fn economy_loan_defers_before_the_registration_lookup() {
     assert_eq!(*recording.defers.lock().unwrap(), [false]);
 
     // Unregistered players get the private rejection as a follow-up.
-    let database = NamedTempFile::new().expect("loan database");
-    initialize_or_migrate(database.path()).expect("loan schema");
+    let database = fast_database();
     let provider = betting_provider(
         database.path(),
         &config,
@@ -624,7 +618,7 @@ fn settlement_degen_candidates_are_only_active_betting_losers() {
 
 /// The match hooks of a provider whose Neon lines go to `discord`.
 fn match_neon(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     discord: Arc<dyn DiscordTransport>,
 ) -> (Arc<dyn MatchPostMatchDebriefPort>, Arc<NeonDesk>) {
     let config = ApplicationConfig::from_lookup(|name| {
@@ -671,8 +665,7 @@ fn debrief_request(match_id: i64) -> MatchPostMatchDebriefRequest {
 
 #[tokio::test]
 async fn replaying_a_match_never_rolls_its_neon_lines_again() {
-    let database = NamedTempFile::new().expect("replay database");
-    initialize_or_migrate(database.path()).expect("migrate replay database");
+    let database = fast_database();
     // Nothing is connected, so a line that fires cannot be delivered.
     let (port, neon) = match_neon(
         &database,
@@ -710,8 +703,7 @@ async fn replaying_a_match_never_rolls_its_neon_lines_again() {
 
 #[tokio::test]
 async fn a_match_posts_at_most_one_neon_line() {
-    let database = NamedTempFile::new().expect("match Neon database");
-    initialize_or_migrate(database.path()).expect("migrate match Neon database");
+    let database = fast_database();
     let discord = Arc::new(RecordingDiscord::default());
     let (port, neon) = match_neon(&database, discord.clone());
     let bettor = |discord_id, payout, won, balance_after| MatchBetSettlementParticipant {
@@ -913,8 +905,7 @@ impl InteractionResponder for RejectingGambaMediaResponder {
 
 #[test]
 fn gamba_preflight_keeps_registration_and_cooldown_errors_private() {
-    let database = NamedTempFile::new().expect("gamba preflight database");
-    initialize_or_migrate(database.path()).expect("gamba preflight schema");
+    let database = fast_database();
     let now = 1_700_000_000;
     assert_eq!(
         gamba_interaction_preflight(database.path(), 42, 7, now, false)
@@ -1100,8 +1091,7 @@ fn black_mana_caps_bankruptcy_penalty_games_before_declaration() {
 
 #[tokio::test]
 async fn bankruptcy_announcement_reports_the_fresh_start_balance() {
-    let database = NamedTempFile::new().expect("bankruptcy database");
-    initialize_or_migrate(database.path()).expect("bankruptcy schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "bankrupt-player", Some(42)))
@@ -1150,8 +1140,7 @@ async fn bankruptcy_announcement_reports_the_fresh_start_balance() {
 
 #[tokio::test]
 async fn balance_is_a_private_paginated_portfolio_with_tax_ledger_exposure() {
-    let database = NamedTempFile::new().expect("balance portfolio database");
-    initialize_or_migrate(database.path()).expect("balance portfolio schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "portfolio-player", Some(42)))
@@ -1341,8 +1330,7 @@ async fn timeout_worker_is_supervised_and_stops_on_runtime_shutdown() {
 
 #[tokio::test]
 async fn expired_wheel_sqlite_failure_keeps_claim_for_retry() {
-    let database = NamedTempFile::new().expect("temporary retry database");
-    initialize_or_migrate(database.path()).expect("retry schema");
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(7, "retry-player", Some(42)))
         .expect("retry player");
@@ -1468,9 +1456,8 @@ async fn retry_wheel_after_failed_history_write(
     spin_kind: WheelKind,
     option: WheelOption,
     seed: impl FnOnce(&Path),
-) -> (NamedTempFile, [i64; 4], [i64; 4]) {
-    let database = NamedTempFile::new().expect("temporary retry database");
-    initialize_or_migrate(database.path()).expect("retry schema");
+) -> (FastTestDatabase, [i64; 4], [i64; 4]) {
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     for (discord_id, balance) in [(7, 100), (8, 1_000), (9, 500)] {
         players
@@ -1748,8 +1735,7 @@ fn a_retried_selection_keeps_the_first_attempts_option_and_reroll() {
 
 #[tokio::test]
 async fn wheel_click_and_timeout_race_settles_exactly_once() {
-    let database = NamedTempFile::new().expect("temporary race database");
-    initialize_or_migrate(database.path()).expect("race schema");
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(7, "race-player", Some(42)))
         .expect("race player");
@@ -1843,8 +1829,7 @@ async fn wheel_click_and_timeout_race_settles_exactly_once() {
 
 #[tokio::test]
 async fn bet_command_uses_existing_schema_and_red_green_policy() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "bettor", Some(42)))
@@ -1936,8 +1921,7 @@ async fn bet_command_uses_existing_schema_and_red_green_policy() {
 #[tokio::test]
 async fn lobby_bonus_does_not_inflate_bettor_previews() {
     for mode in ["pool", "house"] {
-        let database = NamedTempFile::new().expect("temporary database");
-        initialize_or_migrate(database.path()).expect("schema");
+        let database = fast_database();
         let now = unix_now();
         let pending = PendingMatchRepository::new(database.path())
             .create_pending_match(
@@ -2057,8 +2041,7 @@ async fn lobby_bonus_does_not_inflate_bettor_previews() {
 
 #[tokio::test]
 async fn bets_command_returns_more_than_fifteen_bets_without_omission() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let now = unix_now();
     let pending = PendingMatchRepository::new(database.path())
         .create_pending_match(
@@ -2148,8 +2131,7 @@ async fn bets_command_returns_more_than_fifteen_bets_without_omission() {
 
 #[tokio::test]
 async fn admin_bets_list_names_bettors_without_mentions_or_registration_names() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let now = unix_now();
     let pending = PendingMatchRepository::new(database.path())
         .create_pending_match(
@@ -2291,8 +2273,7 @@ fn wheel_and_explosion_attachments_keep_python_filenames() {
 
 #[test]
 fn extend_wedge_only_changes_an_existing_bankruptcy_penalty() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(7, "player", Some(42)))
         .expect("player");
@@ -2382,8 +2363,7 @@ fn bankrupt_wheel_losses_apply_self_protection_and_log_only_the_applied_debit() 
     };
 
     for (capacity, expected_applied) in [(5, 15), (20, 0), (0, 20)] {
-        let database = NamedTempFile::new().expect("temporary database");
-        initialize_or_migrate(database.path()).expect("schema");
+        let database = fast_database();
         let players = PlayerRepository::new(database.path());
         players
             .add(&NewPlayer::new(7, "spinner", Some(42)))
@@ -2518,8 +2498,7 @@ fn fully_shielded_numeric_wheel_losses_keep_their_landed_presentation_and_histor
         (WheelKind::Bankrupt, "BANKRUPT", "BANKRUPT"),
         (WheelKind::Golden, "OVEREXTENDED", "OVEREXTENDED"),
     ] {
-        let database = NamedTempFile::new().expect("temporary database");
-        initialize_or_migrate(database.path()).expect("schema");
+        let database = fast_database();
         let players = PlayerRepository::new(database.path());
         players
             .add(&NewPlayer::new(7, "spinner", Some(42)))
@@ -2946,8 +2925,7 @@ fn disbursement_petition_embed_explains_every_option_and_progress() {
 
 #[tokio::test]
 async fn disbursement_worker_settles_a_legacy_ballot_without_another_vote() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     let db = Connection::open(database.path()).unwrap();
     db.execute_batch(
         "INSERT INTO disburse_proposals(guild_id,proposal_id,fund_amount,quorum_required,status)
@@ -2999,8 +2977,7 @@ async fn disbursement_worker_settles_a_legacy_ballot_without_another_vote() {
 
 #[tokio::test]
 async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     let repository = DisbursementRepository::new(database.path());
     LoanRepository::new(database.path())
         .add_to_nonprofit_fund(Some(42), 2, None)
@@ -3075,8 +3052,7 @@ async fn stale_disbursement_worker_snapshot_cannot_reopen_a_reset_ballot() {
 
 #[tokio::test]
 async fn reserve_shows_an_active_disbursement_after_the_available_budget_is_spent() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     let loans = LoanRepository::new(database.path());
     loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
     DisbursementRepository::new(database.path())
@@ -3107,8 +3083,7 @@ async fn reserve_shows_an_active_disbursement_after_the_available_budget_is_spen
 
 #[test]
 fn disbursement_settles_only_the_funds_remaining_after_pet_care_refunds() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     let loans = LoanRepository::new(database.path());
     loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
     PlayerRepository::new(database.path())
@@ -3137,8 +3112,7 @@ fn disbursement_settles_only_the_funds_remaining_after_pet_care_refunds() {
 
 #[tokio::test]
 async fn disbursement_vote_audit_shows_an_active_ballot_before_the_first_vote() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     LoanRepository::new(database.path())
         .add_to_nonprofit_fund(Some(42), 250, None)
         .unwrap();
@@ -3176,8 +3150,7 @@ async fn disbursement_vote_audit_shows_an_active_ballot_before_the_first_vote() 
 
 #[tokio::test]
 async fn disbursement_propose_reposts_the_active_ballot_with_existing_votes() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     let repository = DisbursementRepository::new(database.path());
     let loans = LoanRepository::new(database.path());
     loans.add_to_nonprofit_fund(Some(42), 250, None).unwrap();
@@ -3241,8 +3214,7 @@ async fn disbursement_propose_reposts_the_active_ballot_with_existing_votes() {
 
 #[tokio::test]
 async fn disbursement_status_links_to_the_original_ballot() {
-    let database = NamedTempFile::new().unwrap();
-    initialize_or_migrate(database.path()).unwrap();
+    let database = fast_database();
     let repository = DisbursementRepository::new(database.path());
     LoanRepository::new(database.path())
         .add_to_nonprofit_fund(Some(42), 2, None)
@@ -3280,8 +3252,7 @@ async fn disbursement_status_links_to_the_original_ballot() {
 
 #[tokio::test]
 async fn disbursement_old_buttons_cannot_vote_on_a_replacement() {
-    let database = NamedTempFile::new().expect("reserve button database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(1, "voter", Some(42)))
         .unwrap();
@@ -3339,8 +3310,7 @@ async fn disbursement_old_buttons_cannot_vote_on_a_replacement() {
 
 #[tokio::test]
 async fn wrong_channel_penalty_debits_one_and_credits_reserve() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "bettor", Some(42)))
@@ -3371,8 +3341,7 @@ async fn wrong_channel_penalty_debits_one_and_credits_reserve() {
 
 #[test]
 fn wheel_income_applies_vanity_tax_snapshot_and_stable_exact_once_key() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "taxable", Some(42)))
@@ -3412,8 +3381,7 @@ fn wheel_income_applies_vanity_tax_snapshot_and_stable_exact_once_key() {
 
 #[test]
 fn wheel_income_stacks_low_priority_tax_beside_the_vanity_tax() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "doubly-taxed", Some(42)))
@@ -3466,8 +3434,7 @@ fn wheel_income_stacks_low_priority_tax_beside_the_vanity_tax() {
 
 #[test]
 fn wheel_income_leaves_players_outside_the_low_priority_set_untaxed() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(8, "untaxed", Some(42)))
@@ -3496,8 +3463,7 @@ fn wheel_income_leaves_players_outside_the_low_priority_set_untaxed() {
 
 #[test]
 fn wheel_positive_delta_applies_blood_pact_once_through_protection_gateway() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "target", Some(42)))
@@ -3599,8 +3565,7 @@ fn grant_blood_pact(database_path: &Path) {
 
 #[test]
 fn wheel_blood_pact_skims_only_the_wheel_receipts_not_a_concurrent_credit() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "target", Some(42)))
@@ -3657,8 +3622,7 @@ fn wheel_blood_pact_skims_only_the_wheel_receipts_not_a_concurrent_credit() {
 
 #[tokio::test]
 async fn wheel_component_after_restart_returns_expiry_copy() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
@@ -3695,8 +3659,7 @@ async fn wheel_component_after_restart_returns_expiry_copy() {
 
 #[tokio::test]
 async fn wheel_choice_rejects_non_owner_but_town_vote_is_public() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })
@@ -3764,8 +3727,7 @@ async fn wheel_choice_rejects_non_owner_but_town_vote_is_public() {
 
 #[tokio::test(start_paused = true)]
 async fn wheel_component_edits_public_prompt_after_resolution() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(7, "player", Some(42)))
@@ -3856,8 +3818,7 @@ async fn wheel_component_edits_public_prompt_after_resolution() {
 
 #[tokio::test(start_paused = true)]
 async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_75_percent() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(7, "player", Some(42)))
         .expect("player");
@@ -3971,8 +3932,7 @@ async fn blue_mana_sixty_jc_choice_is_acknowledged_before_render_and_settles_at_
 
 #[tokio::test(start_paused = true)]
 async fn wheel_component_reroll_replaces_public_gif_attachment() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     PlayerRepository::new(database.path())
         .add(&NewPlayer::new(7, "player", Some(42)))
         .expect("player");
@@ -4077,7 +4037,7 @@ async fn wheel_component_reroll_replaces_public_gif_attachment() {
 }
 
 fn partial_member_cache_provider(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     discord: Arc<RecordingDiscord>,
 ) -> BettingRegistrationProvider {
     let config = ApplicationConfig::from_lookup(|name| {
@@ -4089,8 +4049,7 @@ fn partial_member_cache_provider(
 
 #[tokio::test]
 async fn betting_names_fall_back_from_cache_to_fetch_to_last_seen_name() {
-    let database = NamedTempFile::new().expect("player name database");
-    initialize_or_migrate(database.path()).expect("player name schema");
+    let database = fast_database();
     let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(7, "Cached Seven".to_owned())]),
         fetchable: BTreeMap::from([(697_288_295_876_526_160, "Fetched Player".to_owned())]),
@@ -4125,8 +4084,6 @@ async fn betting_names_fall_back_from_cache_to_fetch_to_last_seen_name() {
 
 #[tokio::test]
 async fn wheel_victim_names_use_last_seen_names_beneath_the_cache() {
-    let database = NamedTempFile::new().expect("wheel name database");
-    initialize_or_migrate(database.path()).expect("wheel name schema");
     let discord = Arc::new(RecordingDiscord {
         cached: BTreeMap::from([(7, "Cached Seven".to_owned())]),
         last_seen: BTreeMap::from([
@@ -4179,8 +4136,7 @@ fn amount_option(amount: i64) -> InteractionOption {
 
 #[tokio::test]
 async fn economy_tip_debt_and_bankruptcy_messages_name_players_without_mentions() {
-    let database = NamedTempFile::new().expect("named economy database");
-    initialize_or_migrate(database.path()).expect("named economy schema");
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(NAMED_PAYER, "payer-registration", Some(42)))
@@ -4407,9 +4363,8 @@ impl InteractionResponder for ReceiptResponder {
 
 const ROAST_PLAYER: i64 = 7;
 
-fn roast_database(balance: i64) -> NamedTempFile {
-    let database = NamedTempFile::new().expect("roast database");
-    initialize_or_migrate(database.path()).expect("roast schema");
+fn roast_database(balance: i64) -> FastTestDatabase {
+    let database = fast_database();
     let players = PlayerRepository::new(database.path());
     players
         .add(&NewPlayer::new(
@@ -4425,7 +4380,7 @@ fn roast_database(balance: i64) -> NamedTempFile {
 }
 
 fn roast_provider(
-    database: &NamedTempFile,
+    database: &FastTestDatabase,
     ai: Option<&Arc<crate::test_support::ScriptedAi>>,
 ) -> (BettingRegistrationProvider, Arc<RecordingDiscord>) {
     let discord = Arc::new(RecordingDiscord {
@@ -4655,8 +4610,7 @@ async fn bonus_spin_delivers_via_followup_receipt_and_edits_via_edit_message() {
 
 #[tokio::test(start_paused = true)]
 async fn expired_keyed_wheel_button_does_not_hit_other_active_wheel() {
-    let database = NamedTempFile::new().expect("temporary database");
-    initialize_or_migrate(database.path()).expect("schema");
+    let database = fast_database();
     let config = ApplicationConfig::from_lookup(|name| {
         (name == "DISCORD_BOT_TOKEN").then_some("test-token".to_owned())
     })

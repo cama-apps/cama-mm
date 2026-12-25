@@ -1,12 +1,14 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
+use rusqlite::backup::Backup;
 use rusqlite::{Connection, MAIN_DB};
 use tempfile::NamedTempFile;
 
 static MIGRATED_DATABASE_TEMPLATE: OnceLock<NamedTempFile> = OnceLock::new();
+static MIGRATED_MEMORY_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
 static NEXT_FAST_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn migrated_database_template() -> &'static NamedTempFile {
@@ -15,6 +17,20 @@ fn migrated_database_template() -> &'static NamedTempFile {
         cama_db::schema_manager::initialize_or_migrate(database.path())
             .expect("migrate canonical database template");
         database
+    })
+}
+
+fn migrated_memory_template() -> &'static Mutex<Connection> {
+    MIGRATED_MEMORY_TEMPLATE.get_or_init(|| {
+        let mut memory = Connection::open_in_memory().expect("open in-memory template");
+        memory
+            .restore(
+                MAIN_DB,
+                migrated_database_template().path(),
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .expect("restore canonical template into memory");
+        Mutex::new(memory)
     })
 }
 
@@ -41,7 +57,7 @@ pub(crate) fn migrated_database() -> NamedTempFile {
 /// Dropping the handle releases the entire database without filesystem writes.
 pub(crate) struct FastTestDatabase {
     path: PathBuf,
-    _keeper: Connection,
+    _keeper: Mutex<Connection>,
 }
 
 impl FastTestDatabase {
@@ -57,16 +73,18 @@ pub(crate) fn fast_database() -> FastTestDatabase {
         std::process::id()
     ));
     let mut keeper = Connection::open(&path).expect("open shared-memory test database");
-    keeper
-        .restore(
-            MAIN_DB,
-            migrated_database_template().path(),
-            None::<fn(rusqlite::backup::Progress)>,
-        )
-        .expect("restore canonical shared-memory test database");
+    {
+        let source = migrated_memory_template()
+            .lock()
+            .expect("canonical template lock");
+        let backup = Backup::new(&source, &mut keeper).expect("start in-memory backup");
+        backup
+            .step(-1)
+            .expect("copy canonical template into shared-memory DB");
+    }
     FastTestDatabase {
         path,
-        _keeper: keeper,
+        _keeper: Mutex::new(keeper),
     }
 }
 

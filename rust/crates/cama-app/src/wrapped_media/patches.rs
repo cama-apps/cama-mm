@@ -222,13 +222,35 @@ pub(super) fn cover(stage: &mut Stage<'_>) {
         let reveal = 900 - (height as f32 * shown) as i32;
         super::artwork::draw(stage, 0, top, (0, reveal, WIDTH, 900), 0.0);
         // Merge the illustration into the slate without putting type on its focal point.
-        for y in top.max(reveal)..(top + 110) {
+        let fade_start = top.max(reveal).max(0);
+        let fade_end = (top + 110).min(super::stage::HEIGHT);
+        for y in fade_start..fade_end {
             let opacity = 1.0 - (y - top) as f32 / 110.0;
-            stage.canvas.rounded_rect(
-                (0.0, y as f32, WIDTH as f32, (y + 1) as f32),
-                0.0,
-                p.bg.scaled_alpha(opacity),
-            );
+            let row_color = p.bg.scaled_alpha(opacity);
+            if row_color.0[3] == 0 {
+                continue;
+            }
+            let row_start = y as usize * WIDTH as usize * 4;
+            let row = &mut stage.canvas.pixels[row_start..row_start + WIDTH as usize * 4];
+            if row_color.0[3] == 0xff {
+                for dst in row.chunks_exact_mut(4) {
+                    dst.copy_from_slice(&row_color.0);
+                }
+            } else {
+                let alpha = u16::from(row_color.0[3]);
+                let inverse = 255_u16 - alpha;
+                let (sr, sg, sb) = (
+                    u16::from(row_color.0[0]) * alpha,
+                    u16::from(row_color.0[1]) * alpha,
+                    u16::from(row_color.0[2]) * alpha,
+                );
+                for dst in row.chunks_exact_mut(4) {
+                    dst[0] = ((sr + u16::from(dst[0]) * inverse + 127) / 255) as u8;
+                    dst[1] = ((sg + u16::from(dst[1]) * inverse + 127) / 255) as u8;
+                    dst[2] = ((sb + u16::from(dst[2]) * inverse + 127) / 255) as u8;
+                    dst[3] = 0xff;
+                }
+            }
         }
     }
     download(stage);

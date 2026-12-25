@@ -233,6 +233,14 @@ impl DigRegistrationProvider {
         config: &ApplicationConfig,
         ports: DigRuntimePorts,
     ) -> Result<Self, DigProviderBuildError> {
+        let audit =
+            cama_db::schema_manager_contracts::audit_existing_schema(database_path.as_ref())
+                .map_err(|error| DigProviderBuildError::Database(error.to_string()))?;
+        if !audit.is_compatible() {
+            return Err(DigProviderBuildError::Database(format!(
+                "schema-manager contract is incompatible: {audit:?}"
+            )));
+        }
         let runtime = DigRuntimeConfig::production();
         let media = Arc::new(DigMediaRuntime::production(&runtime));
         Self::with_ports(database_path, config, media, runtime.entropy_secret, ports)
@@ -308,13 +316,6 @@ impl DigRegistrationProvider {
             bonus_dispatcher,
         } = ports;
         let path = database_path.as_ref().to_path_buf();
-        let audit = cama_db::schema_manager_contracts::audit_existing_schema(&path)
-            .map_err(|error| DigProviderBuildError::Database(error.to_string()))?;
-        if !audit.is_compatible() {
-            return Err(DigProviderBuildError::Database(format!(
-                "schema-manager contract is incompatible: {audit:?}"
-            )));
-        }
         let dig_config = DigRuntimeConfig::default()
             .with_entropy_secret(entropy_secret)
             .with_runtime_policy(

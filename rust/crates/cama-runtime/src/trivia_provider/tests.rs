@@ -4,25 +4,23 @@ use cama_domain::permissions::ADMINISTRATOR_PERMISSION;
 use super::*;
 use cama_app::trivia_questions::{AbilityData, HeroData, ItemData};
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 
 use crate::registration::{InteractionResponseError, Registry};
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 const FLOW_GUILD: i64 = 91_001;
 const FLOW_CHANNEL: i64 = 91_002;
 const FLOW_USER: i64 = 91_003;
 
 struct MigratedFixture {
-    _directory: TempDir,
+    _database: FastTestDatabase,
     path: std::path::PathBuf,
 }
 
 impl MigratedFixture {
     fn new() -> Self {
-        let directory = tempfile::tempdir().expect("database directory");
-        let path = directory.path().join("cama.db");
-        initialize_or_migrate(&path).expect("migrate temporary database");
+        let database = fast_database();
+        let path = database.path().to_path_buf();
         let connection = Connection::open(&path).expect("open migrated database");
         connection
             .pragma_update(None, "foreign_keys", false)
@@ -48,7 +46,7 @@ impl MigratedFixture {
             )
             .expect("seed upbringing pet");
         Self {
-            _directory: directory,
+            _database: database,
             path,
         }
     }

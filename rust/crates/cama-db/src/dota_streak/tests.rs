@@ -1,28 +1,72 @@
 use std::path::Path;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
 use cama_domain::bankruptcy::BankruptcyPenaltyPolicy;
+use rusqlite::backup::Backup;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
+
+use crate::test_support::{FastTestDatabase, memory_template_from_sql};
 
 use super::*;
 
 const GUILD: i64 = 42_424;
 const OTHER_GUILD: i64 = 42_425;
 
+static FIXTURE_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+
+fn fixture_template() -> &'static Mutex<Connection> {
+    FIXTURE_TEMPLATE.get_or_init(|| {
+        let template = memory_template_from_sql(FIXTURE_SCHEMA);
+        crate::test_support::install_nonprofit_schema(
+            &template.lock().expect("dota streak template lock"),
+        );
+        template
+    })
+}
+
+enum FixtureDatabase {
+    Fast(FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Fast(database) => database.path(),
+            Self::Durable(database) => database.path(),
+        }
+    }
+}
+
 struct Fixture {
-    database: NamedTempFile,
+    database: FixtureDatabase,
     repository: DotaStreakRepository,
 }
 
 impl Fixture {
     fn new() -> Self {
+        let database =
+            FixtureDatabase::Fast(FastTestDatabase::from_memory_template(fixture_template()));
+        let repository = DotaStreakRepository::new(database.path());
+        Self {
+            database,
+            repository,
+        }
+    }
+
+    fn disk_new() -> Self {
         let database = NamedTempFile::new().expect("temporary Dota streak database");
-        let connection = Connection::open(database.path()).expect("open fixture");
-        connection
-            .execute_batch(FIXTURE_SCHEMA)
-            .expect("create disposable schema");
-        crate::test_support::install_nonprofit_schema(&connection);
+        let mut connection = Connection::open(database.path()).expect("open fixture");
+        {
+            let source = fixture_template()
+                .lock()
+                .expect("dota streak template lock");
+            let backup = Backup::new(&source, &mut connection).expect("start backup");
+            backup.step(-1).expect("copy streak template to disk");
+        }
+        drop(connection);
+        let database = FixtureDatabase::Durable(database);
         let repository = DotaStreakRepository::new(database.path());
         Self {
             database,
@@ -141,7 +185,7 @@ fn test_bulk_streak_is_per_guild() {
 
 #[test]
 fn test_concurrent_bulk_advances_increment_once() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.player(108, GUILD);
     fixture
         .repository

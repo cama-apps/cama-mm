@@ -7,26 +7,24 @@ use async_trait::async_trait;
 use cama_app::vanity_tax_service::DEFAULT_VANITY_TAX_RATE;
 use chrono::{Days, Utc};
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use super::*;
 use crate::registration::{
     InteractionMessageDelivery, InteractionResponseError, Registry, RegistryBuilder,
 };
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 
 const GUILD: i64 = 9_001;
 const CHANNEL: i64 = 9_002;
 const USER: i64 = 101;
 
 struct Fixture {
-    database: NamedTempFile,
+    database: FastTestDatabase,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let database = NamedTempFile::new().expect("temporary player-trivia database");
-        initialize_or_migrate(database.path()).expect("migrate player-trivia fixture");
+        let database = fast_database();
         let fixture = Self { database };
         for offset in 0..4 {
             fixture

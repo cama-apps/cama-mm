@@ -325,15 +325,31 @@ mod tests {
     const NOW: i64 = 2_000_000_000;
     const MANA_DATE: &str = "2033-05-18";
 
+    enum FixtureDatabase {
+        Fast(crate::test_support::FastTestDatabase),
+        Durable(NamedTempFile),
+    }
+
+    impl FixtureDatabase {
+        fn path(&self) -> &std::path::Path {
+            match self {
+                Self::Fast(database) => database.path(),
+                Self::Durable(database) => database.path(),
+            }
+        }
+    }
+
     struct Fixture {
-        database: NamedTempFile,
+        database: FixtureDatabase,
         repository: DigBloodPactRepository,
     }
 
     impl Fixture {
-        fn new(target_balance: i64, skimmer_balance: i64) -> Self {
-            let database = NamedTempFile::new().expect("temporary Dig Blood Pact database");
-            copy_migrated_database(database.path()).expect("copy canonical schema");
+        fn from_database(
+            database: FixtureDatabase,
+            target_balance: i64,
+            skimmer_balance: i64,
+        ) -> Self {
             let players = PlayerRepository::new(database.path());
             players
                 .add(&NewPlayer::new(TARGET, "target", Some(GUILD)))
@@ -360,6 +376,24 @@ mod tests {
                 repository: DigBloodPactRepository::new(database.path()),
                 database,
             }
+        }
+
+        fn new(target_balance: i64, skimmer_balance: i64) -> Self {
+            Self::from_database(
+                FixtureDatabase::Fast(crate::test_support::fast_migrated_database()),
+                target_balance,
+                skimmer_balance,
+            )
+        }
+
+        fn disk_new(target_balance: i64, skimmer_balance: i64) -> Self {
+            let database = NamedTempFile::new().expect("temporary Dig Blood Pact database");
+            copy_migrated_database(database.path()).expect("copy canonical schema");
+            Self::from_database(
+                FixtureDatabase::Durable(database),
+                target_balance,
+                skimmer_balance,
+            )
         }
 
         fn connection(&self) -> Connection {
@@ -758,7 +792,7 @@ mod tests {
 
     #[test]
     fn concurrent_same_key_settles_once() {
-        let fixture = Fixture::new(100, 0);
+        let fixture = Fixture::disk_new(100, 0);
         fixture.grant_pact(150, 0.25);
         let path = fixture.database.path().to_path_buf();
         let request = Arc::new(fixture.request("dig:81_002:blood-pact:concurrent", 100));

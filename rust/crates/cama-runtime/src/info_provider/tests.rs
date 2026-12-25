@@ -4,11 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cama_db::core_repositories::{NewPlayer, PlayerRepository};
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use cama_db::tip_repository::TipRepository;
 use cama_db::trivia_commands_repository::TriviaCommandsRepository;
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 
 use super::*;
 use crate::Registry;
@@ -330,12 +328,10 @@ fn non_default_calibration_config() -> ApplicationConfig {
     .expect("non-default info test configuration")
 }
 
-fn migrated_database() -> (TempDir, PathBuf) {
-    let directory = tempfile::tempdir().expect("temporary info database");
-    let path = directory.path().join("cama.db");
-    initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-        .expect("migrate info database");
-    (directory, path)
+fn migrated_database() -> (crate::test_support::FastTestDatabase, PathBuf) {
+    let database = crate::test_support::fast_database();
+    let path = database.path().to_path_buf();
+    (database, path)
 }
 
 fn add_player(path: &Path, discord_id: u64, name: &str, balance: i64, rating: f64, os_mu: f64) {

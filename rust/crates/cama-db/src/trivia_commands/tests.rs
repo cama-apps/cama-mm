@@ -1,5 +1,6 @@
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 
+use rusqlite::backup::Backup;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
@@ -11,19 +12,32 @@ const PLAYER: i64 = 100_001;
 const NOW: i64 = 1_800_000_000;
 const COOLDOWN: i64 = 21_600;
 
+static FIXTURE_TEMPLATE: OnceLock<Mutex<Connection>> = OnceLock::new();
+
+enum FixtureDatabase {
+    Fast(crate::test_support::FastTestDatabase),
+    Durable(NamedTempFile),
+}
+
+impl FixtureDatabase {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Fast(database) => database.path(),
+            Self::Durable(database) => database.path(),
+        }
+    }
+}
+
 struct Fixture {
-    file: NamedTempFile,
+    file: FixtureDatabase,
     repository: TriviaCommandsRepository,
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let file = NamedTempFile::new().expect("temporary SQLite file");
-        let connection = Connection::open(file.path()).expect("open fixture database");
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 CREATE TABLE players (
+    fn template() -> &'static Mutex<Connection> {
+        FIXTURE_TEMPLATE.get_or_init(|| {
+            crate::test_support::memory_template_from_sql(
+                "CREATE TABLE players (
                      discord_id INTEGER NOT NULL,
                      guild_id INTEGER NOT NULL DEFAULT 0,
                      discord_username TEXT NOT NULL,
@@ -83,8 +97,30 @@ impl Fixture {
                      );
                  END;",
             )
-            .expect("create disposable trivia schema");
+        })
+    }
+
+    fn new() -> Self {
+        let file = FixtureDatabase::Fast(
+            crate::test_support::FastTestDatabase::from_memory_template(Self::template()),
+        );
+        let repository = TriviaCommandsRepository::new(file.path());
+        Self { file, repository }
+    }
+
+    fn disk_new() -> Self {
+        let file = NamedTempFile::new().expect("temporary SQLite file");
+        let mut connection = Connection::open(file.path()).expect("open fixture database");
+        {
+            let source = Self::template().lock().expect("trivia template lock");
+            let backup = Backup::new(&source, &mut connection).expect("start backup");
+            backup.step(-1).expect("copy trivia template to disk");
+        }
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("configure disk WAL");
         drop(connection);
+        let file = FixtureDatabase::Durable(file);
         let repository = TriviaCommandsRepository::new(file.path());
         Self { file, repository }
     }
@@ -125,7 +161,7 @@ impl Fixture {
 
 #[test]
 fn test_second_session_blocked_by_cooldown() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::disk_new();
     fixture.seed_default();
     let barrier = Arc::new(Barrier::new(3));
     let mut handles = Vec::new();

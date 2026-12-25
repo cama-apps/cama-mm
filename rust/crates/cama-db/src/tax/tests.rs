@@ -1,6 +1,5 @@
-use crate::test_support::copy_migrated_database;
+use crate::test_support::{FastTestDatabase, fast_migrated_database};
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use super::*;
 
@@ -8,14 +7,13 @@ const GUILD: i64 = 42;
 const NOW: i64 = 1_800_000_000;
 
 struct Fixture {
-    file: NamedTempFile,
+    file: FastTestDatabase,
     repository: TaxRepository,
 }
 
 impl Fixture {
     fn migrated() -> Self {
-        let file = NamedTempFile::new().expect("temporary tax database");
-        copy_migrated_database(file.path()).expect("migrate tax database");
+        let file = fast_migrated_database();
         Self {
             repository: TaxRepository::new(file.path(), 10, 50),
             file,

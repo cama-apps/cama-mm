@@ -4,7 +4,6 @@ use cama_app::ai_services::{
     AIService, AiProvider, ProviderConfig, ProviderCredential, ProviderError, ProviderLoader,
     ProviderRequest, ProviderResponse, QueryResult, SQL_TOOL_NAME, ToolCall, Value,
 };
-use cama_db::schema_manager::{MigrationSettings, initialize_or_migrate_with_settings};
 use rusqlite::{Connection, params};
 
 use super::*;
@@ -231,10 +230,8 @@ async fn backend_error_is_red_public_and_never_leaks_internal_detail() {
 
 #[tokio::test]
 async fn production_provider_runs_llm_generation_and_guild_scoped_migrated_sqlite() {
-    let directory = tempfile::tempdir().expect("temporary ask database");
-    let path = directory.path().join("cama.db");
-    initialize_or_migrate_with_settings(&path, &MigrationSettings::default())
-        .expect("migrate ask database");
+    let database = crate::test_support::fast_database();
+    let path = database.path().to_path_buf();
     let connection = Connection::open(&path).expect("open ask database");
     connection
         .pragma_update(None, "foreign_keys", false)

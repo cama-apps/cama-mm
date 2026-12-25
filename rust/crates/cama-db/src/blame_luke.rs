@@ -544,7 +544,7 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
 
-    use crate::test_support::copy_migrated_database;
+    use crate::test_support::{FastTestDatabase, copy_migrated_database, fast_migrated_database};
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -553,18 +553,33 @@ mod tests {
     const USER: i64 = 42;
     const GUILD: i64 = 123;
 
+    #[allow(dead_code)]
+    enum FixtureDatabase {
+        Fast(FastTestDatabase),
+        Durable(TempDir),
+    }
+
     struct Fixture {
-        _directory: TempDir,
+        _database: FixtureDatabase,
         path: PathBuf,
     }
 
     impl Fixture {
         fn migrated() -> Self {
+            let database = fast_migrated_database();
+            let path = database.path().to_path_buf();
+            Self {
+                _database: FixtureDatabase::Fast(database),
+                path,
+            }
+        }
+
+        fn disk_migrated() -> Self {
             let directory = tempfile::tempdir().expect("temporary database directory");
             let path = directory.path().join("cama.db");
             copy_migrated_database(&path).expect("copy canonical schema");
             Self {
-                _directory: directory,
+                _database: FixtureDatabase::Durable(directory),
                 path,
             }
         }
@@ -711,7 +726,7 @@ mod tests {
 
     #[test]
     fn concurrent_clicks_cannot_double_spend_the_same_ten_jc() {
-        let fixture = Fixture::migrated();
+        let fixture = Fixture::disk_migrated();
         fixture.register(10);
         let repository = Arc::new(BlameLukeRepository::new(&fixture.path));
         let barrier = Arc::new(Barrier::new(3));
@@ -985,7 +1000,7 @@ mod tests {
 
     #[test]
     fn concurrent_same_interaction_creates_one_charge_and_one_pending_row() {
-        let fixture = Fixture::migrated();
+        let fixture = Fixture::disk_migrated();
         fixture.register(10);
         let repository = Arc::new(BlameLukeRepository::new(&fixture.path));
         let barrier = Arc::new(Barrier::new(3));

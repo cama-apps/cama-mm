@@ -1,13 +1,12 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rusqlite::{Connection, params};
-use tempfile::NamedTempFile;
 
 use crate::admin_provider::{CorrectionWinRewardRequest, CorrectionWinRewardResult};
 use crate::gateway_events::{GatewayMember, GuildMemberPageSource};
 
 use super::*;
-use crate::test_support::initialize_test_database as initialize_or_migrate;
+use crate::test_support::{FastTestDatabase, fast_database};
 use cama_db::match_recording_repository::{IncomeAwardRequest, MatchRecordingRepository};
 use cama_domain::rating::CamaRatingSystem;
 
@@ -119,7 +118,7 @@ impl GuildMemberPageSource for EmptyMemberSource {
 }
 
 struct Fixture {
-    database: NamedTempFile,
+    database: FastTestDatabase,
     match_id: i64,
     radiant: Vec<i64>,
     dire: Vec<i64>,
@@ -127,8 +126,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let database = NamedTempFile::new().expect("temporary correction database");
-        initialize_or_migrate(database.path()).expect("initialize Python-compatible schema");
+        let database = fast_database();
         let connection = Connection::open(database.path()).expect("open correction database");
         // The migrated Python schema intentionally retains a few historical
         // foreign-key declarations that target the pre-guild player key.
